@@ -341,12 +341,7 @@ pub async fn resolve_with_conn_budget(
     };
 
     let overall = deadline.saturating_duration_since(Instant::now());
-    let winner = tokio::select! {
-        biased;
-        got = result_rx => got.ok(),
-        _ = driver => None,
-        _ = tokio::time::sleep(overall) => None,
-    };
+    let winner = first_result(&result_tx, result_rx, driver, overall).await;
 
     tracker_set.abort_all();
     while tracker_set.join_next().await.is_some() {}
@@ -396,6 +391,28 @@ pub async fn resolve_with_conn_budget(
             } else {
                 Err("failed to fetch metadata from any peer".into())
             }
+        }
+    }
+}
+
+async fn first_result<T>(
+    result_tx: &Mutex<Option<oneshot::Sender<T>>>,
+    mut result_rx: oneshot::Receiver<T>,
+    driver: impl std::future::Future<Output = ()>,
+    budget: Duration,
+) -> Option<T> {
+    let received = tokio::select! {
+        biased;
+        got = &mut result_rx => Some(got.ok()),
+        _ = driver => None,
+        _ = tokio::time::sleep(budget) => None,
+    };
+    match received {
+        Some(result) => result,
+        // A fetch can send while the driver is polled, after this select last polled result_rx
+        None => {
+            drop(result_tx.lock().take());
+            result_rx.await.ok()
         }
     }
 }
@@ -1715,6 +1732,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn result_sent_while_the_driver_is_polled_is_not_lost() {
+        let (tx, rx) = oneshot::channel::<u8>();
+        let tx = Mutex::new(Some(tx));
+        let driver = async {
+            if let Some(tx) = tx.lock().take() {
+                let _ = tx.send(7);
+            }
+        };
+        let got = first_result(&tx, rx, driver, Duration::from_secs(5)).await;
+        assert_eq!(got, Some(7));
+
+        let (tx, rx) = oneshot::channel::<u8>();
+        let tx = Mutex::new(Some(tx));
+        let got = first_result(&tx, rx, async {}, Duration::from_secs(5)).await;
+        assert_eq!(got, None);
+    }
 
     #[test]
     fn metadata_announce_uses_supplied_listen_port() {
