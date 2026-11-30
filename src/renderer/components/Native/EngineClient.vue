@@ -648,21 +648,31 @@ export default {
 			}
 			this.pauseNoticeTimer = setTimeout(async () => {
 				this.pauseNoticeTimer = null;
-				const gids = this.pausedElsewhere.splice(0);
-				const tasks = await Promise.all(
-					gids.map((gid) => this.fetchTaskItem({ gid })),
-				);
-				const paused = tasks.filter(
-					(task) => task?.status === TASK_STATUS.PAUSED,
-				);
-				if (paused.length > 1) {
+				let gids = this.pausedElsewhere.splice(0);
+				if (gids.length > 1) {
+					const idle = await api
+						.fetchWaitingTaskList({ keys: ["gid", "status"] })
+						.catch(() => []);
+					const paused = new Set(
+						idle
+							.filter((task) => task.status === TASK_STATUS.PAUSED)
+							.map((task) => task.gid),
+					);
+					gids = gids.filter((gid) => paused.has(gid));
+				}
+				if (gids.length > 1) {
 					this.$msg.info(
 						this.$t("task.download-pause-count-message", {
-							count: paused.length,
+							count: gids.length,
 						}),
 					);
-				} else if (paused.length === 1) {
-					const taskName = getTaskName(paused[0]);
+					return;
+				}
+				const task = gids.length
+					? await this.fetchTaskItem({ gid: gids[0] })
+					: undefined;
+				if (task?.status === TASK_STATUS.PAUSED) {
+					const taskName = getTaskName(task);
 					this.$msg.info(this.$t("task.download-pause-message", { taskName }));
 				}
 			}, 400);

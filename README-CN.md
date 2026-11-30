@@ -29,7 +29,7 @@ Risuko 是一款全能的下载工具，支持下载 HTTP、FTP、BT、磁力链
 # Linux
 shasum -a 256 -c Risuko_<版本>_linux_x64.AppImage.sha256
 
-# macOS（Intel 机型用 darwin_x64）
+# macOS，Apple 芯片（Intel 机型把 arm64 换成 x64）
 shasum -a 256 -c Risuko_<版本>_darwin_arm64.dmg.sha256
 
 # Windows (PowerShell)：将输出与 .sha256 文件中的哈希值对比

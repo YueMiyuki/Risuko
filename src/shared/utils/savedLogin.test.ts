@@ -124,4 +124,12 @@ test("a login is reused only for the same server and user", () => {
 	assert.equal(sameLoginServer(sftp(), ftp()), false);
 	assert.equal(sameLoginServer(ftp(true), ftp(false)), false);
 	assert.equal(sameLoginServer(ftp(false), ftp(true)), true);
+	assert.equal(
+		sameLoginServer(ftp(), { ...ftp(), port: 990 } as SinkConfig),
+		true,
+	);
+	assert.equal(
+		sameLoginServer(ftp(), { ...ftp(), port: 2121 } as SinkConfig),
+		false,
+	);
 });

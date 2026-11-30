@@ -117,7 +117,7 @@ pub fn copy_login(from: &SinkConfig, to: &mut SinkConfig) -> Result<(), String> 
         }
         (SinkConfig::Ftp(saved), SinkConfig::Ftp(fresh))
             if same_host(&saved.host, &fresh.host)
-                && saved.port == fresh.port
+                && same_ftp_port(saved.port, fresh.port)
                 && (!saved.secure || fresh.secure)
                 && same_user(&saved.username, &fresh.username) =>
         {
@@ -336,6 +336,17 @@ mod tests {
         }
         assert!(copy_login(&ftp("files.example", true), &mut plain).is_err());
         copy_login(&ftp("files.example", false), &mut plain).unwrap();
+
+        let on_port = |port: u16| {
+            let mut fresh = ftp("files.example", false);
+            if let SinkConfig::Ftp(config) = &mut fresh {
+                config.port = port;
+                config.password.clear();
+            }
+            fresh
+        };
+        copy_login(&ftp("files.example", false), &mut on_port(990)).unwrap();
+        assert!(copy_login(&ftp("files.example", false), &mut on_port(2121)).is_err());
     }
 
     #[tokio::test]

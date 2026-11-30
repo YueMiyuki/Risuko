@@ -112,17 +112,10 @@ fn check_link(urn: &str, sources: &[SourceAddr]) -> Result<(), GnutellaError> {
             "the link contains a space or a line break".into(),
         ));
     }
-    let lower = urn.to_ascii_lowercase();
-    let readable = if lower.starts_with("urn:bitprint:") {
-        expected_sha1(urn).is_some() && expected_tree_root(urn).is_some()
-    } else if lower.starts_with("urn:sha1:") {
-        expected_sha1(urn).is_some()
-    } else {
-        true
-    };
-    if !readable {
+    let bitprint = urn.to_ascii_lowercase().starts_with("urn:bitprint:");
+    if expected_sha1(urn).is_none() || (bitprint && expected_tree_root(urn).is_none()) {
         return Err(GnutellaError::InvalidUri(
-            "the hash in the link is not a valid sha1 or bitprint".into(),
+            "the link needs a valid sha1 or bitprint hash".into(),
         ));
     }
     Ok(())
@@ -200,12 +193,14 @@ mod tests {
         let tiger = crate::engine::adc::proto::base32(&[7u8; 24]);
         let bitprint = format!("urn:bitprint:{digest}.{tiger}");
         let shouted = sha1.to_ascii_uppercase();
-        for good in [&sha1, &bitprint, &shouted, &"urn:other:thing".to_string()] {
+        for good in [&sha1, &bitprint, &shouted] {
             assert!(check_link(good, &source).is_ok(), "{good}");
         }
         let half = format!("urn:bitprint:{digest}.SHORT");
         for bad in [
             "urn:sha1:SHORT",
+            "urn:md5:0123456789abcdef0123456789abcdef",
+            "garbage",
             "urn:bitprint:ABC.DEF",
             half.as_str(),
             "urn:sha1:A B",

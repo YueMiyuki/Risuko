@@ -119,7 +119,10 @@ export const sameLoginServer = (saved: SinkConfig, typed: SinkConfig) => {
 	if (saved.kind === "ftp" && typed.kind === "ftp") {
 		return (
 			sameHost(saved.host, typed.host) &&
-			(saved.port || DEFAULT_PORTS.ftp) === (typed.port || DEFAULT_PORTS.ftp) &&
+			sameFtpPort(
+				saved.port || DEFAULT_PORTS.ftp,
+				typed.port || DEFAULT_PORTS.ftp,
+			) &&
 			(!saved.secure || !!typed.secure) &&
 			(!typed.username || typed.username === saved.username)
 		);

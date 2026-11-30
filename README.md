@@ -31,7 +31,7 @@ From v1.3.0 on, every download on the release page comes with a `.sha256` file. 
 # Linux
 shasum -a 256 -c Risuko_<version>_linux_x64.AppImage.sha256
 
-# macOS (darwin_x64 on an Intel Mac)
+# macOS, Apple silicon (for an Intel Mac, replace arm64 with x64)
 shasum -a 256 -c Risuko_<version>_darwin_arm64.dmg.sha256
 
 # Windows (PowerShell): compare this with the hash in the .sha256 file
