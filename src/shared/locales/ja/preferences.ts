@@ -3,16 +3,11 @@ export default {
 	advanced: "詳細設定",
 	cloudSinks: "クラウド転送先",
 	usenet: "Usenet",
-	search: "検索",
 	"search-placeholder": "すべての環境設定を検索",
 	"search-all-tabs": "すべての環境設定",
 	"search-results": "{{count}} 件の設定が見つかりました",
 	"search-no-results": "一致する設定は見つかりませんでした",
 	"search-clear": "検索をクリア",
-	"search-go-to-tab": "設定を開く",
-	"search-more-results": "検索を絞り込むと、さらに結果が表示されます",
-	"usenet-tips":
-		"NNTP プロバイダーと、アーカイブの安全なクリーンアップの既定値を管理します。",
 	"usenet-profiles": "プロバイダープロファイル",
 	"usenet-profiles-tips":
 		"プロバイダーの優先度、セキュリティ、認証、接続数の上限を設定します。",
@@ -92,9 +87,6 @@ export default {
 	"usenet-cleanup-par2": "PAR2 ファイルを削除",
 	"usenet-cleanup-par2-tips":
 		"パリティファイルを削除し、ダウンロードしたアーカイブボリュームは保持します。",
-	"usenet-cleanup-all": "PAR2 とアーカイブボリュームを削除",
-	"usenet-cleanup-all-tips":
-		"展開に成功した後、パリティファイルとアーカイブボリュームを削除します。",
 	"usenet-archive-safety": "アーカイブの安全性",
 	"usenet-limits-defaults":
 		"タスク全体の制限により、検証と展開中のストレージと処理を保護します。",
@@ -103,7 +95,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} エントリ · 展開合計 {{total}} · 1 エントリあたり {{perEntry}}",
 	"usenet-limits-secondary-summary":
-		"圧縮率 {{ratio}}:1 · ネスト {{depth}} 階層 · 空き容量の確保 {{reserve}} · 稼働 {{hours}} 時間",
+		"圧縮率 {{ratio}}:1 · 空き容量の確保 {{reserve}} · 稼働 {{hours}} 時間",
 	"usenet-customize-limits": "制限をカスタマイズ",
 	"usenet-hide-limits": "制限を隠す",
 	"usenet-limits-adjusted": "同期された制限が調整されました",
@@ -112,12 +104,10 @@ export default {
 	"usenet-max-entries": "最大エントリ数",
 	"usenet-max-expanded": "展開後の合計サイズ",
 	"usenet-max-entry": "単一エントリのサイズ",
-	"usenet-max-depth": "ネストの深さ",
 	"usenet-max-ratio": "圧縮率",
 	"usenet-free-space-reserve": "空き容量の確保",
 	"usenet-max-active-time": "処理のアクティブ時間",
 	"usenet-unit-entries": "エントリ",
-	"usenet-unit-levels": "階層",
 	"usenet-unit-hours": "時間",
 	"usenet-limits-hard-cap":
 		"値はプラットフォームの既定値の 4 倍を超えることはできません。タスクごとの上書きは別途確認されます。",
@@ -134,7 +124,6 @@ export default {
 	"remove-history-directory": "履歴からフォルダーを削除",
 	startup: "起動",
 	"open-at-login": "自動的に起動します",
-	"keep-window-state": "ウィンドウのサイズと位置を元に戻します",
 	"auto-resume-all": "起動後自動的に未完了タスクを再開",
 	"default-dir": "既定の保存先",
 	"file-category-dirs": "カテゴリ別パス",
@@ -153,12 +142,9 @@ export default {
 	"file-category-document": "ドキュメント",
 	"file-category-compressed": "圧縮ファイル",
 	"file-category-program": "プログラム",
-	"mas-default-dir-tips":
-		"App Store の Sandbox 制限のため，デフォルトディレクトリ設定は「Download」を推奨します。",
 	"transfer-settings": "転送設定",
 	"transfer-speed-upload": "アップロード制限",
 	"transfer-speed-download": "ダウンロード制限",
-	"transfer-speed-unlimited": "無制限",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "マグネットリンクをトレントファイルとして保存",
 	"bt-create-subfolder": "複数ファイルの torrent をサブフォルダーにまとめる",
@@ -167,8 +153,6 @@ export default {
 	"bt-upload-rate-limit": "BitTorrent のアップロード制限",
 	"bt-upload-rate-limit-tips":
 		"全体のアップロード制限に加えて、BitTorrent のアップロードを制限します。0 の場合は個別の上限を設けません。",
-	"bt-auto-download-content":
-		"マグネットと torrent のコンテンツを自動的にダウンロードします",
 	"bt-force-encryption": "BT 強制暗号化",
 	"keep-seeding": "手動で停止するまでシードを続けます",
 	"seed-ratio": "シード比率",
@@ -177,7 +161,6 @@ export default {
 	"task-manage": "タスク管理",
 	"max-concurrent-downloads": "最大同時タスク数",
 	"connections-per-task": "タスクあたりの接続数",
-	"max-connection-per-server": "最大サーバ接続数",
 	"auto-retry": "失敗したタスクを自動的に再試行",
 	"auto-retry-strategy": "再試行間隔のモード",
 	"auto-retry-strategy-static": "固定",
@@ -225,7 +208,6 @@ export default {
 	"use-remote-file-time": "保存時にリモートファイルの更新日時を使用",
 	"use-remote-file-time-tips":
 		"ファイルの更新日時を、リモートサーバーのタイムスタンプに設定します",
-	continue: "続ける",
 	"task-completed-notify": "タスク完了後に通知する",
 	"clipboard-watch": "クリップボードのダウンロードリンクを監視",
 	"clipboard-watch-tips":
@@ -246,9 +228,7 @@ export default {
 	"shutdown-countdown-title": "{{seconds}} 秒後にシャットダウンします…",
 	"shutdown-countdown-cancel": "キャンセル",
 	"shutdown-failed": "シャットダウンに失敗しました。権限を確認してください。",
-	"auto-purge-record": "アプリケーション終了後自動的にタスク履歴を削除",
 	"purge-record-on-start": "アプリ起動時にタスク履歴を削除",
-	ui: "UI",
 	appearance: "テーマ",
 	"theme-auto": "自動",
 	"theme-light": "ライト",
@@ -268,13 +248,10 @@ export default {
 	"font-size-large-short": "大",
 	"font-size-extra-large": "特大",
 	"font-size-extra-large-short": "特大",
-	"auto-hide-window": "自動非表示ウィンドウ",
 	"run-mode": "実行者",
 	"run-mode-standard": "標準アプリケーション",
 	"run-mode-tray": "トレイアプリケーション",
-	"run-mode-hide-tray": "トレイアプリケーションを非表示にする",
 	"tray-speedometer": "メニューバートレイは、リアルタイムの速度を示します",
-	"show-progress-bar": "ダウンロード進行状況の表示",
 	language: "言語",
 	"change-language": "言語を切り替え",
 	"hide-app-menu": "メニューバーを隠す（Windows と Linux のみサポート）",
@@ -388,10 +365,6 @@ export default {
 	"ftp-username": "FTP ユーザー名",
 	"ftp-password": "FTP パスワード",
 	"sftp-private-key": "SSH 秘密鍵のパス",
-	"sftp-private-key-content": "SSH 秘密鍵の内容",
-	"sftp-private-key-tips":
-		"PEM 形式の秘密鍵ファイルへのパス（例: ~/.ssh/id_rsa）",
-	"sftp-private-key-paste-tips": "PEM 秘密鍵の内容をここに貼り付け",
 	"sftp-key-passphrase": "鍵のパスフレーズ",
 	"sftp-key-passphrase-tips":
 		"鍵にパスフレーズがない場合は空欄のままにしてください",
@@ -409,7 +382,6 @@ export default {
 	"bt-port": "BT リスンポート",
 	"dht-port": "DHT リスンポート",
 	"ed2k-port": "ed2k リッスンポート",
-	security: "セキュリティ",
 	rpc: "RPC",
 	"rpc-host": "サーバーアドレス",
 	"rpc-host-local": "このデバイスのみ",
@@ -461,7 +433,6 @@ export default {
 	"saved-cookies-browser": "ブラウザー",
 	"saved-cookies-count": "クッキー",
 	"saved-cookies-imported": "インポート日時",
-	"saved-cookies-actions": "操作",
 	"saved-cookies-clear": "すべて削除",
 	"saved-cookies-confirm-clear":
 		"保存済みのドメイン認証情報をすべて削除しますか？再度インポートするまで、それらのサイトでの今後のダウンロードが失敗する可能性があります。",
@@ -478,7 +449,6 @@ export default {
 		"カスタムのログフォルダー（空欄の場合は既定）",
 	"log-dir-override-tips":
 		"ログは現在 {{path}} に書き込まれています。カスタムフォルダー（例: ダウンロード内）を指定すると、任意のファイルマネージャーから確認できます。変更は次回のアプリ再起動後に反映されます。",
-	"download-session-path": "ダウンロードセッションのパス",
 	"session-reset": "ダウンロードセッションをリセット",
 	"session-reset-confirm":
 		"ダウンロードセッションをリセットしてもよろしいですか？",
@@ -493,17 +463,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc://, adcs://, dchub://, nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "giFT デーモン連携",
-	"gift-enabled": "giFT への委譲を有効化",
-	"gift-host": "giFT ホスト",
-	"gift-port": "giFT ポート",
-	"gift-not-detected":
-		"設定されたホスト:ポートで giFT デーモンが検出できませんでした。",
-	"browser-extensions": "ブラウザ拡張機能",
-	"baidu-exporter": "バイドゥオンラインストレージ拡張機能",
-	"browser-extensions-tips":
-		"他のユーザによって作成されたものです。動作は保証できません。",
-	"baidu-exporter-help": "ここをクリックし使用説明を見る",
 	"auto-update": "自動更新",
 	"auto-check-update": "更新を自動で確認する",
 	"last-check-update-time": "前回更新確認時間",
@@ -529,22 +488,9 @@ export default {
 	"not-saved": "設定が保存されていません",
 	"not-saved-confirm": "変更された設定は失われます、よろしいですか？",
 	"saved-credentials": "保存済みの認証情報",
-	"saved-credentials-description":
-		"ダウンロードで使用する保存済みの認証情報を管理します",
-	"no-saved-credentials": "保存済みの認証情報はありません",
-	"credential-host": "ホスト",
-	"credential-label": "ラベル",
-	"credential-protocol": "プロトコル",
-	"credential-last-used": "最終使用",
-	"credential-delete": "認証情報を削除",
-	"credential-delete-confirm":
-		"この保存済みの認証情報を削除してもよろしいですか？",
 	"vault-enabled": "シークレットは OS のキーチェーンに保存されています",
 	"vault-disabled":
 		"OS のキーチェーンを利用できません — シークレットは平文で保存されます",
-	"credential-encrypted-badge": "OS のキーチェーンに保存済み",
-	"credential-vault-unavailable":
-		"OS のキーチェーンに接続できません。新しい認証情報は平文で保存されます",
 	"speed-limit-enabled": "速度制限を有効にする",
 	"speed-limit-enabled-description":
 		"以下の制限を適用します。オフの場合、ダウンロードは全速力で実行されます。値は保持されます。",

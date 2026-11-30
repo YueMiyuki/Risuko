@@ -4,7 +4,6 @@ import { existsSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalizeCargoTargetDir, cleanAndroidJniLibs } from "./android-jni-libs.mjs";
-import { patchAndroidGradle } from "./patch-android-gradle.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -76,7 +75,6 @@ if (!existsSync(llvmBin)) {
 	process.exit(1);
 }
 
-patchAndroidGradle();
 cleanAndroidJniLibs(
 	join(projectRoot, "src-tauri/gen/android/app/src/main/jniLibs"),
 );

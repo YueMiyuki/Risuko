@@ -3,7 +3,6 @@
     <div
       v-if="show"
       class="loading-overlay"
-      :class="{ 'loading-overlay--blocking': block }"
       role="status"
       aria-live="polite"
       aria-busy="true"
@@ -51,10 +50,6 @@ export default {
 			type: String,
 			default: "",
 		},
-		block: {
-			type: Boolean,
-			default: false,
-		},
 	},
 };
 </script>
@@ -69,10 +64,6 @@ export default {
   justify-content: center;
   pointer-events: none;
   background: rgba(15, 23, 42, 0.4);
-}
-
-.loading-overlay--blocking {
-  pointer-events: auto;
 }
 
 .loading-overlay-content {

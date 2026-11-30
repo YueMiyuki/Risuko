@@ -653,6 +653,10 @@ impl Session {
         self.listen_port
     }
 
+    pub fn encryption_policy(&self) -> super::peer::EncryptionPolicy {
+        self.opts.encryption
+    }
+
     pub fn utp_socket(&self) -> Option<Arc<super::utp::UtpSocket>> {
         self.utp.clone()
     }
@@ -705,10 +709,6 @@ impl Session {
 
     pub fn dht_node_id_compliant(&self) -> Option<bool> {
         self.dht.lock().as_ref()?.node_id_compliant()
-    }
-
-    pub fn external_addresses(&self) -> super::external_ip::ExternalAddresses {
-        super::external_ip::ExternalIp::shared().addresses()
     }
 
     pub fn upnp_status(&self) -> UpnpStatus {
@@ -774,17 +774,6 @@ impl Session {
         let info = meta.info.clone();
         if let Some((id, t)) = self.existing_live_torrent(meta.info_hash).await? {
             return Ok(AddTorrentResponse::AlreadyManaged(id, t));
-        }
-        {
-            let inner = self.inner.lock();
-            if let Some(&id) = inner.by_hash.get(&meta.info_hash) {
-                if inner.torrents.contains_key(&id) {
-                    if let Some(t) = inner.torrents.get(&id).cloned() {
-                        return Ok(AddTorrentResponse::AlreadyManaged(id, t));
-                    }
-                }
-                return Err("torrent for this info-hash is already being added".to_string());
-            }
         }
 
         let root_dir = opts

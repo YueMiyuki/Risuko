@@ -14,10 +14,6 @@
 		cursor: pointer;
 		user-select: none;
 	}
-	.ui-switch__text {
-		color: inherit;
-		font-size: 13px;
-	}
 	.ui-switch.is-disabled {
 		opacity: 0.55;
 		cursor: not-allowed;
@@ -73,43 +69,29 @@
 		display: inline-flex;
 		align-items: center;
 	}
-	.ui-row {
-		display: flex;
-		flex-wrap: wrap;
-	}
-	.ui-col {
-		min-width: 0;
-	}
-	.ui-col--4 {
-		width: 16.66667%;
-		flex: 0 0 16.66667%;
-	}
-	.ui-col--5 {
-		width: 20.83333%;
-		flex: 0 0 20.83333%;
-	}
-	.ui-col--6 {
-		width: 25%;
-		flex: 0 0 25%;
-	}
-	.ui-col--8 {
-		width: 33.33333%;
-		flex: 0 0 33.33333%;
-	}
-	.ui-col--16 {
-		width: 66.66667%;
-		flex: 0 0 66.66667%;
-	}
-	.ui-col--18 {
-		width: 75%;
-		flex: 0 0 75%;
-	}
-	.ui-col--20 {
-		width: 83.33333%;
-		flex: 0 0 83.33333%;
-	}
-	.ui-col--24 {
-		width: 100%;
-		flex: 0 0 100%;
-	}
+}
+
+.ui-progress[class*="ui-progress--"] {
+	background: color-mix(
+		in srgb,
+		var(--ui-progress-color, var(--primary)) 20%,
+		transparent
+	);
+}
+.ui-progress[class*="ui-progress--"] [data-slot="progress-indicator"] {
+	background: var(--ui-progress-color, var(--primary));
+}
+.ui-progress--waiting,
+.ui-progress--paused,
+.ui-progress--removed {
+	--ui-progress-color: var(--text-3);
+}
+.ui-progress--error {
+	--ui-progress-color: var(--danger);
+}
+.ui-progress--complete {
+	--ui-progress-color: var(--success);
+}
+.ui-progress--seeding {
+	--ui-progress-color: #a78bfa;
 }

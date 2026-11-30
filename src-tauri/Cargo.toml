@@ -37,7 +37,6 @@ tauri-plugin-clipboard-manager = "2.3.2"
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-notification = "2"
-tauri-plugin-process = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-barcode-scanner = "2.4.5"
 
@@ -65,7 +64,6 @@ ignored = [
 	"tauri-plugin-autostart",
 	"tauri-plugin-single-instance",
 	"tauri-plugin-notification",
-	"tauri-plugin-process",
 	"tauri-plugin-updater",
 	"tauri-plugin-barcode-scanner",
 	"risuko-webview-upgrade",
@@ -110,7 +108,6 @@ tauri-plugin-single-instance = { workspace = true }
 tauri-plugin-notification = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
-tauri-plugin-process = { workspace = true }
 tauri-plugin-updater = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["socks"] }
 

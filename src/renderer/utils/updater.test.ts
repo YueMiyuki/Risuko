@@ -23,7 +23,6 @@ type UpdateTestState = {
 	confirmCalls: unknown[];
 	toastEvents: ToastEvent[];
 	warningEvents: unknown[][];
-	relaunchCalls: number;
 	store: {
 		config: Record<string, unknown>;
 		saveCalls: Array<Record<string, unknown>>;
@@ -55,7 +54,6 @@ function createState(): UpdateTestState {
 		confirmCalls: [],
 		toastEvents: [],
 		warningEvents: [],
-		relaunchCalls: 0,
 		store: {
 			config: {
 				autoCheckUpdate: false,
@@ -93,11 +91,6 @@ const mockModules: Record<string, string> = {
 			return typeof result === "function" ? result(options) : result;
 		}
 	`,
-	"virtual:risuko-updater-process": `
-		export async function relaunch() {
-			globalThis.__RISUKO_UPDATER_TEST__.relaunchCalls += 1;
-		}
-	`,
 	"virtual:risuko-updater-locale": `
 		export function getLocaleManager() {
 			return { getI18n: () => ({ t: (key) => key }) };
@@ -112,7 +105,6 @@ const mockModules: Record<string, string> = {
 	`,
 	"virtual:risuko-updater-platform": `
 		export default {
-			renderer: () => true,
 			macOS: () => globalThis.__RISUKO_UPDATER_TEST__.platform === "macos",
 			windows: () => globalThis.__RISUKO_UPDATER_TEST__.platform === "windows",
 			linux: () => globalThis.__RISUKO_UPDATER_TEST__.platform === "linux",
@@ -207,10 +199,6 @@ before(async () => {
 				{
 					find: "@tauri-apps/plugin-updater",
 					replacement: "virtual:risuko-updater-plugin",
-				},
-				{
-					find: "@tauri-apps/plugin-process",
-					replacement: "virtual:risuko-updater-process",
 				},
 				{
 					find: "@/components/Locale",
@@ -455,7 +443,6 @@ test("relaunches through the native command so the engine stops first", async ()
 
 	await updater.checkForUpdates("manual");
 	assert.ok(state.invokeCalls.some(([command]) => command === "relaunch_app"));
-	assert.equal(state.relaunchCalls, 0);
 	assert.ok(
 		state.toastEvents.some(
 			(event) => event.args[0] === "app.update-relaunching",

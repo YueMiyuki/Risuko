@@ -1,8 +1,7 @@
 import { systemKeys, userKeys } from "@shared/configKeys";
 import {
-	APP_THEME,
 	ENGINE_RPC_HOST,
-	SUPPORT_RTL_LOCALES,
+	RTL_LOCALES,
 	TASK_STATUS,
 	TEMP_DOWNLOAD_SUFFIX,
 } from "@shared/constants";
@@ -20,7 +19,7 @@ import {
 import { toKebabCasePreserveNumbers } from "./configKeyCase";
 import { buildMagnetLink } from "./magnetLink";
 
-export { bytesToSize } from "./format";
+export { bytesToSize, ltrValue } from "./format";
 export { isMirrorUrl, parseMirrorList } from "./mirrorLinks";
 export { formatUsenetRepairFailure } from "./usenet";
 
@@ -246,7 +245,6 @@ const isAdcUri = (uri: string) =>
 	hasUriScheme(uri, ["adc", "adcs", "dchub", "nmdc"]);
 const isGnutellaUri = (uri: string) => hasUriScheme(uri, ["gnutella", "gnet"]);
 const isG2Uri = (uri: string) => hasUriScheme(uri, ["g2"]);
-const isGiftUri = (uri: string) => hasUriScheme(uri, ["gift"]);
 const isMagnetUri = (uri: string) => hasUriScheme(uri, ["magnet"]);
 const isEd2kUri = (uri: string) => hasUriScheme(uri, ["ed2k"]);
 const isThunderUri = (uri: string) =>
@@ -366,9 +364,6 @@ export const detectUriProtocol = (uri: string): string | null => {
 	}
 	if (isG2Uri(trimmed)) {
 		return "Gnutella2 (G2)";
-	}
-	if (isGiftUri(trimmed)) {
-		return "giFT";
 	}
 	if (isThunderUri(trimmed)) {
 		return "Thunder";
@@ -548,8 +543,8 @@ const isSftpLink = (uri: string): boolean => {
 	return uri.trim().toLowerCase().startsWith("sftp://");
 };
 
-export const getLangDirection = (locale = "en-US") => {
-	return SUPPORT_RTL_LOCALES.includes(locale) ? "rtl" : "ltr";
+export const getLangDirection = (locale = "en-US"): "ltr" | "rtl" => {
+	return RTL_LOCALES.includes(locale) ? "rtl" : "ltr";
 };
 
 export const listTorrentFiles = (files) => {
@@ -675,10 +670,6 @@ export const removeArrayItem = (arr = [], item) => {
 
 	const result = [...arr.slice(0, idx), ...arr.slice(idx + 1)];
 	return result;
-};
-
-export const getInverseTheme = (theme) => {
-	return theme === APP_THEME.LIGHT ? APP_THEME.DARK : APP_THEME.LIGHT;
 };
 
 export const changedConfig = { basic: {}, advanced: {} };

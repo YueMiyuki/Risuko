@@ -1,7 +1,7 @@
 <template>
   <div class="selective-torrent relative">
     <div class="torrent-info">
-      <ui-tooltip class="item torrent-name" effect="dark" :content="name" placement="top">
+      <ui-tooltip class="item torrent-name" :content="name">
         <span>{{ name }}</span>
       </ui-tooltip>
     </div>

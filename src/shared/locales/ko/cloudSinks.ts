@@ -21,7 +21,6 @@ export default {
 	username: "사용자 이름",
 	password: "비밀번호",
 	credentials: "인증",
-	advanced: "고급",
 	allowInsecure: "자체 서명 인증서 허용",
 	allowInsecureHint:
 		"TLS 인증서 검증을 건너뜁니다. 신뢰할 수 있는 사설 서버에만 사용하세요.",
@@ -51,7 +50,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "제어 채널에서 명시적 TLS(FTPS)를 협상합니다.",
 	postAction: "업로드 후",
-	postActionHint: "업로드가 끝난 뒤 로컬 파일을 어떻게 처리할지 선택합니다.",
 	postKeep: "로컬 파일 유지",
 	postTrash: "로컬 파일 삭제",
 	postMove: "폴더로 이동",
@@ -60,7 +58,6 @@ export default {
 	confirmRemoveTitle: "대상을 제거하시겠습니까?",
 	confirmRemove:
 		"이 대상과 이를 참조하는 모든 규칙이 제거됩니다. 진행 중인 업로드는 끝까지 계속됩니다.",
-	testing: "테스트 중…",
 	testOk: "연결 성공",
 	testFail: "연결 실패",
 	errLabelRequired: "이름을 입력해야 합니다.",
@@ -89,7 +86,6 @@ export default {
 	jobStatusCancelled: "취소됨",
 	cancel: "취소",
 	save: "저장",
-	close: "닫기",
 
 	rules: "라우팅 규칙",
 	rulesHint:
@@ -98,11 +94,7 @@ export default {
 	rulesNeedSink: "규칙을 만들기 전에 클라우드 대상을 하나 이상 추가하세요.",
 	addRule: "규칙 추가",
 	editRule: "규칙 편집",
-	clear: "지우기",
-	selected: "선택됨",
 	any: "모두",
-	ruleMatchSection: "일치 조건",
-	rulePreview: "미리 보기",
 	unnamedRule: "이름 없는 규칙",
 	removed: "“{{label}}” 제거됨",
 	deleteRule: "규칙 삭제",
@@ -114,22 +106,12 @@ export default {
 	ruleTarget: "전송할 대상",
 	ruleTargetPlaceholder: "대상 선택…",
 	ruleCategories: "카테고리",
-	ruleCategoriesHint: "Risuko가 이 카테고리로 분류한 파일과 일치합니다.",
 	selectCategories: "모든 카테고리",
 	ruleTaskKinds: "작업 유형",
-	ruleTaskKindsHint:
-		"특정 작업 유형으로 제한합니다. 비워 두면 모두 일치합니다.",
 	selectTaskKinds: "모든 작업 유형",
 	ruleExtensions: "확장자",
-	ruleExtensionsHint:
-		"쉼표 또는 공백으로 구분하고 앞에 점은 붙이지 않습니다. 예: mp4 mkv iso",
 	ruleSize: "파일 크기",
 	ruleAnySize: "제한 없음",
-	ruleMinSize: "최소 크기 (MB)",
-	ruleMaxSize: "최대 크기 (MB)",
-	ruleMaxSizePlaceholder: "제한 없음",
-	ruleSizeHint:
-		"두 경계값 모두 포함됩니다. 건너뛰려면 비우거나 0을 입력하세요.",
 	ruleConditionsHint:
 		"설정한 모든 조건이 일치해야 합니다. 비어 있는 항목은 무엇이든 일치합니다.",
 	ruleEnabled: "활성화됨",
@@ -139,7 +121,6 @@ export default {
 	confirmRemoveRule: "이 규칙이 삭제됩니다. 대상은 그대로 유지됩니다.",
 	errRuleSinkRequired: "전송할 대상을 선택하세요.",
 	errRuleSizeRange: "최소 크기는 최대 크기보다 작거나 같아야 합니다.",
-	credentialSyncFailed: "자격 증명 동기화 실패",
 	cat_music: "음악",
 	cat_video: "동영상",
 	cat_image: "이미지",

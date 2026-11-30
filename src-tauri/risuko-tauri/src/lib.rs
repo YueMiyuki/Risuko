@@ -48,9 +48,7 @@ fn with_desktop_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri:
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn with_updater_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    builder
-        .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+    builder.plugin(tauri_plugin_updater::Builder::new().build())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -115,6 +113,15 @@ fn build_daily_log_appender(
         .build(log_dir)
 }
 
+fn log_filter(level: &str) -> &str {
+    match level {
+        // offered until v1.3; tracing reads them as target names and then logs nothing
+        "verbose" => "debug",
+        "silly" => "trace",
+        other => other,
+    }
+}
+
 fn init_logging(
     log_dir: &std::path::Path,
     log_level: &str,
@@ -154,7 +161,8 @@ fn init_logging(
     };
     let (file_writer, guard) = tracing_appender::non_blocking(log_writer);
 
-    let filter = EnvFilter::try_new(log_level).unwrap_or_else(|_| EnvFilter::new("warn"));
+    let filter =
+        EnvFilter::try_new(log_filter(log_level)).unwrap_or_else(|_| EnvFilter::new("warn"));
 
     tracing_subscriber::registry()
         .with(filter)
@@ -276,6 +284,7 @@ pub fn run(context: tauri::Context) {
         app.manage(app_state);
         app.manage(commands::torrent_create_cmds::TorrentCreateState::default());
         sync_open_at_login_setting(app);
+        release_disabled_link_types(app);
 
         {
             let (share_tx, mut share_rx) =
@@ -328,6 +337,7 @@ pub fn run(context: tauri::Context) {
             .map_err(|_| "Configuration lock poisoned")?
             .config_dir()
             .to_path_buf();
+        commands::vault_cmds::retire_saved_credentials(app.handle().clone());
         tauri::async_runtime::block_on(risuko_engine::engine::set_usenet_credential_resolver(
             std::sync::Arc::new(
                 commands::usenet_cmds::VaultCredentialResolver::with_config_dir(vault, config_dir),
@@ -563,8 +573,6 @@ pub fn run(context: tauri::Context) {
         commands::upload_cmds::cancel_upload_job,
         commands::upload_cmds::clear_upload_history,
         commands::vault_cmds::vault_status,
-        commands::vault_cmds::vault_put_credential,
-        commands::vault_cmds::vault_remove_credential,
         commands::usenet_cmds::usenet_save_credentials,
         commands::usenet_cmds::usenet_remove_credentials,
         commands::usenet_cmds::usenet_has_credentials,
@@ -575,6 +583,8 @@ pub fn run(context: tauri::Context) {
         commands::torrent_create_cmds::create_torrent,
         commands::torrent_create_cmds::inspect_torrent_source,
         commands::torrent_create_cmds::cancel_create_torrent,
+        commands::protocol_cmds::default_protocol_clients,
+        commands::protocol_cmds::set_default_protocol_client,
     ])
     .build(context)
     .expect("error while building Risuko");
@@ -603,6 +613,21 @@ pub fn run(context: tauri::Context) {
         tauri::RunEvent::Exit => commands::event_cmds::cleanup_download_inhibit(),
         _ => {}
     });
+}
+
+fn release_disabled_link_types(app: &tauri::App) {
+    let disabled: Vec<String> = app
+        .state::<state::AppState>()
+        .config
+        .lock()
+        .ok()
+        .and_then(|cfg| {
+            cfg.get_user_config()
+                .get("default-client-off")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+        })
+        .unwrap_or_default();
+    commands::protocol_cmds::reapply_disabled(app.handle(), &disabled);
 }
 
 fn sync_open_at_login_setting(app: &tauri::App) {
@@ -653,6 +678,21 @@ fn sync_open_at_login_setting(app: &tauri::App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_log_level_names_map_to_levels_tracing_knows() {
+        assert_eq!(log_filter("verbose"), "debug");
+        assert_eq!(log_filter("silly"), "trace");
+        for level in ["error", "warn", "info", "debug", "info,risuko_bt=trace"] {
+            assert_eq!(log_filter(level), level);
+        }
+        for level in ["error", "warn", "info", "debug", "verbose", "silly"] {
+            assert!(
+                log_filter(level).parse::<tracing::Level>().is_ok(),
+                "{level}"
+            );
+        }
+    }
 
     #[test]
     fn daily_log_appender_uses_the_new_filename_format() {

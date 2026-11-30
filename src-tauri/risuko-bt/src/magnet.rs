@@ -131,14 +131,7 @@ pub async fn resolve_with_conn_budget(
     let deadline = Instant::now() + budget;
     let started = Instant::now();
 
-    #[derive(Clone, Copy)]
-    enum PeerSource {
-        Tracker,
-        Dht,
-        Manual,
-    }
-
-    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<(SocketAddr, PeerSource)>();
+    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<SocketAddr>();
     let tracker_peers: Arc<Mutex<HashSet<SocketAddr>>> = Arc::new(Mutex::new(HashSet::new()));
     let tracker_ids: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
 
@@ -178,7 +171,7 @@ pub async fn resolve_with_conn_budget(
                                 tracker_peers.lock().insert(p);
                             }
                         }
-                        let _ = tx.send((p, PeerSource::Tracker));
+                        let _ = tx.send(p);
                     }
                 }
                 Err(e) => tracing::debug!(
@@ -196,7 +189,7 @@ pub async fn resolve_with_conn_budget(
             let mut dht_rx = dht.get_peers_stream(info_hash, dht_budget, None);
             Some(tokio::spawn(async move {
                 while let Some(p) = dht_rx.recv().await {
-                    if tx.send((p, PeerSource::Dht)).is_err() {
+                    if tx.send(p).is_err() {
                         break;
                     }
                 }
@@ -208,7 +201,7 @@ pub async fn resolve_with_conn_budget(
         }
     };
     for p in extra_peers {
-        let _ = peer_tx.send((*p, PeerSource::Manual));
+        let _ = peer_tx.send(*p);
     }
     if !magnet.peers.is_empty() {
         let tx = peer_tx.clone();
@@ -225,7 +218,7 @@ pub async fn resolve_with_conn_budget(
                 if addr.ip().to_canonical().is_loopback() {
                     continue;
                 }
-                if tx.send((addr, PeerSource::Manual)).is_err() {
+                if tx.send(addr).is_err() {
                     break;
                 }
             }
@@ -245,7 +238,7 @@ pub async fn resolve_with_conn_budget(
     let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<SocketAddr>();
     let fan_discovered = discovered.clone();
     let fan_in = tokio::spawn(async move {
-        while let Some((addr, _source)) = peer_rx.recv().await {
+        while let Some(addr) = peer_rx.recv().await {
             if !is_dialable_peer_addr(addr) {
                 continue;
             }

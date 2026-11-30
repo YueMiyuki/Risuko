@@ -22,7 +22,7 @@
           </p>
           <div v-if="host" class="rounded-md border border-border/60 bg-muted/40 px-2.5 py-1.5 text-[11px]">
             <span class="text-muted-foreground">{{ $t('preferences.saved-cookies-host') }}:</span>
-            <span class="ml-1 font-mono">{{ host }}</span>
+            <span class="ms-1 font-mono">{{ host }}</span>
           </div>
 
           <div class="flex flex-col gap-1">
@@ -49,7 +49,7 @@
                   v-for="b in browsers"
                   :key="b.id"
                   type="button"
-                  class="rounded-md flex items-center justify-between gap-2 border border-border/60 px-2 py-1.5 text-left text-[11px] transition-colors hover:bg-muted disabled:opacity-50"
+                  class="rounded-md flex items-center justify-between gap-2 border border-border/60 px-2 py-1.5 text-start text-[11px] transition-colors hover:bg-muted disabled:opacity-50"
                   :class="{ 'border-primary/70 bg-primary/5': selectedBrowser === b.id }"
                   :disabled="!b.available || importing || retrying"
                   @click="selectBrowser(b)"
@@ -109,7 +109,7 @@
                   :disabled="capturingUa"
                   @click="handleCaptureUa"
                 >
-                  <Wand2 :size="11" class="mr-1" :class="{ 'animate-pulse': capturingUa }" />
+                  <Wand2 :size="11" class="me-1" :class="{ 'animate-pulse': capturingUa }" />
                   {{ capturingUa ? $t('task.task-cloudflare-ua-capturing') : $t('task.task-cloudflare-ua-detect') }}
                 </UiButton>
               </label>
@@ -129,7 +129,7 @@
                 {{ $t('task.task-cloudflare-show-cookies', { count: imported.cookies.length }) }}
               </summary>
               <div class="rounded-md mt-1 max-h-48 overflow-y-auto border border-border/60 bg-background">
-                <table class="w-full text-left font-mono text-[10px]">
+                <table class="w-full text-start font-mono text-[10px]">
                   <thead class="sticky top-0 bg-muted/60 text-muted-foreground">
                     <tr>
                       <th class="px-1.5 py-1">name</th>
@@ -178,7 +178,7 @@
           :disabled="!url || retrying || importing"
           @click="handleOpenInBrowser"
         >
-          <ExternalLink :size="12" class="mr-1" />
+          <ExternalLink :size="12" class="me-1" />
           {{ $t('task.task-cloudflare-open-browser') }}
         </UiButton>
         <UiButton
@@ -190,13 +190,13 @@
           <RefreshCw
             v-if="imported"
             :size="12"
-            class="mr-1"
+            class="me-1"
             :class="{ 'animate-spin': retrying }"
           />
           <Eye
             v-else
             :size="12"
-            class="mr-1"
+            class="me-1"
             :class="{ 'animate-pulse': importing }"
           />
           {{ imported

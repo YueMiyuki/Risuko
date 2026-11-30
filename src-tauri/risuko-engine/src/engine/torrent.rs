@@ -741,10 +741,8 @@ impl TorrentEngine {
             .ok()
             .map(|m| *m.info_hash().as_bytes());
         let trackers = Self::parse_trackers(options);
-        let enc = encryption_policy_from_str(
-            options.get("bt-encryption-policy").and_then(|v| v.as_str()),
-        );
         let session = self.get_session()?;
+        let enc = session.encryption_policy();
         let listen_port = session.listen_port();
         let conn_budget = session.conn_budget();
         let task_proxy_override = options
@@ -2321,6 +2319,32 @@ mod tests {
         assert_eq!(engine.get_session().unwrap().listen_port(), free);
         engine.shutdown().await;
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn forced_encryption_reaches_the_session_that_magnet_lookups_follow() {
+        let mut system = Map::new();
+        system.insert("bt-force-encryption".into(), json!(true));
+        let options = super::super::options::EngineOptions::from_config(&system, &Map::new());
+        let dir = tempfile::tempdir().unwrap();
+        let tuning = BtTuning {
+            enable_upnp: Some(false),
+            enable_lsd: Some(false),
+            ..BtTuning::from_options(
+                &options,
+                Arc::new(bt::limiter::RateLimiter::unlimited()),
+                Arc::new(bt::limiter::RateLimiter::unlimited()),
+                None,
+            )
+        };
+        let mut engine = TorrentEngine::new_with_tuning(dir.path(), tuning)
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.get_session().unwrap().encryption_policy(),
+            bt::EncryptionPolicy::RequireEncryption
+        );
+        engine.shutdown().await;
     }
 
     #[tokio::test]

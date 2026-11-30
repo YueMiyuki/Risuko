@@ -272,7 +272,7 @@ const inputClass =
         >{{ isPM ? 'PM' : 'AM' }}</button>
         <button
           type="button"
-          class="ml-auto h-8 rounded-md border border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent hover:text-accent-foreground"
+          class="ms-auto h-8 rounded-md border border-input px-2.5 text-xs font-medium transition-colors hover:bg-accent hover:text-accent-foreground"
           @click="toggleFormat"
         >{{ hour24 ? '24H' : '12H' }}</button>
       </div>

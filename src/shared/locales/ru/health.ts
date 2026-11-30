@@ -34,8 +34,6 @@ export default {
 		error: "Ошибка",
 		unknown: "Неизвестно",
 	},
-	"engine-not-running": "Движок не запущен",
-	overall: "Общее",
 	statuses: {
 		ok: "Норма",
 		warn: "Предупреждение",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "Перезапустить движок",
 		"open-log-dir": "Открыть папку журналов",
 	},
-	summary: "{{ok}} норма, {{warn}} предупреждений, {{fail}} ошибок",
 };

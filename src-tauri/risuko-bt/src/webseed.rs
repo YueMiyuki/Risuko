@@ -108,12 +108,6 @@ pub struct ByteRange {
     pub total: u64,
 }
 
-#[derive(Debug, Clone)]
-pub struct RangeResponse {
-    pub body: Bytes,
-    pub etag: Option<String>,
-}
-
 impl ByteRange {
     pub fn len(self) -> u64 {
         if self.is_empty() {
@@ -345,7 +339,7 @@ pub async fn fetch_range_response(
     requested: ByteRange,
     max_body: u64,
     throttle: &Throttle,
-) -> Result<RangeResponse, WebSeedError> {
+) -> Result<Bytes, WebSeedError> {
     let range_header = format!("bytes={}-{}", requested.start, requested.end);
     let response = client
         .get(url.clone())
@@ -359,11 +353,6 @@ pub async fn fetch_range_response(
     let content_range = response
         .headers()
         .get("content-range")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let etag = response
-        .headers()
-        .get("etag")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     if status != 206 {
@@ -385,7 +374,7 @@ pub async fn fetch_range_response(
         requested,
         max_body,
     )?;
-    Ok(RangeResponse { body, etag })
+    Ok(body)
 }
 
 pub fn is_retryable_status(status: u16) -> bool {

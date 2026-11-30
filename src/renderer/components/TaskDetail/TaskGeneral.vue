@@ -41,7 +41,7 @@
         <span class="general-card-label">{{ $t('task.task-dir') }}</span>
         <span class="general-card-value general-card-value--dir">
           <span class="dir-text">{{ path }}</span>
-          <show-in-folder v-if="isRenderer" :path="revealPath" />
+          <show-in-folder :path="revealPath" />
         </span>
       </div>
       <div class="general-card-row">
@@ -55,7 +55,7 @@
         <span class="general-card-value">
           {{ ed2kKadStatusLabel }}
           <template v-if="Number.isFinite(Number(task.ed2kKad.discoveredSources))">
-            <span class="ml-2 text-muted-foreground">
+            <span class="ms-2 text-muted-foreground">
               {{
                 $t('task.ed2k-kad-sources', {
                   count: Number(task.ed2kKad.discoveredSources),
@@ -64,7 +64,7 @@
             </span>
           </template>
           <template v-if="Number.isFinite(Number(task.ed2kKad.queriedNodes))">
-            <span class="ml-2 text-muted-foreground">
+            <span class="ms-2 text-muted-foreground">
               {{
                 $t('task.ed2k-kad-nodes', {
                   count: Number(task.ed2kKad.queriedNodes),
@@ -93,7 +93,7 @@
             v-if="errorCodeReferenceUrl"
             variant="outline"
             size="sm"
-            class="ml-2 shrink-0"
+            class="ms-2 shrink-0"
             :title="$t('task.open-error-code-reference')"
             :aria-label="$t('task.open-error-code-reference')"
             @click="openErrorCodeReference"
@@ -204,7 +204,6 @@ export default {
 		};
 	},
 	computed: {
-		isRenderer: () => is.renderer(),
 		systemTheme() {
 			return useAppStore().systemTheme;
 		},

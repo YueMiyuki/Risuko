@@ -1,18 +1,21 @@
 <template>
   <div id="app">
-    <router-view />
-    <engine-client :secret="rpcSecret" />
-    <ipc-bridge v-if="isRenderer" />
-    <dynamic-tray v-if="enableDynamicTray" :show-speed="traySpeedometer" />
-    <cloudflare-dialog />
-    <legal-gate v-if="isRenderer" />
-    <Teleport to="body">
-      <Toaster
-        position="top-center"
-        :theme="themeClass === 'dark' ? 'dark' : 'light'"
-        rich-colors
-      />
-    </Teleport>
+    <ConfigProvider :dir="direction">
+      <router-view />
+      <engine-client />
+      <ipc-bridge />
+      <dynamic-tray v-if="enableDynamicTray" :show-speed="traySpeedometer" />
+      <cloudflare-dialog />
+      <legal-gate />
+      <Teleport to="body">
+        <Toaster
+          position="top-center"
+          :theme="themeClass === 'dark' ? 'dark' : 'light'"
+          :dir="direction"
+          rich-colors
+        />
+      </Teleport>
+    </ConfigProvider>
   </div>
 </template>
 
@@ -28,6 +31,7 @@ import {
 } from "@shared/types/config";
 import { parseBooleanConfig } from "@shared/utils";
 import { invoke } from "@tauri-apps/api/core";
+import { ConfigProvider } from "reka-ui";
 import LegalGate from "@/components/Legal/LegalGate.vue";
 import { getLocaleManager } from "@/components/Locale";
 import DynamicTray from "@/components/Native/DynamicTray.vue";
@@ -48,11 +52,11 @@ export default {
 		[Ipc.name]: Ipc,
 		[CloudflareDialog.name as string]: CloudflareDialog,
 		Toaster,
+		ConfigProvider,
 	},
 	computed: {
 		isMac: () => is.macOS(),
 		isAndroid: () => is.android(),
-		isRenderer: () => is.renderer(),
 		systemTheme() {
 			return useAppStore().systemTheme;
 		},
@@ -63,9 +67,6 @@ export default {
 			return (
 				Number(usePreferenceStore().config.runMode) || APP_RUN_MODE.STANDARD
 			);
-		},
-		rpcSecret() {
-			return usePreferenceStore().config.rpcSecret;
 		},
 		theme() {
 			return usePreferenceStore().theme;
@@ -80,12 +81,6 @@ export default {
 			const effectiveTheme =
 				this.theme === APP_THEME.AUTO ? this.systemTheme : this.theme;
 			return effectiveTheme === APP_THEME.DARK ? "dark" : "";
-		},
-		i18nClass() {
-			return `i18n-${getLanguage(this.locale)}`;
-		},
-		directionClass() {
-			return `dir-${this.direction}`;
 		},
 		fontFamilyClass() {
 			if (this.isAndroid) {
@@ -107,29 +102,24 @@ export default {
 			return `font-size-${size}`;
 		},
 		enableDynamicTray() {
-			return (
-				this.isMac &&
-				this.isRenderer &&
-				!this.isAndroid &&
-				this.runMode !== APP_RUN_MODE.HIDE_TRAY
-			);
+			return this.isMac && this.runMode !== APP_RUN_MODE.HIDE_TRAY;
 		},
 		platformClass() {
-			return this.isAndroid
-				? "platform-android mobile-phone"
-				: "platform-desktop";
+			return this.isAndroid ? "platform-android" : "";
 		},
 		rootClassName() {
-			return `${this.themeClass} ${this.i18nClass} ${this.directionClass} ${this.platformClass} ${this.fontFamilyClass} ${this.fontSizeClass}`;
+			return `${this.themeClass} ${this.platformClass} ${this.fontFamilyClass} ${this.fontSizeClass}`;
 		},
 	},
 	methods: {
 		updateRootClassName() {
 			document.documentElement.className = this.rootClassName;
+			document.documentElement.dir = this.direction;
+			document.documentElement.lang = getLanguage(this.locale);
 			this.syncAndroidSystemBars();
 		},
 		syncAndroidSystemBars() {
-			if (!this.isRenderer || !this.isAndroid) {
+			if (!this.isAndroid) {
 				return;
 			}
 			invoke("set_android_system_bars", {
@@ -152,6 +142,9 @@ export default {
 			}, 0);
 		},
 		rootClassName() {
+			this.updateRootClassName();
+		},
+		direction() {
 			this.updateRootClassName();
 		},
 	},

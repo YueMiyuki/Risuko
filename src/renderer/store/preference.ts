@@ -1,7 +1,6 @@
 import {
 	AUTO_SYNC_TRACKER_INTERVAL,
 	MAX_NUM_OF_DIRECTORIES,
-	MAX_NUM_OF_SAVED_CREDENTIALS,
 } from "@shared/constants";
 import { getLanguage } from "@shared/locales";
 import { getCategoriesForKey } from "@shared/syncCategories";
@@ -10,10 +9,6 @@ import {
 	normalizeProxyConfig,
 	redactProxySettings,
 } from "@shared/types/config";
-import {
-	CREDENTIAL_SECRET_FIELDS,
-	type SavedCredential,
-} from "@shared/types/credential";
 import {
 	changeKeysToCamelCase,
 	changeKeysToKebabCase,
@@ -42,12 +37,6 @@ import api from "@/api";
 import { useSyncStore } from "@/store/sync";
 import { useTaskStore } from "@/store/task";
 
-const LEGACY_LOCAL_KEYS = {
-	engineMode: "risuko.engine-mode",
-	taskListStyle: "risuko.task-list-style",
-	sidebarCollapsed: "risuko.sidebar-collapsed",
-};
-
 export const usePreferenceStore = defineStore("preference", {
 	state: () => ({
 		vaultEnabled: false,
@@ -70,7 +59,6 @@ export const usePreferenceStore = defineStore("preference", {
 			try {
 				const config = await api.fetchPreference();
 				this.updatePreference(config);
-				this.migrateLocalUiPreferences();
 				await this.fetchVaultStatus();
 				return config;
 			} catch (err: unknown) {
@@ -218,13 +206,6 @@ export const usePreferenceStore = defineStore("preference", {
 				favoriteDirectories: favorite,
 			});
 		},
-		getSavedCredentials(): SavedCredential[] {
-			const { savedCredentials = [] } = this.config;
-			return [...savedCredentials].sort(
-				(a: SavedCredential, b: SavedCredential) =>
-					(b.lastUsedAt || 0) - (a.lastUsedAt || 0),
-			);
-		},
 		async fetchVaultStatus() {
 			try {
 				const { enabled } = await api.vaultStatus();
@@ -233,99 +214,6 @@ export const usePreferenceStore = defineStore("preference", {
 				logger.warn("[Risuko] vaultStatus failed:", (err as Error).message);
 				this.vaultEnabled = false;
 			}
-		},
-		_splitCredentialSecrets(credential: SavedCredential): {
-			meta: SavedCredential;
-			secrets: Record<string, string>;
-		} {
-			const meta: SavedCredential = { ...credential };
-			const secrets: Record<string, string> = {};
-			for (const key of CREDENTIAL_SECRET_FIELDS) {
-				const val = meta[key];
-				if (typeof val === "string" && val.length > 0) {
-					secrets[key] = val;
-				}
-				meta[key] = undefined;
-			}
-			return { meta, secrets };
-		},
-		async saveCredential(credential: SavedCredential) {
-			const { savedCredentials = [] } = this.config;
-			let toStore: SavedCredential = credential;
-
-			if (this.vaultEnabled) {
-				const persisted = savedCredentials.find(
-					(c: SavedCredential) => c.id === credential.id,
-				);
-				const wasVaulted = !!persisted?.vaulted;
-				const { meta, secrets } = this._splitCredentialSecrets(credential);
-				const explicitClear = !!meta.clearVault;
-				delete meta.clearVault;
-				try {
-					if (Object.keys(secrets).length > 0) {
-						await api.vaultPutCredential(credential.id, secrets);
-						meta.vaulted = true;
-					} else if (explicitClear) {
-						await api.vaultRemoveCredential(credential.id);
-						meta.vaulted = false;
-					} else {
-						meta.vaulted = wasVaulted;
-					}
-					toStore = meta;
-				} catch (err) {
-					logger.warn(
-						"[Risuko] vaultPutCredential failed, falling back to inline:",
-						(err as Error).message,
-					);
-					try {
-						await api.vaultRemoveCredential(credential.id);
-					} catch {}
-					toStore = { ...credential, vaulted: false };
-					delete (toStore as SavedCredential).clearVault;
-				}
-			} else if (credential.clearVault) {
-				toStore = { ...credential };
-				delete (toStore as SavedCredential).clearVault;
-			}
-
-			const idx = savedCredentials.findIndex(
-				(c: SavedCredential) => c.id === toStore.id,
-			);
-			let updated: SavedCredential[];
-			if (idx >= 0) {
-				updated = [...savedCredentials];
-				updated[idx] = toStore;
-			} else {
-				updated = [toStore, ...savedCredentials];
-				if (updated.length > MAX_NUM_OF_SAVED_CREDENTIALS) {
-					updated = updated.slice(0, MAX_NUM_OF_SAVED_CREDENTIALS);
-				}
-			}
-			await this.save({ savedCredentials: updated });
-		},
-		async removeCredential(id: string) {
-			const { savedCredentials = [] } = this.config;
-			const target = savedCredentials.find((c: SavedCredential) => c.id === id);
-			if (target?.vaulted) {
-				try {
-					await api.vaultRemoveCredential(id);
-				} catch (err) {
-					logger.warn(
-						"[Risuko] vaultRemoveCredential failed:",
-						(err as Error).message,
-					);
-				}
-			}
-			const updated = savedCredentials.filter(
-				(c: SavedCredential) => c.id !== id,
-			);
-			await this.save({ savedCredentials: updated });
-		},
-		updateAppTheme(theme: string) {
-			this.updatePreference({ theme });
-		},
-		updateAppLocale(locale: string) {
-			this.updatePreference({ locale: locale || "auto" });
 		},
 		updatePreference(config: Partial<AppConfig>) {
 			this.config = {
@@ -406,37 +294,6 @@ export const usePreferenceStore = defineStore("preference", {
 		},
 		setSidebarCollapsed(collapsed: boolean) {
 			this.save({ sidebarCollapsed: !!collapsed }).catch(() => undefined);
-		},
-		migrateLocalUiPreferences() {
-			const patch: Partial<AppConfig> = {};
-			if (this.config.engineMode === undefined) {
-				const legacy = localStorage.getItem(LEGACY_LOCAL_KEYS.engineMode);
-				if (legacy === "LIMIT" || legacy === "MAX") {
-					patch.engineMode = legacy;
-				}
-			}
-			if (this.config.taskListStyle === undefined) {
-				const legacy = localStorage.getItem(LEGACY_LOCAL_KEYS.taskListStyle);
-				if (legacy === "card" || legacy === "compact") {
-					patch.taskListStyle = legacy;
-				}
-			}
-			if (this.config.sidebarCollapsed === undefined) {
-				const legacy = localStorage.getItem(LEGACY_LOCAL_KEYS.sidebarCollapsed);
-				if (legacy === "true") {
-					patch.sidebarCollapsed = true;
-				}
-			}
-			if (Object.keys(patch).length === 0) {
-				return;
-			}
-			this.save(patch, { skipSync: true })
-				.then(() => {
-					for (const key of Object.values(LEGACY_LOCAL_KEYS)) {
-						localStorage.removeItem(key);
-					}
-				})
-				.catch(() => undefined);
 		},
 	},
 });

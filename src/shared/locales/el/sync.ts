@@ -1,5 +1,4 @@
 export default {
-	sync: "Συγχρονισμός",
 	"cloud-sync": "Συγχρονισμός στο cloud",
 	"cloud-sync-description":
 		"Συγχρονίστε τις προτιμήσεις σας μεταξύ συσκευών μέσω αποθήκευσης στο cloud.",
@@ -23,8 +22,6 @@ export default {
 		"Αποστολή των τοπικών ρυθμίσεων στο cloud ή λήψη τους από το cloud σε αυτή τη συσκευή.",
 	"cloud-sync-push": "Αποστολή στο cloud",
 	"cloud-sync-pull": "Λήψη από το cloud",
-	"cloud-sync-sync-now": "Συγχρονισμός τώρα",
-	"cloud-sync-restore": "Επαναφορά από το cloud",
 	"cloud-sync-syncing": "Συγχρονισμός...",
 	"cloud-sync-success": "Οι ρυθμίσεις συγχρονίστηκαν επιτυχώς",
 	"cloud-sync-restore-success": "Οι ρυθμίσεις επαναφέρθηκαν από το cloud",
@@ -51,7 +48,6 @@ export default {
 	"category-system": "Σύστημα",
 	"category-engine": "Εξωτερική μηχανή",
 	"category-dns": "DNS",
-	"category-protocols": "Πρωτόκολλα",
 	"category-logs": "Αρχεία καταγραφής",
 	"category-credentials": "Διαπιστευτήρια",
 	"category-bittorrent": "BitTorrent",
@@ -75,12 +71,10 @@ export default {
 	"login-github": "Συνέχεια με GitHub",
 	"login-invalid-email": "Εισαγάγετε μια έγκυρη διεύθυνση email",
 	"login-invalid-code": "Εισαγάγετε έναν έγκυρο 6ψήφιο κωδικό",
-	"login-fail": "Η σύνδεση απέτυχε",
 	"login-otp-fail": "Η αποστολή του κωδικού επαλήθευσης απέτυχε",
 	"login-verify-fail": "Ο κωδικός επαλήθευσης δεν είναι έγκυρος ή έχει λήξει",
 	"login-verify-success": "Η σύνδεση ολοκληρώθηκε επιτυχώς",
 	"login-logged-in-as": "Συνδεδεμένος ως",
-	"login-token-invalid": "Η συνεδρία έληξε, συνδεθείτε ξανά",
 	"login-no-methods":
 		"Δεν υπάρχουν διαθέσιμοι τρόποι σύνδεσης σε αυτόν τον διακομιστή",
 	"login-required":

@@ -4,17 +4,9 @@ import {
 	SELECTED_ALL_FILES,
 } from "@shared/constants";
 import type { AppConfig } from "@shared/types/config";
-import { splitTaskLinksWithRenames } from "@shared/utils";
-import {
-	buildDefaultOptionsFromCurl,
-	buildHeadersFromCurl,
-	buildUrisFromCurl,
-} from "@shared/utils/curl";
 import logger from "@shared/utils/logger";
-import { buildOuts } from "@shared/utils/rename";
 import { invoke } from "@tauri-apps/api/core";
 import { isEmpty } from "lodash";
-import { decodeThunderLink } from "@/utils/thunder";
 
 interface TaskFormState {
 	app: { addTaskUrl: string; addTaskOptions: Record<string, unknown> };
@@ -251,50 +243,5 @@ export const buildOption = (type: string, form: TaskForm) => {
 		result["risuko-start-at"] = form.startAt;
 	}
 
-	return result;
-};
-
-export const buildUriPayload = async (form: TaskForm) => {
-	const { uris: rawUris, out } = form;
-	if (isEmpty(rawUris)) {
-		throw new Error("task.new-task-uris-required");
-	}
-
-	const parsedLines = await Promise.all(
-		splitTaskLinksWithRenames(rawUris).map(async ({ uri, rename }) => ({
-			uri: await decodeThunderLink(uri),
-			rename,
-		})),
-	);
-	let uriList = parsedLines.map((p) => p.uri);
-	const curlHeaders = buildHeadersFromCurl(uriList);
-	uriList = buildUrisFromCurl(uriList);
-	const formOuts = buildOuts(uriList, out);
-	const outs = uriList.map(
-		(_, i) => parsedLines[i]?.rename || formOuts[i] || "",
-	);
-
-	const resolvedForm: TaskForm = buildDefaultOptionsFromCurl(form, curlHeaders);
-
-	const options = buildOption(ADD_TASK_TYPE.URI, resolvedForm);
-	const result = {
-		uris: uriList,
-		outs,
-		options,
-	};
-	return result;
-};
-
-export const buildTorrentPayload = (form: TaskForm) => {
-	const { torrentPath } = form;
-	if (isEmpty(torrentPath)) {
-		throw new Error("task.new-task-torrent-required");
-	}
-
-	const options = buildOption(ADD_TASK_TYPE.TORRENT, form);
-	const result = {
-		torrentPath,
-		options,
-	};
 	return result;
 };

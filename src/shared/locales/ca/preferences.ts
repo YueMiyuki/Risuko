@@ -3,16 +3,11 @@ export default {
 	advanced: "Avançat",
 	cloudSinks: "Destinacions al núvol",
 	usenet: "Usenet",
-	search: "Cerca",
 	"search-placeholder": "Cerca a totes les preferències",
 	"search-all-tabs": "Totes les preferències",
 	"search-results": "{{count}} preferències coincidents",
 	"search-no-results": "No s'ha trobat cap preferència coincident",
 	"search-clear": "Esborra la cerca",
-	"search-go-to-tab": "Obre la preferència",
-	"search-more-results": "Refina la cerca per veure més resultats",
-	"usenet-tips":
-		"Gestiona els proveïdors NNTP i els valors per defecte de la neteja segura d'arxius.",
 	"usenet-profiles": "Perfils de proveïdor",
 	"usenet-profiles-tips":
 		"Configura la prioritat, la seguretat, l'autenticació i els límits de connexió dels proveïdors.",
@@ -91,9 +86,6 @@ export default {
 	"usenet-cleanup-par2": "Elimina els fitxers PAR2",
 	"usenet-cleanup-par2-tips":
 		"Elimina els fitxers de paritat, però conserva els volums d'arxiu descarregats.",
-	"usenet-cleanup-all": "Elimina els PAR2 i els volums d'arxiu",
-	"usenet-cleanup-all-tips":
-		"Elimina els fitxers de paritat i els volums d'arxiu un cop l'extracció ha estat correcta.",
 	"usenet-archive-safety": "Seguretat dels arxius",
 	"usenet-limits-defaults":
 		"Els límits aplicats a tota la tasca protegeixen l'emmagatzematge i el processament durant la verificació i l'extracció.",
@@ -102,7 +94,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} entrades · {{total}} d'expansió total · {{perEntry}} per entrada",
 	"usenet-limits-secondary-summary":
-		"relació {{ratio}}:1 · {{depth}} nivells d'imbricació · {{reserve}} d'espai lliure reservat · {{hours}} hores actives",
+		"relació {{ratio}}:1 · {{reserve}} d'espai lliure reservat · {{hours}} hores actives",
 	"usenet-customize-limits": "Personalitza els límits",
 	"usenet-hide-limits": "Amaga els límits",
 	"usenet-limits-adjusted": "S'han ajustat els límits sincronitzats",
@@ -111,12 +103,10 @@ export default {
 	"usenet-max-entries": "Entrades màximes",
 	"usenet-max-expanded": "Mida total expandida",
 	"usenet-max-entry": "Mida d'una sola entrada",
-	"usenet-max-depth": "Profunditat d'imbricació",
 	"usenet-max-ratio": "Relació de compressió",
 	"usenet-free-space-reserve": "Reserva d'espai lliure",
 	"usenet-max-active-time": "Temps de processament actiu",
 	"usenet-unit-entries": "entrades",
-	"usenet-unit-levels": "nivells",
 	"usenet-unit-hours": "hores",
 	"usenet-limits-hard-cap":
 		"Els valors no poden superar quatre vegades els valors per defecte de la plataforma. Les excepcions per tasca es confirmen per separat.",
@@ -133,7 +123,6 @@ export default {
 	"remove-history-directory": "Treu el directori de l'historial",
 	startup: "Inici",
 	"open-at-login": "Obrir en iniciar sessió",
-	"keep-window-state": "Mantenir la mida i la posició de la finestra al sortir",
 	"auto-resume-all":
 		"Reprendre automàticament totes les tasques sense finalitzar",
 	"default-dir": "Ruta per defecte",
@@ -153,12 +142,9 @@ export default {
 	"file-category-document": "Document",
 	"file-category-compressed": "Comprimit",
 	"file-category-program": "Programa",
-	"mas-default-dir-tips":
-		"Degut a les restriccions de la botiga d'aplicacions, la ruta per defecte es recomana que sigui ~/Downloads",
 	"transfer-settings": "Transmission",
 	"transfer-speed-upload": "Límit de pujada",
 	"transfer-speed-download": "Límit de baixada",
-	"transfer-speed-unlimited": "Il·limitat",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Deseu l'enllaç magnet com a fitxer torrent",
 	"bt-create-subfolder":
@@ -168,8 +154,6 @@ export default {
 	"bt-upload-rate-limit": "Límit de pujada de BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Limita les pujades de BitTorrent a més del límit global de pujada. 0 vol dir que no hi ha cap límit separat.",
-	"bt-auto-download-content":
-		"Descarregueu automàticament el contingut de Magnet i Torrent",
 	"bt-force-encryption": "Forçar xifratge de BT",
 	"keep-seeding": "Seguiu sembrant fins aturar-lo manualment",
 	"seed-ratio": "Relació de llavors",
@@ -178,7 +162,6 @@ export default {
 	"task-manage": "Gestió de tasques",
 	"max-concurrent-downloads": "Tasques màximes actives",
 	"connections-per-task": "Connexions per tasca",
-	"max-connection-per-server": "Connexions màximes per servidor",
 	"auto-retry": "Reintenta automàticament les tasques fallides",
 	"auto-retry-strategy": "Mode d'interval de reintent",
 	"auto-retry-strategy-static": "Estàtic",
@@ -230,7 +213,6 @@ export default {
 	"use-remote-file-time": "Usa l'hora de modificació del fitxer remot en desar",
 	"use-remote-file-time-tips":
 		"Estableix l'hora de modificació del fitxer segons la marca de temps del servidor remot",
-	continue: "Continuar",
 	"task-completed-notify": "Notificar després que la descàrrega finalitzi",
 	"clipboard-watch":
 		"Vigila el porta-retalls per detectar enllaços de descàrrega",
@@ -252,11 +234,8 @@ export default {
 	"shutdown-countdown-title": "S'apagarà d'aquí a {{seconds}} s…",
 	"shutdown-countdown-cancel": "Cancel·la",
 	"shutdown-failed": "Ha fallat l'apagada. Comprova els permisos.",
-	"auto-purge-record":
-		"Purgar automàticament el registre de descàrregues en sortir",
 	"purge-record-on-start":
 		"Purga els registres de descàrrega en iniciar l'aplicació",
-	ui: "UI",
 	appearance: "Aparença",
 	"theme-auto": "Auto",
 	"theme-light": "Clar",
@@ -276,14 +255,11 @@ export default {
 	"font-size-large-short": "Gran",
 	"font-size-extra-large": "Molt gran",
 	"font-size-extra-large-short": "Molt gran",
-	"auto-hide-window": "Amaga automàticament les finestres",
 	"run-mode": "Executa com",
 	"run-mode-standard": "Aplicació estàndard",
 	"run-mode-tray": "Aplicació de la safata",
-	"run-mode-hide-tray": "Amagar l'aplicació de la safata",
 	"tray-speedometer":
 		"La safata de barres de menús mostra la velocitat en temps real",
-	"show-progress-bar": "Mostra la barra de progrés de la descàrrega",
 	language: "Idioma",
 	"change-language": "Canviar idioma",
 	"hide-app-menu": "Ocultar el menú (només Windows i Linux)",
@@ -401,11 +377,6 @@ export default {
 	"ftp-username": "Nom d'usuari FTP",
 	"ftp-password": "Contrasenya FTP",
 	"sftp-private-key": "Ruta de la clau privada SSH",
-	"sftp-private-key-content": "Contingut de la clau privada SSH",
-	"sftp-private-key-tips":
-		"Ruta del fitxer de clau privada PEM, p. ex. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips":
-		"Enganxa aquí el contingut de la clau privada PEM",
 	"sftp-key-passphrase": "Frase de pas de la clau",
 	"sftp-key-passphrase-tips": "Deixa-ho buit si la clau no té frase de pas",
 	"m3u8-output-format": "M3U8 / HLS",
@@ -422,7 +393,6 @@ export default {
 	"bt-port": "Port d'escolta BT",
 	"dht-port": "Port d'escolta DHT",
 	"ed2k-port": "Port d'escolta ed2k",
-	security: "Seguretat",
 	rpc: "RPC",
 	"rpc-host": "Adreça del servidor",
 	"rpc-host-local": "Només aquest dispositiu",
@@ -474,7 +444,6 @@ export default {
 	"saved-cookies-browser": "Navegador",
 	"saved-cookies-count": "Cookies",
 	"saved-cookies-imported": "Importat",
-	"saved-cookies-actions": "Accions",
 	"saved-cookies-clear": "Esborra-ho tot",
 	"saved-cookies-confirm-clear":
 		"Eliminar totes les credencials de domini desades? Les descàrregues futures en aquests llocs poden fallar fins que les tornis a importar.",
@@ -491,7 +460,6 @@ export default {
 		"Directori de registres personalitzat (deixa-ho en blanc per usar el per defecte)",
 	"log-dir-override-tips":
 		"Actualment els registres s'escriuen a {{path}}. Si estableixes un directori personalitzat (p. ex. dins de Descàrregues), seran visibles des de qualsevol gestor de fitxers. Els canvis tenen efecte després del proper reinici de l'aplicació.",
-	"download-session-path": "Ruta de descàrrega de la sessió",
 	"session-reset": "Restableix la sessió de descàrregues",
 	"session-reset-confirm":
 		"Estàs segur que vols restablir la sessió de descàrregues?",
@@ -506,16 +474,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc://, adcs://, dchub://, nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Integració del dimoni giFT",
-	"gift-enabled": "Activa la delegació a giFT",
-	"gift-host": "Amfitrió de giFT",
-	"gift-port": "Port de giFT",
-	"gift-not-detected":
-		"No s'ha detectat el dimoni giFT a l'amfitrió:port configurats.",
-	"browser-extensions": "Extensions",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Proporcionats per la comunitat, ",
-	"baidu-exporter-help": "Fes click aquí per veure l'ús",
 	"auto-update": "Actualitzar automàticament",
 	"auto-check-update": "Revisar actualitzacions automàticament",
 	"last-check-update-time": "Última revisió d'actualitzacions",
@@ -542,22 +500,9 @@ export default {
 	"not-saved-confirm":
 		"Les preferències modificades es perdran, esteu segur que marxareu?",
 	"saved-credentials": "Credencials desades",
-	"saved-credentials-description":
-		"Gestiona les credencials d'autenticació desades per a les descàrregues",
-	"no-saved-credentials": "No hi ha credencials desades",
-	"credential-host": "Amfitrió",
-	"credential-label": "Etiqueta",
-	"credential-protocol": "Protocol",
-	"credential-last-used": "Darrer ús",
-	"credential-delete": "Elimina la credencial",
-	"credential-delete-confirm":
-		"Estàs segur que vols eliminar aquesta credencial desada?",
 	"vault-enabled": "Secrets desats al clauer del sistema",
 	"vault-disabled":
 		"Clauer del sistema no disponible: els secrets es desen en text pla",
-	"credential-encrypted-badge": "Desat al clauer del sistema",
-	"credential-vault-unavailable":
-		"No es pot accedir al clauer del sistema; les credencials noves es desaran en text pla",
 	"speed-limit-enabled": "Activa els límits de velocitat",
 	"speed-limit-enabled-description":
 		"Aplica els límits següents. Si està desactivat, les descàrregues van a tota velocitat; els valors es conserven.",

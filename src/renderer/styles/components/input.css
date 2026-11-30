@@ -32,15 +32,32 @@
 		flex-shrink: 0;
 	}
 	.input-prepend {
-		border-right: none;
+		border-inline-end: none;
 		border-top-left-radius: calc(var(--radius) - 2px);
 		border-bottom-left-radius: calc(var(--radius) - 2px);
 	}
 	.input-append {
-		border-left: none;
+		border-inline-start: none;
 		border-top-right-radius: calc(var(--radius) - 2px);
 		border-bottom-right-radius: calc(var(--radius) - 2px);
 		cursor: pointer;
+	}
+	[dir="rtl"] .input-group > input,
+	[dir="rtl"] .input-group > :first-child {
+		border-top-left-radius: 0px !important;
+		border-bottom-left-radius: 0px !important;
+		border-top-right-radius: calc(var(--radius) - 2px) !important;
+		border-bottom-right-radius: calc(var(--radius) - 2px) !important;
+	}
+	[dir="rtl"] .input-group > :first-child input {
+		border-top-right-radius: calc(var(--radius) - 2px) !important;
+		border-bottom-right-radius: calc(var(--radius) - 2px) !important;
+	}
+	[dir="rtl"] .input-prepend {
+		border-radius: 0 calc(var(--radius) - 2px) calc(var(--radius) - 2px) 0;
+	}
+	[dir="rtl"] .input-append {
+		border-radius: calc(var(--radius) - 2px) 0 0 calc(var(--radius) - 2px);
 	}
 	.input-append-action {
 		display: inline-flex;
@@ -134,7 +151,7 @@
 		height: 100%;
 		border: none;
 		border-radius: 0;
-		padding-right: 10px;
+		padding-inline-end: 10px;
 	}
 	.number-input-wrap .input-number:focus {
 		border: none;
@@ -145,7 +162,7 @@
 		display: flex;
 		flex-direction: column;
 		width: 34px;
-		border-left: 1px solid var(--border);
+		border-inline-start: 1px solid var(--border);
 		border-radius: 0;
 	}
 	.number-btn {

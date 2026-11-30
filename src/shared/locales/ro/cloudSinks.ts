@@ -22,7 +22,6 @@ export default {
 	username: "Nume de utilizator",
 	password: "Parolă",
 	credentials: "Autentificare",
-	advanced: "Avansate",
 	allowInsecure: "Permite certificate autosemnate",
 	allowInsecureHint:
 		"Omite validarea certificatului TLS. Activați doar pentru servere private de încredere.",
@@ -52,8 +51,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Negociază TLS explicit (FTPS) pe canalul de control.",
 	postAction: "După încărcare",
-	postActionHint:
-		"Ce se întâmplă cu fișierul local după finalizarea încărcării.",
 	postKeep: "Păstrează fișierul local",
 	postTrash: "Șterge fișierul local",
 	postMove: "Mută în folder",
@@ -62,7 +59,6 @@ export default {
 	confirmRemoveTitle: "Eliminați destinația?",
 	confirmRemove:
 		"Această destinație și toate regulile care o folosesc vor fi eliminate. Încărcările active continuă până la final.",
-	testing: "Se testează…",
 	testOk: "Conexiune reușită",
 	testFail: "Conexiune eșuată",
 	errLabelRequired: "Eticheta este obligatorie.",
@@ -92,7 +88,6 @@ export default {
 	jobStatusCancelled: "Anulat",
 	cancel: "Anulează",
 	save: "Salvează",
-	close: "Închide",
 
 	rules: "Reguli de rutare",
 	rulesHint:
@@ -103,11 +98,7 @@ export default {
 		"Adăugați cel puțin o destinație cloud înainte de a crea reguli.",
 	addRule: "Adaugă regulă",
 	editRule: "Editează regula",
-	clear: "Șterge",
-	selected: "selectate",
 	any: "Oricare",
-	ruleMatchSection: "Se potrivește când",
-	rulePreview: "Previzualizare",
 	unnamedRule: "Regulă fără titlu",
 	removed: "S-a eliminat „{{label}}”",
 	deleteRule: "Șterge regula",
@@ -119,22 +110,12 @@ export default {
 	ruleTarget: "Trimite către destinația",
 	ruleTargetPlaceholder: "Alegeți o destinație…",
 	ruleCategories: "Categorii",
-	ruleCategoriesHint:
-		"Se potrivesc fișierele pe care Risuko le clasifică în aceste categorii.",
 	selectCategories: "Orice categorie",
 	ruleTaskKinds: "Tipuri de sarcini",
-	ruleTaskKindsHint:
-		"Restricționați la anumite tipuri de sarcini. Lăsați gol pentru a se potrivi cu orice tip.",
 	selectTaskKinds: "Orice tip de sarcină",
 	ruleExtensions: "Extensii",
-	ruleExtensionsHint:
-		"Separate prin virgulă sau spațiu, fără punct la început. Exemplu: mp4 mkv iso",
 	ruleSize: "Dimensiunea fișierului",
 	ruleAnySize: "oricare",
-	ruleMinSize: "Dimensiune min. (MB)",
-	ruleMaxSize: "Dimensiune max. (MB)",
-	ruleMaxSizePlaceholder: "fără limită",
-	ruleSizeHint: "Ambele limite sunt incluse. Lăsați gol sau 0 pentru a ignora.",
 	ruleConditionsHint:
 		"Toate condițiile setate trebuie să fie îndeplinite. Rândurile goale se potrivesc cu orice.",
 	ruleEnabled: "Activată",
@@ -146,7 +127,6 @@ export default {
 	errRuleSinkRequired: "Alegeți o destinație către care să se direcționeze.",
 	errRuleSizeRange:
 		"Dimensiunea minimă trebuie să fie mai mică sau egală cu cea maximă.",
-	credentialSyncFailed: "Sincronizarea credențialelor a eșuat",
 	cat_music: "Muzică",
 	cat_video: "Video",
 	cat_image: "Imagine",

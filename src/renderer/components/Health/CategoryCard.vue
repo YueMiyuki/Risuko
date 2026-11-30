@@ -155,7 +155,7 @@ export default {
 	text-overflow: ellipsis;
 }
 .health-cat-counts {
-	margin-left: auto;
+	margin-inline-start: auto;
 	display: flex;
 	flex-wrap: wrap;
 	align-items: center;

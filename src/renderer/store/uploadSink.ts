@@ -79,8 +79,22 @@ export const useUploadSinkStore = defineStore("uploadSink", {
 			}
 		},
 
-		async addSink(record: Parameters<typeof api.addUploadSink>[0]) {
-			const created = await api.addUploadSink(record);
+		async ensureSinks() {
+			if (this.sinks.length > 0 || this.loading) {
+				return;
+			}
+			try {
+				this.sinks = await api.listUploadSinks();
+			} catch (err) {
+				logger.warn("uploadSink: failed to list sinks", err);
+			}
+		},
+
+		async addSink(
+			record: Parameters<typeof api.addUploadSink>[0],
+			loginFrom?: string,
+		) {
+			const created = await api.addUploadSink(record, loginFrom);
 			this.sinks.push(created);
 			if (!this.defaultSinkId) {
 				try {

@@ -129,9 +129,6 @@
                     <SelectItem value="delete-par2">
                       {{ $t('preferences.usenet-cleanup-par2') }}
                     </SelectItem>
-                    <SelectItem value="delete-par2-and-archives" disabled>
-                      {{ $t('preferences.usenet-cleanup-all') }}
-                    </SelectItem>
                   </SelectContent>
                 </Select>
                 <p class="field-hint">{{ cleanupDescription }}</p>
@@ -219,20 +216,6 @@
                       @update:model-value="(value: number) => saveGiBLimit('maxEntryBytes', value)"
                     />
                     <span class="limit-unit">GiB</span>
-                  </div>
-                </label>
-
-                <label class="limit-field">
-                  <span class="limit-field-label">{{ $t('preferences.usenet-max-depth') }}</span>
-                  <div class="limit-control">
-                    <NumberInput
-                      :model-value="limits.maxNestingDepth"
-                      :min="1"
-                      :max="limitCeilings.maxNestingDepth"
-                      :step="1"
-                      @update:model-value="(value: number) => saveLimit('maxNestingDepth', value)"
-                    />
-                    <span class="limit-unit">{{ $t('preferences.usenet-unit-levels') }}</span>
                   </div>
                 </label>
 
@@ -475,6 +458,7 @@ import {
 	type UsenetProviderProfile,
 	type UsenetSecurityMode,
 } from "@shared/types/usenet";
+import { ltrValue } from "@shared/utils/format";
 import { defineComponent } from "vue";
 import { toast } from "vue-sonner";
 import api from "@/api";
@@ -604,7 +588,8 @@ export default defineComponent({
 		},
 		cleanupMode: {
 			get(): UsenetCleanupMode {
-				return this.preferenceStore.config.usenetCleanupMode || "keep-all";
+				const saved = `${this.preferenceStore.config.usenetCleanupMode ?? ""}`;
+				return saved.startsWith("delete-par2") ? "delete-par2" : "keep-all";
 			},
 			set(value: UsenetCleanupMode) {
 				this.preferenceStore
@@ -618,7 +603,6 @@ export default defineComponent({
 			const key: Record<UsenetCleanupMode, string> = {
 				"keep-all": "preferences.usenet-cleanup-keep-tips",
 				"delete-par2": "preferences.usenet-cleanup-par2-tips",
-				"delete-par2-and-archives": "preferences.usenet-cleanup-all-tips",
 			};
 			return this.$t(key[this.cleanupMode]) as string;
 		},
@@ -638,7 +622,6 @@ export default defineComponent({
 				maxEntries: this.platformDefaults.maxEntries * 4,
 				maxExpandedBytes: this.platformDefaults.maxExpandedBytes * 4,
 				maxEntryBytes: this.platformDefaults.maxEntryBytes * 4,
-				maxNestingDepth: this.platformDefaults.maxNestingDepth * 4,
 				maxCompressionRatio: this.platformDefaults.maxCompressionRatio * 4,
 				freeSpaceReserveBytes: this.platformDefaults.freeSpaceReserveBytes * 4,
 				maxActiveSeconds: this.platformDefaults.maxActiveSeconds * 4,
@@ -657,7 +640,6 @@ export default defineComponent({
 		limitsSecondarySummary(): string {
 			return this.$t("preferences.usenet-limits-secondary-summary", {
 				ratio: new Intl.NumberFormat().format(this.limits.maxCompressionRatio),
-				depth: this.limits.maxNestingDepth,
 				reserve: this.formatBinaryBytes(this.limits.freeSpaceReserveBytes),
 				hours: this.secondsToHours(this.limits.maxActiveSeconds),
 			}) as string;
@@ -998,10 +980,12 @@ export default defineComponent({
 			for (const [divisor, unit] of units) {
 				if (bytes >= divisor) {
 					const amount = bytes / divisor;
-					return `${Number.isInteger(amount) ? amount : amount.toFixed(1)} ${unit}`;
+					return ltrValue(
+						`${Number.isInteger(amount) ? amount : amount.toFixed(1)} ${unit}`,
+					);
 				}
 			}
-			return `${bytes} B`;
+			return ltrValue(`${bytes} B`);
 		},
 		secondsToHours(seconds: number): number {
 			return Math.round((seconds / 3600) * 100) / 100;
@@ -1057,7 +1041,7 @@ export default defineComponent({
 }
 
 .section-add-button {
-	margin-left: auto;
+	margin-inline-start: auto;
 	flex-shrink: 0;
 }
 
@@ -1175,9 +1159,9 @@ export default defineComponent({
 
 .provider-enable-control {
 	gap: 7px;
-	padding-right: 9px;
-	margin-right: 3px;
-	border-right: 1px solid var(--border);
+	padding-inline-end: 9px;
+	margin-inline-end: 3px;
+	border-inline-end: 1px solid var(--border);
 	color: var(--text-2);
 	font-size: 11px;
 }
@@ -1524,7 +1508,7 @@ export default defineComponent({
 	}
 
 	.provider-enable-control {
-		padding-right: 8px;
+		padding-inline-end: 8px;
 	}
 
 	.archive-summary-row,
@@ -1559,7 +1543,7 @@ export default defineComponent({
 
 	.section-add-button {
 		width: 100%;
-		margin-left: 40px;
+		margin-inline-start: 40px;
 	}
 
 	.provider-card-details {

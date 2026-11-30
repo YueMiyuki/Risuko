@@ -22,7 +22,6 @@ export default {
 	username: "Имя пользователя",
 	password: "Пароль",
 	credentials: "Аутентификация",
-	advanced: "Расширенные",
 	allowInsecure: "Разрешить самоподписанные сертификаты",
 	allowInsecureHint:
 		"Пропускать проверку TLS-сертификата. Включайте только для доверенных частных серверов.",
@@ -52,7 +51,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Согласовывать явный TLS (FTPS) на управляющем канале.",
 	postAction: "После отправки",
-	postActionHint: "Что делать с локальным файлом после завершения отправки.",
 	postKeep: "Оставить локальный файл",
 	postTrash: "Удалить локальный файл",
 	postMove: "Переместить в папку",
@@ -61,7 +59,6 @@ export default {
 	confirmRemoveTitle: "Удалить хранилище?",
 	confirmRemove:
 		"Это хранилище и все правила, которые на него ссылаются, будут удалены. Активные отправки будут доведены до конца.",
-	testing: "Проверка…",
 	testOk: "Подключение успешно",
 	testFail: "Не удалось подключиться",
 	errLabelRequired: "Укажите название.",
@@ -91,7 +88,6 @@ export default {
 	jobStatusCancelled: "Отменено",
 	cancel: "Отмена",
 	save: "Сохранить",
-	close: "Закрыть",
 
 	rules: "Правила маршрутизации",
 	rulesHint:
@@ -102,11 +98,7 @@ export default {
 		"Прежде чем создавать правила, добавьте хотя бы одно облачное хранилище.",
 	addRule: "Добавить правило",
 	editRule: "Изменить правило",
-	clear: "Очистить",
-	selected: "выбрано",
 	any: "Любой",
-	ruleMatchSection: "Совпадает, если",
-	rulePreview: "Предпросмотр",
 	unnamedRule: "Правило без названия",
 	removed: 'Удалено: "{{label}}"',
 	deleteRule: "Удалить правило",
@@ -118,23 +110,12 @@ export default {
 	ruleTarget: "Отправлять в хранилище",
 	ruleTargetPlaceholder: "Выберите хранилище…",
 	ruleCategories: "Категории",
-	ruleCategoriesHint:
-		"Совпадение с файлами, которые Risuko относит к этим категориям.",
 	selectCategories: "Любая категория",
 	ruleTaskKinds: "Типы заданий",
-	ruleTaskKindsHint:
-		"Ограничить определёнными типами заданий. Оставьте пустым, чтобы подходил любой.",
 	selectTaskKinds: "Любой тип задания",
 	ruleExtensions: "Расширения",
-	ruleExtensionsHint:
-		"Через запятую или пробел, без точки в начале. Пример: mp4 mkv iso",
 	ruleSize: "Размер файла",
 	ruleAnySize: "любой",
-	ruleMinSize: "Мин. размер (MB)",
-	ruleMaxSize: "Макс. размер (MB)",
-	ruleMaxSizePlaceholder: "без ограничений",
-	ruleSizeHint:
-		"Обе границы включаются. Оставьте пустым или 0, чтобы не учитывать.",
 	ruleConditionsHint:
 		"Должны совпадать все заданные условия. Пустые поля подходят для чего угодно.",
 	ruleEnabled: "Включено",
@@ -145,7 +126,6 @@ export default {
 	confirmRemoveRule: "Это правило будет удалено. Хранилища останутся.",
 	errRuleSinkRequired: "Выберите хранилище для маршрутизации.",
 	errRuleSizeRange: "Минимальный размер не должен превышать максимальный.",
-	credentialSyncFailed: "Не удалось синхронизировать учётные данные",
 	cat_music: "Музыка",
 	cat_video: "Видео",
 	cat_image: "Изображения",

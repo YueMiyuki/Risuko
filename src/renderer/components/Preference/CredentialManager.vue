@@ -1,51 +1,24 @@
 <template>
   <div class="credential-manager">
-    <div v-if="credentials.length === 0" class="credential-manager-empty">
-      {{ $t('preferences.no-saved-credentials') }}
+    <div v-if="logins.length === 0" class="credential-manager-empty">
+      {{ $t('preferences.saved-logins-empty') }}
     </div>
     <ul v-else class="credential-manager-list">
       <li
-        v-for="cred in credentials"
-        :key="cred.id"
+        v-for="login in logins"
+        :key="login.id"
         class="credential-manager-item"
       >
         <div class="credential-manager-item-info">
-          <span class="credential-manager-item-name">
-            {{ cred.label || cred.host || 'Credential' }}
-          </span>
-          <span v-if="cred.protocol" class="credential-manager-item-protocol">
-            {{ cred.protocol }}
-          </span>
-          <span
-            v-if="cred.vaulted"
-            class="credential-manager-item-vaulted"
-            :title="$t('preferences.credential-encrypted-badge')"
-          >
-            <ShieldCheck :size="11" />
-          </span>
-          <span v-if="cred.host && cred.label" class="credential-manager-item-host">
-            {{ cred.host }}
-          </span>
-        </div>
-        <div class="credential-manager-item-meta">
-          <span v-if="cred.lastUsedAt" class="credential-manager-item-date">
-            {{ formatDate(cred.lastUsedAt) }}
-          </span>
-          <button
-            type="button"
-            class="credential-manager-item-delete"
-            :title="$t('preferences.credential-delete')"
-            @click="handleDelete(cred)"
-          >
-            <Trash2 :size="14" />
-          </button>
+          <span class="credential-manager-item-name">{{ login.label }}</span>
+          <span class="credential-manager-item-protocol">{{ login.protocol }}</span>
+          <span class="credential-manager-item-host" dir="ltr">{{ login.account }}</span>
         </div>
       </li>
     </ul>
     <div
       class="credential-manager-status"
       :class="{ 'credential-manager-status--off': !vaultEnabled }"
-      :title="vaultEnabled ? '' : $t('preferences.credential-vault-unavailable')"
     >
       <ShieldCheck v-if="vaultEnabled" :size="12" />
       <ShieldOff v-else :size="12" />
@@ -57,31 +30,24 @@
 </template>
 
 <script lang="ts">
-import { ShieldCheck, ShieldOff, Trash2 } from "@lucide/vue";
-import type { SavedCredential } from "@shared/types/credential";
+import { ShieldCheck, ShieldOff } from "@lucide/vue";
+import { type SavedLogin, savedLogins } from "@shared/utils/savedLogin";
 import { usePreferenceStore } from "@/store/preference";
+import { useUploadSinkStore } from "@/store/uploadSink";
 
 export default {
 	name: "credential-manager",
-	components: { ShieldCheck, ShieldOff, Trash2 },
+	components: { ShieldCheck, ShieldOff },
 	computed: {
-		credentials(): SavedCredential[] {
-			return usePreferenceStore().getSavedCredentials();
+		logins(): SavedLogin[] {
+			return savedLogins(useUploadSinkStore().sinks);
 		},
 		vaultEnabled(): boolean {
 			return usePreferenceStore().vaultEnabled;
 		},
 	},
-	methods: {
-		formatDate(timestamp: number): string {
-			if (!timestamp) {
-				return "";
-			}
-			return new Date(timestamp).toLocaleDateString();
-		},
-		handleDelete(cred: SavedCredential) {
-			usePreferenceStore().removeCredential(cred.id);
-		},
+	mounted() {
+		void useUploadSinkStore().ensureSinks();
 	},
 };
 </script>

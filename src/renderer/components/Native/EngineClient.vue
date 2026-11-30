@@ -19,7 +19,7 @@ import api from "@/api";
 import is from "@/shims/platform";
 import { useAppStore } from "@/store/app";
 import { usePreferenceStore } from "@/store/preference";
-import { flushDownloadStatsMinute, useTaskStore } from "@/store/task";
+import { flushDownloadStatsMinute, uiPauses, useTaskStore } from "@/store/task";
 import {
 	hasRetryBudget,
 	isPermanentErrorCode,
@@ -124,6 +124,8 @@ export default {
 			lowSpeedRecoverAtMap: {} as Record<string, number>,
 			lowSpeedRecoveringMap: {} as Record<string, boolean>,
 			eventUnlisteners: [] as (() => void)[],
+			pausedElsewhere: [] as string[],
+			pauseNoticeTimer: null as ReturnType<typeof setTimeout> | null,
 			sawActiveTask: false,
 			shutdownCountdownTimer: null as ReturnType<typeof setInterval> | null,
 			shutdownCountdownSecondsLeft: 0,
@@ -157,9 +159,6 @@ export default {
 		},
 		currentTaskGid() {
 			return useTaskStore().currentTaskGid;
-		},
-		currentTaskItem() {
-			return useTaskStore().currentTaskItem;
 		},
 		taskNotification() {
 			return usePreferenceStore().config.taskNotification;
@@ -448,6 +447,7 @@ export default {
 
 			this.lowSpeedRecoveringMap[gid] = true;
 			try {
+				uiPauses.mark(gid);
 				await api.pauseTask({ gid });
 				await new Promise((resolve) =>
 					setTimeout(resolve, LOW_SPEED_RESTART_WAIT_MS),
@@ -629,6 +629,41 @@ export default {
 				const message = this.$t("task.download-start-message", { taskName });
 				this.$msg.info(message);
 			});
+		},
+		onDownloadPause(payload: { gid: string }) {
+			const { gid } = payload;
+			const taskStore = useTaskStore();
+			requestListRefresh();
+			requestSessionSave();
+			if (taskStore.currentTaskItem?.gid === gid) {
+				taskStore.updateCurrentTaskDetail();
+			}
+			if (uiPauses.claim(gid)) {
+				return;
+			}
+			this.pausedElsewhere.push(gid);
+			if (this.pauseNoticeTimer !== null) {
+				return;
+			}
+			this.pauseNoticeTimer = setTimeout(() => {
+				this.pauseNoticeTimer = null;
+				const gids = this.pausedElsewhere.splice(0);
+				if (gids.length > 1) {
+					this.$msg.info(
+						this.$t("task.download-pause-count-message", {
+							count: gids.length,
+						}),
+					);
+					return;
+				}
+				this.fetchTaskItem({ gid: gids[0] }).then((task) => {
+					if (!task) {
+						return;
+					}
+					const taskName = getTaskName(task);
+					this.$msg.info(this.$t("task.download-pause-message", { taskName }));
+				});
+			}, 400);
 		},
 		onDownloadStop(payload: { gid: string }) {
 			const { gid } = payload;
@@ -894,6 +929,7 @@ export default {
 		async bindEngineEvents() {
 			const handlers: [string, (payload: unknown) => void][] = [
 				["engine:download-start", this.onDownloadStart],
+				["engine:download-pause", this.onDownloadPause],
 				["engine:download-stop", this.onDownloadStop],
 				["engine:download-complete", this.onDownloadComplete],
 				["engine:download-error", this.onDownloadError],
@@ -1173,6 +1209,10 @@ export default {
 		flushDownloadStatsMinute();
 		clearTimeout(this.initTimer);
 		this.initTimer = null;
+		if (this.pauseNoticeTimer !== null) {
+			clearTimeout(this.pauseNoticeTimer);
+			this.pauseNoticeTimer = null;
+		}
 
 		this.notifyActionUnlisten?.then((u) => u.unregister()).catch(() => {});
 		this.notifyActionUnlisten = null;

@@ -34,8 +34,6 @@ export default {
 		error: "Помилка",
 		unknown: "Невідомо",
 	},
-	"engine-not-running": "Рушій не запущено",
-	overall: "Загалом",
 	statuses: {
 		ok: "Справно",
 		warn: "Попередження",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "Перезапустити рушій",
 		"open-log-dir": "Відкрити теку журналів",
 	},
-	summary: "{{ok}} справних, {{warn}} попереджень, {{fail}} помилок",
 };

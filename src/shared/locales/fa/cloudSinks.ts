@@ -22,7 +22,6 @@ export default {
 	username: "نام کاربری",
 	password: "گذرواژه",
 	credentials: "احراز هویت",
-	advanced: "پیشرفته",
 	allowInsecure: "اجازهٔ گواهی‌های خودامضا",
 	allowInsecureHint:
 		"اعتبارسنجی گواهی TLS را نادیده می‌گیرد. فقط برای سرورهای خصوصی مورد اعتماد فعال کنید.",
@@ -52,7 +51,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "TLS صریح (FTPS) را روی کانال کنترل برقرار می‌کند.",
 	postAction: "پس از بارگذاری",
-	postActionHint: "کاری که پس از تکمیل بارگذاری با پروندهٔ محلی انجام شود.",
 	postKeep: "نگه‌داشتن پروندهٔ محلی",
 	postTrash: "حذف پروندهٔ محلی",
 	postMove: "انتقال به پوشه",
@@ -61,7 +59,6 @@ export default {
 	confirmRemoveTitle: "مقصد حذف شود؟",
 	confirmRemove:
 		"این مقصد و هر قاعده‌ای که به آن ارجاع دارد حذف خواهد شد. بارگذاری‌های فعال تا پایان ادامه می‌یابند.",
-	testing: "در حال تست…",
 	testOk: "اتصال موفق بود",
 	testFail: "اتصال ناموفق بود",
 	errLabelRequired: "برچسب الزامی است.",
@@ -90,7 +87,6 @@ export default {
 	jobStatusCancelled: "لغو شد",
 	cancel: "لغو",
 	save: "ذخیره",
-	close: "بستن",
 
 	rules: "قواعد مسیریابی",
 	rulesHint:
@@ -99,11 +95,7 @@ export default {
 	rulesNeedSink: "پیش از ساخت قاعده، دست‌کم یک مقصد ابری اضافه کنید.",
 	addRule: "افزودن قاعده",
 	editRule: "ویرایش قاعده",
-	clear: "پاک کردن",
-	selected: "انتخاب‌شده",
 	any: "هر کدام",
-	ruleMatchSection: "مطابقت وقتی",
-	rulePreview: "پیش‌نمایش",
 	unnamedRule: "قاعدهٔ بدون عنوان",
 	removed: "«{{label}}» حذف شد",
 	deleteRule: "حذف قاعده",
@@ -115,22 +107,12 @@ export default {
 	ruleTarget: "ارسال به مقصد",
 	ruleTargetPlaceholder: "یک مقصد انتخاب کنید…",
 	ruleCategories: "دسته‌ها",
-	ruleCategoriesHint: "پرونده‌هایی که Risuko در این دسته‌ها طبقه‌بندی می‌کند.",
 	selectCategories: "هر دسته",
 	ruleTaskKinds: "انواع وظیفه",
-	ruleTaskKindsHint:
-		"محدود به انواع مشخصی از وظیفه. برای مطابقت با همه، خالی بگذارید.",
 	selectTaskKinds: "هر نوع وظیفه",
 	ruleExtensions: "پسوندها",
-	ruleExtensionsHint:
-		"با ویرگول یا فاصله جدا کنید، بدون نقطهٔ ابتدایی. مثال: mp4 mkv iso",
 	ruleSize: "اندازهٔ پرونده",
 	ruleAnySize: "هر اندازه",
-	ruleMinSize: "حداقل اندازه (MB)",
-	ruleMaxSize: "حداکثر اندازه (MB)",
-	ruleMaxSizePlaceholder: "بدون محدودیت",
-	ruleSizeHint:
-		"هر دو کران شامل مقدار خودشان هستند. برای نادیده گرفتن، خالی یا 0 بگذارید.",
 	ruleConditionsHint:
 		"همهٔ شرط‌های تنظیم‌شده باید برقرار باشند. ردیف‌های خالی با هر چیزی مطابقت دارند.",
 	ruleEnabled: "فعال",
@@ -141,7 +123,6 @@ export default {
 	confirmRemoveRule: "این قاعده حذف خواهد شد. مقصدها باقی می‌مانند.",
 	errRuleSinkRequired: "یک مقصد برای مسیریابی انتخاب کنید.",
 	errRuleSizeRange: "حداقل اندازه باید کوچک‌تر یا برابر حداکثر اندازه باشد.",
-	credentialSyncFailed: "همگام‌سازی اطلاعات ورود ناموفق بود",
 	cat_music: "موسیقی",
 	cat_video: "ویدئو",
 	cat_image: "تصویر",

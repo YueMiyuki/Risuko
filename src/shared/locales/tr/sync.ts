@@ -1,5 +1,4 @@
 export default {
-	sync: "Senkronizasyon",
 	"cloud-sync": "Bulut senkronizasyonu",
 	"cloud-sync-description":
 		"Bulut depolamayı kullanarak ayarlarınızı cihazlar arasında senkronize edin.",
@@ -22,8 +21,6 @@ export default {
 		"Yerel ayarları buluta gönderin veya buluttan bu cihaza çekin.",
 	"cloud-sync-push": "Buluta gönder",
 	"cloud-sync-pull": "Buluttan çek",
-	"cloud-sync-sync-now": "Şimdi senkronize et",
-	"cloud-sync-restore": "Buluttan geri yükle",
 	"cloud-sync-syncing": "Senkronize ediliyor...",
 	"cloud-sync-success": "Ayarlar başarıyla senkronize edildi",
 	"cloud-sync-restore-success": "Ayarlar buluttan geri yüklendi",
@@ -50,7 +47,6 @@ export default {
 	"category-system": "Sistem",
 	"category-engine": "Harici motor",
 	"category-dns": "DNS",
-	"category-protocols": "Protokoller",
 	"category-logs": "Günlükler",
 	"category-credentials": "Kimlik bilgileri",
 	"category-bittorrent": "BitTorrent",
@@ -74,12 +70,10 @@ export default {
 	"login-github": "GitHub ile devam et",
 	"login-invalid-email": "Lütfen geçerli bir e-posta adresi girin",
 	"login-invalid-code": "Lütfen geçerli bir 6 haneli kod girin",
-	"login-fail": "Oturum açılamadı",
 	"login-otp-fail": "Doğrulama kodu gönderilemedi",
 	"login-verify-fail": "Doğrulama kodu geçersiz veya süresi dolmuş",
 	"login-verify-success": "Oturum başarıyla açıldı",
 	"login-logged-in-as": "Oturum açan hesap",
-	"login-token-invalid": "Oturumun süresi doldu, lütfen yeniden oturum açın",
 	"login-no-methods": "Bu sunucuda kullanılabilir oturum açma yöntemi yok",
 	"login-required":
 		"Bulut senkronizasyonunu etkinleştirmek için lütfen oturum açın",

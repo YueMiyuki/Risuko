@@ -1,5 +1,4 @@
 export default {
-	sync: "Synkronisering",
 	"cloud-sync": "Skysynkronisering",
 	"cloud-sync-description":
 		"Synkroniser innstillingene dine mellom enheter via skylagring.",
@@ -22,8 +21,6 @@ export default {
 		"Send lokale innstillinger til skyen, eller hent dem fra skyen til denne enheten.",
 	"cloud-sync-push": "Send til skyen",
 	"cloud-sync-pull": "Hent fra skyen",
-	"cloud-sync-sync-now": "Synkroniser nå",
-	"cloud-sync-restore": "Gjenopprett fra skyen",
 	"cloud-sync-syncing": "Synkroniserer...",
 	"cloud-sync-success": "Innstillingene ble synkronisert",
 	"cloud-sync-restore-success": "Innstillingene ble gjenopprettet fra skyen",
@@ -49,7 +46,6 @@ export default {
 	"category-system": "System",
 	"category-engine": "Ekstern motor",
 	"category-dns": "DNS",
-	"category-protocols": "Protokoller",
 	"category-logs": "Logger",
 	"category-credentials": "Legitimasjon",
 	"category-bittorrent": "BitTorrent",
@@ -73,12 +69,10 @@ export default {
 	"login-github": "Fortsett med GitHub",
 	"login-invalid-email": "Skriv inn en gyldig e-postadresse",
 	"login-invalid-code": "Skriv inn en gyldig 6-sifret kode",
-	"login-fail": "Innloggingen mislyktes",
 	"login-otp-fail": "Kunne ikke sende bekreftelseskoden",
 	"login-verify-fail": "Ugyldig eller utløpt bekreftelseskode",
 	"login-verify-success": "Innlogging vellykket",
 	"login-logged-in-as": "Innlogget som",
-	"login-token-invalid": "Økten er utløpt. Logg inn på nytt",
 	"login-no-methods":
 		"Ingen innloggingsmetoder er tilgjengelige på denne serveren",
 	"login-required": "Logg inn for å aktivere skysynkronisering",

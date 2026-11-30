@@ -23,7 +23,6 @@ export default {
 	username: "Nom d’utilisateur",
 	password: "Mot de passe",
 	credentials: "Authentification",
-	advanced: "Avancé",
 	allowInsecure: "Autoriser les certificats auto-signés",
 	allowInsecureHint:
 		"Ignore la validation du certificat TLS. À n’activer que pour des serveurs privés de confiance.",
@@ -53,7 +52,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Négocie un TLS explicite (FTPS) sur le canal de contrôle.",
 	postAction: "Après l’envoi",
-	postActionHint: "Que faire du fichier local une fois l’envoi terminé.",
 	postKeep: "Conserver le fichier local",
 	postTrash: "Supprimer le fichier local",
 	postMove: "Déplacer vers un dossier",
@@ -62,7 +60,6 @@ export default {
 	confirmRemoveTitle: "Retirer la destination ?",
 	confirmRemove:
 		"Cette destination et les règles qui s’y réfèrent seront supprimées. Les envois en cours se poursuivent jusqu’à leur fin.",
-	testing: "Test en cours…",
 	testOk: "Connexion réussie",
 	testFail: "Échec de la connexion",
 	errLabelRequired: "Le nom est obligatoire.",
@@ -92,7 +89,6 @@ export default {
 	jobStatusCancelled: "Annulé",
 	cancel: "Annuler",
 	save: "Enregistrer",
-	close: "Fermer",
 
 	rules: "Règles de routage",
 	rulesHint:
@@ -103,11 +99,7 @@ export default {
 		"Ajoutez au moins une destination cloud avant de créer des règles.",
 	addRule: "Ajouter une règle",
 	editRule: "Modifier la règle",
-	clear: "Effacer",
-	selected: "sélectionnés",
 	any: "Quelconque",
-	ruleMatchSection: "S’applique quand",
-	rulePreview: "Aperçu",
 	unnamedRule: "Règle sans titre",
 	removed: "« {{label}} » retirée",
 	deleteRule: "Supprimer la règle",
@@ -119,23 +111,12 @@ export default {
 	ruleTarget: "Envoyer vers la destination",
 	ruleTargetPlaceholder: "Choisir une destination…",
 	ruleCategories: "Catégories",
-	ruleCategoriesHint:
-		"Cible les fichiers que Risuko classe dans ces catégories.",
 	selectCategories: "Toutes les catégories",
 	ruleTaskKinds: "Types de tâche",
-	ruleTaskKindsHint:
-		"Limiter à certains types de tâche. Laissez vide pour tout cibler.",
 	selectTaskKinds: "Tous les types de tâche",
 	ruleExtensions: "Extensions",
-	ruleExtensionsHint:
-		"Séparées par des virgules ou des espaces, sans point initial. Exemple : mp4 mkv iso",
 	ruleSize: "Taille du fichier",
 	ruleAnySize: "quelconque",
-	ruleMinSize: "Taille min. (MB)",
-	ruleMaxSize: "Taille max. (MB)",
-	ruleMaxSizePlaceholder: "aucune limite",
-	ruleSizeHint:
-		"Les deux bornes sont incluses. Laissez vide ou 0 pour ignorer.",
 	ruleConditionsHint:
 		"Toutes les conditions définies doivent correspondre. Les lignes vides correspondent à tout.",
 	ruleEnabled: "Activée",
@@ -147,7 +128,6 @@ export default {
 	errRuleSinkRequired: "Choisissez une destination vers laquelle router.",
 	errRuleSizeRange:
 		"La taille min. doit être inférieure ou égale à la taille max.",
-	credentialSyncFailed: "Échec de la synchronisation des identifiants",
 	cat_music: "Musique",
 	cat_video: "Vidéo",
 	cat_image: "Image",

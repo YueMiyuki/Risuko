@@ -6,7 +6,6 @@ pub struct ArchiveLimits {
     pub max_entries: u64,
     pub max_expanded_bytes: u64,
     pub max_entry_bytes: u64,
-    pub max_nesting_depth: u32,
     pub max_compression_ratio: u64,
     pub free_space_reserve_bytes: u64,
     pub max_active_seconds: u64,
@@ -18,7 +17,6 @@ impl ArchiveLimits {
             max_entries: 500_000,
             max_expanded_bytes: 2 * 1024 * 1024 * 1024 * 1024,
             max_entry_bytes: 512 * 1024 * 1024 * 1024,
-            max_nesting_depth: 16,
             max_compression_ratio: 1000,
             free_space_reserve_bytes: 10 * 1024 * 1024 * 1024,
             max_active_seconds: 6 * 60 * 60,
@@ -30,7 +28,6 @@ impl ArchiveLimits {
             max_entries: 100_000,
             max_expanded_bytes: 256 * 1024 * 1024 * 1024,
             max_entry_bytes: 64 * 1024 * 1024 * 1024,
-            max_nesting_depth: 16,
             max_compression_ratio: 1000,
             free_space_reserve_bytes: 2 * 1024 * 1024 * 1024,
             max_active_seconds: 2 * 60 * 60,
@@ -42,7 +39,6 @@ impl ArchiveLimits {
             max_entries: self.max_entries.saturating_mul(4),
             max_expanded_bytes: self.max_expanded_bytes.saturating_mul(4),
             max_entry_bytes: self.max_entry_bytes.saturating_mul(4),
-            max_nesting_depth: self.max_nesting_depth.saturating_mul(4),
             max_compression_ratio: self.max_compression_ratio.saturating_mul(4),
             free_space_reserve_bytes: self.free_space_reserve_bytes,
             max_active_seconds: self.max_active_seconds.saturating_mul(4),
@@ -53,20 +49,17 @@ impl ArchiveLimits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArchiveSafetyError {
     UnsafePath,
-    OverrideConfirmation,
     HardCeiling,
 }
 
 pub fn validate_limits_override(
     defaults: ArchiveLimits,
     requested: ArchiveLimits,
-    confirmed: bool,
 ) -> Result<ArchiveLimits, ArchiveSafetyError> {
     let ceiling = defaults.hard_ceiling();
     if requested.max_entries == 0
         || requested.max_expanded_bytes == 0
         || requested.max_entry_bytes == 0
-        || requested.max_nesting_depth == 0
         || requested.max_compression_ratio == 0
         || requested.max_active_seconds == 0
     {
@@ -75,22 +68,10 @@ pub fn validate_limits_override(
     if requested.max_entries > ceiling.max_entries
         || requested.max_expanded_bytes > ceiling.max_expanded_bytes
         || requested.max_entry_bytes > ceiling.max_entry_bytes
-        || requested.max_nesting_depth > ceiling.max_nesting_depth
         || requested.max_compression_ratio > ceiling.max_compression_ratio
         || requested.max_active_seconds > ceiling.max_active_seconds
     {
         return Err(ArchiveSafetyError::HardCeiling);
-    }
-    if !confirmed
-        && (requested.max_entries > defaults.max_entries
-            || requested.max_expanded_bytes > defaults.max_expanded_bytes
-            || requested.max_entry_bytes > defaults.max_entry_bytes
-            || requested.max_nesting_depth > defaults.max_nesting_depth
-            || requested.max_compression_ratio > defaults.max_compression_ratio
-            || requested.free_space_reserve_bytes < defaults.free_space_reserve_bytes
-            || requested.max_active_seconds > defaults.max_active_seconds)
-    {
-        return Err(ArchiveSafetyError::OverrideConfirmation);
     }
     Ok(requested)
 }
@@ -98,7 +79,6 @@ pub fn validate_limits_override(
 pub fn validate_limits_override_value(
     defaults: ArchiveLimits,
     value: &Value,
-    confirmed: bool,
 ) -> Result<ArchiveLimits, ArchiveSafetyError> {
     let object = value.as_object().ok_or(ArchiveSafetyError::HardCeiling)?;
     let read = |key: &str, fallback: u64| -> Result<u64, ArchiveSafetyError> {
@@ -111,16 +91,11 @@ pub fn validate_limits_override_value(
         max_entries: read("maxEntries", defaults.max_entries)?,
         max_expanded_bytes: read("maxExpandedBytes", defaults.max_expanded_bytes)?,
         max_entry_bytes: read("maxEntryBytes", defaults.max_entry_bytes)?,
-        max_nesting_depth: u32::try_from(read(
-            "maxNestingDepth",
-            defaults.max_nesting_depth as u64,
-        )?)
-        .map_err(|_| ArchiveSafetyError::HardCeiling)?,
         max_compression_ratio: read("maxCompressionRatio", defaults.max_compression_ratio)?,
         free_space_reserve_bytes: read("freeSpaceReserveBytes", defaults.free_space_reserve_bytes)?,
         max_active_seconds: read("maxActiveSeconds", defaults.max_active_seconds)?,
     };
-    validate_limits_override(defaults, requested, confirmed)
+    validate_limits_override(defaults, requested)
 }
 
 pub fn validate_member_path(path: &str) -> Result<(), ArchiveSafetyError> {
@@ -164,7 +139,6 @@ mod tests {
             max_entries: 2,
             max_expanded_bytes: 100,
             max_entry_bytes: 80,
-            max_nesting_depth: 2,
             max_compression_ratio: 10,
             free_space_reserve_bytes: 20,
             max_active_seconds: 60,
@@ -192,48 +166,63 @@ mod tests {
     }
 
     #[test]
-    fn requires_confirmation_for_higher_finite_limits() {
+    fn limits_up_to_four_times_the_default_are_accepted() {
         let defaults = limits();
+        let ceiling = defaults.hard_ceiling();
+        assert_eq!(validate_limits_override(defaults, ceiling), Ok(ceiling));
+
         let mut requested = defaults;
         requested.max_entries += 1;
+        assert_eq!(validate_limits_override(defaults, requested), Ok(requested));
+        requested.max_entries = ceiling.max_entries + 1;
         assert_eq!(
-            validate_limits_override(defaults, requested, false),
-            Err(ArchiveSafetyError::OverrideConfirmation)
-        );
-        assert_eq!(
-            validate_limits_override(defaults, requested, true),
-            Ok(requested)
-        );
-        requested.max_entries = defaults.max_entries * 5;
-        assert_eq!(
-            validate_limits_override(defaults, requested, true),
+            validate_limits_override(defaults, requested),
             Err(ArchiveSafetyError::HardCeiling)
         );
     }
 
     #[test]
-    fn requires_confirmation_to_reduce_free_space_reserve() {
+    fn the_free_space_reserve_may_be_lowered() {
         let defaults = limits();
         let mut requested = defaults;
-        requested.free_space_reserve_bytes = 0;
-
-        assert_eq!(
-            validate_limits_override(defaults, requested, false),
-            Err(ArchiveSafetyError::OverrideConfirmation)
-        );
-        assert_eq!(
-            validate_limits_override(defaults, requested, true),
-            Ok(requested)
-        );
+        requested.free_space_reserve_bytes = 1;
+        assert_eq!(validate_limits_override(defaults, requested), Ok(requested));
     }
 
     #[test]
-    fn rejects_nesting_depth_values_that_do_not_fit_the_engine_type() {
+    fn the_limits_preferences_can_save_pass_as_a_json_value() {
+        let defaults = ArchiveLimits::desktop_defaults();
+        let value = serde_json::json!({
+            "maxEntries": defaults.max_entries * 4,
+            "maxExpandedBytes": defaults.max_expanded_bytes * 2,
+            "maxEntryBytes": defaults.max_entry_bytes,
+            "maxCompressionRatio": defaults.max_compression_ratio * 4,
+            "freeSpaceReserveBytes": 1024 * 1024 * 1024u64,
+            "maxActiveSeconds": 30 * 60,
+        });
+        let limits = validate_limits_override_value(defaults, &value).unwrap();
+        assert_eq!(limits.max_entries, defaults.max_entries * 4);
+        assert_eq!(limits.free_space_reserve_bytes, 1024 * 1024 * 1024);
+        assert_eq!(limits.max_active_seconds, 30 * 60);
+    }
+
+    #[test]
+    fn values_that_are_not_whole_numbers_are_refused_and_retired_keys_ignored() {
         let defaults = limits();
-        let value = serde_json::json!({ "maxNestingDepth": u64::from(u32::MAX) + 1 });
+        for value in [
+            serde_json::json!({ "maxEntries": "many" }),
+            serde_json::json!({ "maxEntries": -1 }),
+            serde_json::json!([]),
+        ] {
+            assert_eq!(
+                validate_limits_override_value(defaults, &value),
+                Err(ArchiveSafetyError::HardCeiling)
+            );
+        }
+        let stored_by_an_older_version = serde_json::json!({ "maxNestingDepth": 4096 });
         assert_eq!(
-            validate_limits_override_value(defaults, &value, true),
-            Err(ArchiveSafetyError::HardCeiling)
+            validate_limits_override_value(defaults, &stored_by_an_older_version),
+            Ok(defaults)
         );
     }
 }

@@ -3,16 +3,11 @@ export default {
 	advanced: "Avanzado",
 	cloudSinks: "Destinos en la nube",
 	usenet: "Usenet",
-	search: "Buscar",
 	"search-placeholder": "Buscar en todas las preferencias",
 	"search-all-tabs": "Todas las preferencias",
 	"search-results": "{{count}} ajustes coincidentes",
 	"search-no-results": "No se encontraron ajustes coincidentes",
 	"search-clear": "Borrar búsqueda",
-	"search-go-to-tab": "Abrir ajuste",
-	"search-more-results": "Refina la búsqueda para ver más resultados",
-	"usenet-tips":
-		"Gestiona los proveedores NNTP y los valores predeterminados de limpieza segura de archivos comprimidos.",
 	"usenet-profiles": "Perfiles de proveedor",
 	"usenet-profiles-tips":
 		"Configura la prioridad, la seguridad, la autenticación y los límites de conexión de los proveedores.",
@@ -91,9 +86,6 @@ export default {
 	"usenet-cleanup-par2": "Eliminar archivos PAR2",
 	"usenet-cleanup-par2-tips":
 		"Elimina los archivos de paridad, pero conserva los volúmenes comprimidos descargados.",
-	"usenet-cleanup-all": "Eliminar PAR2 y volúmenes comprimidos",
-	"usenet-cleanup-all-tips":
-		"Elimina los archivos de paridad y los volúmenes comprimidos cuando la extracción termina correctamente.",
 	"usenet-archive-safety": "Seguridad de los archivos comprimidos",
 	"usenet-limits-defaults":
 		"Los límites aplicados a toda la tarea protegen el almacenamiento y el procesamiento durante la verificación y la extracción.",
@@ -102,7 +94,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} entradas · {{total}} de expansión total · {{perEntry}} por entrada",
 	"usenet-limits-secondary-summary":
-		"relación {{ratio}}:1 · {{depth}} niveles de anidamiento · {{reserve}} de espacio libre reservado · {{hours}} horas activas",
+		"relación {{ratio}}:1 · {{reserve}} de espacio libre reservado · {{hours}} horas activas",
 	"usenet-customize-limits": "Personalizar límites",
 	"usenet-hide-limits": "Ocultar límites",
 	"usenet-limits-adjusted": "Se ajustaron los límites sincronizados",
@@ -111,12 +103,10 @@ export default {
 	"usenet-max-entries": "Máximo de entradas",
 	"usenet-max-expanded": "Tamaño total expandido",
 	"usenet-max-entry": "Tamaño de una sola entrada",
-	"usenet-max-depth": "Profundidad de anidamiento",
 	"usenet-max-ratio": "Relación de compresión",
 	"usenet-free-space-reserve": "Reserva de espacio libre",
 	"usenet-max-active-time": "Tiempo de procesamiento activo",
 	"usenet-unit-entries": "entradas",
-	"usenet-unit-levels": "niveles",
 	"usenet-unit-hours": "horas",
 	"usenet-limits-hard-cap":
 		"Los valores no pueden superar el cuádruple de los predeterminados de la plataforma. Los ajustes por tarea se confirman por separado.",
@@ -134,8 +124,6 @@ export default {
 	"remove-history-directory": "Quitar directorio del historial",
 	startup: "Inicio",
 	"open-at-login": "Abrir al iniciar sesión",
-	"keep-window-state":
-		"Mantener el tamaño y la posición de la ventana al salir",
 	"auto-resume-all": "Reanudar automáticamente todas las tareas sin finalizar",
 	"default-dir": "Ruta por defecto",
 	"file-category-dirs": "Rutas por categoría",
@@ -154,12 +142,9 @@ export default {
 	"file-category-document": "Documento",
 	"file-category-compressed": "Comprimido",
 	"file-category-program": "Programa",
-	"mas-default-dir-tips":
-		"Debido a las restricciones de la tienda de aplicaciones, la ruta por defecto se recomienda que sea ~/Downloads",
 	"transfer-settings": "Transferencia",
 	"transfer-speed-upload": "Límite de subida",
 	"transfer-speed-download": "Límite de bajada",
-	"transfer-speed-unlimited": "Ilimitado",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Guardar enlace magnet como archivo torrent",
 	"bt-create-subfolder":
@@ -169,8 +154,6 @@ export default {
 	"bt-upload-rate-limit": "Límite de subida de BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Limita las subidas de BitTorrent además del límite de subida global. 0 significa sin límite aparte.",
-	"bt-auto-download-content":
-		"Descargar automáticamente el contenido de magnet y torrent",
 	"bt-force-encryption": "Forzar encriptación BT",
 	"keep-seeding": "Siga sembrando hasta detenerlo manualmente",
 	"seed-ratio": "Proporción de semillas",
@@ -179,7 +162,6 @@ export default {
 	"task-manage": "Gestión de tareas",
 	"max-concurrent-downloads": "Tareas máximas activas",
 	"connections-per-task": "Conexiones por tarea",
-	"max-connection-per-server": "Conexiones máximas por servidor",
 	"auto-retry": "Reintentar automáticamente las tareas fallidas",
 	"auto-retry-strategy": "Modo de intervalo de reintento",
 	"auto-retry-strategy-static": "Fijo",
@@ -232,7 +214,6 @@ export default {
 	"use-remote-file-time": "Usar la fecha de modificación remota al guardar",
 	"use-remote-file-time-tips":
 		"Define la fecha de modificación del archivo con la marca de tiempo del servidor remoto",
-	continue: "Continuar",
 	"task-completed-notify": "Notificar después de que la descarga se complete",
 	"clipboard-watch": "Vigilar el portapapeles en busca de enlaces de descarga",
 	"clipboard-watch-tips":
@@ -253,11 +234,8 @@ export default {
 	"shutdown-countdown-title": "Apagando en {{seconds}} s…",
 	"shutdown-countdown-cancel": "Cancelar",
 	"shutdown-failed": "Error al apagar. Comprueba los permisos.",
-	"auto-purge-record":
-		"Eliminar automáticamente el registro de descargas al salir",
 	"purge-record-on-start":
 		"Purgar los registros de descargas al iniciar la aplicación",
-	ui: "UI",
 	appearance: "Apariencia",
 	"theme-auto": "Auto",
 	"theme-light": "Claro",
@@ -277,14 +255,11 @@ export default {
 	"font-size-large-short": "Grande",
 	"font-size-extra-large": "Muy grande",
 	"font-size-extra-large-short": "Muy grande",
-	"auto-hide-window": "Ocultar automáticamente ventanas",
 	"run-mode": "Correr como",
 	"run-mode-standard": "Aplicación estándar",
 	"run-mode-tray": "Aplicación de bandeja",
-	"run-mode-hide-tray": "Ocultar aplicación de bandeja",
 	"tray-speedometer":
 		"La bandeja de la barra de menú muestra la velocidad en tiempo real",
-	"show-progress-bar": "Mostrar la barra de progreso de descarga",
 	language: "Idioma",
 	"change-language": "Cambiar Idioma",
 	"hide-app-menu": "Ocultar el menú (Solo Windows y Linux)",
@@ -402,11 +377,6 @@ export default {
 	"ftp-username": "Usuario FTP",
 	"ftp-password": "Contraseña FTP",
 	"sftp-private-key": "Ruta de la clave privada SSH",
-	"sftp-private-key-content": "Contenido de la clave privada SSH",
-	"sftp-private-key-tips":
-		"Ruta del archivo de clave privada PEM, p. ej. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips":
-		"Pega aquí el contenido de la clave privada PEM",
 	"sftp-key-passphrase": "Frase de contraseña de la clave",
 	"sftp-key-passphrase-tips":
 		"Déjalo vacío si la clave no tiene frase de contraseña",
@@ -424,7 +394,6 @@ export default {
 	"bt-port": "Puerto de escucha BT",
 	"dht-port": "Puerto de escucha DHT",
 	"ed2k-port": "Puerto de escucha ed2k",
-	security: "Seguridad",
 	rpc: "RPC",
 	"rpc-host": "Dirección del servidor",
 	"rpc-host-local": "Solo este dispositivo",
@@ -477,7 +446,6 @@ export default {
 	"saved-cookies-browser": "Navegador",
 	"saved-cookies-count": "Cookies",
 	"saved-cookies-imported": "Importado",
-	"saved-cookies-actions": "Acciones",
 	"saved-cookies-clear": "Borrar todo",
 	"saved-cookies-confirm-clear":
 		"¿Eliminar todas las credenciales de dominio guardadas? Las descargas futuras de esos sitios pueden fallar hasta que vuelvas a importarlas.",
@@ -494,7 +462,6 @@ export default {
 		"Directorio de registros personalizado (déjalo en blanco para el predeterminado)",
 	"log-dir-override-tips":
 		"Los registros se escriben actualmente en {{path}}. Si defines un directorio personalizado (p. ej. dentro de Descargas), serán visibles desde cualquier gestor de archivos. Los cambios surten efecto tras el próximo reinicio de la aplicación.",
-	"download-session-path": "Ruta de descarga de la sesión",
 	"session-reset": "Restablecer la sesión de descargas",
 	"session-reset-confirm":
 		"¿Seguro que quieres restablecer la sesión de descargas?",
@@ -509,16 +476,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Integración del demonio giFT",
-	"gift-enabled": "Activar la delegación a giFT",
-	"gift-host": "Host de giFT",
-	"gift-port": "Puerto de giFT",
-	"gift-not-detected":
-		"No se detectó el demonio giFT en el host:puerto configurados.",
-	"browser-extensions": "Extensiones",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Proporcionados por la comunidad, ",
-	"baidu-exporter-help": "Presiona aquí para ver el uso",
 	"auto-update": "Auto-actualizar",
 	"auto-check-update": "Revisar automáticamente por actualizaciones",
 	"last-check-update-time": "Última revisión de actualizaciones",
@@ -545,22 +502,9 @@ export default {
 	"not-saved-confirm":
 		"Las preferencias cambiadas se perderán, ¿está seguro de irse?",
 	"saved-credentials": "Credenciales guardadas",
-	"saved-credentials-description":
-		"Gestiona las credenciales de autenticación guardadas para las descargas",
-	"no-saved-credentials": "No hay credenciales guardadas",
-	"credential-host": "Host",
-	"credential-label": "Etiqueta",
-	"credential-protocol": "Protocolo",
-	"credential-last-used": "Último uso",
-	"credential-delete": "Eliminar credencial",
-	"credential-delete-confirm":
-		"¿Seguro que quieres eliminar esta credencial guardada?",
 	"vault-enabled": "Secretos almacenados en el llavero del sistema",
 	"vault-disabled":
 		"Llavero del sistema no disponible: los secretos se almacenan en texto plano",
-	"credential-encrypted-badge": "Almacenada en el llavero del sistema",
-	"credential-vault-unavailable":
-		"No se puede acceder al llavero del sistema; las credenciales nuevas se guardarán en texto plano",
 	"speed-limit-enabled": "Activar límites de velocidad",
 	"speed-limit-enabled-description":
 		"Aplica los límites de abajo. Si está desactivado, las descargas van a máxima velocidad; los valores se conservan.",

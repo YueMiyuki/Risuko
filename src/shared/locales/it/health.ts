@@ -35,8 +35,6 @@ export default {
 		error: "Errore",
 		unknown: "Sconosciuto",
 	},
-	"engine-not-running": "Il motore non è in esecuzione",
-	overall: "Generale",
 	statuses: {
 		ok: "Integro",
 		warn: "Avviso",
@@ -58,5 +56,4 @@ export default {
 		"restart-engine": "Riavvia motore",
 		"open-log-dir": "Apri cartella registri",
 	},
-	summary: "{{ok}} integri, {{warn}} avvisi, {{fail}} falliti",
 };

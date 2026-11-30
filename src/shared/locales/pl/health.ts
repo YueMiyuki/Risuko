@@ -34,8 +34,6 @@ export default {
 		error: "Błąd",
 		unknown: "Nieznane",
 	},
-	"engine-not-running": "Silnik nie jest uruchomiony",
-	overall: "Ogólny",
 	statuses: {
 		ok: "Sprawny",
 		warn: "Ostrzeżenie",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "Uruchom ponownie silnik",
 		"open-log-dir": "Otwórz folder dzienników",
 	},
-	summary: "{{ok}} sprawnych, {{warn}} ostrzeżeń, {{fail}} błędów",
 };

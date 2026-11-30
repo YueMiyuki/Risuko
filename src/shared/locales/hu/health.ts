@@ -34,8 +34,6 @@ export default {
 		error: "Hiba",
 		unknown: "Ismeretlen",
 	},
-	"engine-not-running": "A motor nem fut",
-	overall: "Összesített",
 	statuses: {
 		ok: "Egészséges",
 		warn: "Figyelmeztetés",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "Motor újraindítása",
 		"open-log-dir": "Naplómappa megnyitása",
 	},
-	summary: "{{ok}} rendben, {{warn}} figyelmeztetés, {{fail}} sikertelen",
 };

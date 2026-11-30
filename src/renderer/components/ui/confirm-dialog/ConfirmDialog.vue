@@ -82,7 +82,7 @@ function onOpenChange(val: boolean) {
     >
       <div class="flex min-w-0 flex-col gap-3 p-5 pb-4">
         <DialogHeader
-          class="min-w-0 flex-row! items-center text-left! gap-3 space-y-0"
+          class="min-w-0 flex-row! items-center text-start! gap-3 space-y-0"
         >
           <div
             v-if="kind === 'warning'"

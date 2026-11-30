@@ -9,7 +9,6 @@ export default {
 	"send-title": "Gửi tệp",
 	"send-description":
 		"Chọn tệp để chia sẻ. Người nhận nhập mã hoặc mở liên kết.",
-	"choose-files": "Chọn tệp",
 	"add-files": "Thêm tệp",
 	"add-folder": "Thêm thư mục",
 	"generate-code": "Tạo mã",

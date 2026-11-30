@@ -1,5 +1,4 @@
 export default {
-	sync: "Sincronizare",
 	"cloud-sync": "Sincronizare în cloud",
 	"cloud-sync-description":
 		"Sincronizați preferințele între dispozitive folosind stocarea în cloud.",
@@ -22,8 +21,6 @@ export default {
 		"Trimiteți setările locale în cloud sau preluați-le din cloud pe acest dispozitiv.",
 	"cloud-sync-push": "Trimite în cloud",
 	"cloud-sync-pull": "Preia din cloud",
-	"cloud-sync-sync-now": "Sincronizează acum",
-	"cloud-sync-restore": "Restaurează din cloud",
 	"cloud-sync-syncing": "Se sincronizează...",
 	"cloud-sync-success": "Setările au fost sincronizate cu succes",
 	"cloud-sync-restore-success": "Setările au fost restaurate din cloud",
@@ -50,7 +47,6 @@ export default {
 	"category-system": "Sistem",
 	"category-engine": "Motor extern",
 	"category-dns": "DNS",
-	"category-protocols": "Protocoale",
 	"category-logs": "Jurnale",
 	"category-credentials": "Credențiale",
 	"category-bittorrent": "BitTorrent",
@@ -74,13 +70,10 @@ export default {
 	"login-github": "Continuă cu GitHub",
 	"login-invalid-email": "Vă rugăm să introduceți o adresă de e-mail validă",
 	"login-invalid-code": "Vă rugăm să introduceți un cod valid din 6 cifre",
-	"login-fail": "Autentificarea a eșuat",
 	"login-otp-fail": "Trimiterea codului de verificare a eșuat",
 	"login-verify-fail": "Cod de verificare invalid sau expirat",
 	"login-verify-success": "Autentificare reușită",
 	"login-logged-in-as": "Autentificat ca",
-	"login-token-invalid":
-		"Sesiunea a expirat, vă rugăm să vă autentificați din nou",
 	"login-no-methods":
 		"Pe acest server nu este disponibilă nicio metodă de autentificare",
 	"login-required":

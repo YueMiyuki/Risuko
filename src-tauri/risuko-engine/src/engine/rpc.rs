@@ -763,10 +763,22 @@ async fn current_options(state: &RpcState) -> EngineOptions {
     EngineOptions { global }
 }
 
+// a saved login is the user's to hand out, never an RPC client's
+fn refuse_saved_login(options: &Map<String, Value>) -> Result<(), RpcError> {
+    match options.contains_key(super::saved_login::OPTION) {
+        true => Err(invalid_params(format!(
+            "{} can only be set from the app",
+            super::saved_login::OPTION
+        ))),
+        false => Ok(()),
+    }
+}
+
 async fn check_save_options(
     state: &RpcState,
     options: &Map<String, Value>,
 ) -> Result<(), RpcError> {
+    refuse_saved_login(options)?;
     let names_a_path = ["dir", "out"]
         .into_iter()
         .chain(rpc_paths::FILE_OPTIONS)
@@ -1084,6 +1096,7 @@ fn dispatch_method<'a>(
                         });
                     }
                 }
+                refuse_saved_login(&opts)?;
                 let allow_any_dir = rpc_paths::allows_any_dir(&current_options(state).await);
                 rpc_paths::check_global_options(&opts, allow_any_dir).map_err(invalid_params)?;
                 state.manager.change_global_option(opts).await;
@@ -2887,6 +2900,42 @@ mod tests {
 
     const PASTED_KEY: &str =
         "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----";
+
+    #[tokio::test]
+    async fn a_saved_login_cannot_be_named_over_rpc() {
+        let (state, _config_dir) = make_rpc_state("secret").await;
+        let options = json!({"saved-login": "some-destination"});
+        let added = add_paused(&state, json!({})).await;
+        let gid = added["result"].as_str().unwrap().to_string();
+        for allowed_any_dir in [false, true] {
+            if allowed_any_dir {
+                allow_any_dir(&state).await;
+            }
+            let response = add_paused(&state, options.clone()).await;
+            assert!(refused(&response), "{response}");
+            assert!(
+                error_message(&response).contains("saved-login can only be set from the app"),
+                "{response}"
+            );
+            let edits = [
+                ("aria2.changeOption", vec![json!(gid), options.clone()]),
+                (
+                    "risuko.updateTask",
+                    vec![json!(gid), json!({ "options": options })],
+                ),
+                ("aria2.changeGlobalOption", vec![options.clone()]),
+            ];
+            for (method, params) in edits {
+                let response = call(&state, method, params).await;
+                assert!(refused(&response), "{method}: {response}");
+            }
+        }
+        assert_eq!(task_count(&state).await, 1);
+        let task = state.manager.get_option(&gid).await.unwrap();
+        assert!(task.get("saved-login").is_none(), "{task}");
+        let global = state.manager.get_global_option().await;
+        assert!(global.get("saved-login").is_none(), "{global}");
+    }
 
     #[tokio::test]
     async fn sftp_key_files_need_the_switch() {

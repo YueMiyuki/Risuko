@@ -654,7 +654,6 @@ fn is_plain_http_mirror_uri(uri: &str, options: &Map<String, Value>) -> bool {
         || engine::adc::is_adc_uri(uri)
         || engine::gnutella::is_gnutella_uri(uri)
         || engine::g2::is_g2_uri(uri)
-        || engine::gift::is_gift_uri(uri)
     {
         return false;
     }
@@ -669,9 +668,25 @@ pub fn decode_thunder_uri(uri: String) -> Option<String> {
     torrent::decode_thunder_uri(&uri)
 }
 
+fn saved_login_fits(
+    options: &Map<String, Value>,
+    uri: &str,
+    destinations: &[engine::upload::UploadSinkRecord],
+) -> bool {
+    let chosen = options
+        .get(engine::saved_login::OPTION)
+        .and_then(Value::as_str);
+    let (Some(id), Ok(link)) = (chosen, engine::ftp::parse_ftp_uri(uri)) else {
+        return false;
+    };
+    destinations.iter().any(|destination| {
+        destination.id == id && engine::saved_login::login_for(&destination.config, &link).is_some()
+    })
+}
+
 #[tauri::command]
 pub async fn add_uri(
-    _state: tauri::State<'_, crate::state::AppState>,
+    state: tauri::State<'_, crate::state::AppState>,
     uris: Vec<String>,
     outs: Option<Vec<String>>,
     options: Option<Value>,
@@ -693,6 +708,10 @@ pub async fn add_uri(
     let base_options = match options {
         Some(Value::Object(map)) => map,
         _ => Map::new(),
+    };
+    let destinations = match base_options.contains_key(engine::saved_login::OPTION) {
+        true => state.upload_sinks.list_sinks().await,
+        false => Vec::new(),
     };
 
     let manager = engine::get_manager().await.ok_or("Engine not running")?;
@@ -723,6 +742,7 @@ pub async fn add_uri(
             .all(|u| is_plain_http_mirror_uri(u, &base_options))
     {
         let mut task_options = base_options.clone();
+        task_options.remove(engine::saved_login::OPTION);
         let preferred_out = out_list
             .iter()
             .map(|value| value.trim())
@@ -753,6 +773,9 @@ pub async fn add_uri(
 
     for (index, uri) in normalized_uris.iter().enumerate() {
         let mut task_options = base_options.clone();
+        if !saved_login_fits(&task_options, uri, &destinations) {
+            task_options.remove(engine::saved_login::OPTION);
+        }
 
         let preferred_out = out_list
             .get(index)

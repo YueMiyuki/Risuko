@@ -1,5 +1,5 @@
-export const TASK_PAGE_SIZE = 5000;
-export const TASK_LIST_MAX_ROWS = 50000;
+const TASK_PAGE_SIZE = 5000;
+const TASK_LIST_MAX_ROWS = 50000;
 
 export async function fetchAllPages<T extends { gid: string }>(
 	fetchPage: (offset: number, num: number) => Promise<T[] | null | undefined>,

@@ -22,7 +22,6 @@ export default {
 	username: "Nama pengguna",
 	password: "Kata sandi",
 	credentials: "Autentikasi",
-	advanced: "Lanjutan",
 	allowInsecure: "Izinkan sertifikat yang ditandatangani sendiri",
 	allowInsecureHint:
 		"Lewati validasi sertifikat TLS. Aktifkan hanya untuk server privat tepercaya.",
@@ -52,7 +51,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Negosiasikan TLS eksplisit (FTPS) pada kanal kontrol.",
 	postAction: "Setelah Unggah",
-	postActionHint: "Tindakan terhadap berkas lokal setelah unggahan selesai.",
 	postKeep: "Pertahankan berkas lokal",
 	postTrash: "Hapus berkas lokal",
 	postMove: "Pindahkan ke folder",
@@ -61,7 +59,6 @@ export default {
 	confirmRemoveTitle: "Hapus tujuan?",
 	confirmRemove:
 		"Tujuan ini dan semua aturan yang merujuk padanya akan dihapus. Unggahan yang sedang berjalan tetap dilanjutkan hingga selesai.",
-	testing: "Menguji…",
 	testOk: "Koneksi berhasil",
 	testFail: "Koneksi gagal",
 	errLabelRequired: "Label wajib diisi.",
@@ -91,7 +88,6 @@ export default {
 	jobStatusCancelled: "Dibatalkan",
 	cancel: "Batal",
 	save: "Simpan",
-	close: "Tutup",
 
 	rules: "Aturan Perutean",
 	rulesHint:
@@ -101,11 +97,7 @@ export default {
 		"Tambahkan setidaknya satu tujuan cloud sebelum membuat aturan.",
 	addRule: "Tambah Aturan",
 	editRule: "Sunting Aturan",
-	clear: "Bersihkan",
-	selected: "dipilih",
 	any: "Apa saja",
-	ruleMatchSection: "Cocok jika",
-	rulePreview: "Pratinjau",
 	unnamedRule: "Aturan tanpa judul",
 	removed: "“{{label}}” dihapus",
 	deleteRule: "Hapus aturan",
@@ -117,23 +109,12 @@ export default {
 	ruleTarget: "Kirim ke tujuan",
 	ruleTargetPlaceholder: "Pilih tujuan…",
 	ruleCategories: "Kategori",
-	ruleCategoriesHint:
-		"Cocokkan berkas yang diklasifikasikan Risuko ke dalam kategori ini.",
 	selectCategories: "Kategori apa saja",
 	ruleTaskKinds: "Jenis tugas",
-	ruleTaskKindsHint:
-		"Batasi pada jenis tugas tertentu. Kosongkan untuk mencocokkan semua.",
 	selectTaskKinds: "Jenis tugas apa saja",
 	ruleExtensions: "Ekstensi",
-	ruleExtensionsHint:
-		"Dipisahkan koma atau spasi, tanpa titik di depan. Contoh: mp4 mkv iso",
 	ruleSize: "Ukuran berkas",
 	ruleAnySize: "apa saja",
-	ruleMinSize: "Ukuran min (MB)",
-	ruleMaxSize: "Ukuran maks (MB)",
-	ruleMaxSizePlaceholder: "tanpa batas",
-	ruleSizeHint:
-		"Kedua batas bersifat inklusif. Kosongkan atau isi 0 untuk melewati.",
 	ruleConditionsHint:
 		"Semua kondisi yang diatur harus cocok. Baris kosong cocok dengan apa saja.",
 	ruleEnabled: "Aktif",
@@ -145,7 +126,6 @@ export default {
 	errRuleSinkRequired: "Pilih tujuan untuk perutean.",
 	errRuleSizeRange:
 		"Ukuran min harus kurang dari atau sama dengan ukuran maks.",
-	credentialSyncFailed: "Sinkronisasi kredensial gagal",
 	cat_music: "Musik",
 	cat_video: "Video",
 	cat_image: "Gambar",

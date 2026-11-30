@@ -21,7 +21,6 @@ export default {
 	username: "Brukernavn",
 	password: "Passord",
 	credentials: "Autentisering",
-	advanced: "Avansert",
 	allowInsecure: "Tillat selvsignerte sertifikater",
 	allowInsecureHint:
 		"Hopp over validering av TLS-sertifikat. Aktiver bare for pålitelige private servere.",
@@ -51,8 +50,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Forhandle eksplisitt TLS (FTPS) på kontrollkanalen.",
 	postAction: "Etter opplasting",
-	postActionHint:
-		"Hva som skal skje med den lokale filen når opplastingen er fullført.",
 	postKeep: "Behold lokal fil",
 	postTrash: "Slett lokal fil",
 	postMove: "Flytt til mappe",
@@ -61,7 +58,6 @@ export default {
 	confirmRemoveTitle: "Fjerne målet?",
 	confirmRemove:
 		"Dette målet og alle regler som refererer til det, fjernes. Aktive opplastinger fullføres.",
-	testing: "Tester…",
 	testOk: "Tilkoblingen lyktes",
 	testFail: "Tilkoblingen mislyktes",
 	errLabelRequired: "Navn er påkrevd.",
@@ -91,7 +87,6 @@ export default {
 	jobStatusCancelled: "Avbrutt",
 	cancel: "Avbryt",
 	save: "Lagre",
-	close: "Lukk",
 
 	rules: "Rutingregler",
 	rulesHint:
@@ -100,11 +95,7 @@ export default {
 	rulesNeedSink: "Legg til minst ett skymål før du oppretter regler.",
 	addRule: "Legg til regel",
 	editRule: "Rediger regel",
-	clear: "Tøm",
-	selected: "valgt",
 	any: "Alle",
-	ruleMatchSection: "Samsvarer når",
-	rulePreview: "Forhåndsvisning",
 	unnamedRule: "Regel uten navn",
 	removed: "Fjernet «{{label}}»",
 	deleteRule: "Slett regel",
@@ -116,23 +107,12 @@ export default {
 	ruleTarget: "Send til mål",
 	ruleTargetPlaceholder: "Velg et mål…",
 	ruleCategories: "Kategorier",
-	ruleCategoriesHint:
-		"Samsvarer med filer som Risuko klassifiserer i disse kategoriene.",
 	selectCategories: "Alle kategorier",
 	ruleTaskKinds: "Oppgavetyper",
-	ruleTaskKindsHint:
-		"Begrens til bestemte oppgavetyper. La stå tom for å samsvare med alle.",
 	selectTaskKinds: "Alle oppgavetyper",
 	ruleExtensions: "Filetternavn",
-	ruleExtensionsHint:
-		"Atskilt med komma eller mellomrom, uten innledende punktum. Eksempel: mp4 mkv iso",
 	ruleSize: "Filstørrelse",
 	ruleAnySize: "alle",
-	ruleMinSize: "Min. størrelse (MB)",
-	ruleMaxSize: "Maks. størrelse (MB)",
-	ruleMaxSizePlaceholder: "ingen grense",
-	ruleSizeHint:
-		"Begge grensene er inkluderende. La stå tom eller 0 for å hoppe over.",
 	ruleConditionsHint:
 		"Alle angitte betingelser må samsvare. Tomme rader samsvarer med alt.",
 	ruleEnabled: "Aktivert",
@@ -143,7 +123,6 @@ export default {
 	errRuleSinkRequired: "Velg et mål å rute til.",
 	errRuleSizeRange:
 		"Min. størrelse må være mindre enn eller lik maks. størrelse.",
-	credentialSyncFailed: "Synkronisering av legitimasjon mislyktes",
 	cat_music: "Musikk",
 	cat_video: "Video",
 	cat_image: "Bilde",

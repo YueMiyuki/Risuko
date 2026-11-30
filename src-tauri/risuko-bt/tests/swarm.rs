@@ -1,10 +1,8 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::time::Duration;
 
-use bytes::Bytes;
 use risuko_bt::core::hash::Id20;
 use risuko_bt::core::metainfo::{TorrentMeta, TorrentMetaInfo, ValidatedTorrentMetaV1Info};
 use risuko_bt::limiter::RateLimiter;
@@ -896,12 +894,6 @@ async fn a_paused_download_resumes_and_completes() {
     let got = std::fs::read(leech_dir.path().join(&meta.info.name)).unwrap();
     assert_eq!(got.len(), payload.len(), "length mismatch");
     assert_eq!(got, payload, "payload mismatch");
-}
-
-#[test]
-fn sanity_bytes_type_exists() {
-    let _ = Bytes::from_static(b"");
-    let _ = PathBuf::new();
 }
 
 mod v2 {

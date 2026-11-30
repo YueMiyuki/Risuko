@@ -1,5 +1,9 @@
 import { startupOnlyKeys } from "@shared/configKeys";
-import { type AppConfig, redactProxySettings } from "@shared/types/config";
+import {
+	type AppConfig,
+	type DefaultProtocolClients,
+	redactProxySettings,
+} from "@shared/types/config";
 import type { HealthReport, RunHealthChecksParams } from "@shared/types/health";
 import type {
 	LogFileSummary,
@@ -67,11 +71,6 @@ export default class Api {
 
 	constructor() {
 		this.config = null;
-		this.init();
-	}
-
-	async init() {
-		this.config = await this.loadConfig();
 	}
 
 	async loadConfig(): Promise<AppConfig> {
@@ -641,13 +640,17 @@ export default class Api {
 			id?: string;
 			createdAt?: number;
 		},
+		loginFrom?: string,
 	) {
 		const payload: UploadSinkRecord = {
 			...record,
 			id: record.id ?? "",
 			createdAt: record.createdAt ?? 0,
 		};
-		return invoke<UploadSinkRecord>("add_upload_sink", { record: payload });
+		return invoke<UploadSinkRecord>("add_upload_sink", {
+			record: payload,
+			loginFrom: loginFrom ?? null,
+		});
 	}
 
 	updateUploadSink(record: UploadSinkRecord) {
@@ -703,14 +706,6 @@ export default class Api {
 		return invoke<{ enabled: boolean; backend: string }>("vault_status");
 	}
 
-	vaultPutCredential(id: string, secrets: Record<string, string | undefined>) {
-		return invoke("vault_put_credential", { id, secrets });
-	}
-
-	vaultRemoveCredential(id: string) {
-		return invoke("vault_remove_credential", { id });
-	}
-
 	listBrowsers() {
 		return invoke<BrowserInfo[]>("list_browsers_cmd");
 	}
@@ -750,6 +745,17 @@ export default class Api {
 
 	captureUserAgent() {
 		return invoke<{ userAgent: string }>("capture_user_agent");
+	}
+
+	getDefaultProtocolClients() {
+		return invoke<DefaultProtocolClients>("default_protocol_clients");
+	}
+
+	setDefaultProtocolClient(group: string, enabled: boolean) {
+		return invoke<DefaultProtocolClients>("set_default_protocol_client", {
+			group,
+			enabled,
+		});
 	}
 }
 

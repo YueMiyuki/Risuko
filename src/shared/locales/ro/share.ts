@@ -9,7 +9,6 @@ export default {
 	"send-title": "Trimite fișiere",
 	"send-description":
 		"Alegeți fișierele de partajat. Destinatarul introduce codul sau deschide linkul.",
-	"choose-files": "Alege fișiere",
 	"add-files": "Adaugă fișiere",
 	"add-folder": "Adaugă folder",
 	"generate-code": "Generează cod",

@@ -34,8 +34,6 @@ export default {
 		error: "Feil",
 		unknown: "Ukjent",
 	},
-	"engine-not-running": "Motoren kjører ikke",
-	overall: "Totalt",
 	statuses: {
 		ok: "Frisk",
 		warn: "Advarsel",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "Start motor på nytt",
 		"open-log-dir": "Åpne loggmappe",
 	},
-	summary: "{{ok}} friske, {{warn}} advarsler, {{fail}} mislykkede",
 };

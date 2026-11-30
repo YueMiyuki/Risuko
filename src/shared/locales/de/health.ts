@@ -35,8 +35,6 @@ export default {
 		error: "Fehler",
 		unknown: "Unbekannt",
 	},
-	"engine-not-running": "Engine läuft nicht",
-	overall: "Gesamt",
 	statuses: {
 		ok: "Gesund",
 		warn: "Warnung",
@@ -58,5 +56,4 @@ export default {
 		"restart-engine": "Engine neu starten",
 		"open-log-dir": "Protokollordner öffnen",
 	},
-	summary: "{{ok}} gesund, {{warn}} Warnungen, {{fail}} Fehler",
 };

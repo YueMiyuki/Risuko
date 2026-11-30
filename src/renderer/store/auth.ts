@@ -72,7 +72,6 @@ interface AuthState {
 	user: SyncUser | null;
 	token: string | null;
 	isLoggedIn: boolean;
-	loading: boolean;
 	serverConfig: {
 		email: boolean;
 		github: boolean;
@@ -85,7 +84,6 @@ export const useAuthStore = defineStore("auth", {
 		user: null,
 		token: null,
 		isLoggedIn: false,
-		loading: false,
 		serverConfig: null,
 	}),
 	getters: {

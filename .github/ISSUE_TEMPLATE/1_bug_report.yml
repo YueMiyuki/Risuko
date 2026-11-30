@@ -67,7 +67,7 @@ body:
       label: Validations
       description: Before submitting the issue, please make sure you do the following
       options:
-        - label: Follow our [Code of Conduct](https://github.com/YueMiyuki/Risuko/blob/master/docs/CODE_OF_CONDUCT.md)
+        - label: Follow our [Code of Conduct](https://github.com/YueMiyuki/Risuko/blob/main/docs/CODE_OF_CONDUCT.md)
           required: true
         - label: Check that there isn't already an issue that reports the same bug to avoid creating a duplicate.
           required: true

@@ -1,4 +1,4 @@
-use crate::engine::archive_pipeline::{cleanup_after_success, is_archive_volume_name, CleanupMode};
+use crate::engine::archive_pipeline::{cleanup_after_success, CleanupMode};
 use crate::engine::task::{DownloadTask, UsenetRepairFailure, UsenetTaskData, UsenetTaskFile};
 use crate::engine::usenet::{
     deferred_par2_volumes, file_role, FileRole, NzbSegment, UsenetCredentialResolver,
@@ -40,7 +40,6 @@ impl UsenetCredentialResolver for AnonymousCredentialResolver {
     }
 }
 
-const WARNING_ARCHIVE_CLEANUP_UNSUPPORTED: &str = "archive-cleanup-unsupported";
 const WARNING_CLEANUP_INCOMPLETE: &str = "cleanup-incomplete";
 const WARNING_PAR2_UNVERIFIED: &str = "par2-unverified";
 
@@ -935,7 +934,8 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     let assembly_limits = YencAssemblyLimits::new(
         archive_limits.max_entry_bytes,
         archive_limits.max_expanded_bytes,
-    )?;
+    )?
+    .with_expansion_ratio(archive_limits.max_compression_ratio);
     let mut assembly_budget = YencAssemblyBudget::default();
     let destination = PathBuf::from(&task.dir);
     tokio::fs::create_dir_all(&destination)
@@ -1013,6 +1013,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
                 source_path: file.report.source_path().to_path_buf(),
                 output_path: file.report.output.clone(),
                 expected_size: file.report.expected_size,
+                listed_bytes: file_bytes(file.index),
             })
             .collect();
         let unavailable = assembled
@@ -1161,19 +1162,12 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     }
     ensure_usenet_active_time(&active_time, archive_limits.max_active_seconds)?;
     completed.store(total.load(Ordering::Relaxed), Ordering::Relaxed);
-    let (cleanup_mode, downgrade_warning) = cleanup_mode_for_task(metadata, options);
-    let (par2_inputs, archive_inputs) = cleanup_inputs(&assembled, false, &promoted_outputs);
     let par2_inputs = if par2_warning.is_some() {
         Vec::new()
     } else {
-        par2_inputs
+        cleanup_inputs(&assembled, &promoted_outputs)
     };
-    let cleanup_warning = run_cleanup(
-        cleanup_mode,
-        downgrade_warning,
-        &par2_inputs,
-        &archive_inputs,
-    );
+    let cleanup_warning = run_cleanup(cleanup_mode_for_task(metadata, options), &par2_inputs);
     let warning = par2_warning.or(cleanup_warning);
     report_stage(&stage, "complete");
     Ok(UsenetDownloadOutput {
@@ -1189,14 +1183,9 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     })
 }
 
-fn run_cleanup(
-    mode: CleanupMode,
-    downgrade_warning: Option<&'static str>,
-    par2_inputs: &[PathBuf],
-    archive_inputs: &[PathBuf],
-) -> Option<&'static str> {
-    match cleanup_after_success(mode, true, par2_inputs, archive_inputs) {
-        Ok(()) => downgrade_warning,
+fn run_cleanup(mode: CleanupMode, par2_inputs: &[PathBuf]) -> Option<&'static str> {
+    match cleanup_after_success(mode, true, par2_inputs) {
+        Ok(()) => None,
         Err(error) => {
             tracing::warn!(
                 mode = ?mode,
@@ -1352,58 +1341,32 @@ async fn fetch_task_file(
     })
 }
 
-fn cleanup_mode_for_task(
-    metadata: &UsenetTaskData,
-    options: &Map<String, Value>,
-) -> (CleanupMode, Option<&'static str>) {
+fn cleanup_mode_for_task(metadata: &UsenetTaskData, options: &Map<String, Value>) -> CleanupMode {
     let configured = metadata
         .options
         .cleanup_mode
         .as_deref()
         .or_else(|| options.get("usenet-cleanup-mode").and_then(Value::as_str));
-    let mode = CleanupMode::from_setting(configured);
-    if mode == CleanupMode::DeletePar2AndVolumes {
-        tracing::warn!(
-            "Usenet archive-volume cleanup is unsupported because this worker does not verify extraction"
-        );
-        (
-            CleanupMode::DeletePar2,
-            Some(WARNING_ARCHIVE_CLEANUP_UNSUPPORTED),
-        )
-    } else {
-        (mode, None)
-    }
+    CleanupMode::from_setting(configured)
 }
 
-fn cleanup_inputs(
-    assembled: &[AssembledTaskFile],
-    archive_extraction_verified: bool,
-    promoted_outputs: &[PathBuf],
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn cleanup_inputs(assembled: &[AssembledTaskFile], promoted_outputs: &[PathBuf]) -> Vec<PathBuf> {
     let mut par2_inputs = Vec::new();
-    let mut archive_inputs = Vec::new();
     for file in assembled {
         let verified_complete = file.report.complete
             || promoted_outputs
                 .iter()
                 .any(|output| output == &file.report.output);
-        if !verified_complete {
+        if !verified_complete || !file.is_parity {
             continue;
         }
-        let target = if file.is_parity {
-            &mut par2_inputs
-        } else if archive_extraction_verified && is_archive_volume_name(&file.name) {
-            &mut archive_inputs
-        } else {
-            continue;
-        };
         for path in [&file.report.output, &file.report.part_path] {
-            if !target.iter().any(|existing| existing == path) {
-                target.push(path.clone());
+            if !par2_inputs.iter().any(|existing| existing == path) {
+                par2_inputs.push(path.clone());
             }
         }
     }
-    (par2_inputs, archive_inputs)
+    par2_inputs
 }
 
 fn is_par2_name(name: &str) -> bool {
@@ -1437,16 +1400,8 @@ fn archive_limits_for_task(
     let Some(value) = value else {
         return Ok(defaults);
     };
-    crate::engine::archive_safety::validate_limits_override_value(
-        defaults,
-        value,
-        metadata.options.archive_limit_override_confirmed
-            || options
-                .get("usenet-archive-limit-override-confirmed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-    )
-    .map_err(|error| format!("Invalid Usenet archive limits: {error:?}"))
+    crate::engine::archive_safety::validate_limits_override_value(defaults, value)
+        .map_err(|error| format!("Invalid Usenet archive limits: {error:?}"))
 }
 
 async fn reserve_output_path(
@@ -3109,21 +3064,19 @@ mod tests {
 
         assert_eq!(
             cleanup_mode_for_task(&metadata, &options),
-            (CleanupMode::DeletePar2, None)
+            CleanupMode::DeletePar2
         );
-    }
-
-    #[test]
-    fn archive_volume_cleanup_is_explicitly_unsupported_without_extraction_verification() {
-        let metadata = UsenetTaskData::default();
-        let mut options = Map::new();
-        options.insert(
-            "usenet-cleanup-mode".into(),
-            Value::String("delete-par2-and-volumes".into()),
-        );
+        let keep = UsenetTaskData {
+            options: crate::engine::task::UsenetTaskOptions {
+                cleanup_mode: Some("keep-all".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(cleanup_mode_for_task(&keep, &options), CleanupMode::KeepAll);
         assert_eq!(
-            cleanup_mode_for_task(&metadata, &options),
-            (CleanupMode::DeletePar2, Some("archive-cleanup-unsupported"))
+            cleanup_mode_for_task(&UsenetTaskData::default(), &Map::new()),
+            CleanupMode::KeepAll
         );
     }
 
@@ -3136,38 +3089,19 @@ mod tests {
         fs::write(&removable, b"x").unwrap();
 
         assert_eq!(
-            run_cleanup(
-                CleanupMode::DeletePar2,
-                None,
-                &[stuck.clone(), removable.clone()],
-                &[]
-            ),
+            run_cleanup(CleanupMode::DeletePar2, &[stuck, removable.clone()]),
             Some("cleanup-incomplete")
         );
         assert_eq!(
-            run_cleanup(
-                CleanupMode::DeletePar2,
-                Some("archive-cleanup-unsupported"),
-                &[stuck],
-                &[]
-            ),
-            Some("cleanup-incomplete")
-        );
-        assert_eq!(
-            run_cleanup(
-                CleanupMode::DeletePar2,
-                Some("archive-cleanup-unsupported"),
-                std::slice::from_ref(&removable),
-                &[]
-            ),
-            Some("archive-cleanup-unsupported")
+            run_cleanup(CleanupMode::DeletePar2, std::slice::from_ref(&removable)),
+            None
         );
         assert!(!removable.exists());
-        assert_eq!(run_cleanup(CleanupMode::KeepAll, None, &[], &[]), None);
+        assert_eq!(run_cleanup(CleanupMode::KeepAll, &[]), None);
     }
 
     #[test]
-    fn cleanup_inputs_include_final_and_partial_archive_paths_only() {
+    fn cleanup_inputs_list_parity_files_and_never_archive_volumes() {
         let dir = tempfile::tempdir().unwrap();
         let par2_output = dir.path().join("release.vol00+01.par2");
         let rar_output = dir.path().join("release.part01.rar");
@@ -3219,15 +3153,15 @@ mod tests {
             },
         ];
 
-        let (par2, archives) = cleanup_inputs(&assembled, true, &[]);
+        let par2 = cleanup_inputs(&assembled, &[]);
         assert!(par2.contains(&par2_part));
-        assert!(archives.contains(&rar_part));
         assert!(!par2.contains(&par2_sidecar));
-        assert!(!archives.contains(&rar_sidecar));
+        assert!(!par2.contains(&rar_part) && !par2.contains(&rar_sidecar));
+        assert_eq!(par2.len(), 2);
     }
 
     #[test]
-    fn cleanup_inputs_keeps_archive_volumes_until_extraction_is_verified() {
+    fn cleanup_inputs_ignore_a_lone_archive_volume() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("release.part01.rar");
         let lock = fs::File::create(dir.path().join("lock")).unwrap();
@@ -3252,8 +3186,7 @@ mod tests {
             },
         }];
 
-        let (_, archives) = cleanup_inputs(&assembled, false, &[]);
-        assert!(archives.is_empty());
+        assert!(cleanup_inputs(&assembled, &[]).is_empty());
     }
 
     #[test]
@@ -3282,19 +3215,18 @@ mod tests {
             },
         }];
 
-        let (par2, _) = cleanup_inputs(&assembled, true, &[]);
-        assert!(par2.is_empty());
+        assert!(cleanup_inputs(&assembled, &[]).is_empty());
     }
 
     #[test]
-    fn cleanup_inputs_accepts_durably_promoted_repaired_archive() {
+    fn cleanup_inputs_accept_a_durably_promoted_repaired_parity_file() {
         let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("release.part01.rar");
+        let output = dir.path().join("release.vol00+01.par2");
         let lock = fs::File::create(dir.path().join("lock")).unwrap();
         let assembled = vec![AssembledTaskFile {
             index: 0,
-            name: "release.part01.rar".into(),
-            is_parity: false,
+            name: "release.vol00+01.par2".into(),
+            is_parity: true,
             report: AssemblyReport {
                 output: output.clone(),
                 part_path: partial_path(&output),
@@ -3312,8 +3244,7 @@ mod tests {
             },
         }];
 
-        let (_, archives) = cleanup_inputs(&assembled, true, &[output]);
-        assert_eq!(archives.len(), 2);
+        assert_eq!(cleanup_inputs(&assembled, &[output]).len(), 2);
     }
 
     #[test]
@@ -3828,12 +3759,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archive_volume_cleanup_request_surfaces_a_warning_on_success() {
+    async fn the_retired_archive_cleanup_choice_finishes_without_a_warning() {
         let (result, _, _, dir, _) =
             run_scenario_with_cleanup(false, Some("delete-par2-and-volumes")).await;
         let output = result.unwrap_or_else(|error| panic!("{error}"));
 
-        assert_eq!(output.warning, Some("archive-cleanup-unsupported"));
+        assert_eq!(output.warning, None);
         assert_eq!(fs::read(dir.path().join("data.bin")).unwrap(), b"ABCDEFGH");
     }
 

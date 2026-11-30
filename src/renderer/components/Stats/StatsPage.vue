@@ -3,18 +3,18 @@
     <main class="panel-content stats-main">
       <div class="stats-toolbar">
         <div class="stats-title">
-          <h2>Stats</h2>
+          <h2>{{ $t('app.nav-stats') }}</h2>
           <span>{{ totalReceivedText }}</span>
         </div>
 
         <div class="stats-range">
           <div class="stats-picker">
-            <span>Start</span>
-            <DateTimePicker v-model="startAt" allow-past placeholder="Start" />
+            <span>{{ $t('stats.start') }}</span>
+            <DateTimePicker v-model="startAt" allow-past :placeholder="$t('stats.start')" />
           </div>
           <div class="stats-picker">
-            <span>End</span>
-            <DateTimePicker v-model="endAt" allow-past placeholder="End" />
+            <span>{{ $t('stats.end') }}</span>
+            <DateTimePicker v-model="endAt" allow-past :placeholder="$t('stats.end')" />
           </div>
           <div class="stats-presets">
             <button
@@ -24,7 +24,7 @@
               class="stats-chip"
               @click="applyPreset(preset.seconds)"
             >
-              {{ preset.label }}
+              {{ $t(`stats.preset-${preset.label}`) }}
             </button>
           </div>
         </div>
@@ -35,8 +35,8 @@
       <section class="stats-section">
         <div class="stats-section-head">
           <div>
-            <h3>Received</h3>
-            <p>{{ monthCount }} months</p>
+            <h3>{{ $t('stats.received') }}</h3>
+            <p>{{ $t('stats.month-count', { count: monthCount }) }}</p>
           </div>
           <button
             v-if="extraProtocolCount > 0"
@@ -44,14 +44,14 @@
             class="stats-link"
             @click="expandedProtocols = !expandedProtocols"
           >
-            {{ expandedProtocols ? 'Collapse' : `+ Expand ${extraProtocolCount}` }}
+            {{ expandedProtocols ? $t('stats.collapse') : $t('stats.expand', { count: extraProtocolCount }) }}
           </button>
         </div>
 
-        <div v-if="loading" class="stats-empty">Loading...</div>
-        <div v-else-if="!monthlyRows.length" class="stats-empty">No stats in this range</div>
+        <div v-if="loading" class="stats-empty">{{ $t('stats.loading') }}</div>
+        <div v-else-if="!monthlyRows.length" class="stats-empty">{{ $t('stats.empty') }}</div>
         <div v-else class="monthly-layout">
-          <div class="monthly-chart" role="img" aria-label="Monthly received bytes by protocol">
+          <div class="monthly-chart" role="img" :aria-label="$t('stats.monthly-chart-label')">
             <div
               v-for="month in monthlyRows"
               :key="month.month"
@@ -85,9 +85,9 @@
           <table class="stats-table">
             <thead>
               <tr>
-                <th>Month</th>
-                <th>Protocol</th>
-                <th>Received</th>
+                <th>{{ $t('stats.month') }}</th>
+                <th>{{ $t('stats.protocol') }}</th>
+                <th>{{ $t('stats.received') }}</th>
               </tr>
             </thead>
             <tbody>
@@ -107,8 +107,8 @@
       <section class="stats-section">
         <div class="stats-section-head stats-section-head--controls">
           <div>
-            <h3>Speed</h3>
-            <p>{{ speedPointCount }} minute buckets</p>
+            <h3>{{ $t('stats.speed') }}</h3>
+            <p>{{ $t('stats.bucket-count', { count: speedPointCount }) }}</p>
           </div>
           <div class="stats-controls">
             <div class="stats-segmented">
@@ -117,14 +117,14 @@
                 :class="{ active: splitMode === 'overall' }"
                 @click="splitMode = 'overall'"
               >
-                Overall
+                {{ $t('stats.overall') }}
               </button>
               <button
                 type="button"
                 :class="{ active: splitMode === 'protocol' }"
                 @click="splitMode = 'protocol'"
               >
-                Protocol
+                {{ $t('stats.protocol') }}
               </button>
             </div>
             <div class="stats-segmented">
@@ -133,21 +133,21 @@
                 :class="{ active: seriesMode === 'download' }"
                 @click="seriesMode = 'download'"
               >
-                Down
+                {{ $t('stats.down') }}
               </button>
               <button
                 type="button"
                 :class="{ active: seriesMode === 'upload' }"
                 @click="seriesMode = 'upload'"
               >
-                Up
+                {{ $t('stats.up') }}
               </button>
               <button
                 type="button"
                 :class="{ active: seriesMode === 'both' }"
                 @click="seriesMode = 'both'"
               >
-                Both
+                {{ $t('stats.both') }}
               </button>
             </div>
             <button
@@ -156,12 +156,12 @@
               :class="{ active: showTickLabels }"
               @click="showTickLabels = !showTickLabels"
             >
-              Labels
+              {{ $t('stats.labels') }}
             </button>
           </div>
         </div>
 
-        <div v-if="!speedLines.length" class="stats-empty">No speed samples in this range</div>
+        <div v-if="!speedLines.length" class="stats-empty">{{ $t('stats.speed-empty') }}</div>
         <div v-else class="speed-chart-wrap">
           <div
             class="speed-chart-stage"
@@ -202,12 +202,12 @@
               <text
                 class="speed-axis-label speed-axis-label--y"
                 :transform="`translate(18 ${CHART_PAD_TOP + CHART_PLOT_HEIGHT / 2}) rotate(-90)`"
-              >Speed</text>
+              >{{ $t('stats.speed') }}</text>
               <text
                 class="speed-axis-label speed-axis-label--x"
                 :x="chartWidth / 2"
                 :y="chartHeight - 7"
-              >Time</text>
+              >{{ $t('stats.time') }}</text>
               <path
                 v-for="line in speedLines"
                 :key="line.key"
@@ -285,11 +285,14 @@ import type {
 import { bytesToSize } from "@shared/utils";
 import { computed, ref, watch } from "vue";
 import api from "@/api";
+import { getLocaleManager } from "@/components/Locale";
 import DateTimePicker from "@/components/ui/date-time-picker/DateTimePicker.vue";
 import { flushDownloadStatsMinute } from "@/store/task";
 import { bucketByTime, type TimeBucket } from "@/utils/downsample";
 
 defineOptions({ name: "StatsPage" });
+
+const t = getLocaleManager().getI18n().t;
 
 const TOP_PROTOCOL_COUNT = 5;
 const MAX_SPEED_POINTS = 1000;
@@ -384,13 +387,13 @@ const protocolLabel = (protocol: string) => {
 		ftp: "FTP",
 		ed2k: "ED2K",
 		m3u8: "M3U8",
-		media: "Media",
+		media: t("stats.protocol-media"),
 		adc: "ADC",
 		g2: "G2",
-		gift: "GiFT",
 		gnutella: "Gnutella",
-		unknown: "Unknown",
-		other: "Other",
+		unknown: t("stats.protocol-unknown"),
+		other: t("stats.protocol-other"),
+		overall: t("stats.overall"),
 	};
 	return labels[protocol] || protocol.toUpperCase();
 };
@@ -646,7 +649,7 @@ const speedLines = computed<SpeedLine[]>(() => {
 	const raw = protocols.flatMap((protocol, slot) =>
 		metrics.map((metric) => ({
 			key: `${protocol}:${metric}`,
-			label: `${protocolLabel(protocol)} ${metric === "download" ? "Down" : "Up"}`,
+			label: `${protocolLabel(protocol)} ${t(metric === "download" ? "stats.down" : "stats.up")}`,
 			metric,
 			protocol,
 			color: colorForSpeedLine(protocol, metric),
@@ -804,7 +807,7 @@ async function loadStats() {
 		if (loadId !== loadStatsId) {
 			return;
 		}
-		error.value = (err as Error).message || "Failed to load stats";
+		error.value = (err as Error).message || t("stats.load-failed");
 		stats.value = null;
 	} finally {
 		if (loadId === loadStatsId) {
@@ -954,12 +957,12 @@ watch([splitMode, seriesMode, expandedProtocols], clearSpeedHover);
 .stats-segmented button {
 	height: 30px;
 	border: 0;
-	border-right: 1px solid var(--color-border);
+	border-inline-end: 1px solid var(--color-border);
 	padding: 0 10px;
 }
 
 .stats-segmented button:last-child {
-	border-right: 0;
+	border-inline-end: 0;
 }
 
 .stats-error {
@@ -1043,12 +1046,12 @@ watch([splitMode, seriesMode, expandedProtocols], clearSpeedHover);
 .stats-table td {
 	border-top: 1px solid var(--color-border);
 	padding: 8px 6px;
-	text-align: left;
+	text-align: start;
 }
 
 .stats-table th:last-child,
 .stats-table td:last-child {
-	text-align: right;
+	text-align: end;
 }
 
 .speed-chart-wrap {

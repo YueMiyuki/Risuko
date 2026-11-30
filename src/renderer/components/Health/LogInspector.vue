@@ -102,6 +102,7 @@
 <script lang="ts">
 import { AlertCircle, FileText, RefreshCw, Search } from "@lucide/vue";
 import type { LogEntry, LogLevel } from "@shared/types/log";
+import { ltrValue } from "@shared/utils/format";
 import { mapState } from "pinia";
 import { Button } from "@/components/ui/button";
 import {
@@ -205,7 +206,7 @@ export default {
 		},
 		formatFileSize(value: number): string {
 			if (!Number.isFinite(value) || value < 1024) {
-				return `${Math.max(0, Number(value) || 0)} B`;
+				return ltrValue(`${Math.max(0, Number(value) || 0)} B`);
 			}
 			const units = ["KB", "MB", "GB"];
 			let size = value;
@@ -217,7 +218,7 @@ export default {
 					break;
 				}
 			}
-			return `${size.toFixed(size >= 10 ? 0 : 1)} ${unit}`;
+			return ltrValue(`${size.toFixed(size >= 10 ? 0 : 1)} ${unit}`);
 		},
 	},
 };

@@ -1,5 +1,4 @@
 export default {
-	sync: "Synchronisation",
 	"cloud-sync": "Synchronisation cloud",
 	"cloud-sync-description":
 		"Synchronisez vos préférences entre vos appareils grâce au stockage cloud.",
@@ -22,8 +21,6 @@ export default {
 		"Envoyez les paramètres locaux vers le cloud ou récupérez-les depuis le cloud sur cet appareil.",
 	"cloud-sync-push": "Envoyer vers le cloud",
 	"cloud-sync-pull": "Récupérer depuis le cloud",
-	"cloud-sync-sync-now": "Synchroniser maintenant",
-	"cloud-sync-restore": "Restaurer depuis le cloud",
 	"cloud-sync-syncing": "Synchronisation...",
 	"cloud-sync-success": "Paramètres synchronisés avec succès",
 	"cloud-sync-restore-success": "Paramètres restaurés depuis le cloud",
@@ -50,7 +47,6 @@ export default {
 	"category-system": "Système",
 	"category-engine": "Moteur externe",
 	"category-dns": "DNS",
-	"category-protocols": "Protocoles",
 	"category-logs": "Journaux",
 	"category-credentials": "Identifiants",
 	"category-bittorrent": "BitTorrent",
@@ -74,12 +70,10 @@ export default {
 	"login-github": "Continuer avec GitHub",
 	"login-invalid-email": "Veuillez saisir une adresse e-mail valide",
 	"login-invalid-code": "Veuillez saisir un code valide à 6 chiffres",
-	"login-fail": "Échec de la connexion",
 	"login-otp-fail": "Échec de l’envoi du code de vérification",
 	"login-verify-fail": "Code de vérification invalide ou expiré",
 	"login-verify-success": "Connexion réussie",
 	"login-logged-in-as": "Connecté en tant que",
-	"login-token-invalid": "Session expirée, veuillez vous reconnecter",
 	"login-no-methods":
 		"Aucune méthode de connexion n’est disponible sur ce serveur",
 	"login-required":

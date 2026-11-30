@@ -361,23 +361,6 @@ export default {
 		changeCurrentList() {
 			useTaskStore().changeCurrentList(this.status);
 		},
-		directAddTask(uri, options = {}) {
-			const uris = [uri];
-			const payload = {
-				uris,
-				outs: [] as string[],
-				options: {
-					...options,
-				},
-			};
-			return useTaskStore()
-				.addUri(payload)
-				.then(() => true)
-				.catch((err) => {
-					this.$msg.error(err?.message || String(err));
-					return false;
-				});
-		},
 		showAddTaskDialog(
 			uri: string,
 			options: { header?: string; [key: string]: unknown } = {},
@@ -400,7 +383,7 @@ export default {
 			appStore.showAddTaskDialog(ADD_TASK_TYPE.URI);
 		},
 		async resolveFullTask(task) {
-			if (!task?.gid || task._isFileEntry) {
+			if (!task?.gid) {
 				return task;
 			}
 			try {
@@ -516,10 +499,8 @@ export default {
 			const loadingText = this.$t("task.loading-batch-delete-task");
 			return this.withTaskActionLoading(loadingText, async () => {
 				const gids = [...new Set(taskList.map((task) => task.gid))];
-				const fileEntries = taskList.filter((task) => task._isFileEntry);
-				const taskEntries = taskList.filter((task) => !task._isFileEntry);
 				const fileTargets = isRemoveWithFiles
-					? await this.resolveFullTasks([...fileEntries, ...taskEntries])
+					? await this.resolveFullTasks(taskList)
 					: [];
 				const removed = await this.removeTaskItems(gids);
 				if (isRemoveWithFiles && removed) {

@@ -23,7 +23,6 @@ export default {
 	username: "Felhasználónév",
 	password: "Jelszó",
 	credentials: "Hitelesítés",
-	advanced: "Haladó",
 	allowInsecure: "Önaláírt tanúsítványok engedélyezése",
 	allowInsecureHint:
 		"A TLS-tanúsítványok ellenőrzésének kihagyása. Csak megbízható privát kiszolgálókhoz kapcsolja be.",
@@ -53,7 +52,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Explicit TLS (FTPS) egyeztetése a vezérlőcsatornán.",
 	postAction: "Feltöltés után",
-	postActionHint: "Mi legyen a helyi fájllal a feltöltés befejezése után.",
 	postKeep: "Helyi fájl megtartása",
 	postTrash: "Helyi fájl törlése",
 	postMove: "Áthelyezés mappába",
@@ -62,7 +60,6 @@ export default {
 	confirmRemoveTitle: "Eltávolítja a célt?",
 	confirmRemove:
 		"Ez a cél és az arra hivatkozó szabályok el lesznek távolítva. Az aktív feltöltések befejeződnek.",
-	testing: "Tesztelés…",
 	testOk: "A kapcsolat sikeres",
 	testFail: "A kapcsolat sikertelen",
 	errLabelRequired: "A címke kötelező.",
@@ -92,7 +89,6 @@ export default {
 	jobStatusCancelled: "Megszakítva",
 	cancel: "Mégse",
 	save: "Mentés",
-	close: "Bezárás",
 
 	rules: "Irányítási szabályok",
 	rulesHint:
@@ -103,11 +99,7 @@ export default {
 		"Szabályok létrehozása előtt adjon hozzá legalább egy felhőcélt.",
 	addRule: "Szabály hozzáadása",
 	editRule: "Szabály szerkesztése",
-	clear: "Törlés",
-	selected: "kijelölve",
 	any: "Bármely",
-	ruleMatchSection: "Egyezés, ha",
-	rulePreview: "Előnézet",
 	unnamedRule: "Névtelen szabály",
 	removed: "„{{label}}” eltávolítva",
 	deleteRule: "Szabály törlése",
@@ -119,23 +111,12 @@ export default {
 	ruleTarget: "Küldés a célhoz",
 	ruleTargetPlaceholder: "Válasszon célt…",
 	ruleCategories: "Kategóriák",
-	ruleCategoriesHint:
-		"A Risuko által ezekbe a kategóriákba sorolt fájlok egyeznek.",
 	selectCategories: "Bármely kategória",
 	ruleTaskKinds: "Feladattípusok",
-	ruleTaskKindsHint:
-		"Szűkítés adott feladattípusokra. Hagyja üresen, hogy bármelyikre egyezzen.",
 	selectTaskKinds: "Bármely feladattípus",
 	ruleExtensions: "Kiterjesztések",
-	ruleExtensionsHint:
-		"Vesszővel vagy szóközzel elválasztva, kezdő pont nélkül. Példa: mp4 mkv iso",
 	ruleSize: "Fájlméret",
 	ruleAnySize: "bármely",
-	ruleMinSize: "Min. méret (MB)",
-	ruleMaxSize: "Max. méret (MB)",
-	ruleMaxSizePlaceholder: "nincs korlát",
-	ruleSizeHint:
-		"Mindkét határ beleértendő. A kihagyáshoz hagyja üresen, vagy adjon meg 0-t.",
 	ruleConditionsHint:
 		"Minden megadott feltételnek teljesülnie kell. Az üres sorok bármire egyeznek.",
 	ruleEnabled: "Engedélyezve",
@@ -146,7 +127,6 @@ export default {
 	confirmRemoveRule: "Ez a szabály törlődik. A célok megmaradnak.",
 	errRuleSinkRequired: "Válasszon célt az irányításhoz.",
 	errRuleSizeRange: "A min. méret nem lehet nagyobb a max. méretnél.",
-	credentialSyncFailed: "A hitelesítő adatok szinkronizálása nem sikerült",
 	cat_music: "Zene",
 	cat_video: "Videó",
 	cat_image: "Kép",

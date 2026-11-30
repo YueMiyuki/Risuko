@@ -450,7 +450,7 @@ body,
 }
 
 .flyout-task-sizes {
-	margin-left: auto;
+	margin-inline-start: auto;
 	font-variant-numeric: tabular-nums;
 }
 

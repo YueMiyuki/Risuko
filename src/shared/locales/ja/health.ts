@@ -34,8 +34,6 @@ export default {
 		error: "エラー",
 		unknown: "不明",
 	},
-	"engine-not-running": "エンジンが起動していません",
-	overall: "全体",
 	statuses: {
 		ok: "正常",
 		warn: "警告",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "エンジンを再起動",
 		"open-log-dir": "ログフォルダを開く",
 	},
-	summary: "{{ok}} 正常、{{warn}} 警告、{{fail}} 失敗",
 };

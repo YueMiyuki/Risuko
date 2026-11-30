@@ -35,8 +35,6 @@ export default {
 		error: "Erro",
 		unknown: "Desconhecido",
 	},
-	"engine-not-running": "O mecanismo não está em execução",
-	overall: "Geral",
 	statuses: {
 		ok: "Saudável",
 		warn: "Aviso",
@@ -58,5 +56,4 @@ export default {
 		"restart-engine": "Reiniciar mecanismo",
 		"open-log-dir": "Abrir pasta de registros",
 	},
-	summary: "{{ok}} saudáveis, {{warn}} avisos, {{fail}} falhas",
 };

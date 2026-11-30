@@ -3,16 +3,11 @@ export default {
 	advanced: "Gelişmiş",
 	cloudSinks: "Bulut hedefleri",
 	usenet: "Usenet",
-	search: "Ara",
 	"search-placeholder": "Tüm ayarlarda ara",
 	"search-all-tabs": "Tüm ayarlar",
 	"search-results": "{{count}} eşleşen ayar",
 	"search-no-results": "Eşleşen ayar bulunamadı",
 	"search-clear": "Aramayı temizle",
-	"search-go-to-tab": "Ayarı aç",
-	"search-more-results": "Daha fazla sonuç görmek için aramanızı daraltın",
-	"usenet-tips":
-		"NNTP sağlayıcılarını ve güvenli arşiv temizleme varsayılanlarını yönetin.",
 	"usenet-profiles": "Sağlayıcı profilleri",
 	"usenet-profiles-tips":
 		"Sağlayıcı önceliğini, güvenliği, kimlik doğrulamayı ve bağlantı sınırlarını yapılandırın.",
@@ -91,9 +86,6 @@ export default {
 	"usenet-cleanup-par2": "PAR2 dosyalarını sil",
 	"usenet-cleanup-par2-tips":
 		"Eşlik dosyalarını kaldırır ancak indirilen arşiv ciltlerini korur.",
-	"usenet-cleanup-all": "PAR2 ve arşiv ciltlerini sil",
-	"usenet-cleanup-all-tips":
-		"Çıkarma başarılı olduktan sonra eşlik dosyalarını ve arşiv ciltlerini kaldırır.",
 	"usenet-archive-safety": "Arşiv güvenliği",
 	"usenet-limits-defaults":
 		"Görev genelindeki sınırlar, doğrulama ve çıkarma sırasında depolamayı ve işlemeyi korur.",
@@ -102,7 +94,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} girdi · toplam {{total}} genişleme · girdi başına {{perEntry}}",
 	"usenet-limits-secondary-summary":
-		"{{ratio}}:1 oran · {{depth}} iç içe düzey · {{reserve}} boş alan payı · {{hours}} etkin saat",
+		"{{ratio}}:1 oran · {{reserve}} boş alan payı · {{hours}} etkin saat",
 	"usenet-customize-limits": "Sınırları özelleştir",
 	"usenet-hide-limits": "Sınırları gizle",
 	"usenet-limits-adjusted": "Senkronize edilen sınırlar ayarlandı",
@@ -111,12 +103,10 @@ export default {
 	"usenet-max-entries": "Maksimum girdi",
 	"usenet-max-expanded": "Toplam genişletilmiş boyut",
 	"usenet-max-entry": "Tek girdi boyutu",
-	"usenet-max-depth": "İç içe geçme derinliği",
 	"usenet-max-ratio": "Sıkıştırma oranı",
 	"usenet-free-space-reserve": "Boş alan payı",
 	"usenet-max-active-time": "Etkin işleme süresi",
 	"usenet-unit-entries": "girdi",
-	"usenet-unit-levels": "düzey",
 	"usenet-unit-hours": "saat",
 	"usenet-limits-hard-cap":
 		"Değerler platform varsayılanlarının dört katını aşamaz. Görev başına geçersiz kılmalar ayrıca onaylanır.",
@@ -133,7 +123,6 @@ export default {
 	"remove-history-directory": "Dizini geçmişten kaldır",
 	startup: "Başlangıçta",
 	"open-at-login": "Giriş sırasında aç",
-	"keep-window-state": "Pencerenin boyutunu ve konumunu geri yükleyin",
 	"auto-resume-all": "Tüm bitmemiş görevleri otomatik olarak devam ettir",
 	"default-dir": "Varsayılan Klasör",
 	"file-category-dirs": "Kategori yolları",
@@ -152,12 +141,9 @@ export default {
 	"file-category-document": "Belge",
 	"file-category-compressed": "Sıkıştırılmış",
 	"file-category-program": "Program",
-	"mas-default-dir-tips":
-		"App Store'un sanal alan izinleri kısıtlamaları nedeniyle, varsayılan indirme dizininin İndirilenler dizinine ayarlanması önerilir.",
 	"transfer-settings": "İletim",
 	"transfer-speed-upload": "Yükleme limiti",
 	"transfer-speed-download": "İndirme limiti",
-	"transfer-speed-unlimited": "Sınırsız",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Mıknatıs bağlantısını torrent dosyası olarak kaydedin",
 	"bt-create-subfolder": "Çok dosyalı torrentleri bir alt klasörde grupla",
@@ -166,8 +152,6 @@ export default {
 	"bt-upload-rate-limit": "BitTorrent yükleme limiti",
 	"bt-upload-rate-limit-tips":
 		"Genel yükleme limitine ek olarak BitTorrent yüklemelerini sınırlar. 0, ayrı bir sınır olmadığı anlamına gelir.",
-	"bt-auto-download-content":
-		"Magnet ve torrent içeriğini otomatik olarak indirin",
 	"bt-force-encryption": "BT Zorunlu Şifreleme",
 	"keep-seeding": "Manuel olarak durdurana kadar tohumlamaya devam edin",
 	"seed-ratio": "Tohum Oranı",
@@ -176,7 +160,6 @@ export default {
 	"task-manage": "Görev Yöneticisi",
 	"max-concurrent-downloads": "Maksimum aktif görev",
 	"connections-per-task": "Görev başına bağlantı",
-	"max-connection-per-server": "Sunucu başına maksimum bağlantı",
 	"auto-retry": "Başarısız görevleri otomatik yeniden dene",
 	"auto-retry-strategy": "Yeniden deneme aralığı modu",
 	"auto-retry-strategy-static": "Sabit",
@@ -226,7 +209,6 @@ export default {
 		"Kaydederken uzak dosyanın değiştirilme zamanını kullan",
 	"use-remote-file-time-tips":
 		"Dosyanın değiştirilme zamanını uzak sunucudaki zaman damgasına ayarlar",
-	continue: "Devamlı",
 	"task-completed-notify": "İndirme bittikten sonra bildirim göster",
 	"clipboard-watch": "Panoda indirme bağlantılarını izle",
 	"clipboard-watch-tips":
@@ -247,10 +229,7 @@ export default {
 	"shutdown-countdown-title": "{{seconds}} sn içinde kapatılıyor…",
 	"shutdown-countdown-cancel": "İptal",
 	"shutdown-failed": "Kapatma başarısız oldu. İzinleri kontrol edin.",
-	"auto-purge-record":
-		"Uygulamadan çıkarken indirme kayıtlarını otomatik olarak temizle",
 	"purge-record-on-start": "Uygulama başladığında indirme kayıtlarını temizle",
-	ui: "Kullanıcı Arayüzü",
 	appearance: "Görünüş",
 	"theme-auto": "Otomatik",
 	"theme-light": "Açık",
@@ -270,13 +249,10 @@ export default {
 	"font-size-large-short": "Büyük",
 	"font-size-extra-large": "Çok büyük",
 	"font-size-extra-large-short": "Çok büyük",
-	"auto-hide-window": "Pencereleri otomatik gizle",
 	"run-mode": "Olarak çalıştırmak",
 	"run-mode-standard": "Standart Uygulama",
 	"run-mode-tray": "Tepsi Uygulaması",
-	"run-mode-hide-tray": "Tepsi uygulamasını gizle",
 	"tray-speedometer": "Menü çubuğu tepsisi gerçek zamanlı hızı gösterir",
-	"show-progress-bar": "İndirme ilerleme çubuğunu göster",
 	language: "Dil",
 	"change-language": "Dil değiştir",
 	"hide-app-menu": "Uygulama menüsünü gizle (yalnızca Windows & Linux için)",
@@ -393,10 +369,6 @@ export default {
 	"ftp-username": "FTP kullanıcı adı",
 	"ftp-password": "FTP parolası",
 	"sftp-private-key": "SSH özel anahtar yolu",
-	"sftp-private-key-content": "SSH özel anahtar içeriği",
-	"sftp-private-key-tips":
-		"PEM özel anahtar dosyasının yolu, ör. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips": "PEM özel anahtar içeriğini buraya yapıştırın",
 	"sftp-key-passphrase": "Anahtar parolası",
 	"sftp-key-passphrase-tips": "Anahtarın parolası yoksa boş bırakın",
 	"m3u8-output-format": "M3U8 / HLS",
@@ -413,7 +385,6 @@ export default {
 	"bt-port": "BT dinleme bağlantı noktası",
 	"dht-port": "DHT dinleme bağlantı noktası",
 	"ed2k-port": "ed2k dinleme bağlantı noktası",
-	security: "Güvenlik",
 	rpc: "RPC",
 	"rpc-host": "Sunucu adresi",
 	"rpc-host-local": "Yalnızca bu cihaz",
@@ -466,7 +437,6 @@ export default {
 	"saved-cookies-browser": "Tarayıcı",
 	"saved-cookies-count": "Çerezler",
 	"saved-cookies-imported": "İçe aktarıldı",
-	"saved-cookies-actions": "İşlemler",
 	"saved-cookies-clear": "Tümünü temizle",
 	"saved-cookies-confirm-clear":
 		"Kayıtlı tüm alan adı kimlik bilgileri silinsin mi? Yeniden içe aktarana kadar bu sitelerdeki sonraki indirmeler başarısız olabilir.",
@@ -483,7 +453,6 @@ export default {
 		"Özel günlük dizini (varsayılan için boş bırakın)",
 	"log-dir-override-tips":
 		"Günlükler şu anda {{path}} konumuna yazılıyor. Özel bir dizin ayarlamak (ör. İndirilenler içinde) günlükleri herhangi bir dosya yöneticisinde görünür kılar. Değişiklikler uygulamanın bir sonraki yeniden başlatılmasından sonra geçerli olur.",
-	"download-session-path": "İndirme oturumu yolu",
 	"session-reset": "İndirme oturumunu sıfırla",
 	"session-reset-confirm":
 		"İndirme oturumunu sıfırlamak istediğinizden emin misiniz?",
@@ -499,16 +468,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "giFT Daemon Entegrasyonu",
-	"gift-enabled": "giFT yetkilendirmesini etkinleştir",
-	"gift-host": "giFT Sunucusu",
-	"gift-port": "giFT Bağlantı Noktası",
-	"gift-not-detected":
-		"Yapılandırılan sunucu:bağlantı noktasında giFT daemon bulunamadı.",
-	"browser-extensions": "Eklentiler",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Topluluk tarafından sağlanan, ",
-	"baidu-exporter-help": "Kullanım detayları için buraya tıklayın",
 	"auto-update": "Otomatik güncelleme",
 	"auto-check-update": "Otomatik Kontrol Güncellemesi",
 	"last-check-update-time": "Son Kontrol Güncelleme Saati",
@@ -535,22 +494,9 @@ export default {
 	"not-saved-confirm":
 		"Değiştirilen tercihler kaybolacak, ayrılacağınızdan emin misiniz?",
 	"saved-credentials": "Kayıtlı kimlik bilgileri",
-	"saved-credentials-description":
-		"İndirmeler için kayıtlı kimlik doğrulama bilgilerini yönetin",
-	"no-saved-credentials": "Kayıtlı kimlik bilgisi yok",
-	"credential-host": "Sunucu",
-	"credential-label": "Etiket",
-	"credential-protocol": "Protokol",
-	"credential-last-used": "Son kullanım",
-	"credential-delete": "Kimlik bilgisini sil",
-	"credential-delete-confirm":
-		"Bu kayıtlı kimlik bilgisini silmek istediğinizden emin misiniz?",
 	"vault-enabled": "Gizli bilgiler işletim sistemi anahtarlığında saklanıyor",
 	"vault-disabled":
 		"İşletim sistemi anahtarlığı kullanılamıyor — gizli bilgiler düz metin olarak saklanıyor",
-	"credential-encrypted-badge": "İşletim sistemi anahtarlığında saklanıyor",
-	"credential-vault-unavailable":
-		"İşletim sistemi anahtarlığına ulaşılamıyor; yeni kimlik bilgileri düz metin olarak kaydedilecek",
 	"speed-limit-enabled": "Hız sınırlarını etkinleştir",
 	"speed-limit-enabled-description":
 		"Aşağıdaki sınırları uygular. Kapalıyken indirmeler tam hızda çalışır; değerler korunur.",

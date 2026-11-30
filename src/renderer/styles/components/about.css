@@ -60,7 +60,7 @@
 		flex-direction: column;
 		gap: 4px;
 		min-width: 0;
-		padding-right: 24px;
+		padding-inline-end: 24px;
 	}
 	.about-title-row {
 		display: flex;

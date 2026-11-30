@@ -382,7 +382,7 @@
                         <span
                           v-if="form.trackerSource.length === 0"
                           class="tracker-multi-select-placeholder"
-                          >Select sources...</span
+                          >{{ $t('preferences.bt-tracker-source-placeholder') }}</span
                         >
                       </div>
                       <ChevronDown :size="16" class="tracker-multi-select-chevron" />
@@ -924,7 +924,7 @@
             <div class="section-icon"><KeyRound :size="16" /></div>
             <div class="section-title">
               <h3>{{ $t('preferences.saved-credentials') }}</h3>
-              <p>{{ $t('preferences.saved-credentials-description') }}</p>
+              <p>{{ $t('preferences.saved-logins-description') }}</p>
             </div>
           </div>
           <div class="settings-section-content">
@@ -997,8 +997,8 @@
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="ts">.ts</SelectItem>
-                    <SelectItem value="mp4">.mp4 (ffmpeg)</SelectItem>
+                    <SelectItem value="ts">&lrm;.ts</SelectItem>
+                    <SelectItem value="mp4">&lrm;.mp4 (ffmpeg)&lrm;</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1289,7 +1289,7 @@
           </div>
         </div>
 
-        <div class="settings-section">
+        <div v-if="defaultClients.supported" class="settings-section">
           <div class="settings-section-header">
             <div class="section-icon"><Link :size="16" /></div>
             <div class="section-title">
@@ -1306,7 +1306,7 @@
               </div>
               <div class="settings-row-action">
                 <ui-checkbox
-                  :model-value="!!form.protocols.magnet"
+                  :model-value="!!defaultClients.groups.magnet"
                   @change="(val) => onProtocolsChange('magnet', val)"
                 />
               </div>
@@ -1319,7 +1319,7 @@
               </div>
               <div class="settings-row-action">
                 <ui-checkbox
-                  :model-value="!!form.protocols.thunder"
+                  :model-value="!!defaultClients.groups.thunder"
                   @change="(val) => onProtocolsChange('thunder', val)"
                 />
               </div>
@@ -1332,7 +1332,7 @@
               </div>
               <div class="settings-row-action">
                 <ui-checkbox
-                  :model-value="!!form.protocols.ed2k"
+                  :model-value="!!defaultClients.groups.ed2k"
                   @change="(val) => onProtocolsChange('ed2k', val)"
                 />
               </div>
@@ -1345,7 +1345,7 @@
               </div>
               <div class="settings-row-action">
                 <ui-checkbox
-                  :model-value="!!form.protocols.adc"
+                  :model-value="!!defaultClients.groups.adc"
                   @change="(val) => onProtocolsChange('adc', val)"
                 />
               </div>
@@ -1358,7 +1358,7 @@
               </div>
               <div class="settings-row-action">
                 <ui-checkbox
-                  :model-value="!!form.protocols.gnutella"
+                  :model-value="!!defaultClients.groups.gnutella"
                   @change="(val) => onProtocolsChange('gnutella', val)"
                 />
               </div>
@@ -1371,51 +1371,8 @@
               </div>
               <div class="settings-row-action">
                 <ui-checkbox
-                  :model-value="!!form.protocols.g2"
+                  :model-value="!!defaultClients.groups.g2"
                   @change="(val) => onProtocolsChange('g2', val)"
-                />
-              </div>
-            </div>
-            <div
-              class="settings-row"
-              data-preference-search-target="preferences.gift-integration preferences.gift-enabled preferences.gift-host preferences.gift-port"
-            >
-              <div class="settings-row-content">
-                <div class="settings-row-title">
-                  {{ $t('preferences.gift-enabled') }}
-                </div>
-              </div>
-              <div class="settings-row-action">
-                <ui-checkbox
-                  :model-value="!!form.giftEnabled"
-                  :title="$t('preferences.gift-enabled')"
-                  :aria-label="$t('preferences.gift-enabled')"
-                  @change="(val) => setAdvancedBoolean('giftEnabled', val)"
-                />
-              </div>
-            </div>
-            <div v-if="form.giftEnabled" class="settings-select-group" style="margin-top: 12px">
-              <div class="settings-select-item">
-                <label class="settings-select-item-label">
-                  {{ $t('preferences.gift-host') }}
-                </label>
-                <Input
-                  v-model="form.giftHost"
-                  autocomplete="off"
-                  placeholder="127.0.0.1"
-                  @blur="onGiftHostBlur"
-                />
-              </div>
-              <div class="settings-select-item">
-                <label class="settings-select-item-label">
-                  {{ $t('preferences.gift-port') }}
-                </label>
-                <Input
-                  v-model="form.giftPort"
-                  inputmode="numeric"
-                  maxlength="5"
-                  placeholder="1213"
-                  @blur="onGiftPortBlur"
                 />
               </div>
             </div>
@@ -1483,7 +1440,7 @@
               v-if="cookieEntries.length > 0"
               size="sm"
               variant="ghost"
-              class="ml-auto"
+              class="ms-auto"
               @click="handleClearAllCookieEntries"
             >
               {{ $t('preferences.saved-cookies-clear') }}
@@ -1497,7 +1454,7 @@
               {{ $t('preferences.saved-cookies-empty') }}
             </div>
             <div v-else class="overflow-hidden rounded-md border border-border/60">
-              <table class="w-full text-left text-[11px]">
+              <table class="w-full text-start text-[11px]">
                 <thead class="bg-muted/40 text-muted-foreground">
                   <tr>
                     <th class="px-2 py-1.5 font-medium">{{ $t('preferences.saved-cookies-host') }}</th>
@@ -1517,7 +1474,7 @@
                     <td class="px-2 py-1.5">{{ entry.browserId }}</td>
                     <td class="px-2 py-1.5">{{ entry.cookieCount }}</td>
                     <td class="px-2 py-1.5 text-muted-foreground">{{ formatTimestamp(entry.importedAt) }}</td>
-                    <td class="px-2 py-1.5 text-right">
+                    <td class="px-2 py-1.5 text-end">
                       <ui-button
                         size="sm"
                         variant="ghost"
@@ -1592,7 +1549,7 @@
                       rows="1"
                       wrap="off"
                     />
-                    <span class="input-append dev-log-path-actions" v-if="isRenderer">
+                    <span class="input-append dev-log-path-actions">
                       <select-directory @selected="handleLogDirSelected" />
                       <show-in-folder :path="visibleLogPath" :size="14" />
                     </span>
@@ -1723,6 +1680,7 @@ import {
 	TRACKER_SOURCE_OPTIONS,
 } from "@shared/constants";
 import {
+	type DefaultProtocolClients,
 	normalizeProxyConfig,
 	redactProxySettings,
 } from "@shared/types/config";
@@ -1765,7 +1723,6 @@ import {
 	SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import is from "@/shims/platform";
 import { usePreferenceStore } from "@/store/preference";
 import { useTaskStore } from "@/store/task";
 import {
@@ -1822,14 +1779,10 @@ const initForm = (config) => {
 		dohProvider,
 		ed2kPort,
 		ed2kServer,
-		giftEnabled,
-		giftHost,
-		giftPort,
 		lastSyncTrackerTime,
 		listenPort,
 		logDirOverride,
 		logLevel,
-		protocols,
 		proxy,
 		rpcHost,
 		rpcListenPort,
@@ -1888,9 +1841,6 @@ const initForm = (config) => {
 		dohBootstrap: dohBootstrap || "",
 		dohFallback: parseBooleanConfig(dohFallback, true),
 		dohProvider: resolveDohProvider(dohProvider, dohUrl, DOH_PROVIDERS),
-		giftEnabled: parseBooleanConfig(giftEnabled, false),
-		giftHost: `${giftHost ?? ""}`.trim() || "127.0.0.1",
-		giftPort: normalizePortValue(giftPort, 1213),
 		ed2kPort: (ed2kPort ?? config.ed2KPort) || 4662,
 		ed2kServer: convertCommaToLine(
 			(ed2kServer ?? config.ed2KServer) || DEFAULT_ED2K_SERVERS,
@@ -1908,17 +1858,10 @@ const initForm = (config) => {
 		lastSyncTrackerTime,
 		listenPort,
 		logDirOverride: typeof logDirOverride === "string" ? logDirOverride : "",
-		logLevel,
+		logLevel:
+			logLevel === "verbose" || logLevel === "silly" ? "debug" : logLevel,
 		m3u8OutputFormat: m3u8OutputFormat || "ts",
 		proxy: normalizeProxyConfig(proxy),
-		protocols: {
-			magnet: parseBooleanConfig(protocols?.magnet, true),
-			thunder: parseBooleanConfig(protocols?.thunder, false),
-			ed2k: parseBooleanConfig(protocols?.ed2k, true),
-			adc: parseBooleanConfig(protocols?.adc, false),
-			gnutella: parseBooleanConfig(protocols?.gnutella, false),
-			g2: parseBooleanConfig(protocols?.g2, false),
-		},
 		rpcHost:
 			typeof rpcHost === "string" && rpcHost !== "" ? rpcHost : ENGINE_RPC_HOST,
 		rpcListenPort,
@@ -1964,14 +1907,12 @@ const ADVANCED_BOOLEAN_KEYS = [
 	"completionScriptEnabled",
 	"ed2kEnableKad",
 	"ed2kEnableUpload",
-	"giftEnabled",
 	"pbhEnable",
 	"rpcAllowAnyDir",
 ];
 
 const ADVANCED_NUMERIC_KEYS = [
 	"ed2kKadPort",
-	"giftPort",
 	"btMaxPeersPerTorrent",
 	"btMaxOutstandingPerPeer",
 	"btMaxConnections",
@@ -2015,18 +1956,6 @@ const normalizeAdvancedConfig = (data, rpcDefaultPort) => {
 		}
 	}
 
-	if ("protocols" in data) {
-		const protocols = data.protocols || {};
-		data.protocols = {
-			magnet: !!protocols.magnet,
-			thunder: !!protocols.thunder,
-			ed2k: !!protocols.ed2k,
-			adc: !!protocols.adc,
-			gnutella: !!protocols.gnutella,
-			g2: !!protocols.g2,
-		};
-	}
-
 	if ("sftpKeyPassphrase" in data) {
 		data.sftpPrivateKeyPassphrase = data.sftpKeyPassphrase;
 		delete data.sftpKeyPassphrase;
@@ -2050,10 +1979,6 @@ const normalizeAdvancedConfig = (data, rpcDefaultPort) => {
 					data[key] = 4672;
 					continue;
 				}
-				if (key === "giftPort") {
-					data[key] = 1213;
-					continue;
-				}
 				if (key === "pbhListenPort") {
 					data[key] = ENGINE_PBH_RPC_PORT;
 					continue;
@@ -2063,7 +1988,7 @@ const normalizeAdvancedConfig = (data, rpcDefaultPort) => {
 			}
 			const n = Number(raw);
 			let ok: boolean;
-			if (key === "ed2kKadPort" || key === "giftPort") {
+			if (key === "ed2kKadPort") {
 				ok = Number.isInteger(n) && n >= 1 && n <= 65535;
 			} else if (key === "pbhListenPort") {
 				ok = Number.isInteger(n) && n >= 1 && n <= 65535;
@@ -2088,8 +2013,6 @@ const normalizeAdvancedConfig = (data, rpcDefaultPort) => {
 				data[key] = n;
 			} else if (key === "ed2kKadPort") {
 				data[key] = 4672;
-			} else if (key === "giftPort") {
-				data[key] = 1213;
 			} else if (key === "pbhListenPort") {
 				data[key] = ENGINE_PBH_RPC_PORT;
 			} else {
@@ -2104,10 +2027,6 @@ const normalizeAdvancedConfig = (data, rpcDefaultPort) => {
 
 	if (data.ed2kServer !== undefined) {
 		data.ed2kServer = convertLineToComma(data.ed2kServer);
-	}
-
-	if ("giftHost" in data) {
-		data.giftHost = `${data.giftHost ?? ""}`.trim() || "127.0.0.1";
 	}
 
 	if (data.rpcListenPort === "") {
@@ -2190,6 +2109,10 @@ export default {
 			completionScriptTesting: false,
 			completionScriptTestResult: "",
 			cookieEntries: [] as CookieEntryView[],
+			defaultClients: {
+				supported: false,
+				groups: {},
+			} as DefaultProtocolClients,
 			rpcSecretTimer: null as ReturnType<typeof setTimeout> | null,
 			pbhRpcSecretTimer: null as ReturnType<typeof setTimeout> | null,
 		};
@@ -2202,7 +2125,6 @@ export default {
 		},
 	},
 	computed: {
-		isRenderer: () => is.renderer(),
 		isDesktopUpdater: () => isDesktopUpdaterAvailable(),
 		updaterBusy() {
 			return ["checking", "downloading", "installing"].includes(
@@ -2295,12 +2217,6 @@ export default {
 		copyRpcUrlToClipboard() {
 			copyText(this.currentRpcUrl).catch(() => {});
 		},
-		onGiftHostBlur() {
-			this.form.giftHost = `${this.form.giftHost ?? ""}`.trim() || "127.0.0.1";
-		},
-		onGiftPortBlur() {
-			this.form.giftPort = normalizePortValue(this.form.giftPort, 1213);
-		},
 		onEd2kKadPortBlur() {
 			this.form.ed2kKadPort = normalizePortValue(this.form.ed2kKadPort, 4672);
 		},
@@ -2384,12 +2300,41 @@ export default {
 					this.trackerSyncing = false;
 				});
 		},
-		onProtocolsChange(protocol, enabled) {
-			const { protocols } = this.form;
-			this.form.protocols = {
-				...protocols,
-				[protocol]: !!enabled,
-			};
+		loadDefaultClients() {
+			api
+				.getDefaultProtocolClients()
+				.then((state) => {
+					this.defaultClients = state;
+				})
+				.catch((err) => {
+					logger.warn("[Risuko] default clients unavailable:", err);
+				});
+		},
+		async onProtocolsChange(protocol: string, enabled: boolean) {
+			try {
+				this.defaultClients = await api.setDefaultProtocolClient(
+					protocol,
+					!!enabled,
+				);
+				const store = usePreferenceStore();
+				const off = new Set(store.config.defaultClientOff || []);
+				if (enabled) {
+					off.delete(protocol);
+				} else {
+					off.add(protocol);
+				}
+				await store.save({ defaultClientOff: [...off] });
+			} catch (err) {
+				const message = err instanceof Error ? err.message : String(err);
+				this.$msg.error(
+					this.$t(
+						message.startsWith("preferences.")
+							? message
+							: "preferences.protocols-change-failed",
+					),
+				);
+				this.loadDefaultClients();
+			}
 		},
 		onHttpProxyEnableChange(enable) {
 			this.form.proxy = {
@@ -2620,6 +2565,7 @@ export default {
 	},
 	mounted() {
 		this.refreshCookieEntries();
+		this.loadDefaultClients();
 	},
 	beforeUnmount() {
 		if (this.rpcSecretTimer) {

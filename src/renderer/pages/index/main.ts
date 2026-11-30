@@ -159,7 +159,6 @@ async function init(config: AppConfig) {
 
 	router.isReady().then(async () => {
 		window.__app = app.mount("#app") as unknown as RisukoApp;
-		window.__app.commands = commands;
 		window.__app.trayWorker = initTrayWorker();
 
 		const isOpenedAtLogin = await invoke("is_opened_at_login").catch(

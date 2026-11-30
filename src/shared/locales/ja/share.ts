@@ -9,7 +9,6 @@ export default {
 	"send-title": "ファイルを送信",
 	"send-description":
 		"共有するファイルを選択してください。受信者はコードを入力するか、リンクを開きます。",
-	"choose-files": "ファイルを選択",
 	"add-files": "ファイルを追加",
 	"add-folder": "フォルダーを追加",
 	"generate-code": "コードを生成",

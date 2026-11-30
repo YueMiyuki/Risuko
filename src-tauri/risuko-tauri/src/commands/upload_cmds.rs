@@ -217,10 +217,19 @@ pub async fn list_upload_sinks(state: State<'_, AppState>) -> Result<Value, Stri
 #[tauri::command]
 pub async fn add_upload_sink(
     state: State<'_, AppState>,
-    record: UploadSinkRecord,
+    mut record: UploadSinkRecord,
+    login_from: Option<String>,
 ) -> Result<Value, String> {
     let mgr = state.upload_sinks.clone();
     let vault = state.vault.clone();
+    if let Some(source) = login_from.filter(|id| !id.is_empty()) {
+        let sinks = mgr.list_sinks().await;
+        let saved = sinks
+            .iter()
+            .find(|sink| sink.id == source)
+            .ok_or("The destination to reuse the login from no longer exists")?;
+        risuko_engine::engine::saved_login::copy_login(&saved.config, &mut record.config)?;
+    }
     let created = mgr.add_sink(record).await?;
     persist_sink_secrets(&vault, &mgr, &created.id, &created.config).await;
     serde_json::to_value(created).map_err(|e| e.to_string())

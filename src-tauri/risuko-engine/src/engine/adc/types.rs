@@ -12,6 +12,7 @@ pub struct HubInfo {
     pub port: u16,
     pub tls: bool,
     pub dialect: HubDialect,
+    pub keyprint: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,12 +69,23 @@ pub fn parse_adc_hub_uri(uri: &str) -> Result<HubInfo, AdcError> {
     }
 
     let (host, port) = split_host_port(host_port, default_port)?;
+    let keyprint = rest
+        .split_once('?')
+        .map(|(_, query)| query)
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter_map(|part| part.split_once('='))
+        .find(|(key, _)| key.eq_ignore_ascii_case("kp"))
+        .and_then(|(_, value)| {
+            super::net::parse_keyprint(&crate::engine::gnutella::types::url_decode(value))
+        });
 
     Ok(HubInfo {
         host,
         port,
         tls,
         dialect,
+        keyprint,
     })
 }
 
@@ -184,6 +196,23 @@ mod tests {
         let h = parse_adc_hub_uri("adcs://hub:9999").unwrap();
         assert!(h.tls);
         assert_eq!(h.port, 9999);
+    }
+
+    #[test]
+    fn reads_the_keyprint_that_pins_a_hub_certificate() {
+        let print = data_encoding::BASE32_NOPAD.encode(&[5u8; 32]);
+        let pinned =
+            parse_adc_hub_uri(&format!("adcs://hub:412/?TTH=X&kp=SHA256%2F{print}")).unwrap();
+        assert_eq!(pinned.keyprint, Some([5u8; 32]));
+        let plain = parse_adc_hub_uri(&format!("adcs://hub:412/?KP=SHA256/{print}")).unwrap();
+        assert_eq!(plain.keyprint, Some([5u8; 32]));
+        assert_eq!(
+            parse_adc_hub_uri("adcs://hub:412/?kp=junk")
+                .unwrap()
+                .keyprint,
+            None
+        );
+        assert_eq!(parse_adc_hub_uri("adcs://hub:412").unwrap().keyprint, None);
     }
 
     #[test]

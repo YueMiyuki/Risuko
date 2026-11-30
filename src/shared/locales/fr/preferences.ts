@@ -3,16 +3,11 @@ export default {
 	advanced: "Avancé",
 	cloudSinks: "Destinations cloud",
 	usenet: "Usenet",
-	search: "Rechercher",
 	"search-placeholder": "Rechercher dans toutes les préférences",
 	"search-all-tabs": "Toutes les préférences",
 	"search-results": "{{count}} paramètres correspondants",
 	"search-no-results": "Aucun paramètre correspondant trouvé",
 	"search-clear": "Effacer la recherche",
-	"search-go-to-tab": "Ouvrir le paramètre",
-	"search-more-results": "Affinez votre recherche pour voir plus de résultats",
-	"usenet-tips":
-		"Gérez les fournisseurs NNTP et les réglages de nettoyage sûr des archives.",
 	"usenet-profiles": "Profils de fournisseur",
 	"usenet-profiles-tips":
 		"Configurez la priorité, la sécurité, l’authentification et les limites de connexion des fournisseurs.",
@@ -93,9 +88,6 @@ export default {
 	"usenet-cleanup-par2": "Supprimer les fichiers PAR2",
 	"usenet-cleanup-par2-tips":
 		"Supprime les fichiers de parité mais conserve les volumes d’archive téléchargés.",
-	"usenet-cleanup-all": "Supprimer les fichiers PAR2 et les volumes d’archive",
-	"usenet-cleanup-all-tips":
-		"Supprime les fichiers de parité et les volumes d’archive une fois l’extraction réussie.",
 	"usenet-archive-safety": "Sécurité des archives",
 	"usenet-limits-defaults":
 		"Les limites par tâche protègent le stockage et le traitement pendant la vérification et l’extraction.",
@@ -104,7 +96,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} entrées · {{total}} d’expansion totale · {{perEntry}} par entrée",
 	"usenet-limits-secondary-summary":
-		"ratio {{ratio}}:1 · {{depth}} niveaux d’imbrication · {{reserve}} d’espace libre réservé · {{hours}} h d’activité",
+		"ratio {{ratio}}:1 · {{reserve}} d’espace libre réservé · {{hours}} h d’activité",
 	"usenet-customize-limits": "Personnaliser les limites",
 	"usenet-hide-limits": "Masquer les limites",
 	"usenet-limits-adjusted": "Les limites synchronisées ont été ajustées",
@@ -113,12 +105,10 @@ export default {
 	"usenet-max-entries": "Nombre maximal d’entrées",
 	"usenet-max-expanded": "Taille totale décompressée",
 	"usenet-max-entry": "Taille d’une entrée",
-	"usenet-max-depth": "Profondeur d’imbrication",
 	"usenet-max-ratio": "Taux de compression",
 	"usenet-free-space-reserve": "Espace libre réservé",
 	"usenet-max-active-time": "Durée de traitement active",
 	"usenet-unit-entries": "entrées",
-	"usenet-unit-levels": "niveaux",
 	"usenet-unit-hours": "heures",
 	"usenet-limits-hard-cap":
 		"Les valeurs ne peuvent pas dépasser quatre fois les valeurs par défaut de la plateforme. Les remplacements par tâche restent confirmés séparément.",
@@ -135,7 +125,6 @@ export default {
 	"remove-history-directory": "Retirer le répertoire de l’historique",
 	startup: "Démarrage",
 	"open-at-login": "Ouvrir à la connexion",
-	"keep-window-state": "Restaurez la taille et la position de la fenêtre",
 	"auto-resume-all": "Reprendre les tâches non terminées",
 	"default-dir": "Répertoire par défaut",
 	"file-category-dirs": "Chemins par catégorie",
@@ -154,12 +143,9 @@ export default {
 	"file-category-document": "Document",
 	"file-category-compressed": "Archive",
 	"file-category-program": "Programme",
-	"mas-default-dir-tips":
-		"En raison des restrictions d'autorisations du bac à sable de l'App Store, il est recommandé de définir le répertoire de téléchargement par défaut sur le répertoire Téléchargements.",
 	"transfer-settings": "Transmission",
 	"transfer-speed-upload": "Limite de téléversement",
 	"transfer-speed-download": "Limite de téléchargement",
-	"transfer-speed-unlimited": "Illimité",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Enregistrer le lien magnet en tant que fichier torrent",
 	"bt-create-subfolder":
@@ -169,8 +155,6 @@ export default {
 	"bt-upload-rate-limit": "Limite de téléversement BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Plafonne le téléversement BitTorrent en plus de la limite de téléversement globale. 0 signifie aucun plafond distinct.",
-	"bt-auto-download-content":
-		"Télécharger automatiquement le contenu des magnets et des torrents",
 	"bt-force-encryption": "Forcer le chiffrement de BT",
 	"keep-seeding":
 		"Continuez à semer jusqu'à ce que vous l'arrêtiez manuellement",
@@ -180,7 +164,6 @@ export default {
 	"task-manage": "Tâches",
 	"max-concurrent-downloads": "Nombre de tâches actives au maximum",
 	"connections-per-task": "Connexions par tâche",
-	"max-connection-per-server": "Nombre maximum de connexions par serveur",
 	"auto-retry": "Réessayer automatiquement les tâches en échec",
 	"auto-retry-strategy": "Mode d’intervalle de nouvelle tentative",
 	"auto-retry-strategy-static": "Fixe",
@@ -235,7 +218,6 @@ export default {
 		"Utiliser la date de modification du fichier distant à l’enregistrement",
 	"use-remote-file-time-tips":
 		"Définit la date de modification du fichier d’après l’horodatage du serveur distant",
-	continue: "Continuer",
 	"task-completed-notify": "Notifier à la fin d'un téléchargement",
 	"clipboard-watch":
 		"Surveiller le presse-papiers pour détecter les liens de téléchargement",
@@ -258,11 +240,8 @@ export default {
 	"shutdown-countdown-title": "Arrêt dans {{seconds}} s…",
 	"shutdown-countdown-cancel": "Annuler",
 	"shutdown-failed": "Échec de l’arrêt. Vérifiez les autorisations.",
-	"auto-purge-record":
-		"Purger l'historique de téléchargement lorsque vous quittez l'application",
 	"purge-record-on-start":
 		"Purger les enregistrements de téléchargement au démarrage de l’application",
-	ui: "UI",
 	appearance: "Mode d'apparence",
 	"theme-auto": "Automatique",
 	"theme-light": "Clair",
@@ -282,13 +261,10 @@ export default {
 	"font-size-large-short": "Grande",
 	"font-size-extra-large": "Très grande",
 	"font-size-extra-large-short": "Très grande",
-	"auto-hide-window": "Masquer automatiquement les fenêtres",
 	"run-mode": "Exécuter en tant que",
 	"run-mode-standard": "Application standard",
 	"run-mode-tray": "Application de la zone de notification",
-	"run-mode-hide-tray": "Masquer l'application de la barre d'état système",
 	"tray-speedometer": "La barre de menus affiche la vitesse en temps réel",
-	"show-progress-bar": "Afficher la barre de progression du téléchargement",
 	language: "Langues",
 	"change-language": "Changer la langue",
 	"hide-app-menu":
@@ -408,10 +384,6 @@ export default {
 	"ftp-username": "Nom d’utilisateur FTP",
 	"ftp-password": "Mot de passe FTP",
 	"sftp-private-key": "Chemin de la clé privée SSH",
-	"sftp-private-key-content": "Contenu de la clé privée SSH",
-	"sftp-private-key-tips":
-		"Chemin du fichier de clé privée PEM, p. ex. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips": "Collez ici le contenu de la clé privée PEM",
 	"sftp-key-passphrase": "Phrase secrète de la clé",
 	"sftp-key-passphrase-tips":
 		"Laissez vide si la clé n’a pas de phrase secrète",
@@ -429,7 +401,6 @@ export default {
 	"bt-port": "Ports d'écoute BT",
 	"dht-port": "Ports d'écoute DHT",
 	"ed2k-port": "Port d’écoute ed2k",
-	security: "Sécurité",
 	rpc: "RPC",
 	"rpc-host": "Adresse du serveur",
 	"rpc-host-local": "Cet appareil uniquement",
@@ -482,7 +453,6 @@ export default {
 	"saved-cookies-browser": "Navigateur",
 	"saved-cookies-count": "Cookies",
 	"saved-cookies-imported": "Importé",
-	"saved-cookies-actions": "Actions",
 	"saved-cookies-clear": "Tout effacer",
 	"saved-cookies-confirm-clear":
 		"Supprimer tous les identifiants de domaine enregistrés ? Les prochains téléchargements sur ces sites pourraient échouer tant que vous ne les aurez pas réimportés.",
@@ -499,7 +469,6 @@ export default {
 		"Répertoire de journaux personnalisé (laisser vide pour la valeur par défaut)",
 	"log-dir-override-tips":
 		"Les journaux sont actuellement écrits dans {{path}}. Définir un répertoire personnalisé (p. ex. dans Téléchargements) les rend visibles depuis n’importe quel gestionnaire de fichiers. Les changements prennent effet au prochain redémarrage de l’application.",
-	"download-session-path": "Chemin de la session de téléchargement",
 	"session-reset": "Réinitialiser la session de téléchargement",
 	"session-reset-confirm":
 		"Voulez-vous vraiment réinitialiser la session de téléchargement ?",
@@ -515,15 +484,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Intégration du démon giFT",
-	"gift-enabled": "Activer la délégation giFT",
-	"gift-host": "Hôte giFT",
-	"gift-port": "Port giFT",
-	"gift-not-detected": "Démon giFT introuvable à l'hôte:port configuré.",
-	"browser-extensions": "Extensions",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Fourni par la communauté, ",
-	"baidu-exporter-help": "Cliquez ici pour voir l'utilisation",
 	"auto-update": "Mettre à jour",
 	"auto-check-update": "Mise à jour automatique",
 	"last-check-update-time": "Dernière vérification des mises à jour",
@@ -550,22 +510,9 @@ export default {
 	"not-saved-confirm":
 		"Les préférences modifiées seront perdues, êtes-vous sûr de partir ?",
 	"saved-credentials": "Identifiants enregistrés",
-	"saved-credentials-description":
-		"Gérez les identifiants d’authentification enregistrés pour les téléchargements",
-	"no-saved-credentials": "Aucun identifiant enregistré",
-	"credential-host": "Hôte",
-	"credential-label": "Nom",
-	"credential-protocol": "Protocole",
-	"credential-last-used": "Dernière utilisation",
-	"credential-delete": "Supprimer l’identifiant",
-	"credential-delete-confirm":
-		"Voulez-vous vraiment supprimer cet identifiant enregistré ?",
 	"vault-enabled": "Secrets stockés dans le trousseau du système",
 	"vault-disabled":
 		"Trousseau du système indisponible — secrets stockés en clair",
-	"credential-encrypted-badge": "Stocké dans le trousseau du système",
-	"credential-vault-unavailable":
-		"Trousseau du système inaccessible ; les nouveaux identifiants seront enregistrés en clair",
 	"speed-limit-enabled": "Activer les limites de vitesse",
 	"speed-limit-enabled-description":
 		"Applique les limites ci-dessous. Si désactivé, les téléchargements s’exécutent à pleine vitesse ; les valeurs sont conservées.",

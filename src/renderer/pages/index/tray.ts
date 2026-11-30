@@ -40,6 +40,7 @@ function applyTheme() {
 		theme === APP_THEME.AUTO ? appStore.systemTheme : theme || APP_THEME.LIGHT;
 	const className = effective === APP_THEME.DARK ? "dark" : "";
 	document.documentElement.className = className;
+	document.documentElement.dir = pref.direction;
 }
 
 function startPolling() {
@@ -98,21 +99,6 @@ async function init(config: AppConfig) {
 		await usePreferenceStore().fetchPreference();
 		applyTheme();
 		void tick();
-	});
-
-	await listen<{ command?: string }>("command", (event) => {
-		const command = event.payload?.command;
-		if (
-			command === "application:update-theme" ||
-			command === "application:update-system-theme"
-		) {
-			void usePreferenceStore()
-				.fetchPreference()
-				.then(() => {
-					useAppStore().updateSystemTheme(getSystemTheme());
-					applyTheme();
-				});
-		}
 	});
 
 	await invoke("panel_ready");

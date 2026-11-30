@@ -6,12 +6,10 @@ const props = withDefaults(
 	defineProps<{
 		percentage?: number;
 		status?: string;
-		color?: string;
 	}>(),
 	{
 		percentage: 0,
 		status: "",
-		color: "",
 	},
 );
 
@@ -26,7 +24,6 @@ const safePercent = computed(() => {
 <template>
   <Progress
     :model-value="safePercent"
-    class="ui-progress"
-    :class="{ 'is-success': status === 'success' }"
+    :class="['ui-progress', status ? `ui-progress--${status}` : '']"
   />
 </template>

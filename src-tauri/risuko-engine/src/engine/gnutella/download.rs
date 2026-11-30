@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::peer::fetch_by_urn_with_proxy;
-use super::types::{is_gnutella_uri, parse_gnutella_uri, GnutellaError};
+use super::swarm;
+use super::types::{is_gnutella_uri, link_sources, parse_gnutella_uri, GnutellaError, SourceAddr};
 use crate::engine::options::EngineOptions;
 
 pub async fn run_gnutella_download(
@@ -37,15 +37,19 @@ pub async fn run_gnutella_download(
         return Err("cancelled".into());
     }
 
+    let n2r_path = if link.n2r_path.is_empty() {
+        "/uri-res/N2R"
+    } else {
+        &link.n2r_path
+    };
+    let primary = SourceAddr {
+        host: link.host.clone(),
+        port: link.port,
+        target: format!("{n2r_path}?{urn}"),
+    };
     run_urn_fetch(
         UrnFetch {
-            host: &link.host,
-            port: link.port,
-            n2r_path: if link.n2r_path.is_empty() {
-                "/uri-res/N2R"
-            } else {
-                &link.n2r_path
-            },
+            sources: link_sources(primary, &link.extra_sources, urn),
             urn,
             file_size: link.file_size,
             file_name: &link.file_name,
@@ -89,9 +93,7 @@ pub(crate) fn partial_path_for_uri(uri: &str, dir: &str) -> Option<PathBuf> {
 }
 
 pub(crate) struct UrnFetch<'a> {
-    pub host: &'a str,
-    pub port: u16,
-    pub n2r_path: &'a str,
+    pub sources: Vec<SourceAddr>,
     pub urn: &'a str,
     pub file_size: u64,
     pub file_name: &'a str,
@@ -109,16 +111,17 @@ pub(crate) async fn run_urn_fetch(
     proxy: risuko_http::ProxyConnector,
 ) -> Result<PathBuf, GnutellaError> {
     let fetch_path = urn_out_path(req.dir, req.file_name, req.urn, req.default_name);
-    connections.store(1, Ordering::Relaxed);
-    let fetch = fetch_by_urn_with_proxy(
-        req.host,
-        req.port,
-        req.n2r_path,
-        req.urn,
-        req.file_size,
-        &fetch_path,
-        req.auto_rename,
+    let fetch = swarm::fetch(
+        swarm::SwarmFetch {
+            sources: req.sources,
+            urn: req.urn,
+            file_size: req.file_size,
+            out_path: &fetch_path,
+            auto_rename: req.auto_rename,
+            tuning: swarm::Tuning::default(),
+        },
         completed.clone(),
+        connections.clone(),
         cancel_token,
         proxy,
     );

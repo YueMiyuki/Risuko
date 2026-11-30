@@ -1,6 +1,3 @@
-const isRendererProcess =
-	typeof window !== "undefined" && typeof document !== "undefined";
-
 const platform = (() => {
 	if (typeof navigator !== "undefined") {
 		const ua = navigator.userAgent.toLowerCase();
@@ -21,12 +18,10 @@ const platform = (() => {
 })();
 
 const fallback = {
-	renderer: () => isRendererProcess,
 	macOS: () => platform === "macos",
 	windows: () => platform === "windows",
 	linux: () => platform === "linux",
 	android: () => platform === "android",
-	mas: () => false,
 };
 
 export default fallback;

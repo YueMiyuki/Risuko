@@ -3,16 +3,11 @@ export default {
 	advanced: "Nâng cao",
 	cloudSinks: "Đích đám mây",
 	usenet: "Usenet",
-	search: "Tìm kiếm",
 	"search-placeholder": "Tìm trong tất cả cài đặt",
 	"search-all-tabs": "Tất cả cài đặt",
 	"search-results": "{{count}} cài đặt khớp",
 	"search-no-results": "Không tìm thấy cài đặt nào khớp",
 	"search-clear": "Xóa tìm kiếm",
-	"search-go-to-tab": "Mở cài đặt",
-	"search-more-results": "Hãy thu hẹp tìm kiếm để xem thêm kết quả",
-	"usenet-tips":
-		"Quản lý các nhà cung cấp NNTP và mặc định dọn dẹp lưu trữ an toàn.",
 	"usenet-profiles": "Hồ sơ nhà cung cấp",
 	"usenet-profiles-tips":
 		"Cấu hình độ ưu tiên, bảo mật, xác thực và giới hạn kết nối của nhà cung cấp.",
@@ -89,9 +84,6 @@ export default {
 	"usenet-cleanup-par2": "Xóa các tệp PAR2",
 	"usenet-cleanup-par2-tips":
 		"Xóa các tệp khôi phục nhưng giữ lại các tập lưu trữ đã tải xuống.",
-	"usenet-cleanup-all": "Xóa PAR2 và các tập lưu trữ",
-	"usenet-cleanup-all-tips":
-		"Xóa các tệp khôi phục và các tập lưu trữ sau khi giải nén thành công.",
 	"usenet-archive-safety": "An toàn lưu trữ",
 	"usenet-limits-defaults":
 		"Các giới hạn áp dụng cho toàn tác vụ bảo vệ dung lượng lưu trữ và việc xử lý trong quá trình xác minh và giải nén.",
@@ -100,7 +92,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} mục · tổng dung lượng giải nén {{total}} · {{perEntry}} mỗi mục",
 	"usenet-limits-secondary-summary":
-		"tỷ lệ {{ratio}}:1 · {{depth}} cấp lồng nhau · dự trữ dung lượng trống {{reserve}} · {{hours}} giờ hoạt động",
+		"tỷ lệ {{ratio}}:1 · dự trữ dung lượng trống {{reserve}} · {{hours}} giờ hoạt động",
 	"usenet-customize-limits": "Tùy chỉnh giới hạn",
 	"usenet-hide-limits": "Ẩn giới hạn",
 	"usenet-limits-adjusted": "Các giới hạn đã đồng bộ đã được điều chỉnh",
@@ -109,12 +101,10 @@ export default {
 	"usenet-max-entries": "Số mục tối đa",
 	"usenet-max-expanded": "Tổng dung lượng sau giải nén",
 	"usenet-max-entry": "Dung lượng mỗi mục",
-	"usenet-max-depth": "Độ sâu lồng nhau",
 	"usenet-max-ratio": "Tỷ lệ nén",
 	"usenet-free-space-reserve": "Dung lượng trống dự trữ",
 	"usenet-max-active-time": "Thời gian xử lý hoạt động",
 	"usenet-unit-entries": "mục",
-	"usenet-unit-levels": "cấp",
 	"usenet-unit-hours": "giờ",
 	"usenet-limits-hard-cap":
 		"Giá trị không được vượt quá bốn lần mặc định của nền tảng. Các ghi đè theo từng tác vụ vẫn được xác nhận riêng.",
@@ -131,7 +121,6 @@ export default {
 	"remove-history-directory": "Xóa thư mục khỏi lịch sử",
 	startup: "Khởi động",
 	"open-at-login": "Mở khi đăng nhập",
-	"keep-window-state": "Giữ kích thước và vị trí của cửa sổ khi thoát",
 	"auto-resume-all": "Tự động tiếp tục tất cả các tác vụ chưa hoàn thành",
 	"default-dir": "Đường dẫn mặc định",
 	"file-category-dirs": "Đường dẫn theo danh mục",
@@ -150,12 +139,9 @@ export default {
 	"file-category-document": "Tài liệu",
 	"file-category-compressed": "Tệp nén",
 	"file-category-program": "Chương trình",
-	"mas-default-dir-tips":
-		"Do các hạn chế cấp phép sandbox của App Store, thư mục tải xuống mặc định được khuyến nghị đặt tại ~/Downloads",
 	"transfer-settings": "Tốc độ truyền",
 	"transfer-speed-upload": "Giới hạn Tải lên",
 	"transfer-speed-download": "Giới hạn Tải về",
-	"transfer-speed-unlimited": "Không giới hạn",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Lưu liên kết magnet dưới dạng tệp torrent",
 	"bt-create-subfolder": "Gom torrent nhiều tệp vào một thư mục con",
@@ -164,7 +150,6 @@ export default {
 	"bt-upload-rate-limit": "Giới hạn tải lên BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Giới hạn tốc độ tải lên BitTorrent, bổ sung cho giới hạn tải lên chung. 0 nghĩa là không có giới hạn riêng.",
-	"bt-auto-download-content": "Tự động tải xuống nam châm và nội dung torrent",
 	"bt-force-encryption": "Bắt BT mã hóa đầy đủ",
 	"keep-seeding": "Tiếp tục seed cho đến khi dừng lại theo cách thủ công",
 	"seed-ratio": "Tỷ lệ seed",
@@ -173,7 +158,6 @@ export default {
 	"task-manage": "Quản lý Tác vụ",
 	"max-concurrent-downloads": "Số tác vụ đang hoạt động tối đa",
 	"connections-per-task": "Số kết nối mỗi tác vụ",
-	"max-connection-per-server": "Số kết nối tối đa trên mỗi máy chủ",
 	"auto-retry": "Tự động thử lại các tác vụ thất bại",
 	"auto-retry-strategy": "Chế độ khoảng thời gian thử lại",
 	"auto-retry-strategy-static": "Cố định",
@@ -222,7 +206,6 @@ export default {
 	"use-remote-file-time": "Dùng thời gian sửa đổi của tệp từ xa khi lưu",
 	"use-remote-file-time-tips":
 		"Đặt thời gian sửa đổi của tệp theo dấu thời gian từ máy chủ từ xa",
-	continue: "Tiếp tục",
 	"task-completed-notify": "Thông báo sau khi tải xuống hoàn tất",
 	"clipboard-watch": "Theo dõi bộ nhớ tạm để tìm liên kết tải xuống",
 	"clipboard-watch-tips":
@@ -242,9 +225,7 @@ export default {
 	"shutdown-countdown-title": "Tắt máy sau {{seconds}} giây…",
 	"shutdown-countdown-cancel": "Hủy",
 	"shutdown-failed": "Tắt máy thất bại. Hãy kiểm tra quyền.",
-	"auto-purge-record": "Tự động xoá hồ sơ tải xuống khi thoát khỏi ứng dụng",
 	"purge-record-on-start": "Xóa hồ sơ tải xuống khi ứng dụng khởi động",
-	ui: "UI",
 	appearance: "Giao diện",
 	"theme-auto": "Tự động",
 	"theme-light": "Nền sáng",
@@ -264,13 +245,10 @@ export default {
 	"font-size-large-short": "Lớn",
 	"font-size-extra-large": "Rất lớn",
 	"font-size-extra-large-short": "Rất lớn",
-	"auto-hide-window": "Tự động ẩn cửa sổ",
 	"run-mode": "Chạy như",
 	"run-mode-standard": "Ứng dụng Tiêu chuẩn",
 	"run-mode-tray": "Ứng dụng khay thông báo",
-	"run-mode-hide-tray": "Ẩn ứng dụng khay hệ thống",
 	"tray-speedometer": "Thanh menu hiển thị tốc độ thời gian thực",
-	"show-progress-bar": "Hiển thị thanh tiến trình tải xuống",
 	language: "Ngôn ngữ",
 	"change-language": "Thay đổi Ngôn ngữ",
 	"hide-app-menu": "Ẩn thanh Menu (Chỉ Windows & Linux)",
@@ -384,10 +362,6 @@ export default {
 	"ftp-username": "Tên người dùng FTP",
 	"ftp-password": "Mật khẩu FTP",
 	"sftp-private-key": "Đường dẫn khóa riêng SSH",
-	"sftp-private-key-content": "Nội dung khóa riêng SSH",
-	"sftp-private-key-tips":
-		"Đường dẫn tới tệp khóa riêng PEM, ví dụ ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips": "Dán nội dung khóa riêng PEM vào đây",
 	"sftp-key-passphrase": "Cụm mật khẩu của khóa",
 	"sftp-key-passphrase-tips": "Để trống nếu khóa không có cụm mật khẩu",
 	"m3u8-output-format": "M3U8 / HLS",
@@ -404,7 +378,6 @@ export default {
 	"bt-port": "Cổng giao tiếp BT cuối",
 	"dht-port": "Cổng giao tiếp DHT cuối",
 	"ed2k-port": "Cổng lắng nghe ed2k",
-	security: "Bảo mật",
 	rpc: "RPC",
 	"rpc-host": "Địa chỉ máy chủ",
 	"rpc-host-local": "Chỉ thiết bị này",
@@ -456,7 +429,6 @@ export default {
 	"saved-cookies-browser": "Trình duyệt",
 	"saved-cookies-count": "Cookie",
 	"saved-cookies-imported": "Đã nhập",
-	"saved-cookies-actions": "Thao tác",
 	"saved-cookies-clear": "Xóa tất cả",
 	"saved-cookies-confirm-clear":
 		"Xóa tất cả thông tin đăng nhập theo tên miền đã lưu? Các bản tải xuống sau này trên những trang đó có thể thất bại cho đến khi bạn nhập lại.",
@@ -473,7 +445,6 @@ export default {
 		"Thư mục nhật ký tùy chỉnh (để trống để dùng mặc định)",
 	"log-dir-override-tips":
 		"Nhật ký hiện được ghi vào {{path}}. Đặt một thư mục tùy chỉnh (ví dụ trong Downloads) giúp mọi trình quản lý tệp đều thấy chúng. Thay đổi có hiệu lực sau lần khởi động lại ứng dụng tiếp theo.",
-	"download-session-path": "Đường dẫn phiên tải về",
 	"session-reset": "Đặt lại phiên tải xuống",
 	"session-reset-confirm":
 		"Bạn có chắc chắn muốn đặt lại phiên tải xuống không?",
@@ -488,16 +459,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Tích hợp daemon giFT",
-	"gift-enabled": "Bật ủy quyền giFT",
-	"gift-host": "Máy chủ giFT",
-	"gift-port": "Cổng giFT",
-	"gift-not-detected":
-		"Không phát hiện daemon giFT tại máy chủ:cổng đã cấu hình.",
-	"browser-extensions": "Tiện ích mở rộng",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Được cung cấp bởi Cộng đồng, ",
-	"baidu-exporter-help": "Nhấn vào đây để sử dụng",
 	"auto-update": "Tự động cập nhật",
 	"auto-check-update": "Tự động kiểm tra cập nhật",
 	"last-check-update-time": "Kiểm tra cập nhật lần cuối",
@@ -524,22 +485,9 @@ export default {
 	"not-saved-confirm":
 		"Các tùy chọn đã sửa đổi sẽ bị mất, bạn có chắc chắn thoát không?",
 	"saved-credentials": "Thông tin đăng nhập đã lưu",
-	"saved-credentials-description":
-		"Quản lý thông tin xác thực đã lưu cho các bản tải xuống",
-	"no-saved-credentials": "Chưa lưu thông tin đăng nhập nào",
-	"credential-host": "Máy chủ",
-	"credential-label": "Nhãn",
-	"credential-protocol": "Giao thức",
-	"credential-last-used": "Dùng gần nhất",
-	"credential-delete": "Xóa thông tin đăng nhập",
-	"credential-delete-confirm":
-		"Bạn có chắc chắn muốn xóa thông tin đăng nhập đã lưu này không?",
 	"vault-enabled": "Bí mật được lưu trong chuỗi khóa của hệ điều hành",
 	"vault-disabled":
 		"Chuỗi khóa của hệ điều hành không khả dụng — bí mật được lưu dưới dạng văn bản thuần",
-	"credential-encrypted-badge": "Lưu trong chuỗi khóa của hệ điều hành",
-	"credential-vault-unavailable":
-		"Không truy cập được chuỗi khóa của hệ điều hành; thông tin đăng nhập mới sẽ được lưu dưới dạng văn bản thuần",
 	"speed-limit-enabled": "Bật giới hạn tốc độ",
 	"speed-limit-enabled-description":
 		"Áp dụng các giới hạn bên dưới. Khi tắt, các bản tải xuống chạy hết tốc độ; các giá trị vẫn được giữ lại.",

@@ -22,7 +22,6 @@ export default {
 	username: "Nom d'usuari",
 	password: "Contrasenya",
 	credentials: "Autenticació",
-	advanced: "Avançat",
 	allowInsecure: "Permet certificats autosignats",
 	allowInsecureHint:
 		"Omet la validació del certificat TLS. Activa-ho només per a servidors privats de confiança.",
@@ -52,7 +51,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Negocia TLS explícit (FTPS) al canal de control.",
 	postAction: "Després de la pujada",
-	postActionHint: "Què fer amb el fitxer local quan acabi la pujada.",
 	postKeep: "Conserva el fitxer local",
 	postTrash: "Elimina el fitxer local",
 	postMove: "Mou a la carpeta",
@@ -61,7 +59,6 @@ export default {
 	confirmRemoveTitle: "Eliminar la destinació?",
 	confirmRemove:
 		"Aquesta destinació i les regles que hi fan referència s'eliminaran. Les pujades actives continuaran fins a acabar.",
-	testing: "Provant…",
 	testOk: "Connexió correcta",
 	testFail: "Ha fallat la connexió",
 	errLabelRequired: "L'etiqueta és obligatòria.",
@@ -92,7 +89,6 @@ export default {
 	jobStatusCancelled: "Cancel·lada",
 	cancel: "Cancel·la",
 	save: "Desa",
-	close: "Tanca",
 
 	rules: "Regles d'encaminament",
 	rulesHint:
@@ -103,11 +99,7 @@ export default {
 		"Afegeix almenys una destinació al núvol abans de crear regles.",
 	addRule: "Afegeix una regla",
 	editRule: "Edita la regla",
-	clear: "Esborra",
-	selected: "seleccionats",
 	any: "Qualsevol",
-	ruleMatchSection: "Coincideix quan",
-	rulePreview: "Previsualització",
 	unnamedRule: "Regla sense títol",
 	removed: "S'ha eliminat “{{label}}”",
 	deleteRule: "Elimina la regla",
@@ -119,23 +111,12 @@ export default {
 	ruleTarget: "Envia a la destinació",
 	ruleTargetPlaceholder: "Tria una destinació…",
 	ruleCategories: "Categories",
-	ruleCategoriesHint:
-		"Coincideix amb els fitxers que Risuko classifica en aquestes categories.",
 	selectCategories: "Qualsevol categoria",
 	ruleTaskKinds: "Tipus de tasca",
-	ruleTaskKindsHint:
-		"Restringeix a tipus de tasca concrets. Deixa-ho buit per coincidir amb qualsevol.",
 	selectTaskKinds: "Qualsevol tipus de tasca",
 	ruleExtensions: "Extensions",
-	ruleExtensionsHint:
-		"Separades per comes o espais, sense el punt inicial. Exemple: mp4 mkv iso",
 	ruleSize: "Mida del fitxer",
 	ruleAnySize: "qualsevol",
-	ruleMinSize: "Mida mín. (MB)",
-	ruleMaxSize: "Mida màx. (MB)",
-	ruleMaxSizePlaceholder: "sense límit",
-	ruleSizeHint:
-		"Tots dos límits són inclusius. Deixa-ho buit o a 0 per ometre'ls.",
 	ruleConditionsHint:
 		"Cal que es compleixin totes les condicions definides. Les files buides coincideixen amb qualsevol cosa.",
 	ruleEnabled: "Activada",
@@ -146,7 +127,6 @@ export default {
 	confirmRemoveRule: "Aquesta regla s'eliminarà. Les destinacions es mantenen.",
 	errRuleSinkRequired: "Tria una destinació a la qual encaminar.",
 	errRuleSizeRange: "La mida mínima ha de ser menor o igual que la màxima.",
-	credentialSyncFailed: "Ha fallat la sincronització de credencials",
 	cat_music: "Música",
 	cat_video: "Vídeo",
 	cat_image: "Imatge",

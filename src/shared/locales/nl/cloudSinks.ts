@@ -23,7 +23,6 @@ export default {
 	username: "Gebruikersnaam",
 	password: "Wachtwoord",
 	credentials: "Authenticatie",
-	advanced: "Geavanceerd",
 	allowInsecure: "Zelfondertekende certificaten toestaan",
 	allowInsecureHint:
 		"Sla de validatie van TLS-certificaten over. Schakel dit alleen in voor vertrouwde privéservers.",
@@ -53,8 +52,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Onderhandel expliciete TLS (FTPS) op het controlekanaal.",
 	postAction: "Na het uploaden",
-	postActionHint:
-		"Wat er met het lokale bestand gebeurt zodra de upload is voltooid.",
 	postKeep: "Lokaal bestand behouden",
 	postTrash: "Lokaal bestand verwijderen",
 	postMove: "Naar map verplaatsen",
@@ -63,7 +60,6 @@ export default {
 	confirmRemoveTitle: "Bestemming verwijderen?",
 	confirmRemove:
 		"Deze bestemming en alle regels die ernaar verwijzen worden verwijderd. Actieve uploads worden nog voltooid.",
-	testing: "Testen…",
 	testOk: "Verbinding geslaagd",
 	testFail: "Verbinding mislukt",
 	errLabelRequired: "Een label is vereist.",
@@ -93,7 +89,6 @@ export default {
 	jobStatusCancelled: "Geannuleerd",
 	cancel: "Annuleren",
 	save: "Opslaan",
-	close: "Sluiten",
 
 	rules: "Routeringsregels",
 	rulesHint:
@@ -103,11 +98,7 @@ export default {
 		"Voeg ten minste één cloudbestemming toe voordat u regels maakt.",
 	addRule: "Regel toevoegen",
 	editRule: "Regel bewerken",
-	clear: "Wissen",
-	selected: "geselecteerd",
 	any: "Elke",
-	ruleMatchSection: "Overeenkomen wanneer",
-	rulePreview: "Voorbeeld",
 	unnamedRule: "Naamloze regel",
 	removed: "“{{label}}” verwijderd",
 	deleteRule: "Regel verwijderen",
@@ -119,23 +110,12 @@ export default {
 	ruleTarget: "Naar bestemming sturen",
 	ruleTargetPlaceholder: "Kies een bestemming…",
 	ruleCategories: "Categorieën",
-	ruleCategoriesHint:
-		"Komt overeen met bestanden die Risuko in deze categorieën indeelt.",
 	selectCategories: "Alle categorieën",
 	ruleTaskKinds: "Taaktypen",
-	ruleTaskKindsHint:
-		"Beperk tot specifieke taaktypen. Laat leeg om alle taaktypen te laten overeenkomen.",
 	selectTaskKinds: "Alle taaktypen",
 	ruleExtensions: "Extensies",
-	ruleExtensionsHint:
-		"Gescheiden door komma's of spaties, zonder punt ervoor. Voorbeeld: mp4 mkv iso",
 	ruleSize: "Bestandsgrootte",
 	ruleAnySize: "elke",
-	ruleMinSize: "Min. grootte (MB)",
-	ruleMaxSize: "Max. grootte (MB)",
-	ruleMaxSizePlaceholder: "geen limiet",
-	ruleSizeHint:
-		"Beide grenzen zijn inclusief. Laat leeg of vul 0 in om over te slaan.",
 	ruleConditionsHint:
 		"Alle ingestelde voorwaarden moeten overeenkomen. Lege rijen komen met alles overeen.",
 	ruleEnabled: "Ingeschakeld",
@@ -148,7 +128,6 @@ export default {
 	errRuleSinkRequired: "Kies een bestemming om naartoe te routeren.",
 	errRuleSizeRange:
 		"De min. grootte moet kleiner dan of gelijk aan de max. grootte zijn.",
-	credentialSyncFailed: "Synchronisatie van inloggegevens mislukt",
 	cat_music: "Muziek",
 	cat_video: "Video",
 	cat_image: "Afbeelding",

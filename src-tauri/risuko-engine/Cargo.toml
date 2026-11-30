@@ -24,6 +24,8 @@ percent-encoding = "2"
 tracing = "0.1"
 dirs = "7"
 sha1 = "0.11"
+tiger = "0.2"
+data-encoding = "2"
 sha2 = "0.11"
 md-5 = "0.11"
 hmac = "0.13"
@@ -66,6 +68,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
+rcgen = "0.14"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"

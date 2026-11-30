@@ -65,9 +65,8 @@
                 <FileArchive :size="13" />
                 <span>{{ $t('task.batch-drop-hint') }}</span>
                 <button
-                  v-if="isRenderer"
                   type="button"
-                  class="ml-1 rounded-md border border-border/60 px-2 py-0.5 text-[11px] hover:bg-muted"
+                  class="ms-1 rounded-md border border-border/60 px-2 py-0.5 text-[11px] hover:bg-muted"
                   :title="$t('app.browse')"
                   :aria-label="$t('app.browse')"
                   :disabled="submitting || uriPreparing"
@@ -83,6 +82,30 @@
               >
                 <TriangleAlert :size="14" class="mt-0.5 shrink-0" aria-hidden="true" />
                 <span>{{ $t('task.torrent-network-interference-warning') }}</span>
+              </div>
+              <div
+                v-if="savedLoginOffers.length"
+                class="flex items-center gap-2 rounded-md border border-border/60 px-3 py-1.5"
+              >
+                <KeyRound :size="13" class="shrink-0 text-muted-foreground" aria-hidden="true" />
+                <label for="atd-saved-login" class="shrink-0 text-[11px] text-muted-foreground">
+                  {{ $t('task.saved-login') }}
+                </label>
+                <Select
+                  :model-value="activeSavedLogin || 'none'"
+                  :disabled="submitting"
+                  @update:model-value="(value) => (savedLogin = value === 'none' ? '' : String(value))"
+                >
+                  <SelectTrigger id="atd-saved-login" class="h-7 min-w-0 flex-1 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">{{ $t('task.saved-login-none') }}</SelectItem>
+                    <SelectItem v-for="login in savedLoginOffers" :key="login.id" :value="login.id">
+                      {{ login.label }} · <span dir="ltr">{{ login.account }}</span>
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
             </div>
 
@@ -170,7 +193,7 @@
                   readonly
                   class="path-indicator-field flex-1 shadow-none rounded-none border-none noinput"
                 />
-                <span class="input-append" v-if="isRenderer">
+                <span class="input-append">
                   <select-directory @selected="handleNativeDirectorySelected" />
                 </span>
               </div>
@@ -356,7 +379,7 @@
               :disabled="submitting || uriPreparing || !canSubmit"
               @click="submitForm"
             >
-              <Download :size="14" style="margin-right: 6px" />
+              <Download :size="14" style="margin-inline-end: 6px" />
               {{ submitting ? $t('task.loading-add-task') : $t('task.batch-submit', { count: submitCount }) }}
             </ui-button>
           </Motion>
@@ -374,6 +397,7 @@ import {
 	ExternalLink,
 	FileArchive,
 	FilePlus2,
+	KeyRound,
 	SlidersHorizontal,
 	TriangleAlert,
 	X,
@@ -390,9 +414,15 @@ import {
 	splitTaskLinks,
 	splitTaskLinksWithRenames,
 } from "@shared/utils";
+import {
+	type CurlHeaders,
+	joinCurlLines,
+	parseCurlCommand,
+} from "@shared/utils/curl";
 import logger from "@shared/utils/logger";
 import type { MirrorList } from "@shared/utils/mirrorLinks";
 import { buildOuts } from "@shared/utils/rename";
+import { type SavedLogin, savedLoginsFor } from "@shared/utils/savedLogin";
 import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import { open as tauriOpen } from "@tauri-apps/plugin-dialog";
 import { AnimatePresence, Motion } from "motion-v";
@@ -414,6 +444,13 @@ import {
 import { Input } from "@/components/ui/input";
 import LoadingOverlay from "@/components/ui/LoadingOverlay.vue";
 import NumberInput from "@/components/ui/NumberInput.vue";
+import {
+	Select,
+	SelectContent,
+	SelectItem,
+	SelectTrigger,
+	SelectValue,
+} from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import is from "@/shims/platform";
@@ -425,6 +462,7 @@ import {
 } from "@/store/batchQueue";
 import { usePreferenceStore } from "@/store/preference";
 import { useTaskStore } from "@/store/task";
+import { useUploadSinkStore } from "@/store/uploadSink";
 import { splitBySelection } from "@/utils/fileSelection";
 import {
 	approveCompletionScript,
@@ -457,6 +495,11 @@ export default {
 		DialogTitle,
 		DialogFooter,
 		Input,
+		Select,
+		SelectContent,
+		SelectItem,
+		SelectTrigger,
+		SelectValue,
 		Textarea,
 		Tabs,
 		TabsContent,
@@ -468,6 +511,7 @@ export default {
 		Download,
 		FileArchive,
 		FilePlus2,
+		KeyRound,
 		SlidersHorizontal,
 		TriangleAlert,
 		ChevronDown,
@@ -492,13 +536,13 @@ export default {
 			submitting: false,
 			dragOver: false,
 			showAdvanced: false,
+			savedLogin: "",
 			openItemIds: [] as string[],
 			reducedMotion: false,
 			lastQueueLength: 0,
 		};
 	},
 	computed: {
-		isRenderer: () => is.renderer(),
 		queue(): BatchQueueItem[] {
 			return useAppStore().addTaskQueue;
 		},
@@ -566,6 +610,22 @@ export default {
 				return this.mirrorList.uris.length > 0 ? 1 : 0;
 			}
 			return this.queue.length + this.draftLinkCount;
+		},
+		savedLoginOffers(): SavedLogin[] {
+			if (this.mirrorTab) {
+				return [];
+			}
+			const links = [
+				...splitTaskLinks(this.uriDraft || ""),
+				...this.queue.map((it) => (it as { uri?: string }).uri || ""),
+			];
+			return savedLoginsFor(useUploadSinkStore().sinks, links);
+		},
+		activeSavedLogin(): string {
+			const offered = this.savedLoginOffers.some(
+				(login) => login.id === this.savedLogin,
+			);
+			return offered ? this.savedLogin : "";
 		},
 		cookiePickerUrl(): string {
 			if (this.mirrorTab) {
@@ -691,6 +751,8 @@ export default {
 		async handleOpen() {
 			const generation = this.beginUriCommitSession();
 			this.showAdvanced = false;
+			this.savedLogin = "";
+			void useUploadSinkStore().ensureSinks();
 			this.activeTab = "links";
 			this.mirrorText = "";
 			this.form = initTaskForm({
@@ -843,18 +905,33 @@ export default {
 					if (!this.isUriCommitCurrent(generation)) {
 						return;
 					}
-					const parsed = splitTaskLinksWithRenames(text);
+					const parsed = splitTaskLinksWithRenames(joinCurlLines(text));
 					if (parsed.length === 0) {
 						return;
 					}
 					const decoded = await Promise.all(
-						parsed.map(async ({ uri, rename }) => ({
-							uri: await decodeThunderLink(uri),
-							rename,
-						})),
+						parsed.map(async ({ uri, rename }) => {
+							const curl = parseCurlCommand(uri);
+							if (curl) {
+								return {
+									uri: curl.uri,
+									rename: rename || curl.out,
+									headers: curl.headers,
+								};
+							}
+							return {
+								uri: await decodeThunderLink(uri),
+								rename,
+								headers: undefined,
+							};
+						}),
 					);
 					if (!this.isUriCommitCurrent(generation)) {
 						return;
+					}
+					const curlHeaders = decoded.find((entry) => entry.headers)?.headers;
+					if (curlHeaders) {
+						this.applyCurlHeaders(curlHeaders);
 					}
 					const items = decoded.map(({ uri, rename }) => {
 						const item = createUriBatchItem(
@@ -887,6 +964,25 @@ export default {
 			});
 			this.uriCommit = previous.then(commit);
 			return this.uriCommit;
+		},
+		applyCurlHeaders(headers: CurlHeaders) {
+			const fields = [
+				"cookie",
+				"referer",
+				"userAgent",
+				"authorization",
+			] as const;
+			let applied = false;
+			for (const field of fields) {
+				const value = headers[field];
+				if (value) {
+					this.form[field] = value;
+					applied = true;
+				}
+			}
+			if (applied) {
+				this.showAdvanced = true;
+			}
 		},
 		notifyDetectedProtocols(links: string[]) {
 			if (!links || links.length === 0) {
@@ -1288,6 +1384,11 @@ export default {
 					if (it.forceYtdlp) {
 						sharedOpts.forceYtdlp = true;
 					}
+					const login = this.activeSavedLogin;
+					const fits = savedLoginsFor(useUploadSinkStore().sinks, [uri]);
+					if (login && fits.some((offer) => offer.id === login)) {
+						sharedOpts.savedLogin = login;
+					}
 					if ((it.isMedia || it.forceYtdlp) && it.mediaFormatId) {
 						sharedOpts.mediaFormat = it.mediaFormatId;
 					}
@@ -1365,8 +1466,7 @@ function isLikelyTaskLink(line: string): boolean {
 		lower.startsWith("nmdc://") ||
 		lower.startsWith("gnutella://") ||
 		lower.startsWith("gnet://") ||
-		lower.startsWith("g2://") ||
-		lower.startsWith("gift://")
+		lower.startsWith("g2://")
 	);
 }
 </script>

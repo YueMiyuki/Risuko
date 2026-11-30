@@ -26,6 +26,15 @@ Risuko has a clean and easy to use interface. I hope you will like it 👻.
 ### Github release
 Download from [GitHub Releases](https://github.com/YueMiyuki/Risuko/releases) and install it. On Debian, Ubuntu and Fedora, install from the APT / DNF repos below instead.
 
+From v1.3.0 on, every download on the release page comes with a `.sha256` file. Earlier releases have one only for the Windows installers and portable builds and the Linux AppImages. To check a download, put both files in the same folder and run:
+```
+# Linux / macOS
+shasum -a 256 -c Risuko_<version>_linux_x64.AppImage.sha256
+
+# Windows (PowerShell): compare this with the hash in the .sha256 file
+Get-FileHash .\Risuko_<version>_win32_x64.setup.exe -Algorithm SHA256
+```
+
 ### NPM Package
 Risuko provide a npm package together with the engine
 ```
@@ -157,20 +166,19 @@ If you are interested in participating in joint development, PR and Forks are we
 
 ## Optimizations
 
-Risuko uses half the memory compared to the original, with significantly less CPU usage bursts  
+Risuko is a much smaller download than the original, and uses less memory and CPU while idle  
 In Next v0.1.0, there is performance optimization because aria2 was replaced with native Rust  
 All measurements were captured while idle using the command `psrecord <PID> --plot memory.png --include-children --duration 60`  
 Application info provided by Finder  
-Risuko v0.3.0 has significantly less CPU and memory usage, and a smaller bundle size compared to v0.4.0-alpha
-Compared to the original, Risuko v0.3.0 has:
-  - ~91% less bundle size (219.3 MB -> 19.6 MB)
-  - ~70% less memory usage (taking nearest tenth, ~425MB -> ~125MB)
-  - ~90% less peak CPU usage (~145% -> ~15%)
+Compared to the original, Risuko v1.3.0 (measured on Apple Silicon in December 2026, with the window visible) has:
+  - ~84% less bundle size (219.3 MB -> 36.0 MB)
+  - ~28% less memory usage (~425MB -> ~305MB). This counts the WebKit processes that macOS runs for the window. `psrecord` does not see those, because the app does not start them itself; the app's own process, which is what the graph shows, uses ~130MB
+  - ~96% less peak CPU usage (~145% -> ~5% with the WebKit processes counted, ~3% for the app's own process)
 
-| Original | Next | Risuko v0.3.0 |
-| ------- | ---- | ----------- |
-| ![orignal_mem](./static/readme/Original_Memory.png) | ![0.0.4_mem](./static/readme/v0.0.4_Memory.png) | ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) |
-| ![original_appinfo](./static/readme/Original_AppInfo.png) | ![0.0.4_appinfo](./static/readme/v0.0.4_AppInfo.png) | ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) |
+| Original | Next | Risuko v0.3.0 | Risuko v1.3.0 |
+| ------- | ---- | ----------- | ----------- |
+| ![orignal_mem](./static/readme/Original_Memory.png) | ![0.0.4_mem](./static/readme/v0.0.4_Memory.png) | ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![1.3.0_mem](./static/readme/v1.3.0_Memory.png) |
+| ![original_appinfo](./static/readme/Original_AppInfo.png) | ![0.0.4_appinfo](./static/readme/v0.0.4_AppInfo.png) | ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | 36.0 MB |
 
 This is generated with ![psrecord](https://github.com/astrofrog/psrecord)
 

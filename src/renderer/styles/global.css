@@ -6,19 +6,7 @@
 
 @theme inline {
 	--color-primary: #619eff;
-	--color-primary-light-1: color-mix(in srgb, #fff 10%, #619eff);
-	--color-primary-light-2: color-mix(in srgb, #fff 20%, #619eff);
-	--color-primary-light-3: color-mix(in srgb, #fff 30%, #619eff);
-	--color-primary-light-4: color-mix(in srgb, #fff 40%, #619eff);
-	--color-primary-light-5: color-mix(in srgb, #fff 50%, #619eff);
-	--color-primary-light-6: color-mix(in srgb, #fff 60%, #619eff);
-	--color-primary-light-7: color-mix(in srgb, #fff 70%, #619eff);
-	--color-primary-light-8: color-mix(in srgb, #fff 80%, #619eff);
-	--color-primary-light-9: color-mix(in srgb, #fff 90%, #619eff);
-	--color-success: #22c55e;
-	--color-warning: #f59e0b;
 	--color-danger: #ef4444;
-	--color-info: #94a3b8;
 	--color-background: var(--background);
 	--color-foreground: var(--foreground);
 	--color-card: var(--card);
@@ -249,14 +237,4 @@ html.font-size-extra-large {
 		opacity: 0;
 		transform: translateY(-4px);
 	}
-}
-
-.dark .ui-button--default {
-	color: #ececf0;
-	background: rgba(255, 255, 255, 0.08);
-	border-color: rgba(255, 255, 255, 0.16);
-}
-.dark .ui-button--default:hover {
-	background: rgba(255, 255, 255, 0.14);
-	border-color: rgba(255, 255, 255, 0.22);
 }

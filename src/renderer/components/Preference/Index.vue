@@ -163,7 +163,6 @@ function getPreferenceSearchEntries() {
 		{
 			android: is.android(),
 			macOS: is.macOS(),
-			renderer: is.renderer(),
 		},
 	);
 }

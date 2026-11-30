@@ -422,15 +422,6 @@ impl ConfigManager {
             }
         }
 
-        if manager.migrate_legacy_keep_seeding_defaults() {
-            if let Err(err) = manager.save_system() {
-                tracing::warn!(
-                    "Failed to persist legacy keep-seeding migration; continuing startup: {}",
-                    err
-                );
-            }
-        }
-
         Ok(manager)
     }
 
@@ -467,14 +458,17 @@ impl ConfigManager {
         self.save_system()
     }
 
-    pub fn remove_system_config_key(&mut self, key: &str) -> Result<(), String> {
-        self.system_config.remove(key);
-        self.save_system()
-    }
-
     pub fn set_user_config_map(&mut self, map: &Map<String, Value>) -> Result<(), String> {
         self.user_config.extend(normalize_user_map(map));
         self.save_user()
+    }
+
+    pub fn remove_user_config_key(&mut self, key: &str) -> Result<Option<Value>, String> {
+        let Some(removed) = self.user_config.remove(key) else {
+            return Ok(None);
+        };
+        self.save_user()?;
+        Ok(Some(removed))
     }
 
     pub fn replace_config_maps(
@@ -500,30 +494,6 @@ impl ConfigManager {
         self.save_system()?;
         self.save_user()?;
         Ok(())
-    }
-
-    fn migrate_legacy_keep_seeding_defaults(&mut self) -> bool {
-        let Some(keep_seeding) = parse_keep_seeding_option(self.user_config.get("keep-seeding"))
-        else {
-            return false;
-        };
-        if keep_seeding {
-            return false;
-        }
-
-        let seed_ratio = parse_f64_like(self.system_config.get("seed-ratio"));
-        let seed_time = parse_f64_like(self.system_config.get("seed-time"));
-
-        let is_legacy_seed_ratio = matches!(seed_ratio, Some(value) if (value - 2.0).abs() < 1e-6);
-        let is_legacy_seed_time = matches!(seed_time, Some(value) if (value - 2880.0).abs() < 1e-6);
-
-        if !is_legacy_seed_ratio || !is_legacy_seed_time {
-            return false;
-        }
-
-        self.system_config.insert("seed-ratio".into(), json!(0));
-        self.system_config.insert("seed-time".into(), json!(0));
-        true
     }
 
     fn save_system(&self) -> Result<(), String> {
@@ -585,14 +555,6 @@ pub fn parse_keep_seeding_option(value: Option<&Value>) -> Option<bool> {
                 _ => None,
             }
         }
-        _ => None,
-    }
-}
-
-fn parse_f64_like(value: Option<&Value>) -> Option<f64> {
-    match value {
-        Some(Value::Number(v)) => v.as_f64(),
-        Some(Value::String(v)) => v.trim().parse::<f64>().ok(),
         _ => None,
     }
 }
@@ -1026,20 +988,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_system_config_key() {
-        let dir = TempDir::new().unwrap();
-        let mut mgr = ConfigManager::with_dir(dir.path().to_path_buf()).unwrap();
-        mgr.set_system_config_map(&serde_json::from_str(r#"{"a": 1, "b": 2}"#).unwrap())
-            .unwrap();
-        mgr.remove_system_config_key("a").unwrap();
-        assert!(!mgr.get_system_config().contains_key("a"));
-        assert!(mgr.get_system_config().contains_key("b"));
-        let mgr2 = ConfigManager::with_dir(dir.path().to_path_buf()).unwrap();
-        assert!(!mgr2.get_system_config().contains_key("a"));
-        assert!(mgr2.get_system_config().contains_key("b"));
-    }
-
-    #[test]
     fn reset_restores_defaults() {
         let dir = TempDir::new().unwrap();
         let mut mgr = ConfigManager::with_dir(dir.path().to_path_buf()).unwrap();
@@ -1097,7 +1045,7 @@ mod tests {
         assert_eq!(sys.get("allow-overwrite"), Some(&json!(true)));
         assert_eq!(sys.get("bt-enable-lpd"), Some(&json!(false)));
         assert_eq!(sys.get("enable-dht"), Some(&json!(false)));
-        assert_eq!(sys.get("gift-port"), Some(&json!(1213)));
+        assert_eq!(sys.get("listen-port"), Some(&json!(21301)));
     }
 
     fn secret_of(mgr: &ConfigManager) -> String {

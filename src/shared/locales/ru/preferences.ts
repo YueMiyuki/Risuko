@@ -3,16 +3,11 @@ export default {
 	advanced: "Расширенные",
 	cloudSinks: "Облачные хранилища",
 	usenet: "Usenet",
-	search: "Поиск",
 	"search-placeholder": "Поиск по всем настройкам",
 	"search-all-tabs": "Все настройки",
 	"search-results": "Найдено настроек: {{count}}",
 	"search-no-results": "Подходящих настроек не найдено",
 	"search-clear": "Очистить поиск",
-	"search-go-to-tab": "Открыть настройку",
-	"search-more-results": "Уточните запрос, чтобы увидеть больше результатов",
-	"usenet-tips":
-		"Управление провайдерами NNTP и безопасными параметрами очистки архивов по умолчанию.",
 	"usenet-profiles": "Профили провайдеров",
 	"usenet-profiles-tips":
 		"Настройте приоритет провайдера, безопасность, аутентификацию и ограничения соединений.",
@@ -90,9 +85,6 @@ export default {
 	"usenet-cleanup-par2": "Удалять файлы PAR2",
 	"usenet-cleanup-par2-tips":
 		"Удаляет файлы чётности, но оставляет загруженные тома архива.",
-	"usenet-cleanup-all": "Удалять PAR2 и тома архива",
-	"usenet-cleanup-all-tips":
-		"Удаляет файлы чётности и тома архива после успешного извлечения.",
 	"usenet-archive-safety": "Безопасность архивов",
 	"usenet-limits-defaults":
 		"Ограничения на уровне задания защищают хранилище и вычислительные ресурсы при проверке и извлечении.",
@@ -101,7 +93,7 @@ export default {
 	"usenet-limits-summary":
 		"Элементов: {{entries}} · всего после распаковки: {{total}} · на элемент: {{perEntry}}",
 	"usenet-limits-secondary-summary":
-		"Коэффициент {{ratio}}:1 · уровней вложенности: {{depth}} · резерв свободного места: {{reserve}} · активных часов: {{hours}}",
+		"Коэффициент {{ratio}}:1 · резерв свободного места: {{reserve}} · активных часов: {{hours}}",
 	"usenet-customize-limits": "Настроить ограничения",
 	"usenet-hide-limits": "Скрыть ограничения",
 	"usenet-limits-adjusted": "Синхронизированные ограничения скорректированы",
@@ -110,12 +102,10 @@ export default {
 	"usenet-max-entries": "Максимум элементов",
 	"usenet-max-expanded": "Общий размер после распаковки",
 	"usenet-max-entry": "Размер одного элемента",
-	"usenet-max-depth": "Глубина вложенности",
 	"usenet-max-ratio": "Коэффициент сжатия",
 	"usenet-free-space-reserve": "Резерв свободного места",
 	"usenet-max-active-time": "Время активной обработки",
 	"usenet-unit-entries": "элементов",
-	"usenet-unit-levels": "уровней",
 	"usenet-unit-hours": "часов",
 	"usenet-limits-hard-cap":
 		"Значения не могут превышать значения платформы по умолчанию более чем в четыре раза. Переопределения для отдельных заданий подтверждаются отдельно.",
@@ -132,8 +122,6 @@ export default {
 	"remove-history-directory": "Удалить каталог из истории",
 	startup: "Запускать",
 	"open-at-login": "Запускать программу вместе со стартом операционной системы",
-	"keep-window-state":
-		"Во время закрытия приложения, сохранять размер и положение окна",
 	"auto-resume-all": "Автоматически возобновлять все незавершенные задачи",
 	"default-dir": "Папка по умолчанию",
 	"file-category-dirs": "Пути по категориям",
@@ -152,12 +140,9 @@ export default {
 	"file-category-document": "Документы",
 	"file-category-compressed": "Архивы",
 	"file-category-program": "Программы",
-	"mas-default-dir-tips":
-		"Из-за ограничения в App Store, рекомендуется устанавливать путь по умолчанию как ~/Downloads",
 	"transfer-settings": "Передача данных",
 	"transfer-speed-upload": "Лимит отдачи",
 	"transfer-speed-download": "Лимит загрузки",
-	"transfer-speed-unlimited": "Безлимитно",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Сохранить магнитную ссылку как торрент-файл",
 	"bt-create-subfolder": "Помещать торренты из нескольких файлов в подпапку",
@@ -166,7 +151,6 @@ export default {
 	"bt-upload-rate-limit": "Лимит отдачи BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Ограничивает отдачу BitTorrent в дополнение к общему лимиту отдачи. 0 означает отсутствие отдельного ограничения.",
-	"bt-auto-download-content": "Автоматически загружать магнит и торрент",
 	"bt-force-encryption": "Принудительное шифрование BT",
 	"keep-seeding": "Продолжать раздачу, пока не остановите её вручную",
 	"seed-ratio": "Коэффициент раздачи",
@@ -175,7 +159,6 @@ export default {
 	"task-manage": "Менеджер задач",
 	"max-concurrent-downloads": "Максимум активных задач",
 	"connections-per-task": "Соединений на задание",
-	"max-connection-per-server": "Максимум соединений на сервер",
 	"auto-retry": "Автоповтор неудавшихся заданий",
 	"auto-retry-strategy": "Режим интервала повтора",
 	"auto-retry-strategy-static": "Постоянный",
@@ -227,7 +210,6 @@ export default {
 		"Использовать время изменения удалённого файла при сохранении",
 	"use-remote-file-time-tips":
 		"Устанавливать время изменения файла по метке времени с удалённого сервера",
-	continue: "Продолжить",
 	"task-completed-notify": "Сообщение после окончания загрузки",
 	"clipboard-watch": "Отслеживать буфер обмена на наличие ссылок для загрузки",
 	"clipboard-watch-tips":
@@ -248,10 +230,7 @@ export default {
 	"shutdown-countdown-title": "Выключение через {{seconds}} с…",
 	"shutdown-countdown-cancel": "Отмена",
 	"shutdown-failed": "Не удалось выключить компьютер. Проверьте права доступа.",
-	"auto-purge-record":
-		"Автоматически чистить записи о загрузках после закрытия приложения",
 	"purge-record-on-start": "Очищать записи о загрузках при запуске приложения",
-	ui: "UI",
 	appearance: "Внешний вид",
 	"theme-auto": "Автоматически",
 	"theme-light": "Светлый",
@@ -271,13 +250,10 @@ export default {
 	"font-size-large-short": "Большой",
 	"font-size-extra-large": "Очень большой",
 	"font-size-extra-large-short": "Очень большой",
-	"auto-hide-window": "Автоскрытие окон",
 	"run-mode": "Запускать как...",
 	"run-mode-standard": "Стандартное приложение",
 	"run-mode-tray": "Приложение в трее",
-	"run-mode-hide-tray": "Скрыть приложение в трее",
 	"tray-speedometer": "Панель меню отображает скорость в реальном времени",
-	"show-progress-bar": "Показать индикатор загрузки",
 	language: "Язык",
 	"change-language": "Сменить язык",
 	"hide-app-menu": "Скрыть меню приложения (только для Windows и Linux)",
@@ -392,10 +368,6 @@ export default {
 	"ftp-username": "Имя пользователя FTP",
 	"ftp-password": "Пароль FTP",
 	"sftp-private-key": "Путь к закрытому ключу SSH",
-	"sftp-private-key-content": "Содержимое закрытого ключа SSH",
-	"sftp-private-key-tips":
-		"Путь к файлу закрытого ключа PEM, напр. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips": "Вставьте сюда содержимое закрытого ключа PEM",
 	"sftp-key-passphrase": "Парольная фраза ключа",
 	"sftp-key-passphrase-tips":
 		"Оставьте пустым, если у ключа нет парольной фразы",
@@ -413,7 +385,6 @@ export default {
 	"bt-port": "Порт прослушивания BT",
 	"dht-port": "Порт прослушивания DHT",
 	"ed2k-port": "Порт прослушивания ed2k",
-	security: "Безопасность",
 	rpc: "RPC",
 	"rpc-host": "Адрес сервера",
 	"rpc-host-local": "Только это устройство",
@@ -466,7 +437,6 @@ export default {
 	"saved-cookies-browser": "Браузер",
 	"saved-cookies-count": "Cookie",
 	"saved-cookies-imported": "Импортировано",
-	"saved-cookies-actions": "Действия",
 	"saved-cookies-clear": "Очистить все",
 	"saved-cookies-confirm-clear":
 		"Удалить все сохранённые учётные данные доменов? Будущие загрузки с этих сайтов могут не работать, пока вы не импортируете их снова.",
@@ -483,7 +453,6 @@ export default {
 		"Своя папка журналов (оставьте пустым для значения по умолчанию)",
 	"log-dir-override-tips":
 		"Журналы сейчас записываются в {{path}}. Если задать свою папку (например, внутри Загрузок), они станут видны в любом файловом менеджере. Изменения вступят в силу после следующего перезапуска приложения.",
-	"download-session-path": "Путь к сеансу загрузок",
 	"session-reset": "Сбросить сеанс загрузок",
 	"session-reset-confirm": "Вы уверены, что хотите сбросить сеанс загрузок?",
 	"factory-reset": "Настройки по умолчанию",
@@ -498,15 +467,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Интеграция демона giFT",
-	"gift-enabled": "Включить делегирование giFT",
-	"gift-host": "Хост giFT",
-	"gift-port": "Порт giFT",
-	"gift-not-detected": "Демон giFT не обнаружен на настроенном хосте:порту.",
-	"browser-extensions": "Расширения",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Предоставляются сообществом, ",
-	"baidu-exporter-help": "Нажмите здесь для использования",
 	"auto-update": "Автоматическое обновление",
 	"auto-check-update": "Автоматически проверять обновления",
 	"last-check-update-time": "Последняя проверка на обновления прошла в",
@@ -533,22 +493,9 @@ export default {
 	"not-saved-confirm":
 		"Измененные настройки будут потеряны, вы обязательно уйдете?",
 	"saved-credentials": "Сохранённые учётные данные",
-	"saved-credentials-description":
-		"Управление сохранёнными учётными данными аутентификации для загрузок",
-	"no-saved-credentials": "Нет сохранённых учётных данных",
-	"credential-host": "Хост",
-	"credential-label": "Название",
-	"credential-protocol": "Протокол",
-	"credential-last-used": "Последнее использование",
-	"credential-delete": "Удалить учётные данные",
-	"credential-delete-confirm":
-		"Вы уверены, что хотите удалить эти сохранённые учётные данные?",
 	"vault-enabled": "Секреты хранятся в связке ключей ОС",
 	"vault-disabled":
 		"Связка ключей ОС недоступна — секреты хранятся в открытом виде",
-	"credential-encrypted-badge": "Хранится в связке ключей ОС",
-	"credential-vault-unavailable":
-		"Связка ключей ОС недоступна; новые учётные данные будут сохранены в открытом виде",
 	"speed-limit-enabled": "Включить ограничения скорости",
 	"speed-limit-enabled-description":
 		"Применять указанные ниже ограничения. Если отключено, загрузки идут на полной скорости; значения сохраняются.",

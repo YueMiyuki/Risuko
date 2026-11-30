@@ -3,16 +3,11 @@ export default {
 	advanced: "Geavanceerd",
 	cloudSinks: "Cloudbestemmingen",
 	usenet: "Usenet",
-	search: "Zoeken",
 	"search-placeholder": "Alle voorkeuren doorzoeken",
 	"search-all-tabs": "Alle voorkeuren",
 	"search-results": "{{count}} overeenkomende instellingen",
 	"search-no-results": "Geen overeenkomende instellingen gevonden",
 	"search-clear": "Zoekopdracht wissen",
-	"search-go-to-tab": "Instelling openen",
-	"search-more-results": "Verfijn uw zoekopdracht om meer resultaten te zien",
-	"usenet-tips":
-		"Beheer NNTP-providers en veilige standaardinstellingen voor het opruimen van archieven.",
 	"usenet-profiles": "Providerprofielen",
 	"usenet-profiles-tips":
 		"Stel providerprioriteit, beveiliging, authenticatie en verbindingslimieten in.",
@@ -91,9 +86,6 @@ export default {
 	"usenet-cleanup-par2": "PAR2-bestanden verwijderen",
 	"usenet-cleanup-par2-tips":
 		"Verwijdert pariteitsbestanden maar behoudt gedownloade archiefvolumes.",
-	"usenet-cleanup-all": "PAR2-bestanden en archiefvolumes verwijderen",
-	"usenet-cleanup-all-tips":
-		"Verwijdert pariteitsbestanden en archiefvolumes nadat het uitpakken is gelukt.",
 	"usenet-archive-safety": "Archiefveiligheid",
 	"usenet-limits-defaults":
 		"Limieten voor de hele taak beschermen opslag en verwerking tijdens verificatie en uitpakken.",
@@ -102,7 +94,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} items · {{total}} totale uitbreiding · {{perEntry}} per item",
 	"usenet-limits-secondary-summary":
-		"verhouding {{ratio}}:1 · {{depth}} geneste niveaus · {{reserve}} reserve aan vrije ruimte · {{hours}} actieve uren",
+		"verhouding {{ratio}}:1 · {{reserve}} reserve aan vrije ruimte · {{hours}} actieve uren",
 	"usenet-customize-limits": "Limieten aanpassen",
 	"usenet-hide-limits": "Limieten verbergen",
 	"usenet-limits-adjusted": "Gesynchroniseerde limieten zijn aangepast",
@@ -111,12 +103,10 @@ export default {
 	"usenet-max-entries": "Maximaal aantal items",
 	"usenet-max-expanded": "Totale uitgepakte grootte",
 	"usenet-max-entry": "Grootte per item",
-	"usenet-max-depth": "Nestdiepte",
 	"usenet-max-ratio": "Compressieverhouding",
 	"usenet-free-space-reserve": "Reserve aan vrije ruimte",
 	"usenet-max-active-time": "Actieve verwerkingstijd",
 	"usenet-unit-entries": "items",
-	"usenet-unit-levels": "niveaus",
 	"usenet-unit-hours": "uur",
 	"usenet-limits-hard-cap":
 		"Waarden mogen niet hoger zijn dan vier keer de standaardwaarden van het platform. Overschrijvingen per taak worden apart bevestigd.",
@@ -133,7 +123,6 @@ export default {
 	"remove-history-directory": "Map uit geschiedenis verwijderen",
 	startup: "Opstarten",
 	"open-at-login": "Bij login openen",
-	"keep-window-state": "Behoud grootte en positie van venster bij afsluiten",
 	"auto-resume-all": "Automatisch alle niet voltooide taken hervatten",
 	"default-dir": "Standaard map",
 	"file-category-dirs": "Categoriepaden",
@@ -152,12 +141,9 @@ export default {
 	"file-category-document": "Document",
 	"file-category-compressed": "Gecomprimeerd",
 	"file-category-program": "Programma",
-	"mas-default-dir-tips":
-		"Door de sandbox permissie restricties van de App Store wordt aangeraden om ~/Downloads als standaard downloadmap in te stellen",
 	"transfer-settings": "Transmissie",
 	"transfer-speed-upload": "Upload limiet",
 	"transfer-speed-download": "Download limiet",
-	"transfer-speed-unlimited": "Onbeperkt",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Magnetlink opslaan als torrent bestand",
 	"bt-create-subfolder":
@@ -167,8 +153,6 @@ export default {
 	"bt-upload-rate-limit": "BitTorrent-uploadlimiet",
 	"bt-upload-rate-limit-tips":
 		"Beperkt BitTorrent-uploads bovenop de algemene uploadlimiet. 0 betekent geen aparte limiet.",
-	"bt-auto-download-content":
-		"Automatisch magnet en torrent content downloaden",
 	"bt-force-encryption": "BT-versleuteling afdwingen",
 	"keep-seeding": "Blijf seeden tot het het handmatig wordt gestopt",
 	"seed-ratio": "Seed ratio",
@@ -177,7 +161,6 @@ export default {
 	"task-manage": "Taakbeheer",
 	"max-concurrent-downloads": "Maximaal actieve taken",
 	"connections-per-task": "Verbindingen per taak",
-	"max-connection-per-server": "Maximale verbindingen per server",
 	"auto-retry": "Mislukte taken automatisch opnieuw proberen",
 	"auto-retry-strategy": "Intervalmodus voor opnieuw proberen",
 	"auto-retry-strategy-static": "Vast",
@@ -229,7 +212,6 @@ export default {
 		"Wijzigingstijd van het externe bestand gebruiken bij het opslaan",
 	"use-remote-file-time-tips":
 		"Stel de wijzigingstijd van het bestand in op het tijdstempel van de externe server",
-	continue: "Verder gaan",
 	"task-completed-notify": "Notificatie wanneer download klaar is",
 	"clipboard-watch": "Klembord controleren op downloadlinks",
 	"clipboard-watch-tips":
@@ -250,10 +232,7 @@ export default {
 	"shutdown-countdown-title": "Afsluiten over {{seconds}} s…",
 	"shutdown-countdown-cancel": "Annuleren",
 	"shutdown-failed": "Afsluiten mislukt. Controleer de rechten.",
-	"auto-purge-record":
-		"Automatisch wissen van downloadrecords bij verlaten van app",
 	"purge-record-on-start": "Downloadrecords wissen wanneer de app start",
-	ui: "UI",
 	appearance: "Uiterlijk",
 	"theme-auto": "Automatisch",
 	"theme-light": "Licht",
@@ -273,13 +252,10 @@ export default {
 	"font-size-large-short": "Groot",
 	"font-size-extra-large": "Extra groot",
 	"font-size-extra-large-short": "Extra groot",
-	"auto-hide-window": "Venster automatisch verbergen",
 	"run-mode": "Uitvoeren als",
 	"run-mode-standard": "Standaard uitvoering",
 	"run-mode-tray": "Toepassing voor systeemvak",
-	"run-mode-hide-tray": "Toepassing in systeemvak verbergen",
 	"tray-speedometer": "Menubalk toon real-time snelheid",
-	"show-progress-bar": "Downloadvoortgangsbalk weergeven",
 	language: "Taal",
 	"change-language": "Taal veranderen",
 	"hide-app-menu": "App menu verbergen (alleen Windows & Linux)",
@@ -394,10 +370,6 @@ export default {
 	"ftp-username": "FTP-gebruikersnaam",
 	"ftp-password": "FTP-wachtwoord",
 	"sftp-private-key": "Pad naar SSH-privésleutel",
-	"sftp-private-key-content": "Inhoud van SSH-privésleutel",
-	"sftp-private-key-tips":
-		"Pad naar PEM-privésleutelbestand, bijv. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips": "Plak hier de inhoud van de PEM-privésleutel",
 	"sftp-key-passphrase": "Wachtwoordzin van sleutel",
 	"sftp-key-passphrase-tips":
 		"Laat leeg als de sleutel geen wachtwoordzin heeft",
@@ -415,7 +387,6 @@ export default {
 	"bt-port": "BT luister poort",
 	"dht-port": "DHT luister poort",
 	"ed2k-port": "ed2k-luisterpoort",
-	security: "Beveiliging",
 	rpc: "RPC",
 	"rpc-host": "Serveradres",
 	"rpc-host-local": "Alleen dit apparaat",
@@ -467,7 +438,6 @@ export default {
 	"saved-cookies-browser": "Browser",
 	"saved-cookies-count": "Cookies",
 	"saved-cookies-imported": "Geïmporteerd",
-	"saved-cookies-actions": "Acties",
 	"saved-cookies-clear": "Alles wissen",
 	"saved-cookies-confirm-clear":
 		"Alle opgeslagen domeininloggegevens verwijderen? Toekomstige downloads van die sites kunnen mislukken totdat u opnieuw importeert.",
@@ -484,7 +454,6 @@ export default {
 		"Aangepaste logmap (laat leeg voor de standaard)",
 	"log-dir-override-tips":
 		"Logboeken worden momenteel naar {{path}} geschreven. Met een aangepaste map (bijv. in Downloads) zijn ze zichtbaar in elke bestandsbeheerder. Wijzigingen worden van kracht na de volgende herstart van de app.",
-	"download-session-path": "Downloadsessie pad",
 	"session-reset": "Reset download sessie",
 	"session-reset-confirm":
 		"Weet u zeker dat u de downloadsessie instellingen wilt resetten?",
@@ -500,16 +469,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "giFT-daemonintegratie",
-	"gift-enabled": "giFT-delegatie inschakelen",
-	"gift-host": "giFT-host",
-	"gift-port": "giFT-poort",
-	"gift-not-detected":
-		"giFT-daemon niet gevonden op de geconfigureerde host:poort.",
-	"browser-extensions": "Browserextensies",
-	"baidu-exporter": "Baidu Exporter",
-	"browser-extensions-tips": "Beschikbaar gesteld door de community",
-	"baidu-exporter-help": "Klik hier voor hulp",
 	"auto-update": "Auto-Update",
 	"auto-check-update": "Automatisch naar updates zoeken",
 	"last-check-update-time": "Laatste keer gecontroleerd op updates",
@@ -537,24 +496,10 @@ export default {
 	"not-saved-confirm":
 		"De gewijzigde voorkeuren gaan verloren. Weet u zeker dat u wilt vertrekken?",
 	"saved-credentials": "Opgeslagen inloggegevens",
-	"saved-credentials-description":
-		"Beheer opgeslagen authenticatiegegevens voor downloads",
-	"no-saved-credentials": "Geen opgeslagen inloggegevens",
-	"credential-host": "Host",
-	"credential-label": "Label",
-	"credential-protocol": "Protocol",
-	"credential-last-used": "Laatst gebruikt",
-	"credential-delete": "Inloggegevens verwijderen",
-	"credential-delete-confirm":
-		"Weet u zeker dat u deze opgeslagen inloggegevens wilt verwijderen?",
 	"vault-enabled":
 		"Geheimen worden opgeslagen in de sleutelhanger van het besturingssysteem",
 	"vault-disabled":
 		"Sleutelhanger van het besturingssysteem niet beschikbaar — geheimen worden als platte tekst opgeslagen",
-	"credential-encrypted-badge":
-		"Opgeslagen in sleutelhanger van het besturingssysteem",
-	"credential-vault-unavailable":
-		"Sleutelhanger van het besturingssysteem niet bereikbaar; nieuwe inloggegevens worden als platte tekst opgeslagen",
 	"speed-limit-enabled": "Snelheidslimieten inschakelen",
 	"speed-limit-enabled-description":
 		"Pas de onderstaande limieten toe. Indien uitgeschakeld, downloaden taken op volle snelheid; de waarden blijven bewaard.",

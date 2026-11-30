@@ -9,7 +9,6 @@ export default {
 	"send-title": "Enviar archivos",
 	"send-description":
 		"Elige los archivos que quieres compartir. El destinatario introduce el código o abre el enlace.",
-	"choose-files": "Elegir archivos",
 	"add-files": "Añadir archivos",
 	"add-folder": "Añadir carpeta",
 	"generate-code": "Generar código",

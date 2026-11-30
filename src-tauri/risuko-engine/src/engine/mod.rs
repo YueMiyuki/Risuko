@@ -20,6 +20,7 @@ pub(crate) mod resume_meta;
 pub mod routing;
 pub mod rpc;
 pub mod rpc_paths;
+pub mod saved_login;
 pub mod session;
 pub mod speed_limiter;
 pub(crate) mod ssh_auth;
@@ -39,8 +40,8 @@ pub(crate) mod util;
 pub mod adc;
 pub mod archive_pipeline;
 pub mod archive_safety;
+mod blockcheck;
 pub mod g2;
-pub mod gift;
 pub mod gnutella;
 
 #[cfg(test)]
@@ -270,6 +271,7 @@ pub async fn start_engine(
 
     let config_dir = config.config_dir().to_path_buf();
     ensure_file_usenet_credential_resolver(config_dir.clone()).await;
+    saved_login::set_sinks(upload_sinks.clone());
     let system = config.get_system_config();
     let user = config.get_user_config();
     let options = EngineOptions::from_config(system, user);
@@ -404,8 +406,6 @@ pub async fn start_engine(
             }
         }
     });
-
-    session::SessionManager::cleanup_legacy(&config_dir);
 
     let instance = EngineInstance {
         manager,

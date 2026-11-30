@@ -28,8 +28,10 @@ pub const TAG_SOURCE_UDP_PORT: u8 = 0xfc;
 pub const TAG_SOURCE_TYPE: u8 = 0xff;
 pub const TAG_FILESIZE: u8 = 0x02;
 pub const TAG_ENCRYPTION: u8 = 0xf3;
+pub const TAG_MISC_OPTIONS: u8 = 0xf2;
+pub const MISC_OPTION_WANTS_ACK: u64 = 0x04;
 
-fn id_to_wire(id: &KadId) -> KadId {
+pub(super) fn id_to_wire(id: &KadId) -> KadId {
     let mut wire = *id;
     for chunk in wire.as_chunks_mut::<4>().0 {
         chunk.reverse();
@@ -524,6 +526,24 @@ pub fn build_bootstrap_request() -> KadPacket {
     KadPacket::new(OP_BOOTSTRAP_REQ, Vec::new())
 }
 
+pub fn build_bootstrap_response(
+    node_id: &KadId,
+    tcp_port: u16,
+    version: u8,
+    contacts: &[KadWireContact],
+) -> KadPacket {
+    let mut payload = Vec::with_capacity(21 + contacts.len() * 25);
+    payload.extend_from_slice(&id_to_wire(node_id));
+    payload.extend_from_slice(&tcp_port.to_le_bytes());
+    payload.push(version);
+    let count = u16::try_from(contacts.len().min(64)).unwrap_or(64);
+    payload.extend_from_slice(&count.to_le_bytes());
+    for contact in contacts.iter().take(usize::from(count)) {
+        write_contact(&mut payload, contact);
+    }
+    KadPacket::new(OP_BOOTSTRAP_RES, payload)
+}
+
 pub fn parse_bootstrap_response(
     payload: &[u8],
 ) -> Result<(KadWireContact, Vec<KadWireContact>), WireError> {
@@ -587,6 +607,12 @@ pub fn build_hello_response(
     version: u8,
 ) -> KadPacket {
     build_hello_request(node_id, udp_port, tcp_port, version).with_opcode(OP_HELLO_RES)
+}
+
+pub fn build_hello_ack(node_id: &KadId) -> KadPacket {
+    let mut payload = id_to_wire(node_id).to_vec();
+    payload.push(0);
+    KadPacket::new(OP_HELLO_RES_ACK, payload)
 }
 
 impl KadPacket {
@@ -728,6 +754,10 @@ pub fn parse_publish_response(payload: &[u8]) -> Result<KadId, WireError> {
 
 pub fn build_ping() -> KadPacket {
     KadPacket::new(OP_PING, Vec::new())
+}
+
+pub fn build_pong(observed_port: u16) -> KadPacket {
+    KadPacket::new(OP_PONG, observed_port.to_le_bytes().to_vec())
 }
 
 pub fn parse_pong(payload: &[u8]) -> Result<u16, WireError> {

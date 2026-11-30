@@ -51,7 +51,6 @@ const calcRendererProgress = (
 export const useAppStore = defineStore("app", {
 	state: () => ({
 		systemTheme: getSystemTheme(),
-		trayFocused: false,
 		aboutPanelVisible: false,
 		engineInfo: {
 			version: "",
@@ -93,9 +92,6 @@ export const useAppStore = defineStore("app", {
 	actions: {
 		updateSystemTheme(theme: string) {
 			this.systemTheme = theme;
-		},
-		updateTrayFocused(focused: boolean) {
-			this.trayFocused = focused;
 		},
 		showAboutPanel() {
 			this.aboutPanelVisible = true;

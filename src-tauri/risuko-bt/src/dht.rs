@@ -774,6 +774,10 @@ impl Dht {
                 .await
                 .map_err(|error| std::io::Error::other(error.to_string()));
         }
+        self.send_direct(packet, target).await
+    }
+
+    async fn send_direct(&self, packet: &[u8], target: SocketAddr) -> std::io::Result<usize> {
         match target {
             SocketAddr::V4(_) => {
                 self.sock
@@ -862,27 +866,7 @@ impl Dht {
 
         let mut last_error = None;
         for target in targets {
-            let result = match target {
-                SocketAddr::V4(_) => {
-                    self.sock
-                        .as_ref()
-                        .ok_or_else(|| std::io::Error::other("DHT IPv4 socket unavailable"))?
-                        .send_to(packet, target)
-                        .await
-                }
-                SocketAddr::V6(_) => match &self.sock6 {
-                    Some(socket) => {
-                        let result = socket.send_to(packet, target).await;
-                        self.note_v6_send(&result);
-                        result
-                    }
-                    None => Err(std::io::Error::new(
-                        std::io::ErrorKind::AddrNotAvailable,
-                        "IPv6 DHT socket unavailable",
-                    )),
-                },
-            };
-            match result {
+            match self.send_direct(packet, target).await {
                 Ok(n) => return Ok(n),
                 Err(error) => last_error = Some(error),
             }

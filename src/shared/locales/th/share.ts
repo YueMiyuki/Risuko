@@ -8,7 +8,6 @@ export default {
 	receive: "รับ",
 	"send-title": "ส่งไฟล์",
 	"send-description": "เลือกไฟล์ที่จะแชร์ ผู้รับป้อนรหัสหรือเปิดลิงก์",
-	"choose-files": "เลือกไฟล์",
 	"add-files": "เพิ่มไฟล์",
 	"add-folder": "เพิ่มโฟลเดอร์",
 	"generate-code": "สร้างรหัส",

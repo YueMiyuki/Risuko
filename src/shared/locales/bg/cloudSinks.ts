@@ -22,7 +22,6 @@ export default {
 	username: "Потребителско име",
 	password: "Парола",
 	credentials: "Удостоверяване",
-	advanced: "Разширени",
 	allowInsecure: "Разрешаване на самоподписани сертификати",
 	allowInsecureHint:
 		"Пропуска проверката на TLS сертификата. Включвайте само за доверени частни сървъри.",
@@ -52,8 +51,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Договаряне на изричен TLS (FTPS) в управляващия канал.",
 	postAction: "След качването",
-	postActionHint:
-		"Какво да се прави с локалния файл след завършване на качването.",
 	postKeep: "Запази локалния файл",
 	postTrash: "Изтрий локалния файл",
 	postMove: "Премести в папка",
@@ -62,7 +59,6 @@ export default {
 	confirmRemoveTitle: "Да се премахне ли дестинацията?",
 	confirmRemove:
 		"Тази дестинация и всички правила, които я използват, ще бъдат премахнати. Активните качвания продължават до завършване.",
-	testing: "Тестване…",
 	testOk: "Връзката е успешна",
 	testFail: "Връзката е неуспешна",
 	errLabelRequired: "Името е задължително.",
@@ -92,7 +88,6 @@ export default {
 	jobStatusCancelled: "Отменено",
 	cancel: "Отказ",
 	save: "Запази",
-	close: "Затвори",
 
 	rules: "Правила за маршрутизиране",
 	rulesHint:
@@ -103,11 +98,7 @@ export default {
 		"Добавете поне една облачна дестинация, преди да създавате правила.",
 	addRule: "Добави правило",
 	editRule: "Редактиране на правило",
-	clear: "Изчисти",
-	selected: "избрани",
 	any: "Всякакъв",
-	ruleMatchSection: "Съвпада, когато",
-	rulePreview: "Преглед",
 	unnamedRule: "Правило без име",
 	removed: "Премахнато „{{label}}“",
 	deleteRule: "Изтрий правилото",
@@ -119,23 +110,12 @@ export default {
 	ruleTarget: "Изпрати към дестинация",
 	ruleTargetPlaceholder: "Изберете дестинация…",
 	ruleCategories: "Категории",
-	ruleCategoriesHint:
-		"Съвпада с файлове, които Risuko класифицира в тези категории.",
 	selectCategories: "Всяка категория",
 	ruleTaskKinds: "Типове задачи",
-	ruleTaskKindsHint:
-		"Ограничаване до конкретни типове задачи. Оставете празно за всички.",
 	selectTaskKinds: "Всеки тип задача",
 	ruleExtensions: "Файлови разширения",
-	ruleExtensionsHint:
-		"Разделени със запетая или интервал, без водеща точка. Пример: mp4 mkv iso",
 	ruleSize: "Размер на файла",
 	ruleAnySize: "всякакъв",
-	ruleMinSize: "Мин. размер (MB)",
-	ruleMaxSize: "Макс. размер (MB)",
-	ruleMaxSizePlaceholder: "без ограничение",
-	ruleSizeHint:
-		"И двете граници са включително. Оставете празно или 0, за да пропуснете.",
 	ruleConditionsHint:
 		"Всички зададени условия трябва да съвпадат. Празните редове съвпадат с всичко.",
 	ruleEnabled: "Включено",
@@ -147,7 +127,6 @@ export default {
 	errRuleSinkRequired: "Изберете дестинация за маршрутизиране.",
 	errRuleSizeRange:
 		"Минималният размер трябва да е по-малък или равен на максималния.",
-	credentialSyncFailed: "Синхронизирането на данните за вход е неуспешно",
 	cat_music: "Музика",
 	cat_video: "Видео",
 	cat_image: "Изображение",

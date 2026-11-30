@@ -1,9 +1,0 @@
-{
-	"active": "#619EFF",
-	"waiting": "#737373",
-	"paused": "#737373",
-	"error": "#EF4444",
-	"complete": "#22C55E",
-	"removed": "#737373",
-	"seeding": "#A78BFA"
-}

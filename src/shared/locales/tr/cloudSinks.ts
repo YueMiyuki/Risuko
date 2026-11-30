@@ -21,7 +21,6 @@ export default {
 	username: "Kullanıcı adı",
 	password: "Parola",
 	credentials: "Kimlik doğrulama",
-	advanced: "Gelişmiş",
 	allowInsecure: "Kendinden imzalı sertifikalara izin ver",
 	allowInsecureHint:
 		"TLS sertifika doğrulamasını atlar. Yalnızca güvendiğiniz özel sunucular için etkinleştirin.",
@@ -51,7 +50,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Kontrol kanalında açık TLS (FTPS) başlatır.",
 	postAction: "Yüklemeden sonra",
-	postActionHint: "Yükleme tamamlandığında yerel dosyaya ne yapılacağı.",
 	postKeep: "Yerel dosyayı koru",
 	postTrash: "Yerel dosyayı sil",
 	postMove: "Klasöre taşı",
@@ -60,7 +58,6 @@ export default {
 	confirmRemoveTitle: "Hedef kaldırılsın mı?",
 	confirmRemove:
 		"Bu hedef ve ona başvuran tüm kurallar kaldırılacak. Süren yüklemeler tamamlanana kadar devam eder.",
-	testing: "Test ediliyor…",
 	testOk: "Bağlantı başarılı",
 	testFail: "Bağlantı başarısız",
 	errLabelRequired: "Etiket gerekli.",
@@ -89,7 +86,6 @@ export default {
 	jobStatusCancelled: "İptal edildi",
 	cancel: "İptal",
 	save: "Kaydet",
-	close: "Kapat",
 
 	rules: "Yönlendirme kuralları",
 	rulesHint:
@@ -98,11 +94,7 @@ export default {
 	rulesNeedSink: "Kural oluşturmadan önce en az bir bulut hedefi ekleyin.",
 	addRule: "Kural ekle",
 	editRule: "Kuralı düzenle",
-	clear: "Temizle",
-	selected: "seçildi",
 	any: "Herhangi",
-	ruleMatchSection: "Şu durumda eşleş",
-	rulePreview: "Önizleme",
 	unnamedRule: "Adsız kural",
 	removed: "“{{label}}” kaldırıldı",
 	deleteRule: "Kuralı sil",
@@ -114,22 +106,12 @@ export default {
 	ruleTarget: "Şu hedefe gönder",
 	ruleTargetPlaceholder: "Bir hedef seçin…",
 	ruleCategories: "Kategoriler",
-	ruleCategoriesHint: "Risuko'nun bu kategorilere ayırdığı dosyalarla eşleşir.",
 	selectCategories: "Herhangi bir kategori",
 	ruleTaskKinds: "Görev türleri",
-	ruleTaskKindsHint:
-		"Belirli görev türleriyle sınırlayın. Herhangi biriyle eşleşmesi için boş bırakın.",
 	selectTaskKinds: "Herhangi bir görev türü",
 	ruleExtensions: "Uzantılar",
-	ruleExtensionsHint:
-		"Virgül veya boşlukla ayrılmış, başında nokta olmadan. Örnek: mp4 mkv iso",
 	ruleSize: "Dosya boyutu",
 	ruleAnySize: "herhangi",
-	ruleMinSize: "Min. boyut (MB)",
-	ruleMaxSize: "Maks. boyut (MB)",
-	ruleMaxSizePlaceholder: "sınır yok",
-	ruleSizeHint:
-		"Her iki sınır da dahildir. Atlamak için boş bırakın veya 0 girin.",
 	ruleConditionsHint:
 		"Ayarlanan tüm koşullar eşleşmelidir. Boş satırlar her şeyle eşleşir.",
 	ruleEnabled: "Etkin",
@@ -139,7 +121,6 @@ export default {
 	confirmRemoveRule: "Bu kural silinecek. Hedefler kalır.",
 	errRuleSinkRequired: "Yönlendirilecek bir hedef seçin.",
 	errRuleSizeRange: "Min. boyut, maks. boyuta eşit veya ondan küçük olmalıdır.",
-	credentialSyncFailed: "Kimlik bilgisi senkronizasyonu başarısız oldu",
 	cat_music: "Müzik",
 	cat_video: "Video",
 	cat_image: "Görüntü",

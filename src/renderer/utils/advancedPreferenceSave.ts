@@ -13,9 +13,7 @@ const isEngineOverrideValue = (value: unknown) =>
 	(typeof value === "string" &&
 		value.length <= ENGINE_OVERRIDES_MAX_VALUE_LENGTH);
 
-export function validateEngineOverrideBounds(
-	input: Record<string, unknown>,
-): boolean {
+function validateEngineOverrideBounds(input: Record<string, unknown>): boolean {
 	const entries = Object.entries(input || {});
 	if (entries.length > ENGINE_OVERRIDES_MAX_KEYS) {
 		return false;
@@ -27,7 +25,7 @@ export function validateEngineOverrideBounds(
 	);
 }
 
-export function sanitizeEngineOverrides(input: Record<string, unknown>): {
+function sanitizeEngineOverrides(input: Record<string, unknown>): {
 	filtered: Record<string, unknown>;
 	droppedKeys: string[];
 } {

@@ -8,8 +8,6 @@
 </template>
 
 <script lang="ts">
-import { APP_THEME } from "@shared/constants";
-import { getInverseTheme } from "@shared/utils";
 import trayIconDarkActive from "@static/tray-dark-active@2x.png";
 import trayIconDarkNormal from "@static/tray-dark-normal@2x.png";
 import trayIconLightActive from "@static/tray-light-active@2x.png";
@@ -41,9 +39,6 @@ export default {
 		theme() {
 			return useAppStore().systemTheme;
 		},
-		focused() {
-			return useAppStore().trayFocused;
-		},
 		uploadSpeed() {
 			return useAppStore().stat.uploadSpeed;
 		},
@@ -53,16 +48,9 @@ export default {
 		speed() {
 			return useAppStore().stat.uploadSpeed + useAppStore().stat.downloadSpeed;
 		},
-		currentTheme() {
-			const { theme, focused } = this;
-			if (theme === APP_THEME.DARK) {
-				return theme;
-			}
-			return focused ? getInverseTheme(theme) : theme;
-		},
 		iconKey() {
-			const { iconStatus, currentTheme } = this;
-			return `tray-icon-${currentTheme}-${iconStatus}`;
+			const { iconStatus, theme } = this;
+			return `tray-icon-${theme}-${iconStatus}`;
 		},
 	},
 	watch: {
@@ -100,13 +88,7 @@ export default {
 			return result;
 		},
 		async drawTray() {
-			const {
-				currentTheme: theme,
-				uploadSpeed,
-				downloadSpeed,
-				iconKey,
-				showSpeed,
-			} = this;
+			const { theme, uploadSpeed, downloadSpeed, iconKey, showSpeed } = this;
 
 			const icon = await this.getIcon(iconKey);
 			if (!icon) {

@@ -35,8 +35,6 @@ export default {
 		error: "Eroare",
 		unknown: "Necunoscut",
 	},
-	"engine-not-running": "Motorul nu rulează",
-	overall: "Total",
 	statuses: {
 		ok: "Sănătos",
 		warn: "Avertisment",
@@ -58,5 +56,4 @@ export default {
 		"restart-engine": "Repornește motorul",
 		"open-log-dir": "Deschide folderul de jurnale",
 	},
-	summary: "{{ok}} sănătoase, {{warn}} avertismente, {{fail}} eșuate",
 };

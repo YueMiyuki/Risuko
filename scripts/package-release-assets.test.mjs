@@ -55,7 +55,11 @@ test("packages macOS updater and DMG under canonical names", () => {
 
 		assert.equal(result.appAsset, "Risuko_0.6.0_darwin_arm64.app.tar.gz");
 		assert.equal(result.updaterSignature, `${result.appAsset}.sig`);
-		assert.deepEqual(result.extraAssets, ["Risuko_0.6.0_darwin_arm64.dmg"]);
+		assert.deepEqual(result.extraAssets, [
+			"Risuko_0.6.0_darwin_arm64.dmg",
+			"Risuko_0.6.0_darwin_arm64.dmg.sha256",
+		]);
+		assert.equal(result.dmgAsset, "Risuko_0.6.0_darwin_arm64.dmg");
 		assert.equal(readFileSync(join(outputDir, result.appAsset), "utf8"), "mac-updater");
 		assert.equal(readFileSync(join(outputDir, result.updaterSignature), "utf8"), "mac-signature");
 	});

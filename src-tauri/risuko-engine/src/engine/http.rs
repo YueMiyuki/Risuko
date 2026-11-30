@@ -1130,8 +1130,6 @@ pub async fn run_http_download_tracked(
             );
         }
 
-        let started = std::time::Instant::now();
-        let start_bytes = completed.load(Ordering::Relaxed);
         let attempt_token = cancel_token.child_token();
         let result = run_single_uri_download(
             uri,
@@ -1153,14 +1151,7 @@ pub async fn run_http_download_tracked(
         .await;
 
         match result {
-            Ok(path) => {
-                let elapsed = started.elapsed().as_secs_f64();
-                let bytes = completed
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(start_bytes);
-                stats.record_success(&super::uri_selector::host_of(uri), bytes, elapsed);
-                return Ok(path);
-            }
+            Ok(path) => return Ok(path),
             Err(e) => {
                 if cancel_token.is_cancelled() {
                     return Err(e);
@@ -4594,7 +4585,9 @@ mod tests {
     fn effective_cookies_have_name_checks_client_jar() {
         let url = url::Url::parse("https://example.com/file.bin").unwrap();
         let jar = Arc::new(risuko_http::Jar::new());
-        jar.add_cookie_str("cf_clearance=abc; Path=/; Domain=example.com", &url);
+        let header =
+            risuko_http::HeaderValue::from_static("cf_clearance=abc; Path=/; Domain=example.com");
+        jar.set_cookies(&mut std::iter::once(&header), &url);
         let client = Client::builder().cookie_provider(jar).build().unwrap();
 
         assert!(effective_cookies_have_name(
@@ -4609,7 +4602,9 @@ mod tests {
     fn effective_cookies_have_name_treats_manual_cookie_as_authoritative() {
         let url = url::Url::parse("https://example.com/file.bin").unwrap();
         let jar = Arc::new(risuko_http::Jar::new());
-        jar.add_cookie_str("cf_clearance=abc; Path=/; Domain=example.com", &url);
+        let header =
+            risuko_http::HeaderValue::from_static("cf_clearance=abc; Path=/; Domain=example.com");
+        jar.set_cookies(&mut std::iter::once(&header), &url);
         let client = Client::builder().cookie_provider(jar).build().unwrap();
         let headers = h(&[("cookie", "session=manual")]);
 

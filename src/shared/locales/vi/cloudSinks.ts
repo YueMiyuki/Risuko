@@ -23,7 +23,6 @@ export default {
 	username: "Tên người dùng",
 	password: "Mật khẩu",
 	credentials: "Xác thực",
-	advanced: "Nâng cao",
 	allowInsecure: "Cho phép chứng chỉ tự ký",
 	allowInsecureHint:
 		"Bỏ qua việc xác thực chứng chỉ TLS. Chỉ bật cho các máy chủ riêng tư đáng tin cậy.",
@@ -53,7 +52,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Thương lượng TLS tường minh (FTPS) trên kênh điều khiển.",
 	postAction: "Sau khi tải lên",
-	postActionHint: "Việc cần làm với tệp cục bộ khi quá trình tải lên hoàn tất.",
 	postKeep: "Giữ tệp cục bộ",
 	postTrash: "Xóa tệp cục bộ",
 	postMove: "Chuyển vào thư mục",
@@ -62,7 +60,6 @@ export default {
 	confirmRemoveTitle: "Xóa đích?",
 	confirmRemove:
 		"Đích này và mọi quy tắc tham chiếu đến nó sẽ bị xóa. Các lượt tải lên đang chạy sẽ tiếp tục cho đến khi hoàn tất.",
-	testing: "Đang kiểm tra…",
 	testOk: "Kết nối thành công",
 	testFail: "Kết nối thất bại",
 	errLabelRequired: "Cần có nhãn.",
@@ -92,7 +89,6 @@ export default {
 	jobStatusCancelled: "Đã hủy",
 	cancel: "Hủy",
 	save: "Lưu",
-	close: "Đóng",
 
 	rules: "Quy tắc định tuyến",
 	rulesHint:
@@ -101,11 +97,7 @@ export default {
 	rulesNeedSink: "Hãy thêm ít nhất một đích đám mây trước khi tạo quy tắc.",
 	addRule: "Thêm quy tắc",
 	editRule: "Sửa quy tắc",
-	clear: "Xóa",
-	selected: "đã chọn",
 	any: "Bất kỳ",
-	ruleMatchSection: "Khớp khi",
-	rulePreview: "Xem trước",
 	unnamedRule: "Quy tắc chưa đặt tên",
 	removed: "Đã xóa “{{label}}”",
 	deleteRule: "Xóa quy tắc",
@@ -117,23 +109,12 @@ export default {
 	ruleTarget: "Gửi tới đích",
 	ruleTargetPlaceholder: "Chọn một đích…",
 	ruleCategories: "Danh mục",
-	ruleCategoriesHint:
-		"Khớp các tệp mà Risuko phân loại vào những danh mục này.",
 	selectCategories: "Bất kỳ danh mục nào",
 	ruleTaskKinds: "Loại tác vụ",
-	ruleTaskKindsHint:
-		"Giới hạn ở các loại tác vụ cụ thể. Để trống để khớp bất kỳ loại nào.",
 	selectTaskKinds: "Bất kỳ loại tác vụ nào",
 	ruleExtensions: "Phần mở rộng",
-	ruleExtensionsHint:
-		"Phân tách bằng dấu phẩy hoặc dấu cách, không có dấu chấm ở đầu. Ví dụ: mp4 mkv iso",
 	ruleSize: "Kích thước tệp",
 	ruleAnySize: "bất kỳ",
-	ruleMinSize: "Kích thước tối thiểu (MB)",
-	ruleMaxSize: "Kích thước tối đa (MB)",
-	ruleMaxSizePlaceholder: "không giới hạn",
-	ruleSizeHint:
-		"Cả hai giới hạn đều bao gồm giá trị biên. Để trống hoặc 0 để bỏ qua.",
 	ruleConditionsHint:
 		"Mọi điều kiện đã đặt đều phải khớp. Hàng trống khớp với mọi thứ.",
 	ruleEnabled: "Đã bật",
@@ -145,7 +126,6 @@ export default {
 	errRuleSinkRequired: "Hãy chọn một đích để định tuyến tới.",
 	errRuleSizeRange:
 		"Kích thước tối thiểu phải nhỏ hơn hoặc bằng kích thước tối đa.",
-	credentialSyncFailed: "Đồng bộ thông tin đăng nhập thất bại",
 	cat_music: "Nhạc",
 	cat_video: "Video",
 	cat_image: "Hình ảnh",

@@ -3,15 +3,11 @@ export default {
 	advanced: "Advanced",
 	cloudSinks: "Cloud Sinks",
 	usenet: "Usenet",
-	search: "Search",
 	"search-placeholder": "Search all preferences",
 	"search-all-tabs": "All preferences",
 	"search-results": "{{count}} matching settings",
 	"search-no-results": "No matching settings found",
 	"search-clear": "Clear search",
-	"search-go-to-tab": "Open setting",
-	"search-more-results": "Refine your search to see more results",
-	"usenet-tips": "Manage NNTP providers and safe archive cleanup defaults.",
 	"usenet-profiles": "Provider Profiles",
 	"usenet-profiles-tips":
 		"Configure provider priority, security, authentication, and connection limits.",
@@ -88,9 +84,6 @@ export default {
 	"usenet-cleanup-par2": "Delete PAR2 files",
 	"usenet-cleanup-par2-tips":
 		"Removes parity files but keeps downloaded archive volumes.",
-	"usenet-cleanup-all": "Delete PAR2 and archive volumes",
-	"usenet-cleanup-all-tips":
-		"Removes parity files and archive volumes after extraction succeeds.",
 	"usenet-archive-safety": "Archive safety",
 	"usenet-limits-defaults":
 		"Task-wide limits protect storage and processing during verification and extraction.",
@@ -99,7 +92,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} entries · {{total}} total expansion · {{perEntry}} per entry",
 	"usenet-limits-secondary-summary":
-		"{{ratio}}:1 ratio · {{depth}} nested levels · {{reserve}} free-space reserve · {{hours}} active hours",
+		"{{ratio}}:1 ratio · {{reserve}} free-space reserve · {{hours}} active hours",
 	"usenet-customize-limits": "Customize limits",
 	"usenet-hide-limits": "Hide limits",
 	"usenet-limits-adjusted": "Synced limits were adjusted",
@@ -108,12 +101,10 @@ export default {
 	"usenet-max-entries": "Maximum entries",
 	"usenet-max-expanded": "Total expanded size",
 	"usenet-max-entry": "Single-entry size",
-	"usenet-max-depth": "Nesting depth",
 	"usenet-max-ratio": "Compression ratio",
 	"usenet-free-space-reserve": "Free-space reserve",
 	"usenet-max-active-time": "Active processing time",
 	"usenet-unit-entries": "entries",
-	"usenet-unit-levels": "levels",
 	"usenet-unit-hours": "hours",
 	"usenet-limits-hard-cap":
 		"Values cannot exceed four times the platform defaults. Per-task overrides remain separately confirmed.",
@@ -129,7 +120,6 @@ export default {
 	"remove-history-directory": "Remove directory from history",
 	startup: "Startup",
 	"open-at-login": "Open at login",
-	"keep-window-state": "Keep size and position of the window when exited",
 	"auto-resume-all": "Automatically resume all unfinished tasks",
 	"default-dir": "Default Path",
 	"file-category-dirs": "Category Paths",
@@ -148,12 +138,9 @@ export default {
 	"file-category-document": "Document",
 	"file-category-compressed": "Compressed",
 	"file-category-program": "Program",
-	"mas-default-dir-tips":
-		"Due to sandbox permission restrictions of the App Store, the default download directory is recommended to be set to ~/Downloads",
 	"transfer-settings": "Transmission",
 	"transfer-speed-upload": "Upload limit",
 	"transfer-speed-download": "Download limit",
-	"transfer-speed-unlimited": "Unlimited",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Save magnet link as torrent file",
 	"bt-create-subfolder": "Group multi-file torrents into a subfolder",
@@ -162,8 +149,6 @@ export default {
 	"bt-upload-rate-limit": "BitTorrent upload limit",
 	"bt-upload-rate-limit-tips":
 		"Caps BitTorrent uploads in addition to the global upload limit. 0 means no separate cap.",
-	"bt-auto-download-content":
-		"Automatically download magnet and torrent content",
 	"bt-force-encryption": "BT force encryption",
 	"keep-seeding": "Keep seeding until manually stopped",
 	"seed-ratio": "Seed Ratio",
@@ -172,7 +157,6 @@ export default {
 	"task-manage": "Task Management",
 	"max-concurrent-downloads": "Maximum active tasks",
 	"connections-per-task": "Connections per task",
-	"max-connection-per-server": "Maximum connections per server",
 	"auto-retry": "Auto-retry failed tasks",
 	"auto-retry-strategy": "Retry interval mode",
 	"auto-retry-strategy-static": "Static",
@@ -222,7 +206,6 @@ export default {
 	"use-remote-file-time": "Use remote file modified time when saving",
 	"use-remote-file-time-tips":
 		"Set the file modification time to the timestamp from the remote server",
-	continue: "Continue",
 	"task-completed-notify": "Notify after download is complete",
 	"clipboard-watch": "Watch clipboard for download links",
 	"clipboard-watch-tips":
@@ -242,9 +225,7 @@ export default {
 	"shutdown-countdown-title": "Shutting down in {{seconds}}s…",
 	"shutdown-countdown-cancel": "Cancel",
 	"shutdown-failed": "Shutdown failed. Check permissions.",
-	"auto-purge-record": "Automatically purge download records when exiting app",
 	"purge-record-on-start": "Purge download records when app starts",
-	ui: "UI",
 	appearance: "Appearance",
 	"theme-auto": "Auto",
 	"theme-light": "Light",
@@ -264,13 +245,10 @@ export default {
 	"font-size-large-short": "Large",
 	"font-size-extra-large": "Extra Large",
 	"font-size-extra-large-short": "XL",
-	"auto-hide-window": "Auto Hide Window",
 	"run-mode": "Run As",
 	"run-mode-standard": "Standard Application",
 	"run-mode-tray": "Tray Application",
-	"run-mode-hide-tray": "Hide Tray Application",
 	"tray-speedometer": "Show the real-time speed in the menu bar tray",
-	"show-progress-bar": "Show download progress bar",
 	language: "Language",
 	"change-language": "Change language",
 	"hide-app-menu": "Hide App Menu (Windows & Linux Only)",
@@ -324,6 +302,7 @@ export default {
 	"bt-tracker": "Tracker Servers",
 	"bt-tracker-input-tips": "Tracker servers, one per line",
 	"bt-tracker-tips": "Recommended: ",
+	"bt-tracker-source-placeholder": "Select sources...",
 	"bt-max-peers-per-torrent": "Max Peers per Torrent",
 	"bt-max-peers-per-torrent-tips":
 		"Maximum concurrent peer connections per torrent. Higher values improve swarm discovery (requires engine restart)",
@@ -384,9 +363,6 @@ export default {
 	"ftp-username": "FTP Username",
 	"ftp-password": "FTP Password",
 	"sftp-private-key": "SSH Private Key Path",
-	"sftp-private-key-content": "SSH Private Key Content",
-	"sftp-private-key-tips": "Path to PEM private key file, e.g. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips": "Paste PEM private key content here",
 	"sftp-key-passphrase": "Key Passphrase",
 	"sftp-key-passphrase-tips": "Leave empty if the key has no passphrase",
 	"m3u8-output-format": "M3U8 / HLS",
@@ -403,7 +379,6 @@ export default {
 	"bt-port": "BT Listen Port",
 	"dht-port": "DHT Listen Port",
 	"ed2k-port": "ed2k Listen Port",
-	security: "Security",
 	rpc: "RPC",
 	"rpc-host": "Server Address",
 	"rpc-host-local": "This device only",
@@ -454,7 +429,6 @@ export default {
 	"saved-cookies-browser": "Browser",
 	"saved-cookies-count": "Cookies",
 	"saved-cookies-imported": "Imported",
-	"saved-cookies-actions": "Actions",
 	"saved-cookies-clear": "Clear all",
 	"saved-cookies-confirm-clear":
 		"Delete all saved domain credentials? Future downloads on those sites may fail until you re-import.",
@@ -471,7 +445,6 @@ export default {
 		"Custom log directory (leave blank for default)",
 	"log-dir-override-tips":
 		"Logs are currently written to {{path}}. Setting a custom directory (e.g. inside Downloads) makes them visible to any file manager. Changes take effect after the next app restart.",
-	"download-session-path": "Download session path",
 	"session-reset": "Reset download session",
 	"session-reset-confirm": "Are you sure you want to reset download session?",
 	"factory-reset": "Factory Reset",
@@ -486,15 +459,10 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "giFT Daemon Integration",
-	"gift-enabled": "Enable giFT delegation",
-	"gift-host": "giFT Host",
-	"gift-port": "giFT Port",
-	"gift-not-detected": "giFT daemon not detected at the configured host:port.",
-	"browser-extensions": "Extensions",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Provided by the community, ",
-	"baidu-exporter-help": "Click here for usage",
+	"protocols-no-other-client":
+		"No other installed app can open these links, so Risuko stays the default.",
+	"protocols-change-failed":
+		"Could not change the default client for these links.",
 	"auto-update": "Auto Update",
 	"auto-check-update": "Automatically check for updates",
 	"last-check-update-time": "Last checked for an update",
@@ -521,21 +489,12 @@ export default {
 	"not-saved-confirm":
 		"The modified preferences will be lost, are you sure you want to leave?",
 	"saved-credentials": "Saved Credentials",
-	"saved-credentials-description":
-		"Manage saved authentication credentials for downloads",
-	"no-saved-credentials": "No saved credentials",
-	"credential-host": "Host",
-	"credential-label": "Label",
-	"credential-protocol": "Protocol",
-	"credential-last-used": "Last Used",
-	"credential-delete": "Delete Credential",
-	"credential-delete-confirm":
-		"Are you sure you want to delete this saved credential?",
+	"saved-logins-description":
+		"The logins of your FTP and SFTP cloud sinks. They are offered when you add a download from the same server, or another sink on it.",
+	"saved-logins-empty":
+		"No saved logins yet. Add an FTP or SFTP cloud sink to save one.",
 	"vault-enabled": "Secrets stored in OS keychain",
 	"vault-disabled": "OS keychain unavailable — secrets stored in plaintext",
-	"credential-encrypted-badge": "Stored in OS keychain",
-	"credential-vault-unavailable":
-		"OS keychain not reachable; new credentials will be saved in plaintext",
 	"speed-limit-enabled": "Enable speed limits",
 	"speed-limit-enabled-description":
 		"Apply the limits below. When off, downloads run at full speed; the values are kept.",

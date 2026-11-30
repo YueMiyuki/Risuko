@@ -266,16 +266,21 @@ pub async fn run_ftp_ftps_download(
     )
     .await?;
 
-    let user = parsed
-        .user
-        .clone()
-        .or_else(|| option_str(options, "ftp-user"))
-        .unwrap_or_else(|| "anonymous".to_string());
-    let password = parsed
-        .password
-        .clone()
-        .or_else(|| option_str(options, "ftp-passwd"))
-        .unwrap_or_else(|| "risuko@".to_string());
+    let (user, password) = match crate::engine::saved_login::for_download(options, parsed).await? {
+        Some(login) => (login.user, login.password.unwrap_or_default()),
+        None => (
+            parsed
+                .user
+                .clone()
+                .or_else(|| option_str(options, "ftp-user"))
+                .unwrap_or_else(|| "anonymous".to_string()),
+            parsed
+                .password
+                .clone()
+                .or_else(|| option_str(options, "ftp-passwd"))
+                .unwrap_or_else(|| "risuko@".to_string()),
+        ),
+    };
 
     let http_proxy = http_proxy_from_options(options)?;
     let control_proxy = proxy_for_target(http_proxy, &parsed.host, parsed.port);

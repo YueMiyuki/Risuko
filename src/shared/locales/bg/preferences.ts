@@ -3,16 +3,11 @@ export default {
 	advanced: "Разширени",
 	cloudSinks: "Облачни дестинации",
 	usenet: "Usenet",
-	search: "Търсене",
 	"search-placeholder": "Търсене във всички настройки",
 	"search-all-tabs": "Всички настройки",
 	"search-results": "Съвпадащи настройки: {{count}}",
 	"search-no-results": "Не са намерени съвпадащи настройки",
 	"search-clear": "Изчисти търсенето",
-	"search-go-to-tab": "Отвори настройката",
-	"search-more-results": "Уточнете търсенето, за да видите повече резултати",
-	"usenet-tips":
-		"Управление на NNTP доставчици и безопасни настройки по подразбиране за почистване на архиви.",
 	"usenet-profiles": "Профили на доставчици",
 	"usenet-profiles-tips":
 		"Конфигурирайте приоритета, сигурността, удостоверяването и ограниченията за връзки на доставчика.",
@@ -92,9 +87,6 @@ export default {
 	"usenet-cleanup-par2": "Изтрий PAR2 файловете",
 	"usenet-cleanup-par2-tips":
 		"Премахва файловете за паритет, но запазва изтеглените томове на архива.",
-	"usenet-cleanup-all": "Изтрий PAR2 и томовете на архива",
-	"usenet-cleanup-all-tips":
-		"Премахва файловете за паритет и томовете на архива след успешно извличане.",
 	"usenet-archive-safety": "Безопасност на архивите",
 	"usenet-limits-defaults":
 		"Ограниченията за цялата задача защитават хранилището и обработката по време на проверка и извличане.",
@@ -103,7 +95,7 @@ export default {
 	"usenet-limits-summary":
 		"Записи: {{entries}} · общо след разархивиране {{total}} · {{perEntry}} на запис",
 	"usenet-limits-secondary-summary":
-		"Съотношение {{ratio}}:1 · вложени нива: {{depth}} · резерв от свободно място {{reserve}} · активни часове: {{hours}}",
+		"Съотношение {{ratio}}:1 · резерв от свободно място {{reserve}} · активни часове: {{hours}}",
 	"usenet-customize-limits": "Персонализирай ограниченията",
 	"usenet-hide-limits": "Скрий ограниченията",
 	"usenet-limits-adjusted": "Синхронизираните ограничения бяха коригирани",
@@ -112,12 +104,10 @@ export default {
 	"usenet-max-entries": "Максимален брой записи",
 	"usenet-max-expanded": "Общ размер след разархивиране",
 	"usenet-max-entry": "Размер на отделен запис",
-	"usenet-max-depth": "Дълбочина на вложеност",
 	"usenet-max-ratio": "Степен на компресия",
 	"usenet-free-space-reserve": "Резерв от свободно място",
 	"usenet-max-active-time": "Активно време за обработка",
 	"usenet-unit-entries": "записа",
-	"usenet-unit-levels": "нива",
 	"usenet-unit-hours": "часа",
 	"usenet-limits-hard-cap":
 		"Стойностите не могат да надвишават четири пъти стойностите по подразбиране за платформата. Замененията за отделна задача се потвърждават поотделно.",
@@ -136,8 +126,6 @@ export default {
 	startup: "стартиране",
 	"open-at-login":
 		"стартиране на програмата заедно със стартирането на операционната система",
-	"keep-window-state":
-		"по време на затваряне на приложението, Запишете размера и позицията на прозореца",
 	"auto-resume-all": "автоматично възобновяване на всички недовършени задачи",
 	"default-dir": "път по подразбиране",
 	"file-category-dirs": "Пътища по категории",
@@ -156,12 +144,9 @@ export default {
 	"file-category-document": "Документ",
 	"file-category-compressed": "Компресирани",
 	"file-category-program": "Програма",
-	"mas-default-dir-tips":
-		"поради ограничения в App Store, препоръчително е да зададете пътя по подразбиране като ~/Downloads",
 	"transfer-settings": "Трансфер",
 	"transfer-speed-upload": "лимит за качване",
 	"transfer-speed-download": "лимит за изтегляне",
-	"transfer-speed-unlimited": "Без ограничение",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Запазете магнитната връзка като торент файл",
 	"bt-create-subfolder": "Групиране на торенти с много файлове в подпапка",
@@ -170,8 +155,6 @@ export default {
 	"bt-upload-rate-limit": "Лимит за качване при BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Ограничава качването през BitTorrent в допълнение към общия лимит за качване. 0 означава без отделно ограничение.",
-	"bt-auto-download-content":
-		"Автоматично изтегляне на магнит и торент съдържание",
 	"bt-force-encryption": "BT задължително криптиране",
 	"keep-seeding": "Продължавайте да засявате, докато не го спрете ръчно",
 	"seed-ratio": "Съотношение при засяване",
@@ -180,7 +163,6 @@ export default {
 	"task-manage": "мениджър на задачи",
 	"max-concurrent-downloads": "Максимум активни задачи",
 	"connections-per-task": "Връзки на задача",
-	"max-connection-per-server": "максимални връзки към сървъра",
 	"auto-retry": "Автоматичен повторен опит за неуспешни задачи",
 	"auto-retry-strategy": "Режим на интервала между опитите",
 	"auto-retry-strategy-static": "Фиксиран",
@@ -235,7 +217,6 @@ export default {
 		"Използване на времето на промяна на отдалечения файл при запазване",
 	"use-remote-file-time-tips":
 		"Задава времето на промяна на файла според времевия печат от отдалечения сървър",
-	continue: "Продължи",
 	"task-completed-notify": "съобщение след изтеглянето",
 	"clipboard-watch": "Следене на клипборда за връзки за изтегляне",
 	"clipboard-watch-tips":
@@ -257,11 +238,8 @@ export default {
 	"shutdown-countdown-title": "Изключване след {{seconds}} с…",
 	"shutdown-countdown-cancel": "Отказ",
 	"shutdown-failed": "Изключването е неуспешно. Проверете разрешенията.",
-	"auto-purge-record":
-		"автоматично почистване на записите за изтегляне след затваряне на приложението",
 	"purge-record-on-start":
 		"Изчистване на записите за изтегляния при стартиране на приложението",
-	ui: "UI",
 	appearance: "външен вид",
 	"theme-auto": "автоматично",
 	"theme-light": "Светло",
@@ -281,14 +259,11 @@ export default {
 	"font-size-large-short": "Голям",
 	"font-size-extra-large": "Много голям",
 	"font-size-extra-large-short": "Много голям",
-	"auto-hide-window": "Автоматично скриване на прозореца",
 	"run-mode": "Стартиране като",
 	"run-mode-standard": "стандартно приложение",
 	"run-mode-tray": "Приложение в таванчето",
-	"run-mode-hide-tray": "Скриване на приложение в таванчето",
 	"tray-speedometer":
 		"Таблата на лентата с менюта показва скорост в реално време",
-	"show-progress-bar": "Показване на лента за напредък на изтеглянето",
 	language: "Език",
 	"change-language": "промяна на езика",
 	"hide-app-menu":
@@ -407,11 +382,6 @@ export default {
 	"ftp-username": "Потребителско име за FTP",
 	"ftp-password": "Парола за FTP",
 	"sftp-private-key": "Път до частния SSH ключ",
-	"sftp-private-key-content": "Съдържание на частния SSH ключ",
-	"sftp-private-key-tips":
-		"Път до файла с частен PEM ключ, напр. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips":
-		"Поставете тук съдържанието на частния PEM ключ",
 	"sftp-key-passphrase": "Парола на ключа",
 	"sftp-key-passphrase-tips": "Оставете празно, ако ключът няма парола",
 	"m3u8-output-format": "M3U8 / HLS",
@@ -428,7 +398,6 @@ export default {
 	"bt-port": "Порт за слушане на BT",
 	"dht-port": "DHT слушане Порт",
 	"ed2k-port": "Порт за слушане на ed2k",
-	security: "сигурност",
 	rpc: "RPC",
 	"rpc-host": "Адрес на сървъра",
 	"rpc-host-local": "Само това устройство",
@@ -481,7 +450,6 @@ export default {
 	"saved-cookies-browser": "Браузър",
 	"saved-cookies-count": "Cookie",
 	"saved-cookies-imported": "Импортирано",
-	"saved-cookies-actions": "Действия",
 	"saved-cookies-clear": "Изчисти всички",
 	"saved-cookies-confirm-clear":
 		"Да се изтрият ли всички запазени данни за домейни? Бъдещите изтегляния от тези сайтове може да се провалят, докато не импортирате отново.",
@@ -498,7 +466,6 @@ export default {
 		"Собствена папка за журнали (оставете празно за подразбиране)",
 	"log-dir-override-tips":
 		"Журналите в момента се записват в {{path}}. Задаването на собствена папка (напр. в Изтегляния) ги прави видими във всеки файлов мениджър. Промените влизат в сила след следващото рестартиране на приложението.",
-	"download-session-path": "Път на сесията за изтегляне",
 	"session-reset": "Нулиране на сесията за изтегляне",
 	"session-reset-confirm":
 		"Сигурни ли сте, че искате да нулирате сесията за изтегляне?",
@@ -514,15 +481,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Интеграция с демона giFT",
-	"gift-enabled": "Активиране на делегирането към giFT",
-	"gift-host": "Хост на giFT",
-	"gift-port": "Порт на giFT",
-	"gift-not-detected": "Демонът giFT не е открит на конфигурирания хост:порт.",
-	"browser-extensions": "Разширения",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "предоставени от общността,",
-	"baidu-exporter-help": "Кликнете тук, за да използвате",
 	"auto-update": "автоматично обновяване",
 	"auto-check-update": "автоматична проверка на актуализациите",
 	"last-check-update-time": "последната актуализация е проверена",
@@ -549,22 +507,9 @@ export default {
 	"not-saved-confirm":
 		"Променените предпочитания ще бъдат загубени, сигурни ли сте, че ще напуснете?",
 	"saved-credentials": "Запазени данни за вход",
-	"saved-credentials-description":
-		"Управление на запазените данни за удостоверяване за изтегляния",
-	"no-saved-credentials": "Няма запазени данни за вход",
-	"credential-host": "Хост",
-	"credential-label": "Име",
-	"credential-protocol": "Протокол",
-	"credential-last-used": "Последно използвано",
-	"credential-delete": "Изтрий данните",
-	"credential-delete-confirm":
-		"Сигурни ли сте, че искате да изтриете тези запазени данни?",
 	"vault-enabled": "Тайните се съхраняват в хранилището за ключове на ОС",
 	"vault-disabled":
 		"Хранилището за ключове на ОС не е налично — тайните се съхраняват като обикновен текст",
-	"credential-encrypted-badge": "Съхранено в хранилището за ключове на ОС",
-	"credential-vault-unavailable":
-		"Хранилището за ключове на ОС е недостъпно; новите данни за вход ще бъдат запазени като обикновен текст",
 	"speed-limit-enabled": "Включване на ограниченията на скоростта",
 	"speed-limit-enabled-description":
 		"Прилага ограниченията по-долу. Когато е изключено, изтеглянията работят с пълна скорост; стойностите се запазват.",

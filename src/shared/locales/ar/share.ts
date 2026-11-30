@@ -9,7 +9,6 @@ export default {
 	"send-title": "إرسال الملفات",
 	"send-description":
 		"اختر الملفات التي تريد مشاركتها. يُدخل المستلم الرمز أو يفتح الرابط.",
-	"choose-files": "اختيار الملفات",
 	"add-files": "إضافة ملفات",
 	"add-folder": "إضافة مجلد",
 	"generate-code": "إنشاء رمز",

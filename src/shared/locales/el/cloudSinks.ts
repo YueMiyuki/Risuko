@@ -23,7 +23,6 @@ export default {
 	username: "Όνομα χρήστη",
 	password: "Κωδικός πρόσβασης",
 	credentials: "Έλεγχος ταυτότητας",
-	advanced: "Προχωρημένες",
 	allowInsecure: "Να επιτρέπονται αυτο-υπογεγραμμένα πιστοποιητικά",
 	allowInsecureHint:
 		"Παράλειψη της επικύρωσης πιστοποιητικού TLS. Ενεργοποιήστε το μόνο για ιδιωτικούς διακομιστές που εμπιστεύεστε.",
@@ -55,8 +54,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Διαπραγμάτευση ρητού TLS (FTPS) στο κανάλι ελέγχου.",
 	postAction: "Μετά τη μεταφόρτωση",
-	postActionHint:
-		"Τι θα γίνει με το τοπικό αρχείο όταν ολοκληρωθεί η μεταφόρτωση.",
 	postKeep: "Διατήρηση τοπικού αρχείου",
 	postTrash: "Διαγραφή τοπικού αρχείου",
 	postMove: "Μετακίνηση σε φάκελο",
@@ -65,7 +62,6 @@ export default {
 	confirmRemoveTitle: "Αφαίρεση προορισμού;",
 	confirmRemove:
 		"Αυτός ο προορισμός και οι κανόνες που τον αναφέρουν θα αφαιρεθούν. Οι ενεργές μεταφορτώσεις συνεχίζονται μέχρι να ολοκληρωθούν.",
-	testing: "Δοκιμή…",
 	testOk: "Η σύνδεση πέτυχε",
 	testFail: "Η σύνδεση απέτυχε",
 	errLabelRequired: "Η ετικέτα είναι υποχρεωτική.",
@@ -95,7 +91,6 @@ export default {
 	jobStatusCancelled: "Ακυρώθηκε",
 	cancel: "Ακύρωση",
 	save: "Αποθήκευση",
-	close: "Κλείσιμο",
 
 	rules: "Κανόνες δρομολόγησης",
 	rulesHint:
@@ -106,11 +101,7 @@ export default {
 		"Προσθέστε τουλάχιστον έναν προορισμό cloud πριν δημιουργήσετε κανόνες.",
 	addRule: "Προσθήκη κανόνα",
 	editRule: "Επεξεργασία κανόνα",
-	clear: "Εκκαθάριση",
-	selected: "επιλεγμένα",
 	any: "Οποιοδήποτε",
-	ruleMatchSection: "Αντιστοίχιση όταν",
-	rulePreview: "Προεπισκόπηση",
 	unnamedRule: "Κανόνας χωρίς τίτλο",
 	removed: "Αφαιρέθηκε το «{{label}}»",
 	deleteRule: "Διαγραφή κανόνα",
@@ -122,23 +113,12 @@ export default {
 	ruleTarget: "Αποστολή στον προορισμό",
 	ruleTargetPlaceholder: "Επιλέξτε προορισμό…",
 	ruleCategories: "Κατηγορίες",
-	ruleCategoriesHint:
-		"Αντιστοίχιση αρχείων που το Risuko κατατάσσει σε αυτές τις κατηγορίες.",
 	selectCategories: "Οποιαδήποτε κατηγορία",
 	ruleTaskKinds: "Τύποι εργασιών",
-	ruleTaskKindsHint:
-		"Περιορισμός σε συγκεκριμένους τύπους εργασιών. Αφήστε κενό για αντιστοίχιση με οποιονδήποτε.",
 	selectTaskKinds: "Οποιοσδήποτε τύπος εργασίας",
 	ruleExtensions: "Επεκτάσεις",
-	ruleExtensionsHint:
-		"Χωρισμένες με κόμμα ή κενό, χωρίς αρχική τελεία. Παράδειγμα: mp4 mkv iso",
 	ruleSize: "Μέγεθος αρχείου",
 	ruleAnySize: "οποιοδήποτε",
-	ruleMinSize: "Ελάχιστο μέγεθος (MB)",
-	ruleMaxSize: "Μέγιστο μέγεθος (MB)",
-	ruleMaxSizePlaceholder: "χωρίς όριο",
-	ruleSizeHint:
-		"Και τα δύο όρια είναι συμπεριληπτικά. Αφήστε κενό ή 0 για παράλειψη.",
 	ruleConditionsHint:
 		"Πρέπει να ικανοποιούνται όλες οι συνθήκες που έχουν οριστεί. Οι κενές γραμμές ταιριάζουν με οτιδήποτε.",
 	ruleEnabled: "Ενεργός",
@@ -150,7 +130,6 @@ export default {
 	errRuleSinkRequired: "Επιλέξτε έναν προορισμό για τη δρομολόγηση.",
 	errRuleSizeRange:
 		"Το ελάχιστο μέγεθος πρέπει να είναι μικρότερο ή ίσο με το μέγιστο μέγεθος.",
-	credentialSyncFailed: "Ο συγχρονισμός διαπιστευτηρίων απέτυχε",
 	cat_music: "Μουσική",
 	cat_video: "Βίντεο",
 	cat_image: "Εικόνα",

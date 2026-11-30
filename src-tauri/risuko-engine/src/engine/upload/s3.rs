@@ -530,7 +530,6 @@ impl UploadSink for S3Sink {
         let hb_cb = hb.clone();
         let body = risuko_http::file_stream_body_with_progress(
             file.local_path.clone(),
-            total,
             move |sent| {
                 hb_cb.touch();
                 progress.report(sent.min(total), total)

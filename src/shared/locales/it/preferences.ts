@@ -3,16 +3,11 @@ export default {
 	advanced: "Avanzate",
 	cloudSinks: "Destinazioni cloud",
 	usenet: "Usenet",
-	search: "Cerca",
 	"search-placeholder": "Cerca in tutte le preferenze",
 	"search-all-tabs": "Tutte le preferenze",
 	"search-results": "{{count}} impostazioni corrispondenti",
 	"search-no-results": "Nessuna impostazione corrispondente trovata",
 	"search-clear": "Cancella ricerca",
-	"search-go-to-tab": "Apri impostazione",
-	"search-more-results": "Affina la ricerca per vedere altri risultati",
-	"usenet-tips":
-		"Gestisci i provider NNTP e le impostazioni predefinite per la pulizia sicura degli archivi.",
 	"usenet-profiles": "Profili provider",
 	"usenet-profiles-tips":
 		"Configura priorità, sicurezza, autenticazione e limiti di connessione del provider.",
@@ -92,9 +87,6 @@ export default {
 	"usenet-cleanup-par2": "Elimina i file PAR2",
 	"usenet-cleanup-par2-tips":
 		"Rimuove i file di parità ma conserva i volumi dell'archivio scaricati.",
-	"usenet-cleanup-all": "Elimina PAR2 e volumi dell'archivio",
-	"usenet-cleanup-all-tips":
-		"Rimuove i file di parità e i volumi dell'archivio dopo l'estrazione riuscita.",
 	"usenet-archive-safety": "Sicurezza degli archivi",
 	"usenet-limits-defaults":
 		"I limiti per attività proteggono archiviazione ed elaborazione durante la verifica e l'estrazione.",
@@ -103,7 +95,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} voci · {{total}} di espansione totale · {{perEntry}} per voce",
 	"usenet-limits-secondary-summary":
-		"rapporto {{ratio}}:1 · {{depth}} livelli annidati · {{reserve}} di spazio libero riservato · {{hours}} ore attive",
+		"rapporto {{ratio}}:1 · {{reserve}} di spazio libero riservato · {{hours}} ore attive",
 	"usenet-customize-limits": "Personalizza i limiti",
 	"usenet-hide-limits": "Nascondi i limiti",
 	"usenet-limits-adjusted": "I limiti sincronizzati sono stati modificati",
@@ -112,12 +104,10 @@ export default {
 	"usenet-max-entries": "Voci massime",
 	"usenet-max-expanded": "Dimensione totale espansa",
 	"usenet-max-entry": "Dimensione della singola voce",
-	"usenet-max-depth": "Profondità di annidamento",
 	"usenet-max-ratio": "Rapporto di compressione",
 	"usenet-free-space-reserve": "Spazio libero riservato",
 	"usenet-max-active-time": "Tempo di elaborazione attivo",
 	"usenet-unit-entries": "voci",
-	"usenet-unit-levels": "livelli",
 	"usenet-unit-hours": "ore",
 	"usenet-limits-hard-cap":
 		"I valori non possono superare il quadruplo dei valori predefiniti della piattaforma. Le sostituzioni per singola attività restano confermate separatamente.",
@@ -134,8 +124,6 @@ export default {
 	"remove-history-directory": "Rimuovi directory dalla cronologia",
 	startup: "Avvio",
 	"open-at-login": "Apri al login",
-	"keep-window-state":
-		"Mantieni le dimensioni e la posizione della finestra quando l'app viene chiusa",
 	"auto-resume-all":
 		"Ricomincia tutte le attività non finite alla riapertura dell'app",
 	"default-dir": "Posizione di default per i download",
@@ -155,12 +143,9 @@ export default {
 	"file-category-document": "Documento",
 	"file-category-compressed": "Compressi",
 	"file-category-program": "Programma",
-	"mas-default-dir-tips":
-		"A causa delle restrizioni imposte dall'App Store, è raccomandato impostare la directory di default su ~/Downloads",
 	"transfer-settings": "Trasmissione dati",
 	"transfer-speed-upload": "Limite di upload",
 	"transfer-speed-download": "Limite di download",
-	"transfer-speed-unlimited": "Illimitata",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Salva magnet link come file torrent",
 	"bt-create-subfolder": "Raggruppa i torrent multi-file in una sottocartella",
@@ -169,8 +154,6 @@ export default {
 	"bt-upload-rate-limit": "Limite di upload BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Limita gli upload BitTorrent in aggiunta al limite di upload globale. 0 significa nessun limite separato.",
-	"bt-auto-download-content":
-		"Scarica automaticamente il contenuto di magnete e torrent",
 	"bt-force-encryption": "Forzare la crittografia di BT",
 	"keep-seeding": "Continua a seminare fino a interromperlo manualmente",
 	"seed-ratio": "Rapporto di semina",
@@ -180,8 +163,6 @@ export default {
 	"max-concurrent-downloads":
 		"Massimo numero di attività eseguibili contemporaneamente",
 	"connections-per-task": "Connessioni per attività",
-	"max-connection-per-server":
-		"Massimo numero di connessioni simultanee per server",
 	"auto-retry": "Riprova automaticamente le attività fallite",
 	"auto-retry-strategy": "Modalità dell'intervallo tra i tentativi",
 	"auto-retry-strategy-static": "Fisso",
@@ -232,7 +213,6 @@ export default {
 		"Usa la data di modifica remota del file al salvataggio",
 	"use-remote-file-time-tips":
 		"Imposta la data di modifica del file sul timestamp del server remoto",
-	continue: "Continua",
 	"task-completed-notify": "Notifica quando un download è finito",
 	"clipboard-watch": "Controlla gli appunti per i link di download",
 	"clipboard-watch-tips":
@@ -254,11 +234,8 @@ export default {
 	"shutdown-countdown-title": "Spegnimento tra {{seconds}} s…",
 	"shutdown-countdown-cancel": "Annulla",
 	"shutdown-failed": "Spegnimento non riuscito. Controlla i permessi.",
-	"auto-purge-record":
-		"Elimina automaticamente la cronologia di download quando l'app viene chiusa",
 	"purge-record-on-start":
 		"Elimina la cronologia dei download all'avvio dell'app",
-	ui: "UI",
 	appearance: "Aspetto",
 	"theme-auto": "Auto",
 	"theme-light": "Chiaro",
@@ -278,13 +255,10 @@ export default {
 	"font-size-large-short": "Grande",
 	"font-size-extra-large": "Molto grande",
 	"font-size-extra-large-short": "Molto grande",
-	"auto-hide-window": "Nascondi automaticamente la finestra",
 	"run-mode": "Avvia come",
 	"run-mode-standard": "Applicazione Standard ",
 	"run-mode-tray": "Applicazione della barra delle applicazioni",
-	"run-mode-hide-tray": "Nascondi applicazione della barra delle applicazioni",
 	"tray-speedometer": "La barra dei menu mostra la velocità in tempo reale",
-	"show-progress-bar": "Mostra la barra di progresso del download",
 	language: "Lingua",
 	"change-language": "Cambia lingua",
 	"hide-app-menu": "Nascondi dal menu delle app (Solo Windows & Linux)",
@@ -403,11 +377,6 @@ export default {
 	"ftp-username": "Nome utente FTP",
 	"ftp-password": "Password FTP",
 	"sftp-private-key": "Percorso della chiave privata SSH",
-	"sftp-private-key-content": "Contenuto della chiave privata SSH",
-	"sftp-private-key-tips":
-		"Percorso del file della chiave privata PEM, es. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips":
-		"Incolla qui il contenuto della chiave privata PEM",
 	"sftp-key-passphrase": "Passphrase della chiave",
 	"sftp-key-passphrase-tips": "Lascia vuoto se la chiave non ha una passphrase",
 	"m3u8-output-format": "M3U8 / HLS",
@@ -424,7 +393,6 @@ export default {
 	"bt-port": "Porte in ascolto BT",
 	"dht-port": "Porte in ascolto DHT",
 	"ed2k-port": "Porta di ascolto ed2k",
-	security: "Sicurezza",
 	rpc: "RPC",
 	"rpc-host": "Indirizzo del server",
 	"rpc-host-local": "Solo questo dispositivo",
@@ -477,7 +445,6 @@ export default {
 	"saved-cookies-browser": "Browser",
 	"saved-cookies-count": "Cookie",
 	"saved-cookies-imported": "Importato",
-	"saved-cookies-actions": "Azioni",
 	"saved-cookies-clear": "Cancella tutto",
 	"saved-cookies-confirm-clear":
 		"Eliminare tutte le credenziali di dominio salvate? I download futuri su quei siti potrebbero fallire finché non le reimporti.",
@@ -494,7 +461,6 @@ export default {
 		"Directory dei log personalizzata (lascia vuoto per quella predefinita)",
 	"log-dir-override-tips":
 		"I log vengono attualmente scritti in {{path}}. Impostando una directory personalizzata (ad es. dentro Download) diventano visibili a qualsiasi gestore di file. Le modifiche hanno effetto dopo il prossimo riavvio dell'app.",
-	"download-session-path": "Posizione sessione di download",
 	"session-reset": "Reimposta la sessione di download",
 	"session-reset-confirm":
 		"Sei sicuro di voler reimpostare la sessione di download?",
@@ -509,15 +475,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Integrazione del demone giFT",
-	"gift-enabled": "Abilita delega a giFT",
-	"gift-host": "Host giFT",
-	"gift-port": "Porta giFT",
-	"gift-not-detected": "Demone giFT non rilevato all'host:porta configurato.",
-	"browser-extensions": "Estensione per browser",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Fornita dalla community, ",
-	"baidu-exporter-help": "Clicca qui per scoprire il funzionamento",
 	"auto-update": "Auto Update",
 	"auto-check-update":
 		"Verifica automaticamente la disponibilità di aggiornamenti",
@@ -546,23 +503,9 @@ export default {
 	"not-saved-confirm":
 		"Le preferenze modificate andranno perse, sei sicuro di uscire?",
 	"saved-credentials": "Credenziali salvate",
-	"saved-credentials-description":
-		"Gestisci le credenziali di autenticazione salvate per i download",
-	"no-saved-credentials": "Nessuna credenziale salvata",
-	"credential-host": "Host",
-	"credential-label": "Etichetta",
-	"credential-protocol": "Protocollo",
-	"credential-last-used": "Ultimo utilizzo",
-	"credential-delete": "Elimina credenziale",
-	"credential-delete-confirm":
-		"Sei sicuro di voler eliminare questa credenziale salvata?",
 	"vault-enabled": "Segreti archiviati nel portachiavi del sistema operativo",
 	"vault-disabled":
 		"Portachiavi del sistema operativo non disponibile — segreti archiviati in chiaro",
-	"credential-encrypted-badge":
-		"Archiviata nel portachiavi del sistema operativo",
-	"credential-vault-unavailable":
-		"Portachiavi del sistema operativo non raggiungibile; le nuove credenziali verranno salvate in chiaro",
 	"speed-limit-enabled": "Abilita i limiti di velocità",
 	"speed-limit-enabled-description":
 		"Applica i limiti qui sotto. Se disattivato, i download vanno a piena velocità; i valori vengono conservati.",
