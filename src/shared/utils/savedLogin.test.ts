@@ -64,6 +64,16 @@ test("an encrypted FTP login is not offered for a plain link", () => {
 	assert.equal(savedLoginFits(ftp(false, ""), "ftp://files.example/a"), false);
 });
 
+test("an FTP login is not offered for another port of the same host", () => {
+	assert.equal(savedLoginFits(ftp(), "ftp://files.example:21/a"), true);
+	assert.equal(savedLoginFits(ftp(), "ftps://files.example:990/a"), true);
+	assert.equal(savedLoginFits(ftp(), "ftp://files.example:2121/a"), false);
+	assert.equal(savedLoginFits(ftp(), "ftps://files.example:8990/a"), false);
+	const odd = { ...ftp(), port: 2121 } as SinkConfig;
+	assert.equal(savedLoginFits(odd, "ftp://files.example:2121/a"), true);
+	assert.equal(savedLoginFits(odd, "ftp://files.example/a"), false);
+});
+
 test("only FTP and SFTP destinations with a user name are saved logins", () => {
 	const sinks = [
 		sink("a", "NAS", sftp()),

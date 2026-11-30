@@ -26,6 +26,12 @@ const bareHost = (host: string) =>
 const sameHost = (a: string, b: string) =>
 	bareHost(a) !== "" && bareHost(a) === bareHost(b);
 
+const USUAL_FTP_PORTS: number[] = [DEFAULT_PORTS.ftp, DEFAULT_PORTS.ftps];
+
+const sameFtpPort = (saved: number, link: number) =>
+	saved === link ||
+	(USUAL_FTP_PORTS.includes(saved) && USUAL_FTP_PORTS.includes(link));
+
 const parseFileLink = (link: string): FileLink | null => {
 	const text = link.trim();
 	const scheme = /^(ftps|sftp|ftp):\/\//i.exec(text)?.[1].toLowerCase() as
@@ -66,6 +72,7 @@ export const savedLoginFits = (config: SinkConfig, link: string): boolean => {
 			parsed.scheme !== "sftp" &&
 			!!config.username &&
 			sameHost(config.host, parsed.host) &&
+			sameFtpPort(config.port || DEFAULT_PORTS.ftp, parsed.port) &&
 			(!config.secure || parsed.scheme === "ftps")
 		);
 	}

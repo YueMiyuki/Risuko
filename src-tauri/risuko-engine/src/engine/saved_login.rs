@@ -1,6 +1,8 @@
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
+use std::time::Duration;
 
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 
 use super::ftp::{FtpProtocol, FtpUri};
 use super::upload::{SinkConfig, UploadSinkManager};
@@ -11,7 +13,30 @@ const UNAVAILABLE: &str = "Saved logins are only available in the desktop and An
 const REMOVED: &str =
     "The destination whose saved login this download uses was removed; add the login to the link instead";
 
+const LOADING_WAIT: Duration = Duration::from_secs(20);
+
 static SINKS: RwLock<Option<Arc<UploadSinkManager>>> = RwLock::new(None);
+static LOADING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
+pub struct SecretsLoading(());
+
+impl SecretsLoading {
+    pub fn begin() -> Self {
+        LOADING.send_replace(true);
+        Self(())
+    }
+}
+
+impl Drop for SecretsLoading {
+    fn drop(&mut self) {
+        LOADING.send_replace(false);
+    }
+}
+
+// a download resumed at start would otherwise sign in before the keychain has given the password back
+async fn loaded(mut loading: watch::Receiver<bool>, limit: Duration) {
+    let _ = tokio::time::timeout(limit, loading.wait_for(|loading| !*loading)).await;
+}
 
 pub(crate) fn set_sinks(sinks: Option<Arc<UploadSinkManager>>) {
     *SINKS
@@ -24,6 +49,11 @@ pub struct SavedLogin {
     pub user: String,
     pub password: Option<String>,
     pub private_key: Option<String>,
+}
+
+// 21 and 990 are one server's plain and TLS ports; any other port is a different service
+fn same_ftp_port(saved: u16, link: u16) -> bool {
+    saved == link || (matches!(saved, 21 | 990) && matches!(link, 21 | 990))
 }
 
 fn same_host(a: &str, b: &str) -> bool {
@@ -55,6 +85,7 @@ pub fn login_for(destination: &SinkConfig, link: &FtpUri) -> Option<SavedLogin> 
         // a login kept for an encrypted destination is never sent over plain FTP
         (SinkConfig::Ftp(ftp), FtpProtocol::Ftp | FtpProtocol::Ftps)
             if same_host(&ftp.host, &link.host)
+                && same_ftp_port(ftp.port, link.port)
                 && (!ftp.secure || link.protocol == FtpProtocol::Ftps) =>
         {
             SavedLogin {
@@ -118,6 +149,7 @@ pub(crate) async fn for_download(
     let Some(sinks) = sinks else {
         return Err(UNAVAILABLE.into());
     };
+    loaded(LOADING.subscribe(), LOADING_WAIT).await;
     let destinations = sinks.list_sinks().await;
     let Some(destination) = destinations.iter().find(|sink| sink.id == id) else {
         return Err(REMOVED.into());
@@ -202,6 +234,49 @@ mod tests {
             offered(&secure, "ftps://files.example/a").unwrap().user,
             "bob"
         );
+    }
+
+    #[test]
+    fn an_ftp_login_is_not_sent_to_another_port_of_the_same_host() {
+        let usual = ftp("files.example", false);
+        for same in [
+            "ftp://files.example:21/a",
+            "ftps://files.example:990/a",
+            "ftps://files.example:21/a",
+        ] {
+            assert!(offered(&usual, same).is_some(), "{same}");
+        }
+        for elsewhere in ["ftp://files.example:2121/a", "ftps://files.example:8990/a"] {
+            assert_eq!(offered(&usual, elsewhere), None, "{elsewhere}");
+        }
+
+        let mut odd = ftp("files.example", false);
+        if let SinkConfig::Ftp(config) = &mut odd {
+            config.port = 2121;
+        }
+        assert!(offered(&odd, "ftp://files.example:2121/a").is_some());
+        assert_eq!(offered(&odd, "ftp://files.example/a"), None);
+        assert_eq!(offered(&odd, "ftps://files.example/a"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_waits_for_the_keychain_but_not_for_ever() {
+        let (loading, seen) = watch::channel(true);
+        let waiting = tokio::spawn(loaded(seen, LOADING_WAIT));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiting.is_finished());
+        loading.send_replace(false);
+        waiting.await.unwrap();
+
+        let (_stuck, seen) = watch::channel(true);
+        let started = tokio::time::Instant::now();
+        loaded(seen, LOADING_WAIT).await;
+        assert_eq!(started.elapsed(), LOADING_WAIT);
+
+        let (_idle, seen) = watch::channel(false);
+        let started = tokio::time::Instant::now();
+        loaded(seen, LOADING_WAIT).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]

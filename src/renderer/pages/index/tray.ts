@@ -4,7 +4,7 @@ import type { AppConfig } from "@shared/types/config";
 import logger from "@shared/utils/logger";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { createApp } from "vue";
+import { createApp, h, ref } from "vue";
 import Flyout from "@/components/Flyout/Flyout.vue";
 import { getLocaleManager } from "@/components/Locale";
 import UiProgress from "@/components/ui/compat/UiProgress.vue";
@@ -18,6 +18,16 @@ import "@/styles/app.css";
 import "@/styles/flyout.css";
 
 const POLL_INTERVAL = 1000;
+const shownLocale = ref("");
+
+async function applyLocale(config: AppConfig) {
+	const locale = getLanguage(config?.locale || "auto");
+	if (locale === shownLocale.value) {
+		return;
+	}
+	await getLocaleManager().changeLanguageByLocale(locale);
+	shownLocale.value = locale;
+}
 
 function playEntrance() {
 	if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -70,14 +80,14 @@ function startPolling() {
 }
 
 async function init(config: AppConfig) {
-	const locale = getLanguage(config?.locale || "auto");
-	const localeManager = getLocaleManager();
-	await localeManager.changeLanguageByLocale(locale);
-	const i18n = localeManager.getI18n();
+	await applyLocale(config);
+	const i18n = getLocaleManager().getI18n();
 
 	applyTheme();
 
-	const app = createApp(Flyout);
+	const app = createApp({
+		render: () => h(Flyout, { key: shownLocale.value }),
+	});
 	app.use(store);
 	app.component("ui-progress", UiProgress);
 	app.config.globalProperties.$t = (
@@ -96,7 +106,7 @@ async function init(config: AppConfig) {
 
 	await listen("flyout:show", async () => {
 		playEntrance();
-		await usePreferenceStore().fetchPreference();
+		await applyLocale(await usePreferenceStore().fetchPreference());
 		applyTheme();
 		void tick();
 	});

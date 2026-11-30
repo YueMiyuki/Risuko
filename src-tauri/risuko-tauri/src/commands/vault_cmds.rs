@@ -1,5 +1,5 @@
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use tauri::{Manager, State};
 
 use crate::state::AppState;
@@ -29,41 +29,61 @@ fn retired_keychain_ids(list: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
+// what stays behind for a later try names keychain entries only, never a password
+fn keychain_only(ids: &[String]) -> Value {
+    Value::Array(
+        ids.iter()
+            .map(|id| json!({"id": id, "vaulted": true}))
+            .collect(),
+    )
+}
+
 // earlier versions kept a second copy of each FTP and SFTP destination login that nothing read
 pub fn retire_saved_credentials(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let state = app.state::<AppState>();
-        let ids = match state.config.lock() {
+        let list = match state.config.lock() {
             Ok(config) => match config.get_user_config().get(RETIRED_LIST_KEY) {
-                Some(list) => retired_keychain_ids(Some(list)),
+                Some(list) => list.clone(),
                 None => return,
             },
             Err(_) => return,
         };
-        if !ids.is_empty() && !state.vault.enabled() {
-            return;
-        }
-        for id in &ids {
-            if let Err(error) = state.vault.remove(id) {
-                tracing::warn!("Could not remove a retired keychain entry, will retry: {error}");
-                return;
+        let mut pending = retired_keychain_ids(Some(&list));
+        if state.vault.enabled() {
+            while let Some(id) = pending.first() {
+                if let Err(error) = state.vault.remove(id) {
+                    tracing::warn!(
+                        "Could not remove a retired keychain entry, will retry: {error}"
+                    );
+                    break;
+                }
+                pending.remove(0);
             }
         }
-        let removed = state
+        let kept = keychain_only(&pending);
+        let saved = state
             .config
             .lock()
             .map_err(|_| "configuration lock poisoned".to_string())
-            .and_then(|mut config| config.remove_user_config_key(RETIRED_LIST_KEY));
-        if let Err(error) = removed {
-            tracing::warn!("Could not drop the retired saved-credentials list: {error}");
+            .and_then(|mut config| {
+                if pending.is_empty() {
+                    config.remove_user_config_key(RETIRED_LIST_KEY).map(drop)
+                } else if kept != list {
+                    let entry = Map::from_iter([(RETIRED_LIST_KEY.to_string(), kept)]);
+                    config.set_user_config_map(&entry)
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(error) = saved {
+            tracing::warn!("Could not clean up the retired saved-credentials list: {error}");
         }
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
@@ -78,5 +98,16 @@ mod tests {
         assert_eq!(retired_keychain_ids(Some(&list)), vec!["a".to_string()]);
         assert!(retired_keychain_ids(Some(&json!("not a list"))).is_empty());
         assert!(retired_keychain_ids(None).is_empty());
+    }
+
+    #[test]
+    fn what_is_kept_for_a_later_try_holds_no_password() {
+        let list = json!([
+            {"id": "a", "vaulted": true, "ftpUser": "u"},
+            {"id": "b", "vaulted": false, "ftpPasswd": "inline"},
+        ]);
+        let kept = keychain_only(&retired_keychain_ids(Some(&list)));
+        assert_eq!(kept, json!([{"id": "a", "vaulted": true}]));
+        assert_eq!(keychain_only(&retired_keychain_ids(Some(&kept))), kept);
     }
 }

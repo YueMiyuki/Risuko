@@ -26,8 +26,11 @@ Risuko 是一款全能的下载工具，支持下载 HTTP、FTP、BT、磁力链
 
 从 v1.3.0 起，发布页上的每个下载文件都附带一个 `.sha256` 文件；更早的版本只有 Windows 安装包、便携版和 Linux AppImage 附带。校验下载时，把两个文件放在同一目录下运行：
 ```
-# Linux / macOS
+# Linux
 shasum -a 256 -c Risuko_<版本>_linux_x64.AppImage.sha256
+
+# macOS（Intel 机型用 darwin_x64）
+shasum -a 256 -c Risuko_<版本>_darwin_arm64.dmg.sha256
 
 # Windows (PowerShell)：将输出与 .sha256 文件中的哈希值对比
 Get-FileHash .\Risuko_<版本>_win32_x64.setup.exe -Algorithm SHA256

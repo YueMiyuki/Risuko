@@ -1019,7 +1019,7 @@ fn admit(sources: &mut Vec<Source>, from_local: bool, found: Vec<SourceAddr>) {
         if sources.len() >= MAX_SOURCES {
             return;
         }
-        if is_local_host(&addr.host) && !from_local {
+        if !addr.wire_safe() || (is_local_host(&addr.host) && !from_local) {
             continue;
         }
         let known = sources
@@ -1056,7 +1056,11 @@ pub(crate) async fn fetch(
     });
     let mut sources: Vec<Source> = Vec::new();
     for addr in req.sources {
-        admit(&mut sources, true, vec![addr]);
+        // a link may name several addresses on one host; peers name each host and port once
+        let fresh = !sources.iter().any(|source| source.addr == addr);
+        if fresh && addr.wire_safe() && sources.len() < MAX_SOURCES {
+            sources.push(Source::new(addr));
+        }
     }
     let mut running: JoinSet<Report> = JoinSet::new();
     let mut last_error: Option<String> = None;

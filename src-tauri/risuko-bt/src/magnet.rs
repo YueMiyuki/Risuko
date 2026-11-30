@@ -409,7 +409,7 @@ async fn first_result<T>(
     };
     match received {
         Some(result) => result,
-        // A fetch can send while the driver is polled, after this select last polled result_rx
+        // a fetch can send while the driver is polled, after this select last polled result_rx
         None => {
             drop(result_tx.lock().take());
             result_rx.await.ok()

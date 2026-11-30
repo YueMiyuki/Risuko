@@ -28,6 +28,15 @@ impl SourceAddr {
             target: format!("/uri-res/N2R?{urn}"),
         }
     }
+
+    pub(crate) fn wire_safe(&self) -> bool {
+        wire_safe(&self.host) && wire_safe(&self.target)
+    }
+}
+
+// these go into a request line and headers as they are
+pub(crate) fn wire_safe(text: &str) -> bool {
+    !text.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 pub struct GnutellaLink {
@@ -58,6 +67,9 @@ fn split_authority(authority: &str, default_port: u16) -> Option<(String, u16)> 
 
 pub(crate) fn link_source(value: &str, urn: &str) -> Option<SourceAddr> {
     let value = value.trim();
+    if !wire_safe(value) {
+        return None;
+    }
     let lower = value.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("http://").map(|_| &value[7..]) {
         let index = rest.find('/')?;
@@ -79,10 +91,7 @@ pub(crate) fn link_sources(primary: SourceAddr, extra: &[String], urn: &str) -> 
     let mut sources = vec![primary];
     for value in extra.iter().take(MAX_LINK_SOURCES) {
         if let Some(source) = link_source(value, urn) {
-            let known = sources
-                .iter()
-                .any(|seen| seen.host == source.host && seen.port == source.port);
-            if !known {
+            if !sources.contains(&source) {
                 sources.push(source);
             }
         }
@@ -236,7 +245,39 @@ mod tests {
             ]
         );
         let repeated = vec!["peer:6346".to_string(); 3];
-        assert_eq!(link_sources(primary.clone(), &repeated, "u"), vec![primary]);
+        assert_eq!(
+            link_sources(primary.clone(), &repeated, "urn:sha1:ABC"),
+            vec![primary.clone()]
+        );
+        let direct = vec!["http://peer:6346/files/a.bin".to_string()];
+        assert_eq!(
+            link_sources(primary.clone(), &direct, "urn:sha1:ABC"),
+            vec![
+                primary,
+                SourceAddr {
+                    host: "peer".into(),
+                    port: 6346,
+                    target: "/files/a.bin".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_source_with_a_line_break_or_space_is_dropped() {
+        let urn = "urn:sha1:ABC";
+        let link = parse_gnutella_uri(
+            "gnutella://peer:6346/?urn=urn:sha1:ABC&xl=10&xs=http%3A%2F%2Fh%2Fa%0D%0AX-Evil%3A+1&xs=h%0D%0A:80&as=http%3A%2F%2Fh%2Fa+b",
+        )
+        .unwrap();
+        assert_eq!(link.extra_sources.len(), 3);
+        let primary = SourceAddr::n2r("peer".into(), 6346, urn);
+        assert_eq!(
+            link_sources(primary.clone(), &link.extra_sources, urn),
+            vec![primary]
+        );
+        assert!(!SourceAddr::n2r("h".into(), 1, "urn:sha1:A\r\nX: 1").wire_safe());
+        assert!(SourceAddr::n2r("2001:db8::1".into(), 1, urn).wire_safe());
     }
 
     #[test]

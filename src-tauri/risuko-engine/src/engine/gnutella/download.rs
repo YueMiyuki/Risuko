@@ -5,8 +5,11 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use super::peer::{expected_sha1, expected_tree_root};
 use super::swarm;
-use super::types::{is_gnutella_uri, link_sources, parse_gnutella_uri, GnutellaError, SourceAddr};
+use super::types::{
+    is_gnutella_uri, link_sources, parse_gnutella_uri, wire_safe, GnutellaError, SourceAddr,
+};
 use crate::engine::options::EngineOptions;
 
 pub async fn run_gnutella_download(
@@ -102,6 +105,29 @@ pub(crate) struct UrnFetch<'a> {
     pub auto_rename: bool,
 }
 
+// a hash that cannot be read would leave the finished file unchecked
+fn check_link(urn: &str, sources: &[SourceAddr]) -> Result<(), GnutellaError> {
+    if !wire_safe(urn) || !sources.iter().all(SourceAddr::wire_safe) {
+        return Err(GnutellaError::InvalidUri(
+            "the link contains a space or a line break".into(),
+        ));
+    }
+    let lower = urn.to_ascii_lowercase();
+    let readable = if lower.starts_with("urn:bitprint:") {
+        expected_sha1(urn).is_some() && expected_tree_root(urn).is_some()
+    } else if lower.starts_with("urn:sha1:") {
+        expected_sha1(urn).is_some()
+    } else {
+        true
+    };
+    if !readable {
+        return Err(GnutellaError::InvalidUri(
+            "the hash in the link is not a valid sha1 or bitprint".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn run_urn_fetch(
     req: UrnFetch<'_>,
     completed: Arc<AtomicU64>,
@@ -110,6 +136,7 @@ pub(crate) async fn run_urn_fetch(
     cancel_token: CancellationToken,
     proxy: risuko_http::ProxyConnector,
 ) -> Result<PathBuf, GnutellaError> {
+    check_link(req.urn, &req.sources)?;
     let fetch_path = urn_out_path(req.dir, req.file_name, req.urn, req.default_name);
     let fetch = swarm::fetch(
         swarm::SwarmFetch {
@@ -161,5 +188,39 @@ mod tests {
             Some(PathBuf::from("/d/foo.bin.part"))
         );
         assert_eq!(partial_path_for_uri("g2://h:6346/", "/d"), None);
+    }
+
+    #[test]
+    fn a_link_whose_hash_cannot_be_read_is_refused() {
+        use super::super::peer::testing::urn_of;
+
+        let source = vec![SourceAddr::n2r("h".into(), 6346, "x")];
+        let sha1 = urn_of(b"data");
+        let digest = sha1.trim_start_matches("urn:sha1:");
+        let tiger = crate::engine::adc::proto::base32(&[7u8; 24]);
+        let bitprint = format!("urn:bitprint:{digest}.{tiger}");
+        let shouted = sha1.to_ascii_uppercase();
+        for good in [&sha1, &bitprint, &shouted, &"urn:other:thing".to_string()] {
+            assert!(check_link(good, &source).is_ok(), "{good}");
+        }
+        let half = format!("urn:bitprint:{digest}.SHORT");
+        for bad in [
+            "urn:sha1:SHORT",
+            "urn:bitprint:ABC.DEF",
+            half.as_str(),
+            "urn:sha1:A B",
+            "urn:sha1:A\r\nX: 1",
+        ] {
+            assert!(
+                matches!(check_link(bad, &source), Err(GnutellaError::InvalidUri(_))),
+                "{bad}"
+            );
+        }
+        let injected = vec![SourceAddr {
+            host: "h".into(),
+            port: 1,
+            target: "/a\r\nX: 1".into(),
+        }];
+        assert!(check_link(&sha1, &injected).is_err());
     }
 }

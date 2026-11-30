@@ -69,16 +69,21 @@ pub fn parse_adc_hub_uri(uri: &str) -> Result<HubInfo, AdcError> {
     }
 
     let (host, port) = split_host_port(host_port, default_port)?;
-    let keyprint = rest
+    let named = rest
         .split_once('?')
         .map(|(_, query)| query)
         .into_iter()
         .flat_map(|query| query.split('&'))
         .filter_map(|part| part.split_once('='))
-        .find(|(key, _)| key.eq_ignore_ascii_case("kp"))
-        .and_then(|(_, value)| {
+        .find(|(key, _)| key.eq_ignore_ascii_case("kp"));
+    // a keyprint that cannot be read must not turn into a connection without one
+    let keyprint = match named {
+        Some((_, value)) => Some(
             super::net::parse_keyprint(&crate::engine::gnutella::types::url_decode(value))
-        });
+                .ok_or_else(|| AdcError::InvalidUri("the keyprint (kp) is not valid".into()))?,
+        ),
+        None => None,
+    };
 
     Ok(HubInfo {
         host,
@@ -206,12 +211,12 @@ mod tests {
         assert_eq!(pinned.keyprint, Some([5u8; 32]));
         let plain = parse_adc_hub_uri(&format!("adcs://hub:412/?KP=SHA256/{print}")).unwrap();
         assert_eq!(plain.keyprint, Some([5u8; 32]));
-        assert_eq!(
-            parse_adc_hub_uri("adcs://hub:412/?kp=junk")
-                .unwrap()
-                .keyprint,
-            None
-        );
+        for unreadable in ["kp=junk", "kp=SHA1/AAAA", "kp=", "TTH=X&kp=SHA256%2FAAAA"] {
+            assert!(
+                parse_adc_hub_uri(&format!("adcs://hub:412/?{unreadable}")).is_err(),
+                "{unreadable}"
+            );
+        }
         assert_eq!(parse_adc_hub_uri("adcs://hub:412").unwrap().keyprint, None);
     }
 

@@ -28,8 +28,11 @@ Download from [GitHub Releases](https://github.com/YueMiyuki/Risuko/releases) an
 
 From v1.3.0 on, every download on the release page comes with a `.sha256` file. Earlier releases have one only for the Windows installers and portable builds and the Linux AppImages. To check a download, put both files in the same folder and run:
 ```
-# Linux / macOS
+# Linux
 shasum -a 256 -c Risuko_<version>_linux_x64.AppImage.sha256
+
+# macOS (darwin_x64 on an Intel Mac)
+shasum -a 256 -c Risuko_<version>_darwin_arm64.dmg.sha256
 
 # Windows (PowerShell): compare this with the hash in the .sha256 file
 Get-FileHash .\Risuko_<version>_win32_x64.setup.exe -Algorithm SHA256

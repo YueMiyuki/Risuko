@@ -347,8 +347,10 @@ pub fn run(context: tauri::Context) {
         {
             let vault = app.state::<state::AppState>().vault.clone();
             let upload_mgr = upload_mgr.clone();
+            let loading = risuko_engine::engine::saved_login::SecretsLoading::begin();
             tauri::async_runtime::spawn(async move {
                 commands::upload_cmds::rehydrate_upload_sinks(&upload_mgr, &vault).await;
+                drop(loading);
             });
         }
 
