@@ -187,14 +187,6 @@ export const getTaskRevealDir = (task: DownloadTask): string => {
 		return dir;
 	}
 	const { files, bittorrent } = task;
-	const file = Array.isArray(files) && files.length > 0 ? files[0] : undefined;
-	const filePath = `${file?.path || ""}`.trim();
-	if (
-		(task as DownloadTask & { _isFileEntry?: boolean })._isFileEntry &&
-		filePath
-	) {
-		return dirname(stripTempDownloadSuffix(filePath)) || dir;
-	}
 	const isBtMultiFile =
 		!!bittorrent?.info?.name && Array.isArray(files) && files.length > 1;
 	if (isBtMultiFile) {

@@ -431,7 +431,7 @@ body,
 }
 
 .flyout-task-item [data-slot="progress-indicator"] {
-	background: var(--primary);
+	background: var(--ui-progress-color, var(--primary));
 }
 
 .flyout-task-meta {
@@ -450,7 +450,7 @@ body,
 }
 
 .flyout-task-sizes {
-	margin-left: auto;
+	margin-inline-start: auto;
 	font-variant-numeric: tabular-nums;
 }
 

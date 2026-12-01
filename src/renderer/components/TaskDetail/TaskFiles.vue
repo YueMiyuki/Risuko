@@ -59,7 +59,7 @@
         </span>
         <span>{{ $t('task.file-name') }}</span>
         <span>{{ $t('task.file-extension') }}</span>
-        <span class="text-right">{{ $t('task.file-size') }}</span>
+        <span class="text-end">{{ $t('task.file-size') }}</span>
       </div>
       <recycle-scroller
         class="task-files-add-scroller"
@@ -88,7 +88,7 @@
               @dblclick.stop
             >{{ item.name }}</button>
             <span>{{ formatExtension(item.extension) }}</span>
-            <span class="text-right">{{ formatBytes(item.length) }}</span>
+            <span class="text-end">{{ formatBytes(item.length) }}</span>
           </div>
         </template>
       </recycle-scroller>
@@ -321,7 +321,7 @@ export default {
 }
 
 .task-files-add-row > .task-files-add-check {
-  padding-right: 0;
+  padding-inline-end: 0;
   display: flex;
   align-items: center;
 }

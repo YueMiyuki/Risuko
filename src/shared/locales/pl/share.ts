@@ -9,7 +9,6 @@ export default {
 	"send-title": "Wyślij pliki",
 	"send-description":
 		"Wybierz pliki do udostępnienia. Odbiorca wpisuje kod lub otwiera link.",
-	"choose-files": "Wybierz pliki",
 	"add-files": "Dodaj pliki",
 	"add-folder": "Dodaj folder",
 	"generate-code": "Wygeneruj kod",

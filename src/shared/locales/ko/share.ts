@@ -9,7 +9,6 @@ export default {
 	"send-title": "파일 보내기",
 	"send-description":
 		"공유할 파일을 선택하세요. 받는 사람이 코드를 입력하거나 링크를 열면 됩니다.",
-	"choose-files": "파일 선택",
 	"add-files": "파일 추가",
 	"add-folder": "폴더 추가",
 	"generate-code": "코드 생성",

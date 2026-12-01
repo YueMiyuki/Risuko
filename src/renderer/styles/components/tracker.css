@@ -22,7 +22,7 @@
 		transition:
 			border-color 0.15s,
 			box-shadow 0.15s;
-		text-align: left;
+		text-align: start;
 	}
 	.tracker-multi-select-trigger:focus-visible {
 		border-color: var(--ring);

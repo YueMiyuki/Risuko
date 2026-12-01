@@ -24,6 +24,7 @@ const RESUME_TEMP_PRUNE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 pub struct YencAssemblyLimits {
     max_file_bytes: u64,
     max_task_bytes: u64,
+    max_expansion_ratio: u64,
 }
 
 impl YencAssemblyLimits {
@@ -34,7 +35,13 @@ impl YencAssemblyLimits {
         Ok(Self {
             max_file_bytes,
             max_task_bytes,
+            max_expansion_ratio: u64::MAX,
         })
+    }
+
+    pub fn with_expansion_ratio(mut self, ratio: u64) -> Self {
+        self.max_expansion_ratio = ratio.max(1);
+        self
     }
 
     pub const fn platform_defaults() -> Self {
@@ -46,6 +53,7 @@ impl YencAssemblyLimits {
         Self {
             max_file_bytes: archive.max_entry_bytes,
             max_task_bytes: archive.max_expanded_bytes,
+            max_expansion_ratio: archive.max_compression_ratio,
         }
     }
 
@@ -67,8 +75,19 @@ impl YencAssemblyLimits {
         Ok(())
     }
 
-    fn reserve_file(self, budget: &mut YencAssemblyBudget, size: u64) -> Result<(), String> {
+    fn reserve_file(
+        self,
+        budget: &mut YencAssemblyBudget,
+        size: u64,
+        listed_bytes: u64,
+    ) -> Result<(), String> {
         self.validate_file_size(size)?;
+        if size > listed_bytes.saturating_mul(self.max_expansion_ratio) {
+            return Err(format!(
+                "archive limit: yEnc file declares {size} bytes for {listed_bytes} bytes of articles, above the {}:1 ratio limit",
+                self.max_expansion_ratio
+            ));
+        }
         let total = budget
             .reserved_bytes
             .checked_add(size)
@@ -859,13 +878,14 @@ pub(crate) async fn assemble_file_with_report_with_limits_at_offset<S: ArticleSo
     {
         return Err("NZB file contains duplicate segment numbers".into());
     }
+    let listed_bytes = total_article_bytes(&ordered)?;
     let fingerprint = manifest_sha256(&ordered);
     let sidecar_path = resume_sidecar_path(output);
     let part_path = partial_path(output);
     let mut sidecar = ResumeSidecar::load(&sidecar_path, &fingerprint).await?;
     let mut size_reserved = false;
     if let Some(size) = sidecar.expected_size {
-        limits.reserve_file(budget, size)?;
+        limits.reserve_file(budget, size, listed_bytes)?;
         size_reserved = true;
     }
 
@@ -937,7 +957,7 @@ pub(crate) async fn assemble_file_with_report_with_limits_at_offset<S: ArticleSo
     validate_existing_receipts(&part_path, &mut sidecar, limits).await?;
     if !size_reserved {
         if let Some(size) = sidecar.expected_size {
-            limits.reserve_file(budget, size)?;
+            limits.reserve_file(budget, size, listed_bytes)?;
         }
     }
     let mut file = tokio::fs::OpenOptions::new()
@@ -1052,7 +1072,7 @@ pub(crate) async fn assemble_file_with_report_with_limits_at_offset<S: ArticleSo
                 (Some(existing), _) => existing,
                 (None, Some(size)) => {
                     sidecar.expected_size = Some(size);
-                    if let Err(error) = limits.reserve_file(budget, size) {
+                    if let Err(error) = limits.reserve_file(budget, size, listed_bytes) {
                         return_after_checkpoint!(error);
                     }
                     size
@@ -1060,7 +1080,7 @@ pub(crate) async fn assemble_file_with_report_with_limits_at_offset<S: ArticleSo
                 (None, None) if ordered.len() == 1 && decoded.range.start == 0 => {
                     let size = decoded.range.end;
                     sidecar.expected_size = Some(size);
-                    if let Err(error) = limits.reserve_file(budget, size) {
+                    if let Err(error) = limits.reserve_file(budget, size, listed_bytes) {
                         return_after_checkpoint!(error);
                     }
                     size
@@ -1631,7 +1651,7 @@ mod tests {
         let segments = (0..8)
             .map(|index| NzbSegment {
                 number: index as u32 + 1,
-                bytes: 1,
+                bytes: 2,
                 message_id: index.to_string(),
             })
             .collect::<Vec<_>>();
@@ -1764,6 +1784,76 @@ mod tests {
         assert!(fits_free_space(0, u64::MAX, u64::MAX));
         assert!(fits_free_space(u64::MAX, u64::MAX, 0));
         assert!(!fits_free_space(1, u64::MAX, 0));
+    }
+
+    #[test]
+    fn a_declared_size_is_bounded_by_the_listed_article_bytes() {
+        let limits = YencAssemblyLimits::new(u64::MAX, u64::MAX)
+            .unwrap()
+            .with_expansion_ratio(10);
+        let mut budget = YencAssemblyBudget::default();
+        limits.reserve_file(&mut budget, 100, 10).unwrap();
+        let error = limits.reserve_file(&mut budget, 101, 10).unwrap_err();
+        assert!(error.contains("archive limit"), "{error}");
+        assert_eq!(budget.reserved_bytes(), 100);
+
+        let unlimited = YencAssemblyLimits::new(u64::MAX, u64::MAX).unwrap();
+        unlimited
+            .reserve_file(&mut YencAssemblyBudget::default(), u64::MAX, 1)
+            .unwrap();
+        assert_eq!(
+            YencAssemblyLimits::platform_defaults().max_expansion_ratio,
+            ArchiveLimits::desktop_defaults().max_compression_ratio
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_a_file_that_declares_far_more_than_its_articles_carry() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("sample.bin");
+        let source = StaticDecodedSource {
+            part: DecodedYencPart {
+                data: b"A".to_vec(),
+                range: YencRange { start: 0, end: 1 },
+                file_size: Some(7),
+                has_explicit_range: false,
+            },
+        };
+        let segments = vec![NzbSegment {
+            number: 1,
+            bytes: 1,
+            message_id: "one".into(),
+        }];
+        let limits = YencAssemblyLimits::new(1024, 1024)
+            .unwrap()
+            .with_expansion_ratio(6);
+        let mut budget = YencAssemblyBudget::default();
+
+        let error = assemble_file_with_report_with_limits(
+            &output,
+            &segments,
+            &source,
+            &CancellationToken::new(),
+            None,
+            limits,
+            &mut budget,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("archive limit"), "{error}");
+        assert_eq!(
+            crate::engine::error_code::classify_error(&error, "usenet"),
+            crate::engine::error_code::ErrorCode::USENET_ARCHIVE_LIMIT
+        );
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(
+            tokio::fs::metadata(partial_path(&output))
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[tokio::test]

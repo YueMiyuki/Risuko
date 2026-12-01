@@ -9,7 +9,6 @@ export default {
 	"send-title": "Envia fitxers",
 	"send-description":
 		"Tria els fitxers que vols compartir. El destinatari introdueix el codi o obre l'enllaç.",
-	"choose-files": "Tria fitxers",
 	"add-files": "Afegeix fitxers",
 	"add-folder": "Afegeix una carpeta",
 	"generate-code": "Genera un codi",

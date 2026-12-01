@@ -61,12 +61,12 @@ jobs:
         run: |
           set -euo pipefail
           all='[
-            {"platform":"darwin/x64","os":"macos-latest","target":"x86_64-apple-darwin","tauri_args":"--config src-tauri/tauri.darwin.x64.conf.json"},
-            {"platform":"darwin/arm64","os":"macos-latest","target":"aarch64-apple-darwin","tauri_args":"--config src-tauri/tauri.darwin.arm64.conf.json"},
+            {"platform":"darwin/x64","os":"macos-latest","target":"x86_64-apple-darwin"},
+            {"platform":"darwin/arm64","os":"macos-latest","target":"aarch64-apple-darwin"},
             {"platform":"linux/x64","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","tauri_args":"--config src-tauri/tauri.linux.x64.conf.json"},
             {"platform":"linux/arm64","os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","tauri_args":"--config src-tauri/tauri.linux.arm64.conf.json"},
-            {"platform":"win32/x64","os":"windows-latest","target":"x86_64-pc-windows-msvc","tauri_args":"--config src-tauri/tauri.win32.x64.conf.json"},
-            {"platform":"win32/ia32","os":"windows-latest","target":"i686-pc-windows-msvc","tauri_args":"--config src-tauri/tauri.win32.ia32.conf.json"}
+            {"platform":"win32/x64","os":"windows-latest","target":"x86_64-pc-windows-msvc"},
+            {"platform":"win32/ia32","os":"windows-latest","target":"i686-pc-windows-msvc"}
           ]'
           if [[ "$GITHUB_EVENT_NAME" == "release" ]]; then
             platforms='["darwin/x64","darwin/arm64","linux/x64","linux/arm64","win32/x64","win32/ia32"]'
@@ -234,6 +234,7 @@ jobs:
             fi
             dest="dist/android/Risuko_${version}_android_${labels[$abi]}${suffix}.apk"
             cp "$src" "$dest"
+            node scripts/write-sha256-sidecar.mjs "$dest"
             echo "packaged: $dest"
           done
 
@@ -242,7 +243,9 @@ jobs:
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
-          files: dist/android/*.apk
+          files: |
+            dist/android/*.apk
+            dist/android/*.apk.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -251,7 +254,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: app-android
-          path: dist/android/*.apk
+          path: |
+            dist/android/*.apk
+            dist/android/*.apk.sha256
 
   release:
     name: Release (${{ matrix.platform }})
@@ -414,6 +419,13 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/write-sha256-sidecar.mjs "$PLAIN_APPIMAGE_ASSET"
+
+      - name: Write macOS DMG SHA-256 sidecar
+        if: env.DMG_ASSET != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/write-sha256-sidecar.mjs "$DMG_ASSET"
 
       - name: Emit updater manifest fragment
         if: github.event_name == 'release'
@@ -596,12 +608,21 @@ jobs:
           Compress-Archive -Path $bin -DestinationPath "risuko-cli-${label}.zip"
           echo "CLI_ASSET=risuko-cli-${label}.zip" >> $env:GITHUB_ENV
 
+      - name: Write risuko-cli SHA-256 sidecar
+        if: matrix.target != 'i686-pc-windows-msvc'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/write-sha256-sidecar.mjs "$CLI_ASSET"
+
       - name: Upload risuko-cli to GitHub Release
         if: github.event_name == 'release' && matrix.target != 'i686-pc-windows-msvc'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
-          files: ${{ env.CLI_ASSET }}
+          files: |
+            ${{ env.CLI_ASSET }}
+            ${{ env.CLI_ASSET }}.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -610,7 +631,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: risuko-cli-${{ matrix.target }}
-          path: ${{ env.CLI_ASSET }}
+          path: |
+            ${{ env.CLI_ASSET }}
+            ${{ env.CLI_ASSET }}.sha256
 
       - name: Dump macOS DMG diagnostics on failure
         if: failure() && startsWith(matrix.platform, 'darwin')
@@ -742,7 +765,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ github.event.release.target_commitish }}
-          DEV_BRANCH: next-dev
+          DEV_BRANCH: dev
           KIND: ${{ matrix.branch }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

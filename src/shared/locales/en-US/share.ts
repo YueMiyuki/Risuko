@@ -9,7 +9,6 @@ export default {
 	"send-title": "Send files",
 	"send-description":
 		"Pick files to share. The recipient enters the code or opens the link.",
-	"choose-files": "Choose files",
 	"add-files": "Add files",
 	"add-folder": "Add folder",
 	"generate-code": "Generate code",

@@ -5064,8 +5064,8 @@ async fn fetch_webseed_batch(ctx: WebSeedContext, piece_indices: Vec<u32>) -> We
                     )
                     .await
                     {
-                        Ok(response) => {
-                            fetched = Some(response.body);
+                        Ok(body) => {
+                            fetched = Some(body);
                             break;
                         }
                         Err(super::webseed::WebSeedError::UnexpectedStatus(404 | 410 | 416)) => {

@@ -34,8 +34,6 @@ export default {
 		error: "Error",
 		unknown: "Desconegut",
 	},
-	"engine-not-running": "El motor no s'està executant",
-	overall: "General",
 	statuses: {
 		ok: "Correcte",
 		warn: "Avís",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "Reinicia el motor",
 		"open-log-dir": "Obre carpeta de registres",
 	},
-	summary: "{{ok}} correctes, {{warn}} avisos, {{fail}} errors",
 };

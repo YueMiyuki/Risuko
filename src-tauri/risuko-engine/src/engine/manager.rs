@@ -122,8 +122,8 @@ async fn reserved_part_paths(tasks: &Arc<RevLock>, gid: &str, uri: Option<&str>)
                     super::ftp::initial_part_path(&task.dir, &task.out, uri)?
                 }
                 TaskKind::Ed2k => super::ed2k::partial::part_path(&ed2k_target(task)?.0),
-                TaskKind::Gnutella | TaskKind::G2 => {
-                    super::gnutella::download::partial_path_for_uri(uri, &task.dir)?
+                TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 => {
+                    legacy_partial_path(uri, &task.dir)?
                 }
                 _ => return None,
             };
@@ -139,8 +139,16 @@ fn is_reserved(reserved: &[Value], path: &Path) -> bool {
         .any(|reserved| Path::new(reserved) == path)
 }
 
+fn legacy_partial_path(uri: &str, dir: &str) -> Option<PathBuf> {
+    if super::adc::is_adc_uri(uri) {
+        super::adc::download::partial_path_for_uri(uri, dir)
+    } else {
+        super::gnutella::download::partial_path_for_uri(uri, dir)
+    }
+}
+
 async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) -> Option<PathBuf> {
-    let path = super::gnutella::download::partial_path_for_uri(uri, dir)?;
+    let path = legacy_partial_path(uri, dir)?;
     let reserved = reserved_part_paths(tasks, gid, None).await;
     (is_reserved(&reserved, &path) && path.exists()).then_some(path)
 }
@@ -298,8 +306,6 @@ pub fn uri_kind(uri: &str, options: &Map<String, Value>) -> UriKind {
         UriKind::LegacyP2p(TaskKind::Gnutella)
     } else if super::g2::is_g2_uri(uri) {
         UriKind::LegacyP2p(TaskKind::G2)
-    } else if super::gift::is_gift_uri(uri) {
-        UriKind::LegacyP2p(TaskKind::Gift)
     } else {
         UriKind::Http
     }
@@ -346,6 +352,7 @@ const UPDATE_RESTART_OPTION_KEYS: &[&str] = &[
     "ftp-passwd",
     "sftp-private-key",
     "sftp-private-key-passphrase",
+    super::saved_login::OPTION,
 ];
 
 enum RetryCookies {
@@ -2241,11 +2248,7 @@ impl TaskManager {
             } else {
                 super::archive_safety::ArchiveLimits::desktop_defaults()
             };
-            let confirmed = options
-                .get("usenet-archive-limit-override-confirmed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            super::archive_safety::validate_limits_override_value(defaults, value, confirmed)
+            super::archive_safety::validate_limits_override_value(defaults, value)
                 .map_err(|error| format!("Invalid Usenet archive limits: {error:?}"))?;
         }
         options.insert(
@@ -2281,10 +2284,6 @@ impl TaskManager {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             archive_limits: options.get("usenet-archive-limits").cloned(),
-            archive_limit_override_confirmed: options
-                .get("usenet-archive-limit-override-confirmed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
         };
         let metadata = UsenetTaskData {
             options: usenet_options,
@@ -2708,8 +2707,9 @@ impl TaskManager {
         let file_size = link.file_size;
         let (dir, tag) = self.resolve_routing_for_task(&options, &file_name).await;
 
-        self.enqueue(DownloadTask::new_ed2k(
+        self.enqueue(DownloadTask::new_simple_protocol(
             gid,
+            TaskKind::Ed2k,
             uri.to_string(),
             file_name,
             file_size,
@@ -2735,10 +2735,12 @@ impl TaskManager {
             .unwrap_or_else(|| infer_m3u8_output_name(uri));
         let (dir, tag) = self.resolve_routing_for_task(&options, &out).await;
 
-        self.enqueue(DownloadTask::new_m3u8(
+        self.enqueue(DownloadTask::new_simple_protocol(
             gid,
+            TaskKind::M3u8,
             uri.to_string(),
             out,
+            0,
             dir,
             tag,
             options,
@@ -2793,9 +2795,6 @@ impl TaskManager {
                 .unwrap_or_default(),
             TaskKind::G2 => super::g2::parse_g2_uri(uri)
                 .map(|p| (p.file_name, p.file_size))
-                .unwrap_or_default(),
-            TaskKind::Gift => super::gift::parse_gift_uri(uri)
-                .map(|p| (super::gift::extract_gift_name(&p.inner), 0u64))
                 .unwrap_or_default(),
             _ => (String::new(), 0),
         };
@@ -2892,7 +2891,6 @@ impl TaskManager {
             TaskKind::Adc => "adc",
             TaskKind::Gnutella => "gnutella",
             TaskKind::G2 => "g2",
-            TaskKind::Gift => "gift",
             _ => "p2p",
         };
 
@@ -2953,7 +2951,17 @@ impl TaskManager {
             } else {
                 match kind {
                     TaskKind::Adc => {
-                        super::adc::run_adc_download(&uri, c.total, c.cancel_token).await
+                        super::adc::run_adc_download(
+                            &uri,
+                            &dir,
+                            &opts_snapshot,
+                            c.total,
+                            c.completed,
+                            c.speed,
+                            c.connections,
+                            c.cancel_token,
+                        )
+                        .await
                     }
                     TaskKind::Gnutella => {
                         super::gnutella::run_gnutella_download(
@@ -2980,19 +2988,6 @@ impl TaskManager {
                     )
                     .await
                     .map_err(|e| e.to_string()),
-                    TaskKind::Gift => {
-                        super::gift::run_gift_download(
-                            &uri,
-                            &dir,
-                            &opts_snapshot,
-                            c.total,
-                            c.completed,
-                            c.speed,
-                            c.connections,
-                            c.cancel_token,
-                        )
-                        .await
-                    }
                     _ => Err("Unsupported protocol".to_string()),
                 }
             };
@@ -3231,10 +3226,7 @@ impl TaskManager {
                 let merged = options_snapshot.merge_task_options(&task.options);
                 self.spawn_usenet_download(task, merged);
                 self.send_download_start(&task.gid);
-            } else if matches!(
-                task.kind,
-                TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Gift
-            ) {
+            } else if matches!(task.kind, TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2) {
                 task.status = TaskStatus::Active;
                 self.spawn_legacy_p2p_download(task);
                 self.send_download_start(&task.gid);
@@ -5377,6 +5369,18 @@ impl TaskManager {
             .ok_or_else(|| format!("GID {} not found", gid))
     }
 
+    pub async fn tell_statuses(&self, gids: &[String], keys: &[String]) -> Value {
+        let wanted: HashSet<&str> = gids.iter().map(String::as_str).collect();
+        let tasks = self.tasks.read().await;
+        Value::Array(
+            tasks
+                .iter()
+                .filter(|t| wanted.contains(t.gid.as_str()))
+                .map(|t| t.to_rpc_status(keys))
+                .collect(),
+        )
+    }
+
     pub async fn tell_active(&self, keys: &[String]) -> Value {
         let tasks = self.tasks.read().await;
         let active: Vec<Value> = tasks
@@ -6149,12 +6153,7 @@ impl TaskManager {
     fn is_p2p_task_kind(kind: TaskKind) -> bool {
         matches!(
             kind,
-            TaskKind::Torrent
-                | TaskKind::Ed2k
-                | TaskKind::Adc
-                | TaskKind::Gnutella
-                | TaskKind::G2
-                | TaskKind::Gift
+            TaskKind::Torrent | TaskKind::Ed2k | TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2
         )
     }
 
@@ -7056,10 +7055,13 @@ impl TaskManager {
             let tasks = self.tasks.read().await;
             tasks
                 .iter()
-                .find(|t| t.gid == gid && matches!(t.kind, TaskKind::Gnutella | TaskKind::G2))
+                .find(|t| {
+                    t.gid == gid
+                        && matches!(t.kind, TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2)
+                })
                 .and_then(|t| {
                     let uri = t.uris.first()?;
-                    super::gnutella::download::partial_path_for_uri(uri, &t.dir)
+                    legacy_partial_path(uri, &t.dir)
                 })
         };
         let Some(path) = target else {
@@ -7077,6 +7079,7 @@ impl TaskManager {
                 tracing::warn!("could not delete {}: {e}", path.display());
             }
         }
+        let _ = tokio::fs::remove_file(super::gnutella::swarm::map_path_for(&path)).await;
     }
 
     pub async fn purge_download_result(&self) {
@@ -8189,8 +8192,9 @@ mod tests {
 
     #[tokio::test]
     async fn finish_task_retains_terminal_ed2k_kad_status_without_progress_tick() {
-        let mut task = DownloadTask::new_ed2k(
+        let mut task = DownloadTask::new_simple_protocol(
             "ed2k-kad-finish".into(),
+            TaskKind::Ed2k,
             "ed2k://|file|test.bin|1024|0123456789abcdef0123456789abcdef|/".into(),
             "test.bin".into(),
             1024,
@@ -8241,8 +8245,9 @@ mod tests {
 
     #[test]
     fn seeding_stops_at_its_goal_or_when_keep_seeding_is_off() {
-        let mut task = DownloadTask::new_ed2k(
+        let mut task = DownloadTask::new_simple_protocol(
             "seed".into(),
+            TaskKind::Ed2k,
             "ed2k://|file|f.bin|1000|0123456789abcdef0123456789abcdef|/".into(),
             "f.bin".into(),
             1000,
@@ -8540,8 +8545,9 @@ mod tests {
     async fn resumed_ed2k_seeders_that_cannot_share() {
         let dir = tempfile::tempdir().unwrap();
         let paused_seeder = |gid: &str| {
-            let mut task = DownloadTask::new_ed2k(
+            let mut task = DownloadTask::new_simple_protocol(
                 gid.into(),
+                TaskKind::Ed2k,
                 "ed2k://|file|gone.bin|1000|0123456789abcdef0123456789abcdef|/".into(),
                 "gone.bin".into(),
                 1000,
@@ -9861,8 +9867,9 @@ mod tests {
     #[tokio::test]
     async fn partials_of_other_protocols_are_reserved_too() {
         let ed2k = |gid: &str, name: &str, status| {
-            let mut task = DownloadTask::new_ed2k(
+            let mut task = DownloadTask::new_simple_protocol(
                 gid.into(),
+                TaskKind::Ed2k,
                 format!("ed2k://|file|{name}|1000|{ED2K_HASH}|/"),
                 String::new(),
                 1000,
@@ -10855,10 +10862,12 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let downloads = dir.path().join("downloads");
         let m3u8_task = |gid: &str, status: TaskStatus| {
-            let mut task = DownloadTask::new_m3u8(
+            let mut task = DownloadTask::new_simple_protocol(
                 gid.into(),
+                TaskKind::M3u8,
                 "https://e.com/p.m3u8".into(),
                 "video.ts".into(),
+                0,
                 downloads.to_string_lossy().into(),
                 None,
                 Map::new(),
@@ -11080,12 +11089,7 @@ mod tests {
                 UriKind::LegacyP2p(TaskKind::G2),
             ),
             (
-                "gift://OpenFT/file?dn=x.bin",
-                &none,
-                UriKind::LegacyP2p(TaskKind::Gift),
-            ),
-            (
-                "gift://OpenFT/file?dn=x.bin",
+                "g2://h:6346/sha1/ABCDEF?xl=10&dn=foo.bin",
                 &forced,
                 UriKind::Media,
             ),
@@ -11590,6 +11594,32 @@ mod tests {
 
         let result = mgr.tell_status("nonexistent", &[]).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn tell_statuses_finds_named_tasks_in_any_state() {
+        let mut tasks = vec![make_task("old", TaskStatus::Paused)];
+        for i in 0..12_000 {
+            tasks.push(make_task(&format!("w{i}"), TaskStatus::Waiting));
+        }
+        tasks.push(make_task("done", TaskStatus::Complete));
+        let mgr = make_test_manager(tasks);
+
+        let gids = ["done", "missing", "old", "old"].map(String::from);
+        let keys = ["gid", "status"].map(String::from);
+        let result = mgr.tell_statuses(&gids, &keys).await;
+        let rows: Vec<(&str, &str)> = result
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["gid"].as_str().unwrap(),
+                    row["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [("old", "paused"), ("done", "complete")]);
     }
 
     #[tokio::test]
@@ -13770,8 +13800,9 @@ mod tests {
         for file in [&owned, &own] {
             std::fs::write(file, b"partial").unwrap();
         }
-        let mut owner = DownloadTask::new_ed2k(
+        let mut owner = DownloadTask::new_simple_protocol(
             "owner".into(),
+            TaskKind::Ed2k,
             format!("ed2k://|file|bar.bin|1000|{ED2K_HASH}|/"),
             String::new(),
             1000,
@@ -13848,8 +13879,9 @@ mod tests {
     }
 
     fn ed2k_task_for(dir: &Path, gid: &str, hash: &str, status: TaskStatus) -> DownloadTask {
-        let mut t = DownloadTask::new_ed2k(
+        let mut t = DownloadTask::new_simple_protocol(
             gid.into(),
+            TaskKind::Ed2k,
             ed2k_uri(hash),
             "f.bin".into(),
             1000,

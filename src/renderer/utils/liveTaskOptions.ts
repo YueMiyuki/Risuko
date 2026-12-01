@@ -1,4 +1,4 @@
-export const LIVE_TASK_OPTION_KEYS: readonly string[] = [
+const LIVE_TASK_OPTION_KEYS: readonly string[] = [
 	"max-download-limit",
 	"lowest-speed-limit",
 	"lowest-speed-limit-timeout",
@@ -16,7 +16,7 @@ export function liveTaskOptions(
 	);
 }
 
-export const LIVE_USER_OPTION_KEYS: readonly string[] = ["keep-seeding"];
+const LIVE_USER_OPTION_KEYS: readonly string[] = ["keep-seeding"];
 
 export function liveUserOptions(
 	options: Record<string, unknown>,

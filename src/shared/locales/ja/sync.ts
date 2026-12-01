@@ -1,5 +1,4 @@
 export default {
-	sync: "同期",
 	"cloud-sync": "クラウド同期",
 	"cloud-sync-description":
 		"クラウドストレージを使って、デバイス間で環境設定を同期します。",
@@ -22,8 +21,6 @@ export default {
 		"ローカルの設定をクラウドへ送信するか、クラウドからこのデバイスへ取得します。",
 	"cloud-sync-push": "クラウドへ送信",
 	"cloud-sync-pull": "クラウドから取得",
-	"cloud-sync-sync-now": "今すぐ同期",
-	"cloud-sync-restore": "クラウドから復元",
 	"cloud-sync-syncing": "同期中...",
 	"cloud-sync-success": "設定を同期しました",
 	"cloud-sync-restore-success": "クラウドから設定を復元しました",
@@ -50,7 +47,6 @@ export default {
 	"category-system": "システム",
 	"category-engine": "外部エンジン",
 	"category-dns": "DNS",
-	"category-protocols": "プロトコル",
 	"category-logs": "ログ",
 	"category-credentials": "認証情報",
 	"category-bittorrent": "BitTorrent",
@@ -73,13 +69,10 @@ export default {
 	"login-github": "GitHub で続ける",
 	"login-invalid-email": "有効なメールアドレスを入力してください",
 	"login-invalid-code": "有効な 6 桁のコードを入力してください",
-	"login-fail": "ログインに失敗しました",
 	"login-otp-fail": "確認コードを送信できませんでした",
 	"login-verify-fail": "確認コードが無効か、有効期限が切れています",
 	"login-verify-success": "ログインしました",
 	"login-logged-in-as": "ログイン中のアカウント",
-	"login-token-invalid":
-		"セッションの有効期限が切れました。もう一度ログインしてください",
 	"login-no-methods": "このサーバーでは利用できるログイン方法がありません",
 	"login-required": "クラウド同期を有効にするにはログインしてください",
 	"login-or": "または",

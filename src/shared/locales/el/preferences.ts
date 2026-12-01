@@ -3,17 +3,11 @@ export default {
 	advanced: "Προχωρημένες",
 	cloudSinks: "Προορισμοί cloud",
 	usenet: "Usenet",
-	search: "Αναζήτηση",
 	"search-placeholder": "Αναζήτηση σε όλες τις προτιμήσεις",
 	"search-all-tabs": "Όλες οι προτιμήσεις",
 	"search-results": "{{count}} αντίστοιχες ρυθμίσεις",
 	"search-no-results": "Δεν βρέθηκαν αντίστοιχες ρυθμίσεις",
 	"search-clear": "Εκκαθάριση αναζήτησης",
-	"search-go-to-tab": "Άνοιγμα ρύθμισης",
-	"search-more-results":
-		"Περιορίστε την αναζήτησή σας για να δείτε περισσότερα αποτελέσματα",
-	"usenet-tips":
-		"Διαχείριση παρόχων NNTP και προεπιλογών ασφαλούς καθαρισμού αρχείων συμπίεσης.",
 	"usenet-profiles": "Προφίλ παρόχων",
 	"usenet-profiles-tips":
 		"Ρυθμίστε την προτεραιότητα παρόχων, την ασφάλεια, τον έλεγχο ταυτότητας και τα όρια συνδέσεων.",
@@ -95,9 +89,6 @@ export default {
 	"usenet-cleanup-par2": "Διαγραφή αρχείων PAR2",
 	"usenet-cleanup-par2-tips":
 		"Αφαιρεί τα αρχεία ισοτιμίας αλλά διατηρεί τους ληφθέντες τόμους αρχείων συμπίεσης.",
-	"usenet-cleanup-all": "Διαγραφή PAR2 και τόμων αρχείων συμπίεσης",
-	"usenet-cleanup-all-tips":
-		"Αφαιρεί τα αρχεία ισοτιμίας και τους τόμους αρχείων συμπίεσης μετά την επιτυχή εξαγωγή.",
 	"usenet-archive-safety": "Ασφάλεια αρχείων συμπίεσης",
 	"usenet-limits-defaults":
 		"Τα όρια ανά εργασία προστατεύουν τον αποθηκευτικό χώρο και την επεξεργασία κατά την επαλήθευση και την εξαγωγή.",
@@ -106,7 +97,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} εγγραφές · {{total}} συνολικά μετά την αποσυμπίεση · {{perEntry}} ανά εγγραφή",
 	"usenet-limits-secondary-summary":
-		"λόγος {{ratio}}:1 · {{depth}} επίπεδα εμφώλευσης · {{reserve}} εφεδρικός ελεύθερος χώρος · {{hours}} ώρες επεξεργασίας",
+		"λόγος {{ratio}}:1 · {{reserve}} εφεδρικός ελεύθερος χώρος · {{hours}} ώρες επεξεργασίας",
 	"usenet-customize-limits": "Προσαρμογή ορίων",
 	"usenet-hide-limits": "Απόκρυψη ορίων",
 	"usenet-limits-adjusted": "Τα συγχρονισμένα όρια προσαρμόστηκαν",
@@ -115,12 +106,10 @@ export default {
 	"usenet-max-entries": "Μέγιστες εγγραφές",
 	"usenet-max-expanded": "Συνολικό μέγεθος μετά την αποσυμπίεση",
 	"usenet-max-entry": "Μέγεθος μεμονωμένης εγγραφής",
-	"usenet-max-depth": "Βάθος εμφώλευσης",
 	"usenet-max-ratio": "Λόγος συμπίεσης",
 	"usenet-free-space-reserve": "Εφεδρικός ελεύθερος χώρος",
 	"usenet-max-active-time": "Χρόνος ενεργής επεξεργασίας",
 	"usenet-unit-entries": "εγγραφές",
-	"usenet-unit-levels": "επίπεδα",
 	"usenet-unit-hours": "ώρες",
 	"usenet-limits-hard-cap":
 		"Οι τιμές δεν μπορούν να υπερβαίνουν το τετραπλάσιο των προεπιλογών της πλατφόρμας. Οι παρακάμψεις ανά εργασία επιβεβαιώνονται ξεχωριστά.",
@@ -137,8 +126,6 @@ export default {
 	"remove-history-directory": "Αφαίρεση καταλόγου από ιστορικό",
 	startup: "Εκκίνηση",
 	"open-at-login": "Εκκίνηση κατά τη σύνδεση",
-	"keep-window-state":
-		"Αποθήκευσε το μέγεθος και τη θέση του παραθύρου κατά την έξοδο",
 	"auto-resume-all": "Συνέχισε αυτόματα όλες τις μη τελειωμένες λήψεις",
 	"default-dir": "Προεπιλεγμένος φάκελος λήψεων",
 	"file-category-dirs": "Διαδρομές κατηγοριών",
@@ -157,12 +144,9 @@ export default {
 	"file-category-document": "Έγγραφο",
 	"file-category-compressed": "Συμπιεσμένα",
 	"file-category-program": "Πρόγραμμα",
-	"mas-default-dir-tips":
-		"Λόγω των περιορισμών δικαιωμάτων του App Store,ο προεπιλεγμένος φάκελος λήψεων συστήνεται να είναι το ~/Downloads",
 	"transfer-settings": "Μετάδοση",
 	"transfer-speed-upload": "Όριο αποστολής",
 	"transfer-speed-download": "Όριο λήψης",
-	"transfer-speed-unlimited": "Χωρίς όριο",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Αποθηκεύστε το σύνδεσμο μαγνήτη ως αρχείο torrent",
 	"bt-create-subfolder": "Ομαδοποίηση torrent πολλών αρχείων σε υποφάκελο",
@@ -171,7 +155,6 @@ export default {
 	"bt-upload-rate-limit": "Όριο αποστολής BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Περιορίζει τις αποστολές BitTorrent επιπλέον του καθολικού ορίου αποστολής. Το 0 σημαίνει ότι δεν υπάρχει ξεχωριστό όριο.",
-	"bt-auto-download-content": "Αυτόματη λήψη περιεχομένου μαγνήτη και torrent",
 	"bt-force-encryption": "Εξαναγκασμός κρυπτογράφησης BT",
 	"keep-seeding": "Συνεχίστε να σπέρνετε μέχρι να το σταματήσετε χειροκίνητα",
 	"seed-ratio": "Αναλογία σπόρου",
@@ -180,7 +163,6 @@ export default {
 	"task-manage": "Διαχείριση εργασιών",
 	"max-concurrent-downloads": "Μέγιστες ενεργές Εργασίες",
 	"connections-per-task": "Συνδέσεις ανά εργασία",
-	"max-connection-per-server": "Μέγιστες συνδέσεις ανά Σέρβερ",
 	"auto-retry": "Αυτόματη επανάληψη αποτυχημένων εργασιών",
 	"auto-retry-strategy": "Λειτουργία διαστήματος επανάληψης",
 	"auto-retry-strategy-static": "Σταθερό",
@@ -235,7 +217,6 @@ export default {
 		"Χρήση της ώρας τροποποίησης του απομακρυσμένου αρχείου κατά την αποθήκευση",
 	"use-remote-file-time-tips":
 		"Ορισμός της ώρας τροποποίησης του αρχείου στη χρονική σήμανση που δίνει ο απομακρυσμένος διακομιστής",
-	continue: "Συνέχεια",
 	"task-completed-notify": "Ειδοποίηση μόλις τελειώσει η λήψη",
 	"clipboard-watch": "Παρακολούθηση του πρόχειρου για συνδέσμους λήψης",
 	"clipboard-watch-tips":
@@ -257,11 +238,8 @@ export default {
 	"shutdown-countdown-title": "Τερματισμός σε {{seconds}} δευτ.…",
 	"shutdown-countdown-cancel": "Ακύρωση",
 	"shutdown-failed": "Ο τερματισμός απέτυχε. Ελέγξτε τα δικαιώματα.",
-	"auto-purge-record":
-		"Καθάρισε αυτόματα τη λίστα λήψεων κατά το κλείσιμο της εφαρμογής",
 	"purge-record-on-start":
 		"Καθαρισμός των εγγραφών λήψεων κατά την εκκίνηση της εφαρμογής",
-	ui: "UI",
 	appearance: "Θέμα",
 	"theme-auto": "Αυτόματο",
 	"theme-light": "Ανοιχτό",
@@ -281,13 +259,10 @@ export default {
 	"font-size-large-short": "Μεγάλο",
 	"font-size-extra-large": "Πολύ μεγάλο",
 	"font-size-extra-large-short": "Πολύ μεγάλο",
-	"auto-hide-window": "Αυτόματη απόκρυψη του παραθύρου",
 	"run-mode": "Εκτέλεση ως",
 	"run-mode-standard": "Κανονική εφαρμογή",
 	"run-mode-tray": "Εφαρμογή περιοχής ειδοποιήσεων",
-	"run-mode-hide-tray": "Απόκρυψη εφαρμογής της περιοχής ειδοποιήσεων",
 	"tray-speedometer": "Δείξε την ταχύτητα στο μενού",
-	"show-progress-bar": "Εμφάνιση μπάρας προόδου λήψης",
 	language: "Γλώσσα",
 	"change-language": "Αλλαγή Γλώσσας",
 	"hide-app-menu": "Κρύψε το μενού της εφαρμογής (μόνο για Windows & Linux)",
@@ -407,11 +382,6 @@ export default {
 	"ftp-username": "Όνομα χρήστη FTP",
 	"ftp-password": "Κωδικός πρόσβασης FTP",
 	"sftp-private-key": "Διαδρομή ιδιωτικού κλειδιού SSH",
-	"sftp-private-key-content": "Περιεχόμενο ιδιωτικού κλειδιού SSH",
-	"sftp-private-key-tips":
-		"Διαδρομή προς το αρχείο ιδιωτικού κλειδιού PEM, π.χ. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips":
-		"Επικολλήστε εδώ το περιεχόμενο του ιδιωτικού κλειδιού PEM",
 	"sftp-key-passphrase": "Φράση πρόσβασης κλειδιού",
 	"sftp-key-passphrase-tips":
 		"Αφήστε κενό αν το κλειδί δεν έχει φράση πρόσβασης",
@@ -429,7 +399,6 @@ export default {
 	"bt-port": "Ενεργή θύρα BT",
 	"dht-port": "Ενεργή θύρα DHT",
 	"ed2k-port": "Θύρα ακρόασης ed2k",
-	security: "Ασφάλεια",
 	rpc: "RPC",
 	"rpc-host": "Διεύθυνση διακομιστή",
 	"rpc-host-local": "Μόνο αυτή η συσκευή",
@@ -481,7 +450,6 @@ export default {
 	"saved-cookies-browser": "Πρόγραμμα περιήγησης",
 	"saved-cookies-count": "Cookies",
 	"saved-cookies-imported": "Εισήχθη",
-	"saved-cookies-actions": "Ενέργειες",
 	"saved-cookies-clear": "Εκκαθάριση όλων",
 	"saved-cookies-confirm-clear":
 		"Να διαγραφούν όλα τα αποθηκευμένα διαπιστευτήρια τομέων; Οι μελλοντικές λήψεις σε αυτούς τους ιστότοπους μπορεί να αποτύχουν μέχρι να τα εισαγάγετε ξανά.",
@@ -498,7 +466,6 @@ export default {
 		"Προσαρμοσμένος κατάλογος αρχείων καταγραφής (αφήστε κενό για την προεπιλογή)",
 	"log-dir-override-tips":
 		"Τα αρχεία καταγραφής γράφονται αυτή τη στιγμή στο {{path}}. Ο ορισμός προσαρμοσμένου καταλόγου (π.χ. μέσα στις Λήψεις) τα κάνει ορατά σε οποιονδήποτε διαχειριστή αρχείων. Οι αλλαγές ισχύουν μετά την επόμενη επανεκκίνηση της εφαρμογής.",
-	"download-session-path": "Διαδρομή λήψεων για αυτή τη συνεδρία",
 	"session-reset": "Επαναφορά συνεδρίας λήψεων",
 	"session-reset-confirm":
 		"Είστε σίγουροι ότι θέλετε να επαναφέρετε τη συνεδρία λήψεων;",
@@ -514,16 +481,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella:// gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Ενσωμάτωση δαίμονα giFT",
-	"gift-enabled": "Ενεργοποίηση ανάθεσης giFT",
-	"gift-host": "Υπολογιστής giFT",
-	"gift-port": "Θύρα giFT",
-	"gift-not-detected":
-		"Ο δαίμονας giFT δεν εντοπίστηκε στον ρυθμισμένο υπολογιστή:θύρα.",
-	"browser-extensions": "Επεκτάσεις",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Παρέχεται από την κοινότητα, ",
-	"baidu-exporter-help": "Κάντε κλικ εδώ για χρήση",
 	"auto-update": "Αυτόματη ενημέρωση",
 	"auto-check-update": "Αυτόματος έλεγχος για ενημερώσεις",
 	"last-check-update-time": "Τελευταία φορά που έγινε έλεγχος για Ενημερώσεις",
@@ -550,24 +507,10 @@ export default {
 	"not-saved-confirm":
 		"Οι αλλαγμένες προτιμήσεις θα χαθούν, είστε σίγουροι ότι θα φύγετε;",
 	"saved-credentials": "Αποθηκευμένα διαπιστευτήρια",
-	"saved-credentials-description":
-		"Διαχείριση των αποθηκευμένων διαπιστευτηρίων ταυτοποίησης για λήψεις",
-	"no-saved-credentials": "Δεν υπάρχουν αποθηκευμένα διαπιστευτήρια",
-	"credential-host": "Υπολογιστής",
-	"credential-label": "Ετικέτα",
-	"credential-protocol": "Πρωτόκολλο",
-	"credential-last-used": "Τελευταία χρήση",
-	"credential-delete": "Διαγραφή διαπιστευτηρίων",
-	"credential-delete-confirm":
-		"Είστε σίγουροι ότι θέλετε να διαγράψετε αυτά τα αποθηκευμένα διαπιστευτήρια;",
 	"vault-enabled":
 		"Τα μυστικά αποθηκεύονται στο keychain του λειτουργικού συστήματος",
 	"vault-disabled":
 		"Το keychain του λειτουργικού συστήματος δεν είναι διαθέσιμο — τα μυστικά αποθηκεύονται ως απλό κείμενο",
-	"credential-encrypted-badge":
-		"Αποθηκευμένο στο keychain του λειτουργικού συστήματος",
-	"credential-vault-unavailable":
-		"Το keychain του λειτουργικού συστήματος δεν είναι προσβάσιμο· τα νέα διαπιστευτήρια θα αποθηκευτούν ως απλό κείμενο",
 	"speed-limit-enabled": "Ενεργοποίηση ορίων ταχύτητας",
 	"speed-limit-enabled-description":
 		"Εφαρμογή των παρακάτω ορίων. Όταν είναι ανενεργό, οι λήψεις τρέχουν με πλήρη ταχύτητα· οι τιμές διατηρούνται.",

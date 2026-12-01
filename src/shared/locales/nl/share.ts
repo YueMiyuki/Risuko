@@ -9,7 +9,6 @@ export default {
 	"send-title": "Bestanden verzenden",
 	"send-description":
 		"Kies de bestanden die u wilt delen. De ontvanger voert de code in of opent de link.",
-	"choose-files": "Bestanden kiezen",
 	"add-files": "Bestanden toevoegen",
 	"add-folder": "Map toevoegen",
 	"generate-code": "Code genereren",

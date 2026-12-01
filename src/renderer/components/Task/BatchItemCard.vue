@@ -19,7 +19,7 @@
             </span>
             <span
               v-if="statusChip"
-              class="ml-auto shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
+              class="ms-auto shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium"
               :class="statusChipClass"
             >
               {{ statusChip }}
@@ -77,13 +77,13 @@
                 v-if="item.mediaInfoState !== 'loading'"
                 variant="outline"
                 size="sm"
-                class="ml-auto h-6 px-2 text-[11px]"
+                class="ms-auto h-6 px-2 text-[11px]"
                 :disabled="disabled || !canFetchFormats"
                 @click.stop="fetchFormats"
               >
                 {{ item.mediaInfoState === 'ready' ? $t('task.media-format-refresh') : $t('task.media-format-fetch') }}
               </Button>
-              <span v-else class="ml-auto text-[11px] text-muted-foreground">
+              <span v-else class="ms-auto text-[11px] text-muted-foreground">
                 {{ $t('task.media-format-loading') }}
               </span>
             </div>

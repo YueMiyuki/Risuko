@@ -9,7 +9,6 @@ export interface SyncCategory {
 const MISC_CATEGORY = "misc";
 
 const DEVICE_LOCAL_KEYS = new Set<string>([
-	"cloud-sync-enabled",
 	"cloud-sync-auto",
 	"cloud-sync-categories",
 	"cloud-sync-token",
@@ -22,6 +21,7 @@ const DEVICE_LOCAL_KEYS = new Set<string>([
 	"clipboard-watch-notice-seen",
 	"rpc-allow-any-dir",
 	"rpc-host",
+	"default-client-off",
 	...SECRET_SYNC_KEYS,
 ]);
 
@@ -81,8 +81,6 @@ const namedCategories: SyncCategory[] = [
 			"no-confirm-before-delete-task",
 			"resume-all-when-app-launched",
 			"use-remote-file-time",
-			"keep-window-state",
-			"auto-hide-window",
 			"dir",
 			"auto-file-renaming",
 			"connect-timeout",
@@ -171,10 +169,6 @@ const namedCategories: SyncCategory[] = [
 		],
 	},
 	{
-		id: "protocols",
-		keys: ["protocols"],
-	},
-	{
 		id: "logs",
 		keys: ["log-dir-override", "log-level"],
 	},
@@ -223,7 +217,7 @@ const namedCategories: SyncCategory[] = [
 	},
 	{
 		id: "g2-gnutella",
-		keys: ["gift-enabled", "gift-host", "gift-port", "ed2k-server"],
+		keys: ["ed2k-server"],
 	},
 ];
 

@@ -156,21 +156,25 @@ pub async fn run_sftp_download(
     )
     .await?;
 
-    let user = parsed
-        .user
-        .clone()
-        .or_else(|| option_str(options, "sftp-user"))
-        .or_else(|| option_str(options, "ftp-user"))
-        .unwrap_or_else(|| "root".to_string());
-
-    let password = parsed
-        .password
-        .clone()
-        .or_else(|| option_str(options, "sftp-passwd"))
-        .or_else(|| option_str(options, "ftp-passwd"));
-
-    let private_key_source = option_str(options, "sftp-private-key");
-    let key_passphrase = option_str(options, "sftp-private-key-passphrase");
+    let saved = crate::engine::saved_login::for_download(options, parsed).await?;
+    let (user, password, private_key_source, key_passphrase) = match saved {
+        Some(login) => (login.user, login.password, login.private_key, None),
+        None => (
+            parsed
+                .user
+                .clone()
+                .or_else(|| option_str(options, "sftp-user"))
+                .or_else(|| option_str(options, "ftp-user"))
+                .unwrap_or_else(|| "root".to_string()),
+            parsed
+                .password
+                .clone()
+                .or_else(|| option_str(options, "sftp-passwd"))
+                .or_else(|| option_str(options, "ftp-passwd")),
+            option_str(options, "sftp-private-key"),
+            option_str(options, "sftp-private-key-passphrase"),
+        ),
+    };
 
     let throttle = Throttle::new(global_limiter, task_limiter);
     let job = SftpJob {

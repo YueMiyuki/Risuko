@@ -22,7 +22,6 @@ export default {
 	username: "Nazwa użytkownika",
 	password: "Hasło",
 	credentials: "Uwierzytelnianie",
-	advanced: "Zaawansowane",
 	allowInsecure: "Zezwalaj na certyfikaty z podpisem własnym",
 	allowInsecureHint:
 		"Pomiń weryfikację certyfikatu TLS. Włączaj tylko dla zaufanych serwerów prywatnych.",
@@ -52,7 +51,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Negocjuj jawny TLS (FTPS) na kanale sterującym.",
 	postAction: "Po wysłaniu",
-	postActionHint: "Co zrobić z plikiem lokalnym po zakończeniu wysyłania.",
 	postKeep: "Zachowaj plik lokalny",
 	postTrash: "Usuń plik lokalny",
 	postMove: "Przenieś do folderu",
@@ -61,7 +59,6 @@ export default {
 	confirmRemoveTitle: "Usunąć cel?",
 	confirmRemove:
 		"Ten cel oraz wszystkie reguły, które się do niego odwołują, zostaną usunięte. Trwające wysyłania zostaną dokończone.",
-	testing: "Testowanie…",
 	testOk: "Połączenie powiodło się",
 	testFail: "Połączenie nie powiodło się",
 	errLabelRequired: "Etykieta jest wymagana.",
@@ -91,7 +88,6 @@ export default {
 	jobStatusCancelled: "Anulowano",
 	cancel: "Anuluj",
 	save: "Zapisz",
-	close: "Zamknij",
 
 	rules: "Reguły kierowania",
 	rulesHint:
@@ -101,11 +97,7 @@ export default {
 		"Dodaj co najmniej jeden cel w chmurze, zanim utworzysz reguły.",
 	addRule: "Dodaj regułę",
 	editRule: "Edytuj regułę",
-	clear: "Wyczyść",
-	selected: "wybrano",
 	any: "Dowolny",
-	ruleMatchSection: "Dopasuj, gdy",
-	rulePreview: "Podgląd",
 	unnamedRule: "Reguła bez nazwy",
 	removed: "Usunięto „{{label}}”",
 	deleteRule: "Usuń regułę",
@@ -117,23 +109,12 @@ export default {
 	ruleTarget: "Wyślij do celu",
 	ruleTargetPlaceholder: "Wybierz cel…",
 	ruleCategories: "Kategorie",
-	ruleCategoriesHint:
-		"Dopasuj pliki, które Risuko zaklasyfikuje do tych kategorii.",
 	selectCategories: "Dowolna kategoria",
 	ruleTaskKinds: "Typy zadań",
-	ruleTaskKindsHint:
-		"Ogranicz do wybranych typów zadań. Pozostaw puste, aby dopasować dowolny.",
 	selectTaskKinds: "Dowolny typ zadania",
 	ruleExtensions: "Rozszerzenia",
-	ruleExtensionsHint:
-		"Oddzielone przecinkami lub spacjami, bez kropki na początku. Przykład: mp4 mkv iso",
 	ruleSize: "Rozmiar pliku",
 	ruleAnySize: "dowolny",
-	ruleMinSize: "Min. rozmiar (MB)",
-	ruleMaxSize: "Maks. rozmiar (MB)",
-	ruleMaxSizePlaceholder: "bez limitu",
-	ruleSizeHint:
-		"Obie granice są wliczane do zakresu. Pozostaw puste lub 0, aby pominąć.",
 	ruleConditionsHint:
 		"Wszystkie ustawione warunki muszą być spełnione. Puste wiersze pasują do wszystkiego.",
 	ruleEnabled: "Włączona",
@@ -145,8 +126,6 @@ export default {
 	errRuleSinkRequired: "Wybierz cel, do którego kierować.",
 	errRuleSizeRange:
 		"Min. rozmiar musi być mniejszy lub równy maks. rozmiarowi.",
-	credentialSyncFailed:
-		"Synchronizacja danych uwierzytelniających nie powiodła się",
 	cat_music: "Muzyka",
 	cat_video: "Wideo",
 	cat_image: "Obrazy",

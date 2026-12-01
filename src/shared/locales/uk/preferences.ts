@@ -3,16 +3,11 @@ export default {
 	advanced: "Розширені",
 	cloudSinks: "Хмарні призначення",
 	usenet: "Usenet",
-	search: "Пошук",
 	"search-placeholder": "Шукати в усіх налаштуваннях",
 	"search-all-tabs": "Усі налаштування",
 	"search-results": "Відповідних налаштувань: {{count}}",
 	"search-no-results": "Відповідних налаштувань не знайдено",
 	"search-clear": "Очистити пошук",
-	"search-go-to-tab": "Відкрити налаштування",
-	"search-more-results": "Уточніть пошук, щоб побачити більше результатів",
-	"usenet-tips":
-		"Керуйте провайдерами NNTP і типовими параметрами безпечного очищення архівів.",
 	"usenet-profiles": "Профілі провайдерів",
 	"usenet-profiles-tips":
 		"Налаштуйте пріоритет провайдера, безпеку, автентифікацію та обмеження кількості з'єднань.",
@@ -90,9 +85,6 @@ export default {
 	"usenet-cleanup-par2": "Видалити файли PAR2",
 	"usenet-cleanup-par2-tips":
 		"Видаляє файли парності, але зберігає завантажені томи архівів.",
-	"usenet-cleanup-all": "Видалити PAR2 і томи архівів",
-	"usenet-cleanup-all-tips":
-		"Видаляє файли парності та томи архівів після успішного видобування.",
 	"usenet-archive-safety": "Безпека архівів",
 	"usenet-limits-defaults":
 		"Обмеження на рівні завдання захищають сховище та ресурси під час перевірки й видобування.",
@@ -101,7 +93,7 @@ export default {
 	"usenet-limits-summary":
 		"Записів: {{entries}} · {{total}} загального розпакування · {{perEntry}} на запис",
 	"usenet-limits-secondary-summary":
-		"Коефіцієнт {{ratio}}:1 · рівнів вкладеності: {{depth}} · резерв вільного місця {{reserve}} · активних годин: {{hours}}",
+		"Коефіцієнт {{ratio}}:1 · резерв вільного місця {{reserve}} · активних годин: {{hours}}",
 	"usenet-customize-limits": "Налаштувати обмеження",
 	"usenet-hide-limits": "Сховати обмеження",
 	"usenet-limits-adjusted": "Синхронізовані обмеження було скориговано",
@@ -110,12 +102,10 @@ export default {
 	"usenet-max-entries": "Максимум записів",
 	"usenet-max-expanded": "Загальний розпакований розмір",
 	"usenet-max-entry": "Розмір окремого запису",
-	"usenet-max-depth": "Глибина вкладеності",
 	"usenet-max-ratio": "Коефіцієнт стиснення",
 	"usenet-free-space-reserve": "Резерв вільного місця",
 	"usenet-max-active-time": "Час активної обробки",
 	"usenet-unit-entries": "записів",
-	"usenet-unit-levels": "рівнів",
 	"usenet-unit-hours": "годин",
 	"usenet-limits-hard-cap":
 		"Значення не можуть перевищувати чотирикратних типових значень платформи. Перевизначення для окремих завдань підтверджуються окремо.",
@@ -132,8 +122,6 @@ export default {
 	"remove-history-directory": "Видалити каталог з історії",
 	startup: "Запуск",
 	"open-at-login": "Запускати програму разом з запуском операційної системи",
-	"keep-window-state":
-		"Під час закриття додатка, зберігати розмір і положення вікна",
 	"auto-resume-all": "Автоматично поновлювати всі невиконані завдання",
 	"default-dir": "Шлях за замовчуванням",
 	"file-category-dirs": "Шляхи за категоріями",
@@ -152,12 +140,9 @@ export default {
 	"file-category-document": "Документ",
 	"file-category-compressed": "Архіви",
 	"file-category-program": "Програма",
-	"mas-default-dir-tips":
-		"Через обмеження в App Store, рекомендовано встановити шлях за замовчуванням ~/Downloads",
 	"transfer-settings": "Передача",
 	"transfer-speed-upload": "Ліміт вивантаження",
 	"transfer-speed-download": "Ліміт завантаження",
-	"transfer-speed-unlimited": "Безлімітно",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Зберегти магнітне посилання як торрент-файл",
 	"bt-create-subfolder": "Групувати багатофайлові торренти в підтеку",
@@ -166,8 +151,6 @@ export default {
 	"bt-upload-rate-limit": "Ліміт вивантаження BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Обмежує вивантаження BitTorrent додатково до загального ліміту вивантаження. 0 означає окремого обмеження немає.",
-	"bt-auto-download-content":
-		"Автоматично завантажуйте вміст магніту та торрент",
 	"bt-force-encryption": "Обов'язкова криптографія BT",
 	"keep-seeding": "Продовжувати роздачу, поки не зупинено вручну",
 	"seed-ratio": "Співвідношення роздачі",
@@ -176,7 +159,6 @@ export default {
 	"task-manage": "Менеджер завдань",
 	"max-concurrent-downloads": "Максимум активних завдань",
 	"connections-per-task": "З'єднань на завдання",
-	"max-connection-per-server": "Максимум з'єднання на сервер",
 	"auto-retry": "Автоматично повторювати невдалі завдання",
 	"auto-retry-strategy": "Режим інтервалу повторів",
 	"auto-retry-strategy-static": "Фіксований",
@@ -228,7 +210,6 @@ export default {
 		"Використовувати час зміни віддаленого файлу під час збереження",
 	"use-remote-file-time-tips":
 		"Задати час зміни файлу за позначкою часу з віддаленого сервера",
-	continue: "Продовжити",
 	"task-completed-notify": "Повідомлення після завершення завантаження",
 	"clipboard-watch":
 		"Стежити за буфером обміну на наявність посилань для завантаження",
@@ -250,11 +231,8 @@ export default {
 	"shutdown-countdown-title": "Вимкнення через {{seconds}} с…",
 	"shutdown-countdown-cancel": "Скасувати",
 	"shutdown-failed": "Не вдалося вимкнути. Перевірте дозволи.",
-	"auto-purge-record":
-		"Автоматично чистити записи про завантаження перед закриттям додатка",
 	"purge-record-on-start":
 		"Очищати записи про завантаження під час запуску застосунку",
-	ui: "UI",
 	appearance: "Зовнішній вигляд",
 	"theme-auto": "Автоматично",
 	"theme-light": "Світлий",
@@ -274,14 +252,11 @@ export default {
 	"font-size-large-short": "Великий",
 	"font-size-extra-large": "Дуже великий",
 	"font-size-extra-large-short": "Дуже великий",
-	"auto-hide-window": "Автоприховування вікна",
 	"run-mode": "Виконати як",
 	"run-mode-standard": "Стандартне застосування",
 	"run-mode-tray": "Додаток у лотку",
-	"run-mode-hide-tray": "Приховати програму лотка",
 	"tray-speedometer":
 		"Лоток панелі меню показує швидкість у режимі реального часу",
-	"show-progress-bar": "Показати панель завантаження",
 	language: "Мова",
 	"change-language": "Змінити мову",
 	"hide-app-menu": "Сховати меню додатка (Тільки для Windows та Linux)",
@@ -396,10 +371,6 @@ export default {
 	"ftp-username": "Ім'я користувача FTP",
 	"ftp-password": "Пароль FTP",
 	"sftp-private-key": "Шлях до закритого ключа SSH",
-	"sftp-private-key-content": "Вміст закритого ключа SSH",
-	"sftp-private-key-tips":
-		"Шлях до файлу закритого ключа PEM, напр. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips": "Вставте сюди вміст закритого ключа PEM",
 	"sftp-key-passphrase": "Парольна фраза ключа",
 	"sftp-key-passphrase-tips":
 		"Залиште порожнім, якщо ключ не має парольної фрази",
@@ -417,7 +388,6 @@ export default {
 	"bt-port": "Порт прослуховування BT",
 	"dht-port": "Порт прослуховування DHT",
 	"ed2k-port": "Порт прослуховування ed2k",
-	security: "Безпека",
 	rpc: "RPC",
 	"rpc-host": "Адреса сервера",
 	"rpc-host-local": "Лише цей пристрій",
@@ -470,7 +440,6 @@ export default {
 	"saved-cookies-browser": "Браузер",
 	"saved-cookies-count": "Cookies",
 	"saved-cookies-imported": "Імпортовано",
-	"saved-cookies-actions": "Дії",
 	"saved-cookies-clear": "Очистити все",
 	"saved-cookies-confirm-clear":
 		"Видалити всі збережені облікові дані доменів? Майбутні завантаження з цих сайтів можуть не вдаватися, доки ви не імпортуєте їх знову.",
@@ -487,7 +456,6 @@ export default {
 		"Власний каталог журналів (залиште порожнім для типового)",
 	"log-dir-override-tips":
 		"Зараз журнали записуються в {{path}}. Власний каталог (наприклад, у Downloads) робить їх видимими для будь-якого файлового менеджера. Зміни набудуть чинності після наступного перезапуску застосунку.",
-	"download-session-path": "Шлях до сеансу завантаження",
 	"session-reset": "Скинути сеанс завантаження",
 	"session-reset-confirm": "Ви впевнені, що хочете скинути сеанс завантаження?",
 	"factory-reset": "Налаштування за замовчуванням",
@@ -502,15 +470,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Інтеграція з демоном giFT",
-	"gift-enabled": "Увімкнути делегування giFT",
-	"gift-host": "Хост giFT",
-	"gift-port": "Порт giFT",
-	"gift-not-detected": "Демон giFT не виявлено на налаштованому хості:порту.",
-	"browser-extensions": "Розширення",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Надається спільнотою, ",
-	"baidu-exporter-help": "Натисніть тут для використання",
 	"auto-update": "Автоматичне оновлення",
 	"auto-check-update": "Автоматично перевіряти оновлення",
 	"last-check-update-time": "Остання перевірка оновлень",
@@ -537,22 +496,9 @@ export default {
 	"not-saved-confirm":
 		"Змінені параметри буде втрачено. Ви впевнені, що залишите?",
 	"saved-credentials": "Збережені облікові дані",
-	"saved-credentials-description":
-		"Керуйте збереженими обліковими даними автентифікації для завантажень",
-	"no-saved-credentials": "Збережених облікових даних немає",
-	"credential-host": "Хост",
-	"credential-label": "Назва",
-	"credential-protocol": "Протокол",
-	"credential-last-used": "Востаннє використано",
-	"credential-delete": "Видалити облікові дані",
-	"credential-delete-confirm":
-		"Ви впевнені, що хочете видалити ці збережені облікові дані?",
 	"vault-enabled": "Секрети зберігаються в сховищі ключів ОС",
 	"vault-disabled":
 		"Сховище ключів ОС недоступне — секрети зберігаються у відкритому вигляді",
-	"credential-encrypted-badge": "Зберігається в сховищі ключів ОС",
-	"credential-vault-unavailable":
-		"Сховище ключів ОС недоступне; нові облікові дані буде збережено у відкритому вигляді",
 	"speed-limit-enabled": "Увімкнути обмеження швидкості",
 	"speed-limit-enabled-description":
 		"Застосувати наведені нижче обмеження. Якщо вимкнено, завантаження працюють на повній швидкості; значення зберігаються.",

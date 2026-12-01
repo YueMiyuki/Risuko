@@ -168,6 +168,7 @@ export function packageReleaseAssets(options = {}) {
 		appAsset: "",
 		updaterSignature: "",
 		plainAppImageAsset: "",
+		dmgAsset: "",
 		portableAsset: "",
 		extraAssets,
 		linuxPackages: [],
@@ -191,7 +192,8 @@ export function packageReleaseAssets(options = {}) {
 			);
 			const dmgName = canonicalAssetName(version, os, arch, "dmg");
 			copyAsset(dmg, outputDir, dmgName);
-			extraAssets.push(dmgName);
+			result.dmgAsset = dmgName;
+			extraAssets.push(dmgName, `${dmgName}.sha256`);
 		} else {
 			const appBundle = assertDirectory(
 				join(bundleDir, "macos", "Risuko.app"),
@@ -285,6 +287,7 @@ export function writeGithubEnvironment(result, envFile = process.env.GITHUB_ENV)
 		APP_PLATFORM_LABEL: `${result.os}-${result.arch}`,
 		UPDATER_SIG_FILE: result.updaterSignature,
 		PLAIN_APPIMAGE_ASSET: result.plainAppImageAsset,
+		DMG_ASSET: result.dmgAsset,
 		PORTABLE_ASSET: result.portableAsset,
 		EXTRA_APP_ASSETS: result.extraAssets.join("\n"),
 		LINUX_PACKAGE_ASSETS: result.linuxPackages.join("\n"),

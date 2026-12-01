@@ -152,7 +152,6 @@ test("every supported scheme is named by detectUriProtocol", () => {
 		["gnutella://host", "Gnutella"],
 		["gnet://host", "Gnutella"],
 		["g2://host", "Gnutella2 (G2)"],
-		["gift://host", "giFT"],
 		["thunder://abc", "Thunder"],
 		["flashget://abc", "Thunder"],
 		["qqdl://abc", "Thunder"],

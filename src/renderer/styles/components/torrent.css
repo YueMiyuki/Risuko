@@ -1,42 +1,4 @@
 @layer components {
-	.upload-torrent {
-		width: 100%;
-	}
-	.upload-torrent-drop {
-		width: 100%;
-		border: 1px dashed var(--border);
-		border-radius: calc(var(--radius) - 2px);
-		padding: 24px;
-		text-align: center;
-		cursor: pointer;
-		transition: border-color 0.2s;
-	}
-	.upload-torrent-drop:hover {
-		border-color: var(--primary);
-	}
-	.upload-torrent-drop.is-dragover {
-		border-color: var(--primary);
-		background-color: color-mix(in srgb, var(--primary) 6%, transparent);
-	}
-	.upload-torrent-drop.is-busy {
-		cursor: progress;
-		opacity: 0.72;
-	}
-	.upload-torrent-drop .upload-inbox-icon {
-		display: inline-block;
-		margin-bottom: 12px;
-		color: var(--muted-foreground);
-	}
-	.upload-torrent-drop .upload-text {
-		font-size: 14px;
-		color: var(--text-2);
-	}
-	.upload-torrent-drop .torrent-name {
-		margin-top: 4px;
-		font-size: 13px;
-		color: var(--text-3);
-		line-height: 16px;
-	}
 	.selective-torrent .torrent-name {
 		flex: 1;
 		min-width: 0;
@@ -52,18 +14,6 @@
 		padding-inline: 2px;
 		font-size: 12px;
 		line-height: 16px;
-	}
-	.selective-torrent .torrent-actions {
-		cursor: pointer;
-		display: inline-block;
-		vertical-align: middle;
-		height: 14px;
-		padding: 1px;
-		flex-shrink: 0;
-	}
-	.selective-torrent .torrent-actions.is-disabled {
-		cursor: not-allowed;
-		opacity: 0.45;
 	}
 	.selective-torrent .torrent-preview-notice {
 		border: 1px dashed var(--border);
@@ -112,7 +62,7 @@
 	}
 	.selective-torrent .torrent-preview-explorer-head span:nth-child(3) {
 		grid-column: 5;
-		text-align: right;
+		text-align: end;
 	}
 	.selective-torrent .torrent-preview-explorer-body {
 		max-height: 220px;
@@ -220,23 +170,15 @@
 		cursor: progress;
 	}
 	.selective-torrent .torrent-preview-loading-tag {
-		margin-left: 6px;
+		margin-inline-start: 6px;
 		font-size: 11px;
 		color: var(--muted-foreground);
 		flex-shrink: 0;
 	}
 	.selective-torrent .torrent-preview-size {
-		text-align: right;
+		text-align: end;
 		color: var(--muted-foreground);
 		font-variant-numeric: tabular-nums;
-	}
-	.selective-torrent .torrent-preview-paged-actions {
-		display: flex;
-		justify-content: flex-end;
-		margin-top: 10px;
-	}
-	.dark .upload-torrent-drop .upload-text {
-		color: var(--muted-foreground);
 	}
 	.dark .selective-torrent .torrent-info {
 		color: var(--foreground);

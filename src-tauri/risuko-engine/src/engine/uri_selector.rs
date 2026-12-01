@@ -96,9 +96,9 @@ pub fn pick(
             .and_then(|u| u.host_str().map(str::to_string))
     };
 
-    let candidates: Vec<usize> = (0..uris.len())
+    (0..uris.len())
         .filter(|i| !failed_in_this_attempt.contains(i))
-        .filter(|i| {
+        .find(|i| {
             if strategy == Strategy::Inorder {
                 return true;
             }
@@ -107,49 +107,6 @@ pub fn pick(
                 None => true,
             }
         })
-        .collect();
-
-    if candidates.is_empty() {
-        return None;
-    }
-
-    match strategy {
-        Strategy::Inorder | Strategy::Feedback => Some(candidates[0]),
-        Strategy::Adaptive => {
-            let known: Vec<f64> = candidates
-                .iter()
-                .filter_map(|&i| host_of(&uris[i]).and_then(|h| stats.get(&h).map(|s| s.ema_bps)))
-                .collect();
-            let baseline = if known.is_empty() {
-                f64::EPSILON
-            } else {
-                let min_known = known
-                    .iter()
-                    .copied()
-                    .fold(f64::INFINITY, f64::min)
-                    .max(f64::EPSILON);
-                min_known * 0.5
-            };
-            let weights: Vec<f64> = candidates
-                .iter()
-                .map(|&i| {
-                    host_of(&uris[i])
-                        .and_then(|h| stats.get(&h).map(|s| s.ema_bps))
-                        .unwrap_or(baseline)
-                })
-                .collect();
-            let total: f64 = weights.iter().sum();
-            if total <= 0.0 {
-                return Some(candidates[0]);
-            }
-            let (best_pos, _) = weights
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .unwrap();
-            Some(candidates[best_pos])
-        }
-    }
 }
 
 pub fn strategy_from_options(options: &Map<String, Value>) -> Strategy {
@@ -219,6 +176,18 @@ mod tests {
         let stats = ServerStats::default();
         assert_eq!(pick(Strategy::Inorder, &uris, &stats, &[0]), Some(1));
         assert_eq!(pick(Strategy::Inorder, &uris, &stats, &[0, 1]), None);
+    }
+
+    #[test]
+    fn adaptive_starts_with_the_first_mirror() {
+        let uris = vec![
+            "http://a.test/x".into(),
+            "http://b.test/x".into(),
+            "http://c.test/x".into(),
+        ];
+        let stats = ServerStats::default();
+        assert_eq!(pick(Strategy::Adaptive, &uris, &stats, &[]), Some(0));
+        assert_eq!(pick(Strategy::Adaptive, &uris, &stats, &[0]), Some(1));
     }
 
     #[test]

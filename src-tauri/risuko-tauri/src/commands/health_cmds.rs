@@ -1055,7 +1055,7 @@ fn check_disk(
     let mut out = Vec::new();
 
     let dir = options.dir();
-    let dir_check = probe_dir("download-dir", &dir, true);
+    let dir_check = probe_dir("download-dir", &dir);
     out.push(dir_check);
 
     let alloc = options.get_str("file-allocation").unwrap_or("falloc");
@@ -1064,28 +1064,52 @@ fn check_disk(
         format!("File allocation: {}", alloc),
     ));
 
-    if let Some(arr) = user_cfg
-        .get("recent-saved-paths")
-        .and_then(|v| v.as_array())
-    {
-        for (i, v) in arr.iter().enumerate() {
-            let Some(path) = v.as_str() else { continue };
-            if path == dir.as_str() {
-                continue;
-            }
-            let id = format!("recent-dir-{}", i);
-            let mut probed = probe_dir(&id, path, false);
-            if probed.status == HealthStatus::Fail {
-                probed.status = HealthStatus::Warn;
-            }
-            out.push(probed);
+    for (i, path) in remembered_dirs(user_cfg).iter().enumerate() {
+        if path == dir.as_str() {
+            continue;
+        }
+        if let Some(problem) = unusable_dir_reason(Path::new(path)) {
+            out.push(HealthCheck::warn(
+                &format!("recent-dir-{i}"),
+                format!("A recent or favourite download folder {problem}: {path}"),
+                Some(HealthFix::open_pref("basic")),
+            ));
         }
     }
 
     out
 }
 
-fn probe_dir(id: &str, path: &str, write_test: bool) -> HealthCheck {
+fn unusable_dir_reason(path: &Path) -> Option<&'static str> {
+    if !path.exists() {
+        Some("no longer exists")
+    } else if !path.is_dir() {
+        Some("is not a folder")
+    } else if path
+        .metadata()
+        .map(|meta| meta.permissions().readonly())
+        .unwrap_or(true)
+    {
+        Some("is not writable")
+    } else {
+        None
+    }
+}
+
+fn remembered_dirs(user_cfg: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    for key in ["favorite-directories", "history-directories"] {
+        let listed = user_cfg.get(key).and_then(Value::as_array);
+        for path in listed.into_iter().flatten().filter_map(Value::as_str) {
+            if !path.is_empty() && !dirs.iter().any(|seen| seen == path) {
+                dirs.push(path.to_string());
+            }
+        }
+    }
+    dirs
+}
+
+fn probe_dir(id: &str, path: &str) -> HealthCheck {
     if path.is_empty() {
         return HealthCheck::fail(
             id,
@@ -1109,18 +1133,12 @@ fn probe_dir(id: &str, path: &str, write_test: bool) -> HealthCheck {
         );
     }
 
-    let writable = if write_test {
-        tempfile::NamedTempFile::new_in(p)
-            .and_then(|mut probe| {
-                probe.write_all(b"probe")?;
-                probe.flush()
-            })
-            .is_ok()
-    } else {
-        p.metadata()
-            .map(|meta| !meta.permissions().readonly())
-            .unwrap_or(false)
-    };
+    let writable = tempfile::NamedTempFile::new_in(p)
+        .and_then(|mut probe| {
+            probe.write_all(b"probe")?;
+            probe.flush()
+        })
+        .is_ok();
     if !writable {
         return HealthCheck::fail(
             id,
@@ -2083,11 +2101,49 @@ mod tests {
     }
 
     #[test]
-    fn probe_dir_without_write_test_leaves_no_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let check = probe_dir("recent", dir.path().to_str().unwrap(), false);
-        assert_ne!(check.status, HealthStatus::Fail);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    fn a_missing_recent_or_favourite_folder_is_a_warning_and_healthy_ones_stay_quiet() {
+        let download = tempfile::tempdir().unwrap();
+        let healthy = tempfile::tempdir().unwrap();
+        let gone = download.path().join("gone");
+        let lost = download.path().join("lost");
+        let mut system = Map::new();
+        system.insert("dir".into(), json!(download.path().to_str().unwrap()));
+        let options = EngineOptions::from_config(&system, &Map::new());
+        let mut user = Map::new();
+        user.insert(
+            "history-directories".into(),
+            json!([
+                download.path().to_str().unwrap(),
+                healthy.path().to_str().unwrap(),
+                gone.to_str().unwrap(),
+                ""
+            ]),
+        );
+        user.insert(
+            "favorite-directories".into(),
+            json!([lost.to_str().unwrap(), gone.to_str().unwrap()]),
+        );
+        user.insert("recent-saved-paths".into(), json!(["/nowhere/at/all"]));
+
+        let checks = check_disk(&options, &user);
+        let flagged: Vec<&HealthCheck> = checks
+            .iter()
+            .filter(|check| check.id.starts_with("recent-dir-"))
+            .collect();
+        let messages: Vec<&str> = flagged.iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(flagged.len(), 2, "{messages:?}");
+        assert!(flagged
+            .iter()
+            .all(|check| check.status == HealthStatus::Warn));
+        assert!(messages[0].contains("no longer exists") && messages[0].ends_with("lost"));
+        assert!(messages[1].ends_with("gone"));
+        assert_eq!(checks[0].id, "download-dir");
+        assert_eq!(std::fs::read_dir(healthy.path()).unwrap().count(), 0);
+
+        let file = download.path().join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(unusable_dir_reason(&file), Some("is not a folder"));
+        assert_eq!(unusable_dir_reason(healthy.path()), None);
     }
 
     #[test]

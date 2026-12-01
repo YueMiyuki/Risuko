@@ -34,8 +34,6 @@ export default {
 		error: "Lỗi",
 		unknown: "Không rõ",
 	},
-	"engine-not-running": "Bộ máy không chạy",
-	overall: "Tổng thể",
 	statuses: {
 		ok: "Bình thường",
 		warn: "Cảnh báo",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "Khởi động lại bộ máy",
 		"open-log-dir": "Mở thư mục nhật ký",
 	},
-	summary: "{{ok}} bình thường, {{warn}} cảnh báo, {{fail}} thất bại",
 };

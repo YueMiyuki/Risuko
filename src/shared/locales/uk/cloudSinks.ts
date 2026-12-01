@@ -22,7 +22,6 @@ export default {
 	username: "Ім'я користувача",
 	password: "Пароль",
 	credentials: "Автентифікація",
-	advanced: "Додатково",
 	allowInsecure: "Дозволити самопідписані сертифікати",
 	allowInsecureHint:
 		"Пропускати перевірку сертифіката TLS. Вмикайте лише для довірених приватних серверів.",
@@ -52,7 +51,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Узгоджувати явний TLS (FTPS) на керувальному каналі.",
 	postAction: "Після вивантаження",
-	postActionHint: "Що робити з локальним файлом після завершення вивантаження.",
 	postKeep: "Залишити локальний файл",
 	postTrash: "Видалити локальний файл",
 	postMove: "Перемістити до теки",
@@ -61,7 +59,6 @@ export default {
 	confirmRemoveTitle: "Видалити призначення?",
 	confirmRemove:
 		"Це призначення та всі правила, що на нього посилаються, буде видалено. Активні вивантаження буде доведено до завершення.",
-	testing: "Перевірка…",
 	testOk: "З'єднання встановлено",
 	testFail: "Не вдалося встановити з'єднання",
 	errLabelRequired: "Потрібно вказати назву.",
@@ -91,7 +88,6 @@ export default {
 	jobStatusCancelled: "Скасовано",
 	cancel: "Скасувати",
 	save: "Зберегти",
-	close: "Закрити",
 
 	rules: "Правила маршрутизації",
 	rulesHint:
@@ -102,11 +98,7 @@ export default {
 		"Перш ніж створювати правила, додайте принаймні одне хмарне призначення.",
 	addRule: "Додати правило",
 	editRule: "Змінити правило",
-	clear: "Очистити",
-	selected: "вибрано",
 	any: "Будь-яке",
-	ruleMatchSection: "Підходить, коли",
-	rulePreview: "Перегляд",
 	unnamedRule: "Правило без назви",
 	removed: "Видалено «{{label}}»",
 	deleteRule: "Видалити правило",
@@ -118,21 +110,12 @@ export default {
 	ruleTarget: "Надіслати до призначення",
 	ruleTargetPlaceholder: "Виберіть призначення…",
 	ruleCategories: "Категорії",
-	ruleCategoriesHint: "Підходять файли, які Risuko відносить до цих категорій.",
 	selectCategories: "Будь-яка категорія",
 	ruleTaskKinds: "Типи завдань",
-	ruleTaskKindsHint:
-		"Обмежити окремими типами завдань. Залиште порожнім для збігу з будь-яким.",
 	selectTaskKinds: "Будь-який тип завдання",
 	ruleExtensions: "Розширення",
-	ruleExtensionsHint:
-		"Через кому або пробіл, без початкової крапки. Приклад: mp4 mkv iso",
 	ruleSize: "Розмір файлу",
 	ruleAnySize: "будь-який",
-	ruleMinSize: "Мін. розмір (МБ)",
-	ruleMaxSize: "Макс. розмір (МБ)",
-	ruleMaxSizePlaceholder: "без обмеження",
-	ruleSizeHint: "Обидві межі включно. Залиште порожнім або 0, щоб пропустити.",
 	ruleConditionsHint:
 		"Усі задані умови мають збігатися. Порожні рядки збігаються з будь-чим.",
 	ruleEnabled: "Увімкнено",
@@ -143,7 +126,6 @@ export default {
 	confirmRemoveRule: "Це правило буде видалено. Призначення залишаться.",
 	errRuleSinkRequired: "Виберіть призначення для маршрутизації.",
 	errRuleSizeRange: "Мінімальний розмір має бути не більшим за максимальний.",
-	credentialSyncFailed: "Не вдалося синхронізувати облікові дані",
 	cat_music: "Музика",
 	cat_video: "Відео",
 	cat_image: "Зображення",

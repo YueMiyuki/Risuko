@@ -8,7 +8,6 @@ export default {
 	receive: "接收",
 	"send-title": "发送文件",
 	"send-description": "选择要分享的文件，接收方输入设备码或打开链接即可接收。",
-	"choose-files": "选择文件",
 	"add-files": "添加文件",
 	"add-folder": "添加文件夹",
 	"generate-code": "生成分享码",

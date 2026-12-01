@@ -8,7 +8,6 @@ export default {
 	receive: "接收",
 	"send-title": "傳送檔案",
 	"send-description": "選擇要分享的檔案，接收方輸入裝置碼或開啟連結即可接收。",
-	"choose-files": "選擇檔案",
 	"add-files": "新增檔案",
 	"add-folder": "新增資料夾",
 	"generate-code": "產生分享碼",

@@ -83,11 +83,8 @@ pub async fn save_preference(
         let previous_p2p = p2p_profile_value(mgr.get_system_config(), mgr.get_user_config());
 
         if let Some(system) = config.get("system").and_then(|v| v.as_object()) {
-            let mut system = system.clone();
-            system.remove("enable-upnp");
-            mgr.set_system_config_map(&system)?;
+            mgr.set_system_config_map(system)?;
         }
-        mgr.remove_system_config_key("enable-upnp")?;
 
         if !user.is_empty() {
             mgr.set_user_config_map(&user)?;

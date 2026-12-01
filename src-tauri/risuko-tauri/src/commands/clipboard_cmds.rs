@@ -16,7 +16,6 @@ pub fn is_download_candidate(uri: &str, exts: &[String]) -> bool {
         || engine::adc::is_adc_uri(uri)
         || engine::gnutella::is_gnutella_uri(uri)
         || engine::g2::is_g2_uri(uri)
-        || engine::gift::is_gift_uri(uri)
         || engine::m3u8::is_m3u8_uri(uri)
         || lower.starts_with("thunder://")
     {

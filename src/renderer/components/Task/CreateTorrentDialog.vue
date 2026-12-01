@@ -213,7 +213,7 @@
         {{ $t('task.create-torrent-add-task-waiting') }}
       </p>
       <DialogFooter class="flex shrink-0 items-center justify-end gap-2 border-t border-border/60 px-4 py-3">
-        <div v-if="busy" class="mr-auto flex min-w-0 flex-1 flex-col gap-1" aria-live="polite">
+        <div v-if="busy" class="me-auto flex min-w-0 flex-1 flex-col gap-1" aria-live="polite">
           <Progress :model-value="percent" class="h-1.5" />
           <p class="truncate text-[11px] text-muted-foreground">
             {{ $t('task.create-torrent-hashing', { percent, done: formatBytes(progress.hashed), total: formatBytes(progress.total) }) }}

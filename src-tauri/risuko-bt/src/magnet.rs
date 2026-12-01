@@ -131,14 +131,7 @@ pub async fn resolve_with_conn_budget(
     let deadline = Instant::now() + budget;
     let started = Instant::now();
 
-    #[derive(Clone, Copy)]
-    enum PeerSource {
-        Tracker,
-        Dht,
-        Manual,
-    }
-
-    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<(SocketAddr, PeerSource)>();
+    let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<SocketAddr>();
     let tracker_peers: Arc<Mutex<HashSet<SocketAddr>>> = Arc::new(Mutex::new(HashSet::new()));
     let tracker_ids: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
 
@@ -178,7 +171,7 @@ pub async fn resolve_with_conn_budget(
                                 tracker_peers.lock().insert(p);
                             }
                         }
-                        let _ = tx.send((p, PeerSource::Tracker));
+                        let _ = tx.send(p);
                     }
                 }
                 Err(e) => tracing::debug!(
@@ -196,7 +189,7 @@ pub async fn resolve_with_conn_budget(
             let mut dht_rx = dht.get_peers_stream(info_hash, dht_budget, None);
             Some(tokio::spawn(async move {
                 while let Some(p) = dht_rx.recv().await {
-                    if tx.send((p, PeerSource::Dht)).is_err() {
+                    if tx.send(p).is_err() {
                         break;
                     }
                 }
@@ -208,7 +201,7 @@ pub async fn resolve_with_conn_budget(
         }
     };
     for p in extra_peers {
-        let _ = peer_tx.send((*p, PeerSource::Manual));
+        let _ = peer_tx.send(*p);
     }
     if !magnet.peers.is_empty() {
         let tx = peer_tx.clone();
@@ -225,7 +218,7 @@ pub async fn resolve_with_conn_budget(
                 if addr.ip().to_canonical().is_loopback() {
                     continue;
                 }
-                if tx.send((addr, PeerSource::Manual)).is_err() {
+                if tx.send(addr).is_err() {
                     break;
                 }
             }
@@ -245,7 +238,7 @@ pub async fn resolve_with_conn_budget(
     let (dial_tx, mut dial_rx) = mpsc::unbounded_channel::<SocketAddr>();
     let fan_discovered = discovered.clone();
     let fan_in = tokio::spawn(async move {
-        while let Some((addr, _source)) = peer_rx.recv().await {
+        while let Some(addr) = peer_rx.recv().await {
             if !is_dialable_peer_addr(addr) {
                 continue;
             }
@@ -348,12 +341,7 @@ pub async fn resolve_with_conn_budget(
     };
 
     let overall = deadline.saturating_duration_since(Instant::now());
-    let winner = tokio::select! {
-        biased;
-        got = result_rx => got.ok(),
-        _ = driver => None,
-        _ = tokio::time::sleep(overall) => None,
-    };
+    let winner = first_result(&result_tx, result_rx, driver, overall).await;
 
     tracker_set.abort_all();
     while tracker_set.join_next().await.is_some() {}
@@ -403,6 +391,28 @@ pub async fn resolve_with_conn_budget(
             } else {
                 Err("failed to fetch metadata from any peer".into())
             }
+        }
+    }
+}
+
+async fn first_result<T>(
+    result_tx: &Mutex<Option<oneshot::Sender<T>>>,
+    mut result_rx: oneshot::Receiver<T>,
+    driver: impl std::future::Future<Output = ()>,
+    budget: Duration,
+) -> Option<T> {
+    let received = tokio::select! {
+        biased;
+        got = &mut result_rx => Some(got.ok()),
+        _ = driver => None,
+        _ = tokio::time::sleep(budget) => None,
+    };
+    match received {
+        Some(result) => result,
+        // a fetch can send while the driver is polled, after this select last polled result_rx
+        None => {
+            drop(result_tx.lock().take());
+            result_rx.await.ok()
         }
     }
 }
@@ -1722,6 +1732,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn result_sent_while_the_driver_is_polled_is_not_lost() {
+        let (tx, rx) = oneshot::channel::<u8>();
+        let tx = Mutex::new(Some(tx));
+        let driver = async {
+            if let Some(tx) = tx.lock().take() {
+                let _ = tx.send(7);
+            }
+        };
+        let got = first_result(&tx, rx, driver, Duration::from_secs(5)).await;
+        assert_eq!(got, Some(7));
+
+        let (tx, rx) = oneshot::channel::<u8>();
+        let tx = Mutex::new(Some(tx));
+        let got = first_result(&tx, rx, async {}, Duration::from_secs(5)).await;
+        assert_eq!(got, None);
+    }
 
     #[test]
     fn metadata_announce_uses_supplied_listen_port() {

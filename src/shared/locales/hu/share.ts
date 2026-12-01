@@ -9,7 +9,6 @@ export default {
 	"send-title": "Fájlok küldése",
 	"send-description":
 		"Válassza ki a megosztandó fájlokat. A címzett megadja a kódot, vagy megnyitja a linket.",
-	"choose-files": "Fájlok kiválasztása",
 	"add-files": "Fájlok hozzáadása",
 	"add-folder": "Mappa hozzáadása",
 	"generate-code": "Kód generálása",

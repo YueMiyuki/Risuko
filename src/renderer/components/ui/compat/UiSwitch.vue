@@ -6,14 +6,10 @@ const props = withDefaults(
 	defineProps<{
 		modelValue?: boolean;
 		disabled?: boolean;
-		activeText?: string;
-		inactiveText?: string;
 	}>(),
 	{
 		modelValue: false,
 		disabled: false,
-		activeText: "",
-		inactiveText: "",
 	},
 );
 
@@ -42,8 +38,5 @@ const checked = computed({
         }
       "
     />
-    <span v-if="activeText || inactiveText" class="ui-switch__text">
-      {{ modelValue ? activeText : inactiveText }}
-    </span>
   </label>
 </template>

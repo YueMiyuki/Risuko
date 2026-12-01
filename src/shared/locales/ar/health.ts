@@ -34,8 +34,6 @@ export default {
 		error: "خطأ",
 		unknown: "غير معروف",
 	},
-	"engine-not-running": "المحرك غير قيد التشغيل",
-	overall: "الإجمالي",
 	statuses: {
 		ok: "سليم",
 		warn: "تحذير",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "إعادة تشغيل المحرك",
 		"open-log-dir": "فتح مجلد السجلات",
 	},
-	summary: "{{ok}} سليم، {{warn}} تحذير، {{fail}} فشل",
 };

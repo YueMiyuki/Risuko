@@ -18,7 +18,7 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  DEV_BRANCH: next-dev
+  DEV_BRANCH: dev
 
 concurrency:
   group: prepare-release-${{ github.repository }}

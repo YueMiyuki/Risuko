@@ -35,8 +35,6 @@ export default {
 		error: "Σφάλμα",
 		unknown: "Άγνωστο",
 	},
-	"engine-not-running": "Η μηχανή δεν εκτελείται",
-	overall: "Συνολικό",
 	statuses: {
 		ok: "Υγιές",
 		warn: "Προειδοποίηση",
@@ -58,5 +56,4 @@ export default {
 		"restart-engine": "Επανεκκίνηση μηχανής",
 		"open-log-dir": "Άνοιγμα φακέλου καταγραφής",
 	},
-	summary: "{{ok}} υγιείς, {{warn}} προειδοποιήσεις, {{fail}} αποτυχίες",
 };

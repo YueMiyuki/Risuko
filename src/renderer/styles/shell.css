@@ -98,6 +98,6 @@
 		padding-top: 8px;
 	}
 	.app-content:has(.window-controls) .panel-header {
-		padding-right: 128px;
+		padding-inline-end: 128px;
 	}
 }

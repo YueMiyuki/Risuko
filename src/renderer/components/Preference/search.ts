@@ -34,7 +34,6 @@ interface PreferenceSearchDefinition {
 interface PreferenceSearchEnvironment {
 	android?: boolean;
 	macOS?: boolean;
-	renderer?: boolean;
 }
 
 type TranslationBundle = Record<string, unknown>;
@@ -118,9 +117,6 @@ const TARGETS: Record<string, string> = {
 	"preferences.protocols-adc": "preferences.download-protocol",
 	"preferences.protocols-gnutella": "preferences.download-protocol",
 	"preferences.protocols-g2": "preferences.download-protocol",
-	"preferences.gift-integration": "preferences.gift-enabled",
-	"preferences.gift-host": "preferences.gift-enabled",
-	"preferences.gift-port": "preferences.gift-enabled",
 	"preferences.mock-user-agent": "preferences.user-agent",
 	"preferences.saved-cookies": "preferences.cookies",
 	"preferences.no-netrc": "preferences.netrc",
@@ -130,13 +126,11 @@ const TARGETS: Record<string, string> = {
 	"preferences.usenet-cleanup-action": "preferences.usenet-cleanup",
 	"preferences.usenet-cleanup-keep": "preferences.usenet-cleanup-action",
 	"preferences.usenet-cleanup-par2": "preferences.usenet-cleanup-action",
-	"preferences.usenet-cleanup-all": "preferences.usenet-cleanup-action",
 	"preferences.usenet-desktop-limits": "preferences.usenet-archive-safety",
 	"preferences.usenet-android-limits": "preferences.usenet-archive-safety",
 	"preferences.usenet-max-entries": "preferences.usenet-archive-safety",
 	"preferences.usenet-max-expanded": "preferences.usenet-archive-safety",
 	"preferences.usenet-max-entry": "preferences.usenet-archive-safety",
-	"preferences.usenet-max-depth": "preferences.usenet-archive-safety",
 	"preferences.usenet-max-ratio": "preferences.usenet-archive-safety",
 	"preferences.usenet-free-space-reserve": "preferences.usenet-archive-safety",
 	"preferences.usenet-max-active-time": "preferences.usenet-archive-safety",
@@ -176,7 +170,6 @@ const BASIC_KEYS = [
 	"preferences.run-mode-standard",
 	"preferences.run-mode-tray",
 	"preferences.open-at-login",
-	"preferences.keep-window-state",
 	"preferences.auto-resume-all",
 	"preferences.purge-record-on-start",
 	"preferences.default-dir",
@@ -245,7 +238,6 @@ const APPEARANCE_KEYS = [
 	"preferences.appearance-window",
 	"preferences.sidebar-collapsed",
 	"preferences.hide-app-menu",
-	"preferences.auto-hide-window",
 	"preferences.tray-speedometer",
 ];
 
@@ -315,10 +307,6 @@ const ADVANCED_KEYS = [
 	"preferences.ed2k-enable-kad",
 	"preferences.ed2k-kad-port",
 	"preferences.ed2k-enable-upload",
-	"preferences.gift-integration",
-	"preferences.gift-enabled",
-	"preferences.gift-host",
-	"preferences.gift-port",
 	"preferences.ftp-sftp-settings",
 	"preferences.ftp-username",
 	"preferences.ftp-password",
@@ -371,14 +359,12 @@ const USENET_KEYS = [
 	"preferences.usenet-cleanup-action",
 	"preferences.usenet-cleanup-keep",
 	"preferences.usenet-cleanup-par2",
-	"preferences.usenet-cleanup-all",
 	"preferences.usenet-archive-safety",
 	"preferences.usenet-desktop-limits",
 	"preferences.usenet-android-limits",
 	"preferences.usenet-max-entries",
 	"preferences.usenet-max-expanded",
 	"preferences.usenet-max-entry",
-	"preferences.usenet-max-depth",
 	"preferences.usenet-max-ratio",
 	"preferences.usenet-free-space-reserve",
 	"preferences.usenet-max-active-time",
@@ -437,7 +423,6 @@ const SYNC_KEYS = [
 	"sync.category-system",
 	"sync.category-engine",
 	"sync.category-dns",
-	"sync.category-protocols",
 	"sync.category-logs",
 	"sync.category-credentials",
 	"sync.category-bittorrent",
@@ -480,7 +465,6 @@ const SEARCH_DEFINITIONS = [
 		definition.key === "preferences.appearance-window" ||
 		definition.key === "preferences.sidebar-collapsed" ||
 		definition.key === "preferences.hide-app-menu" ||
-		definition.key === "preferences.auto-hide-window" ||
 		definition.key === "preferences.auto-update" ||
 		definition.key === "preferences.auto-check-update" ||
 		definition.key === "preferences.usenet-desktop-limits"
@@ -530,7 +514,7 @@ function isAvailable(
 		case "android":
 			return !!environment.android;
 		case "desktop":
-			return !environment.android && environment.renderer !== false;
+			return !environment.android;
 		case "macos":
 			return !!environment.macOS;
 		default:

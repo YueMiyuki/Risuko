@@ -21,7 +21,6 @@ export default {
 	username: "Username",
 	password: "Password",
 	credentials: "Authentication",
-	advanced: "Advanced",
 	allowInsecure: "Allow self-signed certificates",
 	allowInsecureHint:
 		"Skip TLS certificate validation. Only enable for trusted private servers.",
@@ -43,6 +42,11 @@ export default {
 	port: "Port",
 	privateKey: "Private key (PEM)",
 	privateKeyHint: "Optional. Used when password is empty.",
+	savedLogin: "Saved login",
+	savedLoginNone: "Type a new one",
+	savedLoginHint:
+		"The server, user name and password or key are taken from that sink.",
+	fromSavedLogin: "From the saved login",
 	sftpBasePath: "Base path",
 	sftpBasePathPlaceholder: "/home/user/uploads",
 	ftpBasePathHint:
@@ -51,7 +55,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Negotiate explicit TLS (FTPS) on the control channel.",
 	postAction: "After Upload",
-	postActionHint: "What to do with the local file once the upload completes.",
 	postKeep: "Keep local file",
 	postTrash: "Delete local file",
 	postMove: "Move to folder",
@@ -60,7 +63,6 @@ export default {
 	confirmRemoveTitle: "Remove sink?",
 	confirmRemove:
 		"This sink and any rules that reference it will be removed. Active uploads continue to completion.",
-	testing: "Testing…",
 	testOk: "Connection succeeded",
 	testFail: "Connection failed",
 	errLabelRequired: "Label is required.",
@@ -89,7 +91,6 @@ export default {
 	jobStatusCancelled: "Cancelled",
 	cancel: "Cancel",
 	save: "Save",
-	close: "Close",
 
 	rules: "Routing Rules",
 	rulesHint:
@@ -98,11 +99,7 @@ export default {
 	rulesNeedSink: "Add at least one cloud sink before creating rules.",
 	addRule: "Add Rule",
 	editRule: "Edit Rule",
-	clear: "Clear",
-	selected: "selected",
 	any: "Any",
-	ruleMatchSection: "Match when",
-	rulePreview: "Preview",
 	unnamedRule: "Untitled rule",
 	removed: "Removed “{{label}}”",
 	deleteRule: "Delete rule",
@@ -114,21 +111,12 @@ export default {
 	ruleTarget: "Send to sink",
 	ruleTargetPlaceholder: "Pick a sink…",
 	ruleCategories: "Categories",
-	ruleCategoriesHint: "Match files Risuko classifies into these categories.",
 	selectCategories: "Any category",
 	ruleTaskKinds: "Task types",
-	ruleTaskKindsHint:
-		"Restrict to specific task types. Leave empty to match any.",
 	selectTaskKinds: "Any task type",
 	ruleExtensions: "Extensions",
-	ruleExtensionsHint:
-		"Comma- or space-separated, no leading dot. Example: mp4 mkv iso",
 	ruleSize: "File size",
 	ruleAnySize: "any",
-	ruleMinSize: "Min size (MB)",
-	ruleMaxSize: "Max size (MB)",
-	ruleMaxSizePlaceholder: "no limit",
-	ruleSizeHint: "Both bounds are inclusive. Leave empty or 0 to skip.",
 	ruleConditionsHint:
 		"All set conditions must match. Empty rows match anything.",
 	ruleEnabled: "Enabled",
@@ -138,7 +126,6 @@ export default {
 	confirmRemoveRule: "This rule will be deleted. The sinks remain.",
 	errRuleSinkRequired: "Pick a sink to route to.",
 	errRuleSizeRange: "Min size must be less than or equal to max size.",
-	credentialSyncFailed: "Credential sync failed",
 	cat_music: "Music",
 	cat_video: "Video",
 	cat_image: "Image",

@@ -34,8 +34,6 @@ export default {
 		error: "خطا",
 		unknown: "ناشناخته",
 	},
-	"engine-not-running": "موتور در حال اجرا نیست",
-	overall: "کلی",
 	statuses: {
 		ok: "سالم",
 		warn: "هشدار",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "راه‌اندازی مجدد موتور",
 		"open-log-dir": "باز کردن پوشه گزارش",
 	},
-	summary: "{{ok}} سالم، {{warn}} هشدار، {{fail}} ناموفق",
 };

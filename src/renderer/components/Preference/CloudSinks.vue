@@ -10,7 +10,7 @@
               <p class="section-desc">{{ $t('cloudSinks.sinksHint') }}</p>
             </div>
             <Button size="sm" @click="openCreate">
-              <Plus :size="14" class="mr-1" />
+              <Plus :size="14" class="me-1" />
               {{ $t('cloudSinks.addSink') }}
             </Button>
           </div>
@@ -52,7 +52,7 @@
                   >
                     <Loader2 v-if="testingId === sink.id" :size="13" class="animate-spin" />
                     <Plug v-else :size="13" />
-                    <span class="ml-1">{{ $t('cloudSinks.test') }}</span>
+                    <span class="ms-1">{{ $t('cloudSinks.test') }}</span>
                   </Button>
                   <Button
                     v-if="store.defaultSinkId !== sink.id"
@@ -61,11 +61,11 @@
                     @click="store.setDefaultSink(sink.id)"
                   >
                     <Star :size="13" />
-                    <span class="ml-1">{{ $t('cloudSinks.makeDefault') }}</span>
+                    <span class="ms-1">{{ $t('cloudSinks.makeDefault') }}</span>
                   </Button>
                   <Button size="sm" variant="ghost" @click="openEdit(sink)">
                     <Pencil :size="13" />
-                    <span class="ml-1">{{ $t('cloudSinks.edit') }}</span>
+                    <span class="ms-1">{{ $t('cloudSinks.edit') }}</span>
                   </Button>
                   <Button
                     size="sm"
@@ -95,7 +95,7 @@
               :disabled="store.sinks.length === 0"
               @click="openRuleCreate"
             >
-              <Plus :size="14" class="mr-1" />
+              <Plus :size="14" class="me-1" />
               {{ $t('cloudSinks.addRule') }}
             </Button>
           </div>
@@ -148,7 +148,7 @@
                   </Button>
                   <Button size="sm" variant="ghost" @click="openRuleEdit(rule)">
                     <Pencil :size="13" />
-                    <span class="ml-1">{{ $t('cloudSinks.edit') }}</span>
+                    <span class="ms-1">{{ $t('cloudSinks.edit') }}</span>
                   </Button>
                   <Button
                     size="sm"
@@ -354,6 +354,21 @@
           </template>
 
           <template v-else-if="form.kind === 'sftp'">
+            <div v-if="reusableLogins.length" class="dialog-field">
+              <Label for="cs-saved-login">{{ $t('cloudSinks.savedLogin') }}</Label>
+              <Select :model-value="savedLoginId || 'none'" @update:model-value="chooseLoginFrom">
+                <SelectTrigger id="cs-saved-login">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">{{ $t('cloudSinks.savedLoginNone') }}</SelectItem>
+                  <SelectItem v-for="login in reusableLogins" :key="login.id" :value="login.id">
+                    {{ login.label }} · <span dir="ltr">{{ login.account }}</span>
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <p v-if="savedLoginId" class="dialog-hint">{{ $t('cloudSinks.savedLoginHint') }}</p>
+            </div>
             <div class="grid-host-port">
               <div class="dialog-field">
                 <Label>{{ $t('cloudSinks.host') }}</Label>
@@ -381,6 +396,7 @@
                   v-model="form.sftp.password"
                   type="password"
                   autocomplete="new-password"
+                  :placeholder="savedLoginId ? $t('cloudSinks.fromSavedLogin') : ''"
                 />
               </div>
             </div>
@@ -407,6 +423,21 @@
           </template>
 
           <template v-else-if="form.kind === 'ftp'">
+            <div v-if="reusableLogins.length" class="dialog-field">
+              <Label for="cs-saved-login">{{ $t('cloudSinks.savedLogin') }}</Label>
+              <Select :model-value="savedLoginId || 'none'" @update:model-value="chooseLoginFrom">
+                <SelectTrigger id="cs-saved-login">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">{{ $t('cloudSinks.savedLoginNone') }}</SelectItem>
+                  <SelectItem v-for="login in reusableLogins" :key="login.id" :value="login.id">
+                    {{ login.label }} · <span dir="ltr">{{ login.account }}</span>
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+              <p v-if="savedLoginId" class="dialog-hint">{{ $t('cloudSinks.savedLoginHint') }}</p>
+            </div>
             <div class="grid-host-port">
               <div class="dialog-field">
                 <Label>{{ $t('cloudSinks.host') }}</Label>
@@ -434,6 +465,7 @@
                   v-model="form.ftp.password"
                   type="password"
                   autocomplete="new-password"
+                  :placeholder="savedLoginId ? $t('cloudSinks.fromSavedLogin') : ''"
                 />
               </div>
             </div>
@@ -492,7 +524,7 @@
             {{ $t('cloudSinks.cancel') }}
           </Button>
           <Button :disabled="saving" @click="onSave">
-            <Loader2 v-if="saving" :size="13" class="animate-spin mr-1" />
+            <Loader2 v-if="saving" :size="13" class="animate-spin me-1" />
             {{ saving ? $t('cloudSinks.saving') : $t('cloudSinks.save') }}
           </Button>
         </DialogFooter>
@@ -735,7 +767,7 @@
             :disabled="ruleSaving || store.sinks.length === 0"
             @click="onSaveRule"
           >
-            <Loader2 v-if="ruleSaving" :size="13" class="animate-spin mr-1" />
+            <Loader2 v-if="ruleSaving" :size="13" class="animate-spin me-1" />
             {{ ruleSaving ? $t('cloudSinks.saving') : $t('cloudSinks.save') }}
           </Button>
         </DialogFooter>
@@ -790,7 +822,6 @@ import {
 	Trash2,
 	X,
 } from "@lucide/vue";
-import type { SavedCredential } from "@shared/types/credential";
 import type {
 	SinkConfig,
 	UploadJob,
@@ -799,8 +830,13 @@ import type {
 	UploadRule,
 	UploadSinkRecord,
 } from "@shared/types/upload";
-import { bytesToSize } from "@shared/utils";
+import { bytesToSize, ltrValue } from "@shared/utils";
 import logger from "@shared/utils/logger";
+import {
+	type SavedLogin,
+	sameLoginServer,
+	savedLogins,
+} from "@shared/utils/savedLogin";
 import { defineComponent } from "vue";
 import { toast } from "vue-sonner";
 import { Button } from "@/components/ui/button";
@@ -827,7 +863,6 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "@/components/ui/select";
-import { usePreferenceStore } from "@/store/preference";
 import { useUploadSinkStore } from "@/store/uploadSink";
 
 interface FormState {
@@ -1043,6 +1078,7 @@ export default defineComponent({
 			dialogOpen: false,
 			editingId: null as string | null,
 			form: emptyForm(),
+			loginFrom: "",
 			saving: false,
 			dialogError: "" as string,
 			testingId: null as string | null,
@@ -1060,6 +1096,22 @@ export default defineComponent({
 	computed: {
 		store() {
 			return useUploadSinkStore();
+		},
+		reusableLogins(): SavedLogin[] {
+			if (this.editingId) {
+				return [];
+			}
+			const kind = this.form.kind;
+			return savedLogins(
+				this.store.sinks.filter((sink) => sink.config.kind === kind),
+			);
+		},
+		savedLoginId(): string {
+			const saved = this.store.sinks.find((sink) => sink.id === this.loginFrom);
+			if (!saved || this.editingId) {
+				return "";
+			}
+			return sameLoginServer(saved.config, this.buildConfig()) ? saved.id : "";
 		},
 		dialogTitle(): string {
 			return this.editingId
@@ -1083,13 +1135,13 @@ export default defineComponent({
 			const hasMin = Number.isFinite(minMb) && minMb > 0;
 			const hasMax = Number.isFinite(maxMb) && maxMb > 0;
 			if (hasMin && hasMax) {
-				return `${minMb}–${maxMb} MB`;
+				return ltrValue(`${minMb}–${maxMb} MB`);
 			}
 			if (hasMin) {
-				return `≥ ${minMb} MB`;
+				return ltrValue(`≥ ${minMb} MB`);
 			}
 			if (hasMax) {
-				return `≤ ${maxMb} MB`;
+				return ltrValue(`≤ ${maxMb} MB`);
 			}
 			return this.$t("cloudSinks.any") as string;
 		},
@@ -1149,8 +1201,32 @@ export default defineComponent({
 					return "";
 			}
 		},
+		chooseLoginFrom(value: unknown) {
+			const saved = this.store.sinks.find((sink) => sink.id === value);
+			this.loginFrom = saved?.id ?? "";
+			const config = saved?.config;
+			if (config?.kind === "sftp") {
+				Object.assign(this.form.sftp, {
+					host: config.host,
+					port: config.port || 22,
+					username: config.username,
+					password: "",
+					privateKey: "",
+				});
+			} else if (config?.kind === "ftp") {
+				Object.assign(this.form.ftp, {
+					host: config.host,
+					port: config.port || 21,
+					username: config.username ?? "",
+					password: "",
+					secure: !!config.secure,
+					insecure: !!config.insecure,
+				});
+			}
+		},
 		openCreate() {
 			this.form = emptyForm();
+			this.loginFrom = "";
 			this.editingId = null;
 			this.dialogError = "";
 			this.dialogOpen = true;
@@ -1189,6 +1265,7 @@ export default defineComponent({
 				f.ftp.insecure = !!c.insecure;
 			}
 			this.form = f;
+			this.loginFrom = "";
 			this.editingId = sink.id;
 			this.dialogError = "";
 			this.dialogOpen = true;
@@ -1283,6 +1360,7 @@ export default defineComponent({
 					}
 					if (
 						!this.editingId &&
+						!this.savedLoginId &&
 						!this.form.sftp.password &&
 						!this.form.sftp.privateKey
 					) {
@@ -1311,7 +1389,6 @@ export default defineComponent({
 				return;
 			}
 			this.saving = true;
-			let savedSink: UploadSinkRecord | null = null;
 			try {
 				const config = this.buildConfig();
 				if (this.editingId) {
@@ -1329,33 +1406,22 @@ export default defineComponent({
 						moveTarget: this.form.moveTarget || null,
 					};
 					await this.store.updateSink(updated);
-					savedSink = updated;
 				} else {
-					const created = await this.store.addSink({
-						label: this.form.label.trim(),
-						config,
-						postAction: this.form.postAction,
-						moveTarget: this.form.moveTarget || null,
-					});
-					savedSink = created;
+					await this.store.addSink(
+						{
+							label: this.form.label.trim(),
+							config,
+							postAction: this.form.postAction,
+							moveTarget: this.form.moveTarget || null,
+						},
+						this.savedLoginId || undefined,
+					);
 				}
 				this.dialogOpen = false;
 			} catch (e) {
 				this.dialogError = String((e as Error)?.message || e);
 				this.saving = false;
 				return;
-			}
-
-			if (savedSink) {
-				try {
-					await this.syncCredential(savedSink);
-				} catch (e) {
-					this.$msg.error(
-						this.$t("cloudSinks.credentialSyncFailed") +
-							": " +
-							String((e as Error)?.message || e),
-					);
-				}
 			}
 			this.saving = false;
 		},
@@ -1373,13 +1439,6 @@ export default defineComponent({
 				return;
 			}
 			toast.success(this.$t("cloudSinks.removed", { label }) as string);
-			try {
-				await usePreferenceStore().removeCredential(id);
-			} catch (e) {
-				const msg = String((e as Error)?.message || e);
-				toast.error(msg);
-				logger.warn("[Risuko] Failed to remove credential for sink", id, msg);
-			}
 		},
 		async onTest(id: string) {
 			this.testingId = id;
@@ -1392,74 +1451,6 @@ export default defineComponent({
 				);
 			} finally {
 				this.testingId = null;
-			}
-		},
-		mapSinkToCredential(record: UploadSinkRecord): SavedCredential | null {
-			const base: Partial<SavedCredential> = {
-				id: record.id,
-				label: record.label,
-			};
-			const c = record.config;
-			if (c.kind === "sftp") {
-				return {
-					...base,
-					host: c.host,
-					protocol: "sftp",
-					ftpUser: c.username,
-					ftpPasswd: c.password ?? "",
-					sftpPrivateKey: c.privateKey ?? "",
-					sftpPrivateKeyContent: c.privateKey ?? "",
-				} as SavedCredential;
-			}
-			if (c.kind === "ftp") {
-				return {
-					...base,
-					host: c.host,
-					protocol: "ftp",
-					ftpUser: c.username || "",
-					ftpPasswd: c.password ?? "",
-				} as SavedCredential;
-			}
-			return null;
-		},
-		async syncCredential(record: UploadSinkRecord) {
-			const preferenceStore = usePreferenceStore();
-			const mapped = this.mapSinkToCredential(record);
-			if (!mapped) {
-				await preferenceStore.removeCredential(record.id);
-				return;
-			}
-			const existing = preferenceStore
-				.getSavedCredentials()
-				.find((c: SavedCredential) => c.id === record.id);
-			if (existing) {
-				const sameServer =
-					existing.host === mapped.host &&
-					existing.protocol === mapped.protocol;
-				const credential: SavedCredential = {
-					...existing,
-					...mapped,
-					...(sameServer
-						? {
-								ftpPasswd: mapped.ftpPasswd || existing.ftpPasswd,
-								sftpPrivateKey:
-									mapped.sftpPrivateKey || existing.sftpPrivateKey,
-								sftpPrivateKeyContent:
-									mapped.sftpPrivateKeyContent ||
-									existing.sftpPrivateKeyContent,
-							}
-						: {}),
-					createdAt: existing.createdAt,
-					lastUsedAt: existing.lastUsedAt,
-				};
-				await preferenceStore.saveCredential(credential);
-			} else {
-				const now = Date.now();
-				await preferenceStore.saveCredential({
-					...mapped,
-					createdAt: now,
-					lastUsedAt: now,
-				});
 			}
 		},
 		jobStatusLabel(status: UploadJobStatus): string {
@@ -1913,7 +1904,7 @@ export default defineComponent({
 	padding: 4px 0;
 	max-height: 65vh;
 	overflow-y: auto;
-	padding-right: 4px;
+	padding-inline-end: 4px;
 	scrollbar-width: none;
 	-ms-overflow-style: none;
 }
@@ -2067,7 +2058,7 @@ export default defineComponent({
 	flex-wrap: wrap;
 	gap: 4px;
 	min-width: 0;
-	text-align: left;
+	text-align: start;
 }
 
 .multi-select__placeholder {
@@ -2134,7 +2125,7 @@ export default defineComponent({
 }
 
 .input-suffix :deep(input) {
-	padding-right: 38px;
+	padding-inline-end: 38px;
 }
 
 .input-suffix__unit {

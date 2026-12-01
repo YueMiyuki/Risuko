@@ -34,8 +34,6 @@ export default {
 		error: "ข้อผิดพลาด",
 		unknown: "ไม่ทราบ",
 	},
-	"engine-not-running": "เอนจินไม่ได้ทำงานอยู่",
-	overall: "โดยรวม",
 	statuses: {
 		ok: "ปกติ",
 		warn: "คำเตือน",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "รีสตาร์ทเอนจิน",
 		"open-log-dir": "เปิดโฟลเดอร์บันทึก",
 	},
-	summary: "{{ok}} ปกติ, {{warn}} คำเตือน, {{fail}} ล้มเหลว",
 };

@@ -459,18 +459,13 @@ impl ClientBuilder {
         self
     }
 
-    pub fn cookie_provider(mut self, jar: Arc<dyn crate::cookies::CookieStore>) -> Self {
+    pub fn cookie_provider(mut self, jar: SharedJar) -> Self {
         self.cookie_jar = Some(jar);
         self
     }
 
     pub fn resolver_arc(mut self, r: SharedResolver) -> Self {
         self.resolver = Some(r);
-        self
-    }
-
-    pub fn local_address(mut self, address: IpAddr) -> Self {
-        self.local_addr = Some(SocketAddr::new(address, 0));
         self
     }
 
@@ -935,7 +930,7 @@ mod tests {
         });
 
         let client = Client::builder()
-            .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            .local_socket_address((std::net::Ipv4Addr::LOCALHOST, 0).into())
             .build()
             .unwrap();
         assert_eq!(
@@ -982,7 +977,7 @@ mod tests {
 
         let client = Client::builder()
             .proxy(Proxy::all(format!("http://{address}")).unwrap())
-            .local_address(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
+            .local_socket_address((std::net::Ipv6Addr::LOCALHOST, 0).into())
             .build()
             .unwrap();
         assert_eq!(

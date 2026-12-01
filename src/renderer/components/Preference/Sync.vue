@@ -214,7 +214,7 @@
                   :disabled="!authStore.isLoggedIn || syncStore.syncing"
                   @click="handleSyncNow"
                 >
-                  <UploadCloud :size="14" class="mr-1" />
+                  <UploadCloud :size="14" class="me-1" />
                   {{ $t('sync.cloud-sync-push') }}
                 </Button>
                 <Button
@@ -223,7 +223,7 @@
                   :disabled="!authStore.isLoggedIn || syncStore.syncing"
                   @click="handleRestore"
                 >
-                  <DownloadCloud :size="14" class="mr-1" />
+                  <DownloadCloud :size="14" class="me-1" />
                   {{ $t('sync.cloud-sync-pull') }}
                 </Button>
               </div>

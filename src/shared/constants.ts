@@ -28,18 +28,9 @@ export const TASK_STATUS = {
 	SEEDING: "seeding",
 };
 
-export const LOG_LEVELS = [
-	"error",
-	"warn",
-	"info",
-	"verbose",
-	"debug",
-	"silly",
-];
+export const LOG_LEVELS = ["error", "warn", "info", "debug"];
 
 export const MAX_NUM_OF_DIRECTORIES = 5;
-
-export const MAX_NUM_OF_SAVED_CREDENTIALS = 50;
 
 export const ENGINE_RPC_HOST = "127.0.0.1";
 export const ENGINE_RPC_PORT = 16800;
@@ -206,17 +197,7 @@ export const TRAY_CANVAS_CONFIG = {
 	TEXT_FONT_SIZE: 8,
 };
 
-export const SUPPORT_RTL_LOCALES = [
-	"ar",
-	"fa",
-	"he",
-	"ku",
-	"pa",
-	"ps",
-	"sd",
-	"ur",
-	"yi",
-];
+export const RTL_LOCALES = ["ar", "fa"];
 
 export const IMAGE_SUFFIXES = [
 	".ai",

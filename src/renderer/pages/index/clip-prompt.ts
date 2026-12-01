@@ -21,6 +21,7 @@ function applyTheme() {
 		theme === APP_THEME.AUTO ? appStore.systemTheme : theme || APP_THEME.LIGHT;
 	document.documentElement.className =
 		effective === APP_THEME.DARK ? "dark" : "";
+	document.documentElement.dir = pref.direction;
 }
 
 async function init(config: AppConfig) {

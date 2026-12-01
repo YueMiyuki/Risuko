@@ -23,30 +23,10 @@ export default class CommandManager extends CommandEmitter {
 			return null;
 		}
 		this.commands[id] = fn;
-
-		this.emit("commandRegistered", id);
-	}
-
-	unregister(id: string) {
-		if (this.commands[id]) {
-			delete this.commands[id];
-
-			this.emit("commandUnregistered", id);
-		}
 	}
 
 	execute(id: string, ...args: unknown[]) {
 		const fn = this.commands[id];
-		if (fn) {
-			try {
-				this.emit("beforeExecuteCommand", id);
-			} catch (err) {
-				logger.error(err);
-			}
-			const result = fn(...args);
-			return result;
-		} else {
-			return false;
-		}
+		return fn ? fn(...args) : false;
 	}
 }

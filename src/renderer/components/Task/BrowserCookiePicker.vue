@@ -8,7 +8,7 @@
         class="h-7 px-2 text-[11px]"
         :disabled="disabled"
       >
-        <Globe :size="12" class="mr-1" />
+        <Globe :size="12" class="me-1" />
         {{ $t('task.task-cookie-import') }}
       </UiButton>
     </PopoverTrigger>
@@ -26,7 +26,7 @@
         <li v-for="b in browsers" :key="b.id">
           <button
             type="button"
-            class="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-muted disabled:opacity-50"
+            class="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-start text-xs transition-colors hover:bg-muted disabled:opacity-50"
             :disabled="!b.available || importing !== ''"
             @click="handlePick(b)"
           >
@@ -81,10 +81,6 @@ export default {
 			type: Boolean,
 			default: false,
 		},
-		persist: {
-			type: Boolean,
-			default: true,
-		},
 	},
 	emits: ["imported"],
 	data() {
@@ -125,7 +121,7 @@ export default {
 				const result: ImportedCookies = await api.importBrowserCookies({
 					browser: b.id,
 					url,
-					persist: this.persist,
+					persist: true,
 				});
 				logger.log(
 					`[Risuko] cookie picker: imported ${result.count} cookie(s) from ${b.id} for host=${result.host}`,

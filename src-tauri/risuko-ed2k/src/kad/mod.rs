@@ -1,3 +1,5 @@
+mod answer;
+mod obfuscation;
 pub mod routing;
 pub mod state;
 pub mod wire;
@@ -413,10 +415,11 @@ impl RequestExpectation {
 
 struct KadRuntime {
     socket: Mutex<Option<Arc<KadSocket>>>,
+    crypt: Arc<obfuscation::Crypt>,
     pending: Arc<Mutex<Vec<PendingRequest>>>,
     next_request_id: AtomicU64,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
-    routing: Mutex<RoutingTable>,
+    routing: Arc<Mutex<RoutingTable>>,
     node_id: NodeId,
     config: KadConfig,
     config_dir: PathBuf,
@@ -612,8 +615,14 @@ impl KadService {
         };
         config.udp_port = bound_port;
         let node_id = loaded.node_id;
+        let crypt = Arc::new(obfuscation::Crypt::new(wire::id_to_wire(&node_id.0)));
         let mut routing = RoutingTable::new(node_id);
         for contact in loaded.contacts {
+            crypt.learn(
+                contact.addr,
+                wire::id_to_wire(&contact.id.0),
+                contact.version,
+            );
             let _ = routing.insert(contact);
         }
         let cached_contacts = routing.len();
@@ -634,18 +643,37 @@ impl KadService {
         let socket = Arc::new(socket);
         let pending = Arc::new(Mutex::new(Vec::new()));
         let shutdown = CancellationToken::new();
+        let routing = Arc::new(Mutex::new(routing));
         let (checkpoint_tx, checkpoint_rx) = mpsc::channel(1);
+        let answers = Answers {
+            me: answer::Me {
+                node_id: node_id.0,
+                tcp_port: config.tcp_port,
+                udp_port: if config.proxy.is_none() {
+                    bound_port
+                } else {
+                    0
+                },
+                version: KAD_VERSION,
+            },
+            routing: routing.clone(),
+            #[cfg(test)]
+            allow_private: config.allow_private_contacts,
+        };
         let dispatcher = tokio::spawn(run_dispatcher(
             socket.clone(),
             pending.clone(),
             shutdown.clone(),
+            answers,
+            crypt.clone(),
         ));
         let runtime = Arc::new(KadRuntime {
             socket: Mutex::new(Some(socket)),
+            crypt,
             pending,
             next_request_id: AtomicU64::new(1),
             dispatcher: Mutex::new(Some(dispatcher)),
-            routing: Mutex::new(routing),
+            routing,
             node_id,
             config_dir: config.config_dir.clone(),
             config,
@@ -1220,6 +1248,26 @@ impl KadService {
             true,
         )
         .await;
+        let wants_ack = tags.iter().any(|tag| {
+            tag.id_value(wire::TAG_MISC_OPTIONS).is_some()
+                && tag
+                    .get_uint()
+                    .is_some_and(|options| options & wire::MISC_OPTION_WANTS_ACK != 0)
+        });
+        if wants_ack {
+            self.acknowledge_hello(target).await;
+        }
+    }
+
+    // the last step of the handshake other nodes use to rule out a forged address
+    async fn acknowledge_hello(&self, target: SocketAddrV4) {
+        let ack = wire::build_hello_ack(&self.runtime.node_id.0).encode();
+        let Some(sealed) = self.runtime.crypt.seal_request(target, &ack) else {
+            return;
+        };
+        if let Some(socket) = self.runtime.socket.lock().await.clone() {
+            let _ = socket.send_to(&sealed, SocketAddr::V4(target)).await;
+        }
     }
 
     async fn search_sources(
@@ -1473,7 +1521,7 @@ impl KadService {
         let cancelled = || cancel.is_cancelled() || self.runtime.shutdown.is_cancelled();
         let mut last_error = None;
 
-        for _ in 0..=lookup.retries {
+        for attempt in 0..=lookup.retries {
             if deadline.saturating_duration_since(Instant::now()).is_zero() {
                 break;
             }
@@ -1481,12 +1529,17 @@ impl KadService {
                 return Err(KadError::Cancelled);
             }
 
+            // only the first try is obfuscated, so a node that cannot read it is still reached
+            let sealed = match attempt {
+                0 => self.runtime.crypt.seal_request(target, &encoded),
+                _ => None,
+            };
             let (request_id, mut response_rx) = self
                 .register_pending(target, expectation, max_packets)
                 .await;
             let attempt = self
                 .collect_responses(
-                    &encoded,
+                    sealed.as_deref().unwrap_or(&encoded),
                     target,
                     &mut response_rx,
                     cancel,
@@ -1503,6 +1556,9 @@ impl KadService {
             }
             if !packets.is_empty() {
                 return Ok(packets);
+            }
+            if sealed.is_some() {
+                self.runtime.crypt.went_unanswered(target);
             }
             last_error = Some(KadError::Io(if dispatcher_stopped {
                 std::io::Error::new(
@@ -1615,6 +1671,11 @@ impl KadService {
             return false;
         }
         let candidate = contact.to_contact();
+        self.runtime.crypt.learn(
+            candidate.addr,
+            wire::id_to_wire(&contact.id),
+            contact.version,
+        );
         let mut table = self.runtime.routing.lock().await;
         let probe = table.liveness_probe_target(&candidate);
         let inserted = if direct {
@@ -1710,13 +1771,38 @@ impl KadService {
     }
 }
 
+struct Answers {
+    me: answer::Me,
+    routing: Arc<Mutex<RoutingTable>>,
+    #[cfg(test)]
+    allow_private: bool,
+}
+
+impl Answers {
+    fn may_answer(&self, source: Ipv4Addr) -> bool {
+        #[cfg(test)]
+        if self.allow_private {
+            return true;
+        }
+        is_public_ipv4(source)
+    }
+
+    async fn reply_to(&self, packet: &KadPacket, asker: SocketAddrV4) -> Option<KadPacket> {
+        let routing = self.routing.lock().await;
+        answer::answer(packet, asker, &self.me, &routing)
+    }
+}
+
 async fn run_dispatcher(
     socket: Arc<KadSocket>,
     pending: Arc<Mutex<Vec<PendingRequest>>>,
     shutdown: CancellationToken,
+    answers: Answers,
+    crypt: Arc<obfuscation::Crypt>,
 ) {
     let mut buffer = vec![0u8; wire::MAX_DATAGRAM_SIZE];
     let mut consecutive_errors = 0u32;
+    let mut budget = answer::ReplyBudget::new(Instant::now());
     loop {
         let received = tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -1741,6 +1827,52 @@ async fn run_dispatcher(
             }
         };
 
+        let opened = match obfuscation::is_plain(&buffer[..length]) {
+            true => None,
+            false => {
+                let ProxyDatagramSource::Ip(SocketAddr::V4(from)) = source else {
+                    continue;
+                };
+                match crypt.open(&buffer[..length], from) {
+                    Some(opened) => Some(opened),
+                    None => continue,
+                }
+            }
+        };
+        let their_key = opened.as_ref().map(|opened| opened.sender_key);
+        let data = match &opened {
+            Some(opened) => &opened.payload[..],
+            None => &buffer[..length],
+        };
+
+        if data
+            .get(1)
+            .is_some_and(|opcode| answer::is_request(*opcode))
+        {
+            let ProxyDatagramSource::Ip(SocketAddr::V4(asker)) = source else {
+                continue;
+            };
+            let Ok(packet) = KadPacket::decode(data) else {
+                continue;
+            };
+            let bootstrap = packet.opcode == wire::OP_BOOTSTRAP_REQ;
+            if asker.port() == 0
+                || !answers.may_answer(*asker.ip())
+                || !budget.allow(*asker.ip(), bootstrap, Instant::now())
+            {
+                continue;
+            }
+            if let Some(reply) = answers.reply_to(&packet, asker).await {
+                let plain = reply.encode();
+                let wire = match their_key {
+                    Some(key) if key != 0 => crypt.seal_reply(asker, &plain, key),
+                    _ => plain,
+                };
+                let _ = socket.send_to(&wire, SocketAddr::V4(asker)).await;
+            }
+            continue;
+        }
+
         let candidates = {
             let entries = pending.lock().await;
             entries
@@ -1752,7 +1884,7 @@ async fn run_dispatcher(
         if candidates.is_empty() {
             continue;
         }
-        let Ok(packet) = KadPacket::decode(&buffer[..length]) else {
+        let Ok(packet) = KadPacket::decode(data) else {
             continue;
         };
         let matching_ids = {
@@ -1943,6 +2075,353 @@ mod tests {
         bootstrap_response_with(node_id, 4662, KAD_VERSION)
     }
 
+    async fn ask(client: &UdpSocket, node: SocketAddrV4, packet: KadPacket) -> Option<KadPacket> {
+        client.send_to(&packet.encode(), node).await.unwrap();
+        let mut buffer = [0u8; 1500];
+        match timeout(Duration::from_millis(400), client.recv_from(&mut buffer)).await {
+            Ok(Ok((length, _))) => KadPacket::decode(&buffer[..length]).ok(),
+            _ => None,
+        }
+    }
+
+    async fn exchange_raw(client: &UdpSocket, node: SocketAddrV4, datagram: &[u8]) -> Vec<u8> {
+        client.send_to(datagram, node).await.unwrap();
+        let mut buffer = [0u8; 1500];
+        let (length, _) = timeout(Duration::from_millis(400), client.recv_from(&mut buffer))
+            .await
+            .expect("an answer")
+            .unwrap();
+        buffer[..length].to_vec()
+    }
+
+    #[tokio::test]
+    async fn an_obfuscated_request_gets_an_obfuscated_answer() {
+        use super::obfuscation::testing::{open_with_key, seal_for_node};
+
+        let (service, _directory, port) = test_service(LookupConfig::default()).await;
+        let node = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let my_wire_id = wire::id_to_wire(&service.node_id().0);
+        let client = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let hello = build_hello_request(&[3u8; 16], 4672, 4662, KAD_VERSION).encode();
+
+        let sealed = seal_for_node(&hello, &my_wire_id, 0x1234_5678);
+        let reply = exchange_raw(&client, node, &sealed).await;
+        assert!(!obfuscation::is_plain(&reply));
+        assert_eq!(reply[0] & 0x03, 2);
+        let opened = open_with_key(&reply, 0x1234_5678).expect("sealed with the asker's key");
+        assert_eq!(opened.receiver_key, 0x1234_5678);
+        assert_ne!(opened.sender_key, 0);
+        let packet = KadPacket::decode(&opened.payload).unwrap();
+        assert_eq!(packet.opcode, OP_HELLO_RES);
+        assert_eq!(parse_hello(&packet.payload).unwrap().0, service.node_id().0);
+
+        let keyless = seal_for_node(&hello, &my_wire_id, 0);
+        let reply = exchange_raw(&client, node, &keyless).await;
+        assert_eq!(KadPacket::decode(&reply).unwrap().opcode, OP_HELLO_RES);
+
+        let reply = exchange_raw(&client, node, &hello).await;
+        assert_eq!(KadPacket::decode(&reply).unwrap().opcode, OP_HELLO_RES);
+
+        let for_someone_else = seal_for_node(&hello, &[0x55u8; 16], 0x1234_5678);
+        client.send_to(&for_someone_else, node).await.unwrap();
+        let mut buffer = [0u8; 64];
+        assert!(
+            timeout(Duration::from_millis(150), client.recv_from(&mut buffer))
+                .await
+                .is_err()
+        );
+        service.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn two_nodes_talk_obfuscated_once_they_know_each_other() {
+        let lookup = LookupConfig {
+            request_timeout: Duration::from_millis(300),
+            deadline: Duration::from_secs(3),
+            ..LookupConfig::default()
+        };
+        let (alice, _alice_dir, alice_port) = test_service(lookup.clone()).await;
+        let (bob, _bob_dir, bob_port) = test_service(lookup).await;
+        let alice_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, alice_port);
+        let bob_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, bob_port);
+        let cancel = CancellationToken::new();
+        let soon = || Instant::now() + Duration::from_secs(2);
+        let ping = || KadPacket::new(OP_PING, Vec::new());
+
+        let plain = alice
+            .request(bob_addr, ping(), &cancel, soon())
+            .await
+            .unwrap();
+        assert_eq!(plain.opcode, OP_PONG);
+        assert_eq!(bob.runtime.crypt.key_from(alice_addr), 0);
+
+        alice
+            .runtime
+            .crypt
+            .learn(bob_addr, wire::id_to_wire(&bob.node_id().0), KAD_VERSION);
+        let sealed = alice
+            .request(bob_addr, ping(), &cancel, soon())
+            .await
+            .unwrap();
+        assert_eq!(sealed.opcode, OP_PONG);
+        assert_ne!(
+            bob.runtime.crypt.key_from(alice_addr),
+            0,
+            "bob read a sealed request"
+        );
+        assert_ne!(
+            alice.runtime.crypt.key_from(bob_addr),
+            0,
+            "alice read a sealed reply"
+        );
+        assert!(alice.runtime.crypt.seals_for(bob_addr));
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a real aMule daemon that has this node in its nodes.dat"]
+    async fn interop_with_a_real_kad_node() {
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let peer: SocketAddrV4 = var("KAD_INTEROP_PEER").parse().unwrap();
+        let me: SocketAddrV4 = var("KAD_INTEROP_ME").parse().unwrap();
+        let decoy_addr: SocketAddrV4 = var("KAD_INTEROP_DECOY").parse().unwrap();
+        let mut node_id = [0u8; 16];
+        hex::decode_to_slice(var("KAD_INTEROP_NODE_ID"), &mut node_id).unwrap();
+        let decoy_id = [0x5au8; 16];
+
+        let directory = tempfile::tempdir().unwrap();
+        state::save(directory.path(), NodeId(node_id), &[]).unwrap();
+        let mut config = KadConfig::new(directory.path(), me.port(), 4662)
+            .with_bootstrap_seeds_for_test(vec![peer])
+            .with_loopback_contacts_for_test();
+        config.bind_addr = *me.ip();
+        let service = KadService::bind(config).await.unwrap();
+        assert_eq!(service.node_id().0, node_id);
+        let decoy = UdpSocket::bind(decoy_addr).await.unwrap();
+        add_loopback_contact(&service, decoy_id, decoy_addr).await;
+        let crypt = service.runtime.crypt.clone();
+        let cancel = CancellationToken::new();
+        let soon = || Instant::now() + Duration::from_secs(10);
+
+        for _ in 0..45 {
+            service.hello_contact(peer, &cancel, soon()).await;
+            if crypt.seals_for(peer) {
+                break;
+            }
+            sleep(Duration::from_secs(2)).await;
+        }
+        assert!(
+            crypt.seals_for(peer),
+            "the plain hello did not teach the peer's id"
+        );
+        let (by_id, _, _) = crypt.seen.read();
+        println!("after hello: replies sealed for this node id so far: {by_id}");
+
+        let pong = service
+            .request(peer, KadPacket::new(OP_PING, Vec::new()), &cancel, soon())
+            .await
+            .expect("the real node answers a sealed ping");
+        assert_eq!(pong.opcode, OP_PONG);
+        let (_, by_key, _) = crypt.seen.read();
+        assert!(
+            by_key >= 1,
+            "the pong was not sealed with the key this node sent"
+        );
+        assert!(crypt.seals_for(peer), "the sealed ping went unanswered");
+        println!("outgoing: sealed ping answered with a sealed pong");
+
+        let mut buffer = [0u8; 1500];
+        let waited = timeout(Duration::from_secs(420), async {
+            loop {
+                let (length, from) = decoy.recv_from(&mut buffer).await.unwrap();
+                if from.ip() == std::net::IpAddr::V4(*peer.ip()) {
+                    return length;
+                }
+            }
+        })
+        .await;
+        let (by_id, by_key, replies) = crypt.seen.read();
+        println!(
+            "opened by node id: {by_id}, opened by key: {by_key}, sealed replies sent: {replies}"
+        );
+        println!(
+            "obfuscated datagrams that could not be opened: {}",
+            crypt.seen.unreadable.load(Ordering::Relaxed)
+        );
+        let length =
+            waited.expect("the real node never contacted the node named in a sealed reply");
+        assert!(
+            by_id >= 1,
+            "no sealed request from the real node was opened"
+        );
+        assert!(replies >= 1, "no sealed reply was sent");
+        let datagram = &buffer[..length];
+        let sealed_for_decoy = !obfuscation::is_plain(datagram)
+            && obfuscation::testing::open_for_node(datagram, &wire::id_to_wire(&decoy_id))
+                .is_some();
+        println!(
+            "incoming: the real node read a sealed reply and contacted the named node ({} bytes, sealed for it: {sealed_for_decoy})",
+            length
+        );
+        service.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_hello_reply_that_asks_for_it_is_acknowledged() {
+        use super::obfuscation::testing::{open_for_node, seal_for_node};
+
+        let (alice, _alice_dir, _alice_port) = test_service(LookupConfig::default()).await;
+        let alice_wire_id = wire::id_to_wire(&alice.node_id().0);
+        let peer = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let SocketAddr::V4(peer_addr) = peer.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let peer_id = [0x31u8; 16];
+        let their_key = 0x00c0_ffee;
+        let answered = tokio::spawn(async move {
+            let mut buffer = [0u8; 1500];
+            let (length, from) = peer.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(
+                KadPacket::decode(&buffer[..length]).unwrap().opcode,
+                OP_HELLO_REQ
+            );
+            let mut reply =
+                wire::build_hello_response(&peer_id, peer_addr.port(), 4662, KAD_VERSION);
+            assert_eq!(reply.payload[19], 1, "one tag so far");
+            reply.payload[19] = 2;
+            wire::encode_tag(
+                &mut reply.payload,
+                &KadTag::uint(wire::TAG_MISC_OPTIONS, wire::MISC_OPTION_WANTS_ACK),
+            );
+            let sealed = seal_for_node(&reply.encode(), &alice_wire_id, their_key);
+            peer.send_to(&sealed, from).await.unwrap();
+            let (length, _) = timeout(Duration::from_secs(2), peer.recv_from(&mut buffer))
+                .await
+                .expect("an acknowledgement")
+                .unwrap();
+            let opened = open_for_node(&buffer[..length], &wire::id_to_wire(&peer_id))
+                .expect("sealed for the peer");
+            (
+                opened.receiver_key,
+                KadPacket::decode(&opened.payload).unwrap(),
+            )
+        });
+
+        let cancel = CancellationToken::new();
+        alice
+            .hello_contact(peer_addr, &cancel, Instant::now() + Duration::from_secs(2))
+            .await;
+        let (receiver_key, ack) = answered.await.unwrap();
+        assert_eq!(
+            receiver_key, their_key,
+            "the key the peer handed out comes back"
+        );
+        assert_eq!(ack.opcode, wire::OP_HELLO_RES_ACK);
+        assert_eq!(ack.payload[..16], alice_wire_id);
+        assert_eq!(ack.payload[16], 0);
+        alice.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_node_that_cannot_read_obfuscation_is_asked_again_in_plain() {
+        let lookup = LookupConfig {
+            request_timeout: Duration::from_millis(200),
+            deadline: Duration::from_secs(3),
+            ..LookupConfig::default()
+        };
+        let (alice, _alice_dir, _alice_port) = test_service(lookup).await;
+        let old = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let SocketAddr::V4(old_addr) = old.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counted = seen.clone();
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 1500];
+            while let Ok((length, from)) = old.recv_from(&mut buffer).await {
+                counted.fetch_add(1, Ordering::Relaxed);
+                if buffer[..length] == KadPacket::new(OP_PING, Vec::new()).encode()[..] {
+                    let pong = wire::build_pong(from.port()).encode();
+                    let _ = old.send_to(&pong, from).await;
+                }
+            }
+        });
+
+        alice
+            .runtime
+            .crypt
+            .learn(old_addr, [0x21u8; 16], KAD_VERSION);
+        assert!(alice.runtime.crypt.seals_for(old_addr));
+        let cancel = CancellationToken::new();
+        let reply = alice
+            .request(
+                old_addr,
+                KadPacket::new(OP_PING, Vec::new()),
+                &cancel,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.opcode, OP_PONG);
+        assert_eq!(seen.load(Ordering::Relaxed), 2, "one sealed try, one plain");
+        assert!(!alice.runtime.crypt.seals_for(old_addr));
+        alice.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_node_answers_ping_hello_lookup_and_bootstrap_requests() {
+        let (service, _directory, port) = test_service(LookupConfig::default()).await;
+        let known = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_000);
+        add_loopback_contact(&service, [5u8; 16], known).await;
+        let node = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let client = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let own_id = service.node_id().0;
+
+        let pong = ask(&client, node, wire::build_ping()).await.unwrap();
+        assert_eq!(pong.opcode, OP_PONG);
+        assert_eq!(
+            parse_pong(&pong.payload).unwrap(),
+            client.local_addr().unwrap().port()
+        );
+
+        let hello = build_hello_request(&[3u8; 16], 4672, 4662, KAD_VERSION);
+        let reply = ask(&client, node, hello).await.unwrap();
+        assert_eq!(reply.opcode, OP_HELLO_RES);
+        let (id, tcp_port, version, _) = parse_hello(&reply.payload).unwrap();
+        assert_eq!((id, tcp_port, version), (own_id, 4662, KAD_VERSION));
+
+        let lookup = build_routing_request(2, &[9u8; 16], &own_id);
+        let reply = ask(&client, node, lookup).await.unwrap();
+        assert_eq!(reply.opcode, OP_ROUTING_RES);
+        let contacts = wire::parse_routing_response(&reply.payload)
+            .unwrap()
+            .contacts;
+        assert_eq!(contacts.len(), 1);
+        assert_eq!((contacts[0].id, contacts[0].udp_port), ([5u8; 16], 40_000));
+
+        let misaddressed = build_routing_request(2, &[9u8; 16], &[1u8; 16]);
+        assert!(ask(&client, node, misaddressed).await.is_none());
+        let search = wire::build_source_search_request(&[9u8; 16], 10, 0);
+        assert!(ask(&client, node, search).await.is_none());
+
+        let reply = ask(&client, node, build_bootstrap_request()).await.unwrap();
+        assert_eq!(reply.opcode, OP_BOOTSTRAP_RES);
+        let (sender, contacts) = parse_bootstrap_response(&reply.payload).unwrap();
+        assert_eq!((sender.id, contacts.len()), (own_id, 1));
+        assert!(ask(&client, node, build_bootstrap_request())
+            .await
+            .is_none());
+    }
+
     fn bootstrap_response_with(node_id: KadId, tcp_port: u16, version: u8) -> KadPacket {
         let mut payload = Vec::with_capacity(21);
         payload.extend_from_slice(&node_id);
@@ -1966,6 +2445,24 @@ mod tests {
         }
     }
 
+    // mock nodes read requests the way current eMule and aMule nodes do
+    fn mock_read(datagram: &[u8], node_id: &KadId) -> Option<(KadPacket, u32)> {
+        if obfuscation::is_plain(datagram) {
+            return KadPacket::decode(datagram).ok().map(|packet| (packet, 0));
+        }
+        let wire_id = wire::id_to_wire(node_id);
+        let opened = obfuscation::testing::open_for_node(datagram, &wire_id)?;
+        let packet = KadPacket::decode(&opened.payload).ok()?;
+        Some((packet, opened.sender_key))
+    }
+
+    fn mock_write(datagram: Vec<u8>, their_key: u32) -> Vec<u8> {
+        match their_key {
+            0 => datagram,
+            key => obfuscation::testing::seal_with_key(&datagram, key),
+        }
+    }
+
     async fn run_loopback_node(
         socket: UdpSocket,
         node_id: KadId,
@@ -1984,7 +2481,7 @@ mod tests {
             let Ok((length, remote)) = received else {
                 break;
             };
-            let Ok(packet) = KadPacket::decode(&buffer[..length]) else {
+            let Some((packet, their_key)) = mock_read(&buffer[..length], &node_id) else {
                 continue;
             };
             let responses = match packet.opcode {
@@ -2043,7 +2540,8 @@ mod tests {
                 _ => continue,
             };
             for response in responses {
-                let _ = socket.send_to(&response.encode(), remote).await;
+                let datagram = mock_write(response.encode(), their_key);
+                let _ = socket.send_to(&datagram, remote).await;
             }
         }
     }
@@ -2065,7 +2563,7 @@ mod tests {
             let Ok((length, remote)) = received else {
                 break;
             };
-            let Ok(packet) = KadPacket::decode(&buffer[..length]) else {
+            let Some((packet, their_key)) = mock_read(&buffer[..length], &node_id) else {
                 continue;
             };
             if packet.opcode != OP_BOOTSTRAP_REQ {
@@ -2073,7 +2571,8 @@ mod tests {
             }
             requests.fetch_add(1, Ordering::Relaxed);
             let response = bootstrap_response_with(node_id, tcp_port, version);
-            let _ = socket.send_to(&response.encode(), remote).await;
+            let datagram = mock_write(response.encode(), their_key);
+            let _ = socket.send_to(&datagram, remote).await;
         }
     }
 
@@ -2138,7 +2637,7 @@ mod tests {
                 let Ok((length, remote)) = received else {
                     break;
                 };
-                let Ok(packet) = KadPacket::decode(&buffer[..length]) else {
+                let Some((packet, their_key)) = mock_read(&buffer[..length], &node.id) else {
                     continue;
                 };
                 let events = &node.events;
@@ -2193,7 +2692,9 @@ mod tests {
                     _ => continue,
                 };
                 for datagram in datagrams {
-                    let _ = socket.send_to(&datagram, remote).await;
+                    let _ = socket
+                        .send_to(&mock_write(datagram, their_key), remote)
+                        .await;
                 }
             }
         });

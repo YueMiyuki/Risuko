@@ -3,16 +3,11 @@ export default {
 	advanced: "Avansert",
 	cloudSinks: "Skymål",
 	usenet: "Usenet",
-	search: "Søk",
 	"search-placeholder": "Søk i alle innstillinger",
 	"search-all-tabs": "Alle innstillinger",
 	"search-results": "{{count}} samsvarende innstillinger",
 	"search-no-results": "Fant ingen samsvarende innstillinger",
 	"search-clear": "Tøm søk",
-	"search-go-to-tab": "Åpne innstilling",
-	"search-more-results": "Avgrens søket for å se flere resultater",
-	"usenet-tips":
-		"Administrer NNTP-leverandører og standarder for trygg opprydding av arkiver.",
 	"usenet-profiles": "Leverandørprofiler",
 	"usenet-profiles-tips":
 		"Konfigurer leverandørprioritet, sikkerhet, autentisering og tilkoblingsgrenser.",
@@ -91,9 +86,6 @@ export default {
 	"usenet-cleanup-par2": "Slett PAR2-filer",
 	"usenet-cleanup-par2-tips":
 		"Fjerner paritetsfiler, men beholder nedlastede arkivvolumer.",
-	"usenet-cleanup-all": "Slett PAR2- og arkivvolumer",
-	"usenet-cleanup-all-tips":
-		"Fjerner paritetsfiler og arkivvolumer etter at utpakkingen er vellykket.",
 	"usenet-archive-safety": "Arkivsikkerhet",
 	"usenet-limits-defaults":
 		"Grenser for hele oppgaven beskytter lagring og behandling under verifisering og utpakking.",
@@ -102,7 +94,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} oppføringer · {{total}} total utvidelse · {{perEntry}} per oppføring",
 	"usenet-limits-secondary-summary":
-		"{{ratio}}:1 forhold · {{depth}} nestede nivåer · {{reserve}} reservert ledig plass · {{hours}} aktive timer",
+		"{{ratio}}:1 forhold · {{reserve}} reservert ledig plass · {{hours}} aktive timer",
 	"usenet-customize-limits": "Tilpass grenser",
 	"usenet-hide-limits": "Skjul grenser",
 	"usenet-limits-adjusted": "Synkroniserte grenser ble justert",
@@ -111,12 +103,10 @@ export default {
 	"usenet-max-entries": "Maks. antall oppføringer",
 	"usenet-max-expanded": "Total utvidet størrelse",
 	"usenet-max-entry": "Størrelse per oppføring",
-	"usenet-max-depth": "Nestingsdybde",
 	"usenet-max-ratio": "Komprimeringsforhold",
 	"usenet-free-space-reserve": "Reservert ledig plass",
 	"usenet-max-active-time": "Aktiv behandlingstid",
 	"usenet-unit-entries": "oppføringer",
-	"usenet-unit-levels": "nivåer",
 	"usenet-unit-hours": "timer",
 	"usenet-limits-hard-cap":
 		"Verdiene kan ikke overstige fire ganger plattformens standardverdier. Overstyringer per oppgave bekreftes separat.",
@@ -133,7 +123,6 @@ export default {
 	"remove-history-directory": "Fjern mappe fra historikk",
 	startup: "Oppstart",
 	"open-at-login": "Åpne ved pålogging",
-	"keep-window-state": "Behold vinduets størrelse og posisjon når du går ut",
 	"auto-resume-all": "Gjenoppta automatisk alle uferdige oppgaver",
 	"default-dir": "Standard bane",
 	"file-category-dirs": "Kategoribaner",
@@ -152,12 +141,9 @@ export default {
 	"file-category-document": "Dokument",
 	"file-category-compressed": "Komprimert",
 	"file-category-program": "Program",
-	"mas-default-dir-tips":
-		"På grunn av begrensninger for tillatelse av sandkasse i App Store, anbefales standard nedlastningskatalog å settes til ~ / Nedlastinger",
 	"transfer-settings": "Overføring",
 	"transfer-speed-upload": "Opplastingsgrense",
 	"transfer-speed-download": "Nedlastingsgrense",
-	"transfer-speed-unlimited": "Ubegrenset",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Lagre magnetkobling som torrentfil",
 	"bt-create-subfolder": "Grupper torrenter med flere filer i en undermappe",
@@ -166,7 +152,6 @@ export default {
 	"bt-upload-rate-limit": "BitTorrent-opplastingsgrense",
 	"bt-upload-rate-limit-tips":
 		"Begrenser BitTorrent-opplastinger i tillegg til den globale opplastingsgrensen. 0 betyr ingen egen grense.",
-	"bt-auto-download-content": "Last ned Magnet og Torrent-innholdet automatisk",
 	"bt-force-encryption": "TVANGSKRYPTERING AV BT",
 	"keep-seeding": "Fortsett seeding til du stopper manuelt",
 	"seed-ratio": "Seed-forhold",
@@ -175,7 +160,6 @@ export default {
 	"task-manage": "Oppgavebehandling",
 	"max-concurrent-downloads": "Maksimum aktive oppgaver",
 	"connections-per-task": "Tilkoblinger per oppgave",
-	"max-connection-per-server": "Maksimal tilkobling per server",
 	"auto-retry": "Prøv mislykkede oppgaver på nytt automatisk",
 	"auto-retry-strategy": "Intervallmodus for nye forsøk",
 	"auto-retry-strategy-static": "Fast",
@@ -226,7 +210,6 @@ export default {
 		"Bruk filens endringstidspunkt fra serveren ved lagring",
 	"use-remote-file-time-tips":
 		"Sett filens endringstidspunkt til tidsstempelet fra serveren",
-	continue: "Fortsette",
 	"task-completed-notify": "Varsling etter nedlasting er fullført",
 	"clipboard-watch": "Overvåk utklippstavlen for nedlastingslenker",
 	"clipboard-watch-tips":
@@ -247,10 +230,7 @@ export default {
 	"shutdown-countdown-title": "Slår av om {{seconds}} s…",
 	"shutdown-countdown-cancel": "Avbryt",
 	"shutdown-failed": "Kunne ikke slå av. Sjekk tillatelser.",
-	"auto-purge-record":
-		"Tøm nedlastingsposter automatisk når du avslutter appen",
 	"purge-record-on-start": "Tøm nedlastingsposter når appen starter",
-	ui: "UI",
 	appearance: "Utseende",
 	"theme-auto": "Auto",
 	"theme-light": "Lys",
@@ -270,13 +250,10 @@ export default {
 	"font-size-large-short": "Stor",
 	"font-size-extra-large": "Ekstra stor",
 	"font-size-extra-large-short": "Ekstra stor",
-	"auto-hide-window": "Skjul automatisk vindu",
 	"run-mode": "Applikasjonsmodus",
 	"run-mode-standard": "Standard applikasjon",
 	"run-mode-tray": "Tray-applikasjon",
-	"run-mode-hide-tray": "Skjul statusfeltprogram",
 	"tray-speedometer": "Menylinje viser sanntidshastighet",
-	"show-progress-bar": "Vis fremgangslinjen for nedlastning",
 	language: "Språk",
 	"change-language": "Skifte språk",
 	"hide-app-menu": "Skjul appmeny (kun Windows og Linux)",
@@ -391,11 +368,6 @@ export default {
 	"ftp-username": "FTP-brukernavn",
 	"ftp-password": "FTP-passord",
 	"sftp-private-key": "Bane til privat SSH-nøkkel",
-	"sftp-private-key-content": "Innhold i privat SSH-nøkkel",
-	"sftp-private-key-tips":
-		"Bane til privat PEM-nøkkelfil, f.eks. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips":
-		"Lim inn innholdet i den private PEM-nøkkelen her",
 	"sftp-key-passphrase": "Passordfrase for nøkkel",
 	"sftp-key-passphrase-tips": "La stå tom hvis nøkkelen ikke har passordfrase",
 	"m3u8-output-format": "M3U8 / HLS",
@@ -412,7 +384,6 @@ export default {
 	"bt-port": "BT-lytteport",
 	"dht-port": "DHT-lytteport",
 	"ed2k-port": "ed2k-lytteport",
-	security: "Sikkerhet",
 	rpc: "RPC",
 	"rpc-host": "Serveradresse",
 	"rpc-host-local": "Bare denne enheten",
@@ -464,7 +435,6 @@ export default {
 	"saved-cookies-browser": "Nettleser",
 	"saved-cookies-count": "Cookies",
 	"saved-cookies-imported": "Importert",
-	"saved-cookies-actions": "Handlinger",
 	"saved-cookies-clear": "Tøm alle",
 	"saved-cookies-confirm-clear":
 		"Slette all lagret domenelegitimasjon? Fremtidige nedlastinger fra disse nettstedene kan mislykkes til du importerer på nytt.",
@@ -481,7 +451,6 @@ export default {
 		"Egendefinert loggmappe (la stå tom for standard)",
 	"log-dir-override-tips":
 		"Logger skrives for øyeblikket til {{path}}. Hvis du angir en egendefinert mappe (f.eks. inne i Nedlastinger), blir de synlige i alle filbehandlere. Endringer trer i kraft etter neste omstart av appen.",
-	"download-session-path": "Bane for nedlastingsøkt",
 	"session-reset": "Tilbakestill nedlastingsøkten",
 	"session-reset-confirm":
 		"Er du sikker på at du vil tilbakestille nedlastingsøkten?",
@@ -497,16 +466,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "giFT-daemonintegrasjon",
-	"gift-enabled": "Aktiver giFT-delegering",
-	"gift-host": "giFT-vert",
-	"gift-port": "giFT-port",
-	"gift-not-detected":
-		"giFT-daemon ble ikke funnet på den konfigurerte vert:port.",
-	"browser-extensions": "Utvidelser",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Levert av samfunnet,",
-	"baidu-exporter-help": "Klikk her for bruk",
 	"auto-update": "Automatisk oppdatering",
 	"auto-check-update": "Sjekk automatisk for oppdatering",
 	"last-check-update-time": "Siste gang sjekket for oppdatering",
@@ -533,22 +492,9 @@ export default {
 	"not-saved-confirm":
 		"De endrede preferansene vil gå tapt, er du sikker på at du vil forlate?",
 	"saved-credentials": "Lagret legitimasjon",
-	"saved-credentials-description":
-		"Administrer lagret autentiseringslegitimasjon for nedlastinger",
-	"no-saved-credentials": "Ingen lagret legitimasjon",
-	"credential-host": "Vert",
-	"credential-label": "Navn",
-	"credential-protocol": "Protokoll",
-	"credential-last-used": "Sist brukt",
-	"credential-delete": "Slett legitimasjon",
-	"credential-delete-confirm":
-		"Er du sikker på at du vil slette denne lagrede legitimasjonen?",
 	"vault-enabled": "Hemmeligheter lagres i systemets nøkkelring",
 	"vault-disabled":
 		"Systemets nøkkelring er utilgjengelig – hemmeligheter lagres i klartekst",
-	"credential-encrypted-badge": "Lagret i systemets nøkkelring",
-	"credential-vault-unavailable":
-		"Får ikke kontakt med systemets nøkkelring; ny legitimasjon lagres i klartekst",
 	"speed-limit-enabled": "Aktiver hastighetsgrenser",
 	"speed-limit-enabled-description":
 		"Bruk grensene nedenfor. Når dette er av, kjører nedlastinger i full hastighet; verdiene beholdes.",

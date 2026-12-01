@@ -35,8 +35,6 @@ export default {
 		error: "Fout",
 		unknown: "Onbekend",
 	},
-	"engine-not-running": "Engine draait niet",
-	overall: "Totaal",
 	statuses: {
 		ok: "Gezond",
 		warn: "Waarschuwing",
@@ -58,5 +56,4 @@ export default {
 		"restart-engine": "Engine herstarten",
 		"open-log-dir": "Logmap openen",
 	},
-	summary: "{{ok}} gezond, {{warn}} waarschuwingen, {{fail}} mislukt",
 };

@@ -10,17 +10,16 @@ interface TrayDrawPayload {
 	downloadSpeed: string;
 	showSpeed?: boolean;
 	scale: number;
-	resultType: string;
 }
 
-const drawTray = async (payload: TrayDrawPayload) => {
+const drawTray = (payload: TrayDrawPayload) => {
 	canvas ??= new OffscreenCanvas(
 		TRAY_CANVAS_CONFIG.WIDTH,
 		TRAY_CANVAS_CONFIG.HEIGHT,
 	);
 
 	try {
-		await draw({
+		draw({
 			canvas,
 			...payload,
 		});

@@ -9,7 +9,6 @@ export default {
 	"send-title": "Dosya gönder",
 	"send-description":
 		"Paylaşılacak dosyaları seçin. Alıcı kodu girer veya bağlantıyı açar.",
-	"choose-files": "Dosya seç",
 	"add-files": "Dosya ekle",
 	"add-folder": "Klasör ekle",
 	"generate-code": "Kod oluştur",

@@ -21,7 +21,6 @@ export default {
 	username: "اسم المستخدم",
 	password: "كلمة المرور",
 	credentials: "المصادقة",
-	advanced: "متقدمة",
 	allowInsecure: "السماح بالشهادات الموقّعة ذاتيًا",
 	allowInsecureHint:
 		"تخطي التحقق من شهادة TLS. فعّله فقط للخوادم الخاصة الموثوقة.",
@@ -51,7 +50,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "التفاوض على TLS الصريح (FTPS) في قناة التحكم.",
 	postAction: "بعد الرفع",
-	postActionHint: "ما يجب فعله بالملف المحلي بعد اكتمال الرفع.",
 	postKeep: "الاحتفاظ بالملف المحلي",
 	postTrash: "حذف الملف المحلي",
 	postMove: "نقل إلى مجلد",
@@ -60,7 +58,6 @@ export default {
 	confirmRemoveTitle: "إزالة الوجهة؟",
 	confirmRemove:
 		"ستتم إزالة هذه الوجهة وأي قواعد تشير إليها. تستمر عمليات الرفع النشطة حتى تكتمل.",
-	testing: "جارٍ الاختبار…",
 	testOk: "نجح الاتصال",
 	testFail: "فشل الاتصال",
 	errLabelRequired: "التسمية مطلوبة.",
@@ -88,7 +85,6 @@ export default {
 	jobStatusCancelled: "ملغى",
 	cancel: "إلغاء",
 	save: "حفظ",
-	close: "إغلاق",
 
 	rules: "قواعد التوجيه",
 	rulesHint:
@@ -97,11 +93,7 @@ export default {
 	rulesNeedSink: "أضف وجهة سحابية واحدة على الأقل قبل إنشاء القواعد.",
 	addRule: "إضافة قاعدة",
 	editRule: "تحرير القاعدة",
-	clear: "مسح",
-	selected: "محددة",
 	any: "أي حجم",
-	ruleMatchSection: "التطابق عندما",
-	rulePreview: "معاينة",
 	unnamedRule: "قاعدة بلا عنوان",
 	removed: "تمت إزالة “{{label}}”",
 	deleteRule: "حذف القاعدة",
@@ -113,20 +105,12 @@ export default {
 	ruleTarget: "الإرسال إلى الوجهة",
 	ruleTargetPlaceholder: "اختر وجهة…",
 	ruleCategories: "الفئات",
-	ruleCategoriesHint: "مطابقة الملفات التي يصنّفها Risuko ضمن هذه الفئات.",
 	selectCategories: "أي فئة",
 	ruleTaskKinds: "أنواع التحميلات",
-	ruleTaskKindsHint: "التقييد بأنواع تحميل محددة. اتركه فارغًا لمطابقة أي نوع.",
 	selectTaskKinds: "أي نوع تحميل",
 	ruleExtensions: "الامتدادات",
-	ruleExtensionsHint:
-		"مفصولة بفواصل أو مسافات، بدون نقطة في البداية. مثال: mp4 mkv iso",
 	ruleSize: "حجم الملف",
 	ruleAnySize: "أي حجم",
-	ruleMinSize: "الحد الأدنى للحجم (MB)",
-	ruleMaxSize: "الحد الأقصى للحجم (MB)",
-	ruleMaxSizePlaceholder: "بلا حد",
-	ruleSizeHint: "كلا الحدين شاملان. اتركه فارغًا أو 0 للتخطي.",
 	ruleConditionsHint:
 		"يجب أن تتطابق كل الشروط المعيّنة. الصفوف الفارغة تطابق أي شيء.",
 	ruleEnabled: "مفعّل",
@@ -137,7 +121,6 @@ export default {
 	errRuleSinkRequired: "اختر وجهة للتوجيه إليها.",
 	errRuleSizeRange:
 		"يجب أن يكون الحد الأدنى للحجم أقل من الحد الأقصى أو مساويًا له.",
-	credentialSyncFailed: "فشلت مزامنة بيانات الاعتماد",
 	cat_music: "موسيقى",
 	cat_video: "فيديو",
 	cat_image: "صورة",

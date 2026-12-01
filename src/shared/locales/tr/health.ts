@@ -34,8 +34,6 @@ export default {
 		error: "Hata",
 		unknown: "Bilinmiyor",
 	},
-	"engine-not-running": "Motor çalışmıyor",
-	overall: "Genel",
 	statuses: {
 		ok: "Sağlıklı",
 		warn: "Uyarı",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "Motoru yeniden başlat",
 		"open-log-dir": "Günlük klasörünü aç",
 	},
-	summary: "{{ok}} sağlıklı, {{warn}} uyarı, {{fail}} başarısız",
 };

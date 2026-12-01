@@ -34,8 +34,6 @@ export default {
 		error: "Грешка",
 		unknown: "Неизвестно",
 	},
-	"engine-not-running": "Двигателят не работи",
-	overall: "Общо",
 	statuses: {
 		ok: "Изправен",
 		warn: "Предупреждение",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "Рестартирай двигателя",
 		"open-log-dir": "Отвори папка с дневници",
 	},
-	summary: "{{ok}} изправни, {{warn}} предупреждения, {{fail}} неуспешни",
 };

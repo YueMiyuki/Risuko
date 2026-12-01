@@ -23,7 +23,6 @@ export default {
 	username: "Usuário",
 	password: "Senha",
 	credentials: "Autenticação",
-	advanced: "Avançado",
 	allowInsecure: "Permitir certificados autoassinados",
 	allowInsecureHint:
 		"Ignora a validação do certificado TLS. Ative apenas para servidores privados confiáveis.",
@@ -53,8 +52,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Negocia TLS explícito (FTPS) no canal de controle.",
 	postAction: "Após o envio",
-	postActionHint:
-		"O que fazer com o arquivo local quando o envio for concluído.",
 	postKeep: "Manter arquivo local",
 	postTrash: "Excluir arquivo local",
 	postMove: "Mover para a pasta",
@@ -63,7 +60,6 @@ export default {
 	confirmRemoveTitle: "Remover destino?",
 	confirmRemove:
 		"Este destino e as regras que fazem referência a ele serão removidos. Os envios em andamento continuam até o fim.",
-	testing: "Testando…",
 	testOk: "Conexão bem-sucedida",
 	testFail: "Falha na conexão",
 	errLabelRequired: "O rótulo é obrigatório.",
@@ -93,7 +89,6 @@ export default {
 	jobStatusCancelled: "Cancelado",
 	cancel: "Cancelar",
 	save: "Salvar",
-	close: "Fechar",
 
 	rules: "Regras de roteamento",
 	rulesHint:
@@ -103,11 +98,7 @@ export default {
 		"Adicione pelo menos um destino na nuvem antes de criar regras.",
 	addRule: "Adicionar regra",
 	editRule: "Editar regra",
-	clear: "Limpar",
-	selected: "selecionados",
 	any: "Qualquer",
-	ruleMatchSection: "Corresponder quando",
-	rulePreview: "Pré-visualização",
 	unnamedRule: "Regra sem título",
 	removed: "“{{label}}” removido",
 	deleteRule: "Excluir regra",
@@ -119,23 +110,12 @@ export default {
 	ruleTarget: "Enviar para o destino",
 	ruleTargetPlaceholder: "Escolha um destino…",
 	ruleCategories: "Categorias",
-	ruleCategoriesHint:
-		"Corresponde a arquivos que o Risuko classifica nestas categorias.",
 	selectCategories: "Qualquer categoria",
 	ruleTaskKinds: "Tipos de tarefa",
-	ruleTaskKindsHint:
-		"Restringe a tipos de tarefa específicos. Deixe vazio para corresponder a qualquer um.",
 	selectTaskKinds: "Qualquer tipo de tarefa",
 	ruleExtensions: "Extensões",
-	ruleExtensionsHint:
-		"Separadas por vírgula ou espaço, sem ponto inicial. Exemplo: mp4 mkv iso",
 	ruleSize: "Tamanho do arquivo",
 	ruleAnySize: "qualquer",
-	ruleMinSize: "Tamanho mín. (MB)",
-	ruleMaxSize: "Tamanho máx. (MB)",
-	ruleMaxSizePlaceholder: "sem limite",
-	ruleSizeHint:
-		"Os dois limites são inclusivos. Deixe vazio ou 0 para ignorar.",
 	ruleConditionsHint:
 		"Todas as condições definidas devem ser atendidas. Linhas vazias correspondem a qualquer coisa.",
 	ruleEnabled: "Ativada",
@@ -147,7 +127,6 @@ export default {
 	errRuleSinkRequired: "Escolha um destino para o roteamento.",
 	errRuleSizeRange:
 		"O tamanho mínimo deve ser menor ou igual ao tamanho máximo.",
-	credentialSyncFailed: "Falha na sincronização das credenciais",
 	cat_music: "Música",
 	cat_video: "Vídeo",
 	cat_image: "Imagem",

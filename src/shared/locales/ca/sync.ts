@@ -1,5 +1,4 @@
 export default {
-	sync: "Sincronització",
 	"cloud-sync": "Sincronització al núvol",
 	"cloud-sync-description":
 		"Sincronitza les teves preferències entre dispositius amb emmagatzematge al núvol.",
@@ -22,8 +21,6 @@ export default {
 		"Envia les preferències locals al núvol o recupera-les del núvol en aquest dispositiu.",
 	"cloud-sync-push": "Envia al núvol",
 	"cloud-sync-pull": "Recupera del núvol",
-	"cloud-sync-sync-now": "Sincronitza ara",
-	"cloud-sync-restore": "Restaura des del núvol",
 	"cloud-sync-syncing": "Sincronitzant...",
 	"cloud-sync-success": "Preferències sincronitzades correctament",
 	"cloud-sync-restore-success": "Preferències restaurades des del núvol",
@@ -50,7 +47,6 @@ export default {
 	"category-system": "Sistema",
 	"category-engine": "Motor extern",
 	"category-dns": "DNS",
-	"category-protocols": "Protocols",
 	"category-logs": "Registres",
 	"category-credentials": "Credencials",
 	"category-bittorrent": "BitTorrent",
@@ -74,12 +70,10 @@ export default {
 	"login-github": "Continua amb GitHub",
 	"login-invalid-email": "Introdueix una adreça de correu electrònic vàlida",
 	"login-invalid-code": "Introdueix un codi vàlid de 6 dígits",
-	"login-fail": "Ha fallat l'inici de sessió",
 	"login-otp-fail": "No s'ha pogut enviar el codi de verificació",
 	"login-verify-fail": "Codi de verificació no vàlid o caducat",
 	"login-verify-success": "Sessió iniciada correctament",
 	"login-logged-in-as": "Sessió iniciada com a",
-	"login-token-invalid": "La sessió ha caducat, torna a iniciar sessió",
 	"login-no-methods":
 		"Aquest servidor no té cap mètode d'inici de sessió disponible",
 	"login-required": "Inicia sessió per activar la sincronització al núvol",

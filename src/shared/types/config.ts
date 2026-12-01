@@ -1,4 +1,3 @@
-import type { SavedCredential } from "./credential";
 import type {
 	UsenetArchiveLimits,
 	UsenetCleanupMode,
@@ -41,6 +40,11 @@ interface TaskRoutingRule {
 	enabled: boolean;
 }
 
+export interface DefaultProtocolClients {
+	supported: boolean;
+	groups: Record<string, boolean>;
+}
+
 export interface AppConfig {
 	locale: string;
 	theme?: string;
@@ -80,19 +84,11 @@ export interface AppConfig {
 	btUploadRateLimit?: number;
 	historyDirectories?: string[];
 	favoriteDirectories?: string[];
-	savedCredentials?: SavedCredential[];
 	usenetProfiles?: UsenetProviderProfile[];
 	usenetArchiveLimits?: UsenetArchiveLimits;
 	usenetCleanupMode?: UsenetCleanupMode;
 	usenetLimitsAdjusted?: boolean;
-	protocols?: {
-		magnet?: boolean | string;
-		thunder?: boolean | string;
-		ed2k?: boolean | string;
-		adc?: boolean | string;
-		gnutella?: boolean | string;
-		g2?: boolean | string;
-	};
+	defaultClientOff?: string[];
 	proxy?: ProxyConfig;
 	openAtLogin?: boolean;
 	preventSleepWhileDownloading?: boolean;
@@ -121,7 +117,6 @@ export interface AppConfig {
 	ed2KEnableKad?: boolean | string;
 	ed2KEnableUpload?: boolean | string;
 	ed2KKadPort?: number | string;
-	cloudSyncEnabled?: boolean;
 	cloudSyncAuto?: boolean;
 	cloudSyncCategories?: string[];
 	cloudSyncToken?: string;

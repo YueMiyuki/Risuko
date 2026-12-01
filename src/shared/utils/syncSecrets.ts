@@ -13,7 +13,10 @@ export const SECRET_SYNC_KEYS: readonly string[] = [
 	"header",
 ];
 
-export const RETIRED_SYNC_CATEGORIES: readonly string[] = ["credentials"];
+export const RETIRED_SYNC_CATEGORIES: readonly string[] = [
+	"credentials",
+	"protocols",
+];
 
 const SECRET_OPTION_PARTS = [
 	"passwd",

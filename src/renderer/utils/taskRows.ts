@@ -111,7 +111,7 @@ export function fillRowFiles<T extends { gid: string; files?: unknown }>(
 	return filled;
 }
 
-export function deepEqual(a: unknown, b: unknown): boolean {
+function deepEqual(a: unknown, b: unknown): boolean {
 	if (a === b) {
 		return true;
 	}

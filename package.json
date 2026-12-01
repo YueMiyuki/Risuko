@@ -53,7 +53,6 @@
 		"@tauri-apps/plugin-deep-link": "^2.6.3",
 		"@tauri-apps/plugin-dialog": "^2.8.4",
 		"@tauri-apps/plugin-notification": "^2.8.1",
-		"@tauri-apps/plugin-process": "^2.4.0",
 		"@tauri-apps/plugin-updater": "^2.14.1",
 		"@vueuse/core": "^15.0.0",
 		"cnfast": "^0.2.0",
@@ -64,7 +63,6 @@
 		"vue-sonner": "^2.0.9"
 	},
 	"devDependencies": {
-		"@bany/curl-to-json": "^1.2.10",
 		"@biomejs/biome": "2.6.8",
 		"@tailwindcss/vite": "^4.3.5",
 		"@tauri-apps/cli": "^2.12.6",

@@ -9,8 +9,6 @@
     </div>
     <ui-tooltip
       class="item"
-      effect="dark"
-      placement="bottom"
       :content="allVisibleTasksSelected ? $t('task.deselect-all-task') : $t('task.select-all-task')"
     >
       <button
@@ -26,8 +24,6 @@
     </ui-tooltip>
     <ui-tooltip
       class="item"
-      effect="dark"
-      placement="bottom"
       :content="$t('task.delete-selected-tasks')"
       v-if="currentList !== 'stopped'"
     >
@@ -43,7 +39,7 @@
         <Trash2 :size="14" />
       </button>
     </ui-tooltip>
-    <ui-tooltip class="item" effect="dark" placement="bottom" :content="$t('task.refresh-list')">
+    <ui-tooltip class="item" :content="$t('task.refresh-list')">
       <button
         type="button"
         class="task-action"
@@ -56,8 +52,6 @@
     </ui-tooltip>
     <ui-tooltip
       class="item"
-      effect="dark"
-      placement="bottom"
       :content="hasSelection ? $t('task.resume-selected-tasks') : $t('task.resume-all-task')"
     >
       <button
@@ -72,8 +66,6 @@
     </ui-tooltip>
     <ui-tooltip
       class="item"
-      effect="dark"
-      placement="bottom"
       :content="hasSelection ? $t('task.pause-selected-tasks') : $t('task.pause-all-task')"
     >
       <button
@@ -88,8 +80,6 @@
     </ui-tooltip>
     <ui-tooltip
       class="item"
-      effect="dark"
-      placement="bottom"
       :content="$t('task.purge-record')"
       v-if="currentList === 'stopped'"
     >

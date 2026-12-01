@@ -54,7 +54,6 @@ pub enum TaskKind {
     Adc,
     Gnutella,
     G2,
-    Gift,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,8 +65,6 @@ pub struct UsenetTaskOptions {
     pub cleanup_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_limits: Option<serde_json::Value>,
-    #[serde(default)]
-    pub archive_limit_override_confirmed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,8 +374,7 @@ impl DownloadTask {
             | TaskKind::Ftp
             | TaskKind::Adc
             | TaskKind::Gnutella
-            | TaskKind::G2
-            | TaskKind::Gift => !self.uris.is_empty(),
+            | TaskKind::G2 => !self.uris.is_empty(),
             TaskKind::Metalink => !self.files.is_empty(),
             TaskKind::Usenet => self.usenet.is_some(),
             TaskKind::Torrent => true,
@@ -572,108 +568,6 @@ impl DownloadTask {
         self.usenet.as_ref().is_some_and(|usenet| {
             !usenet.files.is_empty() && usenet.files.iter().all(|file| file.segments.is_empty())
         })
-    }
-
-    pub fn new_ed2k(
-        gid: String,
-        uri: String,
-        file_name: String,
-        file_size: u64,
-        dir: String,
-        tag: Option<String>,
-        options: Map<String, Value>,
-    ) -> Self {
-        let out = if !file_name.is_empty() {
-            file_name.clone()
-        } else {
-            options
-                .get("out")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
-
-        let file_path = if !out.is_empty() {
-            format!("{}/{}", dir, out)
-        } else {
-            String::new()
-        };
-
-        let initial_files = vec![DownloadFile {
-            index: "1".to_string(),
-            path: file_path,
-            length: file_size.to_string(),
-            completed_length: "0".to_string(),
-            selected: "true".to_string(),
-            uris: vec![FileUri {
-                uri: uri.clone(),
-                status: "waiting".to_string(),
-            }],
-        }];
-
-        Self {
-            gid,
-            kind: TaskKind::Ed2k,
-            uris: vec![uri],
-            dir,
-            out,
-            total_length: file_size,
-            files: initial_files,
-            options,
-            tag,
-            created_at: now_ms(),
-            ..Default::default()
-        }
-    }
-
-    pub fn new_m3u8(
-        gid: String,
-        uri: String,
-        out: String,
-        dir: String,
-        tag: Option<String>,
-        options: Map<String, Value>,
-    ) -> Self {
-        let out = if !out.is_empty() {
-            out
-        } else {
-            options
-                .get("out")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
-
-        let file_path = if !out.is_empty() {
-            format!("{}/{}", dir, out)
-        } else {
-            String::new()
-        };
-
-        let initial_files = vec![DownloadFile {
-            index: "1".to_string(),
-            path: file_path,
-            length: "0".to_string(),
-            completed_length: "0".to_string(),
-            selected: "true".to_string(),
-            uris: vec![FileUri {
-                uri: uri.clone(),
-                status: "waiting".to_string(),
-            }],
-        }];
-
-        Self {
-            gid,
-            kind: TaskKind::M3u8,
-            uris: vec![uri],
-            dir,
-            out,
-            files: initial_files,
-            options,
-            tag,
-            created_at: now_ms(),
-            ..Default::default()
-        }
     }
 
     pub fn new_ftp(
@@ -1057,7 +951,6 @@ mod tests {
             TaskKind::Adc,
             TaskKind::Gnutella,
             TaskKind::G2,
-            TaskKind::Gift,
         ] {
             let mut task = DownloadTask {
                 kind,
@@ -1252,8 +1145,9 @@ mod tests {
     #[test]
     fn new_ed2k_sets_file_size() {
         let opts = Map::new();
-        let task = DownloadTask::new_ed2k(
+        let task = DownloadTask::new_simple_protocol(
             "gid3".into(),
+            TaskKind::Ed2k,
             "ed2k://|file|test.bin|1024|hash|/".into(),
             "test.bin".into(),
             1024,
@@ -1272,10 +1166,12 @@ mod tests {
     #[test]
     fn new_m3u8_basic() {
         let opts = Map::new();
-        let task = DownloadTask::new_m3u8(
+        let task = DownloadTask::new_simple_protocol(
             "gid4".into(),
+            TaskKind::M3u8,
             "http://example.com/stream.m3u8".into(),
             "stream.ts".into(),
+            0,
             "/dl".into(),
             None,
             opts,
@@ -1785,8 +1681,9 @@ mod tests {
 
     #[test]
     fn rpc_status_ed2k_has_ed2k_link() {
-        let task = DownloadTask::new_ed2k(
+        let task = DownloadTask::new_simple_protocol(
             "egid".into(),
+            TaskKind::Ed2k,
             "ed2k://|file|test|100|hash|/".into(),
             "test".into(),
             100,
@@ -1803,8 +1700,9 @@ mod tests {
 
     #[test]
     fn a_seeding_task_reports_how_long_it_has_seeded() {
-        let ed2k = DownloadTask::new_ed2k(
+        let ed2k = DownloadTask::new_simple_protocol(
             "egid".into(),
+            TaskKind::Ed2k,
             "ed2k://|file|test|100|hash|/".into(),
             "test".into(),
             100,
@@ -1839,8 +1737,9 @@ mod tests {
 
     #[test]
     fn rpc_status_ed2k_includes_kad_status_and_filtered_status() {
-        let mut task = DownloadTask::new_ed2k(
+        let mut task = DownloadTask::new_simple_protocol(
             "egid".into(),
+            TaskKind::Ed2k,
             "ed2k://|file|test|100|hash|/".into(),
             "test".into(),
             100,

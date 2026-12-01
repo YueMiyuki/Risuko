@@ -62,7 +62,7 @@ export default {
 			default: null,
 		},
 	},
-	emits: ["update:modelValue", "change"],
+	emits: ["change"],
 	data() {
 		return {
 			currentValue: this.modelValue ?? APP_THEME.AUTO,
@@ -96,7 +96,6 @@ export default {
 			}
 		},
 		currentValue(val) {
-			this.$emit("update:modelValue", val);
 			this.$emit("change", val);
 		},
 	},

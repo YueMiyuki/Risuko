@@ -34,8 +34,6 @@ export default {
 		error: "오류",
 		unknown: "알 수 없음",
 	},
-	"engine-not-running": "엔진이 실행 중이 아닙니다",
-	overall: "전체",
 	statuses: {
 		ok: "정상",
 		warn: "경고",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "엔진 재시작",
 		"open-log-dir": "로그 폴더 열기",
 	},
-	summary: "{{ok}} 정상, {{warn}} 경고, {{fail}} 실패",
 };

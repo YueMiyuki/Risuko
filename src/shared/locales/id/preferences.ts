@@ -3,17 +3,11 @@ export default {
 	advanced: "Pengaturan Lanjut",
 	cloudSinks: "Tujuan Cloud",
 	usenet: "Usenet",
-	search: "Cari",
 	"search-placeholder": "Cari semua preferensi",
 	"search-all-tabs": "Semua preferensi",
 	"search-results": "{{count}} pengaturan yang cocok",
 	"search-no-results": "Tidak ada pengaturan yang cocok",
 	"search-clear": "Hapus pencarian",
-	"search-go-to-tab": "Buka pengaturan",
-	"search-more-results":
-		"Persempit pencarian Anda untuk melihat lebih banyak hasil",
-	"usenet-tips":
-		"Kelola penyedia NNTP dan pengaturan bawaan pembersihan arsip yang aman.",
 	"usenet-profiles": "Profil Penyedia",
 	"usenet-profiles-tips":
 		"Atur prioritas penyedia, keamanan, autentikasi, dan batas koneksi.",
@@ -91,9 +85,6 @@ export default {
 	"usenet-cleanup-par2": "Hapus berkas PAR2",
 	"usenet-cleanup-par2-tips":
 		"Menghapus berkas paritas tetapi mempertahankan volume arsip yang diunduh.",
-	"usenet-cleanup-all": "Hapus PAR2 dan volume arsip",
-	"usenet-cleanup-all-tips":
-		"Menghapus berkas paritas dan volume arsip setelah ekstraksi berhasil.",
 	"usenet-archive-safety": "Keamanan arsip",
 	"usenet-limits-defaults":
 		"Batas per tugas melindungi penyimpanan dan pemrosesan selama verifikasi dan ekstraksi.",
@@ -102,7 +93,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} entri · {{total}} total ekspansi · {{perEntry}} per entri",
 	"usenet-limits-secondary-summary":
-		"rasio {{ratio}}:1 · {{depth}} tingkat bersarang · cadangan ruang kosong {{reserve}} · {{hours}} jam aktif",
+		"rasio {{ratio}}:1 · cadangan ruang kosong {{reserve}} · {{hours}} jam aktif",
 	"usenet-customize-limits": "Sesuaikan batas",
 	"usenet-hide-limits": "Sembunyikan batas",
 	"usenet-limits-adjusted": "Batas yang disinkronkan telah disesuaikan",
@@ -111,12 +102,10 @@ export default {
 	"usenet-max-entries": "Entri maksimum",
 	"usenet-max-expanded": "Total ukuran hasil ekstraksi",
 	"usenet-max-entry": "Ukuran per entri",
-	"usenet-max-depth": "Kedalaman penyarangan",
 	"usenet-max-ratio": "Rasio kompresi",
 	"usenet-free-space-reserve": "Cadangan ruang kosong",
 	"usenet-max-active-time": "Waktu pemrosesan aktif",
 	"usenet-unit-entries": "entri",
-	"usenet-unit-levels": "tingkat",
 	"usenet-unit-hours": "jam",
 	"usenet-limits-hard-cap":
 		"Nilai tidak boleh melebihi empat kali pengaturan bawaan platform. Penimpaan per tugas tetap dikonfirmasi terpisah.",
@@ -132,8 +121,6 @@ export default {
 	"remove-history-directory": "Hapus direktori dari riwayat",
 	startup: "Memulai",
 	"open-at-login": "Buka saat login",
-	"keep-window-state":
-		"Pertahankan ukuran dan posisi jendela aplikasi saat keluar",
 	"auto-resume-all": "Otomatis lanjutkan semua tugas yang belum selesai",
 	"default-dir": "Lokasi Bawaan",
 	"file-category-dirs": "Jalur Kategori",
@@ -152,12 +139,9 @@ export default {
 	"file-category-document": "Dokumen",
 	"file-category-compressed": "Terkompresi",
 	"file-category-program": "Program",
-	"mas-default-dir-tips":
-		"Karena pembatasan dari App Store, direktori unduhan default direkomendasikan untuk disetel ke ~/Downloads",
 	"transfer-settings": "Transfer Setting",
 	"transfer-speed-upload": "Limit Unggah",
 	"transfer-speed-download": "Limit Unduh",
-	"transfer-speed-unlimited": "Tak Terbatas",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Simpan tautan magnet sebagai file torrent",
 	"bt-create-subfolder": "Kelompokkan torrent multi-berkas ke dalam subfolder",
@@ -166,8 +150,6 @@ export default {
 	"bt-upload-rate-limit": "Limit unggah BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Membatasi unggahan BitTorrent selain limit unggah global. 0 berarti tanpa batas terpisah.",
-	"bt-auto-download-content":
-		"Secara otomatis mengunduh magnet dan konten torrent",
 	"bt-force-encryption": "Memaksa enkripsi paksa BT",
 	"keep-seeding":
 		"Terus lakukan penyemaian sampai menghentikannya secara manual",
@@ -177,7 +159,6 @@ export default {
 	"task-manage": "Pengelola Tugas",
 	"max-concurrent-downloads": "Maksimal tugas aktif",
 	"connections-per-task": "Koneksi per tugas",
-	"max-connection-per-server": "Maksimal koneksi per server",
 	"auto-retry": "Coba lagi otomatis tugas yang gagal",
 	"auto-retry-strategy": "Mode interval percobaan ulang",
 	"auto-retry-strategy-static": "Tetap",
@@ -228,7 +209,6 @@ export default {
 		"Gunakan waktu modifikasi berkas jarak jauh saat menyimpan",
 	"use-remote-file-time-tips":
 		"Atur waktu modifikasi berkas sesuai stempel waktu dari server jarak jauh",
-	continue: "Lanjutkan",
 	"task-completed-notify": "Pemberitahuan setelah pengunduhan selesai",
 	"clipboard-watch": "Pantau papan klip untuk tautan unduhan",
 	"clipboard-watch-tips":
@@ -248,10 +228,7 @@ export default {
 	"shutdown-countdown-title": "Mematikan dalam {{seconds}} dtk…",
 	"shutdown-countdown-cancel": "Batal",
 	"shutdown-failed": "Gagal mematikan komputer. Periksa izin.",
-	"auto-purge-record":
-		"Otomatis bersihkan catatan unduhan saat keluar dari aplikasi",
 	"purge-record-on-start": "Bersihkan catatan unduhan saat aplikasi dimulai",
-	ui: "UI",
 	appearance: "Penampilan",
 	"theme-auto": "Auto",
 	"theme-light": "Terang",
@@ -271,13 +248,10 @@ export default {
 	"font-size-large-short": "Besar",
 	"font-size-extra-large": "Sangat besar",
 	"font-size-extra-large-short": "Sangat besar",
-	"auto-hide-window": "Sembunyikan Otomatis Jendela",
 	"run-mode": "Jalankan Sebagai",
 	"run-mode-standard": "Aplikasi Standar",
 	"run-mode-tray": "Aplikasi Tray",
-	"run-mode-hide-tray": "Sembunyikan Aplikasi Tray",
 	"tray-speedometer": "Baki menu bar menunjukkan kecepatan waktu-nyata",
-	"show-progress-bar": "Tampilkan bilah kemajuan unduhan",
 	language: "Bahasa",
 	"change-language": "Ubah Bahasa",
 	"hide-app-menu": "Sembunyikan Menu Aplikasi (hanya: Windows & Linux)",
@@ -392,10 +366,6 @@ export default {
 	"ftp-username": "Nama Pengguna FTP",
 	"ftp-password": "Kata Sandi FTP",
 	"sftp-private-key": "Jalur Kunci Privat SSH",
-	"sftp-private-key-content": "Isi Kunci Privat SSH",
-	"sftp-private-key-tips":
-		"Jalur ke berkas kunci privat PEM, mis. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips": "Tempel isi kunci privat PEM di sini",
 	"sftp-key-passphrase": "Frasa Sandi Kunci",
 	"sftp-key-passphrase-tips":
 		"Biarkan kosong jika kunci tidak memiliki frasa sandi",
@@ -413,7 +383,6 @@ export default {
 	"bt-port": "Dengarkan Port BT",
 	"dht-port": "Dengarkan Port DHT",
 	"ed2k-port": "Port Dengar ed2k",
-	security: "Keamanan",
 	rpc: "RPC",
 	"rpc-host": "Alamat Server",
 	"rpc-host-local": "Hanya perangkat ini",
@@ -465,7 +434,6 @@ export default {
 	"saved-cookies-browser": "Browser",
 	"saved-cookies-count": "Cookie",
 	"saved-cookies-imported": "Diimpor",
-	"saved-cookies-actions": "Tindakan",
 	"saved-cookies-clear": "Hapus semua",
 	"saved-cookies-confirm-clear":
 		"Hapus semua kredensial domain tersimpan? Unduhan berikutnya di situs tersebut mungkin gagal sampai Anda mengimpor ulang.",
@@ -482,7 +450,6 @@ export default {
 		"Direktori log kustom (kosongkan untuk bawaan)",
 	"log-dir-override-tips":
 		"Log saat ini ditulis ke {{path}}. Menetapkan direktori kustom (mis. di dalam Downloads) membuatnya terlihat oleh pengelola berkas mana pun. Perubahan berlaku setelah aplikasi dimulai ulang.",
-	"download-session-path": "Lokasi Session Unduhan",
 	"session-reset": "Reset sesi unduhan",
 	"session-reset-confirm": "Anda yakin ingin mereset sesi unduhan?",
 	"factory-reset": "Reset Pabrik",
@@ -495,16 +462,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Integrasi Daemon giFT",
-	"gift-enabled": "Aktifkan delegasi giFT",
-	"gift-host": "Host giFT",
-	"gift-port": "Port giFT",
-	"gift-not-detected":
-		"Daemon giFT tidak terdeteksi pada host:port yang dikonfigurasi.",
-	"browser-extensions": "Ekstensi",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "Disediakan oleh komunitas, ",
-	"baidu-exporter-help": "Klik di sini untuk penggunaan",
 	"auto-update": "Pembaruan Otomatis",
 	"auto-check-update": "Secara otomatis memeriksa pembaruan",
 	"last-check-update-time": "Terakhir Kali Memeriksa Pembaruan",
@@ -531,22 +488,9 @@ export default {
 	"not-saved-confirm":
 		"Preferensi yang dimodifikasi akan hilang, apakah Anda yakin untuk keluar?",
 	"saved-credentials": "Kredensial Tersimpan",
-	"saved-credentials-description":
-		"Kelola kredensial autentikasi tersimpan untuk unduhan",
-	"no-saved-credentials": "Tidak ada kredensial tersimpan",
-	"credential-host": "Host",
-	"credential-label": "Label",
-	"credential-protocol": "Protokol",
-	"credential-last-used": "Terakhir Digunakan",
-	"credential-delete": "Hapus Kredensial",
-	"credential-delete-confirm":
-		"Anda yakin ingin menghapus kredensial tersimpan ini?",
 	"vault-enabled": "Rahasia disimpan di keychain OS",
 	"vault-disabled":
 		"Keychain OS tidak tersedia — rahasia disimpan sebagai teks biasa",
-	"credential-encrypted-badge": "Disimpan di keychain OS",
-	"credential-vault-unavailable":
-		"Keychain OS tidak dapat dijangkau; kredensial baru akan disimpan sebagai teks biasa",
 	"speed-limit-enabled": "Aktifkan batas kecepatan",
 	"speed-limit-enabled-description":
 		"Terapkan batas di bawah. Jika nonaktif, unduhan berjalan dengan kecepatan penuh; nilainya tetap disimpan.",

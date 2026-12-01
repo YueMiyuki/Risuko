@@ -9,7 +9,6 @@ export default {
 	"send-title": "Kirim berkas",
 	"send-description":
 		"Pilih berkas yang akan dibagikan. Penerima memasukkan kode atau membuka tautan.",
-	"choose-files": "Pilih berkas",
 	"add-files": "Tambah berkas",
 	"add-folder": "Tambah folder",
 	"generate-code": "Buat kode",

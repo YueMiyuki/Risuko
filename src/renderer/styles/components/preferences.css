@@ -234,8 +234,8 @@
 	}
 	@media (min-width: 568px) {
 		.preference-search-results-inner {
-			padding-left: 36px;
-			padding-right: 36px;
+			padding-inline-start: 36px;
+			padding-inline-end: 36px;
 		}
 	}
 	.settings-tab {
@@ -339,7 +339,7 @@
 		color: var(--muted-foreground);
 	}
 	.settings-section-content {
-		padding-left: 44px;
+		padding-inline-start: 44px;
 		display: flex;
 		flex-direction: column;
 	}
@@ -566,14 +566,6 @@
 		flex: 1 1 0;
 		min-width: 0;
 	}
-	.action-link {
-		cursor: pointer;
-		color: var(--primary);
-		font-weight: 500;
-	}
-	.action-link:hover {
-		text-decoration: underline;
-	}
 	.ua-group {
 		display: flex;
 		flex-wrap: wrap;
@@ -591,7 +583,7 @@
 		align-items: center;
 		gap: 1px;
 		white-space: nowrap;
-		margin-right: 5px;
+		margin-inline-end: 5px;
 	}
 	.form-info a:hover {
 		text-decoration: underline;
@@ -610,7 +602,7 @@
 		font-size: 12px;
 	}
 	.proxy-scope-desc {
-		padding-left: 28px;
+		padding-inline-start: 28px;
 		font-size: 11px;
 		color: var(--muted-foreground);
 		line-height: 1.4;
@@ -629,9 +621,6 @@
 		border-radius: calc(var(--radius) - 2px);
 		padding: 12px 14px;
 		min-width: 0;
-	}
-	.dev-path-card--wide {
-		grid-column: 1 / -1;
 	}
 	.dev-path-card-header {
 		display: flex;
@@ -653,10 +642,6 @@
 	}
 	.dev-log-level-select {
 		width: 100%;
-	}
-	.dev-path-input {
-		font-size: 12px;
-		font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
 	}
 	.input-group.dev-log-path-group {
 		align-items: stretch;
@@ -690,7 +675,7 @@
 	.input-group--bordered > .input-append.dev-log-path-actions {
 		gap: 0;
 		padding: 0;
-		border-left: 1px solid var(--border);
+		border-inline-start: 1px solid var(--border);
 		background: var(--muted);
 	}
 	.input-append.dev-log-path-actions .select-directory.ui-button,
@@ -927,49 +912,6 @@
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-	}
-	.credential-manager-item-meta {
-		display: flex;
-		align-items: center;
-		gap: 8px;
-		flex-shrink: 0;
-	}
-	.credential-manager-item-date {
-		font-size: 12px;
-		color: #9ca3af;
-	}
-	.credential-manager-item-delete {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		width: 28px;
-		height: 28px;
-		border: none;
-		background: transparent;
-		color: #9ca3af;
-		cursor: pointer;
-		border-radius: calc(var(--radius) - 2px);
-		transition:
-			color 0.15s,
-			background 0.15s;
-	}
-	.credential-manager-item-delete:hover {
-		color: #ef4444;
-		background: rgba(239, 68, 68, 0.08);
-	}
-	.credential-manager-item-vaulted {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		padding: 1px 5px;
-		border-radius: 3px;
-		background: rgba(34, 197, 94, 0.12);
-		color: #16a34a;
-		flex-shrink: 0;
-	}
-	.dark .credential-manager-item-vaulted {
-		background: rgba(34, 197, 94, 0.18);
-		color: #4ade80;
 	}
 	.credential-manager-status {
 		display: flex;

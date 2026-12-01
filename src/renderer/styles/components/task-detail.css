@@ -16,7 +16,7 @@
 		display: flex;
 		flex-direction: column;
 		min-height: 0;
-		border-left: 1px solid var(--border);
+		border-inline-start: 1px solid var(--border);
 		background: var(--bg);
 	}
 	.task-detail-header {
@@ -66,13 +66,13 @@
 		flex: 1;
 	}
 	.task-detail-pane .action-wrapper-left {
-		text-align: left;
+		text-align: start;
 	}
 	.task-detail-pane .action-wrapper-center > .task-item-actions {
 		margin: 0 auto;
 	}
 	.task-detail-pane .action-wrapper-right {
-		text-align: right;
+		text-align: end;
 	}
 	.task-detail-pane .task-item-actions,
 	.task-detail-drawer .task-item-actions {
@@ -107,6 +107,10 @@
 		color: var(--foreground);
 		cursor: pointer;
 	}
+	[dir="rtl"] .task-detail-close {
+		right: auto;
+		left: 1.25rem;
+	}
 	.task-detail-close:hover {
 		background: var(--accent);
 	}
@@ -136,7 +140,7 @@
 		flex: 1;
 	}
 	.task-detail-drawer .action-wrapper-left {
-		text-align: left;
+		text-align: start;
 	}
 	.task-detail-drawer .action-wrapper-center {
 		padding: 1px 0;
@@ -145,7 +149,7 @@
 		margin: 0 auto;
 	}
 	.task-detail-drawer .action-wrapper-right {
-		text-align: right;
+		text-align: end;
 	}
 	.task-detail-tab {
 		height: 100%;
@@ -307,7 +311,7 @@
 		font-size: 10px;
 		line-height: 1;
 		color: var(--muted-foreground);
-		text-align: right;
+		text-align: end;
 		font-variant-numeric: tabular-nums;
 	}
 	.activity-progress {
@@ -331,7 +335,7 @@
 		color: var(--muted-foreground);
 	}
 	.activity-progress-remaining {
-		margin-left: auto;
+		margin-inline-start: auto;
 		color: var(--muted-foreground);
 		font-size: 12px;
 	}
@@ -367,7 +371,7 @@
 		min-width: 0;
 	}
 	.split-progress-value {
-		text-align: right;
+		text-align: end;
 		font-size: 11px;
 		color: var(--muted-foreground);
 		font-variant-numeric: tabular-nums;
@@ -415,7 +419,7 @@
 		font-size: 0;
 	}
 	.files-toolbar-summary {
-		text-align: right;
+		text-align: end;
 		font-size: 13px;
 		color: var(--muted-foreground);
 		line-height: 1.75rem;
@@ -429,7 +433,7 @@
 		display: flex;
 		flex-direction: column;
 		margin-top: 0;
-		padding-left: 0;
+		padding-inline-start: 0;
 	}
 	.task-files--detail .files-toolbar {
 		flex-shrink: 0;
@@ -483,7 +487,7 @@
 		border-radius: 4px;
 	}
 	.task-files-num {
-		text-align: right;
+		text-align: end;
 		font-variant-numeric: tabular-nums;
 	}
 	.task-files-bar {

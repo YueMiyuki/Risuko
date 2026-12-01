@@ -166,13 +166,6 @@ impl SessionManager {
     pub fn save(&self, tasks: &[DownloadTask]) -> Result<(), String> {
         self.write(&Self::encode(tasks)?)
     }
-
-    pub fn cleanup_legacy(config_dir: &Path) {
-        let legacy = config_dir.join("download.session");
-        if legacy.exists() {
-            let _ = fs::remove_file(&legacy);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -366,23 +359,6 @@ mod tests {
 
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].gid, "kept");
-    }
-
-    #[test]
-    fn cleanup_legacy_removes_old_session() {
-        let dir = TempDir::new().unwrap();
-        let legacy = dir.path().join("download.session");
-        fs::write(&legacy, "old data").unwrap();
-        assert!(legacy.exists());
-
-        SessionManager::cleanup_legacy(dir.path());
-        assert!(!legacy.exists());
-    }
-
-    #[test]
-    fn cleanup_legacy_no_op_when_missing() {
-        let dir = TempDir::new().unwrap();
-        SessionManager::cleanup_legacy(dir.path());
     }
 
     #[test]

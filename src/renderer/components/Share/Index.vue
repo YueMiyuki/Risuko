@@ -977,7 +977,7 @@ export default defineComponent({
 
 .share-path-row {
   display: flex;
-  padding-left: 30px;
+  padding-inline-start: 30px;
 }
 
 .share-result-status-icon {
@@ -1007,16 +1007,6 @@ export default defineComponent({
   display: flex;
   justify-content: flex-end;
   margin-top: 12px;
-}
-
-.share-code-card {
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
-  border-radius: 14px;
-  padding: 20px;
-  background: var(--card, transparent);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
 }
 
 .share-code-label {
@@ -1055,15 +1045,6 @@ export default defineComponent({
 
 .share-copy-btn {
   flex: 0 0 auto;
-}
-
-.share-status-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 12px;
-  font-size: 13px;
-  color: var(--muted-foreground);
 }
 
 .share-badge {

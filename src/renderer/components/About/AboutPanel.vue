@@ -26,7 +26,7 @@
           <dd class="about-spec-value">{{ engineInfo?.version || '--' }}</dd>
         </div>
         <div
-          v-if="!isMas && engineInfo?.enabledFeatures?.length"
+          v-if="engineInfo?.enabledFeatures?.length"
           class="about-spec about-spec--stack"
         >
           <dt>{{ $t('about.features') }}</dt>
@@ -96,7 +96,7 @@
           <a
             target="_blank"
             rel="noopener noreferrer"
-            href="https://github.com/YueMiyuki/Risuko/blob/master/LICENSE"
+            href="https://github.com/YueMiyuki/Risuko/blob/main/LICENSE"
           >
             {{ $t('about.license') }}
           </a>
@@ -168,9 +168,6 @@ export default {
 	computed: {
 		engineInfo() {
 			return useAppStore().engineInfo;
-		},
-		isMas() {
-			return is.mas();
 		},
 		updaterAvailable() {
 			return isDesktopUpdaterAvailable();

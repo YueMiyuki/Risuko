@@ -35,8 +35,6 @@ export default {
 		error: "Kesalahan",
 		unknown: "Tidak diketahui",
 	},
-	"engine-not-running": "Mesin tidak berjalan",
-	overall: "Keseluruhan",
 	statuses: {
 		ok: "Sehat",
 		warn: "Peringatan",
@@ -58,5 +56,4 @@ export default {
 		"restart-engine": "Mulai ulang mesin",
 		"open-log-dir": "Buka folder log",
 	},
-	summary: "{{ok}} sehat, {{warn}} peringatan, {{fail}} gagal",
 };

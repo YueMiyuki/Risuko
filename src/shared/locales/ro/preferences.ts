@@ -3,17 +3,11 @@ export default {
 	advanced: "Avansate",
 	cloudSinks: "Destinații cloud",
 	usenet: "Usenet",
-	search: "Caută",
 	"search-placeholder": "Caută în toate preferințele",
 	"search-all-tabs": "Toate preferințele",
 	"search-results": "Setări potrivite: {{count}}",
 	"search-no-results": "Nu s-a găsit nicio setare potrivită",
 	"search-clear": "Șterge căutarea",
-	"search-go-to-tab": "Deschide setarea",
-	"search-more-results":
-		"Restrângeți căutarea pentru a vedea mai multe rezultate",
-	"usenet-tips":
-		"Gestionați furnizorii NNTP și valorile implicite pentru curățarea sigură a arhivelor.",
 	"usenet-profiles": "Profiluri de furnizori",
 	"usenet-profiles-tips":
 		"Configurați prioritatea furnizorului, securitatea, autentificarea și limitele de conexiuni.",
@@ -93,9 +87,6 @@ export default {
 	"usenet-cleanup-par2": "Șterge fișierele PAR2",
 	"usenet-cleanup-par2-tips":
 		"Elimină fișierele de paritate, dar păstrează volumele de arhivă descărcate.",
-	"usenet-cleanup-all": "Șterge fișierele PAR2 și volumele arhivei",
-	"usenet-cleanup-all-tips":
-		"Elimină fișierele de paritate și volumele arhivei după ce extragerea reușește.",
 	"usenet-archive-safety": "Siguranța arhivelor",
 	"usenet-limits-defaults":
 		"Limitele la nivel de sarcină protejează stocarea și procesarea în timpul verificării și extragerii.",
@@ -104,7 +95,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} intrări · {{total}} expansiune totală · {{perEntry}} per intrare",
 	"usenet-limits-secondary-summary":
-		"raport {{ratio}}:1 · {{depth}} niveluri imbricate · {{reserve}} rezervă de spațiu liber · {{hours}} ore active",
+		"raport {{ratio}}:1 · {{reserve}} rezervă de spațiu liber · {{hours}} ore active",
 	"usenet-customize-limits": "Personalizează limitele",
 	"usenet-hide-limits": "Ascunde limitele",
 	"usenet-limits-adjusted": "Limitele sincronizate au fost ajustate",
@@ -113,12 +104,10 @@ export default {
 	"usenet-max-entries": "Număr maxim de intrări",
 	"usenet-max-expanded": "Dimensiunea totală extinsă",
 	"usenet-max-entry": "Dimensiunea unei singure intrări",
-	"usenet-max-depth": "Adâncimea de imbricare",
 	"usenet-max-ratio": "Raport de compresie",
 	"usenet-free-space-reserve": "Rezervă de spațiu liber",
 	"usenet-max-active-time": "Timp activ de procesare",
 	"usenet-unit-entries": "intrări",
-	"usenet-unit-levels": "niveluri",
 	"usenet-unit-hours": "ore",
 	"usenet-limits-hard-cap":
 		"Valorile nu pot depăși de patru ori valorile implicite ale platformei. Suprascrierile per sarcină rămân confirmate separat.",
@@ -135,8 +124,6 @@ export default {
 	"remove-history-directory": "Elimină directorul din istoric",
 	startup: "Pornire",
 	"open-at-login": "Deschide la logare",
-	"keep-window-state":
-		"Păstrați dimensiunea și poziția ferestrei la închiderea aplicaţiei",
 	"auto-resume-all": "Reia automat toate sarcinile neterminate",
 	"default-dir": "Calea implicită",
 	"file-category-dirs": "Căi pe categorii",
@@ -155,12 +142,9 @@ export default {
 	"file-category-document": "Document",
 	"file-category-compressed": "Comprimate",
 	"file-category-program": "Program",
-	"mas-default-dir-tips":
-		"Datorită restricțiilor privind permisiunea sandbox-ului din App Store, se recomandă ca directorul de descărcare implicit să fie setat la ~/Downloads",
 	"transfer-settings": "Transmitere",
 	"transfer-speed-upload": "Limită upload",
 	"transfer-speed-download": "Limită download",
-	"transfer-speed-unlimited": "Nelimitat",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Salvați linkul magnet ca fișier torrent",
 	"bt-create-subfolder":
@@ -170,8 +154,6 @@ export default {
 	"bt-upload-rate-limit": "Limită upload BitTorrent",
 	"bt-upload-rate-limit-tips":
 		"Limitează upload-ul BitTorrent în plus față de limita globală de upload. 0 înseamnă fără limită separată.",
-	"bt-auto-download-content":
-		"Descărcați automat magnetul și conținutul torrent",
 	"bt-force-encryption": "Criptare forţată BT",
 	"keep-seeding": "Păstrați însămânțarea până când o opriți manual",
 	"seed-ratio": "Raportul semințelor",
@@ -180,7 +162,6 @@ export default {
 	"task-manage": "Managementul sarcinilor",
 	"max-concurrent-downloads": "Sarcini active maxime",
 	"connections-per-task": "Conexiuni per sarcină",
-	"max-connection-per-server": "Conexiuni maxime per server",
 	"auto-retry": "Reîncearcă automat sarcinile eșuate",
 	"auto-retry-strategy": "Modul intervalului de reîncercare",
 	"auto-retry-strategy-static": "Static",
@@ -232,7 +213,6 @@ export default {
 	"use-remote-file-time": "Folosește data modificării de pe server la salvare",
 	"use-remote-file-time-tips":
 		"Setează data modificării fișierului la marca de timp primită de la serverul de la distanță",
-	continue: "Continuă",
 	"task-completed-notify": "Notifică după finalizarea sarcinii",
 	"clipboard-watch": "Urmărește clipboardul pentru linkuri de descărcare",
 	"clipboard-watch-tips":
@@ -254,11 +234,8 @@ export default {
 	"shutdown-countdown-title": "Oprire în {{seconds}} s…",
 	"shutdown-countdown-cancel": "Anulează",
 	"shutdown-failed": "Oprirea a eșuat. Verificați permisiunile.",
-	"auto-purge-record":
-		"Ștergeți automat înregistrările de descărcare la ieșirea din aplicație",
 	"purge-record-on-start":
 		"Șterge înregistrările descărcărilor la pornirea aplicației",
-	ui: "Interfață Utilizator",
 	appearance: "Aspect",
 	"theme-auto": "Automat",
 	"theme-light": "Temă luminoasă",
@@ -278,13 +255,10 @@ export default {
 	"font-size-large-short": "Mare",
 	"font-size-extra-large": "Foarte mare",
 	"font-size-extra-large-short": "Foarte mare",
-	"auto-hide-window": "Ascunde automat fereastra",
 	"run-mode": "Rulează ca",
 	"run-mode-standard": "Aplicație standard",
 	"run-mode-tray": "Aplicație pentru tavă",
-	"run-mode-hide-tray": "Ascundeți aplicația tăvii",
 	"tray-speedometer": "Iconița din bară arată viteza în timp real",
-	"show-progress-bar": "Afișează bara de progres a descărcării",
 	language: "Limba",
 	"change-language": "Schimbă limba",
 	"hide-app-menu": "Ascundeți meniul aplicației (numai Windows și Linux)",
@@ -400,10 +374,6 @@ export default {
 	"ftp-username": "Nume de utilizator FTP",
 	"ftp-password": "Parolă FTP",
 	"sftp-private-key": "Calea cheii private SSH",
-	"sftp-private-key-content": "Conținutul cheii private SSH",
-	"sftp-private-key-tips":
-		"Calea către fișierul cheii private PEM, de ex. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips": "Lipiți aici conținutul cheii private PEM",
 	"sftp-key-passphrase": "Fraza de acces a cheii",
 	"sftp-key-passphrase-tips": "Lăsați gol dacă cheia nu are frază de acces",
 	"m3u8-output-format": "M3U8 / HLS",
@@ -420,7 +390,6 @@ export default {
 	"bt-port": "Port ascultare BT",
 	"dht-port": "Port ascultare DHT",
 	"ed2k-port": "Port de ascultare ed2k",
-	security: "Securitate",
 	rpc: "RPC",
 	"rpc-host": "Adresa serverului",
 	"rpc-host-local": "Doar acest dispozitiv",
@@ -472,7 +441,6 @@ export default {
 	"saved-cookies-browser": "Browser",
 	"saved-cookies-count": "Cookie-uri",
 	"saved-cookies-imported": "Importat",
-	"saved-cookies-actions": "Acțiuni",
 	"saved-cookies-clear": "Șterge tot",
 	"saved-cookies-confirm-clear":
 		"Ștergeți toate credențialele de domeniu salvate? Descărcările viitoare de pe acele site-uri pot eșua până la reimportare.",
@@ -489,7 +457,6 @@ export default {
 		"Director de jurnale personalizat (lăsați gol pentru cel implicit)",
 	"log-dir-override-tips":
 		"Jurnalele sunt scrise acum în {{path}}. Setarea unui director personalizat (de ex. în Descărcări) le face vizibile în orice manager de fișiere. Modificările intră în vigoare după următoarea repornire a aplicației.",
-	"download-session-path": "Calea sesiunii de download",
 	"session-reset": "Resetează sesiunea de descărcare",
 	"session-reset-confirm": "Sigur doriți să resetați sesiunea de descărcare?",
 	"factory-reset": "Resetare la setări din fabrică",
@@ -503,16 +470,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "Integrare daemon giFT",
-	"gift-enabled": "Activează delegarea către giFT",
-	"gift-host": "Gazdă giFT",
-	"gift-port": "Port giFT",
-	"gift-not-detected":
-		"Daemonul giFT nu a fost detectat la gazda:portul configurate.",
-	"browser-extensions": "Extensii",
-	"baidu-exporter": "Exportator Baidu",
-	"browser-extensions-tips": "Furnizat de comunitate, ",
-	"baidu-exporter-help": "Faceți clic aici pentru instrucțiuni",
 	"auto-update": "Actualizare automată",
 	"auto-check-update": "Verificați automat dacă sunt disponibile actualizări",
 	"last-check-update-time":
@@ -540,22 +497,9 @@ export default {
 	"not-saved-confirm":
 		"Preferințele modificate se vor pierde, sunteți sigur că plecați?",
 	"saved-credentials": "Credențiale salvate",
-	"saved-credentials-description":
-		"Gestionați credențialele de autentificare salvate pentru descărcări",
-	"no-saved-credentials": "Nicio credențială salvată",
-	"credential-host": "Gazdă",
-	"credential-label": "Etichetă",
-	"credential-protocol": "Protocol",
-	"credential-last-used": "Ultima utilizare",
-	"credential-delete": "Șterge credențialele",
-	"credential-delete-confirm":
-		"Sigur doriți să ștergeți aceste credențiale salvate?",
 	"vault-enabled": "Secrete stocate în keychain-ul sistemului",
 	"vault-disabled":
 		"Keychain-ul sistemului nu este disponibil — secretele sunt stocate în text simplu",
-	"credential-encrypted-badge": "Stocat în keychain-ul sistemului",
-	"credential-vault-unavailable":
-		"Keychain-ul sistemului nu poate fi accesat; credențialele noi vor fi salvate în text simplu",
 	"speed-limit-enabled": "Activează limitele de viteză",
 	"speed-limit-enabled-description":
 		"Aplică limitele de mai jos. Când este dezactivat, descărcările rulează la viteză maximă; valorile sunt păstrate.",

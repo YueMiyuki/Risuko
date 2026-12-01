@@ -33,7 +33,6 @@ pub use core::metainfo::{
     TorrentMeta, TorrentMetaInfo, ValidatedTorrentMetaV1Info,
 };
 pub use core::{generate_peer_id, Id20, Lengths, Magnet};
-pub use external_ip::ExternalAddresses;
 pub use peer::EncryptionPolicy;
 pub use session::{
     split_initial_peer_sources, AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions,

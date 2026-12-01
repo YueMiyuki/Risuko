@@ -56,17 +56,6 @@
                 />
               </div>
             </div>
-            <div class="settings-row" data-preference-search-target="preferences.keep-window-state">
-              <div class="settings-row-content">
-                <span class="settings-row-title">{{ $t('preferences.keep-window-state') }}</span>
-              </div>
-              <div class="settings-row-action">
-                <ui-checkbox
-                  :model-value="!!form.keepWindowState"
-                  @change="(val) => setBasicBoolean('keepWindowState', val)"
-                />
-              </div>
-            </div>
             <div class="settings-row" data-preference-search-target="preferences.auto-resume-all">
               <div class="settings-row-content">
                 <span class="settings-row-title">{{ $t('preferences.auto-resume-all') }}</span>
@@ -113,12 +102,9 @@
                 readonly
                 class="path-indicator-field flex-1 shadow-none rounded-none border-none noinput"
               />
-              <span class="input-append" v-if="isRenderer">
+              <span class="input-append">
                 <select-directory @selected="handleNativeDirectorySelected" />
               </span>
-            </div>
-            <div class="form-info" v-if="isMas">
-              {{ $t('preferences.mas-default-dir-tips') }}
             </div>
           </div>
         </div>
@@ -152,7 +138,7 @@
                   readonly
                   class="path-indicator-field flex-1 shadow-none rounded-none border-none noinput"
                 />
-                <span class="input-append" v-if="isRenderer">
+                <span class="input-append">
                   <select-directory
                     @selected="(dir) => handleCategoryDirectorySelected(cat.key, dir)"
                   />
@@ -204,7 +190,7 @@
                     @update:model-value="(val) => updateRuleField(index, 'dir', val)"
                     class="path-indicator-field flex-1 shadow-none rounded-none border-none"
                   />
-                  <span class="input-append" v-if="isRenderer">
+                  <span class="input-append">
                     <select-directory
                       class="routing-rule-dir-picker"
                       @selected="(dir) => updateRuleField(index, 'dir', dir)"
@@ -263,7 +249,7 @@
             <div class="settings-select-group">
               <div class="settings-select-item" data-preference-search-target="preferences.transfer-speed-upload">
                 <label class="settings-select-item-label"
-                  ><ArrowUp :size="12" style="vertical-align: middle; margin-right: 4px" />{{
+                  ><ArrowUp :size="12" style="vertical-align: middle; margin-inline-end: 4px" />{{
                     $t('preferences.transfer-speed-upload')
                   }}</label
                 >
@@ -288,7 +274,7 @@
               </div>
               <div class="settings-select-item" data-preference-search-target="preferences.transfer-speed-download">
                 <label class="settings-select-item-label"
-                  ><ArrowDown :size="12" style="vertical-align: middle; margin-right: 4px" />{{
+                  ><ArrowDown :size="12" style="vertical-align: middle; margin-inline-end: 4px" />{{
                     $t('preferences.transfer-speed-download')
                   }}</label
                 >
@@ -371,7 +357,7 @@
             <div class="settings-select-group">
               <div class="settings-select-item" data-preference-search-target="preferences.bt-upload-rate-limit">
                 <label class="settings-select-item-label"
-                  ><ArrowUp :size="12" style="vertical-align: middle; margin-right: 4px" />{{
+                  ><ArrowUp :size="12" style="vertical-align: middle; margin-inline-end: 4px" />{{
                     $t('preferences.bt-upload-rate-limit')
                   }}</label
                 >
@@ -773,7 +759,6 @@ const parseExtList = (text) => [
 
 const BASIC_BOOLEAN_KEYS = [
 	"openAtLogin",
-	"keepWindowState",
 	"resumeAllWhenAppLaunched",
 	"purgeRecordOnStart",
 	"btSaveMetadata",
@@ -881,7 +866,6 @@ const initForm = (config) => {
 		dir,
 		fileCategoryDirs,
 		keepSeeding,
-		keepWindowState,
 		locale,
 		maxConcurrentDownloads,
 		maxOverallDownloadLimit,
@@ -936,7 +920,6 @@ const initForm = (config) => {
 			id: rule.id || crypto.randomUUID(),
 		})),
 		keepSeeding: parseBooleanConfig(keepSeeding),
-		keepWindowState: parseBooleanConfig(keepWindowState),
 		locale,
 		lowSpeedThreshold: normalizePositiveInt(lowSpeedThreshold, 20, 1, 10240),
 		maxConcurrentDownloads: normalizePositiveInt(
@@ -1014,9 +997,7 @@ export default {
 		}
 	},
 	computed: {
-		isRenderer: () => is.renderer(),
 		isMac: () => is.macOS(),
-		isMas: () => is.mas(),
 		isAndroid: () => is.android(),
 		speedLimitEnabled() {
 			return usePreferenceStore().engineMode === "LIMIT";

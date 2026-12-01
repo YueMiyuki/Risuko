@@ -9,6 +9,7 @@ import {
 	getTaskName,
 } from "@shared/utils";
 import logger from "@shared/utils/logger";
+import { UiPauseTracker } from "@shared/utils/pauseTracker";
 import { defineStore } from "pinia";
 import api from "@/api";
 import { useAppStore } from "@/store/app";
@@ -29,6 +30,8 @@ const SORT_BY_STORAGE_KEY = "risuko.task-sort-by";
 const SORT_ORDER_STORAGE_KEY = "risuko.task-sort-order";
 
 export const SPEED_HISTORY_LIMIT = 60;
+
+export const uiPauses = new UiPauseTracker();
 
 const SPEED_HISTORY_GID_LIMIT = 200;
 
@@ -67,7 +70,7 @@ function nonNegativeNumber(value: unknown): number {
 	return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
 }
 
-function flushStatsMinute(): Promise<void> {
+export function flushDownloadStatsMinute(): Promise<void> {
 	if (statsMinute === null || statsAccumulator.size === 0) {
 		statsAccumulator.clear();
 		return Promise.resolve();
@@ -95,14 +98,10 @@ function flushStatsMinute(): Promise<void> {
 		});
 }
 
-export function flushDownloadStatsMinute(): Promise<void> {
-	return flushStatsMinute();
-}
-
 function ensureStatsMinute(nowMs = Date.now()) {
 	const minute = minuteStartSeconds(nowMs);
 	if (statsMinute !== null && minute !== statsMinute) {
-		flushStatsMinute();
+		flushDownloadStatsMinute();
 	}
 	if (statsMinute === null || minute !== statsMinute) {
 		statsMinute = minute;
@@ -672,24 +671,6 @@ export const useTaskStore = defineStore("task", {
 				return null;
 			}
 		},
-		async showTaskDetailByGid(gid: string) {
-			try {
-				const task = await api.fetchTaskItem({ gid });
-				if (!task) {
-					return null;
-				}
-				this.updateCurrentTaskItem(task);
-				this.currentTaskGid = task.gid;
-				this.taskDetailVisible = true;
-				return task;
-			} catch (err: unknown) {
-				logger.warn(
-					"[Risuko] showTaskDetailByGid failed:",
-					(err as Error).message,
-				);
-				return null;
-			}
-		},
 		showTaskDetail(task: DisplayTask) {
 			this.updateCurrentTaskItem(task);
 			this.currentTaskGid = task.gid;
@@ -810,6 +791,7 @@ export const useTaskStore = defineStore("task", {
 		},
 		pauseTask(task: DownloadTask) {
 			const { gid } = task;
+			uiPauses.mark(gid);
 			const promise = api.pauseTask({ gid });
 			promise.finally(() => {
 				this.refreshAfterChange();
@@ -829,6 +811,7 @@ export const useTaskStore = defineStore("task", {
 			});
 		},
 		pauseAllTask() {
+			uiPauses.markAll();
 			return api
 				.pauseAllTask()
 				.catch(() => {

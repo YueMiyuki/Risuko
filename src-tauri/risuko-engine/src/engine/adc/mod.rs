@@ -1,4 +1,8 @@
 pub mod download;
+mod hub;
+mod net;
+mod peer;
+pub mod proto;
 pub mod types;
 
 pub use download::run_adc_download;

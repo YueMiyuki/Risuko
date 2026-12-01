@@ -84,27 +84,6 @@ impl RequestBuilder {
         self
     }
 
-    pub fn query<T: Serialize + ?Sized>(mut self, q: &T) -> Self {
-        if let Ok(ref mut url) = self.url {
-            match serde_urlencoded::to_string(q) {
-                Ok(s) if s.is_empty() => {}
-                Ok(s) => {
-                    let existing = url.query().unwrap_or("");
-                    let merged = if existing.is_empty() {
-                        s
-                    } else {
-                        format!("{existing}&{s}")
-                    };
-                    url.set_query(Some(&merged));
-                }
-                Err(e) => {
-                    self.url = Err(Error::Encode(e.to_string()));
-                }
-            }
-        }
-        self
-    }
-
     pub async fn send(self) -> Result<Response> {
         let client = self.client.clone();
         client.execute(self).await

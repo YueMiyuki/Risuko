@@ -5,11 +5,6 @@ use http::HeaderValue;
 use publicsuffix::Psl;
 use url::Url;
 
-pub trait CookieStore: Send + Sync {
-    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url);
-    fn cookies(&self, url: &Url) -> Option<HeaderValue>;
-}
-
 pub struct Jar {
     inner: Mutex<cookie_store::CookieStore>,
 }
@@ -25,14 +20,6 @@ impl Default for Jar {
 impl Jar {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub fn add_cookie_str(&self, cookie_str: &str, url: &Url) {
-        if let Ok(parsed) = cookie::Cookie::parse(cookie_str) {
-            if let Ok(mut store) = self.inner.lock() {
-                let _ = store.insert_raw(&parsed, url);
-            }
-        }
     }
 
     pub fn load_netscape<R: Read>(&self, reader: R) -> std::io::Result<usize> {
@@ -114,10 +101,8 @@ impl Jar {
         }
         Ok(count)
     }
-}
 
-impl CookieStore for Jar {
-    fn set_cookies(&self, cookies: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+    pub fn set_cookies(&self, cookies: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
         let Ok(mut store) = self.inner.lock() else {
             return;
         };
@@ -136,7 +121,7 @@ impl CookieStore for Jar {
         }
     }
 
-    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+    pub fn cookies(&self, url: &Url) -> Option<HeaderValue> {
         let store = self.inner.lock().ok()?;
         let s = store
             .matches(url)
@@ -171,7 +156,7 @@ fn spans_unrelated_sites(domain: &str, url: &Url) -> bool {
     })
 }
 
-pub(crate) type SharedJar = Arc<dyn CookieStore>;
+pub(crate) type SharedJar = Arc<Jar>;
 
 #[cfg(test)]
 mod tests {
@@ -181,8 +166,9 @@ mod tests {
     fn round_trip_simple_cookie() {
         let jar = Jar::new();
         let url = Url::parse("https://example.com/").unwrap();
-        jar.add_cookie_str("session=abc; Path=/; Domain=example.com", &url);
-        let header = CookieStore::cookies(&jar, &url).expect("cookie should match");
+        let header = HeaderValue::from_static("session=abc; Path=/; Domain=example.com");
+        jar.set_cookies(&mut std::iter::once(&header), &url);
+        let header = jar.cookies(&url).expect("cookie should match");
         assert_eq!(header.to_str().unwrap(), "session=abc");
     }
 
@@ -192,22 +178,24 @@ mod tests {
         let origin = Url::parse("https://a.example.com/").unwrap();
         let set = |value: &'static str, url: &Url| {
             let header = HeaderValue::from_static(value);
-            CookieStore::set_cookies(&jar, &mut std::iter::once(&header), url);
+            jar.set_cookies(&mut std::iter::once(&header), url);
         };
         set("wide=1; Domain=com", &origin);
         set("ok=1; Domain=example.com", &origin);
         let other = Url::parse("https://victim.com/").unwrap();
-        assert!(CookieStore::cookies(&jar, &other).is_none());
+        assert!(jar.cookies(&other).is_none());
         let sibling = Url::parse("https://b.example.com/").unwrap();
-        assert_eq!(CookieStore::cookies(&jar, &sibling).unwrap(), "ok=1");
+        assert_eq!(jar.cookies(&sibling).unwrap(), "ok=1");
 
         let uk = Url::parse("https://shop.co.uk/").unwrap();
         set("wide=1; Domain=co.uk", &uk);
-        assert!(CookieStore::cookies(&jar, &Url::parse("https://bank.co.uk/").unwrap()).is_none());
+        assert!(jar
+            .cookies(&Url::parse("https://bank.co.uk/").unwrap())
+            .is_none());
 
         let local = Url::parse("http://localhost/").unwrap();
         set("dev=1; Domain=localhost", &local);
-        assert_eq!(CookieStore::cookies(&jar, &local).unwrap(), "dev=1");
+        assert_eq!(jar.cookies(&local).unwrap(), "dev=1");
     }
 
     #[test]
@@ -239,7 +227,7 @@ mod tests {
         let n = jar.load_netscape(txt.as_bytes()).unwrap();
         assert_eq!(n, 2);
         let url = Url::parse("http://example.com/").unwrap();
-        let header = CookieStore::cookies(&jar, &url).expect("cookie should match");
+        let header = jar.cookies(&url).expect("cookie should match");
         let s = header.to_str().unwrap();
         assert!(s.contains("foo=bar"));
         assert!(s.contains("hid=val"));
@@ -249,9 +237,10 @@ mod tests {
     fn secure_cookie_not_sent_over_http() {
         let jar = Jar::new();
         let https = Url::parse("https://example.com/").unwrap();
-        jar.add_cookie_str("k=v; Path=/; Domain=example.com; Secure", &https);
+        let header = HeaderValue::from_static("k=v; Path=/; Domain=example.com; Secure");
+        jar.set_cookies(&mut std::iter::once(&header), &https);
         let http = Url::parse("http://example.com/").unwrap();
-        assert!(CookieStore::cookies(&jar, &http).is_none());
-        assert!(CookieStore::cookies(&jar, &https).is_some());
+        assert!(jar.cookies(&http).is_none());
+        assert!(jar.cookies(&https).is_some());
     }
 }

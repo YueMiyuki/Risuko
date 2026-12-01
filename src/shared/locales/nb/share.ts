@@ -9,7 +9,6 @@ export default {
 	"send-title": "Send filer",
 	"send-description":
 		"Velg filene du vil dele. Mottakeren skriver inn koden eller åpner lenken.",
-	"choose-files": "Velg filer",
 	"add-files": "Legg til filer",
 	"add-folder": "Legg til mappe",
 	"generate-code": "Generer kode",

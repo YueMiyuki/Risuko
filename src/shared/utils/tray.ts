@@ -6,7 +6,7 @@ const { WIDTH, HEIGHT, ICON_WIDTH, ICON_HEIGHT, TEXT_WIDTH, TEXT_FONT_SIZE } =
 const fontFamily = "Arial";
 const ICON_SCALE = 0.85;
 
-export const draw = async ({
+export const draw = ({
 	canvas,
 	theme,
 	icon,
@@ -14,7 +14,6 @@ export const draw = async ({
 	downloadSpeed,
 	showSpeed = true,
 	scale,
-	resultType,
 }) => {
 	if (!canvas) {
 		throw new Error("canvas is required");
@@ -58,20 +57,5 @@ export const draw = async ({
 			TEXT_FONT_SIZE * scale + 0.5,
 			textWidth,
 		);
-	}
-
-	return transferCanvasTo(canvas, resultType);
-};
-
-const transferCanvasTo = (canvas, type) => {
-	switch (type) {
-		case "DATA_URL":
-			return canvas.toDataURL();
-		case "BLOB":
-			return canvas.convertToBlob();
-		case "BITMAP":
-			return canvas.transferToImageBitmap();
-		default:
-			return canvas.convertToBlob();
 	}
 };

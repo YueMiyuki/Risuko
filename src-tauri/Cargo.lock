@@ -6482,7 +6482,6 @@ dependencies = [
  "tauri-plugin-deep-link",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
- "tauri-plugin-process",
  "tauri-plugin-shell",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
@@ -6572,6 +6571,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "md-5",
  "parking_lot 0.13.0",
  "percent-encoding",
  "rand 0.10.4",
@@ -6596,6 +6596,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cbc 0.2.1",
+ "data-encoding",
  "dirs 7.0.0",
  "fs4",
  "futures-util",
@@ -6614,6 +6615,7 @@ dependencies = [
  "percent-encoding",
  "quick-xml 0.42.0",
  "rand 0.10.4",
+ "rcgen",
  "risuko-bt",
  "risuko-ed2k",
  "risuko-http",
@@ -6630,6 +6632,7 @@ dependencies = [
  "suppaftp",
  "tempfile",
  "thiserror 2.0.21",
+ "tiger",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -6662,7 +6665,6 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "serial_test",
  "socket2",
  "thiserror 2.0.21",
@@ -6713,6 +6715,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "clipboard-rs",
+ "core-foundation 0.10.1",
  "dbus-secret-service-keyring-store",
  "fs4",
  "futures-util",
@@ -6741,7 +6744,6 @@ dependencies = [
  "tauri-plugin-deep-link",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
- "tauri-plugin-process",
  "tauri-plugin-shell",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
@@ -6752,6 +6754,7 @@ dependencies = [
  "tracing-subscriber",
  "trash",
  "windows-native-keyring-store",
+ "windows-registry",
  "windows-sys 0.61.2",
 ]
 
@@ -8433,16 +8436,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tauri-plugin-process"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74ae3d8549ae564c0397377373e262f340908eb23a5b9fbe03f2a00007dc0038"
-dependencies = [
- "tauri",
- "tauri-plugin",
-]
-
-[[package]]
 name = "tauri-plugin-shell"
 version = "2.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8709,6 +8702,15 @@ dependencies = [
  "quick-error",
  "weezl",
  "zune-jpeg",
+]
+
+[[package]]
+name = "tiger"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "579abbce4ad73b04386dbeb34369c9873a8f9b749c7b99cbf479a2949ff715ed"
+dependencies = [
+ "digest 0.10.7",
 ]
 
 [[package]]

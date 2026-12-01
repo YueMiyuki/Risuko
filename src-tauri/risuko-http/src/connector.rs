@@ -866,7 +866,6 @@ async fn socks5_udp_associate(
         stream,
         proxy,
         peer,
-        resolve_locally,
         &connector.resolver,
         connector.connect_timeout,
     );
@@ -883,7 +882,6 @@ async fn socks5_udp_associate_inner(
     mut stream: TcpStream,
     proxy: &Proxy,
     proxy_peer: SocketAddr,
-    _resolve_locally: bool,
     resolver: &SharedResolver,
     resolve_timeout: Option<Duration>,
 ) -> HttpResult<(BoxedIo, SocketAddr)> {

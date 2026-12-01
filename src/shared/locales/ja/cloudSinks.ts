@@ -22,7 +22,6 @@ export default {
 	username: "ユーザー名",
 	password: "パスワード",
 	credentials: "認証",
-	advanced: "詳細設定",
 	allowInsecure: "自己署名証明書を許可",
 	allowInsecureHint:
 		"TLS 証明書の検証をスキップします。信頼できるプライベートサーバーでのみ有効にしてください。",
@@ -52,8 +51,6 @@ export default {
 	ftpSecure: "FTPS（TLS）",
 	ftpSecureHint: "制御チャネルで明示的 TLS（FTPS）をネゴシエートします。",
 	postAction: "アップロード後",
-	postActionHint:
-		"アップロード完了後にローカルファイルをどうするかを指定します。",
 	postKeep: "ローカルファイルを保持",
 	postTrash: "ローカルファイルを削除",
 	postMove: "フォルダーに移動",
@@ -62,7 +59,6 @@ export default {
 	confirmRemoveTitle: "転送先を削除しますか？",
 	confirmRemove:
 		"この転送先と、それを参照するルールが削除されます。実行中のアップロードは完了まで続行されます。",
-	testing: "テスト中…",
 	testOk: "接続に成功しました",
 	testFail: "接続に失敗しました",
 	errLabelRequired: "ラベルは必須です。",
@@ -92,7 +88,6 @@ export default {
 	jobStatusCancelled: "キャンセル済み",
 	cancel: "キャンセル",
 	save: "保存",
-	close: "閉じる",
 
 	rules: "振り分けルール",
 	rulesHint:
@@ -103,11 +98,7 @@ export default {
 		"ルールを作成する前に、クラウド転送先を少なくとも 1 つ追加してください。",
 	addRule: "ルールを追加",
 	editRule: "ルールを編集",
-	clear: "クリア",
-	selected: "選択中",
 	any: "指定なし",
-	ruleMatchSection: "一致条件",
-	rulePreview: "プレビュー",
 	unnamedRule: "無題のルール",
 	removed: "「{{label}}」を削除しました",
 	deleteRule: "ルールを削除",
@@ -119,23 +110,12 @@ export default {
 	ruleTarget: "転送先へ送信",
 	ruleTargetPlaceholder: "転送先を選択…",
 	ruleCategories: "カテゴリ",
-	ruleCategoriesHint:
-		"Risuko がこれらのカテゴリに分類したファイルに一致します。",
 	selectCategories: "すべてのカテゴリ",
 	ruleTaskKinds: "タスクの種類",
-	ruleTaskKindsHint:
-		"特定のタスクの種類に限定します。空のままにするとすべてに一致します。",
 	selectTaskKinds: "すべてのタスクの種類",
 	ruleExtensions: "拡張子",
-	ruleExtensionsHint:
-		"カンマまたはスペース区切り、先頭のドットなし。例: mp4 mkv iso",
 	ruleSize: "ファイルサイズ",
 	ruleAnySize: "指定なし",
-	ruleMinSize: "最小サイズ（MB）",
-	ruleMaxSize: "最大サイズ（MB）",
-	ruleMaxSizePlaceholder: "制限なし",
-	ruleSizeHint:
-		"下限と上限はどちらも含まれます。空欄または 0 の場合は適用されません。",
 	ruleConditionsHint:
 		"設定したすべての条件に一致する必要があります。空の項目はすべてに一致します。",
 	ruleEnabled: "有効",
@@ -145,7 +125,6 @@ export default {
 	confirmRemoveRule: "このルールは削除されます。転送先はそのまま残ります。",
 	errRuleSinkRequired: "振り分け先の転送先を選択してください。",
 	errRuleSizeRange: "最小サイズは最大サイズ以下にしてください。",
-	credentialSyncFailed: "認証情報の同期に失敗しました",
 	cat_music: "音楽",
 	cat_video: "動画",
 	cat_image: "画像",

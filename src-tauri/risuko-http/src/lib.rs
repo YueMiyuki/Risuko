@@ -18,7 +18,7 @@ pub use connector::{
     datagram_source_matches, BoxedIo, ProxyAssociation, ProxyConnector, ProxyDatagram,
     ProxyDatagramSource,
 };
-pub use cookies::{CookieStore, Jar};
+pub use cookies::Jar;
 pub use doh::{DohConfig, DohResolver};
 pub use error::{Error, Result};
 pub use into_url::IntoUrl;
@@ -34,7 +34,6 @@ pub use url::Url;
 
 pub fn file_stream_body_with_progress<F>(
     path: std::path::PathBuf,
-    _content_length: u64,
     on_progress: F,
     cancel: Option<tokio_util::sync::CancellationToken>,
 ) -> ReqBody

@@ -40,9 +40,6 @@ pub fn system_defaults() -> Map<String, Value> {
     m.insert("ed2k-kad-port".into(), json!(4672));
     m.insert("ed2k-server".into(), json!("176.123.5.89:4725,45.82.80.155:5687,85.239.33.123:4232,91.208.162.87:4232,145.239.2.134:4661"));
     m.insert("file-allocation".into(), json!(file_allocation));
-    m.insert("gift-enabled".into(), json!(false));
-    m.insert("gift-host".into(), json!("127.0.0.1"));
-    m.insert("gift-port".into(), json!(1213));
     m.insert("listen-port".into(), json!(21301));
     m.insert("max-concurrent-downloads".into(), json!(5));
     m.insert("max-download-limit".into(), json!(0));
@@ -124,7 +121,6 @@ pub fn user_defaults() -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("auto-detect-low-speed-tasks".into(), json!(false));
     m.insert("auto-check-update".into(), json!(false));
-    m.insert("auto-hide-window".into(), json!(false));
     m.insert("auto-retry".into(), json!(false));
     m.insert("auto-retry-interval".into(), json!(5));
     m.insert("auto-retry-max-attempts".into(), json!(5));
@@ -137,7 +133,6 @@ pub fn user_defaults() -> Map<String, Value> {
     m.insert("hide-app-menu".into(), json!(is_not_macos));
     m.insert("history-directories".into(), json!([]));
     m.insert("keep-seeding".into(), json!(false));
-    m.insert("keep-window-state".into(), json!(false));
     m.insert("last-check-update-time".into(), json!(0));
     m.insert("last-sync-tracker-time".into(), json!(0));
     m.insert("locale".into(), json!("auto"));
@@ -147,10 +142,7 @@ pub fn user_defaults() -> Map<String, Value> {
     m.insert("new-task-show-downloading".into(), json!(true));
     m.insert("no-confirm-before-delete-task".into(), json!(false));
     m.insert("open-at-login".into(), json!(false));
-    m.insert(
-        "protocols".into(),
-        json!({"magnet": true, "thunder": false}),
-    );
+    m.insert("default-client-off".into(), json!([]));
     m.insert(
         "proxy".into(),
         json!({
@@ -240,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn system_defaults_drop_unread_aria2_keys_and_add_gift() {
+    fn system_defaults_drop_unread_aria2_keys() {
         let sys = system_defaults();
         for key in [
             "allow-overwrite",
@@ -254,9 +246,6 @@ mod tests {
         ] {
             assert!(!sys.contains_key(key), "unread key still defaulted: {key}");
         }
-        assert_eq!(sys.get("gift-enabled").unwrap(), false);
-        assert_eq!(sys.get("gift-host").unwrap(), "127.0.0.1");
-        assert_eq!(sys.get("gift-port").unwrap(), 1213);
     }
 
     #[test]

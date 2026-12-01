@@ -96,9 +96,9 @@
         </div>
 
         <div
-          v-if="isRenderer && !isAndroid"
+          v-if="!isAndroid"
           class="settings-section"
-          data-preference-search-target="preferences.appearance-window preferences.sidebar-collapsed preferences.hide-app-menu preferences.auto-hide-window preferences.tray-speedometer"
+          data-preference-search-target="preferences.appearance-window preferences.sidebar-collapsed preferences.hide-app-menu preferences.tray-speedometer"
         >
           <div class="settings-section-header">
             <div class="section-icon"><AppWindow :size="16" /></div>
@@ -129,17 +129,6 @@
                 <ui-checkbox
                   :model-value="!!config.hideAppMenu"
                   @change="(val) => onHideAppMenuChange(val)"
-                />
-              </div>
-            </div>
-            <div class="settings-row">
-              <div class="settings-row-content">
-                <span class="settings-row-title">{{ $t('preferences.auto-hide-window') }}</span>
-              </div>
-              <div class="settings-row-action">
-                <ui-checkbox
-                  :model-value="!!config.autoHideWindow"
-                  @change="(val) => onAutoHideWindowChange(val)"
                 />
               </div>
             </div>
@@ -204,7 +193,6 @@ export default {
 		Type,
 	},
 	computed: {
-		isRenderer: () => is.renderer(),
 		isMac: () => is.macOS(),
 		isAndroid: () => is.android(),
 		showHideAppMenuOption() {
@@ -305,9 +293,6 @@ export default {
 		onHideAppMenuChange(value) {
 			this.saveBoolean("hideAppMenu", value);
 			invoke("toggle_app_menu", { hidden: !!value }).catch(() => {});
-		},
-		onAutoHideWindowChange(value) {
-			this.saveBoolean("autoHideWindow", value);
 		},
 	},
 };

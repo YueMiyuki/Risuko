@@ -68,7 +68,6 @@
 			"mobile": [{ "scheme": ["risuko"] }],
 			"desktop": {
 				"schemes": [
-					"mo",
 					"risuko",
 					"magnet",
 					"thunder",

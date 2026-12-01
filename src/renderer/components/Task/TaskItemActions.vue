@@ -248,7 +248,7 @@ export default {
 		},
 		taskCommonActions() {
 			const { mode } = this;
-			const result = is.renderer() ? ["FOLDER"] : [];
+			const result = ["FOLDER"];
 
 			switch (mode) {
 				case "LIST":

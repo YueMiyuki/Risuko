@@ -23,7 +23,6 @@ export default {
 	username: "Benutzername",
 	password: "Passwort",
 	credentials: "Authentifizierung",
-	advanced: "Erweitert",
 	allowInsecure: "Selbstsignierte Zertifikate zulassen",
 	allowInsecureHint:
 		"TLS-Zertifikatsprüfung überspringen. Nur für vertrauenswürdige private Server aktivieren.",
@@ -53,8 +52,6 @@ export default {
 	ftpSecure: "FTPS (TLS)",
 	ftpSecureHint: "Explizites TLS (FTPS) auf dem Steuerkanal aushandeln.",
 	postAction: "Nach dem Upload",
-	postActionHint:
-		"Was mit der lokalen Datei geschehen soll, sobald der Upload abgeschlossen ist.",
 	postKeep: "Lokale Datei behalten",
 	postTrash: "Lokale Datei löschen",
 	postMove: "In Ordner verschieben",
@@ -63,7 +60,6 @@ export default {
 	confirmRemoveTitle: "Ziel entfernen?",
 	confirmRemove:
 		"Dieses Ziel und alle Regeln, die darauf verweisen, werden entfernt. Laufende Uploads werden noch abgeschlossen.",
-	testing: "Wird getestet…",
 	testOk: "Verbindung erfolgreich",
 	testFail: "Verbindung fehlgeschlagen",
 	errLabelRequired: "Eine Bezeichnung ist erforderlich.",
@@ -94,7 +90,6 @@ export default {
 	jobStatusCancelled: "Abgebrochen",
 	cancel: "Abbrechen",
 	save: "Speichern",
-	close: "Schließen",
 
 	rules: "Routing-Regeln",
 	rulesHint:
@@ -104,11 +99,7 @@ export default {
 		"Fügen Sie mindestens ein Cloud-Ziel hinzu, bevor Sie Regeln erstellen.",
 	addRule: "Regel hinzufügen",
 	editRule: "Regel bearbeiten",
-	clear: "Leeren",
-	selected: "ausgewählt",
 	any: "Beliebig",
-	ruleMatchSection: "Trifft zu, wenn",
-	rulePreview: "Vorschau",
 	unnamedRule: "Unbenannte Regel",
 	removed: "„{{label}}“ entfernt",
 	deleteRule: "Regel löschen",
@@ -120,23 +111,12 @@ export default {
 	ruleTarget: "An Ziel senden",
 	ruleTargetPlaceholder: "Ziel auswählen…",
 	ruleCategories: "Kategorien",
-	ruleCategoriesHint:
-		"Dateien abgleichen, die Risuko diesen Kategorien zuordnet.",
 	selectCategories: "Beliebige Kategorie",
 	ruleTaskKinds: "Aufgabentypen",
-	ruleTaskKindsHint:
-		"Auf bestimmte Aufgabentypen beschränken. Leer lassen, um alle zu erfassen.",
 	selectTaskKinds: "Beliebiger Aufgabentyp",
 	ruleExtensions: "Dateiendungen",
-	ruleExtensionsHint:
-		"Durch Komma oder Leerzeichen getrennt, ohne führenden Punkt. Beispiel: mp4 mkv iso",
 	ruleSize: "Dateigröße",
 	ruleAnySize: "beliebig",
-	ruleMinSize: "Min. Größe (MB)",
-	ruleMaxSize: "Max. Größe (MB)",
-	ruleMaxSizePlaceholder: "keine Begrenzung",
-	ruleSizeHint:
-		"Beide Grenzen sind eingeschlossen. Leer lassen oder 0 eingeben, um sie zu überspringen.",
 	ruleConditionsHint:
 		"Alle gesetzten Bedingungen müssen zutreffen. Leere Zeilen passen auf alles.",
 	ruleEnabled: "Aktiviert",
@@ -148,7 +128,6 @@ export default {
 	errRuleSinkRequired: "Wählen Sie ein Ziel für die Weiterleitung aus.",
 	errRuleSizeRange:
 		"Die Mindestgröße darf nicht größer als die Maximalgröße sein.",
-	credentialSyncFailed: "Synchronisierung der Zugangsdaten fehlgeschlagen",
 	cat_music: "Musik",
 	cat_video: "Video",
 	cat_image: "Bild",

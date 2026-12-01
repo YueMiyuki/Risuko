@@ -48,7 +48,7 @@
                   readonly
                   class="path-indicator-field flex-1 rounded-none border-none shadow-none noinput"
                 />
-                <span class="input-append" v-if="isRenderer">
+                <span class="input-append">
                   <select-directory @selected="onNativeDir" />
                 </span>
               </div>
@@ -197,12 +197,12 @@
                     </RadioGroupItem>
                     <label :for="`edit-task-seeding-${option.value}`" class="text-xs">{{ option.label }}</label>
                   </div>
-                  <p v-if="option.value === 'global'" class="mt-1 ml-6 text-[11px] text-muted-foreground">
+                  <p v-if="option.value === 'global'" class="mt-1 ms-6 text-[11px] text-muted-foreground">
                     {{ globalSeedingText }}
                   </p>
                   <div
                     v-if="option.value === 'limits' && form.seedingChoice === 'limits'"
-                    class="mt-2 ml-6 flex flex-col gap-2"
+                    class="mt-2 ms-6 flex flex-col gap-2"
                   >
                     <div class="grid grid-cols-2 gap-3">
                       <div>
@@ -306,7 +306,6 @@ import { Input } from "@/components/ui/input";
 import NumberInput from "@/components/ui/NumberInput.vue";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import is from "@/shims/platform";
 import { usePreferenceStore } from "@/store/preference";
 import { useTaskStore } from "@/store/task";
 import {
@@ -490,7 +489,6 @@ export default {
 		};
 	},
 	computed: {
-		isRenderer: () => is.renderer(),
 		taskName(): string {
 			return this.task ? getTaskName(this.task) : "";
 		},

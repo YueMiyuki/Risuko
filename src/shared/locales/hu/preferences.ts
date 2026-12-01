@@ -3,16 +3,11 @@ export default {
 	advanced: "Haladó",
 	cloudSinks: "Felhőcélok",
 	usenet: "Usenet",
-	search: "Keresés",
 	"search-placeholder": "Keresés az összes beállításban",
 	"search-all-tabs": "Összes beállítás",
 	"search-results": "{{count}} egyező beállítás",
 	"search-no-results": "Nem található egyező beállítás",
 	"search-clear": "Keresés törlése",
-	"search-go-to-tab": "Beállítás megnyitása",
-	"search-more-results": "Pontosítsa a keresést, hogy több találatot lásson",
-	"usenet-tips":
-		"NNTP-szolgáltatók és a biztonságos archívumtakarítás alapértelmezéseinek kezelése.",
 	"usenet-profiles": "Szolgáltatói profilok",
 	"usenet-profiles-tips":
 		"A szolgáltatók prioritásának, biztonságának, hitelesítésének és kapcsolati korlátainak beállítása.",
@@ -94,9 +89,6 @@ export default {
 	"usenet-cleanup-par2": "PAR2-fájlok törlése",
 	"usenet-cleanup-par2-tips":
 		"Eltávolítja a paritásfájlokat, de megtartja a letöltött archívumköteteket.",
-	"usenet-cleanup-all": "PAR2-fájlok és archívumkötetek törlése",
-	"usenet-cleanup-all-tips":
-		"A sikeres kicsomagolás után eltávolítja a paritásfájlokat és az archívumköteteket.",
 	"usenet-archive-safety": "Archívumbiztonság",
 	"usenet-limits-defaults":
 		"A feladatszintű korlátok védik a tárhelyet és a feldolgozást az ellenőrzés és a kicsomagolás során.",
@@ -105,7 +97,7 @@ export default {
 	"usenet-limits-summary":
 		"{{entries}} elem · {{total}} teljes kibontás · {{perEntry}} elemenként",
 	"usenet-limits-secondary-summary":
-		"{{ratio}}:1 arány · {{depth}} beágyazási szint · {{reserve}} szabad hely tartaléka · {{hours}} aktív óra",
+		"{{ratio}}:1 arány · {{reserve}} szabad hely tartaléka · {{hours}} aktív óra",
 	"usenet-customize-limits": "Korlátok testreszabása",
 	"usenet-hide-limits": "Korlátok elrejtése",
 	"usenet-limits-adjusted": "A szinkronizált korlátok módosultak",
@@ -114,12 +106,10 @@ export default {
 	"usenet-max-entries": "Elemek maximális száma",
 	"usenet-max-expanded": "Teljes kibontott méret",
 	"usenet-max-entry": "Egyetlen elem mérete",
-	"usenet-max-depth": "Beágyazási mélység",
 	"usenet-max-ratio": "Tömörítési arány",
 	"usenet-free-space-reserve": "Szabad hely tartaléka",
 	"usenet-max-active-time": "Aktív feldolgozási idő",
 	"usenet-unit-entries": "elem",
-	"usenet-unit-levels": "szint",
 	"usenet-unit-hours": "óra",
 	"usenet-limits-hard-cap":
 		"Az értékek nem haladhatják meg a platform alapértékeinek négyszeresét. A feladatonkénti felülbírálatokat külön kell megerősíteni.",
@@ -136,7 +126,6 @@ export default {
 	"remove-history-directory": "Könyvtár eltávolítása az előzményekből",
 	startup: "Indítás",
 	"open-at-login": "Megnyitás bejelenkezéskor",
-	"keep-window-state": "Ablak méretének megtartása kilépéskor",
 	"auto-resume-all": "Automatikusan folytassa a félbehagyott feladatokat",
 	"default-dir": "Alap mappa",
 	"file-category-dirs": "Kategóriamappák",
@@ -155,12 +144,9 @@ export default {
 	"file-category-document": "Dokumentum",
 	"file-category-compressed": "Tömörített",
 	"file-category-program": "Program",
-	"mas-default-dir-tips":
-		"Az App Store korlátozása miatt ajánlott a ~/Downloads mappába tenni a letöltéseket",
 	"transfer-settings": "Transmission",
 	"transfer-speed-upload": "Feltöltés limit",
 	"transfer-speed-download": "Letöltés limit",
-	"transfer-speed-unlimited": "Végtelen",
 	"bt-settings": "BitTorrent",
 	"bt-save-metadata": "Mágneses link mentése torrent fájlként",
 	"bt-create-subfolder": "A többfájlos torrentek csoportosítása almappába",
@@ -169,8 +155,6 @@ export default {
 	"bt-upload-rate-limit": "BitTorrent feltöltési korlát",
 	"bt-upload-rate-limit-tips":
 		"A globális feltöltési korláton felül a BitTorrent-feltöltéseket is korlátozza. A 0 azt jelenti, hogy nincs külön korlát.",
-	"bt-auto-download-content":
-		"A mágnes és a torrent tartalma automatikus letöltése",
 	"bt-force-encryption": "BT kötelező titkosítása",
 	"keep-seeding": "Addig folytassa a vetéset, amíg manuálisan le nem állítja",
 	"seed-ratio": "Magarány",
@@ -179,7 +163,6 @@ export default {
 	"task-manage": "Feladatok kezelése",
 	"max-concurrent-downloads": "Maximum feladatok",
 	"connections-per-task": "Kapcsolatok feladatonként",
-	"max-connection-per-server": "Maximum csatlakozás szerverenként",
 	"auto-retry": "Sikertelen feladatok automatikus újrapróbálása",
 	"auto-retry-strategy": "Újrapróbálási időköz módja",
 	"auto-retry-strategy-static": "Állandó",
@@ -230,7 +213,6 @@ export default {
 		"A távoli fájl módosítási idejének használata mentéskor",
 	"use-remote-file-time-tips":
 		"A fájl módosítási idejét a távoli kiszolgálótól kapott időbélyegre állítja",
-	continue: "Folytatás",
 	"task-completed-notify": "Értesítés a feladat befejezésnél",
 	"clipboard-watch": "A vágólap figyelése letöltési linkekért",
 	"clipboard-watch-tips":
@@ -252,10 +234,8 @@ export default {
 	"shutdown-countdown-title": "Leállás {{seconds}} mp múlva…",
 	"shutdown-countdown-cancel": "Mégse",
 	"shutdown-failed": "A leállítás nem sikerült. Ellenőrizze a jogosultságokat.",
-	"auto-purge-record": "Automatikusan tisztítsa a feladatokat kilépéskor",
 	"purge-record-on-start":
 		"Letöltési rekordok törlése az alkalmazás indításakor",
-	ui: "UI",
 	appearance: "Személyre szabás",
 	"theme-auto": "Automatikus",
 	"theme-light": "Világos",
@@ -275,13 +255,10 @@ export default {
 	"font-size-large-short": "Nagy",
 	"font-size-extra-large": "Nagyon nagy",
 	"font-size-extra-large-short": "Nagyon nagy",
-	"auto-hide-window": "Automatikusan rejtse el az ablakot",
 	"run-mode": "Indítás néven...",
 	"run-mode-standard": "Alap alkalmazás",
 	"run-mode-tray": "Tálcás alkalmazás",
-	"run-mode-hide-tray": "Tálca alkalmazás elrejtése",
 	"tray-speedometer": "Menu csik mutasa a letöltés és feltöltés sebbeséget",
-	"show-progress-bar": "Letöltési előrehaladási sáv megjelenítése",
 	language: "Nyelv",
 	"change-language": "Nyelv váltás",
 	"hide-app-menu": "Alkalmazás csík elrejtése (csak Windows és Linux)",
@@ -400,10 +377,6 @@ export default {
 	"ftp-username": "FTP-felhasználónév",
 	"ftp-password": "FTP-jelszó",
 	"sftp-private-key": "SSH privát kulcs elérési útja",
-	"sftp-private-key-content": "SSH privát kulcs tartalma",
-	"sftp-private-key-tips":
-		"A PEM privát kulcsfájl elérési útja, pl. ~/.ssh/id_rsa",
-	"sftp-private-key-paste-tips": "Illessze be ide a PEM privát kulcs tartalmát",
 	"sftp-key-passphrase": "Kulcs jelmondata",
 	"sftp-key-passphrase-tips": "Hagyja üresen, ha a kulcsnak nincs jelmondata",
 	"m3u8-output-format": "M3U8 / HLS",
@@ -420,7 +393,6 @@ export default {
 	"bt-port": "BT figyelőport",
 	"dht-port": "DHT figyelőport",
 	"ed2k-port": "ed2k figyelőport",
-	security: "Biztonság",
 	rpc: "RPC",
 	"rpc-host": "Kiszolgáló címe",
 	"rpc-host-local": "Csak ez az eszköz",
@@ -473,7 +445,6 @@ export default {
 	"saved-cookies-browser": "Böngésző",
 	"saved-cookies-count": "Sütik",
 	"saved-cookies-imported": "Importálva",
-	"saved-cookies-actions": "Műveletek",
 	"saved-cookies-clear": "Összes törlése",
 	"saved-cookies-confirm-clear":
 		"Törli az összes mentett domain-hitelesítő adatot? Az érintett oldalakról a későbbi letöltések sikertelenek lehetnek az újraimportálásig.",
@@ -490,7 +461,6 @@ export default {
 		"Egyéni naplómappa (hagyja üresen az alapértelmezetthez)",
 	"log-dir-override-tips":
 		"A naplók jelenleg ide íródnak: {{path}}. Egyéni mappa megadásával (pl. a Letöltések mappán belül) bármely fájlkezelőben láthatóvá válnak. A módosítások az alkalmazás következő újraindítása után lépnek érvénybe.",
-	"download-session-path": "Letöltés folyamat helye",
 	"session-reset": "Letöltési munkamenet visszaállítása",
 	"session-reset-confirm": "Biztosan visszaállítja a letöltési munkamenetet?",
 	"factory-reset": "Gyári visszaállítás",
@@ -503,16 +473,6 @@ export default {
 	"protocols-adc": "Direct Connect [ adc:// adcs:// dchub:// nmdc:// ]",
 	"protocols-gnutella": "Gnutella [ gnutella://, gnet:// ]",
 	"protocols-g2": "Gnutella2 [ g2:// ]",
-	"gift-integration": "giFT démon integráció",
-	"gift-enabled": "giFT delegálás engedélyezése",
-	"gift-host": "giFT gazdagép",
-	"gift-port": "giFT port",
-	"gift-not-detected":
-		"A giFT démon nem található a beállított gazdagép:port címen.",
-	"browser-extensions": "Bővítmény",
-	"baidu-exporter": "BaiduExporter",
-	"browser-extensions-tips": "A közösség biztosítja, ",
-	"baidu-exporter-help": "Kattints ide a használati naplóhoz",
 	"auto-update": "Automatikus frissítés",
 	"auto-check-update": "Automatikusan keressen frissítéseket",
 	"last-check-update-time": "Legutolsó frissítés:",
@@ -538,23 +498,10 @@ export default {
 	"not-saved": "A beállítások nincsenek mentve",
 	"not-saved-confirm": "A megváltozott beállítások elvesznek. Biztosan kilép?",
 	"saved-credentials": "Mentett hitelesítő adatok",
-	"saved-credentials-description":
-		"A letöltésekhez mentett hitelesítő adatok kezelése",
-	"no-saved-credentials": "Nincsenek mentett hitelesítő adatok",
-	"credential-host": "Gazdagép",
-	"credential-label": "Címke",
-	"credential-protocol": "Protokoll",
-	"credential-last-used": "Utoljára használva",
-	"credential-delete": "Hitelesítő adat törlése",
-	"credential-delete-confirm":
-		"Biztosan törli ezt a mentett hitelesítő adatot?",
 	"vault-enabled":
 		"A titkos adatok az operációs rendszer kulcstartójában vannak tárolva",
 	"vault-disabled":
 		"Az operációs rendszer kulcstartója nem érhető el — a titkos adatok egyszerű szövegként vannak tárolva",
-	"credential-encrypted-badge": "Az operációs rendszer kulcstartójában tárolva",
-	"credential-vault-unavailable":
-		"Az operációs rendszer kulcstartója nem érhető el; az új hitelesítő adatok egyszerű szövegként lesznek mentve",
 	"speed-limit-enabled": "Sebességkorlátok engedélyezése",
 	"speed-limit-enabled-description":
 		"Az alábbi korlátok alkalmazása. Kikapcsolva a letöltések teljes sebességgel futnak; az értékek megmaradnak.",

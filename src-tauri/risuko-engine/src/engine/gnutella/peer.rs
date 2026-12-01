@@ -1,142 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
 
 use sha1::{Digest, Sha1};
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
-};
-use tokio::time::timeout;
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use super::types::GnutellaError;
 
-pub async fn fetch_by_urn(
-    host: &str,
-    port: u16,
-    n2r_path: &str,
-    urn: &str,
-    file_size: u64,
-    out_path: &Path,
-    auto_rename: bool,
-    completed: Arc<AtomicU64>,
-    cancel: CancellationToken,
-) -> Result<PathBuf, GnutellaError> {
-    fetch_by_urn_with_proxy(
-        host,
-        port,
-        n2r_path,
-        urn,
-        file_size,
-        out_path,
-        auto_rename,
-        completed,
-        cancel,
-        risuko_http::ProxyConnector::direct(),
-    )
-    .await
-}
-
-pub async fn fetch_by_urn_with_proxy(
-    host: &str,
-    port: u16,
-    n2r_path: &str,
-    urn: &str,
-    file_size: u64,
-    out_path: &Path,
-    auto_rename: bool,
-    completed: Arc<AtomicU64>,
-    cancel: CancellationToken,
-    proxy: risuko_http::ProxyConnector,
-) -> Result<PathBuf, GnutellaError> {
-    let part_path = part_path_for(out_path);
-    let existing = match tokio::fs::metadata(&part_path).await {
-        Ok(m) if m.is_file() && m.len() > 0 && m.len() < file_size => m.len(),
-        _ => 0,
-    };
-    let stream = timeout(Duration::from_secs(15), proxy.connect_tcp(host, port))
-        .await
-        .map_err(|_| GnutellaError::Network("peer connect timeout".into()))?
-        .map_err(|error| GnutellaError::Network(format!("peer connect: {error}")))?;
-    let (rd, mut wr) = tokio::io::split(stream);
-    let range = if existing > 0 {
-        format!("Range: bytes={existing}-\r\n")
-    } else {
-        String::new()
-    };
-    let host_hdr = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    let req = format!(
-        "GET {}?{} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: {}\r\nX-Gnutella-Content-URN: {}\r\n{}Accept: */*\r\nConnection: close\r\n\r\n",
-        n2r_path,
-        urn,
-        host_hdr,
-        port,
-        crate::engine::USER_AGENT,
-        urn,
-        range
-    );
-    wr.write_all(req.as_bytes()).await?;
-
-    let mut reader = BufReader::new(rd);
-    let mut header_buf = Vec::new();
-    timeout(Duration::from_secs(30), async {
-        loop {
-            let start = header_buf.len();
-            let room = (MAX_HEAD + 1).saturating_sub(start) as u64;
-            let n = (&mut reader)
-                .take(room)
-                .read_until(b'\n', &mut header_buf)
-                .await?;
-            if header_buf.len() > MAX_HEAD {
-                return Err(GnutellaError::Network("header too large".into()));
-            }
-            if n == 0 {
-                return Err(GnutellaError::Network("eof in headers".into()));
-            }
-            if start > 0 && matches!(&header_buf[start..], b"\n" | b"\r\n") {
-                return Ok::<(), GnutellaError>(());
-            }
-        }
-    })
-    .await
-    .map_err(|_| GnutellaError::Network("header read timeout".into()))??;
-    let head = parse_head(&String::from_utf8_lossy(&header_buf))?;
-    let offset = plan_body(&head, existing, file_size)?;
-
-    if let Some(parent) = out_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let file = if offset > 0 {
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&part_path)
-            .await?
-    } else {
-        tokio::fs::File::create(&part_path).await?
-    };
-    let mut f = BufWriter::with_capacity(256 * 1024, file);
-    completed.store(offset, Ordering::Relaxed);
-    let copied = copy_body(&mut reader, &mut f, file_size - offset, &completed, &cancel).await;
-    let flushed = f.flush().await;
-    copied?;
-    flushed?;
-    drop(f);
-
-    if let Some(expected) = expected_sha1(urn) {
-        if hash_file(&part_path, &cancel).await?.as_slice() != expected {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(GnutellaError::Network("sha1 mismatch".into()));
-        }
-    }
-    finalize_part(&part_path, out_path, auto_rename).await
-}
-
-async fn finalize_part(
+pub(crate) async fn finalize_part(
     part_path: &Path,
     out_path: &Path,
     auto_rename: bool,
@@ -158,105 +28,13 @@ async fn finalize_part(
     Ok(final_path)
 }
 
-const MAX_HEAD: usize = 32 * 1024;
-
 pub(crate) fn part_path_for(out_path: &Path) -> PathBuf {
     let mut name = out_path.as_os_str().to_owned();
     name.push(".part");
     PathBuf::from(name)
 }
 
-async fn copy_body<R, W>(
-    reader: &mut R,
-    f: &mut W,
-    len: u64,
-    completed: &AtomicU64,
-    cancel: &CancellationToken,
-) -> Result<(), GnutellaError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut remaining = len;
-    while remaining > 0 {
-        let take = buf.len().min(remaining as usize);
-        let n = tokio::select! {
-            read_res = timeout(Duration::from_secs(30), reader.read(&mut buf[..take])) => {
-                match read_res {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(e)) => return Err(GnutellaError::Io(e)),
-                    Err(_) => return Err(GnutellaError::Network("read timeout".into())),
-                }
-            }
-            _ = cancel.cancelled() => {
-                return Err(GnutellaError::Network("cancelled".into()));
-            }
-        };
-        if n == 0 {
-            return Err(GnutellaError::Network(
-                "unexpected EOF while reading file".into(),
-            ));
-        }
-        f.write_all(&buf[..n]).await?;
-        remaining -= n as u64;
-        completed.fetch_add(n as u64, Ordering::Relaxed);
-    }
-    let mut eof_probe = [0u8; 1];
-    let probe = timeout(Duration::from_secs(30), reader.read(&mut eof_probe))
-        .await
-        .map_err(|_| GnutellaError::Network("final read timeout".into()))??;
-    if probe > 0 {
-        return Err(GnutellaError::Network(
-            "unexpected extra bytes after expected content length".into(),
-        ));
-    }
-    Ok(())
-}
-
-struct ResponseHead {
-    status_line: String,
-    code: Option<u16>,
-    content_length: Option<u64>,
-    content_range: Option<(u64, u64, Option<u64>)>,
-    chunked: bool,
-}
-
-fn parse_head(head: &str) -> Result<ResponseHead, GnutellaError> {
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("").to_string();
-    let code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|t| t.parse().ok());
-    if !matches!(code, Some(200) | Some(206)) {
-        return Err(GnutellaError::Network(format!("HTTP: {status_line}")));
-    }
-    let mut out = ResponseHead {
-        status_line,
-        code,
-        content_length: None,
-        content_range: None,
-        chunked: false,
-    };
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "content-length" => out.content_length = value.parse().ok(),
-            "content-range" => out.content_range = parse_content_range(value),
-            "transfer-encoding" => {
-                out.chunked = value.to_ascii_lowercase().contains("chunked");
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
-}
-
-fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+pub(super) fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let (unit, spec) = value.trim().split_at_checked(5)?;
     if !unit.eq_ignore_ascii_case("bytes") {
         return None;
@@ -271,42 +49,13 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     ))
 }
 
-fn plan_body(head: &ResponseHead, requested: u64, file_size: u64) -> Result<u64, GnutellaError> {
-    if head.chunked {
-        return Err(GnutellaError::Network(
-            "chunked transfer-encoding is not supported".into(),
-        ));
-    }
-    let offset = if head.code == Some(206) {
-        let (first, last, total) = head
-            .content_range
-            .ok_or_else(|| GnutellaError::Network("206 without content-range".into()))?;
-        if requested == 0 || first != requested || last < first {
-            return Err(GnutellaError::Network(format!(
-                "unexpected content-range: {first}-{last}"
-            )));
-        }
-        if total.is_some_and(|t| t != file_size) || last + 1 != file_size {
-            return Err(GnutellaError::Network(format!(
-                "content-range mismatch: expected size {file_size}, got {first}-{last}/{total:?}"
-            )));
-        }
-        first
-    } else {
-        0
-    };
-    let expected = file_size - offset;
-    if head.content_length.is_some_and(|l| l != expected) {
-        return Err(GnutellaError::Network(format!(
-            "content-length mismatch: expected {expected}, got {} ({})",
-            head.content_length.unwrap_or(0),
-            head.status_line
-        )));
-    }
-    Ok(offset)
+pub(super) fn expected_tree_root(urn: &str) -> Option<[u8; 24]> {
+    let lower = urn.trim().to_ascii_lowercase();
+    let (_, root) = lower.strip_prefix("urn:bitprint:")?.split_once('.')?;
+    crate::engine::adc::proto::base32_hash(root)
 }
 
-fn expected_sha1(urn: &str) -> Option<[u8; 20]> {
+pub(super) fn expected_sha1(urn: &str) -> Option<[u8; 20]> {
     let lower = urn.trim().to_ascii_lowercase();
     let rest = lower
         .strip_prefix("urn:sha1:")
@@ -335,7 +84,10 @@ fn expected_sha1(urn: &str) -> Option<[u8; 20]> {
     Some(out)
 }
 
-async fn hash_file(path: &Path, cancel: &CancellationToken) -> Result<[u8; 20], GnutellaError> {
+pub(super) async fn hash_file(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<[u8; 20], GnutellaError> {
     let mut file = tokio::fs::File::open(path).await?;
     let mut hasher = Sha1::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -353,11 +105,10 @@ async fn hash_file(path: &Path, cancel: &CancellationToken) -> Result<[u8; 20], 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::net::TcpListener;
+pub(super) mod testing {
+    use sha1::{Digest, Sha1};
 
-    fn b32(bytes: &[u8]) -> String {
+    pub fn b32(bytes: &[u8]) -> String {
         const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
         let (mut acc, mut bits, mut out) = (0u32, 0u32, String::new());
         for &b in bytes {
@@ -371,9 +122,24 @@ mod tests {
         out
     }
 
-    fn urn_of(data: &[u8]) -> String {
+    pub fn urn_of(data: &[u8]) -> String {
         format!("urn:sha1:{}", b32(&Sha1::digest(data)))
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    use super::super::swarm;
+    use super::super::types::SourceAddr;
+    use super::testing::{b32, urn_of};
+    use super::*;
 
     async fn serve(response: Vec<u8>) -> (u16, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -396,19 +162,36 @@ mod tests {
         (port, task)
     }
 
-    async fn fetch(port: u16, urn: &str, size: u64, out: &Path) -> Result<PathBuf, GnutellaError> {
-        fetch_by_urn(
-            "127.0.0.1",
-            port,
-            "/uri-res/N2R",
-            urn,
-            size,
-            out,
-            true,
-            Arc::new(AtomicU64::new(0)),
+    async fn fetch_with(
+        port: u16,
+        urn: &str,
+        size: u64,
+        out: &Path,
+        auto_rename: bool,
+        completed: Arc<AtomicU64>,
+    ) -> Result<PathBuf, GnutellaError> {
+        swarm::fetch(
+            swarm::SwarmFetch {
+                sources: vec![SourceAddr::n2r("127.0.0.1".into(), port, urn)],
+                urn,
+                file_size: size,
+                out_path: out,
+                auto_rename,
+                tuning: swarm::Tuning {
+                    segment: 1 << 20,
+                    retry_base: Duration::from_millis(10),
+                },
+            },
+            completed,
+            Arc::new(AtomicU32::new(0)),
             CancellationToken::new(),
+            risuko_http::ProxyConnector::direct(),
         )
         .await
+    }
+
+    async fn fetch(port: u16, urn: &str, size: u64, out: &Path) -> Result<PathBuf, GnutellaError> {
+        fetch_with(port, urn, size, out, true, Arc::new(AtomicU64::new(0))).await
     }
 
     #[tokio::test]
@@ -440,16 +223,13 @@ mod tests {
             format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len()).into_bytes();
         resp.extend_from_slice(&data);
         let (port, srv) = serve(resp).await;
-        let saved = fetch_by_urn(
-            "127.0.0.1",
+        let saved = fetch_with(
             port,
-            "/uri-res/N2R",
             &urn_of(&data),
             data.len() as u64,
             &out,
             false,
             Arc::new(AtomicU64::new(0)),
-            CancellationToken::new(),
         )
         .await
         .unwrap();
@@ -486,6 +266,16 @@ mod tests {
         let urn = format!("urn:bitprint:{}.TIGERPART", b32(&digest));
         assert_eq!(expected_sha1(&urn).unwrap().as_slice(), digest.as_slice());
         assert!(expected_sha1("urn:sha1:SHORT").is_none());
+        let root = [9u8; 24];
+        let both = format!(
+            "urn:bitprint:{}.{}",
+            b32(&digest),
+            crate::engine::adc::proto::base32(&root)
+        );
+        assert_eq!(expected_tree_root(&both), Some(root));
+        assert_eq!(expected_tree_root(&both.to_ascii_uppercase()), Some(root));
+        assert_eq!(expected_tree_root(&urn), None);
+        assert_eq!(expected_tree_root("urn:sha1:ABC"), None);
     }
 
     #[test]
@@ -542,19 +332,9 @@ mod tests {
         resp.extend_from_slice(&data[6..]);
         let (port, srv) = serve(resp).await;
         let completed = Arc::new(AtomicU64::new(0));
-        fetch_by_urn(
-            "127.0.0.1",
-            port,
-            "/uri-res/N2R",
-            &urn_of(&data),
-            16,
-            &out,
-            true,
-            completed.clone(),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        fetch_with(port, &urn_of(&data), 16, &out, true, completed.clone())
+            .await
+            .unwrap();
         assert!(srv.await.unwrap().contains("Range: bytes=6-"));
         assert_eq!(std::fs::read(&out).unwrap(), data);
         assert_eq!(completed.load(Ordering::Relaxed), 16);

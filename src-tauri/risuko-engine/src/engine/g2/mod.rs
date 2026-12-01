@@ -5,7 +5,9 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::gnutella::download::{run_urn_fetch, UrnFetch};
-use crate::engine::gnutella::types::{split_uri, url_decode, GnutellaError};
+use crate::engine::gnutella::types::{
+    extra_source_param, link_sources, split_uri, url_decode, GnutellaError, SourceAddr,
+};
 use crate::engine::options::EngineOptions;
 
 pub struct G2Link {
@@ -14,6 +16,7 @@ pub struct G2Link {
     pub urn: Option<String>,
     pub file_name: String,
     pub file_size: u64,
+    pub extra_sources: Vec<String>,
 }
 
 pub fn is_g2_uri(uri: &str) -> bool {
@@ -30,17 +33,22 @@ pub fn parse_g2_uri(uri: &str) -> Option<G2Link> {
     let mut urn: Option<String> = None;
     if let Some(rest) = path.strip_prefix("/sha1/") {
         urn = Some(format!("urn:sha1:{}", rest.trim_end_matches('/')));
+    } else if let Some(rest) = path.strip_prefix("/bitprint/") {
+        urn = Some(format!("urn:bitprint:{}", rest.trim_end_matches('/')));
     }
     let mut file_name = String::new();
     let mut file_size: u64 = 0;
+    let mut extra_sources = Vec::new();
     for part in query.split('&') {
-        if let Some(rest) = part.strip_prefix("dn=") {
+        if let Some(source) = extra_source_param(part) {
+            extra_sources.push(source);
+        } else if let Some(rest) = part.strip_prefix("dn=") {
             file_name = url_decode(rest);
         } else if let Some(rest) = part.strip_prefix("xl=") {
             file_size = rest.parse().unwrap_or(0);
         } else if let Some(rest) = part.strip_prefix("urn=") {
             if urn.is_none() {
-                if rest.starts_with("urn:sha1:") {
+                if rest.starts_with("urn:sha1:") || rest.starts_with("urn:bitprint:") {
                     urn = Some(rest.to_string());
                 } else if rest.len() == 32
                     && rest
@@ -58,6 +66,7 @@ pub fn parse_g2_uri(uri: &str) -> Option<G2Link> {
         urn,
         file_name,
         file_size,
+        extra_sources,
     })
 }
 
@@ -90,9 +99,11 @@ pub async fn run_g2_download(
     }
     run_urn_fetch(
         UrnFetch {
-            host: &link.host,
-            port: link.port,
-            n2r_path: "/uri-res/N2R",
+            sources: link_sources(
+                SourceAddr::n2r(link.host.clone(), link.port, urn),
+                &link.extra_sources,
+                urn,
+            ),
             urn,
             file_size: link.file_size,
             file_name: &link.file_name,
@@ -118,11 +129,31 @@ mod tests {
         assert!(!is_g2_uri("gnutella://"));
     }
     #[test]
+    fn a_link_can_name_more_sources() {
+        let l =
+            parse_g2_uri("g2://peer:6346/sha1/ABCDEF?xl=42&dn=foo.bin&xs=1.2.3.4:7000&as=5.6.7.8")
+                .unwrap();
+        assert_eq!(l.extra_sources, vec!["1.2.3.4:7000", "5.6.7.8"]);
+        assert_eq!(l.file_name, "foo.bin");
+    }
+
+    #[test]
     fn parses() {
         let l = parse_g2_uri("g2://peer.example.com:6346/sha1/ABCDEF?xl=42&dn=foo.bin").unwrap();
         assert_eq!(l.host, "peer.example.com");
         assert_eq!(l.port, 6346);
         assert_eq!(l.urn.as_deref(), Some("urn:sha1:ABCDEF"));
+        for link in [
+            "g2://peer:6346/bitprint/ABC.DEF?xl=42",
+            "g2://peer:6346/?urn=urn:bitprint:ABC.DEF&xl=42",
+        ] {
+            let parsed = parse_g2_uri(link).unwrap();
+            assert_eq!(
+                parsed.urn.as_deref(),
+                Some("urn:bitprint:ABC.DEF"),
+                "{link}"
+            );
+        }
         assert_eq!(l.file_size, 42);
         assert_eq!(l.file_name, "foo.bin");
     }

@@ -11,7 +11,7 @@ import {
 
 const LOCALES_ROOT = new URL("../../../shared/locales/", import.meta.url);
 const SEARCH_NAMESPACES = ["preferences", "cloudSinks", "sync"] as const;
-const SEARCH_ENVIRONMENT = { android: false, macOS: true, renderer: true };
+const SEARCH_ENVIRONMENT = { android: false, macOS: true };
 
 type LocaleBundle = Record<string, Record<string, unknown>>;
 
@@ -114,8 +114,6 @@ const fallback = {
 		"bt-create-subfolder": "Create a subfolder for multi-file torrents",
 		"doh-url": "Endpoint URL",
 		"speed-limit-enabled": "Enable speed limits",
-		"gift-enabled": "Enable giFT delegation",
-		"gift-port": "giFT Port",
 	},
 	cloudSinks: {
 		s3Bucket: "Bucket",
@@ -184,13 +182,6 @@ test("gives conditional and dialog settings a stable visible fallback target", (
 		entries.find((entry) => entry.key === "cloudSinks.s3Bucket")?.target,
 		"cloudSinks.sinks",
 	);
-	const gift = filterPreferenceSearchEntries(entries, "gift");
-	assert.ok(gift.length > 0);
-	assert.ok(gift.every((entry) => entry.route === "advanced"));
-	assert.equal(
-		entries.find((entry) => entry.key === "preferences.gift-port")?.target,
-		"preferences.gift-enabled",
-	);
 });
 
 test("filters platform-only controls and does not silently cap matching results", () => {
@@ -215,13 +206,13 @@ test("filters platform-only controls and does not silently cap matching results"
 		platformLabels,
 		platformLabels,
 		translate,
-		{ android: true, renderer: true },
+		{ android: true },
 	);
 	const desktopEntries = buildPreferenceSearchEntries(
 		platformLabels,
 		platformLabels,
 		translate,
-		{ android: false, renderer: true },
+		{ android: false },
 	);
 
 	assert.equal(

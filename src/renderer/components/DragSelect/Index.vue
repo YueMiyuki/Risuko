@@ -33,14 +33,6 @@ export default {
 			type: String,
 			required: true,
 		},
-		color: {
-			type: String,
-			default: "#bad7fb",
-		},
-		opacity: {
-			type: Number,
-			default: 0.7,
-		},
 	},
 	data() {
 		return {
@@ -172,8 +164,8 @@ export default {
 			const box = document.createElement("div");
 			box.setAttribute("data-drag-box-component", "");
 			box.style.position = "absolute";
-			box.style.backgroundColor = this.color;
-			box.style.opacity = this.opacity;
+			box.style.backgroundColor = "#bad7fb";
+			box.style.opacity = "0.7";
 			box.style.zIndex = "1000";
 
 			return box;

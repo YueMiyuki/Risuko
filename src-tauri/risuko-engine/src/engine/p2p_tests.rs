@@ -1,6 +1,5 @@
 use crate::engine::adc::{is_adc_uri, parse_adc_hub_uri, parse_dchub_file_uri, types::HubDialect};
 use crate::engine::g2::{is_g2_uri, parse_g2_uri};
-use crate::engine::gift::{extract_gift_name, is_gift_uri, parse_gift_uri};
 use crate::engine::gnutella::{is_gnutella_uri, parse_gnutella_uri};
 
 #[test]
@@ -143,27 +142,4 @@ fn g2_uri_decodes_percent_encoded_name() {
 fn g2_uri_returns_none_for_non_g2_scheme() {
     assert!(parse_g2_uri("gnutella://h/").is_none());
     assert!(parse_g2_uri("g2://h:notaport/sha1/A").is_none());
-}
-
-#[test]
-fn gift_scheme_detection() {
-    assert!(is_gift_uri("gift://Gnutella/sha1/ABC"));
-    assert!(is_gift_uri("GIFT://OpenFT/file"));
-    assert!(!is_gift_uri("gnutella://h"));
-}
-
-#[test]
-fn gift_uri_preserves_inner_payload_verbatim() {
-    let l = parse_gift_uri("gift://Gnutella/sha1/ABC?dn=foo.bin&xl=99").unwrap();
-    assert_eq!(l.inner, "Gnutella/sha1/ABC?dn=foo.bin&xl=99");
-}
-
-#[test]
-fn gift_extract_name_strips_query_and_path() {
-    assert_eq!(extract_gift_name("Gnutella/sha1/ABC?dn=foo.bin"), "foo.bin");
-    assert_eq!(extract_gift_name("OpenFT/file?xl=1&dn=a%20b"), "a b");
-    assert_eq!(extract_gift_name("Gnutella/sha1/ABC?xl=1"), "ABC");
-    assert_eq!(extract_gift_name("OpenFT/dir/sub/file.zip"), "file.zip");
-    assert_eq!(extract_gift_name("Gnutella/"), "gift-download");
-    assert_eq!(extract_gift_name(""), "gift-download");
 }

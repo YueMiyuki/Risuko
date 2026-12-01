@@ -40,9 +40,6 @@ import is from "@/shims/platform";
 import { useAuthStore } from "./auth";
 import { usePreferenceStore } from "./preference";
 
-const getAxiosErrorMessage = (err: unknown): string =>
-	getApiErrorMessage(err, "Sync failed");
-
 interface SyncState {
 	syncing: boolean;
 	lastSyncAt: number | null;
@@ -149,12 +146,6 @@ function mergeUsenetCategory(
 	};
 }
 
-function normalizeNetworkCategory(
-	data: Record<string, unknown>,
-): Record<string, unknown> {
-	return normalizeNetworkProxyConfig(data);
-}
-
 export const useSyncStore = defineStore("sync", {
 	state: (): SyncState => ({
 		syncing: false,
@@ -239,7 +230,7 @@ export const useSyncStore = defineStore("sync", {
 				);
 			}
 			if (categoryId === "network") {
-				data = normalizeNetworkCategory(data);
+				data = normalizeNetworkProxyConfig(data);
 			}
 			await usePreferenceStore().save(data, { skipSync: true });
 		},
@@ -427,7 +418,7 @@ export const useSyncStore = defineStore("sync", {
 				await preferenceStore.save({ cloudSyncLastAt: this.lastSyncAt });
 				logger.info("[Risuko] sync pullAll done");
 			} catch (err) {
-				const message = getAxiosErrorMessage(err);
+				const message = getApiErrorMessage(err, "Sync failed");
 				logger.warn("[Risuko] sync pullAll failed:", message);
 				throw new Error(message);
 			} finally {
@@ -604,7 +595,7 @@ export const useSyncStore = defineStore("sync", {
 				await preferenceStore.save({ cloudSyncLastAt: this.lastSyncAt });
 				logger.info("[Risuko] sync bidirectional done");
 			} catch (err) {
-				const message = getAxiosErrorMessage(err);
+				const message = getApiErrorMessage(err, "Sync failed");
 				logger.warn("[Risuko] sync bidirectional failed:", message);
 				throw new Error(message);
 			} finally {

@@ -1,8 +1,6 @@
 html.platform-android {
-	--android-surface: var(--bg);
 	--android-surface-container: var(--surface-1);
 	--android-surface-container-high: var(--surface-2);
-	--android-surface-container-highest: var(--surface-2);
 	--android-on-surface: var(--text-1);
 	--android-on-surface-variant: var(--text-2);
 	--android-primary: var(--primary);
@@ -18,9 +16,7 @@ html.platform-android {
 	--android-radius-pill: 999px;
 
 	--android-type-base: var(--app-font-size-base, 14px);
-	--android-text-display: calc(var(--android-type-base) + 8px);
 	--android-text-headline: calc(var(--android-type-base) + 4px);
-	--android-text-title: calc(var(--android-type-base) + 2px);
 	--android-text-body: calc(var(--android-type-base) + 1px);
 	--android-text-label: calc(var(--android-type-base) - 1px);
 	--android-text-caption: calc(var(--android-type-base) - 2px);
@@ -51,10 +47,6 @@ html.platform-android .app-shell {
 	padding: env(safe-area-inset-top) 0
 		calc(var(--android-bottom-bar) + env(safe-area-inset-bottom));
 	overflow: hidden;
-}
-
-html.platform-android .dragger {
-	display: none !important;
 }
 
 html.platform-android .page-view {
@@ -311,9 +303,7 @@ html.platform-android .task-filter-field {
 	background: var(--android-surface-container);
 	font-size: 15px;
 }
-html.platform-android .task-toolbar-select,
-html.platform-android .task-page-size,
-html.platform-android .task-page-size .task-page-size-trigger {
+html.platform-android .task-toolbar-select {
 	border-radius: var(--android-radius-sm) !important;
 }
 html.platform-android .task-item {
@@ -362,7 +352,7 @@ html.platform-android .task-name-text {
 	line-height: 1.35;
 }
 html.platform-android .task-card-progress {
-	padding-left: 0;
+	padding-inline-start: 0;
 }
 html.platform-android .task-item--card .task-card-progress {
 	flex-direction: column-reverse;
@@ -401,7 +391,7 @@ html.platform-android .task-page-header > .task-actions {
 	justify-content: space-between;
 	flex-wrap: nowrap;
 	gap: 0;
-	margin-left: 0;
+	margin-inline-start: 0;
 	overflow: visible;
 }
 html.platform-android .task-actions .task-action {
@@ -584,7 +574,7 @@ html.platform-android .add-task-dialog .input-group--bordered > .input-prepend {
 }
 html.platform-android .add-task-dialog .input-group--bordered > .input-append {
 	border: none !important;
-	border-left: 1px solid var(--android-outline-variant) !important;
+	border-inline-start: 1px solid var(--android-outline-variant) !important;
 	background: var(--android-surface-container-high) !important;
 }
 html.platform-android .add-task-dialog .path-indicator-field {
@@ -726,7 +716,7 @@ html.platform-android .settings-nav-trigger svg:first-child {
 html.platform-android .settings-nav-trigger-label {
 	flex: 1 1 auto;
 	min-width: 0;
-	text-align: left;
+	text-align: start;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
@@ -898,7 +888,7 @@ html.platform-android .health-header .health-actions {
 	flex: 0 0 auto;
 	width: 100%;
 	justify-content: flex-end;
-	margin-left: 0;
+	margin-inline-start: 0;
 }
 html.platform-android .health-body {
 	flex: 1 1 0;
@@ -1011,7 +1001,7 @@ html.platform-android .dev-log-path-input::-webkit-scrollbar-track {
 
 html.platform-android .dev-log-path-actions {
 	height: 48px;
-	border-left-color: var(--android-outline-variant);
+	border-inline-start-color: var(--android-outline-variant);
 	background: transparent;
 }
 
@@ -1044,11 +1034,6 @@ html.platform-android .share-tabs-list {
 	background: var(--android-surface-container);
 	border-radius: var(--android-radius-md);
 }
-html.platform-android .share-code-card {
-	background: var(--android-surface-container);
-	border: 0;
-	border-radius: var(--android-radius-lg);
-}
 html.platform-android .share-code {
 	color: var(--android-on-surface);
 }
@@ -1072,7 +1057,7 @@ html.platform-android .share-result-head {
 	gap: 8px;
 }
 html.platform-android .share-path-row {
-	padding-left: 0;
+	padding-inline-start: 0;
 }
 html.platform-android .share-transfer-meta {
 	line-height: 1.45;

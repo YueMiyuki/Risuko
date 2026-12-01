@@ -34,6 +34,7 @@ pub struct Par2InputFile {
     pub source_path: PathBuf,
     pub output_path: PathBuf,
     pub expected_size: Option<u64>,
+    pub listed_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1789,6 +1790,16 @@ fn validate_file_set(
                 file.filename
             )));
         }
+        if file.size
+            > input
+                .listed_bytes
+                .saturating_mul(limits.max_compression_ratio)
+        {
+            return Err(Par2Error::Limits(format!(
+                "{} declares more data than its articles carry at the {}:1 ratio limit",
+                file.filename, limits.max_compression_ratio
+            )));
+        }
         let expected_slices = file.size.div_ceil(file_set.slice_size);
         if file.slices.len() as u64 != expected_slices {
             return Err(Par2Error::Malformed(format!(
@@ -2236,6 +2247,7 @@ pub(crate) mod tests {
                 source_path: dir.join("data.bin.part"),
                 output_path: dir.join("data.bin"),
                 expected_size: Some(8),
+                listed_bytes: u64::MAX,
             }],
             parity_files,
             required_incomplete_names: BTreeSet::from(["data.bin".to_string()]),
@@ -2272,6 +2284,7 @@ pub(crate) mod tests {
                 source_path: dir.join(format!("{name}.part")),
                 output_path: dir.join(name),
                 expected_size: Some(8),
+                listed_bytes: u64::MAX,
             })
             .collect();
         request.required_incomplete_names =
@@ -2312,6 +2325,7 @@ pub(crate) mod tests {
                 source_path: dir.join(format!("{name}.part")),
                 output_path: dir.join(name),
                 expected_size: Some(8),
+                listed_bytes: u64::MAX,
             })
             .collect();
         request.required_incomplete_names.clear();
@@ -2326,7 +2340,6 @@ pub(crate) mod tests {
             max_entries: 10,
             max_expanded_bytes,
             max_entry_bytes: max_expanded_bytes,
-            max_nesting_depth: 1,
             max_compression_ratio: 1,
             free_space_reserve_bytes: 0,
             max_active_seconds: 60,
@@ -2380,6 +2393,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_set_that_declares_more_than_the_ratio_limit_allows_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let parity = tempfile::tempdir().unwrap();
+        let complete = b"ABCDEFGH";
+        let parity_files = write_fixture(parity.path(), "data.bin", complete, true);
+        let output = dir.path().join("data.bin");
+        fs::write(&output, complete).unwrap();
+        let mut request = repair_request(dir.path(), parity_files);
+        request.data_files[0].source_path = output.clone();
+        request.data_files[0].expected_size = None;
+        request.data_files[0].listed_bytes = 1;
+        request.required_incomplete_names.clear();
+
+        request.limits.max_compression_ratio = 7;
+        let error = verify_or_repair(&request).unwrap_err();
+        assert!(matches!(error, Par2Error::Limits(_)), "{error}");
+        assert!(error.to_string().contains("ratio limit"), "{error}");
+        assert_eq!(
+            crate::engine::error_code::classify_error(&error.to_string(), "usenet"),
+            crate::engine::error_code::ErrorCode::USENET_ARCHIVE_LIMIT
+        );
+        assert_eq!(fs::read(&output).unwrap(), complete);
+
+        request.limits.max_compression_ratio = 8;
+        verify_or_repair(&request).unwrap();
+    }
+
+    #[test]
     fn refuses_partial_repair_when_a_required_file_is_not_covered() {
         let dir = tempfile::tempdir().unwrap();
         let parity = tempfile::tempdir().unwrap();
@@ -2394,6 +2435,7 @@ pub(crate) mod tests {
             source_path: dir.path().join("other.bin.part"),
             output_path: dir.path().join("other.bin"),
             expected_size: Some(4),
+            listed_bytes: u64::MAX,
         });
         request
             .required_incomplete_names
@@ -2501,6 +2543,7 @@ pub(crate) mod tests {
             source_path: dir.path().join("c.bin.part"),
             output_path: dir.path().join("c.bin"),
             expected_size: Some(4),
+            listed_bytes: u64::MAX,
         });
         request
             .required_incomplete_names
@@ -2749,6 +2792,7 @@ pub(crate) mod tests {
             source_path: source,
             output_path: input_dir.path().join("data.bin"),
             expected_size: Some(data.len() as u64),
+            listed_bytes: u64::MAX,
         }];
         let data_by_name = validate_input_files(&inputs, platform_limits()).unwrap();
         let parity = validate_parity_files(&[bad[0].clone(), good[0].clone()]).unwrap();
@@ -2815,6 +2859,7 @@ pub(crate) mod tests {
                 source_path: PathBuf::from("unused.part"),
                 output_path: PathBuf::from("unused"),
                 expected_size: Some(8),
+                listed_bytes: u64::MAX,
             }],
             parity_files: vec![PathBuf::from("sample.par2")],
             required_incomplete_names: BTreeSet::new(),
@@ -2921,12 +2966,14 @@ pub(crate) mod tests {
                 source_path: source.clone(),
                 output_path: dir.path().join("Data.bin"),
                 expected_size: Some(4),
+                listed_bytes: u64::MAX,
             },
             Par2InputFile {
                 manifest_name: "data.bin".into(),
                 source_path: source,
                 output_path: dir.path().join("data.bin"),
                 expected_size: Some(4),
+                listed_bytes: u64::MAX,
             },
         ];
 
@@ -2947,12 +2994,14 @@ pub(crate) mod tests {
             source_path: dir.path().join("a.bin.part"),
             output_path: dir.path().join("a.bin"),
             expected_size: Some(1),
+            listed_bytes: u64::MAX,
         };
         let input_b = Par2InputFile {
             manifest_name: "b.bin".into(),
             source_path: dir.path().join("b.bin.part"),
             output_path: dir.path().join("b.bin"),
             expected_size: Some(1),
+            listed_bytes: u64::MAX,
         };
         let inputs = HashMap::from([
             (input_a.manifest_name.clone(), &input_a),
@@ -3241,6 +3290,7 @@ pub(crate) mod tests {
                         source_path: dir.join(name),
                         output_path: dir.join(name),
                         expected_size: Some(file_bytes),
+                        listed_bytes: u64::MAX,
                     })
                     .collect(),
                 parity_files: parity_files.clone(),

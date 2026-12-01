@@ -80,7 +80,7 @@ export default {
 			return is.android();
 		},
 		showTitleBar() {
-			return is.renderer() && !this.isAndroid;
+			return !this.isAndroid;
 		},
 		showWindowActions() {
 			return is.windows() || is.linux();

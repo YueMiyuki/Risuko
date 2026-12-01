@@ -272,7 +272,7 @@ export default {
 	flex: 0 0 auto;
 	flex-wrap: wrap;
 	gap: 8px;
-	margin-left: auto;
+	margin-inline-start: auto;
 }
 .health-run-btn {
 	transition: transform 120ms ease, opacity 120ms ease;
@@ -334,7 +334,7 @@ export default {
 	.health-actions {
 		flex-basis: auto;
 		width: 100%;
-		margin-left: 0;
+		margin-inline-start: 0;
 	}
 }
 </style>

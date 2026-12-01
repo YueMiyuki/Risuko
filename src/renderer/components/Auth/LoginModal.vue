@@ -271,4 +271,14 @@ export default defineComponent({
 	transform: translateX(100%);
 	opacity: 0;
 }
+
+[dir="rtl"] .slide-left-enter-from,
+[dir="rtl"] .slide-right-leave-to {
+	transform: translateX(-100%);
+}
+
+[dir="rtl"] .slide-left-leave-to,
+[dir="rtl"] .slide-right-enter-from {
+	transform: translateX(100%);
+}
 </style>

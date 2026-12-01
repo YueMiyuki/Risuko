@@ -34,8 +34,6 @@ export default {
 		error: "错误",
 		unknown: "未知",
 	},
-	"engine-not-running": "引擎未运行",
-	overall: "总体状态",
 	statuses: {
 		ok: "正常",
 		warn: "警告",
@@ -57,5 +55,4 @@ export default {
 		"restart-engine": "重启引擎",
 		"open-log-dir": "打开日志目录",
 	},
-	summary: "{{ok}} 正常,{{warn}} 警告,{{fail}} 失败",
 };
