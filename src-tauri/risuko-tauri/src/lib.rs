@@ -518,6 +518,7 @@ pub fn run(context: tauri::Context) {
         commands::engine_cmds::set_task_schedule,
         commands::engine_cmds::start_task_now,
         commands::engine_cmds::tell_status,
+        commands::engine_cmds::tell_statuses,
         commands::engine_cmds::tell_active,
         commands::engine_cmds::tell_waiting,
         commands::engine_cmds::tell_stopped,

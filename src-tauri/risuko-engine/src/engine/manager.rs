@@ -5369,6 +5369,18 @@ impl TaskManager {
             .ok_or_else(|| format!("GID {} not found", gid))
     }
 
+    pub async fn tell_statuses(&self, gids: &[String], keys: &[String]) -> Value {
+        let wanted: HashSet<&str> = gids.iter().map(String::as_str).collect();
+        let tasks = self.tasks.read().await;
+        Value::Array(
+            tasks
+                .iter()
+                .filter(|t| wanted.contains(t.gid.as_str()))
+                .map(|t| t.to_rpc_status(keys))
+                .collect(),
+        )
+    }
+
     pub async fn tell_active(&self, keys: &[String]) -> Value {
         let tasks = self.tasks.read().await;
         let active: Vec<Value> = tasks
@@ -11582,6 +11594,32 @@ mod tests {
 
         let result = mgr.tell_status("nonexistent", &[]).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn tell_statuses_finds_named_tasks_in_any_state() {
+        let mut tasks = vec![make_task("old", TaskStatus::Paused)];
+        for i in 0..12_000 {
+            tasks.push(make_task(&format!("w{i}"), TaskStatus::Waiting));
+        }
+        tasks.push(make_task("done", TaskStatus::Complete));
+        let mgr = make_test_manager(tasks);
+
+        let gids = ["done", "missing", "old", "old"].map(String::from);
+        let keys = ["gid", "status"].map(String::from);
+        let result = mgr.tell_statuses(&gids, &keys).await;
+        let rows: Vec<(&str, &str)> = result
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["gid"].as_str().unwrap(),
+                    row["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [("old", "paused"), ("done", "complete")]);
     }
 
     #[tokio::test]

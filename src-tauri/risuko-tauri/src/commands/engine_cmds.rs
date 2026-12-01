@@ -1034,6 +1034,14 @@ pub async fn tell_status(gid: String, keys: Option<Vec<String>>) -> Result<Value
 }
 
 #[tauri::command]
+pub async fn tell_statuses(gids: Vec<String>, keys: Option<Vec<String>>) -> Result<Value, String> {
+    let manager = engine::get_manager().await.ok_or("Engine not running")?;
+    Ok(manager
+        .tell_statuses(&gids, &keys.unwrap_or_default())
+        .await)
+}
+
+#[tauri::command]
 pub async fn tell_active(keys: Option<Vec<String>>) -> Result<Value, String> {
     let manager = engine::get_manager().await.ok_or("Engine not running")?;
     Ok(manager.tell_active(&keys.unwrap_or_default()).await)

@@ -530,6 +530,11 @@ export default class Api {
 		return invoke<DownloadTask>("tell_status", { gid, keys });
 	}
 
+	async fetchTaskItems(params: { gids: string[]; keys?: string[] }) {
+		const tasks = await invoke<DownloadTask[]>("tell_statuses", params);
+		return Array.isArray(tasks) ? tasks : [];
+	}
+
 	async fetchTaskItemWithPeers(params: {
 		gid: string;
 	}): Promise<(DownloadTask & { peers: PeerInfo[] }) | null> {

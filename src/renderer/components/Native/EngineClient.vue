@@ -650,15 +650,12 @@ export default {
 				this.pauseNoticeTimer = null;
 				let gids = this.pausedElsewhere.splice(0);
 				if (gids.length > 1) {
-					const idle = await api
-						.fetchWaitingTaskList({ keys: ["gid", "status"] })
+					const tasks = await api
+						.fetchTaskItems({ gids, keys: ["gid", "status"] })
 						.catch(() => []);
-					const paused = new Set(
-						idle
-							.filter((task) => task.status === TASK_STATUS.PAUSED)
-							.map((task) => task.gid),
-					);
-					gids = gids.filter((gid) => paused.has(gid));
+					gids = tasks
+						.filter((task) => task.status === TASK_STATUS.PAUSED)
+						.map((task) => task.gid);
 				}
 				if (gids.length > 1) {
 					this.$msg.info(
