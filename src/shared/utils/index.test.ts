@@ -44,8 +44,11 @@ let server: ViteDevServer;
 before(async () => {
 	server = await createServer({
 		root,
+		configFile: false,
 		appType: "custom",
 		logLevel: "silent",
+		server: { middlewareMode: true, watch: null },
+		optimizeDeps: { noDiscovery: true },
 		plugins: [lodashNamedExports()],
 		ssr: { noExternal: ["lodash"] },
 		resolve: {

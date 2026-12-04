@@ -22,58 +22,95 @@ fn reduce_layer(layer: &[Id32]) -> Vec<Id32> {
         .collect()
 }
 
+const ZERO_ID: Id32 = Id32([0u8; 32]);
+const MAX_FOLD_DEPTH: usize = 64;
+
+fn zero_pad_table() -> &'static [Id32; 33] {
+    static TABLE: std::sync::OnceLock<[Id32; 33]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut pads = [ZERO_ID; 33];
+        for i in 1..pads.len() {
+            pads[i] = hash_pair(&pads[i - 1], &pads[i - 1]);
+        }
+        pads
+    })
+}
+
 pub fn compute_root(leaves: &[Id32]) -> Id32 {
     if leaves.is_empty() {
-        return Id32([0u8; 32]);
+        return ZERO_ID;
     }
     if leaves.len() == 1 {
         return leaves[0];
     }
-    let mut layer: Vec<Id32> = leaves.to_vec();
-    let target = layer.len().next_power_of_two();
-    let zero = Id32([0u8; 32]);
-    layer.resize(target, zero);
-    while layer.len() > 1 {
-        layer = reduce_layer(&layer);
-    }
-    layer[0]
+    compute_root_with_pad(leaves, leaves.len().next_power_of_two(), ZERO_ID)
 }
 
-#[derive(Default)]
 struct LayerFold {
-    stack: Vec<(u32, Id32)>,
+    stack: [(u32, Id32); MAX_FOLD_DEPTH],
+    len: usize,
+}
+
+impl Default for LayerFold {
+    fn default() -> Self {
+        Self {
+            stack: [(0, ZERO_ID); MAX_FOLD_DEPTH],
+            len: 0,
+        }
+    }
 }
 
 impl LayerFold {
     fn push(&mut self, leaf: Id32) {
         let mut node = (0u32, leaf);
-        while let Some((height, left)) = self.stack.last().copied() {
+        while self.len > 0 {
+            let (height, left) = self.stack[self.len - 1];
             if height != node.0 {
                 break;
             }
-            self.stack.pop();
+            self.len -= 1;
             node = (height + 1, hash_pair(&left, &node.1));
         }
-        self.stack.push(node);
+        self.stack[self.len] = node;
+        self.len += 1;
     }
 
     fn finish(mut self, height: u32, pad: Id32) -> Id32 {
-        let mut pads = Vec::with_capacity(height as usize);
-        let mut subtree = pad;
-        for _ in 0..height {
-            pads.push(subtree);
-            subtree = hash_pair(&subtree, &subtree);
+        if self.len == 0 {
+            return ZERO_ID;
         }
-        let Some(mut node) = self.stack.pop() else {
-            return Id32([0u8; 32]);
+        let zero_pads = if pad == ZERO_ID && (height as usize) < 33 {
+            Some(zero_pad_table())
+        } else {
+            None
         };
+        let mut custom_pads = [ZERO_ID; MAX_FOLD_DEPTH];
+        let mut computed_pads = 0usize;
+        if zero_pads.is_none() {
+            let mut subtree = pad;
+            for slot in custom_pads.iter_mut().take(height as usize) {
+                *slot = subtree;
+                subtree = hash_pair(&subtree, &subtree);
+            }
+            computed_pads = height as usize;
+        }
+        self.len -= 1;
+        let mut node = self.stack[self.len];
         while node.0 < height {
-            node = match self.stack.last().copied() {
-                Some((left_height, left)) if left_height == node.0 => {
-                    self.stack.pop();
-                    (left_height + 1, hash_pair(&left, &node.1))
-                }
-                _ => (node.0 + 1, hash_pair(&node.1, &pads[node.0 as usize])),
+            node = if self.len > 0 && self.stack[self.len - 1].0 == node.0 {
+                self.len -= 1;
+                let (left_height, left) = self.stack[self.len];
+                (left_height + 1, hash_pair(&left, &node.1))
+            } else {
+                let h = node.0 as usize;
+                let right = match zero_pads {
+                    Some(table) => &table[h],
+                    None => {
+                        debug_assert!(h < computed_pads);
+                        &custom_pads[h]
+                    }
+                };
+                (node.0 + 1, hash_pair(&node.1, right))
             };
         }
         node.1
@@ -81,43 +118,75 @@ impl LayerFold {
 }
 
 pub fn pad_hash(blocks: u32) -> Id32 {
-    let mut pad = Id32([0u8; 32]);
-    let mut span = 1u32;
-    while span < blocks {
-        pad = hash_pair(&pad, &pad);
-        span = span.saturating_mul(2);
+    if blocks <= 1 {
+        return ZERO_ID;
     }
-    pad
+    let level = (u32::BITS - (blocks - 1).leading_zeros()) as usize;
+    zero_pad_table()[level]
 }
 
 pub fn compute_root_with_pad(leaves: &[Id32], padded_len: usize, pad: Id32) -> Id32 {
     assert!(padded_len.is_power_of_two() || padded_len == 0);
     assert!(leaves.len() <= padded_len);
     if padded_len == 0 {
-        return Id32([0u8; 32]);
+        return ZERO_ID;
     }
-    let mut layer: Vec<Id32> = leaves.to_vec();
-    layer.resize(padded_len, pad);
-    while layer.len() > 1 {
-        layer = reduce_layer(&layer);
+    let height = padded_len.trailing_zeros();
+    if leaves.is_empty() {
+        if pad == ZERO_ID && (height as usize) < 33 {
+            return zero_pad_table()[height as usize];
+        }
+        let mut node = pad;
+        for _ in 0..height {
+            node = hash_pair(&node, &node);
+        }
+        return node;
     }
-    layer[0]
+    let mut fold = LayerFold::default();
+    for &leaf in leaves {
+        fold.push(leaf);
+    }
+    fold.finish(height, pad)
 }
 
 pub fn compute_root_padded(leaves: &[Id32], padded_len: usize) -> Id32 {
-    compute_root_with_pad(leaves, padded_len, Id32([0u8; 32]))
-}
-
-fn block_hashes(bytes: &[u8]) -> Vec<Id32> {
-    bytes.chunks(BLOCK_SIZE as usize).map(hash_block).collect()
+    compute_root_with_pad(leaves, padded_len, ZERO_ID)
 }
 
 pub fn blocks_root(bytes: &[u8]) -> Id32 {
-    compute_root(&block_hashes(bytes))
+    if bytes.is_empty() {
+        return ZERO_ID;
+    }
+    let chunks = bytes.chunks(BLOCK_SIZE as usize);
+    let count = chunks.len();
+    if count == 1 {
+        return hash_block(bytes);
+    }
+    let height = count.next_power_of_two().trailing_zeros();
+    let mut fold = LayerFold::default();
+    for block in chunks {
+        fold.push(hash_block(block));
+    }
+    fold.finish(height, ZERO_ID)
 }
 
 pub fn piece_root(piece_bytes: &[u8], blocks_per_piece: u32) -> Id32 {
-    compute_root_padded(&block_hashes(piece_bytes), blocks_per_piece as usize)
+    let padded_len = blocks_per_piece as usize;
+    assert!(padded_len.is_power_of_two() || padded_len == 0);
+    if padded_len == 0 {
+        return ZERO_ID;
+    }
+    let height = padded_len.trailing_zeros();
+    if piece_bytes.is_empty() {
+        return zero_pad_table()[height as usize];
+    }
+    let chunks = piece_bytes.chunks(BLOCK_SIZE as usize);
+    assert!(chunks.len() <= padded_len);
+    let mut fold = LayerFold::default();
+    for block in chunks {
+        fold.push(hash_block(block));
+    }
+    fold.finish(height, ZERO_ID)
 }
 
 pub fn piece_layer_root(piece_hashes: &[Id32], blocks_per_piece: u32) -> Id32 {
@@ -1434,5 +1503,37 @@ mod tests {
         let mut bad = data[..16 * 1024].to_vec();
         bad[7] ^= 1;
         assert_eq!(verifier.verify(0, &bad), Err(VerifyError::HashMismatch));
+    }
+
+    #[test]
+    fn pad_hash_matches_reference_across_u32_boundaries() {
+        fn reference_pad_hash(blocks: u32) -> Id32 {
+            let mut pad = Id32([0u8; 32]);
+            let mut span = 1u32;
+            while span < blocks {
+                pad = hash_pair(&pad, &pad);
+                span = span.saturating_mul(2);
+            }
+            pad
+        }
+
+        for blocks in [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            1 << 31,
+            (1 << 31) + 1,
+            u32::MAX - 1,
+            u32::MAX,
+        ] {
+            assert_eq!(
+                pad_hash(blocks),
+                reference_pad_hash(blocks),
+                "blocks={blocks}"
+            );
+        }
     }
 }

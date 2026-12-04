@@ -94,6 +94,7 @@
           <task-list />
         </main>
         <task-detail
+          v-if="taskDetailMounted || taskDetailVisible"
           :visible="taskDetailVisible"
           :gid="currentTaskGid"
           :task="currentTaskItem"
@@ -101,10 +102,12 @@
           :peers="currentTaskPeers"
         />
         <schedule-dialog
+          v-if="scheduleMounted || scheduleDialogVisible"
           v-model:visible="scheduleDialogVisible"
           :task="scheduleTask"
         />
         <edit-task-dialog
+          v-if="editMounted || editDialogVisible"
           v-model:visible="editDialogVisible"
           :task="editTask"
         />
@@ -125,14 +128,12 @@ import {
 	parseHeader,
 } from "@shared/utils";
 import logger from "@shared/utils/logger";
+import { defineAsyncComponent } from "vue";
 import api from "@/api";
 import { commands } from "@/components/CommandManager/instance";
 import SubnavSwitcher from "@/components/Subnav/SubnavSwitcher.vue";
-import EditTaskDialog from "@/components/Task/EditTaskDialog.vue";
-import ScheduleDialog from "@/components/Task/ScheduleDialog.vue";
 import TaskActions from "@/components/Task/TaskActions.vue";
 import TaskList from "@/components/Task/TaskList.vue";
-import TaskDetail from "@/components/TaskDetail/Index.vue";
 import { confirm } from "@/components/ui/confirm-dialog";
 import LoadingOverlay from "@/components/ui/LoadingOverlay.vue";
 import {
@@ -149,6 +150,16 @@ import { useTaskStore } from "@/store/task";
 import { copyText } from "@/utils/clipboard";
 import { moveTaskFilesToTrash, showItemInFolder } from "@/utils/native";
 
+const EditTaskDialog = defineAsyncComponent(
+	() => import("@/components/Task/EditTaskDialog.vue"),
+);
+const ScheduleDialog = defineAsyncComponent(
+	() => import("@/components/Task/ScheduleDialog.vue"),
+);
+const TaskDetail = defineAsyncComponent(
+	() => import("@/components/TaskDetail/Index.vue"),
+);
+
 const DELETE_FILES_CONCURRENCY = 8;
 
 export default {
@@ -156,9 +167,9 @@ export default {
 	components: {
 		[TaskActions.name]: TaskActions,
 		[TaskList.name]: TaskList,
-		[TaskDetail.name]: TaskDetail,
-		[ScheduleDialog.name]: ScheduleDialog,
-		[EditTaskDialog.name]: EditTaskDialog,
+		"task-detail": TaskDetail,
+		"schedule-dialog": ScheduleDialog,
+		"edit-task-dialog": EditTaskDialog,
 		[SubnavSwitcher.name]: SubnavSwitcher,
 		[LoadingOverlay.name]: LoadingOverlay,
 		Select,
@@ -301,6 +312,21 @@ export default {
 	},
 	watch: {
 		status: "onStatusChange",
+		taskDetailVisible(val: boolean) {
+			if (val) {
+				this.taskDetailMounted = true;
+			}
+		},
+		scheduleDialogVisible(val: boolean) {
+			if (val) {
+				this.scheduleMounted = true;
+			}
+		},
+		editDialogVisible(val: boolean) {
+			if (val) {
+				this.editMounted = true;
+			}
+		},
 	},
 	data() {
 		return {
@@ -310,6 +336,9 @@ export default {
 			scheduleTask: null,
 			editDialogVisible: false,
 			editTask: null,
+			taskDetailMounted: false,
+			scheduleMounted: false,
+			editMounted: false,
 		};
 	},
 	methods: {

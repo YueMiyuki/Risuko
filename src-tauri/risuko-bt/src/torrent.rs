@@ -823,6 +823,96 @@ fn holepunch_supported(private: bool, utp: Option<&Arc<UtpSocket>>, listen_port:
     !private && utp.is_some_and(|socket| socket.local_addr().port() == listen_port)
 }
 
+#[derive(Default, Debug)]
+struct OutstandingRequests {
+    entries: HashMap<(u32, u32), u32>,
+    by_piece: HashMap<u32, u32>,
+}
+
+impl OutstandingRequests {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn insert(&mut self, piece: u32, begin: u32, length: u32) {
+        if self.entries.insert((piece, begin), length).is_none() {
+            *self.by_piece.entry(piece).or_insert(0) += 1;
+        }
+    }
+
+    fn contains_chunk(&self, piece: u32, begin: u32) -> bool {
+        self.entries.contains_key(&(piece, begin))
+    }
+
+    fn remove_exact(&mut self, piece: u32, begin: u32, length: u32) -> bool {
+        if self.entries.get(&(piece, begin)) != Some(&length) {
+            return false;
+        }
+        self.entries.remove(&(piece, begin));
+        self.dec_piece(piece);
+        true
+    }
+
+    fn remove_chunk(&mut self, piece: u32, begin: u32) -> Option<(u32, u32, u32)> {
+        let length = self.entries.remove(&(piece, begin))?;
+        self.dec_piece(piece);
+        Some((piece, begin, length))
+    }
+
+    fn take_piece(&mut self, piece: u32) -> Vec<(u32, u32, u32)> {
+        let Some(count) = self.by_piece.remove(&piece) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::with_capacity(count as usize);
+        self.entries.retain(|&(p, b), &mut l| {
+            if p == piece {
+                removed.push((p, b, l));
+                false
+            } else {
+                true
+            }
+        });
+        removed
+    }
+
+    fn drain_all(&mut self) -> Vec<(u32, u32, u32)> {
+        self.by_piece.clear();
+        self.entries.drain().map(|((p, b), l)| (p, b, l)).collect()
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.by_piece.clear();
+    }
+
+    fn dec_piece(&mut self, piece: u32) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.by_piece.entry(piece) {
+            if *e.get() <= 1 {
+                e.remove();
+            } else {
+                *e.get_mut() -= 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<Vec<(u32, u32, u32)>> for OutstandingRequests {
+    fn eq(&self, other: &Vec<(u32, u32, u32)>) -> bool {
+        if self.entries.len() != other.len() {
+            return false;
+        }
+        other
+            .iter()
+            .all(|&(p, b, l)| self.entries.get(&(p, b)) == Some(&l))
+    }
+}
+
 struct Peer {
     addr: SocketAddr,
     cmd_tx: mpsc::Sender<PeerCommand>,
@@ -832,7 +922,7 @@ struct Peer {
     am_interested: bool,
     peer_choking: bool,
     peer_interested: bool,
-    outstanding: Vec<(u32, u32, u32)>,
+    outstanding: OutstandingRequests,
     max_outstanding: usize,
     delivered_window: u32,
     window_start: Instant,
@@ -943,7 +1033,7 @@ impl Peer {
             am_interested: false,
             peer_choking: true,
             peer_interested: false,
-            outstanding: Vec::new(),
+            outstanding: OutstandingRequests::default(),
             max_outstanding,
             delivered_window: 0,
             window_start: Instant::now(),
@@ -2446,36 +2536,59 @@ async fn torrent_loop(
                     }
                 }
             }
-            Some((pid, ev)) = peer_event_rx.recv() => {
-                let kick = process_peer_event(
-                    &torrent_ctx,
-                    pid,
-                    ev,
-                    paused,
-                    SwarmRefs {
-                        peers: &mut peers,
-                        piece_tracker: &mut piece_tracker,
-                        chunk_tracker: &mut chunk_tracker,
-                        piece_assemblies: &mut piece_assemblies,
-                        bytes_this_tick: &mut bytes_this_tick,
-                        write_tasks: &mut write_tasks,
-                        pending_dials: &mut pending_dials,
-                        outbound_aborts: &mut outbound_aborts,
-                        known_addrs: &mut known_addrs,
-                        queues: &mut queues,
-                        useful_peers: &mut useful_peers,
-                        dial_failures: &mut dial_failures,
-                        pex_source: &mut pex_source,
-                        holepunch: &mut holepunch,
-                        ip_budgets: &mut ip_budgets,
-                        choke_dirty: &mut choke_dirty,
-                    },
-                    dht.as_ref(),
-                    &tracker_authorized,
-                    Route::of(p2p_proxy.as_ref()),
-                ).await;
-                if kick && !(paused || scanning) && !write_tasks.is_full() {
-                    drive_peer(pid, &mut peers, &mut piece_tracker, &mut chunk_tracker, &webseed_inflight);
+            Some((first_pid, first_ev)) = peer_event_rx.recv() => {
+                let mut kicked: Vec<u32> = Vec::new();
+                let mut current = Some((first_pid, first_ev));
+                let mut batch_count = 0usize;
+                while let Some((pid, ev)) = current {
+                    let kick = process_peer_event(
+                        &torrent_ctx,
+                        pid,
+                        ev,
+                        paused,
+                        SwarmRefs {
+                            peers: &mut peers,
+                            piece_tracker: &mut piece_tracker,
+                            chunk_tracker: &mut chunk_tracker,
+                            piece_assemblies: &mut piece_assemblies,
+                            bytes_this_tick: &mut bytes_this_tick,
+                            write_tasks: &mut write_tasks,
+                            pending_dials: &mut pending_dials,
+                            outbound_aborts: &mut outbound_aborts,
+                            known_addrs: &mut known_addrs,
+                            queues: &mut queues,
+                            useful_peers: &mut useful_peers,
+                            dial_failures: &mut dial_failures,
+                            pex_source: &mut pex_source,
+                            holepunch: &mut holepunch,
+                            ip_budgets: &mut ip_budgets,
+                            choke_dirty: &mut choke_dirty,
+                        },
+                        dht.as_ref(),
+                        &tracker_authorized,
+                        Route::of(p2p_proxy.as_ref()),
+                    ).await;
+                    if kick && !kicked.contains(&pid) {
+                        kicked.push(pid);
+                    }
+                    batch_count += 1;
+                    if batch_count >= 64 {
+                        break;
+                    }
+                    current = peer_event_rx.try_recv().ok();
+                }
+                if !kicked.is_empty() && !(paused || scanning) && !write_tasks.is_full() {
+                    let mut load = RequestLoad::measure(&peers);
+                    for pid in kicked {
+                        drive_peer_with(
+                            pid,
+                            &mut peers,
+                            &mut piece_tracker,
+                            &mut chunk_tracker,
+                            &webseed_inflight,
+                            &mut load,
+                        );
+                    }
                 }
             }
             result = webseed_tasks.join_next(), if !webseed_tasks.is_empty() => {
@@ -2612,12 +2725,9 @@ async fn torrent_loop(
                                 p.mark_snubbed();
                                 p.shrink_window(pipeline_floor, pipeline_cap);
                             }
-                            if let Some(slot) = p
-                                .outstanding
-                                .iter()
-                                .position(|&(pi, be, _)| pi == r.piece && be == r.begin)
+                            if let Some((index, begin, length)) =
+                                p.outstanding.remove_chunk(r.piece, r.begin)
                             {
-                                let (index, begin, length) = p.outstanding.swap_remove(slot);
                                 remember_canceled_request(p, (index, begin, length));
                                 let _ = p.cmd_tx.try_send(PeerCommand::Send(Message::Cancel {
                                     index,
@@ -4341,12 +4451,14 @@ async fn process_peer_event(
                         abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
                         return false;
                     };
-                    let requested = peer.outstanding.iter().position(|&(p, b, l)| {
-                        p == index && b == begin && l as usize == data.len()
-                    });
-                    let Some(req_idx) = requested else {
-                        let late_key =
-                            (index, begin, u32::try_from(data.len()).unwrap_or(u32::MAX));
+                    let Ok(data_len_u32) = u32::try_from(data.len()) else {
+                        abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
+                        return false;
+                    };
+                    if !peer.outstanding.contains_chunk(index, begin)
+                        || !peer.outstanding.remove_exact(index, begin, data_len_u32)
+                    {
+                        let late_key = (index, begin, data_len_u32);
                         if peer.canceled_requests.remove(&late_key) {
                             peer.snubbing = false;
                             peer.snub_since = None;
@@ -4354,13 +4466,12 @@ async fn process_peer_event(
                         }
                         abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
                         return false;
-                    };
+                    }
                     let piece_len = lengths.piece_length_of(vpi);
                     if (begin as u64).saturating_add(data.len() as u64) > piece_len as u64 {
                         abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
                         return false;
                     }
-                    peer.outstanding.swap_remove(req_idx);
                     peer.snubbing = false;
                     peer.snub_since = None;
                     peer.consecutive_rejects = 0;
@@ -5199,18 +5310,33 @@ fn schedule_webseed_workers(
     if halted || tasks.len() >= WEBSEED_MAX_WORKERS || !ctx.has_available_mirror() {
         return;
     }
-    let candidates: Vec<u32> = piece_tracker
-        .choose_missing_pieces()
-        .into_iter()
-        .map(|piece| piece.get())
-        .filter(|piece| {
-            !inflight.contains(piece)
-                && !chunk_tracker.has_live_requests(*piece)
-                && ctx.pieces_servable(&[*piece])
-        })
-        .collect();
     let per_job = webseed_pieces_per_job(ctx.lengths.piece_length());
-    for batch in contiguous_webseed_batches(&candidates, per_job) {
+    let slots = WEBSEED_MAX_WORKERS.saturating_sub(tasks.len());
+    let mut batches: Vec<Vec<u32>> = Vec::with_capacity(slots);
+    let mut current: Vec<u32> = Vec::with_capacity(per_job);
+    for piece in piece_tracker.missing_pieces_iter() {
+        let index = piece.get();
+        if inflight.contains(&index)
+            || chunk_tracker.has_live_requests(index)
+            || !ctx.pieces_servable(&[index])
+        {
+            continue;
+        }
+        let contiguous = current
+            .last()
+            .is_some_and(|&prev| index == prev.saturating_add(1));
+        if !current.is_empty() && (!contiguous || current.len() >= per_job) {
+            batches.push(std::mem::take(&mut current));
+            if batches.len() >= slots {
+                break;
+            }
+        }
+        current.push(index);
+    }
+    if !current.is_empty() && batches.len() < slots {
+        batches.push(current);
+    }
+    for batch in batches {
         if tasks.len() >= WEBSEED_MAX_WORKERS {
             break;
         }
@@ -5236,6 +5362,7 @@ fn webseed_pieces_per_job(piece_length: u32) -> usize {
         .clamp(1, WEBSEED_MAX_PIECES_PER_JOB)
 }
 
+#[cfg(test)]
 fn contiguous_webseed_batches(candidates: &[u32], max_pieces: usize) -> Vec<Vec<u32>> {
     let mut batches = Vec::new();
     let mut batch = Vec::new();
@@ -6419,14 +6546,9 @@ fn cancel_outstanding(
         if other_pid == except_pid {
             continue;
         }
-        let Some(slot) = other
-            .outstanding
-            .iter()
-            .position(|&(p, b, l)| p == index && b == begin && l == length)
-        else {
+        if !other.outstanding.remove_exact(index, begin, length) {
             continue;
-        };
-        other.outstanding.swap_remove(slot);
+        }
         remember_canceled_request(other, (index, begin, length));
         let _ = other.cmd_tx.try_send(PeerCommand::Send(Message::Cancel {
             index,
@@ -6438,20 +6560,13 @@ fn cancel_outstanding(
 
 fn cancel_piece_outstanding(peers: &mut HashMap<u32, Peer>, piece_index: u32) {
     for other in peers.values_mut() {
-        let mut i = 0;
-        while i < other.outstanding.len() {
-            let (p, begin, length) = other.outstanding[i];
-            if p == piece_index {
-                other.outstanding.swap_remove(i);
-                remember_canceled_request(other, (p, begin, length));
-                let _ = other.cmd_tx.try_send(PeerCommand::Send(Message::Cancel {
-                    index: piece_index,
-                    begin,
-                    length,
-                }));
-            } else {
-                i += 1;
-            }
+        for (p, begin, length) in other.outstanding.take_piece(piece_index) {
+            remember_canceled_request(other, (p, begin, length));
+            let _ = other.cmd_tx.try_send(PeerCommand::Send(Message::Cancel {
+                index: piece_index,
+                begin,
+                length,
+            }));
         }
     }
 }
@@ -6490,6 +6605,7 @@ impl CanceledRequests {
     }
 }
 
+#[cfg(test)]
 fn drive_peer(
     pid: u32,
     peers: &mut HashMap<u32, Peer>,
@@ -6640,12 +6756,11 @@ fn drive_peer_with(
         };
         let outstanding = &peer.outstanding;
         let rejected = &peer.choke_rejected;
+        let piece_id = piece.get();
         let asked = |chunk: u32| {
             let begin = chunk * super::core::CHUNK_SIZE;
-            (choked && rejected.contains(&(piece.get(), begin)))
-                || outstanding
-                    .iter()
-                    .any(|&(index, b, _)| index == piece.get() && b == begin)
+            (choked && rejected.contains(&(piece_id, begin)))
+                || outstanding.contains_chunk(piece_id, begin)
         };
         match chunk_tracker.next_chunk_skipping(piece, pid, asked) {
             Some(chunk) => {
@@ -6668,7 +6783,7 @@ fn drive_peer_with(
                     break;
                 }
                 peer.outstanding
-                    .push((info.piece_index.get(), info.offset, info.size));
+                    .insert(info.piece_index.get(), info.offset, info.size);
                 peer.last_piece = Some(piece.get());
                 request_slots -= 1;
                 load.outstanding += 1;
@@ -6709,7 +6824,7 @@ fn release_choked_requests(
     chunk_tracker: &mut ChunkTracker,
     lengths: &Lengths,
 ) {
-    for request in std::mem::take(&mut peer.outstanding) {
+    for request in peer.outstanding.drain_all() {
         remember_canceled_request(peer, request);
         let (index, begin, _) = request;
         if let Ok(vpi) = lengths.validate_piece(index) {
@@ -6761,11 +6876,10 @@ fn apply_request_reject(
     key: (u32, u32, u32),
     pipeline: (usize, usize),
 ) -> Option<bool> {
-    let (index, begin, _) = key;
-    let Some(req_idx) = peer.outstanding.iter().position(|&request| request == key) else {
+    let (index, begin, length) = key;
+    if !peer.outstanding.remove_exact(index, begin, length) {
         return peer.canceled_requests.remove(&key).then_some(false);
-    };
-    peer.outstanding.swap_remove(req_idx);
+    }
     if let Ok(vpi) = lengths.validate_piece(index) {
         chunk_tracker.reject_chunk(vpi, begin / super::core::CHUNK_SIZE, pid);
         if chunk_tracker.has_missing(vpi) {
@@ -6830,7 +6944,8 @@ async fn scan_existing_pieces(
         .unwrap_or(0)
         .max(1);
     let concurrency = (MAX_SCAN_BYTES / plen_hint).clamp(1, 16);
-    let mut set: JoinSet<Option<u32>> = JoinSet::new();
+    let mut set: JoinSet<(Option<u32>, Vec<u8>)> = JoinSet::new();
+    let mut spare_bufs: Vec<Vec<u8>> = Vec::with_capacity(concurrency);
     let mut next: u32 = 0;
     let mut batch: Vec<u32> = Vec::new();
     let mut last_flush = Instant::now();
@@ -6845,19 +6960,29 @@ async fn scan_existing_pieces(
             let offset = lengths.piece_offset(vpi);
             let storage = storage.clone();
             let verifier = verifier.clone();
+            let buf = spare_bufs.pop().unwrap_or_else(|| vec![0u8; plen]);
             set.spawn(async move {
-                let buf = storage.read_owned(offset, plen).await.ok()?;
-                let ok = tokio::task::spawn_blocking(move || verifier.verify(i, &buf).is_ok())
+                match storage
+                    .read_and_verify(offset, plen, buf, move |slice| {
+                        verifier.verify(i, slice).is_ok()
+                    })
                     .await
-                    .ok()?;
-                ok.then_some(i)
+                {
+                    Ok((ok, buf)) => (ok.then_some(i), buf),
+                    Err(_) => (None, Vec::new()),
+                }
             });
         }
         let Some(res) = set.join_next().await else {
             break;
         };
-        if let Ok(Some(i)) = res {
-            batch.push(i);
+        if let Ok((hit, buf)) = res {
+            if buf.capacity() >= plen_hint && spare_bufs.len() < concurrency {
+                spare_bufs.push(buf);
+            }
+            if let Some(i) = hit {
+                batch.push(i);
+            }
         }
         if !batch.is_empty() && (batch.len() >= MAX_BATCH || last_flush.elapsed() >= BATCH_INTERVAL)
         {

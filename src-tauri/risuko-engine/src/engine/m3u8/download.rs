@@ -11,6 +11,144 @@ use super::segment;
 use crate::engine::http;
 use crate::engine::speed_limiter::{SpeedEma, SpeedLimiter, MIN_EMA_SAMPLE_SECS};
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct StagingLeaseKey {
+    dir: PathBuf,
+    name: String,
+    name_lower: String,
+    case_sensitive: bool,
+}
+
+impl StagingLeaseKey {
+    fn new(dir_path: &Path, dir_name: &str) -> Self {
+        let dir = std::fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
+        let case_sensitive = dir_case_insensitivity(&dir) == Some(false);
+        Self {
+            dir,
+            name: dir_name.to_string(),
+            name_lower: dir_name.to_lowercase(),
+            case_sensitive,
+        }
+    }
+
+    fn conflicts_with(&self, other: &Self) -> bool {
+        if self.dir != other.dir {
+            return false;
+        }
+        if self.case_sensitive && other.case_sensitive {
+            self.name == other.name
+        } else {
+            self.name_lower == other.name_lower
+        }
+    }
+}
+
+struct ActiveStagingLease {
+    id: u64,
+    key: StagingLeaseKey,
+}
+
+#[derive(Default)]
+pub(crate) struct M3u8StagingLeases {
+    next_id: AtomicU64,
+    active: parking_lot::Mutex<Vec<ActiveStagingLease>>,
+}
+
+pub(crate) struct M3u8StagingLeaseGuard {
+    leases: Arc<M3u8StagingLeases>,
+    entries: Vec<(u64, StagingLeaseKey)>,
+}
+
+impl M3u8StagingLeaseGuard {
+    fn release_key(&mut self, key: &StagingLeaseKey) {
+        if let Some(pos) = self.entries.iter().position(|(_, k)| k == key) {
+            let (id, _) = self.entries.remove(pos);
+            self.leases.active.lock().retain(|entry| entry.id != id);
+        }
+    }
+}
+
+impl Drop for M3u8StagingLeaseGuard {
+    fn drop(&mut self) {
+        let mut active = self.leases.active.lock();
+        for (id, _) in &self.entries {
+            active.retain(|entry| entry.id != *id);
+        }
+    }
+}
+
+impl M3u8StagingLeases {
+    pub(crate) fn try_acquire_single(
+        self: &Arc<Self>,
+        key: StagingLeaseKey,
+    ) -> Option<M3u8StagingLeaseGuard> {
+        let mut active = self.active.lock();
+        if active.iter().any(|entry| entry.key.conflicts_with(&key)) {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        active.push(ActiveStagingLease {
+            id,
+            key: key.clone(),
+        });
+        Some(M3u8StagingLeaseGuard {
+            leases: Arc::clone(self),
+            entries: vec![(id, key)],
+        })
+    }
+
+    pub(crate) fn try_acquire_pair(
+        self: &Arc<Self>,
+        first: StagingLeaseKey,
+        second: StagingLeaseKey,
+    ) -> Option<M3u8StagingLeaseGuard> {
+        let mut active = self.active.lock();
+        if active
+            .iter()
+            .any(|entry| entry.key.conflicts_with(&first) || entry.key.conflicts_with(&second))
+        {
+            return None;
+        }
+        let first_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        active.push(ActiveStagingLease {
+            id: first_id,
+            key: first.clone(),
+        });
+        if second != first {
+            let second_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            active.push(ActiveStagingLease {
+                id: second_id,
+                key: second.clone(),
+            });
+            Some(M3u8StagingLeaseGuard {
+                leases: Arc::clone(self),
+                entries: vec![(first_id, first), (second_id, second)],
+            })
+        } else {
+            Some(M3u8StagingLeaseGuard {
+                leases: Arc::clone(self),
+                entries: vec![(first_id, first)],
+            })
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct M3u8StagingResume {
+    pub source_gid: Option<String>,
+    pub blocked_dirs: Vec<String>,
+    pub can_adopt_source: bool,
+    pub leases: Option<Arc<M3u8StagingLeases>>,
+    pub resolved_dir: Option<Arc<parking_lot::Mutex<Option<ResolvedM3u8TempDir>>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedM3u8TempDir {
+    pub dir_name: String,
+    pub adopted_from_source: bool,
+    pub used_own_gid: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_m3u8_download(
     gid: &str,
@@ -25,6 +163,40 @@ pub async fn run_m3u8_download(
     cancel_token: CancellationToken,
     global_limiter: Arc<SpeedLimiter>,
     task_limiter: Arc<SpeedLimiter>,
+) -> Result<PathBuf, String> {
+    run_m3u8_download_with_resume(
+        gid,
+        uri,
+        dir,
+        out,
+        options,
+        total,
+        completed,
+        speed,
+        connections,
+        cancel_token,
+        global_limiter,
+        task_limiter,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_m3u8_download_with_resume(
+    gid: &str,
+    uri: &str,
+    dir: &str,
+    out: &str,
+    options: &Map<String, Value>,
+    total: Arc<AtomicU64>,
+    completed: Arc<AtomicU64>,
+    speed: Arc<AtomicU64>,
+    connections: Arc<AtomicU32>,
+    cancel_token: CancellationToken,
+    global_limiter: Arc<SpeedLimiter>,
+    task_limiter: Arc<SpeedLimiter>,
+    staging_resume: Option<M3u8StagingResume>,
 ) -> Result<PathBuf, String> {
     tracing::info!(
         "[m3u8] Starting download: uri={}, dir={dir}, out={out}",
@@ -100,17 +272,22 @@ pub async fn run_m3u8_download(
     } else {
         out.to_string()
     };
-    let temp_dir_name = temp_dir_name_for(
+    let (temp_dir, resolved, _staging_lease) = resolve_m3u8_temp_dir(
+        dir_path,
         gid,
         &filename,
         &media_playlist_url,
         &segments,
         media_sequence,
-    );
-    let temp_dir = dir_path.join(&temp_dir_name);
-    let legacy_name =
-        legacy_temp_dir_name_for(&filename, &media_playlist_url, &segments, media_sequence);
-    adopt_legacy_temp_dir(dir_path, &legacy_name, &temp_dir_name).await;
+        staging_resume.as_ref(),
+    )
+    .await?;
+    if let Some(slot) = staging_resume
+        .as_ref()
+        .and_then(|r| r.resolved_dir.as_ref())
+    {
+        *slot.lock() = Some(resolved);
+    }
 
     let speed_completed = completed.clone();
     let speed_val = speed.clone();
@@ -242,6 +419,8 @@ pub(super) struct RequestHeaders {
     base: risuko_http::header::HeaderMap,
     primary: String,
     options: Map<String, Value>,
+    cache:
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, risuko_http::header::HeaderMap>>>,
 }
 
 impl RequestHeaders {
@@ -250,11 +429,40 @@ impl RequestHeaders {
             base: http::build_headers(options),
             primary: primary.to_string(),
             options: options.clone(),
+            cache: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
     pub(super) fn for_url(&self, url: &str) -> risuko_http::header::HeaderMap {
-        http::headers_for_uri(&self.base, url, &self.primary, &self.options)
+        let key = header_cache_key(url);
+        let cached = self.cache.lock().get(&key).cloned();
+        let mut headers = match cached {
+            Some(cached) => cached,
+            None => {
+                let computed =
+                    http::static_headers_for_uri(&self.base, url, &self.primary, &self.options);
+                let mut cache = self.cache.lock();
+                if cache.len() < 64 {
+                    cache.insert(key, computed.clone());
+                }
+                computed
+            }
+        };
+        http::apply_netrc_auth(&mut headers, url, &self.options);
+        headers
+    }
+}
+
+fn header_cache_key(url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(url) {
+        let scheme = parsed.scheme();
+        let user = parsed.username();
+        let pass = parsed.password().unwrap_or_default();
+        let host = parsed.host_str().unwrap_or_default();
+        let port = parsed.port_or_known_default().unwrap_or(0);
+        format!("{scheme}://{user}:{pass}@{host}:{port}")
+    } else {
+        url.to_string()
     }
 }
 
@@ -388,46 +596,731 @@ fn legacy_temp_dir_name_for(
     )
 }
 
-async fn adopt_legacy_temp_dir(dir: &Path, legacy_name: &str, new_name: &str) {
-    let legacy = dir.join(legacy_name);
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+fn path_is_absent(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+async fn adopt_temp_dir(dir: &Path, old_name: &str, new_name: &str) -> bool {
+    let old = dir.join(old_name);
     let new = dir.join(new_name);
-    if !legacy.is_dir() || new.exists() {
-        return;
+    if !is_real_dir(&old) || !path_is_absent(&new) {
+        return false;
     }
-    match tokio::fs::rename(&legacy, &new).await {
-        Ok(()) => tracing::info!("[m3u8] Adopted legacy temp dir {legacy_name} as {new_name}"),
-        Err(e) => tracing::warn!("[m3u8] Failed to adopt legacy temp dir {legacy_name}: {e}"),
+    match tokio::fs::rename(&old, &new).await {
+        Ok(()) => {
+            tracing::info!("[m3u8] Adopted temp dir {old_name} as {new_name}");
+            true
+        }
+        Err(e) => {
+            tracing::warn!("[m3u8] Failed to adopt temp dir {old_name}: {e}");
+            false
+        }
     }
+}
+
+async fn adopt_legacy_temp_dir(dir: &Path, legacy_name: &str, new_name: &str) {
+    let _ = adopt_temp_dir(dir, legacy_name, new_name).await;
+}
+
+const MIGRATED_FROM_MARKER: &str = ".risuko-migrated-from";
+
+fn migration_marker_value(old_gid: &str, new_gid: &str) -> String {
+    format!("{old_gid}->{new_gid}")
+}
+
+fn read_regular_marker(marker: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(marker).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(marker).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content).ok()?;
+    Some(content)
+}
+
+fn has_migration_marker(dir: &Path, expected: &str) -> bool {
+    let marker = dir.join(MIGRATED_FROM_MARKER);
+    read_regular_marker(&marker).as_deref() == Some(expected)
+}
+
+fn create_new_marker(marker: &Path, expected: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)?;
+    if let Err(e) = file.write_all(expected.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(marker);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn write_migration_marker(dir: &Path, expected: &str) -> std::io::Result<bool> {
+    if !is_real_dir(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "migration directory is not a real directory",
+        ));
+    }
+    let marker = dir.join(MIGRATED_FROM_MARKER);
+    match create_new_marker(&marker, expected) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&marker)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "migration marker path is not a regular file",
+                ));
+            }
+            if read_regular_marker(&marker).as_deref() == Some(expected) {
+                return Ok(false);
+            }
+            std::fs::remove_file(&marker)?;
+            create_new_marker(&marker, expected)?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_migration_marker_if_regular(dir: &Path) {
+    let marker = dir.join(MIGRATED_FROM_MARKER);
+    if let Ok(meta) = std::fs::symlink_metadata(&marker) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+}
+
+fn is_valid_migration_dir_name(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    let Some(std::path::Component::Normal(seg)) = comps.next() else {
+        return false;
+    };
+    if comps.next().is_some() || seg.to_str() != Some(name) {
+        return false;
+    }
+    name.starts_with(".m3u8_")
+        && name
+            .rsplit_once('_')
+            .is_some_and(|(_, hash)| is_hash16(hash))
+}
+
+pub(crate) fn has_migration_marker_for(
+    dir: &str,
+    name: &str,
+    old_gid: &str,
+    new_gid: &str,
+) -> bool {
+    if !is_valid_migration_dir_name(name) {
+        return false;
+    }
+    let target = Path::new(dir).join(name);
+    is_real_dir(&target) && has_migration_marker(&target, &migration_marker_value(old_gid, new_gid))
+}
+
+pub(crate) fn clear_migration_markers(dir: &str, dirs: &[String]) {
+    let root = Path::new(dir);
+    for name in dirs {
+        if !is_valid_migration_dir_name(name) {
+            continue;
+        }
+        let target = root.join(name);
+        if is_real_dir(&target) {
+            remove_migration_marker_if_regular(&target);
+        }
+    }
+}
+
+fn flip_first_ascii_alpha(name: &str) -> Option<String> {
+    let mut out = String::with_capacity(name.len());
+    let mut flipped = false;
+    for ch in name.chars() {
+        if !flipped && ch.is_ascii_alphabetic() {
+            out.push(if ch.is_ascii_lowercase() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            });
+            flipped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    flipped.then_some(out)
+}
+
+fn same_fs_entry(a: &Path, b: &Path) -> Option<bool> {
+    let a_meta = std::fs::symlink_metadata(a).ok()?;
+    let b_meta = match std::fs::symlink_metadata(b) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(a_meta.dev() == b_meta.dev() && a_meta.ino() == b_meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a_meta, b_meta);
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => Some(ca == cb),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn dir_case_insensitivity(dir: &Path) -> Option<bool> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) {
+            // SAFETY: c_dir is a valid NUL-terminated path for the duration of pathconf
+            let res = unsafe { libc::pathconf(c_dir.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+            if res == 0 {
+                return Some(true);
+            }
+            if res > 0 {
+                return Some(false);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
+        if let Ok(file) = std::fs::File::open(dir) {
+            let mut flags: libc::c_int = 0;
+            // SAFETY: file descriptor is open and flags points to writable c_int storage
+            let ioctl_rc =
+                unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+            if ioctl_rc == 0 && (flags & FS_CASEFOLD_FL) != 0 {
+                return Some(true);
+            }
+            // SAFETY: libc::statfs is a plain C struct valid when zero-initialized
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: file descriptor is open and st points to writable statfs storage
+            if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } == 0 {
+                #[allow(clippy::unnecessary_cast)]
+                let fs_type = (st.f_type as u64) & 0xFFFF_FFFF;
+                match fs_type {
+                    0x0000_4D44 | 0x2011_BAB0 | 0xFF53_4D42 | 0xFE53_4D42 | 0x0000_517B
+                    | 0x5346_544E | 0x7366_746E => return Some(true),
+                    0x0000_EF53 | 0xF2F5_2010 | 0x0102_1994 if ioctl_rc == 0 => {
+                        return Some(false);
+                    }
+                    0x5846_5342 | 0x9123_683E => return Some(false),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileCaseSensitiveInfo, GetFileInformationByHandleEx, FILE_CASE_SENSITIVE_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        };
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 1;
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+        {
+            let mut info = FILE_CASE_SENSITIVE_INFO { Flags: 0 };
+            // SAFETY: file handle is open and info points to writable FILE_CASE_SENSITIVE_INFO storage
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileCaseSensitiveInfo,
+                    std::ptr::from_mut(&mut info).cast(),
+                    std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+                )
+            };
+            if ok != 0 {
+                return Some((info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) == 0);
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten().take(64) {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(flipped) = flip_first_ascii_alpha(name) else {
+                continue;
+            };
+            if let Some(same) = same_fs_entry(&entry.path(), &dir.join(flipped)) {
+                return Some(same);
+            }
+        }
+    }
+
+    None
+}
+
+fn strip_prefix_case<'a>(name: &'a str, prefix: &str, case_insensitive: bool) -> Option<&'a str> {
+    if !case_insensitive {
+        return name.strip_prefix(prefix);
+    }
+    let mut name_chars = name.char_indices();
+    for p_ch in prefix.chars() {
+        let (_, n_ch) = name_chars.next()?;
+        if !n_ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
+        }
+    }
+    let rest_start = name_chars.next().map_or(name.len(), |(idx, _)| idx);
+    Some(&name[rest_start..])
+}
+
+fn canonical_lease_key(dir_path: &Path, dir_name: &str) -> StagingLeaseKey {
+    StagingLeaseKey::new(dir_path, dir_name)
+}
+
+fn dir_is_empty(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+async fn resolve_m3u8_temp_dir(
+    dir_path: &Path,
+    gid: &str,
+    filename: &str,
+    media_playlist_url: &str,
+    segments: &[parser::Segment],
+    media_sequence: u64,
+    resume: Option<&M3u8StagingResume>,
+) -> Result<(PathBuf, ResolvedM3u8TempDir, Option<M3u8StagingLeaseGuard>), String> {
+    let new_name = temp_dir_name_for(gid, filename, media_playlist_url, segments, media_sequence);
+    let legacy_name =
+        legacy_temp_dir_name_for(filename, media_playlist_url, segments, media_sequence);
+    let source_gid = resume.and_then(|r| r.source_gid.as_deref());
+    let source_name = source_gid
+        .map(|old| temp_dir_name_for(old, filename, media_playlist_url, segments, media_sequence))
+        .filter(|src| src != &new_name);
+    let case_insensitive = dir_case_insensitivity(dir_path) != Some(false);
+    let new_name_lower = case_insensitive.then(|| new_name.to_lowercase());
+    let new_path = dir_path.join(&new_name);
+    let new_owned_by_marker = source_gid.is_some_and(|old| {
+        is_real_dir(&new_path) && has_migration_marker(&new_path, &migration_marker_value(old, gid))
+    });
+    let new_is_blocked = !new_owned_by_marker
+        && resume.is_some_and(|r| {
+            r.blocked_dirs.iter().any(|blocked| {
+                blocked == &new_name
+                    || new_name_lower
+                        .as_deref()
+                        .is_some_and(|lower| blocked.to_lowercase() == lower)
+            })
+        });
+    let can_adopt = resume.is_none_or(|r| r.can_adopt_source);
+    let leases = resume.and_then(|r| r.leases.as_ref());
+
+    let new_key = canonical_lease_key(dir_path, &new_name);
+
+    if new_is_blocked && !path_is_absent(&new_path) {
+        if !can_adopt {
+            return Err(format!(
+                "M3U8 staging directory conflict for {gid}: target {new_name} is occupied and source staging directory is owned by another task"
+            ));
+        }
+        let Some(src_name) = source_name else {
+            return Err(format!(
+                "M3U8 staging directory conflict for {gid}: target {new_name} is occupied"
+            ));
+        };
+        let src_path = dir_path.join(&src_name);
+        if !path_is_absent(&src_path) && !is_real_dir(&src_path) {
+            return Err(format!(
+                "M3U8 staging directory conflict for {gid}: target {new_name} is occupied and source directory {src_name} is not a real directory"
+            ));
+        }
+        let src_key = canonical_lease_key(dir_path, &src_name);
+        let guard = match leases {
+            Some(leases) => Some(leases.try_acquire_single(src_key).ok_or_else(|| {
+                format!(
+                    "M3U8 staging directory conflict for {gid}: target {new_name} is occupied and source directory {src_name} is in use"
+                )
+            })?),
+            None => None,
+        };
+        return Ok((
+            src_path,
+            ResolvedM3u8TempDir {
+                dir_name: src_name,
+                adopted_from_source: false,
+                used_own_gid: false,
+            },
+            guard,
+        ));
+    }
+
+    if let Some(src_name) = source_name.as_deref() {
+        let src_path = dir_path.join(src_name);
+        if can_adopt
+            && is_real_dir(&src_path)
+            && (path_is_absent(&new_path) || (is_real_dir(&new_path) && dir_is_empty(&new_path)))
+        {
+            let src_key = canonical_lease_key(dir_path, src_name);
+            let pair_guard = match leases {
+                Some(leases) => leases.try_acquire_pair(new_key.clone(), src_key.clone()),
+                None => None,
+            };
+            if leases.is_none() || pair_guard.is_some() {
+                let mut guard = pair_guard;
+                let can_try_adopt = if is_real_dir(&new_path) {
+                    std::fs::remove_dir(&new_path).is_ok()
+                } else {
+                    path_is_absent(&new_path)
+                };
+                if can_try_adopt && is_real_dir(&src_path) {
+                    let marker_state = source_gid.map(|old| {
+                        let expected = migration_marker_value(old, gid);
+                        write_migration_marker(&src_path, &expected)
+                    });
+                    let marker_ok = match &marker_state {
+                        Some(Ok(_)) | None => true,
+                        Some(Err(e)) => {
+                            tracing::warn!(
+                                "[m3u8] Failed to write migration marker before adopting {}: {e}",
+                                src_path.display()
+                            );
+                            false
+                        }
+                    };
+                    if marker_ok && adopt_temp_dir(dir_path, src_name, &new_name).await {
+                        if let Some(g) = guard.as_mut() {
+                            g.release_key(&src_key);
+                        }
+                        return Ok((
+                            new_path,
+                            ResolvedM3u8TempDir {
+                                dir_name: new_name,
+                                adopted_from_source: true,
+                                used_own_gid: true,
+                            },
+                            guard,
+                        ));
+                    }
+                    if matches!(marker_state, Some(Ok(true))) {
+                        remove_migration_marker_if_regular(&src_path);
+                    }
+                    if is_real_dir(&src_path) && path_is_absent(&new_path) {
+                        if let Some(g) = guard.as_mut() {
+                            g.release_key(&new_key);
+                        }
+                        return Ok((
+                            src_path,
+                            ResolvedM3u8TempDir {
+                                dir_name: src_name.to_string(),
+                                adopted_from_source: false,
+                                used_own_gid: false,
+                            },
+                            guard,
+                        ));
+                    }
+                }
+                if let Some(g) = guard.as_mut() {
+                    g.release_key(&src_key);
+                }
+                if path_is_absent(&new_path) {
+                    adopt_legacy_temp_dir(dir_path, &legacy_name, &new_name).await;
+                }
+                return Ok((
+                    new_path,
+                    ResolvedM3u8TempDir {
+                        dir_name: new_name,
+                        adopted_from_source: false,
+                        used_own_gid: true,
+                    },
+                    guard,
+                ));
+            }
+        }
+    }
+
+    let guard = match leases {
+        Some(leases) => Some(leases.try_acquire_single(new_key).ok_or_else(|| {
+            format!("M3U8 staging directory {new_name} is already in use by another worker")
+        })?),
+        None => None,
+    };
+    if path_is_absent(&new_path) {
+        adopt_legacy_temp_dir(dir_path, &legacy_name, &new_name).await;
+    }
+
+    Ok((
+        new_path,
+        ResolvedM3u8TempDir {
+            dir_name: new_name,
+            adopted_from_source: false,
+            used_own_gid: true,
+        },
+        guard,
+    ))
 }
 
 fn is_hash16(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
-    let filename = if out.is_empty() {
+fn resolved_filename(uri: &str, out: &str) -> String {
+    if out.is_empty() {
         infer_filename_from_uri(uri)
     } else {
         out.to_string()
-    };
-    let legacy_prefix = format!(
+    }
+}
+
+fn temp_dir_prefix_for_filename(gid: &str, filename: &str) -> String {
+    format!(
+        ".m3u8_{}_{}_",
+        temp_dir_file_component(filename, gid),
+        gid_component(gid)
+    )
+}
+
+pub(crate) fn temp_dir_prefix(gid: &str, uri: &str, out: &str) -> String {
+    let filename = resolved_filename(uri, out);
+    temp_dir_prefix_for_filename(gid, &filename)
+}
+
+pub(crate) fn legacy_temp_dir_prefix(uri: &str, out: &str) -> String {
+    let filename = resolved_filename(uri, out);
+    format!(
         ".m3u8_{}_",
         crate::engine::util::safe_filename(&filename, "download")
-    );
-    let own_prefix = format!(
-        ".m3u8_{}_{}_",
-        temp_dir_file_component(&filename, gid),
-        gid_component(gid)
-    );
+    )
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TempDirMigrationOutcome {
+    pub migrated: usize,
+    pub failed: usize,
+    pub read_failed: bool,
+    pub migrated_dirs: Vec<String>,
+    pub blocked_dirs: Vec<String>,
+}
+
+impl TempDirMigrationOutcome {
+    pub fn is_complete(&self) -> bool {
+        !self.read_failed && self.failed == 0
+    }
+}
+
+pub fn migrate_temp_dirs(
+    old_gid: &str,
+    new_gid: &str,
+    dir: &str,
+    uri: &str,
+    out: &str,
+) -> TempDirMigrationOutcome {
+    let mut outcome = TempDirMigrationOutcome::default();
+    let filename = resolved_filename(uri, out);
+    let old_prefix = temp_dir_prefix_for_filename(old_gid, &filename);
+    let new_prefix = temp_dir_prefix_for_filename(new_gid, &filename);
+    let case_insensitive = dir_case_insensitivity(Path::new(dir)) == Some(true);
+    if old_prefix == new_prefix
+        || (case_insensitive && old_prefix.to_lowercase() == new_prefix.to_lowercase())
+    {
+        return outcome;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return outcome,
+        Err(e) => {
+            tracing::warn!("[m3u8] Failed to read temp dir container {dir}: {e}");
+            outcome.read_failed = true;
+            return outcome;
+        }
+    };
+    let expected_marker = migration_marker_value(old_gid, new_gid);
+    let mut old_entries: Vec<(PathBuf, String)> = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                tracing::warn!("[m3u8] Failed to read directory entry in {dir}: {e}");
+                outcome.read_failed = true;
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(hash) = strip_prefix_case(name, &old_prefix, case_insensitive) {
+            if !is_hash16(hash) {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => old_entries.push((entry.path(), hash.to_string())),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "[m3u8] Failed to inspect temp dir {}: {e}",
+                        entry.path().display()
+                    );
+                    outcome.failed += 1;
+                }
+            }
+            continue;
+        }
+        if let Some(hash) = strip_prefix_case(name, &new_prefix, case_insensitive) {
+            if !is_hash16(hash) {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|t| t.is_dir())
+                && has_migration_marker(&entry.path(), &expected_marker)
+            {
+                outcome.migrated_dirs.push(name.to_string());
+            }
+        }
+    }
+    for (old_path, hash) in old_entries {
+        let target_name = format!("{new_prefix}{hash}");
+        let target = Path::new(dir).join(&target_name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(_) => {
+                tracing::warn!(
+                    "[m3u8] Cannot migrate temp dir {} -> {}: target already exists",
+                    old_path.display(),
+                    target.display()
+                );
+                outcome.failed += 1;
+                outcome.blocked_dirs.push(target_name);
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    "[m3u8] Failed to check migration target {}: {e}",
+                    target.display()
+                );
+                outcome.failed += 1;
+                continue;
+            }
+        }
+        let marker_created = match write_migration_marker(&old_path, &expected_marker) {
+            Ok(created) => created,
+            Err(e) => {
+                tracing::warn!(
+                    "[m3u8] Failed to write migration marker in {}: {e}",
+                    old_path.display()
+                );
+                outcome.failed += 1;
+                continue;
+            }
+        };
+        match std::fs::rename(&old_path, &target) {
+            Ok(()) => {
+                outcome.migrated += 1;
+                outcome.migrated_dirs.push(target_name);
+            }
+            Err(e) => {
+                if marker_created {
+                    remove_migration_marker_if_regular(&old_path);
+                }
+                tracing::warn!(
+                    "[m3u8] Failed to migrate temp dir {} -> {}: {e}",
+                    old_path.display(),
+                    target.display()
+                );
+                outcome.failed += 1;
+            }
+        }
+    }
+    outcome.migrated_dirs.sort();
+    outcome.migrated_dirs.dedup();
+    outcome.blocked_dirs.sort();
+    outcome.blocked_dirs.dedup();
+    outcome
+}
+
+pub(crate) fn remove_temp_dirs_for(
+    dir: &str,
+    uri: &str,
+    out: &str,
+    gid_prefixes: &[String],
+    exact_owner: Option<(&str, &[String])>,
+    include_legacy: bool,
+) {
+    let filename = resolved_filename(uri, out);
+    let case_insensitive = dir_case_insensitivity(Path::new(dir)) == Some(true);
+    let legacy_prefix = include_legacy.then(|| {
+        format!(
+            ".m3u8_{}_",
+            crate::engine::util::safe_filename(&filename, "download")
+        )
+    });
+    let prefixes: Vec<String> = gid_prefixes
+        .iter()
+        .map(|gid| temp_dir_prefix_for_filename(gid, &filename))
+        .collect();
+    let exact = exact_owner.map(|(gid, dirs)| {
+        (
+            temp_dir_prefix_for_filename(gid, &filename),
+            dirs.iter()
+                .map(|d| {
+                    if case_insensitive {
+                        d.to_lowercase()
+                    } else {
+                        d.clone()
+                    }
+                })
+                .collect::<std::collections::HashSet<String>>(),
+        )
+    });
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let own = name.strip_prefix(&own_prefix).is_some_and(is_hash16);
-        let legacy = name.strip_prefix(&legacy_prefix).is_some_and(is_hash16);
-        if !(own || legacy) {
+        let by_prefix = prefixes
+            .iter()
+            .any(|prefix| strip_prefix_case(name, prefix, case_insensitive).is_some_and(is_hash16));
+        let by_exact = exact.as_ref().is_some_and(|(prefix, dirs)| {
+            let key_matches = if case_insensitive {
+                dirs.contains(&name.to_lowercase())
+            } else {
+                dirs.contains(name)
+            };
+            key_matches && strip_prefix_case(name, prefix, case_insensitive).is_some_and(is_hash16)
+        });
+        let by_legacy = legacy_prefix.as_deref().is_some_and(|prefix| {
+            strip_prefix_case(name, prefix, case_insensitive).is_some_and(is_hash16)
+        });
+        if !(by_prefix || by_exact || by_legacy) {
             continue;
         }
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -436,6 +1329,10 @@ pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
             }
         }
     }
+}
+
+pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
+    remove_temp_dirs_for(dir, uri, out, &[gid.to_string()], None, true);
 }
 
 fn final_path_candidate(dir: &Path, filename: &str, n: u32) -> PathBuf {
@@ -474,19 +1371,42 @@ async fn concatenate_segments(segment_paths: &[PathBuf], output_path: &Path) -> 
     let segment_paths = segment_paths.to_vec();
     let output_path = output_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let output = std::fs::OpenOptions::new()
+        #[cfg(not(target_os = "linux"))]
+        use std::io::Read;
+        use std::io::Write;
+        let mut output = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
             .open(&output_path)
             .map_err(|e| format!("Failed to create output file: {e}"))?;
-        let mut output = std::io::BufWriter::with_capacity(1 << 20, output);
+        #[cfg(not(target_os = "linux"))]
+        let mut buf = vec![0u8; 2 * 1024 * 1024];
         for path in &segment_paths {
             let mut seg_file = std::fs::File::open(path)
                 .map_err(|e| format!("Failed to open segment {}: {e}", path.display()))?;
-            std::io::copy(&mut seg_file, &mut output)
-                .map_err(|e| format!("Failed to write to output: {e}"))?;
+            #[cfg(target_os = "linux")]
+            {
+                std::io::copy(&mut seg_file, &mut output)
+                    .map_err(|e| format!("Failed to write to output: {e}"))?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                loop {
+                    let n = seg_file
+                        .read(&mut buf)
+                        .map_err(|e| format!("Failed to read segment {}: {e}", path.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    output
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("Failed to write to output: {e}"))?;
+                }
+            }
         }
-        std::io::Write::flush(&mut output).map_err(|e| format!("Failed to flush output: {e}"))
+        output
+            .flush()
+            .map_err(|e| format!("Failed to flush output: {e}"))
     })
     .await
     .map_err(|e| format!("Segment merge task failed: {e}"))?
@@ -810,6 +1730,349 @@ mod tests {
         assert!(!temp.exists());
     }
 
+    #[test]
+    fn migrate_temp_dirs_renames_only_matching_gid_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let one = [seg("https://e.com/1.ts")];
+        let url = "https://e.com/p.m3u8";
+        let old_dir = root
+            .path()
+            .join(temp_dir_name_for("old", "video.ts", url, &one, 0));
+        let expected_new = root.path().join(temp_dir_name_for(
+            "0123456789abcdef",
+            "video.ts",
+            url,
+            &one,
+            0,
+        ));
+        let legacy = root
+            .path()
+            .join(legacy_temp_dir_name_for("video.ts", url, &one, 0));
+        let sibling = root
+            .path()
+            .join(temp_dir_name_for("othergid", "video.ts", url, &one, 0));
+        let different_file = root
+            .path()
+            .join(temp_dir_name_for("old", "other.ts", url, &one, 0));
+        for d in [&old_dir, &legacy, &sibling, &different_file] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(old_dir.join("seg0.ts"), b"segment-data").unwrap();
+
+        let outcome = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        let expected_new_name = temp_dir_name_for("0123456789abcdef", "video.ts", url, &one, 0);
+        assert_eq!(
+            outcome,
+            TempDirMigrationOutcome {
+                migrated: 1,
+                failed: 0,
+                read_failed: false,
+                migrated_dirs: vec![expected_new_name],
+                blocked_dirs: Vec::new(),
+            }
+        );
+        assert!(outcome.is_complete());
+
+        assert!(!old_dir.exists());
+        assert_eq!(
+            std::fs::read(expected_new.join("seg0.ts")).unwrap(),
+            b"segment-data"
+        );
+        assert!(legacy.exists());
+        assert!(sibling.exists());
+        assert!(different_file.exists());
+
+        // Also handles long filenames whose truncation width changes with GID length
+        let long_name = format!("{}.ts", "a".repeat(240));
+        let long_old = root
+            .path()
+            .join(temp_dir_name_for("dup", &long_name, url, &one, 0));
+        let long_new_name = temp_dir_name_for("0123456789abcdef", &long_name, url, &one, 0);
+        let long_new = root.path().join(&long_new_name);
+        std::fs::create_dir_all(&long_old).unwrap();
+        std::fs::write(long_old.join("seg1.ts"), b"long-seg").unwrap();
+
+        let long_outcome = migrate_temp_dirs(
+            "dup",
+            "0123456789abcdef",
+            root.path().to_str().unwrap(),
+            url,
+            &long_name,
+        );
+        assert_eq!(
+            long_outcome,
+            TempDirMigrationOutcome {
+                migrated: 1,
+                failed: 0,
+                read_failed: false,
+                migrated_dirs: vec![long_new_name],
+                blocked_dirs: Vec::new(),
+            }
+        );
+
+        assert!(!long_old.exists());
+        assert_eq!(
+            std::fs::read(long_new.join("seg1.ts")).unwrap(),
+            b"long-seg"
+        );
+    }
+
+    #[test]
+    fn migrate_temp_dirs_reports_conflict_and_completes_once_resolved() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let two = [seg("https://e.com/2.ts")];
+        let new_gid = "0123456789abcdef";
+
+        let old_first = root
+            .path()
+            .join(temp_dir_name_for("old", "video.ts", url, &one, 0));
+        let new_first = root
+            .path()
+            .join(temp_dir_name_for(new_gid, "video.ts", url, &one, 0));
+        let old_second = root
+            .path()
+            .join(temp_dir_name_for("old", "video.ts", url, &two, 0));
+        let new_second = root
+            .path()
+            .join(temp_dir_name_for(new_gid, "video.ts", url, &two, 0));
+
+        std::fs::create_dir_all(&old_first).unwrap();
+        std::fs::create_dir_all(&old_second).unwrap();
+        std::fs::create_dir_all(&new_second).unwrap();
+        std::fs::write(old_first.join("seg0.ts"), b"first").unwrap();
+        std::fs::write(old_second.join("seg1.ts"), b"second").unwrap();
+
+        let new_first_name = temp_dir_name_for(new_gid, "video.ts", url, &one, 0);
+        let new_second_name = temp_dir_name_for(new_gid, "video.ts", url, &two, 0);
+        let partial = migrate_temp_dirs(
+            "old",
+            new_gid,
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(
+            partial,
+            TempDirMigrationOutcome {
+                migrated: 1,
+                failed: 1,
+                read_failed: false,
+                migrated_dirs: vec![new_first_name.clone()],
+                blocked_dirs: vec![new_second_name.clone()],
+            }
+        );
+        assert!(!partial.is_complete());
+        assert!(!old_first.exists());
+        assert!(new_first.join(MIGRATED_FROM_MARKER).exists());
+        assert_eq!(std::fs::read(new_first.join("seg0.ts")).unwrap(), b"first");
+        assert!(old_second.exists());
+
+        std::fs::remove_dir_all(&new_second).unwrap();
+        let finished = migrate_temp_dirs(
+            "old",
+            new_gid,
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        let mut expected_migrated = vec![new_first_name, new_second_name];
+        expected_migrated.sort();
+        assert_eq!(
+            finished,
+            TempDirMigrationOutcome {
+                migrated: 1,
+                failed: 0,
+                read_failed: false,
+                migrated_dirs: expected_migrated,
+                blocked_dirs: Vec::new(),
+            }
+        );
+        assert!(finished.is_complete());
+        assert!(!old_second.exists());
+        assert!(new_first.join(MIGRATED_FROM_MARKER).exists());
+        assert!(new_second.join(MIGRATED_FROM_MARKER).exists());
+        clear_migration_markers(root.path().to_str().unwrap(), &finished.migrated_dirs);
+        assert!(!new_first.join(MIGRATED_FROM_MARKER).exists());
+        assert!(!new_second.join(MIGRATED_FROM_MARKER).exists());
+        assert_eq!(std::fs::read(new_first.join("seg0.ts")).unwrap(), b"first");
+        assert_eq!(
+            std::fs::read(new_second.join("seg1.ts")).unwrap(),
+            b"second"
+        );
+    }
+
+    #[test]
+    fn migrate_temp_dirs_distinguishes_missing_dir_from_read_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let missing = root.path().join("does-not-exist");
+        let missing_outcome = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            missing.to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(missing_outcome, TempDirMigrationOutcome::default());
+        assert!(missing_outcome.is_complete());
+
+        let not_a_dir = root.path().join("file-not-dir");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let read_err = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            not_a_dir.to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(
+            read_err,
+            TempDirMigrationOutcome {
+                migrated: 0,
+                failed: 0,
+                read_failed: true,
+                migrated_dirs: Vec::new(),
+                blocked_dirs: Vec::new(),
+            }
+        );
+        assert!(!read_err.is_complete());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_temp_dirs_reports_failed_rename_in_read_only_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses directory write permission bits on Unix.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let old_dir = root
+            .path()
+            .join(temp_dir_name_for("old", "video.ts", url, &one, 0));
+        let new_dir = root.path().join(temp_dir_name_for(
+            "0123456789abcdef",
+            "video.ts",
+            url,
+            &one,
+            0,
+        ));
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("seg0.ts"), b"segment").unwrap();
+
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            failed,
+            TempDirMigrationOutcome {
+                migrated: 0,
+                failed: 1,
+                read_failed: false,
+                migrated_dirs: Vec::new(),
+                blocked_dirs: Vec::new(),
+            }
+        );
+        assert!(!failed.is_complete());
+        assert!(old_dir.exists());
+        assert!(!new_dir.exists());
+
+        let recovered = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(
+            recovered,
+            TempDirMigrationOutcome {
+                migrated: 1,
+                failed: 0,
+                read_failed: false,
+                migrated_dirs: vec![temp_dir_name_for(
+                    "0123456789abcdef",
+                    "video.ts",
+                    url,
+                    &one,
+                    0
+                )],
+                blocked_dirs: Vec::new(),
+            }
+        );
+        assert!(recovered.is_complete());
+        assert!(!old_dir.exists());
+        assert_eq!(std::fs::read(new_dir.join("seg0.ts")).unwrap(), b"segment");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_temp_dirs_refuses_symlink_migration_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let old_dir = root
+            .path()
+            .join(temp_dir_name_for("old", "video.ts", url, &one, 0));
+        let new_dir = root.path().join(temp_dir_name_for(
+            "0123456789abcdef",
+            "video.ts",
+            url,
+            &one,
+            0,
+        ));
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let victim = root.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, old_dir.join(MIGRATED_FROM_MARKER)).unwrap();
+
+        let outcome = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(
+            outcome,
+            TempDirMigrationOutcome {
+                migrated: 0,
+                failed: 1,
+                read_failed: false,
+                migrated_dirs: Vec::new(),
+                blocked_dirs: Vec::new(),
+            }
+        );
+        assert!(!outcome.is_complete());
+        assert!(old_dir.exists());
+        assert!(!new_dir.exists());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(old_dir.join(MIGRATED_FROM_MARKER))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
     #[tokio::test]
     async fn legacy_temp_dir_is_adopted_only_when_new_one_is_absent() {
         let dir = std::env::temp_dir().join(format!("risuko-m3u8-adopt-{}", std::process::id()));
@@ -862,5 +2125,459 @@ mod tests {
             dir.join("video.1.ts")
         );
         assert_eq!(final_path_candidate(dir, "video", 2), dir.join("video.2"));
+    }
+
+    #[tokio::test]
+    async fn resolve_m3u8_temp_dir_adopts_exact_playlist_hash_without_touching_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let url1 = "https://e.com/ep1.m3u8";
+        let url2 = "https://e.com/ep2.m3u8";
+        let seg1 = [seg("https://e.com/ep1/0.ts")];
+        let seg2 = [seg("https://e.com/ep2/0.ts")];
+
+        let owner_dir_name = temp_dir_name_for("dup", "shared.ts", url1, &seg1, 0);
+        let dup_old_name = temp_dir_name_for("dup", "shared.ts", url2, &seg2, 0);
+        let dup_new_name = temp_dir_name_for("fresh01", "shared.ts", url2, &seg2, 0);
+        std::fs::create_dir_all(root.path().join(&owner_dir_name)).unwrap();
+        std::fs::write(root.path().join(&owner_dir_name).join("seg0"), b"owner").unwrap();
+        std::fs::create_dir_all(root.path().join(&dup_old_name)).unwrap();
+        std::fs::write(root.path().join(&dup_old_name).join("seg0"), b"dup").unwrap();
+
+        let resume = M3u8StagingResume {
+            source_gid: Some("dup".to_string()),
+            blocked_dirs: Vec::new(),
+            can_adopt_source: true,
+            leases: None,
+            resolved_dir: None,
+        };
+        let (path, resolved, _) = resolve_m3u8_temp_dir(
+            root.path(),
+            "fresh01",
+            "shared.ts",
+            url2,
+            &seg2,
+            0,
+            Some(&resume),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(path, root.path().join(&dup_new_name));
+        assert_eq!(
+            resolved,
+            ResolvedM3u8TempDir {
+                dir_name: dup_new_name.clone(),
+                adopted_from_source: true,
+                used_own_gid: true,
+            }
+        );
+        assert!(!root.path().join(&dup_old_name).exists());
+        assert_eq!(std::fs::read(path.join("seg0")).unwrap(), b"dup");
+        assert_eq!(
+            std::fs::read(root.path().join(&owner_dir_name).join("seg0")).unwrap(),
+            b"owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_m3u8_temp_dir_avoids_blocked_target_and_uses_source_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let two = [seg("https://e.com/2.ts")];
+
+        let moved_one = temp_dir_name_for("fresh01", "a.ts", url, &one, 0);
+        let old_two = temp_dir_name_for("dup", "a.ts", url, &two, 0);
+        let blocked_two = temp_dir_name_for("fresh01", "a.ts", url, &two, 0);
+        std::fs::create_dir_all(root.path().join(&moved_one)).unwrap();
+        std::fs::write(root.path().join(&moved_one).join("seg0"), b"moved-one").unwrap();
+        std::fs::create_dir_all(root.path().join(&old_two)).unwrap();
+        std::fs::write(root.path().join(&old_two).join("seg1"), b"still-old").unwrap();
+        std::fs::create_dir_all(root.path().join(&blocked_two)).unwrap();
+        std::fs::write(root.path().join(&blocked_two).join("keep"), b"foreign").unwrap();
+
+        let leases = Arc::new(M3u8StagingLeases::default());
+        let resume = M3u8StagingResume {
+            source_gid: Some("dup".to_string()),
+            blocked_dirs: vec![blocked_two.clone()],
+            can_adopt_source: true,
+            leases: Some(leases.clone()),
+            resolved_dir: None,
+        };
+
+        let (path_one, resolved_one, _g1) =
+            resolve_m3u8_temp_dir(root.path(), "fresh01", "a.ts", url, &one, 0, Some(&resume))
+                .await
+                .unwrap();
+        assert_eq!(path_one, root.path().join(&moved_one));
+        assert!(resolved_one.used_own_gid);
+        assert_eq!(std::fs::read(path_one.join("seg0")).unwrap(), b"moved-one");
+
+        let (path_two, resolved_two, guard_two) =
+            resolve_m3u8_temp_dir(root.path(), "fresh01", "a.ts", url, &two, 0, Some(&resume))
+                .await
+                .unwrap();
+        assert_eq!(path_two, root.path().join(&old_two));
+        assert!(!resolved_two.used_own_gid);
+        assert_eq!(std::fs::read(path_two.join("seg1")).unwrap(), b"still-old");
+        assert_eq!(
+            std::fs::read(root.path().join(&blocked_two).join("keep")).unwrap(),
+            b"foreign"
+        );
+        drop(guard_two);
+
+        let denied = M3u8StagingResume {
+            can_adopt_source: false,
+            ..resume.clone()
+        };
+        assert!(
+            resolve_m3u8_temp_dir(root.path(), "fresh01", "a.ts", url, &two, 0, Some(&denied),)
+                .await
+                .is_err()
+        );
+
+        let owner_lease = leases
+            .try_acquire_single(canonical_lease_key(root.path(), &old_two))
+            .unwrap();
+        assert!(
+            resolve_m3u8_temp_dir(root.path(), "fresh01", "a.ts", url, &two, 0, Some(&resume),)
+                .await
+                .is_err()
+        );
+        drop(owner_lease);
+    }
+
+    #[tokio::test]
+    async fn resolve_m3u8_temp_dir_reconciles_empty_fresh_dir_and_blocks_leased_source_adoption() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/ep.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let src_name = temp_dir_name_for("dup", "video.ts", url, &one, 0);
+        let new_name = temp_dir_name_for("fresh01", "video.ts", url, &one, 0);
+        std::fs::create_dir_all(root.path().join(&src_name)).unwrap();
+        std::fs::write(root.path().join(&src_name).join("seg0"), b"saved").unwrap();
+        std::fs::create_dir_all(root.path().join(&new_name)).unwrap();
+
+        let leases = Arc::new(M3u8StagingLeases::default());
+        let resume = M3u8StagingResume {
+            source_gid: Some("dup".to_string()),
+            blocked_dirs: Vec::new(),
+            can_adopt_source: true,
+            leases: Some(leases.clone()),
+            resolved_dir: None,
+        };
+
+        let owner_lease = leases
+            .try_acquire_single(canonical_lease_key(root.path(), &src_name))
+            .unwrap();
+        let (path_while_leased, resolved_while_leased, guard_while_leased) = resolve_m3u8_temp_dir(
+            root.path(),
+            "fresh01",
+            "video.ts",
+            url,
+            &one,
+            0,
+            Some(&resume),
+        )
+        .await
+        .unwrap();
+        assert_eq!(path_while_leased, root.path().join(&new_name));
+        assert!(!resolved_while_leased.adopted_from_source);
+        assert!(root.path().join(&src_name).is_dir());
+        drop(guard_while_leased);
+        drop(owner_lease);
+
+        let (path_retry, resolved_retry, _guard_retry) = resolve_m3u8_temp_dir(
+            root.path(),
+            "fresh01",
+            "video.ts",
+            url,
+            &one,
+            0,
+            Some(&resume),
+        )
+        .await
+        .unwrap();
+        assert_eq!(path_retry, root.path().join(&new_name));
+        assert!(resolved_retry.adopted_from_source);
+        assert!(!root.path().join(&src_name).exists());
+        assert_eq!(std::fs::read(path_retry.join("seg0")).unwrap(), b"saved");
+    }
+
+    #[test]
+    fn migrate_temp_dirs_recovers_owned_moved_dirs_after_crash_before_session_save() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let two = [seg("https://e.com/2.ts")];
+        let new_gid = "0123456789abcdef";
+
+        let old1 = root
+            .path()
+            .join(temp_dir_name_for("dup", "a.ts", url, &one, 0));
+        let old2 = root
+            .path()
+            .join(temp_dir_name_for("dup", "a.ts", url, &two, 0));
+        let new1_name = temp_dir_name_for(new_gid, "a.ts", url, &one, 0);
+        let blocker_name = temp_dir_name_for(new_gid, "a.ts", url, &two, 0);
+        let blocker = root.path().join(&blocker_name);
+        std::fs::create_dir_all(&old1).unwrap();
+        std::fs::create_dir_all(&old2).unwrap();
+        std::fs::create_dir_all(&blocker).unwrap();
+        std::fs::write(old1.join("seg0"), b"one").unwrap();
+        std::fs::write(blocker.join("keep"), b"foreign").unwrap();
+
+        let first = migrate_temp_dirs("dup", new_gid, root.path().to_str().unwrap(), url, "a.ts");
+        assert!(!first.is_complete());
+        assert_eq!(first.migrated_dirs, vec![new1_name.clone()]);
+        assert_eq!(first.blocked_dirs, vec![blocker_name.clone()]);
+
+        let restarted =
+            migrate_temp_dirs("dup", new_gid, root.path().to_str().unwrap(), url, "a.ts");
+        assert!(!restarted.is_complete());
+        assert_eq!(restarted.migrated, 0);
+        assert_eq!(restarted.failed, 1);
+        assert_eq!(restarted.migrated_dirs, vec![new1_name]);
+        assert_eq!(restarted.blocked_dirs, vec![blocker_name]);
+    }
+
+    #[test]
+    fn request_headers_do_not_cache_netrc_and_reflect_recovery_rotation_and_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let netrc_path = root.path().join("creds.netrc");
+        let mut options = Map::new();
+        options.insert(
+            "netrc-path".to_string(),
+            Value::String(netrc_path.to_string_lossy().into_owned()),
+        );
+        let headers = RequestHeaders::new(&options, "https://cdn.example/master.m3u8");
+        let seg_url = "https://cdn.example/seg0.ts";
+
+        let before = headers.for_url(seg_url);
+        assert!(!before.contains_key(risuko_http::header::AUTHORIZATION));
+
+        std::fs::write(
+            &netrc_path,
+            "machine cdn.example login alice password secret\n",
+        )
+        .unwrap();
+        let first = headers.for_url(seg_url);
+        let first_auth = first
+            .get(risuko_http::header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        std::fs::write(
+            &netrc_path,
+            "machine cdn.example login alice password rotated\n",
+        )
+        .unwrap();
+        let rotated = headers.for_url(seg_url);
+        let rotated_auth = rotated
+            .get(risuko_http::header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(first_auth, rotated_auth);
+
+        std::fs::remove_file(&netrc_path).unwrap();
+        let removed = headers.for_url(seg_url);
+        assert!(!removed.contains_key(risuko_http::header::AUTHORIZATION));
+    }
+
+    #[test]
+    fn clear_migration_markers_ignores_traversal_absolute_and_symlink_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let download_dir = root.path().join("downloads");
+        let outside_dir = root.path().join("outside");
+        let valid_name = ".m3u8_a.ts_0123456789abcdef_fedcba9876543210";
+        let valid_dir = download_dir.join(valid_name);
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_marker = outside_dir.join(MIGRATED_FROM_MARKER);
+        let valid_marker = valid_dir.join(MIGRATED_FROM_MARKER);
+        std::fs::write(&outside_marker, b"keep-outside").unwrap();
+        std::fs::write(&valid_marker, b"clear-me").unwrap();
+
+        let mut names = vec![
+            "../outside".to_string(),
+            outside_dir.to_string_lossy().into_owned(),
+            valid_name.to_string(),
+        ];
+        #[cfg(unix)]
+        {
+            let link_name = ".m3u8_a.ts_1111111111111111_2222222222222222";
+            std::os::unix::fs::symlink(&outside_dir, download_dir.join(link_name)).unwrap();
+            names.push(link_name.to_string());
+        }
+
+        clear_migration_markers(download_dir.to_str().unwrap(), &names);
+        assert!(outside_marker.exists());
+        assert!(!valid_marker.exists());
+    }
+
+    #[test]
+    fn staging_leases_block_case_variant_when_acquired_under_unknown_case_mode() {
+        let leases = Arc::new(M3u8StagingLeases::default());
+        let dir = PathBuf::from("/tmp/nonexistent-case-mode-dir");
+        let unknown_key = StagingLeaseKey {
+            dir: dir.clone(),
+            name: ".m3u8_Video.ts_dup_0123456789abcdef".to_string(),
+            name_lower: ".m3u8_video.ts_dup_0123456789abcdef".to_string(),
+            case_sensitive: false,
+        };
+        let later_sensitive_key = StagingLeaseKey {
+            dir,
+            name: ".m3u8_video.ts_dup_0123456789abcdef".to_string(),
+            name_lower: ".m3u8_video.ts_dup_0123456789abcdef".to_string(),
+            case_sensitive: true,
+        };
+        let _guard = leases.try_acquire_single(unknown_key).unwrap();
+        assert!(leases.try_acquire_single(later_sensitive_key).is_none());
+    }
+
+    #[tokio::test]
+    async fn runtime_adoption_of_cleared_blocker_leaves_marker_recognized_after_crash() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/ep.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let src_name = temp_dir_name_for("dup", "a.ts", url, &one, 0);
+        let new_name = temp_dir_name_for("fresh01", "a.ts", url, &one, 0);
+        let src_path = root.path().join(&src_name);
+        let new_path = root.path().join(&new_name);
+        std::fs::create_dir_all(&src_path).unwrap();
+        std::fs::write(src_path.join("seg0"), b"saved").unwrap();
+
+        let stale_blocked_resume = M3u8StagingResume {
+            source_gid: Some("dup".to_string()),
+            blocked_dirs: vec![new_name.clone()],
+            can_adopt_source: true,
+            leases: Some(Arc::new(M3u8StagingLeases::default())),
+            resolved_dir: None,
+        };
+
+        let (adopted_path, adopted_meta, guard) = resolve_m3u8_temp_dir(
+            root.path(),
+            "fresh01",
+            "a.ts",
+            url,
+            &one,
+            0,
+            Some(&stale_blocked_resume),
+        )
+        .await
+        .unwrap();
+        assert_eq!(adopted_path, new_path);
+        assert!(adopted_meta.adopted_from_source);
+        assert!(!src_path.exists());
+        assert!(new_path.join(MIGRATED_FROM_MARKER).exists());
+        drop(guard);
+
+        let after_crash_scan =
+            migrate_temp_dirs("dup", "fresh01", root.path().to_str().unwrap(), url, "a.ts");
+        assert!(after_crash_scan.is_complete());
+        assert_eq!(after_crash_scan.migrated_dirs, vec![new_name.clone()]);
+        assert!(after_crash_scan.blocked_dirs.is_empty());
+
+        let (resumed_path, resumed_meta, _guard2) = resolve_m3u8_temp_dir(
+            root.path(),
+            "fresh01",
+            "a.ts",
+            url,
+            &one,
+            0,
+            Some(&stale_blocked_resume),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_path, new_path);
+        assert!(resumed_meta.used_own_gid);
+        assert_eq!(std::fs::read(resumed_path.join("seg0")).unwrap(), b"saved");
+
+        #[cfg(unix)]
+        {
+            let external = root.path().join("external-marked");
+            std::fs::create_dir_all(&external).unwrap();
+            write_migration_marker(&external, &migration_marker_value("dup", "fresh01")).unwrap();
+            let symlink_blocker = temp_dir_name_for("fresh01", "b.ts", url, &one, 0);
+            let src_b = temp_dir_name_for("dup", "b.ts", url, &one, 0);
+            std::fs::create_dir_all(root.path().join(&src_b)).unwrap();
+            std::os::unix::fs::symlink(&external, root.path().join(&symlink_blocker)).unwrap();
+            let symlink_resume = M3u8StagingResume {
+                source_gid: Some("dup".to_string()),
+                blocked_dirs: vec![symlink_blocker],
+                can_adopt_source: true,
+                leases: Some(Arc::new(M3u8StagingLeases::default())),
+                resolved_dir: None,
+            };
+            let (chosen, meta, _guard3) = resolve_m3u8_temp_dir(
+                root.path(),
+                "fresh01",
+                "b.ts",
+                url,
+                &one,
+                0,
+                Some(&symlink_resume),
+            )
+            .await
+            .unwrap();
+            assert_eq!(chosen, root.path().join(&src_b));
+            assert!(!meta.used_own_gid);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_m3u8_temp_dir_refuses_symlinked_source_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let src_name = temp_dir_name_for("dup", "a.ts", url, &one, 0);
+        let new_name = temp_dir_name_for("fresh01", "a.ts", url, &one, 0);
+        let src_link = root.path().join(&src_name);
+        let new_path = root.path().join(&new_name);
+        std::os::unix::fs::symlink(outside.path(), &src_link).unwrap();
+
+        let resume = M3u8StagingResume {
+            source_gid: Some("dup".to_string()),
+            blocked_dirs: Vec::new(),
+            can_adopt_source: true,
+            leases: Some(Arc::new(M3u8StagingLeases::default())),
+            resolved_dir: None,
+        };
+        let (chosen, meta, _guard) =
+            resolve_m3u8_temp_dir(root.path(), "fresh01", "a.ts", url, &one, 0, Some(&resume))
+                .await
+                .unwrap();
+        assert_eq!(chosen, new_path);
+        assert!(meta.used_own_gid);
+        assert!(!meta.adopted_from_source);
+        assert!(std::fs::symlink_metadata(&src_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!outside.path().join(MIGRATED_FROM_MARKER).exists());
+
+        std::fs::create_dir_all(&new_path).unwrap();
+        let blocked_resume = M3u8StagingResume {
+            blocked_dirs: vec![new_name],
+            ..resume
+        };
+        assert!(resolve_m3u8_temp_dir(
+            root.path(),
+            "fresh01",
+            "a.ts",
+            url,
+            &one,
+            0,
+            Some(&blocked_resume),
+        )
+        .await
+        .is_err());
     }
 }

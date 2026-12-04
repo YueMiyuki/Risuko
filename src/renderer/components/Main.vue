@@ -30,10 +30,10 @@
         <Plus :size="24" />
       </button>
     </nav>
-    <add-task-dialog :visible="addTaskVisible" :type="addTaskType" />
-    <create-torrent-dialog :visible="createTorrentVisible" />
-    <missed-schedule-dialog />
-    <about-panel :visible="aboutPanelVisible" />
+    <add-task-dialog v-if="addTaskMounted || addTaskVisible" :visible="addTaskVisible" :type="addTaskType" />
+    <create-torrent-dialog v-if="createTorrentMounted || createTorrentVisible" :visible="createTorrentVisible" />
+    <missed-schedule-dialog v-if="missedScheduleMounted || missedScheduledVisible" />
+    <about-panel v-if="aboutPanelMounted || aboutPanelVisible" :visible="aboutPanelVisible" />
     <drop-zone />
   </div>
 </template>
@@ -42,27 +42,37 @@
 import { ListTodo, Plus, Settings2, Share2 } from "@lucide/vue";
 import { ADD_TASK_TYPE } from "@shared/constants";
 import { invoke } from "@tauri-apps/api/core";
+import { defineAsyncComponent } from "vue";
 import { toast } from "vue-sonner";
-import AboutPanel from "@/components/About/AboutPanel.vue";
 import Dragger from "@/components/Dragger/Index.vue";
 import TitleBar from "@/components/Native/TitleBar.vue";
 import Sidebar from "@/components/Sidebar/Index.vue";
-import AddTask from "@/components/Task/AddTask.vue";
-import CreateTorrentDialog from "@/components/Task/CreateTorrentDialog.vue";
-import MissedScheduleDialog from "@/components/Task/MissedScheduleDialog.vue";
 import is from "@/shims/platform";
 import { useAppStore } from "@/store/app";
 import { useTaskStore } from "@/store/task";
 
+const AboutPanel = defineAsyncComponent(
+	() => import("@/components/About/AboutPanel.vue"),
+);
+const AddTask = defineAsyncComponent(
+	() => import("@/components/Task/AddTask.vue"),
+);
+const CreateTorrentDialog = defineAsyncComponent(
+	() => import("@/components/Task/CreateTorrentDialog.vue"),
+);
+const MissedScheduleDialog = defineAsyncComponent(
+	() => import("@/components/Task/MissedScheduleDialog.vue"),
+);
+
 export default {
 	name: "main-layout",
 	components: {
-		[AboutPanel.name]: AboutPanel,
+		"about-panel": AboutPanel,
 		[Sidebar.name]: Sidebar,
 		[TitleBar.name]: TitleBar,
-		[AddTask.name]: AddTask,
-		[CreateTorrentDialog.name]: CreateTorrentDialog,
-		[MissedScheduleDialog.name]: MissedScheduleDialog,
+		"add-task-dialog": AddTask,
+		"create-torrent-dialog": CreateTorrentDialog,
+		"missed-schedule-dialog": MissedScheduleDialog,
 		[Dragger.name]: Dragger,
 		ListTodo,
 		Plus,
@@ -73,6 +83,10 @@ export default {
 		return {
 			androidBackGuardTimer: null as number | null,
 			lastAndroidRootBackAt: 0,
+			addTaskMounted: false,
+			createTorrentMounted: false,
+			missedScheduleMounted: false,
+			aboutPanelMounted: false,
 		};
 	},
 	computed: {
@@ -97,6 +111,9 @@ export default {
 		createTorrentVisible() {
 			return useAppStore().createTorrentVisible;
 		},
+		missedScheduledVisible() {
+			return useAppStore().missedScheduledVisible;
+		},
 		addTaskType() {
 			return useAppStore().addTaskType;
 		},
@@ -110,6 +127,26 @@ export default {
 	watch: {
 		routePath() {
 			this.scheduleAndroidBackGuard();
+		},
+		addTaskVisible(val: boolean) {
+			if (val) {
+				this.addTaskMounted = true;
+			}
+		},
+		createTorrentVisible(val: boolean) {
+			if (val) {
+				this.createTorrentMounted = true;
+			}
+		},
+		missedScheduledVisible(val: boolean) {
+			if (val) {
+				this.missedScheduleMounted = true;
+			}
+		},
+		aboutPanelVisible(val: boolean) {
+			if (val) {
+				this.aboutPanelMounted = true;
+			}
 		},
 	},
 	methods: {

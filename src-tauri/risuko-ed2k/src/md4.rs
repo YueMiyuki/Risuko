@@ -13,15 +13,11 @@ impl Default for Md4 {
     }
 }
 
-fn block(state: &mut [u32; 4], chunk: &[u8]) {
+fn block(state: &mut [u32; 4], chunk: &[u8; 64]) {
     let mut x = [0u32; 16];
-    for (i, w) in x.iter_mut().enumerate() {
-        *w = u32::from_le_bytes([
-            chunk[i * 4],
-            chunk[i * 4 + 1],
-            chunk[i * 4 + 2],
-            chunk[i * 4 + 3],
-        ]);
+    let (words, _) = chunk.as_chunks::<4>();
+    for (w, bytes) in x.iter_mut().zip(words) {
+        *w = u32::from_le_bytes(*bytes);
     }
     let [mut a, mut b, mut c, mut d] = *state;
     let f = |x: u32, y: u32, z: u32| (x & y) | (!x & z);
@@ -118,12 +114,12 @@ impl Md4 {
             block(&mut self.state, &full);
             self.buf_len = 0;
         }
-        while data.len() >= 64 {
-            block(&mut self.state, &data[..64]);
-            data = &data[64..];
+        let (chunks, rem) = data.as_chunks::<64>();
+        for c in chunks {
+            block(&mut self.state, c);
         }
-        self.buf[..data.len()].copy_from_slice(data);
-        self.buf_len = data.len();
+        self.buf[..rem.len()].copy_from_slice(rem);
+        self.buf_len = rem.len();
     }
 
     pub fn finalize(mut self) -> [u8; 16] {

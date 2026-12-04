@@ -225,7 +225,7 @@ async fn serve(shared: &Shared, target: &Target, served: &mut bool) -> Exit {
         .open(&shared.part_path)
         .await;
     let mut file = match file {
-        Ok(file) => file,
+        Ok(file) => tokio::io::BufWriter::with_capacity(256 * 1024, file),
         Err(error) => return Exit::Fatal(error.to_string()),
     };
     if !shared.checks.known() {
@@ -239,7 +239,11 @@ async fn serve(shared: &Shared, target: &Target, served: &mut bool) -> Exit {
             Err(error) => return exit_for(error),
         }
         if let Err(error) = verify_blocks(shared).await {
-            return Exit::Fatal(error);
+            return if shared.cancel.is_cancelled() {
+                Exit::Cancelled
+            } else {
+                Exit::Fatal(error)
+            };
         }
         // a finished file that fails its hash and has no tree to locate the damage starts over
         if !shared.checks.known() && shared.suspect.swap(false, Ordering::Relaxed) {
@@ -272,7 +276,11 @@ async fn serve(shared: &Shared, target: &Target, served: &mut bool) -> Exit {
             .settled(target.sender, claim.0, claim.0 + received);
         if !shared.cancel.is_cancelled() {
             if let Err(error) = verify_blocks(shared).await {
-                return Exit::Fatal(error);
+                return if shared.cancel.is_cancelled() {
+                    Exit::Cancelled
+                } else {
+                    Exit::Fatal(error)
+                };
             }
         }
         if shared.checks.banned(target.sender) {
@@ -286,7 +294,10 @@ async fn serve(shared: &Shared, target: &Target, served: &mut bool) -> Exit {
 }
 
 async fn verify_blocks(shared: &Shared) -> Result<(), String> {
-    shared.checks.verify(&shared.part_file()).await
+    shared
+        .checks
+        .verify(&shared.part_file(), &shared.cancel)
+        .await
 }
 
 fn exit_for(error: PeerError) -> Exit {
@@ -300,7 +311,7 @@ fn exit_for(error: PeerError) -> Exit {
 async fn fetch(
     shared: &Shared,
     peer: &mut Peer,
-    file: &mut tokio::fs::File,
+    file: &mut tokio::io::BufWriter<tokio::fs::File>,
     claim: (u64, u64),
     buf: &mut [u8],
     received: &mut u64,

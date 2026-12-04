@@ -53,19 +53,21 @@ function applyTheme() {
 	document.documentElement.dir = pref.direction;
 }
 
-function startPolling() {
+function createPoller() {
 	const appStore = useAppStore();
 	const taskStore = useTaskStore();
 	let isPolling = false;
+	let timer: number | null = null;
+	let active = false;
 
 	const tick = async () => {
-		if (document.hidden || isPolling) {
+		if (!active || document.hidden || isPolling) {
 			return;
 		}
 		isPolling = true;
 		try {
 			await appStore.fetchGlobalStat();
-			await taskStore.fetchList();
+			await taskStore.fetchList({ light: true });
 		} catch (err) {
 			logger.warn("[Risuko] flyout poll failed:", (err as Error).message);
 		} finally {
@@ -73,10 +75,42 @@ function startPolling() {
 		}
 	};
 
-	void tick();
-	window.setInterval(tick, POLL_INTERVAL);
+	const clearTimer = () => {
+		if (timer !== null) {
+			window.clearInterval(timer);
+			timer = null;
+		}
+	};
 
-	return tick;
+	const resume = () => {
+		if (!active || document.hidden) {
+			return;
+		}
+		if (timer === null) {
+			timer = window.setInterval(tick, POLL_INTERVAL);
+		}
+		void tick();
+	};
+
+	const start = () => {
+		active = true;
+		resume();
+	};
+
+	const stop = () => {
+		active = false;
+		clearTimer();
+	};
+
+	document.addEventListener("visibilitychange", () => {
+		if (document.hidden) {
+			clearTimer();
+		} else if (active) {
+			resume();
+		}
+	});
+
+	return { start, stop };
 }
 
 async function init(config: AppConfig) {
@@ -96,7 +130,7 @@ async function init(config: AppConfig) {
 	) => i18n.t(key, value);
 	app.mount("#app");
 
-	const tick = startPolling();
+	const poller = createPoller();
 
 	const media = window.matchMedia?.("(prefers-color-scheme: dark)");
 	media?.addEventListener?.("change", () => {
@@ -104,11 +138,26 @@ async function init(config: AppConfig) {
 		applyTheme();
 	});
 
+	let visibilityGen = 0;
+
 	await listen("flyout:show", async () => {
+		const gen = ++visibilityGen;
 		playEntrance();
-		await applyLocale(await usePreferenceStore().fetchPreference());
+		poller.start();
+		const nextConfig = await usePreferenceStore().fetchPreference();
+		if (gen !== visibilityGen) {
+			return;
+		}
+		await applyLocale(nextConfig);
+		if (gen !== visibilityGen) {
+			return;
+		}
 		applyTheme();
-		void tick();
+	});
+
+	await listen("flyout:hide", () => {
+		visibilityGen += 1;
+		poller.stop();
 	});
 
 	await invoke("panel_ready");

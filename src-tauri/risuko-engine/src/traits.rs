@@ -266,9 +266,8 @@ impl StorageBackend for FileStorage {
 
     fn save(&self, key: &str, value: &Value) -> Result<(), String> {
         let path = self.safe_path(key)?;
-        let data =
-            serde_json::to_string_pretty(value).map_err(|e| format!("Failed to serialize: {e}"))?;
-        write_file_atomically(&path, data.as_bytes())
+        let data = serde_json::to_vec(value).map_err(|e| format!("Failed to serialize: {e}"))?;
+        write_file_atomically(&path, &data)
     }
 }
 

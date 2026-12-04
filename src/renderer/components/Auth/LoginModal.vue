@@ -96,7 +96,7 @@ export default defineComponent({
 		open: { type: Boolean, default: false },
 	},
 	emits: ["update:open", "success"],
-	setup(_props, { emit }) {
+	setup(props, { emit }) {
 		const authStore = useAuthStore();
 		const t = getLocaleManager().getI18n().t;
 		const email = ref("");
@@ -180,12 +180,17 @@ export default defineComponent({
 		);
 
 		watch(
-			() => _props.open,
+			() => props.open,
 			(isOpen) => {
-				if (!isOpen) {
+				if (isOpen) {
+					if (!authStore.serverConfig) {
+						void authStore.fetchServerConfig();
+					}
+				} else {
 					reset();
 				}
 			},
+			{ immediate: true },
 		);
 
 		const emailEnabled = computed(

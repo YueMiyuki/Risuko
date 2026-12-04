@@ -3,8 +3,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
 use super::adc::proto::{tiger, TigerTree, HASH_LEN};
 use super::gnutella::swarm::Plan;
 
@@ -231,7 +229,23 @@ impl BlockChecks {
         }
     }
 
-    pub async fn verify(&self, target: &PartFile<'_>) -> Result<(), String> {
+    pub async fn verify(
+        &self,
+        target: &PartFile<'_>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
+        self.verify_with_hook(target, cancel, |_| {}).await
+    }
+
+    async fn verify_with_hook(
+        &self,
+        target: &PartFile<'_>,
+        cancel: &tokio_util::sync::CancellationToken,
+        mut after_block: impl FnMut(usize),
+    ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
         let (epoch, jobs) = {
             let mut inner = self.inner();
             let Some(tree) = inner.tree.as_mut() else {
@@ -251,10 +265,14 @@ impl BlockChecks {
             }
             (tree.epoch, jobs)
         };
-        let mut file = None;
+        let mut file: Option<std::sync::Arc<std::fs::File>> = None;
         let mut jobs = jobs.into_iter();
         while let Some((index, start, end)) = jobs.next() {
-            let hashed = hash_range(target.part_path, &mut file, start, end).await;
+            let hashed = if cancel.is_cancelled() {
+                Err("cancelled".into())
+            } else {
+                hash_range(target.part_path, &mut file, start, end, cancel).await
+            };
             let mut inner = self.inner();
             let Inner { tree, strikes } = &mut *inner;
             let tree = tree.as_mut().expect("the tree is never taken away");
@@ -274,79 +292,118 @@ impl BlockChecks {
             let senders = std::mem::take(&mut tree.senders[index]);
             if hashed == tree.leaves.hashes[index] {
                 tree.verified[index] = true;
-                continue;
-            }
-            let alone = senders.len() == 1;
-            for sender in senders {
-                if sender != UNKNOWN_SENDER {
-                    let strikes = strikes.entry(sender).or_default();
-                    *strikes = if alone { MAX_STRIKES } else { *strikes + 1 };
+            } else {
+                let alone = senders.len() == 1;
+                for sender in senders {
+                    if sender != UNKNOWN_SENDER {
+                        let strikes = strikes.entry(sender).or_default();
+                        *strikes = if alone { MAX_STRIKES } else { *strikes + 1 };
+                    }
                 }
+                target.plan().unsettle(start, end);
+                target.completed.fetch_sub(end - start, Ordering::Relaxed);
             }
-            target.plan().unsettle(start, end);
-            target.completed.fetch_sub(end - start, Ordering::Relaxed);
+            drop(inner);
+            after_block(index);
         }
         Ok(())
     }
 }
 
+struct CancelOnDrop(tokio_util::sync::CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 async fn hash_range(
     path: &Path,
-    file: &mut Option<tokio::fs::File>,
+    file: &mut Option<std::sync::Arc<std::fs::File>>,
     start: u64,
     end: u64,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<[u8; HASH_LEN], String> {
-    if file.is_none() {
-        *file = Some(
-            tokio::fs::File::open(path)
-                .await
-                .map_err(|error| error.to_string())?,
-        );
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
     }
-    let file = file.as_mut().expect("opened above");
-    file.seek(std::io::SeekFrom::Start(start))
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut tree = TigerTree::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut left = end - start;
-    while left > 0 {
-        let take = buf.len().min(left as usize);
-        let n = file
-            .read(&mut buf[..take])
+    let child_cancel = cancel.child_token();
+    let _cancel_on_drop = CancelOnDrop(child_cancel.clone());
+    let opened = match file.as_ref() {
+        Some(f) => std::sync::Arc::clone(f),
+        None => {
+            let open_path = path.to_path_buf();
+            let open_cancel = child_cancel.clone();
+            let f = tokio::task::spawn_blocking(move || {
+                if open_cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                std::fs::File::open(&open_path).map_err(|error| error.to_string())
+            })
             .await
-            .map_err(|error| error.to_string())?;
-        if n == 0 {
-            return Err("the partial file is shorter than expected".into());
+            .map_err(|error| error.to_string())??;
+            let arc = std::sync::Arc::new(f);
+            *file = Some(std::sync::Arc::clone(&arc));
+            arc
         }
-        tree.update(&buf[..n]);
-        left -= n as u64;
-    }
-    Ok(tree.finalize())
+    };
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek};
+        if child_cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let mut handle = &*opened;
+        handle
+            .seek(std::io::SeekFrom::Start(start))
+            .map_err(|error| error.to_string())?;
+        let mut tree = TigerTree::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut left = end - start;
+        while left > 0 {
+            if child_cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let take = buf.len().min(left as usize);
+            let n = handle
+                .read(&mut buf[..take])
+                .map_err(|error| error.to_string())?;
+            if n == 0 {
+                return Err("the partial file is shorter than expected".into());
+            }
+            tree.update(&buf[..n]);
+            left -= n as u64;
+        }
+        Ok(tree.finalize())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub(crate) async fn whole_file_root(
     path: &Path,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<[u8; HASH_LEN], String> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut tree = TigerTree::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        if cancel.is_cancelled() {
-            return Err("cancelled".into());
+    let path = path.to_path_buf();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+        let mut tree = TigerTree::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let n = file.read(&mut buf).map_err(|error| error.to_string())?;
+            if n == 0 {
+                return Ok(tree.finalize());
+            }
+            tree.update(&buf[..n]);
         }
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|error| error.to_string())?;
-        if n == 0 {
-            return Ok(tree.finalize());
-        }
-        tree.update(&buf[..n]);
-    }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(test)]
@@ -561,29 +618,31 @@ mod tests {
 
     #[tokio::test]
     async fn the_only_sender_of_a_bad_block_is_banned_at_once() {
+        let cancel = tokio_util::sync::CancellationToken::new();
         let part = Partial::new(4096);
         part.learn();
         part.arrive(1, 0, 2048, true);
         part.arrive(2, 2048, 4096, false);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert!(part.checks.banned(2) && !part.checks.banned(1));
         assert_eq!(part.done(), 2048);
         assert_eq!(part.completed.load(Ordering::Relaxed), 2048);
         assert!(!part.checks.all_verified());
 
         part.arrive(1, 2048, 4096, true);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert!(part.checks.all_verified() && !part.checks.banned(1));
     }
 
     #[tokio::test]
     async fn senders_who_share_a_bad_block_are_banned_after_three_of_them() {
+        let cancel = tokio_util::sync::CancellationToken::new();
         let part = Partial::new(4096);
         part.learn();
         for round in 1..=3u32 {
             part.arrive(1, 0, 512, true);
             part.arrive(2, 512, 1024, false);
-            part.checks.verify(&part.target()).await.unwrap();
+            part.checks.verify(&part.target(), &cancel).await.unwrap();
             assert_eq!(part.done(), 0, "round {round}");
             assert_eq!(part.checks.banned(1), round == 3, "round {round}");
             assert_eq!(part.checks.banned(2), round == 3, "round {round}");
@@ -592,33 +651,76 @@ mod tests {
 
     #[tokio::test]
     async fn bytes_from_before_the_tree_was_known_are_pinned_on_nobody() {
+        let cancel = tokio_util::sync::CancellationToken::new();
         let part = Partial::new(4096);
         part.arrive(1, 0, 512, false);
         part.learn();
         part.arrive(2, 512, 1024, true);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert_eq!(part.done(), 0);
         assert!(!part.checks.banned(1) && !part.checks.banned(2));
 
         part.arrive(2, 0, 1024, false);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert!(part.checks.banned(2));
     }
 
     #[tokio::test]
     async fn forgetting_makes_every_block_be_checked_again() {
+        let cancel = tokio_util::sync::CancellationToken::new();
         let part = Partial::new(2048);
         part.learn();
         part.arrive(1, 0, 2048, true);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert!(part.checks.all_verified());
 
         part.plan.lock().unwrap().unsettle(0, 2048);
         part.checks.forget();
         assert!(!part.checks.all_verified());
         part.arrive(3, 0, 2048, false);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert!(part.checks.banned(3));
         assert_eq!(part.done(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_verify_stops_and_allows_later_verification() {
+        let part = Partial::new(4096);
+        part.learn();
+        part.arrive(1, 0, 4096, true);
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let err = part
+            .checks
+            .verify_with_hook(&part.target(), &cancel, |index| {
+                if index == 0 {
+                    cancel.cancel();
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(!part.checks.all_verified());
+        {
+            let inner = part.checks.inner();
+            let tree = inner.tree.as_ref().unwrap();
+            assert_eq!(tree.verified, vec![true, false, false, false]);
+            assert_eq!(tree.checking, vec![false, false, false, false]);
+        }
+
+        let mut file = None;
+        let hash_err = hash_range(&part.path, &mut file, 0, 4096, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(hash_err, "cancelled");
+
+        let fresh = tokio_util::sync::CancellationToken::new();
+        let mut resumed_blocks = Vec::new();
+        part.checks
+            .verify_with_hook(&part.target(), &fresh, |index| resumed_blocks.push(index))
+            .await
+            .unwrap();
+        assert_eq!(resumed_blocks, vec![1, 2, 3]);
+        assert!(part.checks.all_verified());
     }
 }

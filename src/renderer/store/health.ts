@@ -2,6 +2,7 @@ import type { HealthCategoryId, HealthReport } from "@shared/types/health";
 import type { LogEntry, LogFileSummary, LogLevel } from "@shared/types/log";
 import logger from "@shared/utils/logger";
 import { defineStore } from "pinia";
+import { markRaw } from "vue";
 import api from "@/api";
 
 const STATUS_RANK: Record<HealthReport["overallStatus"], number> = {
@@ -114,7 +115,9 @@ export const useHealthStore = defineStore("health", {
 			try {
 				const result = await api.readLogFile({ name, levels });
 				this.logFileName = result.name || name;
-				this.logEntries = Array.isArray(result.entries) ? result.entries : [];
+				this.logEntries = Array.isArray(result.entries)
+					? markRaw(result.entries)
+					: [];
 				this.logsTruncated = !!result.truncated;
 			} catch (err) {
 				this.logsError = err instanceof Error ? err.message : String(err);

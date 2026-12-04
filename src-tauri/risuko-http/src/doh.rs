@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use crate::client::{Client, ClientBuilder};
 use crate::error::{Error, Result};
@@ -12,6 +14,7 @@ const MIN_TTL: Duration = Duration::from_secs(30);
 const MAX_TTL: Duration = Duration::from_secs(3600);
 const NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CACHE_ENTRIES: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct DohConfig {
@@ -37,7 +40,28 @@ struct Inner {
     client: Client,
     gai: GaiResolver,
     cache: RwLock<HashMap<String, CacheEntry>>,
+    inflight: Mutex<HashMap<String, Arc<watch::Sender<()>>>>,
     next_id: AtomicU16,
+}
+
+struct InflightGuard {
+    inner: Arc<Inner>,
+    host: String,
+    tx: Arc<watch::Sender<()>>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut inflight) = self.inner.inflight.lock() {
+            if inflight
+                .get(&self.host)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.tx))
+            {
+                inflight.remove(&self.host);
+            }
+        }
+        let _ = self.tx.send(());
+    }
 }
 
 impl DohResolver {
@@ -74,6 +98,7 @@ impl DohResolver {
                 client,
                 gai: GaiResolver,
                 cache: RwLock::new(HashMap::new()),
+                inflight: Mutex::new(HashMap::new()),
                 next_id: AtomicU16::new(1),
             }),
         })
@@ -95,14 +120,25 @@ impl DohResolver {
     fn cache_put(&self, host: &str, addrs: Vec<IpAddr>, nxdomain: bool, ttl: Duration) {
         if let Ok(mut cache) = self.inner.cache.write() {
             let now = Instant::now();
-            cache.retain(|_, entry| entry.expires > now);
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                cache.retain(|_, entry| entry.expires > now);
+                if cache.len() >= MAX_CACHE_ENTRIES {
+                    if let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.expires)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest);
+                    }
+                }
+            }
 
             cache.insert(
                 host.to_string(),
                 CacheEntry {
                     addrs,
                     nxdomain,
-                    expires: Instant::now() + ttl,
+                    expires: now + ttl,
                 },
             );
         }
@@ -168,29 +204,71 @@ impl Resolve for DohResolver {
                 return Ok(ips_to_addrs(vec![ip]));
             }
 
-            if let Some((cached, nxdomain)) = this.cache_get(&host) {
-                if cached.is_empty() {
-                    if this.inner.fallback && !nxdomain {
-                        return this.inner.gai.resolve(&host).await;
+            loop {
+                if let Some((cached, nxdomain)) = this.cache_get(&host) {
+                    if cached.is_empty() {
+                        if this.inner.fallback && !nxdomain {
+                            return this.inner.gai.resolve(&host).await;
+                        }
+                        return Err(Error::NoRecords);
                     }
-                    return Err(Error::NoRecords);
+                    return Ok(ips_to_addrs(cached));
                 }
-                return Ok(ips_to_addrs(cached));
-            }
 
-            match this.resolve_doh(&host).await {
-                Ok((addrs, ttl)) => {
-                    this.cache_put(&host, addrs.clone(), false, ttl);
-                    Ok(ips_to_addrs(addrs))
-                }
-                Err(e) => {
-                    let nxdomain = matches!(e, Error::NoRecords);
-                    this.cache_put(&host, Vec::new(), nxdomain, NEGATIVE_TTL);
-                    if this.inner.fallback && !nxdomain {
-                        tracing::warn!("DoH resolve failed for {host}: {e}; using system DNS");
-                        this.inner.gai.resolve(&host).await
+                let state = {
+                    let mut inflight = this
+                        .inner
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(tx) = inflight.get(&host) {
+                        Err(tx.subscribe())
                     } else {
-                        Err(e)
+                        let (tx, _rx) = watch::channel(());
+                        let tx = Arc::new(tx);
+                        inflight.insert(host.clone(), tx.clone());
+                        Ok(InflightGuard {
+                            inner: this.inner.clone(),
+                            host: host.clone(),
+                            tx,
+                        })
+                    }
+                };
+                match state {
+                    Ok(guard) => {
+                        if let Some((cached, nxdomain)) = this.cache_get(&host) {
+                            drop(guard);
+                            if cached.is_empty() {
+                                if this.inner.fallback && !nxdomain {
+                                    return this.inner.gai.resolve(&host).await;
+                                }
+                                return Err(Error::NoRecords);
+                            }
+                            return Ok(ips_to_addrs(cached));
+                        }
+                        return match this.resolve_doh(&host).await {
+                            Ok((addrs, ttl)) => {
+                                this.cache_put(&host, addrs.clone(), false, ttl);
+                                drop(guard);
+                                Ok(ips_to_addrs(addrs))
+                            }
+                            Err(e) => {
+                                let nxdomain = matches!(e, Error::NoRecords);
+                                this.cache_put(&host, Vec::new(), nxdomain, NEGATIVE_TTL);
+                                drop(guard);
+                                if this.inner.fallback && !nxdomain {
+                                    tracing::warn!(
+                                        "DoH resolve failed for {host}: {e}; using system DNS"
+                                    );
+                                    this.inner.gai.resolve(&host).await
+                                } else {
+                                    Err(e)
+                                }
+                            }
+                        };
+                    }
+                    Err(mut rx) => {
+                        let _ = rx.changed().await;
                     }
                 }
             }
@@ -461,5 +539,77 @@ mod tests {
             fallback: true,
         };
         assert!(DohResolver::new(cfg).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_rechecks_cache_after_winning_inflight_registration() {
+        let cfg = DohConfig {
+            url: "https://127.0.0.1:1/dns-query".into(),
+            bootstrap: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            fallback: false,
+        };
+        let resolver = DohResolver::new(cfg).unwrap();
+        let host = "cached-after-miss.example";
+        let expected = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let resolver_blocker = resolver.clone();
+        let blocker = std::thread::spawn(move || {
+            let _guard = resolver_blocker.inner.inflight.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            resolver_blocker.cache_put(host, vec![expected], false, Duration::from_secs(60));
+        });
+        locked_rx.recv().unwrap();
+
+        let resolver_task = resolver.clone();
+        let task = tokio::spawn(async move { resolver_task.resolve(host).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release_tx.send(()).unwrap();
+        blocker.join().unwrap();
+
+        let addrs: Vec<SocketAddr> = task.await.unwrap().unwrap().collect();
+        assert_eq!(addrs, vec![SocketAddr::new(expected, 0)]);
+        assert!(!resolver.inner.inflight.lock().unwrap().contains_key(host));
+    }
+
+    #[tokio::test]
+    async fn inflight_guard_drop_wakes_waiter_to_read_negative_cache() {
+        let cfg = DohConfig {
+            url: "https://127.0.0.1:1/dns-query".into(),
+            bootstrap: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            fallback: false,
+        };
+        let resolver = DohResolver::new(cfg).unwrap();
+        let host = "nxdomain.example";
+
+        let (tx, _rx) = watch::channel(());
+        let tx = Arc::new(tx);
+        resolver
+            .inner
+            .inflight
+            .lock()
+            .unwrap()
+            .insert(host.to_string(), tx.clone());
+        let guard = InflightGuard {
+            inner: resolver.inner.clone(),
+            host: host.to_string(),
+            tx,
+        };
+
+        let waiter_resolver = resolver.clone();
+        let waiter = tokio::spawn(async move { waiter_resolver.resolve(host).await });
+        tokio::task::yield_now().await;
+
+        resolver.cache_put(host, Vec::new(), true, NEGATIVE_TTL);
+        drop(guard);
+
+        let res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter should wake immediately after guard drop")
+            .unwrap();
+        assert!(matches!(res, Err(Error::NoRecords)));
+        assert!(!resolver.inner.inflight.lock().unwrap().contains_key(host));
     }
 }

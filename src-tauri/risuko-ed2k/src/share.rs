@@ -1,19 +1,19 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, UNIX_EPOCH};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use risuko_util::limiter::RateLimiter;
 
 use super::chunks::ED2K_BLOCK_SIZE;
-use super::md4::{md4, Md4};
+use super::md4::Md4;
 use super::protocol::{is_user_hash, new_user_hash};
 use super::types::*;
 
@@ -376,12 +376,15 @@ fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Resul
 fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
-        let n = file.seek_read(buf, offset)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        buf = &mut buf[n..];
-        offset += n as u64;
     }
     Ok(())
 }
@@ -498,40 +501,296 @@ impl Drop for ShareHandle {
     }
 }
 
-pub fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<([u8; 16], Vec<[u8; 16]>)> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut buf = vec![0u8; 256 * 1024];
-    let count = part_hash_count(size);
-    let mut hashes = Vec::with_capacity(count as usize);
-    let mut remaining = size;
-    for _ in 0..count {
-        let mut hasher = Md4::new();
-        let mut left = remaining.min(ED2K_CHUNK_SIZE);
-        remaining -= left;
-        while left > 0 {
-            if cancel.is_cancelled() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-            }
-            let want = left.min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..want])?;
-            hasher.update(&buf[..want]);
-            left -= want as u64;
+fn hash_part_range(
+    file: &std::fs::File,
+    start: u64,
+    len: u64,
+    buf: &mut [u8],
+    cancel: &CancellationToken,
+) -> io::Result<[u8; 16]> {
+    let mut hasher = Md4::new();
+    let mut offset = start;
+    let mut left = len;
+    while left > 0 {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        hashes.push(hasher.finalize());
+        let want = left.min(buf.len() as u64) as usize;
+        read_exact_at(file, &mut buf[..want], offset)?;
+        hasher.update(&buf[..want]);
+        offset += want as u64;
+        left -= want as u64;
     }
+    Ok(hasher.finalize())
+}
+
+fn md4_hashset(hashes: &[[u8; 16]]) -> [u8; 16] {
+    let mut root = Md4::new();
+    for h in hashes {
+        root.update(h);
+    }
+    root.finalize()
+}
+
+fn max_hash_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8)
+}
+
+fn verify_slots() -> &'static Semaphore {
+    static SLOTS: OnceLock<Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| Semaphore::new(max_hash_workers()))
+}
+
+fn max_precheck_workers() -> usize {
+    max_hash_workers().max(4)
+}
+
+fn precheck_slots() -> &'static Semaphore {
+    static SLOTS: OnceLock<Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| Semaphore::new(max_precheck_workers()))
+}
+
+struct HashJobState {
+    file: Option<Arc<std::fs::File>>,
+    next_part: usize,
+    active_workers: usize,
+    finished_parts: usize,
+    results: Vec<Option<[u8; 16]>>,
+    first_err: Option<io::Error>,
+    aborted: bool,
+}
+
+struct HashJob {
+    size: u64,
+    count: usize,
+    cancel: CancellationToken,
+    state: Mutex<HashJobState>,
+    done: Condvar,
+}
+
+struct HashPoolInner {
+    queue: Mutex<VecDeque<Arc<HashJob>>>,
+    available: Condvar,
+}
+
+struct HashPool {
+    inner: Arc<HashPoolInner>,
+    worker_count: usize,
+}
+
+impl HashPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<HashPool> = OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let inner = Arc::new(HashPoolInner {
+            queue: Mutex::new(VecDeque::new()),
+            available: Condvar::new(),
+        });
+        let target = max_hash_workers();
+        let mut spawned = 0usize;
+        for i in 0..target {
+            let worker_inner = Arc::clone(&inner);
+            if std::thread::Builder::new()
+                .name(format!("ed2k-hash-{i}"))
+                .spawn(move || hash_pool_worker(worker_inner))
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        Self {
+            inner,
+            worker_count: spawned,
+        }
+    }
+
+    fn hash_parts(
+        &self,
+        file: std::fs::File,
+        size: u64,
+        count: usize,
+        cancel: &CancellationToken,
+    ) -> io::Result<Vec<[u8; 16]>> {
+        if self.worker_count == 0 {
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut hashes = Vec::with_capacity(count);
+            for idx in 0..count {
+                let start = (idx as u64) * ED2K_CHUNK_SIZE;
+                let len = size.saturating_sub(start).min(ED2K_CHUNK_SIZE);
+                hashes.push(hash_part_range(&file, start, len, &mut buf, cancel)?);
+            }
+            return Ok(hashes);
+        }
+
+        let job = Arc::new(HashJob {
+            size,
+            count,
+            cancel: cancel.clone(),
+            state: Mutex::new(HashJobState {
+                file: Some(Arc::new(file)),
+                next_part: 0,
+                active_workers: 0,
+                finished_parts: 0,
+                results: vec![None; count],
+                first_err: None,
+                aborted: false,
+            }),
+            done: Condvar::new(),
+        });
+
+        {
+            let mut queue = self.inner.queue.lock();
+            queue.push_back(Arc::clone(&job));
+            self.inner.available.notify_all();
+        }
+
+        let mut removed_from_queue = false;
+        loop {
+            let mut st = job.state.lock();
+            if cancel.is_cancelled() {
+                st.aborted = true;
+            }
+            if st.aborted {
+                if !removed_from_queue {
+                    drop(st);
+                    self.inner
+                        .queue
+                        .lock()
+                        .retain(|queued| !Arc::ptr_eq(queued, &job));
+                    removed_from_queue = true;
+                    continue;
+                }
+                while st.active_workers > 0 {
+                    job.done.wait(&mut st);
+                }
+                st.file = None;
+                break;
+            }
+            if st.active_workers == 0 && st.finished_parts == count {
+                st.file = None;
+                break;
+            }
+            job.done.wait_for(&mut st, Duration::from_millis(25));
+        }
+
+        let mut st = job.state.lock();
+        if let Some(err) = st.first_err.take() {
+            return Err(err);
+        }
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        std::mem::take(&mut st.results)
+            .into_iter()
+            .collect::<Option<Vec<[u8; 16]>>>()
+            .ok_or_else(|| io::Error::other("incomplete eD2K file hash"))
+    }
+}
+
+fn hash_pool_worker(inner: Arc<HashPoolInner>) {
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let (job, file, idx) = {
+            let mut queue = inner.queue.lock();
+            loop {
+                let Some(front) = queue.front() else {
+                    inner.available.wait(&mut queue);
+                    continue;
+                };
+                let claim = {
+                    let mut st = front.state.lock();
+                    if st.aborted || front.cancel.is_cancelled() || st.next_part >= front.count {
+                        if front.cancel.is_cancelled() {
+                            st.aborted = true;
+                        }
+                        None
+                    } else if let Some(file) = st.file.as_ref().map(Arc::clone) {
+                        let idx = st.next_part;
+                        st.next_part += 1;
+                        st.active_workers += 1;
+                        Some((file, idx, st.next_part >= front.count))
+                    } else {
+                        None
+                    }
+                };
+                match claim {
+                    Some((file, idx, exhausted)) => {
+                        let job = Arc::clone(front);
+                        if exhausted {
+                            queue.pop_front();
+                        }
+                        break (job, file, idx);
+                    }
+                    None => {
+                        if let Some(job) = queue.pop_front() {
+                            let st = job.state.lock();
+                            if st.active_workers == 0 {
+                                job.done.notify_all();
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let start = (idx as u64) * ED2K_CHUNK_SIZE;
+        let len = job.size.saturating_sub(start).min(ED2K_CHUNK_SIZE);
+        let res = hash_part_range(&file, start, len, &mut buf, &job.cancel);
+        drop(file);
+
+        let mut st = job.state.lock();
+        st.active_workers -= 1;
+        match res {
+            Ok(digest) => {
+                st.results[idx] = Some(digest);
+                st.finished_parts += 1;
+            }
+            Err(e) => {
+                st.aborted = true;
+                if st.first_err.is_none() {
+                    st.first_err = Some(e);
+                }
+            }
+        }
+        if job.cancel.is_cancelled() {
+            st.aborted = true;
+        }
+        if st.active_workers == 0 && (st.aborted || st.finished_parts == job.count) {
+            job.done.notify_all();
+        }
+    }
+}
+
+pub fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<([u8; 16], Vec<[u8; 16]>)> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let count = part_hash_count(size) as usize;
+    if count <= 1 {
+        let mut buf = vec![0u8; 256 * 1024];
+        let hash = hash_part_range(&file, 0, size, &mut buf, cancel)?;
+        return Ok((hash, Vec::new()));
+    }
+
+    let hashes = HashPool::global().hash_parts(file, size, count, cancel)?;
     if size < ED2K_CHUNK_SIZE {
         return Ok((hashes[0], Vec::new()));
     }
-    Ok((md4(&hashes.concat()), hashes))
+    Ok((md4_hashset(&hashes), hashes))
 }
 
 pub(crate) fn hashset_matches(file_hash: &[u8; 16], size: u64, hashset: &[[u8; 16]]) -> bool {
     if size < ED2K_CHUNK_SIZE {
         return hashset.is_empty();
     }
-    hashset.len() as u64 == part_hash_count(size) && md4(&hashset.concat()) == *file_hash
+    hashset.len() as u64 == part_hash_count(size) && md4_hashset(hashset) == *file_hash
 }
 
 #[derive(Serialize, Deserialize)]
@@ -642,6 +901,45 @@ pub async fn remember_complete_file(
     .map_err(|e| format!("Known-file task failed: {e}"))?
 }
 
+enum KnownCheck {
+    Hit(VerifiedFile),
+    Miss(FileStamp),
+}
+
+fn check_known_file(
+    config_dir: &Path,
+    path: &Path,
+    file_hash: &[u8; 16],
+    file_size: u64,
+    cancel: &CancellationToken,
+) -> Result<KnownCheck, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    let stamp = stamp_of(path)?;
+    if stamp.len != file_size {
+        return Err(format!(
+            "{} is {} bytes, expected {}",
+            path.display(),
+            stamp.len,
+            file_size
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    if let Some(hashset) = load_known(config_dir, file_hash, path, stamp) {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        return Ok(KnownCheck::Hit(VerifiedFile { hashset, stamp }));
+    }
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    Ok(KnownCheck::Miss(stamp))
+}
+
 pub async fn verify_complete_file(
     config_dir: PathBuf,
     path: PathBuf,
@@ -649,39 +947,118 @@ pub async fn verify_complete_file(
     file_size: u64,
     cancel: CancellationToken,
 ) -> Result<VerifiedFile, String> {
-    tokio::task::spawn_blocking(move || {
-        let stamp = stamp_of(&path)?;
-        if stamp.len != file_size {
-            return Err(format!(
-                "{} is {} bytes, expected {}",
-                path.display(),
-                stamp.len,
-                file_size
-            ));
-        }
-        if let Some(hashset) = load_known(&config_dir, &file_hash, &path, stamp) {
-            return Ok(VerifiedFile { hashset, stamp });
-        }
-        let (hash, hashset) = hash_file(&path, &cancel).map_err(|e| {
-            if e.kind() == io::ErrorKind::Interrupted {
-                "cancelled".to_string()
-            } else {
-                format!("Cannot hash {}: {e}", path.display())
-            }
-        })?;
-        if hash != file_hash {
-            return Err(format!(
-                "{} no longer matches its eD2K hash",
-                path.display()
-            ));
-        }
-        if stamp_of(&path)? != stamp {
-            return Err(format!("{} changed while it was hashed", path.display()));
-        }
-        Ok(remember(&config_dir, &path, &file_hash, stamp, hashset))
-    })
+    verify_complete_file_with(
+        config_dir,
+        path,
+        file_hash,
+        file_size,
+        cancel,
+        check_known_file,
+    )
     .await
-    .map_err(|e| format!("Hash task failed: {e}"))?
+}
+
+async fn verify_complete_file_with<F>(
+    config_dir: PathBuf,
+    path: PathBuf,
+    file_hash: [u8; 16],
+    file_size: u64,
+    cancel: CancellationToken,
+    check_known: F,
+) -> Result<VerifiedFile, String>
+where
+    F: Fn(&Path, &Path, &[u8; 16], u64, &CancellationToken) -> Result<KnownCheck, String>
+        + Send
+        + Clone
+        + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    let precheck_permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("cancelled".to_string()),
+        permit = precheck_slots().acquire() => {
+            permit.map_err(|_| "Precheck semaphore closed".to_string())?
+        }
+    };
+    let precheck_handle = {
+        let config_dir = config_dir.clone();
+        let path = path.clone();
+        let cancel = cancel.clone();
+        let check_known = check_known.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = precheck_permit;
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_string());
+            }
+            check_known(&config_dir, &path, &file_hash, file_size, &cancel)
+        })
+    };
+    let precheck = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("cancelled".to_string()),
+        res = precheck_handle => res.map_err(|e| format!("Hash task failed: {e}"))??,
+    };
+    if let KnownCheck::Hit(verified) = precheck {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        return Ok(verified);
+    }
+
+    let hash_permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("cancelled".to_string()),
+        permit = verify_slots().acquire() => {
+            permit.map_err(|_| "Hash semaphore closed".to_string())?
+        }
+    };
+    let hash_handle = {
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = hash_permit;
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_string());
+            }
+            let stamp = match check_known(&config_dir, &path, &file_hash, file_size, &cancel)? {
+                KnownCheck::Hit(verified) => return Ok(verified),
+                KnownCheck::Miss(stamp) => stamp,
+            };
+            let (hash, hashset) = hash_file(&path, &cancel).map_err(|e| {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    "cancelled".to_string()
+                } else {
+                    format!("Cannot hash {}: {e}", path.display())
+                }
+            })?;
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_string());
+            }
+            if hash != file_hash {
+                return Err(format!(
+                    "{} no longer matches its eD2K hash",
+                    path.display()
+                ));
+            }
+            if stamp_of(&path)? != stamp {
+                return Err(format!("{} changed while it was hashed", path.display()));
+            }
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_string());
+            }
+            Ok(remember(&config_dir, &path, &file_hash, stamp, hashset))
+        })
+    };
+    let verified = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("cancelled".to_string()),
+        res = hash_handle => res.map_err(|e| format!("Hash task failed: {e}"))??,
+    };
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    Ok(verified)
 }
 
 pub fn load_or_create_user_hash(config_dir: &Path) -> io::Result<[u8; 16]> {
@@ -702,6 +1079,7 @@ pub fn load_or_create_user_hash(config_dir: &Path) -> io::Result<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::md4::md4;
 
     fn data(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
@@ -934,5 +1312,263 @@ mod tests {
         std::fs::write(dir.path().join(USER_HASH_FILENAME), "garbage").unwrap();
         let replaced = load_or_create_user_hash(dir.path()).unwrap();
         assert_eq!((replaced[5], replaced[14]), (14, 111));
+    }
+
+    #[test]
+    fn concurrent_hash_file_shares_bounded_pool_and_returns_consistent_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(ED2K_CHUNK_SIZE as usize + 123);
+        let path = write(dir.path(), "multi.bin", &bytes);
+        let expected = hash_file(&path, &CancellationToken::new()).unwrap();
+
+        let pool = HashPool::global();
+        assert!(pool.worker_count <= 8);
+
+        let handles: Vec<_> = (0..12)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || hash_file(&path, &CancellationToken::new()).unwrap())
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_complete_file_respects_cancellation_before_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(64);
+        let path = write(dir.path(), "cancel.bin", &bytes);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = verify_complete_file(
+            dir.path().join("cfg"),
+            path,
+            md4(&bytes),
+            bytes.len() as u64,
+            cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn verify_complete_file_returns_cached_hit_without_waiting_for_hash_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(64);
+        let path = write(dir.path(), "cached.bin", &bytes);
+        let (hash, set) = hash_file(&path, &CancellationToken::new()).unwrap();
+        let config = dir.path().join("cfg");
+        remember_complete_file(config.clone(), path.clone(), hash, set.clone())
+            .await
+            .unwrap();
+
+        let _permits = verify_slots()
+            .acquire_many(max_hash_workers() as u32)
+            .await
+            .unwrap();
+        assert_eq!(verify_slots().available_permits(), 0);
+
+        let verified = tokio::time::timeout(
+            Duration::from_secs(2),
+            verify_complete_file(
+                config,
+                path.clone(),
+                hash,
+                bytes.len() as u64,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("cached verify_complete_file must not block on verify_slots")
+        .unwrap();
+        assert_eq!(verified.hashset, set);
+        assert_eq!(verified.stamp, FileStamp::of(&path).unwrap());
+    }
+
+    #[test]
+    fn check_known_file_respects_cancellation_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.bin");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = check_known_file(&dir.path().join("cfg"), &missing, &[0; 16], 123, &cancel)
+            .err()
+            .unwrap();
+        assert_eq!(err, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn verify_complete_file_cancels_promptly_while_precheck_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(64);
+        let path = write(dir.path(), "slow-precheck.bin", &bytes);
+        let hash = md4(&bytes);
+        let stamp = FileStamp::of(&path).unwrap();
+        let config = dir.path().join("cfg");
+
+        let _hash_permits = verify_slots()
+            .acquire_many(max_hash_workers() as u32)
+            .await
+            .unwrap();
+        assert_eq!(verify_slots().available_permits(), 0);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+
+        let cancel = CancellationToken::new();
+        let mut task = tokio::spawn(verify_complete_file_with(
+            config,
+            path,
+            hash,
+            bytes.len() as u64,
+            cancel.clone(),
+            move |_, _, _, _, _| {
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().take() {
+                    let _ = rx.recv();
+                }
+                if let Some(tx) = finished_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                Ok(KnownCheck::Miss(stamp))
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("precheck blocking task should start")
+            .unwrap();
+        assert!(precheck_slots().available_permits() < max_precheck_workers());
+
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .expect("cancellation must win without waiting for blocked precheck I/O")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(precheck_slots().available_permits() < max_precheck_workers());
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("blocked precheck task should exit once released")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn verify_complete_file_cancels_promptly_when_precheck_slots_are_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(64);
+        let path = write(dir.path(), "queued-precheck.bin", &bytes);
+        let hash = md4(&bytes);
+        let stamp = FileStamp::of(&path).unwrap();
+        let config = dir.path().join("cfg");
+
+        let _precheck_permits = precheck_slots()
+            .acquire_many(max_precheck_workers() as u32)
+            .await
+            .unwrap();
+        assert_eq!(precheck_slots().available_permits(), 0);
+
+        let called = Arc::new(AtomicU32::new(0));
+        let called_in_check = Arc::clone(&called);
+        let cancel = CancellationToken::new();
+        let mut task = tokio::spawn(verify_complete_file_with(
+            config,
+            path,
+            hash,
+            bytes.len() as u64,
+            cancel.clone(),
+            move |_, _, _, _, _| {
+                called_in_check.fetch_add(1, Ordering::SeqCst);
+                Ok(KnownCheck::Miss(stamp))
+            },
+        ));
+
+        tokio::task::yield_now().await;
+        cancel.cancel();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .expect("cancellation must win while waiting on precheck_slots")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn verify_complete_file_cancels_post_slot_check_while_holding_hash_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(64);
+        let path = write(dir.path(), "slow-hash-check.bin", &bytes);
+        let hash = md4(&bytes);
+        let stamp = FileStamp::of(&path).unwrap();
+        let config = dir.path().join("cfg");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+        let calls = Arc::new(AtomicU32::new(0));
+
+        let cancel = CancellationToken::new();
+        let mut task = tokio::spawn(verify_complete_file_with(
+            config,
+            path,
+            hash,
+            bytes.len() as u64,
+            cancel.clone(),
+            move |_, _, _, _, _| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(KnownCheck::Miss(stamp));
+                }
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().take() {
+                    let _ = rx.recv();
+                }
+                if let Some(tx) = finished_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                Ok(KnownCheck::Miss(stamp))
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("post-slot check should start")
+            .unwrap();
+        assert!(verify_slots().available_permits() < max_hash_workers());
+
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .expect("cancellation must win without waiting for blocked post-slot check")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(verify_slots().available_permits() < max_hash_workers());
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("blocked post-slot check should exit once released")
+            .unwrap();
     }
 }

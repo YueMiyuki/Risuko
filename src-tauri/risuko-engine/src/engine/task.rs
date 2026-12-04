@@ -56,6 +56,124 @@ pub enum TaskKind {
     G2,
 }
 
+impl TaskKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Media => "media",
+            Self::Torrent => "torrent",
+            Self::Ed2k => "ed2k",
+            Self::M3u8 => "m3u8",
+            Self::Ftp => "ftp",
+            Self::Metalink => "metalink",
+            Self::Usenet => "usenet",
+            Self::Adc => "adc",
+            Self::Gnutella => "gnutella",
+            Self::G2 => "g2",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RpcKeyMask(u64);
+
+impl RpcKeyMask {
+    const GID: u64 = 1 << 0;
+    const STATUS: u64 = 1 << 1;
+    const KIND: u64 = 1 << 2;
+    const TOTAL_LENGTH: u64 = 1 << 3;
+    const COMPLETED_LENGTH: u64 = 1 << 4;
+    const DOWNLOAD_SPEED: u64 = 1 << 5;
+    const UPLOAD_SPEED: u64 = 1 << 6;
+    const UPLOAD_LENGTH: u64 = 1 << 7;
+    const CONNECTIONS: u64 = 1 << 8;
+    const DIR: u64 = 1 << 9;
+    const TAG: u64 = 1 << 10;
+    const FILES: u64 = 1 << 11;
+    const ERROR_CODE: u64 = 1 << 12;
+    const ERROR_MESSAGE: u64 = 1 << 13;
+    const CREATED_AT: u64 = 1 << 14;
+    const START_AT: u64 = 1 << 15;
+    const SCHEDULE_MISSED: u64 = 1 << 16;
+    const SEEDER: u64 = 1 << 17;
+    const SEEDING_TIME: u64 = 1 << 18;
+    const INFO_HASH: u64 = 1 << 19;
+    const INFO_HASH_V2: u64 = 1 << 20;
+    const META_VERSION: u64 = 1 << 21;
+    const BITTORRENT: u64 = 1 << 22;
+    const NUM_SEEDERS: u64 = 1 << 23;
+    const SWARM_SEEDERS: u64 = 1 << 24;
+    const SWARM_LEECHERS: u64 = 1 << 25;
+    const PIECE_LENGTH: u64 = 1 << 26;
+    const NUM_PIECES: u64 = 1 << 27;
+    const ED2K_LINK: u64 = 1 << 28;
+    const NUM_PEERS: u64 = 1 << 29;
+    const ED2K_KAD: u64 = 1 << 30;
+    const M3U8_LINK: u64 = 1 << 31;
+    const USENET: u64 = 1 << 32;
+    const USENET_STAGE: u64 = 1 << 33;
+    const USENET_WARNING: u64 = 1 << 34;
+    const USENET_REPAIR_FAILURE: u64 = 1 << 35;
+    const CHUNK_PROGRESS: u64 = 1 << 36;
+    const MIRRORS: u64 = 1 << 37;
+
+    pub fn from_keys(keys: &[String]) -> Self {
+        if keys.is_empty() {
+            return Self(u64::MAX);
+        }
+        let mut bits = 0u64;
+        for key in keys {
+            bits |= match key.as_str() {
+                "gid" => Self::GID,
+                "status" => Self::STATUS,
+                "kind" => Self::KIND,
+                "totalLength" => Self::TOTAL_LENGTH,
+                "completedLength" => Self::COMPLETED_LENGTH,
+                "downloadSpeed" => Self::DOWNLOAD_SPEED,
+                "uploadSpeed" => Self::UPLOAD_SPEED,
+                "uploadLength" => Self::UPLOAD_LENGTH,
+                "connections" => Self::CONNECTIONS,
+                "dir" => Self::DIR,
+                "tag" => Self::TAG,
+                "files" => Self::FILES,
+                "errorCode" => Self::ERROR_CODE,
+                "errorMessage" => Self::ERROR_MESSAGE,
+                "createdAt" => Self::CREATED_AT,
+                "startAt" => Self::START_AT,
+                "scheduleMissed" => Self::SCHEDULE_MISSED,
+                "seeder" => Self::SEEDER,
+                "seedingTime" => Self::SEEDING_TIME,
+                "infoHash" => Self::INFO_HASH,
+                "infoHashV2" => Self::INFO_HASH_V2,
+                "metaVersion" => Self::META_VERSION,
+                "bittorrent" => Self::BITTORRENT,
+                "numSeeders" => Self::NUM_SEEDERS,
+                "swarmSeeders" => Self::SWARM_SEEDERS,
+                "swarmLeechers" => Self::SWARM_LEECHERS,
+                "pieceLength" => Self::PIECE_LENGTH,
+                "numPieces" => Self::NUM_PIECES,
+                "ed2kLink" => Self::ED2K_LINK,
+                "numPeers" => Self::NUM_PEERS,
+                "ed2kKad" => Self::ED2K_KAD,
+                "m3u8Link" => Self::M3U8_LINK,
+                "usenet" => Self::USENET,
+                "usenetStage" => Self::USENET_STAGE,
+                "usenetWarning" => Self::USENET_WARNING,
+                "usenetRepairFailure" => Self::USENET_REPAIR_FAILURE,
+                "chunkProgress" => Self::CHUNK_PROGRESS,
+                "mirrors" => Self::MIRRORS,
+                _ => 0,
+            };
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    fn has(self, bit: u64) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsenetTaskOptions {
@@ -250,6 +368,17 @@ pub struct MirrorStat {
     pub state: MirrorState,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct M3u8StagingMigration {
+    pub source_gid: String,
+    #[serde(default)]
+    pub shared_with_owner: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migrated_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_dirs: Vec<String>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DownloadTask {
     pub gid: String,
@@ -309,6 +438,8 @@ pub struct DownloadTask {
     pub bt_file_stamps: Vec<TaskFileStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m3u8_staging_migration: Option<M3u8StagingMigration>,
     pub created_at: u64,
     #[serde(default)]
     pub seeding_since: u64,
@@ -668,157 +799,195 @@ impl DownloadTask {
     }
 
     pub fn to_rpc_status(&self, keys: &[String]) -> Value {
-        let full = self.to_full_rpc_status(keys);
-        if keys.is_empty() {
-            return full;
-        }
-        let Value::Object(mut map) = full else {
-            return full;
-        };
-        let mut filtered = Map::new();
-        for key in keys {
-            if let Some(val) = map.remove(key) {
-                filtered.insert(key.clone(), val);
-            }
-        }
-        Value::Object(filtered)
+        self.to_rpc_status_masked(RpcKeyMask::from_keys(keys))
     }
 
-    fn to_full_rpc_status(&self, keys: &[String]) -> Value {
-        let want_files = keys.is_empty() || keys.iter().any(|k| k == "files");
+    pub fn to_rpc_status_masked(&self, mask: RpcKeyMask) -> Value {
         let mut m = Map::new();
-        m.insert("gid".into(), Value::String(self.gid.clone()));
-        m.insert(
-            "status".into(),
-            Value::String(self.status.as_str().to_string()),
-        );
-        if let Ok(Value::String(kind)) = serde_json::to_value(self.kind) {
-            m.insert("kind".into(), Value::String(kind));
+        if mask.has(RpcKeyMask::GID) {
+            m.insert("gid".into(), Value::String(self.gid.clone()));
         }
-        m.insert(
-            "totalLength".into(),
-            Value::String(self.total_length.to_string()),
-        );
-        m.insert(
-            "completedLength".into(),
-            Value::String(self.completed_length.to_string()),
-        );
-        m.insert(
-            "downloadSpeed".into(),
-            Value::String(self.download_speed.to_string()),
-        );
-        m.insert(
-            "uploadSpeed".into(),
-            Value::String(self.upload_speed.to_string()),
-        );
-        m.insert(
-            "uploadLength".into(),
-            Value::String(self.upload_length.to_string()),
-        );
-        m.insert(
-            "connections".into(),
-            Value::String(self.connections.to_string()),
-        );
-        m.insert("dir".into(), Value::String(self.dir.clone()));
-        if let Some(ref tag) = self.tag {
-            m.insert("tag".into(), Value::String(tag.clone()));
+        if mask.has(RpcKeyMask::STATUS) {
+            m.insert(
+                "status".into(),
+                Value::String(self.status.as_str().to_string()),
+            );
+        }
+        if mask.has(RpcKeyMask::KIND) {
+            m.insert("kind".into(), Value::String(self.kind.as_str().to_string()));
+        }
+        if mask.has(RpcKeyMask::TOTAL_LENGTH) {
+            m.insert(
+                "totalLength".into(),
+                Value::String(self.total_length.to_string()),
+            );
+        }
+        if mask.has(RpcKeyMask::COMPLETED_LENGTH) {
+            m.insert(
+                "completedLength".into(),
+                Value::String(self.completed_length.to_string()),
+            );
+        }
+        if mask.has(RpcKeyMask::DOWNLOAD_SPEED) {
+            m.insert(
+                "downloadSpeed".into(),
+                Value::String(self.download_speed.to_string()),
+            );
+        }
+        if mask.has(RpcKeyMask::UPLOAD_SPEED) {
+            m.insert(
+                "uploadSpeed".into(),
+                Value::String(self.upload_speed.to_string()),
+            );
+        }
+        if mask.has(RpcKeyMask::UPLOAD_LENGTH) {
+            m.insert(
+                "uploadLength".into(),
+                Value::String(self.upload_length.to_string()),
+            );
+        }
+        if mask.has(RpcKeyMask::CONNECTIONS) {
+            m.insert(
+                "connections".into(),
+                Value::String(self.connections.to_string()),
+            );
+        }
+        if mask.has(RpcKeyMask::DIR) {
+            m.insert("dir".into(), Value::String(self.dir.clone()));
+        }
+        if mask.has(RpcKeyMask::TAG) {
+            if let Some(ref tag) = self.tag {
+                m.insert("tag".into(), Value::String(tag.clone()));
+            }
         }
 
-        if want_files {
+        if mask.has(RpcKeyMask::FILES) {
             m.insert(
                 "files".into(),
                 serde_json::to_value(&self.files).unwrap_or_default(),
             );
         }
 
-        if let Some(ref code) = self.error_code {
-            m.insert("errorCode".into(), Value::String(code.clone()));
+        if mask.has(RpcKeyMask::ERROR_CODE) {
+            if let Some(ref code) = self.error_code {
+                m.insert("errorCode".into(), Value::String(code.clone()));
+            }
         }
-        if let Some(ref msg) = self.error_message {
-            m.insert("errorMessage".into(), Value::String(msg.clone()));
+        if mask.has(RpcKeyMask::ERROR_MESSAGE) {
+            if let Some(ref msg) = self.error_message {
+                m.insert("errorMessage".into(), Value::String(msg.clone()));
+            }
         }
 
-        m.insert(
-            "createdAt".into(),
-            Value::String(self.created_at.to_string()),
-        );
-
-        if let Some(ts) = self.start_at {
-            m.insert("startAt".into(), Value::String(ts.to_string()));
+        if mask.has(RpcKeyMask::CREATED_AT) {
+            m.insert(
+                "createdAt".into(),
+                Value::String(self.created_at.to_string()),
+            );
         }
-        if self.schedule_missed {
+
+        if mask.has(RpcKeyMask::START_AT) {
+            if let Some(ts) = self.start_at {
+                m.insert("startAt".into(), Value::String(ts.to_string()));
+            }
+        }
+        if mask.has(RpcKeyMask::SCHEDULE_MISSED) && self.schedule_missed {
             m.insert("scheduleMissed".into(), Value::Bool(true));
         }
 
         if matches!(self.kind, TaskKind::Torrent | TaskKind::Ed2k) {
-            m.insert(
-                "seeder".into(),
-                Value::String(if self.seeder { "true" } else { "false" }.into()),
-            );
-            m.insert(
-                "seedingTime".into(),
-                Value::String(self.seeding_total_ms(now_ms()).to_string()),
-            );
+            if mask.has(RpcKeyMask::SEEDER) {
+                m.insert(
+                    "seeder".into(),
+                    Value::String(if self.seeder { "true" } else { "false" }.into()),
+                );
+            }
+            if mask.has(RpcKeyMask::SEEDING_TIME) {
+                m.insert(
+                    "seedingTime".into(),
+                    Value::String(self.seeding_total_ms(now_ms()).to_string()),
+                );
+            }
         }
         if self.kind == TaskKind::Torrent {
-            let mut bt = Map::new();
-            if let Some(ref hash) = self.info_hash {
-                m.insert("infoHash".into(), Value::String(hash.clone()));
-                bt.insert("infoHash".into(), Value::String(hash.clone()));
-            }
-            if let Some(ref hash) = self.info_hash_v2 {
-                m.insert("infoHashV2".into(), Value::String(hash.clone()));
-                bt.insert("infoHashV2".into(), Value::String(hash.clone()));
-            }
-            if let Some(ref v) = self.meta_version {
-                m.insert("metaVersion".into(), Value::String(v.clone()));
-                bt.insert("metaVersion".into(), Value::String(v.clone()));
-            }
-            if let Some(ref name) = self.bt_name {
-                let mut info = Map::new();
-                info.insert("name".into(), Value::String(name.clone()));
-                let dir_name = super::torrent::disk_component(name);
-                if dir_name != *name {
-                    info.insert("dirName".into(), Value::String(dir_name));
+            if mask.has(RpcKeyMask::INFO_HASH) {
+                if let Some(ref hash) = self.info_hash {
+                    m.insert("infoHash".into(), Value::String(hash.clone()));
                 }
-                bt.insert("info".into(), Value::Object(info));
             }
-            if let Some(ref c) = self.bt_comment {
-                bt.insert("comment".into(), Value::String(c.clone()));
+            if mask.has(RpcKeyMask::INFO_HASH_V2) {
+                if let Some(ref hash) = self.info_hash_v2 {
+                    m.insert("infoHashV2".into(), Value::String(hash.clone()));
+                }
             }
-            if let Some(ts) = self.bt_creation_date {
-                bt.insert("creationDate".into(), Value::from(ts));
+            if mask.has(RpcKeyMask::META_VERSION) {
+                if let Some(ref v) = self.meta_version {
+                    m.insert("metaVersion".into(), Value::String(v.clone()));
+                }
             }
-            if !self.bt_announce_list.is_empty() {
-                let tiers: Vec<Value> = self
-                    .bt_announce_list
-                    .iter()
-                    .map(|tier| {
-                        Value::Array(tier.iter().map(|u| Value::String(u.clone())).collect())
-                    })
-                    .collect();
-                bt.insert("announceList".into(), Value::Array(tiers));
+            if mask.has(RpcKeyMask::BITTORRENT) {
+                let mut bt = Map::new();
+                if let Some(ref hash) = self.info_hash {
+                    bt.insert("infoHash".into(), Value::String(hash.clone()));
+                }
+                if let Some(ref hash) = self.info_hash_v2 {
+                    bt.insert("infoHashV2".into(), Value::String(hash.clone()));
+                }
+                if let Some(ref v) = self.meta_version {
+                    bt.insert("metaVersion".into(), Value::String(v.clone()));
+                }
+                if let Some(ref name) = self.bt_name {
+                    let mut info = Map::new();
+                    info.insert("name".into(), Value::String(name.clone()));
+                    let dir_name = super::torrent::disk_component(name);
+                    if dir_name != *name {
+                        info.insert("dirName".into(), Value::String(dir_name));
+                    }
+                    bt.insert("info".into(), Value::Object(info));
+                }
+                if let Some(ref c) = self.bt_comment {
+                    bt.insert("comment".into(), Value::String(c.clone()));
+                }
+                if let Some(ts) = self.bt_creation_date {
+                    bt.insert("creationDate".into(), Value::from(ts));
+                }
+                if !self.bt_announce_list.is_empty() {
+                    let tiers: Vec<Value> = self
+                        .bt_announce_list
+                        .iter()
+                        .map(|tier| {
+                            Value::Array(tier.iter().map(|u| Value::String(u.clone())).collect())
+                        })
+                        .collect();
+                    bt.insert("announceList".into(), Value::Array(tiers));
+                }
+                m.insert("bittorrent".into(), Value::Object(bt));
             }
-            m.insert("bittorrent".into(), Value::Object(bt));
-            m.insert(
-                "numSeeders".into(),
-                Value::String(self.num_seeders.to_string()),
-            );
+            if mask.has(RpcKeyMask::NUM_SEEDERS) {
+                m.insert(
+                    "numSeeders".into(),
+                    Value::String(self.num_seeders.to_string()),
+                );
+            }
             if self.status == TaskStatus::Active {
-                if let Some(n) = self.swarm_seeders {
-                    m.insert("swarmSeeders".into(), Value::String(n.to_string()));
+                if mask.has(RpcKeyMask::SWARM_SEEDERS) {
+                    if let Some(n) = self.swarm_seeders {
+                        m.insert("swarmSeeders".into(), Value::String(n.to_string()));
+                    }
                 }
-                if let Some(n) = self.swarm_leechers {
-                    m.insert("swarmLeechers".into(), Value::String(n.to_string()));
+                if mask.has(RpcKeyMask::SWARM_LEECHERS) {
+                    if let Some(n) = self.swarm_leechers {
+                        m.insert("swarmLeechers".into(), Value::String(n.to_string()));
+                    }
                 }
             }
-            if self.piece_length > 0 {
+            if mask.has(RpcKeyMask::PIECE_LENGTH) && self.piece_length > 0 {
                 m.insert(
                     "pieceLength".into(),
                     Value::String(self.piece_length.to_string()),
                 );
             }
-            if self.num_pieces > 0 {
+            if mask.has(RpcKeyMask::NUM_PIECES) && self.num_pieces > 0 {
                 m.insert(
                     "numPieces".into(),
                     Value::String(self.num_pieces.to_string()),
@@ -827,30 +996,35 @@ impl DownloadTask {
         }
 
         if self.kind == TaskKind::Ed2k {
-            if let Some(uri) = self.uris.first() {
-                m.insert("ed2kLink".into(), Value::String(uri.clone()));
+            if mask.has(RpcKeyMask::ED2K_LINK) {
+                if let Some(uri) = self.uris.first() {
+                    m.insert("ed2kLink".into(), Value::String(uri.clone()));
+                }
             }
-            m.insert(
-                "numPeers".into(),
-                Value::String(self.connections.to_string()),
-            );
-            if let Some(status) = &self.ed2k_kad {
+            if mask.has(RpcKeyMask::NUM_PEERS) {
                 m.insert(
-                    "ed2kKad".into(),
-                    serde_json::to_value(status).unwrap_or_default(),
+                    "numPeers".into(),
+                    Value::String(self.connections.to_string()),
                 );
+            }
+            if mask.has(RpcKeyMask::ED2K_KAD) {
+                if let Some(status) = &self.ed2k_kad {
+                    m.insert(
+                        "ed2kKad".into(),
+                        serde_json::to_value(status).unwrap_or_default(),
+                    );
+                }
             }
         }
 
-        if self.kind == TaskKind::M3u8 {
+        if self.kind == TaskKind::M3u8 && mask.has(RpcKeyMask::M3U8_LINK) {
             if let Some(uri) = self.uris.first() {
                 m.insert("m3u8Link".into(), Value::String(uri.clone()));
             }
         }
 
         if self.kind == TaskKind::Usenet {
-            let want_usenet_manifest = keys.is_empty() || keys.iter().any(|key| key == "usenet");
-            if want_usenet_manifest {
+            if mask.has(RpcKeyMask::USENET) {
                 if let Some(ref usenet) = self.usenet {
                     m.insert(
                         "usenet".into(),
@@ -858,17 +1032,17 @@ impl DownloadTask {
                     );
                 }
             }
-            if keys.is_empty() || keys.iter().any(|key| key == "usenetStage") {
+            if mask.has(RpcKeyMask::USENET_STAGE) {
                 if let Some(ref stage) = self.usenet_stage {
                     m.insert("usenetStage".into(), Value::String(stage.clone()));
                 }
             }
-            if keys.is_empty() || keys.iter().any(|key| key == "usenetWarning") {
+            if mask.has(RpcKeyMask::USENET_WARNING) {
                 if let Some(ref warning) = self.usenet_warning {
                     m.insert("usenetWarning".into(), Value::String(warning.clone()));
                 }
             }
-            if keys.is_empty() || keys.iter().any(|key| key == "usenetRepairFailure") {
+            if mask.has(RpcKeyMask::USENET_REPAIR_FAILURE) {
                 if let Some(ref repair_failure) = self.usenet_repair_failure {
                     m.insert(
                         "usenetRepairFailure".into(),
@@ -878,7 +1052,7 @@ impl DownloadTask {
             }
         }
 
-        if !self.chunk_progress.is_empty() {
+        if mask.has(RpcKeyMask::CHUNK_PROGRESS) && !self.chunk_progress.is_empty() {
             let chunks: Vec<Value> = self
                 .chunk_progress
                 .iter()
@@ -895,7 +1069,7 @@ impl DownloadTask {
             m.insert("chunkProgress".into(), Value::Array(chunks));
         }
 
-        if !self.mirror_progress.is_empty() {
+        if mask.has(RpcKeyMask::MIRRORS) && !self.mirror_progress.is_empty() {
             let mirrors: Vec<Value> = self
                 .mirror_progress
                 .iter()

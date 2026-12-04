@@ -68,20 +68,52 @@ fn write_all_at(file: &std::fs::File, mut data: &[u8], mut offset: u64) -> std::
     Ok(())
 }
 
-pub fn hash_part_from_disk(job: &VerifyJob) -> std::io::Result<[u8; 16]> {
-    use std::io::{Read, Seek};
-    let mut file = std::fs::File::open(&job.path)?;
-    file.seek(std::io::SeekFrom::Start(job.start))?;
+pub fn hash_part_from_file(
+    file: &std::fs::File,
+    start: u64,
+    end: u64,
+    buf: &mut [u8],
+) -> std::io::Result<[u8; 16]> {
     let mut hasher = Md4::new();
-    let mut remaining = job.end - job.start;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut offset = start;
+    let mut remaining = end - start;
     while remaining > 0 {
         let want = remaining.min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..want])?;
+        read_exact_at(file, &mut buf[..want], offset)?;
         hasher.update(&buf[..want]);
+        offset += want as u64;
         remaining -= want as u64;
     }
     Ok(hasher.finalize())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub fn hash_part_from_disk(job: &VerifyJob) -> std::io::Result<[u8; 16]> {
+    let file = std::fs::File::open(&job.path)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    hash_part_from_file(&file, job.start, job.end, &mut buf)
 }
 
 pub struct ChunkManager {
@@ -91,6 +123,8 @@ pub struct ChunkManager {
     chunk_count: u64,
     chunk_hashes: Option<Vec<[u8; 16]>>,
     chunk_status: Vec<ChunkStatus>,
+    downloaded_parts: usize,
+    verifying_parts: usize,
     hashing: Vec<bool>,
     covered: Vec<Vec<(u64, u64)>>,
     part_bytes: Vec<u64>,
@@ -106,6 +140,7 @@ pub struct ChunkManager {
     in_flight: Arc<parking_lot::Mutex<Vec<(u64, u64)>>>,
     met_path: Option<PathBuf>,
     met_dirty: bool,
+    met_save_lock: Arc<Mutex<()>>,
     cancel: Option<CancellationToken>,
     part_map: Option<PartMap>,
 }
@@ -130,33 +165,45 @@ pub async fn write_block(
 }
 
 fn insert_range(ranges: &mut Vec<(u64, u64)>, s: u64, e: u64) -> u64 {
+    if let Some(last) = ranges.last_mut() {
+        if s == last.1 {
+            last.1 = e;
+            return e - s;
+        }
+        if s > last.1 {
+            ranges.push((s, e));
+            return e - s;
+        }
+    } else {
+        ranges.push((s, e));
+        return e - s;
+    }
+    let pos = ranges.partition_point(|&(_, b)| b < s);
+    if pos < ranges.len() && ranges[pos].0 > e {
+        ranges.insert(pos, (s, e));
+        return e - s;
+    }
     let mut ns = s;
     let mut ne = e;
-    let mut overlap = 0;
-    let mut out = Vec::with_capacity(ranges.len() + 1);
-    let mut placed = false;
-    for &(a, b) in ranges.iter() {
-        if b < s || a > e {
-            if a > e && !placed {
-                out.push((ns, ne));
-                placed = true;
-            }
-            out.push((a, b));
-        } else {
-            overlap += b.min(e).saturating_sub(a.max(s));
-            ns = ns.min(a);
-            ne = ne.max(b);
-        }
+    let mut overlap = 0u64;
+    let mut end_idx = pos;
+    while end_idx < ranges.len() && ranges[end_idx].0 <= e {
+        let (a, b) = ranges[end_idx];
+        overlap += b.min(e).saturating_sub(a.max(s));
+        ns = ns.min(a);
+        ne = ne.max(b);
+        end_idx += 1;
     }
-    if !placed {
-        out.push((ns, ne));
+    ranges[pos] = (ns, ne);
+    if end_idx > pos + 1 {
+        ranges.drain(pos + 1..end_idx);
     }
-    *ranges = out;
     (e - s) - overlap
 }
 
 fn covers(ranges: &[(u64, u64)], s: u64, e: u64) -> bool {
-    ranges.iter().any(|&(a, b)| a <= s && b >= e)
+    let pos = ranges.partition_point(|&(_, b)| b < e);
+    ranges.get(pos).is_some_and(|&(a, b)| a <= s && b >= e)
 }
 
 impl ChunkManager {
@@ -187,6 +234,8 @@ impl ChunkManager {
             chunk_count: count,
             chunk_hashes: None,
             chunk_status: vec![ChunkStatus::Missing; count as usize],
+            downloaded_parts: 0,
+            verifying_parts: 0,
             hashing: vec![false; count as usize],
             covered: vec![Vec::new(); count as usize],
             part_bytes: vec![0; count as usize],
@@ -202,6 +251,7 @@ impl ChunkManager {
             in_flight: Arc::new(parking_lot::Mutex::new(Vec::new())),
             met_path: None,
             met_dirty: false,
+            met_save_lock: Arc::new(Mutex::new(())),
             cancel: None,
             part_map: None,
         }
@@ -231,10 +281,44 @@ impl ChunkManager {
         self.completed_length
     }
 
+    fn set_chunk_status(&mut self, part: usize, next: ChunkStatus) {
+        let prev = self.chunk_status[part];
+        if prev == next {
+            return;
+        }
+        match prev {
+            ChunkStatus::Downloaded => self.downloaded_parts -= 1,
+            ChunkStatus::Verifying => self.verifying_parts -= 1,
+            ChunkStatus::Missing => {}
+        }
+        match next {
+            ChunkStatus::Downloaded => self.downloaded_parts += 1,
+            ChunkStatus::Verifying => self.verifying_parts += 1,
+            ChunkStatus::Missing => {}
+        }
+        self.chunk_status[part] = next;
+    }
+
     pub fn is_complete(&self) -> bool {
-        self.chunk_status
-            .iter()
-            .all(|s| *s == ChunkStatus::Downloaded)
+        self.downloaded_parts == self.chunk_count as usize
+    }
+
+    pub fn has_pending_work_for_verify_or_met(&self) -> bool {
+        self.verifying_parts > 0 || self.met_dirty
+    }
+
+    pub fn has_active_verify(&self) -> bool {
+        self.hashing.iter().any(|&h| h)
+    }
+
+    pub fn has_pending_met_save(&self) -> bool {
+        self.met_dirty
+            && self.met_path.is_some()
+            && !self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+    }
+
+    pub fn met_save_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.met_save_lock)
     }
 
     pub fn set_chunk_hashes(&mut self, hashes: Vec<[u8; 16]>) -> bool {
@@ -286,7 +370,7 @@ impl ChunkManager {
         self.covered[part] = vec![(ps, pe)];
         self.part_bytes[part] = pe - ps;
         self.completed_length += pe - ps;
-        self.chunk_status[part] = ChunkStatus::Downloaded;
+        self.set_chunk_status(part, ChunkStatus::Downloaded);
         if let Some(map) = &self.part_map {
             map.mark_verified(part);
         }
@@ -353,16 +437,23 @@ impl ChunkManager {
     }
 
     pub fn assign_blocks(&mut self, peer: u64, peer_parts: &[bool], max: usize) -> Vec<(u64, u64)> {
-        let mine = self.peer_blocks.remove(&peer).unwrap_or_default();
-        let (done, pending): (Vec<usize>, Vec<usize>) =
-            mine.into_iter().partition(|&i| self.block_done(i));
-        for i in done {
-            self.req_count[i] = self.req_count[i].saturating_sub(1);
-        }
-        let mine = pending;
-        if !mine.is_empty() {
-            self.peer_blocks.insert(peer, mine);
-            return Vec::new();
+        if let Some(mine) = self.peer_blocks.get_mut(&peer) {
+            let blocks = &self.blocks;
+            let covered = &self.covered;
+            let req_count = &mut self.req_count;
+            mine.retain(|&i| {
+                let b = blocks[i];
+                if covers(&covered[b.part], b.start, b.end) {
+                    req_count[i] = req_count[i].saturating_sub(1);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !mine.is_empty() {
+                return Vec::new();
+            }
+            self.peer_blocks.remove(&peer);
         }
 
         let mut picked: Vec<usize> = Vec::with_capacity(max);
@@ -455,7 +546,7 @@ impl ChunkManager {
         self.completed_length = self.completed_length.saturating_sub(self.part_bytes[part]);
         self.part_bytes[part] = 0;
         self.covered[part].clear();
-        self.chunk_status[part] = ChunkStatus::Missing;
+        self.set_chunk_status(part, ChunkStatus::Missing);
         let (lo, hi) = (self.first_block[part], self.first_block[part + 1]);
         for held in self.peer_blocks.values_mut() {
             held.retain(|&i| !(lo..hi).contains(&i));
@@ -486,6 +577,27 @@ impl ChunkManager {
 
         self.file = Some(Arc::new(file.into_std().await));
         Ok(())
+    }
+
+    pub fn wants_block(&self, peer: u64, offset: u64, len: usize) -> Result<bool, String> {
+        if len == 0 {
+            return Ok(false);
+        }
+        let end = offset.saturating_add(len as u64);
+        if end > self.file_size {
+            return Err(format!(
+                "Write out of bounds: offset {} + len {} exceeds file size {}",
+                offset, len, self.file_size
+            ));
+        }
+        if self.writable_part(peer, offset, end).is_none() {
+            return Ok(false);
+        }
+        if self.file.is_none() {
+            return Err("Output file not open".to_string());
+        }
+        let held = self.in_flight.lock();
+        Ok(!held.iter().any(|&(a, b)| a < end && offset < b))
     }
 
     pub fn begin_write(
@@ -553,7 +665,7 @@ impl ChunkManager {
 
         let (ps, pe) = self.chunk_range(part as u64);
         if self.part_bytes[part] >= pe - ps {
-            self.chunk_status[part] = ChunkStatus::Verifying;
+            self.set_chunk_status(part, ChunkStatus::Verifying);
         }
         true
     }
@@ -563,6 +675,9 @@ impl ChunkManager {
     }
 
     pub fn take_verify_jobs(&mut self) -> Vec<VerifyJob> {
+        if self.verifying_parts == 0 {
+            return Vec::new();
+        }
         let mut jobs = Vec::new();
         for part in 0..self.chunk_count as usize {
             if self.chunk_status[part] != ChunkStatus::Verifying || self.hashing[part] {
@@ -598,7 +713,7 @@ impl ChunkManager {
         let sources = std::mem::take(&mut self.part_sources[part]);
         if ok {
             self.retest_owner.remove(&part);
-            self.chunk_status[part] = ChunkStatus::Downloaded;
+            self.set_chunk_status(part, ChunkStatus::Downloaded);
             self.met_dirty = true;
             if let Some(map) = &self.part_map {
                 map.mark_verified(part);
@@ -867,5 +982,21 @@ mod tests {
             .iter()
             .all(|r| r.0 > u64::from(u32::MAX) && r.1 > r.0));
         assert!(ranges.windows(2).all(|w| w[0].1 == w[1].0));
+    }
+
+    #[test]
+    fn hash_part_from_file_uses_positional_reads_and_reports_short_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.bin");
+        let data: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let file = std::fs::File::open(&path).unwrap();
+        let mut buf = vec![0u8; 64];
+        let got = hash_part_from_file(&file, 100, 700, &mut buf).unwrap();
+        assert_eq!(got, md4(&data[100..700]));
+
+        let err = hash_part_from_file(&file, 900, 1200, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

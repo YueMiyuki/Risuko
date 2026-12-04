@@ -75,10 +75,14 @@ export default {
 		},
 	},
 	watch: {
-		visible(v: boolean) {
-			if (v) {
-				this.resetStartAt();
-			}
+		visible: {
+			immediate: true,
+			flush: "post",
+			handler(v: boolean) {
+				if (v) {
+					this.resetStartAt();
+				}
+			},
 		},
 		task() {
 			if (this.visible) {

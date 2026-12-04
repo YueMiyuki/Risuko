@@ -24,80 +24,106 @@ impl Jar {
 
     pub fn load_netscape<R: Read>(&self, reader: R) -> std::io::Result<usize> {
         let mut count = 0usize;
-        let buf = BufReader::new(reader);
-        for line in buf.lines() {
-            let line = line?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut buf = BufReader::new(reader);
+        let mut line = String::new();
+        let mut url_str = String::with_capacity(128);
+        while buf.read_line(&mut line)? > 0 {
             let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let payload = if let Some(rest) = trimmed.strip_prefix("#HttpOnly_") {
-                rest
-            } else if let Some(rest) = trimmed.strip_prefix("# HttpOnly_") {
-                rest
-            } else if trimmed.starts_with('#') {
-                continue;
-            } else {
-                trimmed
-            };
-            let cols: Vec<&str> = payload.split('\t').collect();
-            if cols.len() < 7 {
-                if cols.len() > 1 {
-                    tracing::warn!(
-                        "cookies.txt: skipping malformed line ({} tab-separated fields, need 7)",
-                        cols.len()
+            if !trimmed.is_empty() {
+                let payload = if let Some(rest) = trimmed.strip_prefix("#HttpOnly_") {
+                    Some(rest)
+                } else if let Some(rest) = trimmed.strip_prefix("# HttpOnly_") {
+                    Some(rest)
+                } else if trimmed.starts_with('#') {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+                if let Some(payload) = payload {
+                    let mut cols = payload.split('\t');
+                    let fields = (
+                        cols.next(),
+                        cols.next(),
+                        cols.next(),
+                        cols.next(),
+                        cols.next(),
+                        cols.next(),
+                        cols.next(),
                     );
-                }
-                continue;
-            }
-            let domain_field = cols[0];
-            let include_subdomains = cols[1].eq_ignore_ascii_case("TRUE");
-            let path = cols[2];
-            let secure = cols[3].eq_ignore_ascii_case("TRUE");
-            let expires_raw = cols[4].trim();
-            let name = cols[5];
-            let value = cols[6];
-            if name.is_empty() {
-                continue;
-            }
-            let expires_epoch: Option<i64> = if expires_raw.is_empty() || expires_raw == "0" {
-                None
-            } else {
-                match expires_raw.parse::<i64>() {
-                    Ok(v) => {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0);
-                        if v <= now {
-                            continue;
+                    if let (
+                        Some(domain_field),
+                        Some(subdomains_raw),
+                        Some(path),
+                        Some(secure_raw),
+                        Some(expires_col),
+                        Some(name),
+                        Some(value),
+                    ) = fields
+                    {
+                        if !name.is_empty() {
+                            let include_subdomains = subdomains_raw.eq_ignore_ascii_case("TRUE");
+                            let secure = secure_raw.eq_ignore_ascii_case("TRUE");
+                            let expires_raw = expires_col.trim();
+                            let mut expired = false;
+                            let expires_epoch: Option<i64> =
+                                if expires_raw.is_empty() || expires_raw == "0" {
+                                    None
+                                } else {
+                                    match expires_raw.parse::<i64>() {
+                                        Ok(v) if v <= now => {
+                                            expired = true;
+                                            None
+                                        }
+                                        Ok(v) => Some(v),
+                                        Err(_) => None,
+                                    }
+                                };
+                            if !expired {
+                                let bare_domain = domain_field.trim_start_matches('.');
+                                url_str.clear();
+                                url_str.push_str(if secure { "https://" } else { "http://" });
+                                url_str.push_str(bare_domain);
+                                url_str.push_str(path);
+                                if let Ok(url) = Url::parse(&url_str) {
+                                    let mut builder =
+                                        cookie::Cookie::build((name, value)).path(path);
+                                    if include_subdomains {
+                                        builder = builder.domain(bare_domain);
+                                    }
+                                    if secure {
+                                        builder = builder.secure(true);
+                                    }
+                                    if let Some(epoch) = expires_epoch {
+                                        builder = builder.expires(
+                                            cookie::time::OffsetDateTime::from_unix_timestamp(
+                                                epoch,
+                                            )
+                                            .ok(),
+                                        );
+                                    }
+                                    let built = builder.build();
+                                    if let Ok(mut store) = self.inner.lock() {
+                                        let _ = store.insert_raw(&built, &url);
+                                    }
+                                    count += 1;
+                                }
+                            }
                         }
-                        Some(v)
+                    } else {
+                        let col_count = payload.bytes().filter(|&b| b == b'\t').count() + 1;
+                        if col_count > 1 {
+                            tracing::warn!(
+                                "cookies.txt: skipping malformed line ({col_count} tab-separated fields, need 7)"
+                            );
+                        }
                     }
-                    Err(_) => None,
                 }
-            };
-            let bare_domain = domain_field.trim_start_matches('.');
-            let scheme = if secure { "https" } else { "http" };
-            let url_str = format!("{scheme}://{bare_domain}{path}");
-            let Ok(url) = Url::parse(&url_str) else {
-                continue;
-            };
-            let mut builder = cookie::Cookie::build((name, value)).path(path);
-            if include_subdomains {
-                builder = builder.domain(bare_domain);
             }
-            if secure {
-                builder = builder.secure(true);
-            }
-            if let Some(epoch) = expires_epoch {
-                builder =
-                    builder.expires(cookie::time::OffsetDateTime::from_unix_timestamp(epoch).ok());
-            }
-            if let Ok(mut store) = self.inner.lock() {
-                let _ = store.insert_raw(&builder.build(), &url);
-            }
-            count += 1;
+            line.clear();
         }
         Ok(count)
     }
@@ -123,12 +149,15 @@ impl Jar {
 
     pub fn cookies(&self, url: &Url) -> Option<HeaderValue> {
         let store = self.inner.lock().ok()?;
-        let s = store
-            .matches(url)
-            .into_iter()
-            .map(|c| format!("{}={}", c.name(), c.value()))
-            .collect::<Vec<_>>()
-            .join("; ");
+        let mut s = String::new();
+        for c in store.matches(url) {
+            if !s.is_empty() {
+                s.push_str("; ");
+            }
+            s.push_str(c.name());
+            s.push('=');
+            s.push_str(c.value());
+        }
         if s.is_empty() {
             return None;
         }
@@ -242,5 +271,51 @@ mod tests {
         let http = Url::parse("http://example.com/").unwrap();
         assert!(jar.cookies(&http).is_none());
         assert!(jar.cookies(&https).is_some());
+    }
+
+    #[test]
+    fn load_netscape_does_not_hold_lock_while_reading() {
+        struct BlockingReader {
+            entered: Option<std::sync::mpsc::Sender<()>>,
+            release: Option<std::sync::mpsc::Receiver<()>>,
+            data: std::io::Cursor<&'static [u8]>,
+        }
+
+        impl Read for BlockingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.take() {
+                    let _ = rx.recv();
+                }
+                self.data.read(buf)
+            }
+        }
+
+        let jar = Arc::new(Jar::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reader = BlockingReader {
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+            data: std::io::Cursor::new(b".example.com\tTRUE\t/\tFALSE\t0\tloaded\t1\n"),
+        };
+
+        let loader_jar = Arc::clone(&jar);
+        let loader = std::thread::spawn(move || loader_jar.load_netscape(reader));
+        entered_rx.recv().unwrap();
+
+        let url = Url::parse("http://example.com/").unwrap();
+        let live = HeaderValue::from_static("live=yes; Path=/; Domain=example.com");
+        jar.set_cookies(&mut std::iter::once(&live), &url);
+        assert_eq!(jar.cookies(&url).unwrap().to_str().unwrap(), "live=yes");
+
+        release_tx.send(()).unwrap();
+        assert_eq!(loader.join().unwrap().unwrap(), 1);
+        let merged = jar.cookies(&url).unwrap();
+        let merged = merged.to_str().unwrap();
+        assert!(merged.contains("live=yes"));
+        assert!(merged.contains("loaded=1"));
     }
 }

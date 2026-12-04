@@ -74,6 +74,9 @@ impl NoProxy {
     }
 
     pub fn matches_host_port(&self, host: &str, port: Option<u16>) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
         let host = normalize_host(host);
         if host.is_empty() {
             return false;
@@ -108,13 +111,6 @@ impl NoProxy {
     pub(crate) fn matches_ip(&self, ip: IpAddr, port: Option<u16>) -> bool {
         if self.entries.is_empty() {
             return false;
-        }
-        if self
-            .entries
-            .iter()
-            .any(|entry| matches!(entry, NoProxyEntry::Host { .. }))
-        {
-            return self.matches_host_port(&ip.to_string(), port);
         }
         self.entries.iter().any(|entry| match entry {
             NoProxyEntry::Any => true,

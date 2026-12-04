@@ -213,16 +213,16 @@ impl ProxyConnector {
             .inner
             .no_proxy
             .as_deref()
-            .is_some_and(|matcher| matcher.matches_host_port(&host, Some(port)));
+            .is_some_and(|matcher| matcher.matches_host_port(host, Some(port)));
 
         let Some(proxy) = self.inner.proxy.as_deref() else {
-            return Ok(BoxedIo::new(self.inner.direct(&host, port).await?));
+            return Ok(BoxedIo::new(self.inner.direct(host, port).await?));
         };
         if bypass {
-            return Ok(BoxedIo::new(self.inner.direct(&host, port).await?));
+            return Ok(BoxedIo::new(self.inner.direct(host, port).await?));
         }
 
-        self.inner.via_proxy(proxy, &host, port, true).await
+        self.inner.via_proxy(proxy, host, port, true).await
     }
 
     pub async fn bind_udp(&self) -> HttpResult<ProxyDatagram> {
@@ -290,11 +290,8 @@ fn empty_tls_config() -> ClientConfig {
         .with_no_client_auth()
 }
 
-fn normalize_target_host(host: &str) -> String {
-    host.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string()
+fn normalize_target_host(host: &str) -> &str {
+    host.trim().trim_start_matches('[').trim_end_matches(']')
 }
 
 pub struct ProxyDatagram {
@@ -303,9 +300,39 @@ pub struct ProxyDatagram {
     secondary_socket: Option<Arc<UdpSocket>>,
     route: DatagramRoute,
     direct_targets: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
+    recv_scratch: std::sync::Mutex<Vec<u8>>,
 }
 
 const SOCKS5_UDP_MAX_ADDRESS_OVERHEAD: usize = 3 + 1 + 1 + 255 + 2;
+const SOCKS5_UDP_STACK_PAYLOAD_LIMIT: usize = 2048;
+
+struct RecvScratchGuard<'a> {
+    pool: &'a std::sync::Mutex<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl<'a> RecvScratchGuard<'a> {
+    fn acquire(pool: &'a std::sync::Mutex<Vec<u8>>, needed: usize) -> Self {
+        let mut buf = pool
+            .lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        if buf.len() < needed {
+            buf.resize(needed, 0);
+        }
+        Self { pool, buf }
+    }
+}
+
+impl Drop for RecvScratchGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.pool.lock() {
+            if self.buf.capacity() > slot.capacity() {
+                *slot = std::mem::take(&mut self.buf);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProxyDatagramSource {
@@ -327,7 +354,7 @@ pub fn datagram_source_matches(source: &ProxyDatagramSource, target: SocketAddr)
 }
 
 fn direct_datagram_source_allowed(no_proxy: &NoProxy, source: SocketAddr) -> bool {
-    no_proxy.matches_host_port(&source.ip().to_string(), Some(source.port()))
+    no_proxy.matches_ip(source.ip(), Some(source.port()))
 }
 
 pub(crate) fn clone_route_error(error: &Error) -> Error {
@@ -517,6 +544,7 @@ impl ProxyDatagram {
             secondary_socket,
             route: DatagramRoute::Direct { connector },
             direct_targets: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            recv_scratch: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -532,6 +560,7 @@ impl ProxyDatagram {
                 error: Arc::new(error),
             },
             direct_targets: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            recv_scratch: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -550,35 +579,41 @@ impl ProxyDatagram {
                 control: ControlGuard::spawn(control),
             },
             direct_targets: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            recv_scratch: std::sync::Mutex::new(Vec::new()),
         })
     }
 
-    fn socket_for_target(&self, target: SocketAddr) -> Arc<UdpSocket> {
+    fn socket_for_target(&self, target: SocketAddr) -> &UdpSocket {
         if target.is_ipv6() == self.primary_is_ipv6 {
-            self.socket.clone()
+            &self.socket
         } else {
-            self.secondary_socket
-                .clone()
-                .unwrap_or_else(|| self.socket.clone())
+            self.secondary_socket.as_deref().unwrap_or(&self.socket)
         }
     }
 
-    async fn recv_from_any(
-        &self,
-        primary: &mut [u8],
-        secondary: &mut [u8],
-    ) -> std::io::Result<(usize, SocketAddr, bool)> {
+    async fn recv_into(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         let Some(secondary_socket) = &self.secondary_socket else {
-            let (length, source) = self.socket.recv_from(primary).await?;
-            return Ok((length, source, true));
+            return self.socket.recv_from(buf).await;
         };
 
-        tokio::select! {
-            result = self.socket.recv_from(primary) => {
-                result.map(|(length, source)| (length, source, true))
-            }
-            result = secondary_socket.recv_from(secondary) => {
-                result.map(|(length, source)| (length, source, false))
+        loop {
+            tokio::select! {
+                ready = self.socket.readable() => {
+                    ready?;
+                    match self.socket.try_recv_from(buf) {
+                        Ok(res) => return Ok(res),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                ready = secondary_socket.readable() => {
+                    ready?;
+                    match secondary_socket.try_recv_from(buf) {
+                        Ok(res) => return Ok(res),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
             }
         }
     }
@@ -621,10 +656,24 @@ impl ProxyDatagram {
         control: &ControlGuard,
         relay: SocketAddr,
         payload: &[u8],
-        target: &ProxyTarget,
+        target: ProxyTargetRef<'_>,
     ) -> HttpResult<usize> {
         if control.closed.is_cancelled() {
             return Err(association_closed());
+        }
+        if payload.len() <= SOCKS5_UDP_STACK_PAYLOAD_LIMIT {
+            let mut stack = [0u8; SOCKS5_UDP_STACK_PAYLOAD_LIMIT + SOCKS5_UDP_MAX_ADDRESS_OVERHEAD];
+            let frame_len = write_socks5_udp_frame(&mut stack, payload, target)?;
+            let n = self
+                .socket
+                .send_to(&stack[..frame_len], relay)
+                .await
+                .map_err(Error::Io)?;
+            return if n == frame_len {
+                Ok(payload.len())
+            } else {
+                Err(Error::ProxyProtocol("short SOCKS5 UDP write".into()))
+            };
         }
         let frame = socks5_udp_frame(payload, target)?;
         let n = self
@@ -655,7 +704,7 @@ impl ProxyDatagram {
                 if no_proxy.matches_ip(target.ip(), Some(target.port())) {
                     return self.send_direct(payload, target).await;
                 }
-                self.send_via_relay(control, *relay, payload, &ProxyTarget::Ip(target))
+                self.send_via_relay(control, *relay, payload, ProxyTargetRef::Ip(target))
                     .await
             }
             DatagramRoute::Blocked {
@@ -676,7 +725,7 @@ impl ProxyDatagram {
         let host = normalize_target_host(host);
         match &self.route {
             DatagramRoute::Direct { connector } => {
-                let target = resolve_first(connector, &host, port).await?;
+                let target = resolve_first(connector, host, port).await?;
                 self.socket_for_target(target)
                     .send_to(payload, target)
                     .await
@@ -689,28 +738,28 @@ impl ProxyDatagram {
                 resolve_locally,
                 control,
             } => {
-                if no_proxy.matches_host_port(&host, Some(port)) {
-                    let target = resolve_first(connector, &host, port).await?;
+                if no_proxy.matches_host_port(host, Some(port)) {
+                    let target = resolve_first(connector, host, port).await?;
                     return self.send_direct(payload, target).await;
                 }
                 let target = if let Ok(ip) = host.parse::<IpAddr>() {
-                    ProxyTarget::Ip(SocketAddr::new(ip, port))
+                    ProxyTargetRef::Ip(SocketAddr::new(ip, port))
                 } else if *resolve_locally {
-                    ProxyTarget::Ip(resolve_first(connector, &host, port).await?)
+                    ProxyTargetRef::Ip(resolve_first(connector, host, port).await?)
                 } else {
-                    ProxyTarget::Host(host, port)
+                    ProxyTargetRef::Host(host, port)
                 };
-                self.send_via_relay(control, *relay, payload, &target).await
+                self.send_via_relay(control, *relay, payload, target).await
             }
             DatagramRoute::Blocked {
                 connector,
                 no_proxy,
                 error,
             } => {
-                if !no_proxy.matches_host_port(&host, Some(port)) {
+                if !no_proxy.matches_host_port(host, Some(port)) {
                     return Err(clone_route_error(error));
                 }
-                let target = resolve_first(connector, &host, port).await?;
+                let target = resolve_first(connector, host, port).await?;
                 self.send_direct(payload, target).await
             }
         }
@@ -731,50 +780,53 @@ impl ProxyDatagram {
         &self,
         buffer: &mut [u8],
     ) -> HttpResult<(usize, ProxyDatagramSource)> {
-        let mut packet = vec![0u8; buffer.len().saturating_add(SOCKS5_UDP_MAX_ADDRESS_OVERHEAD)];
-        let mut secondary_packet = if self.secondary_socket.is_some() {
-            vec![0u8; packet.len()]
-        } else {
-            Vec::new()
-        };
-        loop {
-            let received = self.recv_from_any(&mut packet, &mut secondary_packet);
-            let received = match &self.route {
-                DatagramRoute::Socks5 { control, .. } => {
-                    tokio::select! {
-                        result = received => result,
+        match &self.route {
+            DatagramRoute::Direct { .. } => loop {
+                match self.recv_into(buffer).await {
+                    Ok((n, from)) => return Ok((n, ProxyDatagramSource::Ip(from))),
+                    Err(error) if is_transient_udp_error(&error) => continue,
+                    Err(error) => return Err(Error::Io(error)),
+                }
+            },
+            DatagramRoute::Blocked { no_proxy, .. } => loop {
+                let (n, from) = match self.recv_into(buffer).await {
+                    Ok(received) => received,
+                    Err(error) if is_transient_udp_error(&error) => continue,
+                    Err(error) => return Err(Error::Io(error)),
+                };
+                if !self.allows_direct_source(no_proxy, from) {
+                    continue;
+                }
+                return Ok((n, ProxyDatagramSource::Ip(from)));
+            },
+            DatagramRoute::Socks5 {
+                relay,
+                no_proxy,
+                control,
+                ..
+            } => {
+                let needed = buffer.len().saturating_add(SOCKS5_UDP_MAX_ADDRESS_OVERHEAD);
+                let mut scratch = RecvScratchGuard::acquire(&self.recv_scratch, needed);
+                let packet = &mut scratch.buf[..needed];
+                loop {
+                    let received = tokio::select! {
+                        result = self.recv_into(packet) => result,
                         _ = control.closed.cancelled() => return Err(association_closed()),
+                    };
+                    let (n, from) = match received {
+                        Ok(received) => received,
+                        Err(error) if is_transient_udp_error(&error) => continue,
+                        Err(error) => return Err(Error::Io(error)),
+                    };
+                    let received = &packet[..n];
+                    if from != *relay {
+                        if !self.allows_direct_source(no_proxy, from) {
+                            continue;
+                        }
+                        let copy_len = n.min(buffer.len());
+                        buffer[..copy_len].copy_from_slice(&received[..copy_len]);
+                        return Ok((copy_len, ProxyDatagramSource::Ip(from)));
                     }
-                }
-                _ => received.await,
-            };
-            let (n, from, primary) = match received {
-                Ok(received) => received,
-                Err(error) if is_transient_udp_error(&error) => continue,
-                Err(error) => return Err(Error::Io(error)),
-            };
-            let received = if primary {
-                &packet[..n]
-            } else {
-                &secondary_packet[..n]
-            };
-            match &self.route {
-                DatagramRoute::Direct { .. } => {
-                    let copy_len = n.min(buffer.len());
-                    buffer[..copy_len].copy_from_slice(&received[..copy_len]);
-                    return Ok((copy_len, ProxyDatagramSource::Ip(from)));
-                }
-                DatagramRoute::Socks5 {
-                    relay, no_proxy, ..
-                } if from != *relay => {
-                    if !self.allows_direct_source(no_proxy, from) {
-                        continue;
-                    }
-                    let copy_len = n.min(buffer.len());
-                    buffer[..copy_len].copy_from_slice(&received[..copy_len]);
-                    return Ok((copy_len, ProxyDatagramSource::Ip(from)));
-                }
-                DatagramRoute::Socks5 { .. } => {
                     let (offset, target) = match parse_socks5_udp_packet(received) {
                         Ok(parsed) => parsed,
                         Err(error) => {
@@ -789,14 +841,6 @@ impl ProxyDatagram {
                     }
                     buffer[..payload.len()].copy_from_slice(payload);
                     return Ok((payload.len(), target));
-                }
-                DatagramRoute::Blocked { no_proxy, .. } => {
-                    if !self.allows_direct_source(no_proxy, from) {
-                        continue;
-                    }
-                    let copy_len = n.min(buffer.len());
-                    buffer[..copy_len].copy_from_slice(&received[..copy_len]);
-                    return Ok((copy_len, ProxyDatagramSource::Ip(from)));
                 }
             }
         }
@@ -836,6 +880,12 @@ enum ProxyTarget {
     Host(String, u16),
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ProxyTargetRef<'a> {
+    Ip(SocketAddr),
+    Host(&'a str, u16),
+}
+
 async fn socks5_udp_associate(
     connector: &Connector,
     proxy: &Proxy,
@@ -847,7 +897,7 @@ async fn socks5_udp_associate(
             .ok_or_else(|| Error::Url("proxy missing host".into()))?,
     );
     let pport = proxy.url().port().unwrap_or(1080);
-    let stream = connector.direct(&phost, pport).await?;
+    let stream = connector.direct(phost, pport).await?;
     let control_connector = Connector {
         tcp_keepalive: connector.tcp_keepalive.or(Some(DEFAULT_KEEPALIVE)),
         ..connector.clone()
@@ -996,7 +1046,57 @@ async fn socks5_negotiate_auth(
     }
 }
 
-fn socks5_udp_frame(payload: &[u8], target: &ProxyTarget) -> HttpResult<Vec<u8>> {
+fn write_socks5_udp_frame(
+    out: &mut [u8],
+    payload: &[u8],
+    target: ProxyTargetRef<'_>,
+) -> HttpResult<usize> {
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    let mut pos = 3;
+    match target {
+        ProxyTargetRef::Ip(SocketAddr::V4(addr)) => {
+            out[pos] = 1;
+            pos += 1;
+            out[pos..pos + 4].copy_from_slice(&addr.ip().octets());
+            pos += 4;
+            out[pos..pos + 2].copy_from_slice(&addr.port().to_be_bytes());
+            pos += 2;
+        }
+        ProxyTargetRef::Ip(SocketAddr::V6(addr)) => {
+            out[pos] = 4;
+            pos += 1;
+            out[pos..pos + 16].copy_from_slice(&addr.ip().octets());
+            pos += 16;
+            out[pos..pos + 2].copy_from_slice(&addr.port().to_be_bytes());
+            pos += 2;
+        }
+        ProxyTargetRef::Host(host, port) => {
+            let host = normalize_target_host(host);
+            let bytes = host.as_bytes();
+            let len = u8::try_from(bytes.len())
+                .map_err(|_| Error::ProxyProtocol("SOCKS5 hostname exceeds 255 bytes".into()))?;
+            if bytes.is_empty() {
+                return Err(Error::ProxyProtocol(
+                    "empty SOCKS5 destination hostname".into(),
+                ));
+            }
+            out[pos] = 3;
+            pos += 1;
+            out[pos] = len;
+            pos += 1;
+            out[pos..pos + bytes.len()].copy_from_slice(bytes);
+            pos += bytes.len();
+            out[pos..pos + 2].copy_from_slice(&port.to_be_bytes());
+            pos += 2;
+        }
+    }
+    out[pos..pos + payload.len()].copy_from_slice(payload);
+    Ok(pos + payload.len())
+}
+
+fn socks5_udp_frame(payload: &[u8], target: ProxyTargetRef<'_>) -> HttpResult<Vec<u8>> {
     let mut frame = Vec::with_capacity(payload.len() + 32);
     frame.extend_from_slice(&[0, 0, 0]);
     append_socks_address(&mut frame, target)?;
@@ -1653,7 +1753,7 @@ impl Connector {
                         .ok_or_else(|| Error::Url("proxy missing host".into()))?,
                 );
                 let pport = proxy.url().port().unwrap_or(80);
-                let stream = self.direct_proxy_connection(&phost, pport).await?;
+                let stream = self.direct_proxy_connection(phost, pport).await?;
                 if is_https {
                     http_connect(stream, host, port, proxy, self.connect_timeout).await
                 } else {
@@ -1680,7 +1780,7 @@ impl Connector {
                 let user = percent_decode_str(user_raw);
                 let pass = percent_decode_str(pass_raw);
                 let auth = (!user.is_empty()).then_some((user.as_str(), pass.as_str()));
-                let proxy_stream = self.direct_proxy_connection(&phost, pport).await?;
+                let proxy_stream = self.direct_proxy_connection(phost, pport).await?;
                 self.tune(&proxy_stream)?;
                 let stream = match self.connect_timeout {
                     Some(d) => tokio::time::timeout(
@@ -1889,7 +1989,7 @@ async fn socks5_connect(
 
     let normalized_host = normalize_target_host(host);
     let target = if let Ok(ip) = normalized_host.parse::<IpAddr>() {
-        ProxyTarget::Ip(SocketAddr::new(ip, port))
+        ProxyTargetRef::Ip(SocketAddr::new(ip, port))
     } else if resolve_locally {
         let resolving = resolver.resolve(host);
         let mut addrs = match resolve_timeout {
@@ -1902,19 +2002,19 @@ async fn socks5_connect(
             .next()
             .ok_or_else(|| Error::Connect(format!("no addrs for {host}")))?
             .ip();
-        ProxyTarget::Ip(SocketAddr::new(target_ip, port))
+        ProxyTargetRef::Ip(SocketAddr::new(target_ip, port))
     } else {
         if normalized_host.is_empty() {
             return Err(Error::ProxyProtocol(
                 "empty SOCKS5 destination hostname".into(),
             ));
         }
-        ProxyTarget::Host(normalized_host, port)
+        ProxyTargetRef::Host(normalized_host, port)
     };
 
     let mut request = Vec::with_capacity(7 + host.len());
     request.extend_from_slice(&[5, 1, 0]);
-    append_socks_address(&mut request, &target)?;
+    append_socks_address(&mut request, target)?;
     stream
         .write_all(&request)
         .await
@@ -1938,9 +2038,9 @@ async fn socks5_connect(
     Ok(stream)
 }
 
-fn append_socks_address(frame: &mut Vec<u8>, target: &ProxyTarget) -> HttpResult<()> {
+fn append_socks_address(frame: &mut Vec<u8>, target: ProxyTargetRef<'_>) -> HttpResult<()> {
     match target {
-        ProxyTarget::Ip(addr) => match addr.ip() {
+        ProxyTargetRef::Ip(addr) => match addr.ip() {
             IpAddr::V4(ip) => {
                 frame.push(1);
                 frame.extend_from_slice(&ip.octets());
@@ -1950,7 +2050,7 @@ fn append_socks_address(frame: &mut Vec<u8>, target: &ProxyTarget) -> HttpResult
                 frame.extend_from_slice(&ip.octets());
             }
         },
-        ProxyTarget::Host(host, _) => {
+        ProxyTargetRef::Host(host, _) => {
             let host = normalize_target_host(host);
             let bytes = host.as_bytes();
             let len = u8::try_from(bytes.len())
@@ -1966,8 +2066,8 @@ fn append_socks_address(frame: &mut Vec<u8>, target: &ProxyTarget) -> HttpResult
         }
     }
     let port = match target {
-        ProxyTarget::Ip(addr) => addr.port(),
-        ProxyTarget::Host(_, port) => *port,
+        ProxyTargetRef::Ip(addr) => addr.port(),
+        ProxyTargetRef::Host(_, port) => port,
     };
     frame.extend_from_slice(&port.to_be_bytes());
     Ok(())
@@ -2352,12 +2452,57 @@ mod tests {
     fn socks5_udp_frame_accepts_maximum_domain_length() {
         let host = "a".repeat(255);
         let payload = vec![0x5a; 32];
-        let frame = socks5_udp_frame(&payload, &ProxyTarget::Host(host.clone(), 65535)).unwrap();
+        let frame = socks5_udp_frame(&payload, ProxyTargetRef::Host(&host, 65535)).unwrap();
         assert_eq!(frame.len(), payload.len() + SOCKS5_UDP_MAX_ADDRESS_OVERHEAD);
 
         let (offset, source) = parse_socks5_udp_packet(&frame).unwrap();
         assert_eq!(&frame[offset..], payload.as_slice());
         assert_eq!(source, ProxyDatagramSource::Host(host, 65535));
+    }
+
+    #[test]
+    fn write_socks5_udp_frame_rejects_empty_and_oversized_hostnames() {
+        let mut stack = [0u8; SOCKS5_UDP_STACK_PAYLOAD_LIMIT + SOCKS5_UDP_MAX_ADDRESS_OVERHEAD];
+        for empty in ["", "   ", "[]"] {
+            let err =
+                write_socks5_udp_frame(&mut stack, b"ping", ProxyTargetRef::Host(empty, 6969))
+                    .unwrap_err();
+            assert!(
+                matches!(err, Error::ProxyProtocol(ref msg) if msg.contains("empty SOCKS5 destination hostname")),
+                "expected empty hostname error for {empty:?}, got {err:?}"
+            );
+        }
+
+        let too_long = "a".repeat(256);
+        let err =
+            write_socks5_udp_frame(&mut stack, b"ping", ProxyTargetRef::Host(&too_long, 6969))
+                .unwrap_err();
+        assert!(matches!(err, Error::ProxyProtocol(_)));
+
+        let max_host = "a".repeat(255);
+        let len =
+            write_socks5_udp_frame(&mut stack, b"ping", ProxyTargetRef::Host(&max_host, 65535))
+                .unwrap();
+        let expected = socks5_udp_frame(b"ping", ProxyTargetRef::Host(&max_host, 65535)).unwrap();
+        assert_eq!(&stack[..len], expected.as_slice());
+    }
+
+    #[test]
+    fn normalize_target_host_borrows_trimmed_slice_without_allocating() {
+        let raw = "  [peer.example]  ";
+        let normalized = normalize_target_host(raw);
+        assert_eq!(normalized, "peer.example");
+        let raw_start = raw.as_ptr() as usize;
+        let raw_end = raw_start + raw.len();
+        let norm_start = normalized.as_ptr() as usize;
+        assert!(norm_start >= raw_start && norm_start + normalized.len() <= raw_end);
+
+        let mut stack = [0u8; SOCKS5_UDP_STACK_PAYLOAD_LIMIT + SOCKS5_UDP_MAX_ADDRESS_OVERHEAD];
+        let len =
+            write_socks5_udp_frame(&mut stack, b"ping", ProxyTargetRef::Host(raw, 6969)).unwrap();
+        let expected =
+            socks5_udp_frame(b"ping", ProxyTargetRef::Host("peer.example", 6969)).unwrap();
+        assert_eq!(&stack[..len], expected.as_slice());
     }
 
     #[tokio::test]

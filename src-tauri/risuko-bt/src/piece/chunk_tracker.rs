@@ -27,23 +27,30 @@ struct PieceChunks {
     states: Vec<ChunkState>,
     missing: u32,
     requested: u32,
+    first_missing: usize,
 }
 
 impl PieceChunks {
     fn new(prefilled: &[bool]) -> Self {
+        let mut states = Vec::with_capacity(prefilled.len());
+        let mut missing = 0u32;
+        let mut first_missing = prefilled.len();
+        for (i, &done) in prefilled.iter().enumerate() {
+            if done {
+                states.push(ChunkState::Received);
+            } else {
+                states.push(ChunkState::Missing);
+                if missing == 0 {
+                    first_missing = i;
+                }
+                missing += 1;
+            }
+        }
         Self {
-            states: prefilled
-                .iter()
-                .map(|&done| {
-                    if done {
-                        ChunkState::Received
-                    } else {
-                        ChunkState::Missing
-                    }
-                })
-                .collect(),
-            missing: prefilled.iter().filter(|done| !**done).count() as u32,
+            states,
+            missing,
             requested: 0,
+            first_missing,
         }
     }
 
@@ -57,6 +64,9 @@ impl PieceChunks {
         let (new_missing, new_requested) = count(&state);
         self.missing = self.missing + new_missing - old_missing;
         self.requested = self.requested + new_requested - old_requested;
+        if new_missing == 1 && i < self.first_missing {
+            self.first_missing = i;
+        }
         self.states[i] = state;
     }
 }
@@ -148,32 +158,54 @@ impl ChunkTracker {
         if len == 0 || (chunks.missing == 0 && !endgame) {
             return None;
         }
-        let start = if endgame {
-            (peer as usize)
+        let chosen = if !endgame {
+            let mut found = None;
+            let mut skipped_missing = false;
+            let mut next_hint = chunks.first_missing;
+            for (i, state) in chunks.states.iter().enumerate().skip(chunks.first_missing) {
+                if matches!(state, ChunkState::Missing) {
+                    if !asked(i as u32) {
+                        if !skipped_missing {
+                            next_hint = i + 1;
+                        }
+                        found = Some(i);
+                        break;
+                    }
+                    if !skipped_missing {
+                        next_hint = i;
+                        skipped_missing = true;
+                    }
+                } else if !skipped_missing {
+                    next_hint = i + 1;
+                }
+            }
+            chunks.first_missing = next_hint;
+            found
+        } else {
+            let start = (peer as usize)
                 .wrapping_mul(2_654_435_761)
                 .wrapping_add(piece.get() as usize)
-                % len
-        } else {
-            0
-        };
-        let mut candidate: Option<usize> = None;
-        let mut missing: Option<usize> = None;
-        for k in 0..len {
-            let i = (start + k) % len;
-            match chunks.states[i] {
-                ChunkState::Missing if !asked(i as u32) => {
-                    missing = Some(i);
-                    break;
+                % len;
+            let mut candidate: Option<usize> = None;
+            let mut missing: Option<usize> = None;
+            for k in 0..len {
+                let i = (start + k) % len;
+                match chunks.states[i] {
+                    ChunkState::Missing if !asked(i as u32) => {
+                        missing = Some(i);
+                        break;
+                    }
+                    ChunkState::Requested { peer: p, .. }
+                        if p != peer && candidate.is_none() && !asked(i as u32) =>
+                    {
+                        candidate = Some(i);
+                    }
+                    _ => {}
                 }
-                ChunkState::Requested { peer: p, .. }
-                    if endgame && p != peer && candidate.is_none() && !asked(i as u32) =>
-                {
-                    candidate = Some(i);
-                }
-                _ => {}
             }
-        }
-        let i = missing.or(candidate)?;
+            missing.or(candidate)
+        };
+        let i = chosen?;
         let info = lengths.chunk_info(piece, i as u32)?;
         let prior_state = chunks.states[i];
         chunks.set(
@@ -281,13 +313,7 @@ impl ChunkTracker {
     pub fn pending_chunks(&self) -> usize {
         self.pieces
             .values()
-            .map(|chunks| {
-                chunks
-                    .states
-                    .iter()
-                    .filter(|s| !matches!(s, ChunkState::Received))
-                    .count()
-            })
+            .map(|chunks| (chunks.missing + chunks.requested) as usize)
             .sum()
     }
 

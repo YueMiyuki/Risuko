@@ -123,36 +123,70 @@ function deepEqual(a: unknown, b: unknown): boolean {
 	) {
 		return false;
 	}
-	if (Array.isArray(a) !== Array.isArray(b)) {
+	const isArrayA = Array.isArray(a);
+	if (isArrayA !== Array.isArray(b)) {
 		return false;
+	}
+	if (isArrayA) {
+		const leftArr = a as unknown[];
+		const rightArr = b as unknown[];
+		const len = leftArr.length;
+		if (len !== rightArr.length) {
+			return false;
+		}
+		for (let i = 0; i < len; i++) {
+			if (!deepEqual(leftArr[i], rightArr[i])) {
+				return false;
+			}
+		}
+		return true;
 	}
 	const left = a as Record<string, unknown>;
 	const right = b as Record<string, unknown>;
-	const leftKeys = Object.keys(left);
-	if (leftKeys.length !== Object.keys(right).length) {
-		return false;
-	}
-	for (const key of leftKeys) {
+	let leftCount = 0;
+	for (const key in left) {
+		if (!Object.hasOwn(left, key)) {
+			continue;
+		}
+		leftCount += 1;
 		if (!Object.hasOwn(right, key) || !deepEqual(left[key], right[key])) {
 			return false;
 		}
 	}
-	return true;
+	let rightCount = 0;
+	for (const key in right) {
+		if (Object.hasOwn(right, key)) {
+			rightCount += 1;
+		}
+	}
+	return leftCount === rightCount;
 }
 
 export function reuseUnchangedRows<T extends { gid: string }>(
 	previous: readonly T[],
 	next: readonly T[],
 ): T[] {
+	if (previous === next) {
+		return next as T[];
+	}
 	if (previous.length === 0) {
 		return next as T[];
 	}
 	const byGid = new Map<string, T>();
-	for (const row of previous) {
+	for (let i = 0; i < previous.length; i++) {
+		const row = previous[i];
 		byGid.set(row.gid, row);
 	}
-	return next.map((row) => {
+	let allSame = next.length === previous.length;
+	const out = new Array<T>(next.length);
+	for (let i = 0; i < next.length; i++) {
+		const row = next[i];
 		const old = byGid.get(row.gid);
-		return old && deepEqual(old, row) ? old : row;
-	});
+		const picked = old && deepEqual(old, row) ? old : row;
+		out[i] = picked;
+		if (allSame && picked !== previous[i]) {
+			allSame = false;
+		}
+	}
+	return allSame ? (previous as T[]) : out;
 }

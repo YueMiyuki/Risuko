@@ -796,7 +796,9 @@ where
     let (mut read_h, mut write_h) = tokio::io::split(stream);
     let hs_timeout = spawn.connect_timeout;
 
-    let keys = DhKeys::generate();
+    let keys = tokio::task::spawn_blocking(DhKeys::generate)
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let pad_a = mse::gen_pad(512);
     let mut out = Vec::with_capacity(DH_LEN + pad_a.len());
     out.extend_from_slice(&keys.public_be);
@@ -807,7 +809,9 @@ where
     timeout(hs_timeout, read_h.read_exact(&mut yb))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "mse yb timeout"))??;
-    let s = keys.shared_secret(&yb)?;
+    let s = tokio::task::spawn_blocking(move || keys.shared_secret(&yb))
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))??;
 
     let skey: [u8; 20] = spawn.info_hash.0;
     let key_a = mse::rc4_key(b"keyA", &s, &skey);

@@ -47,29 +47,35 @@ impl SessionManager {
             }
         };
 
-        let entries = match serde_json::from_str::<RawSessionData>(&data) {
+        let tasks: Vec<DownloadTask> = match serde_json::from_str::<SessionData>(&data) {
             Ok(session) => session.tasks,
-            Err(e) => {
-                tracing::warn!("Failed to parse engine session: {e}");
-                self.keep_backup();
-                return Vec::new();
+            Err(_) => {
+                let entries = match serde_json::from_str::<RawSessionData>(&data) {
+                    Ok(session) => session.tasks,
+                    Err(e) => {
+                        tracing::warn!("Failed to parse engine session: {e}");
+                        self.keep_backup();
+                        return Vec::new();
+                    }
+                };
+
+                let total = entries.len();
+                let salvaged: Vec<DownloadTask> = entries
+                    .into_iter()
+                    .filter_map(|entry| match serde_json::from_value(entry) {
+                        Ok(task) => Some(task),
+                        Err(e) => {
+                            tracing::warn!("Skipping unreadable session task: {e}");
+                            None
+                        }
+                    })
+                    .collect();
+                if salvaged.len() != total {
+                    self.keep_backup();
+                }
+                salvaged
             }
         };
-
-        let total = entries.len();
-        let tasks: Vec<DownloadTask> = entries
-            .into_iter()
-            .filter_map(|entry| match serde_json::from_value(entry) {
-                Ok(task) => Some(task),
-                Err(e) => {
-                    tracing::warn!("Skipping unreadable session task: {e}");
-                    None
-                }
-            })
-            .collect();
-        if tasks.len() != total {
-            self.keep_backup();
-        }
 
         tasks
             .into_iter()

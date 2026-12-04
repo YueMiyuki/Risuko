@@ -81,10 +81,52 @@ codegen-units = 1
 panic = "abort"
 
 [profile.dev]
+debug = "line-tables-only"
 split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
-debug = "line-tables-only"
+opt-level = 1
+debug = false
+incremental = false
+
+[profile.dev.package.aes]
+opt-level = 2
+
+[profile.dev.package.blake3]
+opt-level = 2
+
+[profile.dev.package.cbc]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.md-5]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.num-bigint]
+opt-level = 2
+
+[profile.dev.package.rcgen]
+opt-level = 2
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.rust-par2]
+opt-level = 2
+
+[profile.dev.package.sha1]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
 
 [dependencies]
 risuko-tauri = { workspace = true }

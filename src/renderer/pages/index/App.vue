@@ -5,7 +5,7 @@
       <engine-client />
       <ipc-bridge />
       <dynamic-tray v-if="enableDynamicTray" :show-speed="traySpeedometer" />
-      <cloudflare-dialog />
+      <cloudflare-dialog v-if="cloudflareMounted || cloudflareVisible" />
       <legal-gate />
       <Teleport to="body">
         <Toaster
@@ -32,16 +32,20 @@ import {
 import { parseBooleanConfig } from "@shared/utils";
 import { invoke } from "@tauri-apps/api/core";
 import { ConfigProvider } from "reka-ui";
+import { defineAsyncComponent } from "vue";
 import LegalGate from "@/components/Legal/LegalGate.vue";
 import { getLocaleManager } from "@/components/Locale";
 import DynamicTray from "@/components/Native/DynamicTray.vue";
 import EngineClient from "@/components/Native/EngineClient.vue";
 import Ipc from "@/components/Native/Ipc.vue";
-import CloudflareDialog from "@/components/Task/CloudflareDialog.vue";
 import { Toaster } from "@/components/ui/sonner";
 import is from "@/shims/platform";
 import { useAppStore } from "@/store/app";
 import { usePreferenceStore } from "@/store/preference";
+
+const CloudflareDialog = defineAsyncComponent(
+	() => import("@/components/Task/CloudflareDialog.vue"),
+);
 
 export default {
 	name: "risuko-app",
@@ -50,9 +54,14 @@ export default {
 		[DynamicTray.name]: DynamicTray,
 		[EngineClient.name]: EngineClient,
 		[Ipc.name]: Ipc,
-		[CloudflareDialog.name as string]: CloudflareDialog,
+		"cloudflare-dialog": CloudflareDialog,
 		Toaster,
 		ConfigProvider,
+	},
+	data() {
+		return {
+			cloudflareMounted: false,
+		};
 	},
 	computed: {
 		isMac: () => is.macOS(),
@@ -104,6 +113,9 @@ export default {
 		enableDynamicTray() {
 			return this.isMac && this.runMode !== APP_RUN_MODE.HIDE_TRAY;
 		},
+		cloudflareVisible() {
+			return useAppStore().cloudflareDialog.visible;
+		},
 		platformClass() {
 			return this.isAndroid ? "platform-android" : "";
 		},
@@ -146,6 +158,11 @@ export default {
 		},
 		direction() {
 			this.updateRootClassName();
+		},
+		cloudflareVisible(val: boolean) {
+			if (val) {
+				this.cloudflareMounted = true;
+			}
 		},
 	},
 };

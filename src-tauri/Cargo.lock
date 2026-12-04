@@ -6698,11 +6698,13 @@ dependencies = [
  "iroh",
  "iroh-blobs",
  "irpc",
+ "libc",
  "n0-future",
  "risuko-util",
  "serde",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

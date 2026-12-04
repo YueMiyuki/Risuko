@@ -1061,21 +1061,75 @@ async fn restore_verified_parts(
     if let Some(hashes) = met.decoded_hashset() {
         chunks.set_chunk_hashes(hashes);
     }
-    for job in chunks.restore_jobs(&met.verified) {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let (index, expected) = (job.index, job.expected);
-        if let Ok(Ok(hash)) = tokio::task::spawn_blocking(move || hash_part_from_disk(&job)).await {
-            if hash == expected {
-                chunks.restore_verified(index);
+    let jobs = chunks.restore_jobs(&met.verified);
+    if jobs.is_empty() || cancel.is_cancelled() {
+        return;
+    }
+    let cancel_bg = cancel.clone();
+    let verified = tokio::task::spawn_blocking(move || -> Vec<usize> {
+        let Ok(file) = std::fs::File::open(&jobs[0].path) else {
+            return Vec::new();
+        };
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 8)
+            .min(jobs.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let verified_parts: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let file_ref = &file;
+                let jobs_ref = &jobs;
+                let next_ref = &next;
+                let cancel_ref = &cancel_bg;
+                let out_ref = &verified_parts;
+                s.spawn(move || {
+                    let mut buf = vec![0u8; 256 * 1024];
+                    loop {
+                        if cancel_ref.is_cancelled() {
+                            break;
+                        }
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(job) = jobs_ref.get(i) else {
+                            break;
+                        };
+                        if let Ok(hash) = crate::chunks::hash_part_from_file(
+                            file_ref, job.start, job.end, &mut buf,
+                        ) {
+                            if hash == job.expected {
+                                out_ref.lock().push(job.index);
+                            }
+                        }
+                    }
+                });
             }
-        }
+        });
+        let mut out = verified_parts.into_inner();
+        out.sort_unstable();
+        out
+    })
+    .await
+    .unwrap_or_default();
+
+    for index in verified {
+        chunks.restore_verified(index);
     }
 }
 
-async fn persist_met(chunks: &Arc<Mutex<ChunkManager>>) {
-    let Some((path, met)) = chunks.lock().await.take_met_save() else {
+async fn persist_met_with_lock(
+    chunks: &Arc<Mutex<ChunkManager>>,
+    save_lock: Arc<Mutex<()>>,
+    defer_if_verifying: bool,
+) {
+    let _save_guard = save_lock.lock().await;
+    let pending = {
+        let mut cm = chunks.lock().await;
+        if defer_if_verifying && cm.has_active_verify() {
+            return;
+        }
+        cm.take_met_save()
+    };
+    let Some((path, met)) = pending else {
         return;
     };
     match tokio::task::spawn_blocking(move || partial::save_met(&path, &met)).await {
@@ -1085,11 +1139,42 @@ async fn persist_met(chunks: &Arc<Mutex<ChunkManager>>) {
     }
 }
 
+async fn persist_met(chunks: &Arc<Mutex<ChunkManager>>) {
+    let save_lock = {
+        let cm = chunks.lock().await;
+        if !cm.has_pending_met_save() {
+            return;
+        }
+        cm.met_save_lock()
+    };
+    persist_met_with_lock(chunks, save_lock, false).await;
+}
+
 async fn verify_ready_parts(
     chunks: &Arc<Mutex<ChunkManager>>,
     completed: &AtomicU64,
 ) -> Result<(), String> {
-    let mut jobs = chunks.lock().await.take_verify_jobs().into_iter();
+    let (jobs, save_lock) = {
+        let mut cm = chunks.lock().await;
+        if !cm.has_pending_work_for_verify_or_met() {
+            return Ok(());
+        }
+        let jobs = cm.take_verify_jobs();
+        let save_lock = if jobs.is_empty() && !cm.has_active_verify() && cm.has_pending_met_save() {
+            Some(cm.met_save_lock())
+        } else {
+            None
+        };
+        (jobs, save_lock)
+    };
+    if let Some(save_lock) = save_lock {
+        persist_met_with_lock(chunks, save_lock, true).await;
+        return Ok(());
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let mut jobs = jobs.into_iter();
     while let Some(job) = jobs.next() {
         let index = job.index;
         let expected = job.expected;
@@ -1100,10 +1185,19 @@ async fn verify_ready_parts(
             Err(e) => Some(format!("Part hash task failed: {}", e)),
         };
         if let Some(failure) = failure {
-            let mut manager = chunks.lock().await;
-            manager.finish_verify(index, false);
-            for skipped in jobs {
-                manager.requeue_verify(skipped.index);
+            let save_lock = {
+                let mut manager = chunks.lock().await;
+                manager.finish_verify(index, false);
+                completed.store(manager.completed_length(), Ordering::Relaxed);
+                for skipped in jobs {
+                    manager.requeue_verify(skipped.index);
+                }
+                manager
+                    .has_pending_met_save()
+                    .then(|| manager.met_save_lock())
+            };
+            if let Some(save_lock) = save_lock {
+                persist_met_with_lock(chunks, save_lock, false).await;
             }
             return Err(failure);
         }
@@ -1244,8 +1338,7 @@ async fn block_wanted(
     len: usize,
 ) -> Result<bool, String> {
     let manager = chunks.lock().await;
-    let wanted = manager.begin_write(peer, offset, len)?.is_some();
-    Ok(wanted)
+    manager.wants_block(peer, offset, len)
 }
 
 fn can_serve(file_size: u64, caps: &PeerCaps) -> bool {
@@ -1558,6 +1651,194 @@ mod tests {
         cm.finish_verify(0, true);
         cancel.cancel();
         assert!(cm.take_met_save().is_none());
+    }
+
+    #[tokio::test]
+    async fn verify_ready_parts_defers_met_save_while_verification_is_active() {
+        let (data, hashes, fh) = two_part_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let fin = dir.path().join("f.bin");
+        let part_path = partial::part_path(&fin);
+        let met_path = partial::met_path(&fin);
+        let cancel = CancellationToken::new();
+        let mut cm = ChunkManager::new(part_path, data.len() as u64)
+            .with_file_hash(fh)
+            .with_met(met_path.clone(), cancel);
+        cm.init_file().await.unwrap();
+        assert!(cm.set_chunk_hashes(hashes));
+
+        // Mark part 0 as already verified (met_dirty = true) and part 1 as actively verifying.
+        cm.finish_verify(0, true);
+        let part1_ranges = cm.assign_blocks(1, &[false, true], 100);
+        assert!(!part1_ranges.is_empty());
+        let chunks = Arc::new(Mutex::new(cm));
+        for (start, end) in part1_ranges {
+            assert!(write_block(
+                &chunks,
+                1,
+                start,
+                data[start as usize..end as usize].to_vec()
+            )
+            .await
+            .unwrap());
+        }
+        let jobs = chunks.lock().await.take_verify_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].index, 1);
+
+        let completed = AtomicU64::new(0);
+        verify_ready_parts(&chunks, &completed).await.unwrap();
+        assert!(
+            !met_path.exists(),
+            "intermediate .met save must be deferred while part 1 is still verifying"
+        );
+        assert!(chunks.lock().await.has_pending_met_save());
+
+        chunks.lock().await.finish_verify(1, true);
+        verify_ready_parts(&chunks, &completed).await.unwrap();
+
+        let link = Ed2kFileLink {
+            file_name: "f.bin".into(),
+            file_size: data.len() as u64,
+            file_hash: hex::encode(fh),
+            file_hash_bytes: fh,
+            sources: Vec::new(),
+            aich_hash: None,
+        };
+        let saved = partial::load_met(&met_path, &link).expect("met should be saved after verify");
+        assert_eq!(saved.verified, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn verify_ready_parts_rechecks_active_verify_after_waiting_for_save_lock() {
+        let (data, hashes, fh) = two_part_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let fin = dir.path().join("f.bin");
+        let part_path = partial::part_path(&fin);
+        let met_path = partial::met_path(&fin);
+        let cancel = CancellationToken::new();
+        let mut cm = ChunkManager::new(part_path, data.len() as u64)
+            .with_file_hash(fh)
+            .with_met(met_path.clone(), cancel);
+        cm.init_file().await.unwrap();
+        assert!(cm.set_chunk_hashes(hashes));
+
+        cm.finish_verify(0, true);
+        let save_lock = cm.met_save_lock();
+        let chunks = Arc::new(Mutex::new(cm));
+        let completed = Arc::new(AtomicU64::new(0));
+
+        let save_guard = save_lock.lock().await;
+        let task = {
+            let chunks = Arc::clone(&chunks);
+            let completed = Arc::clone(&completed);
+            tokio::spawn(async move { verify_ready_parts(&chunks, &completed).await })
+        };
+        timeout(Duration::from_secs(2), async {
+            while Arc::strong_count(&save_lock) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("verify_ready_parts should acquire save_lock handle and wait");
+
+        let part1_ranges = chunks.lock().await.assign_blocks(1, &[false, true], 100);
+        assert!(!part1_ranges.is_empty());
+        for (start, end) in part1_ranges {
+            assert!(write_block(
+                &chunks,
+                1,
+                start,
+                data[start as usize..end as usize].to_vec()
+            )
+            .await
+            .unwrap());
+        }
+        let jobs = chunks.lock().await.take_verify_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].index, 1);
+
+        drop(save_guard);
+        task.await.unwrap().unwrap();
+
+        assert!(
+            !met_path.exists(),
+            "intermediate .met save must be deferred when verification starts while waiting for save_lock"
+        );
+        assert!(chunks.lock().await.has_pending_met_save());
+
+        chunks.lock().await.finish_verify(1, true);
+        verify_ready_parts(&chunks, &completed).await.unwrap();
+
+        let link = Ed2kFileLink {
+            file_name: "f.bin".into(),
+            file_size: data.len() as u64,
+            file_hash: hex::encode(fh),
+            file_hash_bytes: fh,
+            sources: Vec::new(),
+            aich_hash: None,
+        };
+        let saved = partial::load_met(&met_path, &link).expect("met should be saved after verify");
+        assert_eq!(saved.verified, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn verify_ready_parts_flushes_pending_met_save_on_hash_error() {
+        let (data, hashes, fh) = two_part_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let fin = dir.path().join("f.bin");
+        let part_path = partial::part_path(&fin);
+        let met_path = partial::met_path(&fin);
+        let cancel = CancellationToken::new();
+        let mut cm = ChunkManager::new(part_path.clone(), data.len() as u64)
+            .with_file_hash(fh)
+            .with_met(met_path.clone(), cancel);
+        cm.init_file().await.unwrap();
+        assert!(cm.set_chunk_hashes(hashes));
+
+        cm.finish_verify(0, true);
+        let part1_ranges = cm.assign_blocks(1, &[false, true], 100);
+        assert!(!part1_ranges.is_empty());
+        let chunks = Arc::new(Mutex::new(cm));
+        for (start, end) in part1_ranges {
+            assert!(write_block(
+                &chunks,
+                1,
+                start,
+                data[start as usize..end as usize].to_vec()
+            )
+            .await
+            .unwrap());
+        }
+
+        // Truncate the .part file so hashing part 1 fails with UnexpectedEof across platforms.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+
+        let completed = AtomicU64::new(0);
+        let err = verify_ready_parts(&chunks, &completed).await.unwrap_err();
+        assert!(
+            err.contains("Failed to hash part 1"),
+            "unexpected error: {err}"
+        );
+
+        let link = Ed2kFileLink {
+            file_name: "f.bin".into(),
+            file_size: data.len() as u64,
+            file_hash: hex::encode(fh),
+            file_hash_bytes: fh,
+            sources: Vec::new(),
+            aich_hash: None,
+        };
+        let saved = partial::load_met(&met_path, &link)
+            .expect("pending verified progress must be persisted even on a hash error");
+        assert_eq!(saved.verified, vec![0]);
+        assert!(!chunks.lock().await.has_pending_met_save());
+        assert!(!chunks.lock().await.has_active_verify());
     }
 
     use super::super::protocol::Ed2kPacket;

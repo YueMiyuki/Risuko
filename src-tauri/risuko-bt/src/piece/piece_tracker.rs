@@ -13,6 +13,7 @@ pub struct PieceTracker {
     rebuild: bool,
     resort: bool,
     dead_prefix: usize,
+    dead_count: usize,
     resort_deferred: u32,
     order_tie: Vec<u64>,
 }
@@ -42,6 +43,7 @@ impl PieceTracker {
             rebuild: true,
             resort: false,
             dead_prefix: 0,
+            dead_count: 0,
             resort_deferred: 0,
             order_tie: Vec::new(),
         };
@@ -101,10 +103,12 @@ impl PieceTracker {
             let len = self.lengths.piece_length_of(idx) as u64;
             if have {
                 self.left -= len;
+                self.dead_count += 1;
             } else {
                 self.left += len;
                 self.rebuild = true;
                 self.dead_prefix = 0;
+                self.dead_count = 0;
             }
         }
         self.have_local[i] = have;
@@ -112,7 +116,6 @@ impl PieceTracker {
         if have {
             self.in_flight[i] = false;
         }
-        self.resort = true;
         self.settle(i, before);
     }
 
@@ -263,9 +266,19 @@ impl PieceTracker {
     }
 
     pub fn any_useful(&self, peer_bitfield: &[u8]) -> bool {
-        peer_bitfield
+        let len = peer_bitfield.len().min(self.needed.len());
+        let a = &peer_bitfield[..len];
+        let b = &self.needed[..len];
+        let (a_chunks, a_rem) = a.as_chunks::<8>();
+        let (b_chunks, b_rem) = b.as_chunks::<8>();
+        for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+            if (u64::from_ne_bytes(*ac) & u64::from_ne_bytes(*bc)) != 0 {
+                return true;
+            }
+        }
+        a_rem
             .iter()
-            .zip(&self.needed)
+            .zip(b_rem)
             .any(|(theirs, needed)| theirs & needed != 0)
     }
 
@@ -281,7 +294,16 @@ impl PieceTracker {
             let (have_local, wanted) = (&self.have_local, &self.wanted);
             self.sorted
                 .retain(|idx| wanted[idx.get_usize()] && !have_local[idx.get_usize()]);
+            self.dead_count = 0;
             self.sort_by_rarity();
+        } else if self.dead_count > 0
+            && (self.sorted.len() <= 256 || self.dead_count * 4 >= self.sorted.len())
+        {
+            let (have_local, wanted) = (&self.have_local, &self.wanted);
+            self.sorted
+                .retain(|idx| wanted[idx.get_usize()] && !have_local[idx.get_usize()]);
+            self.dead_prefix = 0;
+            self.dead_count = 0;
         }
     }
 
@@ -297,6 +319,7 @@ impl PieceTracker {
             }
         }
         self.rebuild = false;
+        self.dead_count = 0;
         self.sort_by_rarity();
     }
 
@@ -340,14 +363,17 @@ impl PieceTracker {
         None
     }
 
-    pub fn choose_missing_pieces(&self) -> Vec<ValidPieceIndex> {
+    pub fn missing_pieces_iter(&self) -> impl Iterator<Item = ValidPieceIndex> + '_ {
         (0..self.lengths.total_pieces())
             .filter(|&index| {
                 let idx = index as usize;
                 !self.have_local[idx] && !self.in_flight[idx] && self.wanted[idx]
             })
             .filter_map(|index| self.lengths.validate_piece(index).ok())
-            .collect()
+    }
+
+    pub fn choose_missing_pieces(&self) -> Vec<ValidPieceIndex> {
+        self.missing_pieces_iter().collect()
     }
 }
 

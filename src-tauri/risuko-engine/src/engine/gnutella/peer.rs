@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 
 use sha1::{Digest, Sha1};
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use super::types::GnutellaError;
@@ -88,20 +87,27 @@ pub(super) async fn hash_file(
     path: &Path,
     cancel: &CancellationToken,
 ) -> Result<[u8; 20], GnutellaError> {
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut hasher = Sha1::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        if cancel.is_cancelled() {
-            return Err(GnutellaError::Network("cancelled".into()));
+    let path = path.to_path_buf();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&path)?;
+        let mut hasher = Sha1::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            if cancel.is_cancelled() {
+                return Err(GnutellaError::Network("cancelled".into()));
+            }
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
         }
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().into())
+        Ok(hasher.finalize().into())
+    })
+    .await
+    .map_err(|error| GnutellaError::Network(error.to_string()))?
 }
 
 #[cfg(test)]
@@ -133,7 +139,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::super::swarm;

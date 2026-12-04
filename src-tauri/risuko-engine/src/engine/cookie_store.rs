@@ -1,6 +1,6 @@
-use parking_lot::RwLock;
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::engine::util::now_secs;
@@ -30,14 +30,21 @@ pub struct CookieEntry {
     pub last_validated_at: u64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoreFile {
     entries: HashMap<String, CookieEntry>,
+}
+
+#[derive(Default)]
+struct PersistState {
+    dirty: bool,
+    pending_removals: HashSet<String>,
 }
 
 pub struct CookieStore {
     path: PathBuf,
     state: RwLock<StoreFile>,
+    persist_lock: Mutex<PersistState>,
 }
 
 impl CookieStore {
@@ -61,6 +68,7 @@ impl CookieStore {
                         return Self {
                             path: backup,
                             state: RwLock::new(StoreFile::default()),
+                            persist_lock: Mutex::new(PersistState::default()),
                         };
                     }
                     tracing::info!("cookie store backup created at {}", backup.display());
@@ -71,6 +79,7 @@ impl CookieStore {
         Self {
             path,
             state: RwLock::new(state),
+            persist_lock: Mutex::new(PersistState::default()),
         }
     }
 
@@ -93,6 +102,7 @@ impl CookieStore {
     }
 
     pub fn upsert(&self, mut entry: CookieEntry) -> Result<(), String> {
+        let mut persist = self.persist_lock.lock();
         let now = now_secs();
         if entry.imported_at == 0 {
             entry.imported_at = now;
@@ -101,45 +111,81 @@ impl CookieStore {
 
         let key = entry.host.to_ascii_lowercase();
         entry.host = key.clone();
-        let mut s = self.state.write();
-        s.entries.insert(key, entry);
+        let mut next = self.state.read().clone();
+        next.entries.insert(key, entry);
 
-        if s.entries.len() > MAX_ENTRIES {
-            let mut by_age: Vec<(String, u64)> = s
+        if next.entries.len() > MAX_ENTRIES {
+            let mut by_age: Vec<(String, u64)> = next
                 .entries
                 .iter()
                 .map(|(k, v)| (k.clone(), v.last_validated_at))
                 .collect();
             by_age.sort_by_key(|(_, t)| *t);
-            let to_drop = s.entries.len() - MAX_ENTRIES;
+            let to_drop = next.entries.len() - MAX_ENTRIES;
             for (host, _) in by_age.into_iter().take(to_drop) {
-                s.entries.remove(&host);
+                next.entries.remove(&host);
             }
         }
-        write_to_disk(&self.path, &s)
+        let json = serialize_store(&next)?;
+        self.write_serialized(&mut persist, &json)?;
+        *self.state.write() = next;
+        Ok(())
     }
 
     pub fn touch(&self, host: &str) {
         let host = host.to_ascii_lowercase();
-        let mut s = self.state.write();
-        if let Some(entry) = s.entries.get_mut(&host) {
-            let now = now_secs();
+        {
+            let s = self.state.read();
+            let Some(entry) = s.entries.get(&host) else {
+                return;
+            };
+            if now_secs().saturating_sub(entry.last_validated_at) < TOUCH_MIN_INTERVAL_SECS {
+                return;
+            }
+        }
+        let mut persist = self.persist_lock.lock();
+        let now = now_secs();
+        let mut next = {
+            let s = self.state.read();
+            let Some(entry) = s.entries.get(&host) else {
+                return;
+            };
             if now.saturating_sub(entry.last_validated_at) < TOUCH_MIN_INTERVAL_SECS {
                 return;
             }
+            s.clone()
+        };
+        if let Some(entry) = next.entries.get_mut(&host) {
             entry.last_validated_at = now;
-            let _ = write_to_disk(&self.path, &s);
+        }
+        let Ok(json) = serialize_store(&next) else {
+            return;
+        };
+        if self.write_serialized(&mut persist, &json).is_ok() {
+            *self.state.write() = next;
         }
     }
 
     pub fn remove(&self, host: &str) -> Result<bool, String> {
         let host = host.to_ascii_lowercase();
-        let mut s = self.state.write();
-        let removed = s.entries.remove(&host).is_some();
-        if removed {
-            write_to_disk(&self.path, &s)?;
-        }
-        Ok(removed)
+        let mut persist = self.persist_lock.lock();
+        // Revoke in memory before persisting so a disk write failure cannot keep serving deleted credentials
+        let (removed, was_pending, snapshot) = {
+            let mut s = self.state.write();
+            let removed = s.entries.remove(&host).is_some();
+            let was_pending = persist.pending_removals.contains(&host);
+            if !removed && !persist.dirty {
+                return Ok(false);
+            }
+            if removed {
+                persist.dirty = true;
+                persist.pending_removals.insert(host);
+            }
+            (removed, was_pending, s.clone())
+        };
+        let json = serialize_store(&snapshot)?;
+        self.write_serialized(&mut persist, &json)?;
+        Ok(removed || was_pending)
     }
 
     pub fn list(&self) -> Vec<CookieEntry> {
@@ -150,9 +196,32 @@ impl CookieStore {
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        let mut s = self.state.write();
-        s.entries.clear();
-        write_to_disk(&self.path, &s)
+        let mut persist = self.persist_lock.lock();
+        // Revoke all in-memory entries before persisting so a disk write failure cannot keep serving cleared credentials
+        {
+            let mut s = self.state.write();
+            if !s.entries.is_empty() {
+                persist.dirty = true;
+                persist
+                    .pending_removals
+                    .extend(s.entries.drain().map(|(host, _)| host));
+            }
+        }
+        let json = serialize_store(&StoreFile::default())?;
+        self.write_serialized(&mut persist, &json)?;
+        Ok(())
+    }
+
+    fn write_serialized(
+        &self,
+        persist: &mut MutexGuard<'_, PersistState>,
+        json: &str,
+    ) -> Result<(), String> {
+        crate::traits::write_file_atomically(&self.path, json.as_bytes())
+            .map_err(|e| format!("write cookie store failed: {e}"))?;
+        persist.dirty = false;
+        persist.pending_removals.clear();
+        Ok(())
     }
 }
 
@@ -172,12 +241,15 @@ pub(crate) fn host_of(target_url: &str) -> Option<String> {
 }
 
 pub(crate) fn host_matches(request_host: &str, entry_host: &str) -> bool {
-    let r = request_host.to_ascii_lowercase();
-    let e = entry_host.to_ascii_lowercase();
-    if r == e {
-        return true;
+    if request_host.len() == entry_host.len() {
+        return request_host.eq_ignore_ascii_case(entry_host);
     }
-    r.ends_with(&format!(".{e}"))
+    if request_host.len() > entry_host.len() {
+        let split = request_host.len() - entry_host.len();
+        return request_host.as_bytes()[split - 1] == b'.'
+            && request_host[split..].eq_ignore_ascii_case(entry_host);
+    }
+    false
 }
 
 fn load_from_disk(path: &Path) -> Result<StoreFile, String> {
@@ -189,11 +261,8 @@ fn load_from_disk(path: &Path) -> Result<StoreFile, String> {
     serde_json::from_str(&data).map_err(|e| format!("parse cookie store failed: {e}"))
 }
 
-fn write_to_disk(path: &Path, state: &StoreFile) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("serialize cookie store failed: {e}"))?;
-    crate::traits::write_file_atomically(path, json.as_bytes())
-        .map_err(|e| format!("write cookie store failed: {e}"))
+fn serialize_store(state: &StoreFile) -> Result<String, String> {
+    serde_json::to_string_pretty(state).map_err(|e| format!("serialize cookie store failed: {e}"))
 }
 
 pub fn eligible_cookies(cookies: &[StoredCookie]) -> Vec<&StoredCookie> {
@@ -444,5 +513,121 @@ mod tests {
             .last_validated_at = fresh - 2 * TOUCH_MIN_INTERVAL_SECS;
         store.touch("example.com");
         assert!(stamp(&store) >= fresh);
+    }
+
+    #[test]
+    fn persist_lock_serializes_mutations_without_blocking_readers() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(CookieStore::new(dir.path()));
+        store.upsert(dummy_entry("example.com")).unwrap();
+
+        let guard = store.persist_lock.lock();
+        assert!(store.find_for_url("https://example.com").is_some());
+        assert_eq!(store.list().len(), 1);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store_bg = std::sync::Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            store_bg.clear().unwrap();
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(store.find_for_url("https://example.com").is_some());
+
+        drop(guard);
+        handle.join().unwrap();
+
+        assert!(store.list().is_empty());
+        let reloaded = CookieStore::new(dir.path());
+        assert!(reloaded.list().is_empty());
+    }
+
+    #[test]
+    fn failed_upsert_leaves_in_memory_state_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let store = CookieStore::new(dir.path());
+        store.upsert(dummy_entry("kept.example")).unwrap();
+
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let failing = CookieStore {
+            path: blocker.join(STORE_FILE),
+            state: RwLock::new(store.state.read().clone()),
+            persist_lock: Mutex::new(PersistState::default()),
+        };
+
+        assert!(failing.upsert(dummy_entry("uncommitted.example")).is_err());
+        assert!(failing
+            .find_for_url("https://uncommitted.example/a")
+            .is_none());
+        assert!(failing.find_for_url("https://kept.example/a").is_some());
+    }
+
+    #[test]
+    fn failed_remove_revokes_immediately_and_persists_on_retry_after_recovery() {
+        let dir = TempDir::new().unwrap();
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store = CookieStore::new(&store_dir);
+        store.upsert(dummy_entry("evicted.example")).unwrap();
+        store.upsert(dummy_entry("other.example")).unwrap();
+
+        let saved_dir = dir.path().join("store-saved");
+        std::fs::rename(&store_dir, &saved_dir).unwrap();
+        std::fs::write(&store_dir, b"blocked").unwrap();
+
+        assert!(store.remove("evicted.example").is_err());
+        assert!(store.find_for_url("https://evicted.example/a").is_none());
+        let remaining: Vec<String> = store.list().into_iter().map(|e| e.host).collect();
+        assert_eq!(remaining, vec!["other.example"]);
+        assert!(store.remove("evicted.example").is_err());
+
+        std::fs::remove_file(&store_dir).unwrap();
+        std::fs::rename(&saved_dir, &store_dir).unwrap();
+        assert!(
+            CookieStore::new(&store_dir)
+                .find_for_url("https://evicted.example/a")
+                .is_some(),
+            "stale entry should still be on disk before retry"
+        );
+
+        assert_eq!(store.remove("evicted.example"), Ok(true));
+        assert_eq!(store.remove("evicted.example"), Ok(false));
+
+        let reloaded = CookieStore::new(&store_dir);
+        assert!(reloaded.find_for_url("https://evicted.example/a").is_none());
+        assert!(reloaded.find_for_url("https://other.example/a").is_some());
+    }
+
+    #[test]
+    fn failed_clear_revokes_immediately_and_persists_on_retry_after_recovery() {
+        let dir = TempDir::new().unwrap();
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store = CookieStore::new(&store_dir);
+        store.upsert(dummy_entry("first.example")).unwrap();
+        store.upsert(dummy_entry("second.example")).unwrap();
+
+        let saved_dir = dir.path().join("store-saved");
+        std::fs::rename(&store_dir, &saved_dir).unwrap();
+        std::fs::write(&store_dir, b"blocked").unwrap();
+
+        assert!(store.clear().is_err());
+        assert!(store.find_for_url("https://first.example/a").is_none());
+        assert!(store.find_for_url("https://second.example/a").is_none());
+        assert!(store.list().is_empty());
+        assert!(store.remove("first.example").is_err());
+
+        std::fs::remove_file(&store_dir).unwrap();
+        std::fs::rename(&saved_dir, &store_dir).unwrap();
+
+        assert_eq!(store.remove("first.example"), Ok(true));
+        assert_eq!(store.remove("second.example"), Ok(false));
+
+        let reloaded = CookieStore::new(&store_dir);
+        assert!(reloaded.find_for_url("https://first.example/a").is_none());
+        assert!(reloaded.find_for_url("https://second.example/a").is_none());
+        assert!(reloaded.list().is_empty());
     }
 }

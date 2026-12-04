@@ -29,7 +29,7 @@ const META_VERSION: u32 = 2;
 const MAX_PIECE_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_MULTI_CHUNK_LENGTH: u64 = MAX_PIECE_SIZE << 20;
 const MAX_FILENAME_BYTES: usize = 255 - PART_SUFFIX.len() - CHUNK_META_SUFFIX.len() - 8;
-const META_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const META_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 const PARTIAL_ERROR_BACKOFF_STEP: std::time::Duration = std::time::Duration::from_millis(50);
 const PARTIAL_ERROR_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(250);
 const RECLAIM_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -298,6 +298,7 @@ pub fn sanitize_filename(name: &str) -> String {
     risuko_util::truncate_filename(&base, MAX_FILENAME_BYTES)
 }
 
+#[cfg(test)]
 fn save_piece_meta(
     part_path: &Path,
     queue: &PieceQueue,
@@ -439,6 +440,9 @@ struct PieceQueue {
     pieces: Vec<Piece>,
     piece_size: u64,
     next_hint: AtomicUsize,
+    free_count: AtomicUsize,
+    inflight_count: AtomicUsize,
+    done_count: AtomicUsize,
     changed: tokio::sync::Notify,
 }
 
@@ -466,13 +470,16 @@ impl PieceQueue {
             pieces,
             piece_size,
             next_hint: AtomicUsize::new(0),
+            free_count: AtomicUsize::new(n),
+            inflight_count: AtomicUsize::new(0),
+            done_count: AtomicUsize::new(0),
             changed: tokio::sync::Notify::new(),
         }
     }
 
     fn claim_next(&self) -> Option<usize> {
         let n = self.pieces.len();
-        if n == 0 {
+        if n == 0 || self.free_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         let start = self.next_hint.load(Ordering::Relaxed) % n;
@@ -488,6 +495,8 @@ impl PieceQueue {
                 )
                 .is_ok()
             {
+                self.free_count.fetch_sub(1, Ordering::AcqRel);
+                self.inflight_count.fetch_add(1, Ordering::AcqRel);
                 self.next_hint.store(i + 1, Ordering::Relaxed);
                 return Some(i);
             }
@@ -495,8 +504,39 @@ impl PieceQueue {
         None
     }
 
+    fn transition_state(&self, idx: usize, next: u8) {
+        let prev = self.pieces[idx].state.swap(next, Ordering::AcqRel);
+        if prev == next {
+            return;
+        }
+        match prev {
+            PIECE_FREE => {
+                self.free_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            PIECE_INFLIGHT => {
+                self.inflight_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            PIECE_DONE => {
+                self.done_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
+        }
+        match next {
+            PIECE_FREE => {
+                self.free_count.fetch_add(1, Ordering::AcqRel);
+            }
+            PIECE_INFLIGHT => {
+                self.inflight_count.fetch_add(1, Ordering::AcqRel);
+            }
+            PIECE_DONE => {
+                self.done_count.fetch_add(1, Ordering::AcqRel);
+            }
+            _ => {}
+        }
+    }
+
     fn release(&self, idx: usize) {
-        self.pieces[idx].state.store(PIECE_FREE, Ordering::Release);
+        self.transition_state(idx, PIECE_FREE);
         let cur = self.next_hint.load(Ordering::Relaxed);
         if idx < cur {
             self.next_hint.store(idx, Ordering::Relaxed);
@@ -505,19 +545,15 @@ impl PieceQueue {
     }
 
     fn has_inflight(&self) -> bool {
-        self.pieces
-            .iter()
-            .any(|p| p.state.load(Ordering::Acquire) == PIECE_INFLIGHT)
+        self.inflight_count.load(Ordering::Acquire) > 0
     }
 
     fn has_free(&self) -> bool {
-        self.pieces
-            .iter()
-            .any(|p| p.state.load(Ordering::Acquire) == PIECE_FREE)
+        self.free_count.load(Ordering::Acquire) > 0
     }
 
     fn complete(&self, idx: usize) {
-        self.pieces[idx].state.store(PIECE_DONE, Ordering::Release);
+        self.transition_state(idx, PIECE_DONE);
         self.changed.notify_waiters();
     }
 
@@ -532,9 +568,7 @@ impl PieceQueue {
     }
 
     fn is_finished(&self) -> bool {
-        self.pieces
-            .iter()
-            .all(|p| p.state.load(Ordering::Acquire) == PIECE_DONE)
+        self.done_count.load(Ordering::Acquire) == self.pieces.len()
     }
 }
 
@@ -685,12 +719,90 @@ async fn verify_piece_checksums(
     .map_err(|e| format!("verify task panicked: {e}"))?
 }
 
+async fn verify_pieces_and_whole(
+    path: &Path,
+    content_length: u64,
+    piece_expected: &super::hasher::PieceChecksums,
+    whole_expected: &super::hasher::WholeChecksum,
+) -> Result<(), String> {
+    let expected_count = content_length.div_ceil(PIECE_SIZE) as usize;
+    if piece_expected.hexes.len() != expected_count {
+        return Err(format!(
+            "piece-checksums count mismatch: got {} hashes for {} pieces",
+            piece_expected.hexes.len(),
+            expected_count
+        ));
+    }
+    let path = path.to_path_buf();
+    let piece_expected = piece_expected.clone();
+    let whole_expected = whole_expected.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(&path).map_err(|e| format!("open for verify: {e}"))?;
+        let piece_size = PIECE_SIZE as usize;
+        let mut buf = vec![0u8; piece_size];
+        let mut whole_hasher = super::hasher::Hasher::new(whole_expected.algo);
+        for (i, want) in piece_expected.hexes.iter().enumerate() {
+            let offset = i as u64 * PIECE_SIZE;
+            let remaining = content_length.saturating_sub(offset) as usize;
+            let take = remaining.min(piece_size);
+            f.read_exact(&mut buf[..take])
+                .map_err(|e| format!("read piece {i}: {e}"))?;
+            whole_hasher.update(&buf[..take]);
+            let mut hasher = super::hasher::Hasher::new(piece_expected.algo);
+            hasher.update(&buf[..take]);
+            let got = hasher.finalize_hex();
+            if !want.eq_ignore_ascii_case(&got) {
+                return Err(format!(
+                    "piece {} checksum mismatch ({}): expected {}, got {}",
+                    i,
+                    piece_expected.algo.name(),
+                    want,
+                    got
+                ));
+            }
+        }
+        loop {
+            let n = f
+                .read(&mut buf)
+                .map_err(|e| format!("read for verify: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            whole_hasher.update(&buf[..n]);
+        }
+        let got = whole_hasher.finalize_hex();
+        if whole_expected.matches(&got) {
+            Ok(())
+        } else {
+            Err(format!(
+                "checksum mismatch ({}): expected {}, got {}",
+                whole_expected.algo.name(),
+                whole_expected.hex,
+                got
+            ))
+        }
+    })
+    .await
+    .map_err(|e| format!("verify task panicked: {e}"))?
+}
+
 async fn verify_output(
     path: &Path,
     content_length: u64,
     piece_checksums: &Option<super::hasher::PieceChecksums>,
     whole_checksum: &Option<super::hasher::WholeChecksum>,
 ) -> Result<(), String> {
+    if let (Some(piece_expected), Some(whole_expected)) = (piece_checksums, whole_checksum) {
+        if let Err(e) =
+            verify_pieces_and_whole(path, content_length, piece_expected, whole_expected).await
+        {
+            tracing::warn!("integrity check failed, deleting output: {e}");
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+        return Ok(());
+    }
     if let Some(expected) = piece_checksums {
         if let Err(e) = verify_piece_checksums(path, content_length, expected).await {
             tracing::warn!("piece checksum failed, deleting output: {e}");
@@ -1012,7 +1124,7 @@ fn is_https_uri(uri: &str) -> bool {
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
 }
 
-pub(super) fn headers_for_uri(
+pub(super) fn static_headers_for_uri(
     base_headers: &HeaderMap,
     uri: &str,
     primary: &str,
@@ -1044,6 +1156,16 @@ pub(super) fn headers_for_uri(
             }
         }
     }
+    headers
+}
+
+pub(super) fn headers_for_uri(
+    base_headers: &HeaderMap,
+    uri: &str,
+    primary: &str,
+    options: &Map<String, Value>,
+) -> HeaderMap {
+    let mut headers = static_headers_for_uri(base_headers, uri, primary, options);
     apply_netrc_auth(&mut headers, uri, options);
     headers
 }
@@ -1985,6 +2107,10 @@ async fn probe_range_support(
             .and_then(parse_content_range)
             .and_then(|cr| cr.total);
         if let Some(total) = total {
+            let final_url = Some(resp.url().to_string());
+            if resp.content_length().is_some_and(|n| n <= 1024) {
+                let _ = resp.bytes_limited(1024).await;
+            }
             return Ok(ProbeResult {
                 content_length: total,
                 etag,
@@ -1992,7 +2118,7 @@ async fn probe_range_support(
                 suggested_filename,
                 content_type,
                 range_supported: true,
-                final_url: Some(resp.url().to_string()),
+                final_url,
             });
         }
         return Ok(no_range);
@@ -2582,7 +2708,7 @@ async fn run_multi_chunk(
                 p.completed.store(c, Ordering::Relaxed);
                 total_resumed += c as u64;
                 if c == p.length {
-                    p.state.store(PIECE_DONE, Ordering::Release);
+                    queue.complete(pp.i as usize);
                 }
             }
         }
@@ -2606,14 +2732,17 @@ async fn run_multi_chunk(
         .map_err(|e| format!("Failed to pre-allocate file: {e}"))?;
         Arc::new(f)
     };
-    save_piece_meta(
-        part_path,
-        &queue,
-        content_length,
-        &meta_etag,
-        &meta_last_modified,
-        &meta_origin,
-    );
+    {
+        let meta = snapshot_piece_meta(
+            &queue,
+            content_length,
+            &meta_etag,
+            &meta_last_modified,
+            &meta_origin,
+        );
+        let part = part_path.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || write_piece_meta(&part, &meta)).await;
+    }
 
     let speed_cancel = cancel_token.clone();
     let speed_completed = completed.clone();
@@ -2640,14 +2769,9 @@ async fn run_multi_chunk(
     let save_cancel = cancel_token.clone();
     let save_stop = CancellationToken::new();
     let save_stop_rx = save_stop.clone();
+    let save_completed = completed.clone();
     let save_task = tokio::spawn(async move {
-        let progress = |q: &PieceQueue| -> u64 {
-            q.pieces
-                .iter()
-                .map(|p| u64::from(p.completed.load(Ordering::Relaxed)))
-                .sum()
-        };
-        let mut last_saved = progress(&save_queue);
+        let mut last_saved = save_completed.load(Ordering::Relaxed);
         let mut tick = tokio::time::interval(META_SAVE_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
@@ -2656,7 +2780,7 @@ async fn run_multi_chunk(
                 _ = save_cancel.cancelled() => break,
                 _ = save_stop_rx.cancelled() => break,
                 _ = tick.tick() => {
-                    let now = progress(&save_queue);
+                    let now = save_completed.load(Ordering::Relaxed);
                     if now == last_saved {
                         continue;
                     }
@@ -2795,7 +2919,8 @@ async fn run_multi_chunk(
             &meta_origin,
         );
         if sync_file(&file).await.is_ok() {
-            write_piece_meta(part_path, &meta);
+            let part = part_path.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || write_piece_meta(&part, &meta)).await;
         }
         return Err(format!(
             "Download stalled: speed below {} B/s for {}s",
@@ -2813,7 +2938,8 @@ async fn run_multi_chunk(
             &meta_origin,
         );
         if sync_file(&file).await.is_ok() {
-            write_piece_meta(part_path, &meta);
+            let part = part_path.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || write_piece_meta(&part, &meta)).await;
         }
 
         if errors.iter().all(|e| e.contains("cancelled")) {
@@ -3278,18 +3404,43 @@ async fn download_piece_stream(
     );
 
     let mut received: u64 = 0;
+    let mut last_activity = tokio::time::Instant::now();
+    let sleep = tokio::time::sleep_until(
+        last_activity + idle_timeout.unwrap_or(std::time::Duration::from_secs(3600)),
+    );
+    tokio::pin!(sleep);
+    let cancelled = cancel_token.cancelled();
+    tokio::pin!(cancelled);
     loop {
-        let next = match with_idle_timeout(idle_timeout, cancel_token, stream.next()).await {
-            Ok(next) => next,
-            Err(IdleError::Cancelled) => {
-                let _ = writer.finish().await;
-                return Err(PieceDownloadError::Cancelled);
-            }
-            Err(IdleError::TimedOut) => {
-                finish_piece_writer(writer).await?;
-                return Err(PieceDownloadError::Source(
-                    "Stream error: read timeout".to_string(),
-                ));
+        let next = loop {
+            if let Some(limit) = idle_timeout {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        let _ = writer.finish().await;
+                        return Err(PieceDownloadError::Cancelled);
+                    }
+                    item = stream.next() => break item,
+                    _ = &mut sleep => {
+                        let now = tokio::time::Instant::now();
+                        if now.saturating_duration_since(last_activity) >= limit {
+                            finish_piece_writer(writer).await?;
+                            return Err(PieceDownloadError::Source(
+                                "Stream error: read timeout".to_string(),
+                            ));
+                        }
+                        sleep.as_mut().reset(last_activity + limit);
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        let _ = writer.finish().await;
+                        return Err(PieceDownloadError::Cancelled);
+                    }
+                    item = stream.next() => break item,
+                }
             }
         };
         match next {
@@ -3313,6 +3464,9 @@ async fn download_piece_stream(
                 if received >= max_bytes {
                     finish_piece_writer(writer).await?;
                     return Ok(());
+                }
+                if idle_timeout.is_some() {
+                    last_activity = tokio::time::Instant::now();
                 }
             }
             Some(Err(e)) => {
@@ -3425,8 +3579,46 @@ async fn sync_file(file: &Arc<std::fs::File>) -> Result<(), String> {
         .map_err(|e| format!("Sync failed: {e}"))
 }
 
+const CHUNK_WRITE_BUF_BYTES: usize = 256 * 1024;
+const CHUNK_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+const CHUNK_CHANNEL_CAPACITY: usize = 32;
+
+struct ChunkQueue {
+    items: std::collections::VecDeque<Bytes>,
+    sender_closed: bool,
+    receiver_closed: bool,
+}
+
+struct ChunkChannel {
+    queue: parking_lot::Mutex<ChunkQueue>,
+    not_empty: parking_lot::Condvar,
+    permits: tokio::sync::Semaphore,
+}
+
+struct ChunkSender {
+    channel: Arc<ChunkChannel>,
+}
+
+impl Drop for ChunkSender {
+    fn drop(&mut self) {
+        let mut q = self.channel.queue.lock();
+        q.sender_closed = true;
+        drop(q);
+        self.channel.not_empty.notify_one();
+    }
+}
+
+struct ChunkReceiverGuard(Arc<ChunkChannel>);
+
+impl Drop for ChunkReceiverGuard {
+    fn drop(&mut self) {
+        self.0.queue.lock().receiver_closed = true;
+        self.0.permits.close();
+    }
+}
+
 struct ChunkWriter {
-    tx: tokio::sync::mpsc::Sender<Bytes>,
+    tx: ChunkSender,
     join: tokio::task::JoinHandle<Result<u64, String>>,
 }
 
@@ -3439,32 +3631,44 @@ impl ChunkWriter {
         worker_completed: Option<Arc<AtomicU64>>,
         piece_completed: Option<Arc<AtomicU32>>,
     ) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(16);
+        let channel = Arc::new(ChunkChannel {
+            queue: parking_lot::Mutex::new(ChunkQueue {
+                items: std::collections::VecDeque::with_capacity(CHUNK_CHANNEL_CAPACITY),
+                sender_closed: false,
+                receiver_closed: false,
+            }),
+            not_empty: parking_lot::Condvar::new(),
+            permits: tokio::sync::Semaphore::new(CHUNK_CHANNEL_CAPACITY),
+        });
+        let tx = ChunkSender {
+            channel: Arc::clone(&channel),
+        };
         let join = tokio::task::spawn_blocking(move || {
+            let _receiver_guard = ChunkReceiverGuard(Arc::clone(&channel));
             let mut offset = start_offset;
             let mut written: u64 = 0;
             let mut remaining = max_bytes;
-            while let Some(mut bytes) = rx.blocking_recv() {
-                if let Some(rem) = remaining {
-                    if rem == 0 {
-                        continue;
-                    }
-                    if (bytes.len() as u64) > rem {
-                        bytes.truncate(rem as usize);
-                    }
+            let mut buf: Vec<u8> = Vec::new();
+            let mut buf_since: Option<std::time::Instant> = None;
+            let mut batch: Vec<Bytes> = Vec::new();
+
+            let flush = |buf: &mut Vec<u8>,
+                         offset: &mut u64,
+                         written: &mut u64,
+                         buf_since: &mut Option<std::time::Instant>|
+             -> Result<(), String> {
+                if buf.is_empty() {
+                    *buf_since = None;
+                    return Ok(());
                 }
-                if bytes.is_empty() {
-                    continue;
-                }
-                if let Err(e) = pwrite_all(&file, offset, &bytes) {
+                if let Err(e) = pwrite_all(&file, *offset, buf) {
                     return Err(format!("Write failed: {e}"));
                 }
-                let n = bytes.len() as u64;
-                offset += n;
-                written += n;
-                if let Some(rem) = remaining.as_mut() {
-                    *rem -= n;
-                }
+                let n = buf.len() as u64;
+                *offset += n;
+                *written += n;
+                buf.clear();
+                *buf_since = None;
                 completed.fetch_add(n, Ordering::Relaxed);
                 if let Some(ref wc) = worker_completed {
                     wc.fetch_add(n, Ordering::Relaxed);
@@ -3472,14 +3676,123 @@ impl ChunkWriter {
                 if let Some(ref pc) = piece_completed {
                     pc.fetch_add(n as u32, Ordering::Relaxed);
                 }
+                Ok(())
+            };
+
+            let push_chunk = |mut bytes: Bytes,
+                              remaining: &mut Option<u64>,
+                              buf: &mut Vec<u8>,
+                              offset: &mut u64,
+                              written: &mut u64,
+                              buf_since: &mut Option<std::time::Instant>|
+             -> Result<(), String> {
+                if let Some(rem) = *remaining {
+                    if rem == 0 {
+                        return Ok(());
+                    }
+                    if (bytes.len() as u64) > rem {
+                        bytes.truncate(rem as usize);
+                    }
+                }
+                if bytes.is_empty() {
+                    return Ok(());
+                }
+                let n = bytes.len() as u64;
+                if let Some(rem) = remaining.as_mut() {
+                    *rem -= n;
+                }
+                if buf.is_empty() && bytes.len() >= CHUNK_WRITE_BUF_BYTES {
+                    if let Err(e) = pwrite_all(&file, *offset, &bytes) {
+                        return Err(format!("Write failed: {e}"));
+                    }
+                    *offset += n;
+                    *written += n;
+                    completed.fetch_add(n, Ordering::Relaxed);
+                    if let Some(ref wc) = worker_completed {
+                        wc.fetch_add(n, Ordering::Relaxed);
+                    }
+                    if let Some(ref pc) = piece_completed {
+                        pc.fetch_add(n as u32, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
+                if buf.is_empty() {
+                    *buf_since = Some(std::time::Instant::now());
+                }
+                if buf.capacity() == 0 {
+                    buf.reserve(CHUNK_WRITE_BUF_BYTES);
+                }
+                buf.extend_from_slice(&bytes);
+                if buf.len() >= CHUNK_WRITE_BUF_BYTES {
+                    flush(buf, offset, written, buf_since)?;
+                }
+                Ok(())
+            };
+
+            loop {
+                let (closed, timed_out) = {
+                    let mut q = channel.queue.lock();
+                    let mut timed_out = false;
+                    if let Some(since) = buf_since {
+                        let deadline = since + CHUNK_FLUSH_INTERVAL;
+                        while q.items.is_empty() && !q.sender_closed {
+                            if channel.not_empty.wait_until(&mut q, deadline).timed_out() {
+                                timed_out = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        while q.items.is_empty() && !q.sender_closed {
+                            channel.not_empty.wait(&mut q);
+                        }
+                    }
+                    batch.extend(q.items.drain(..));
+                    (q.sender_closed, timed_out)
+                };
+
+                let drained = batch.len();
+                if drained > 0 {
+                    for bytes in batch.drain(..) {
+                        push_chunk(
+                            bytes,
+                            &mut remaining,
+                            &mut buf,
+                            &mut offset,
+                            &mut written,
+                            &mut buf_since,
+                        )?;
+                    }
+                    channel.permits.add_permits(drained);
+                }
+
+                if closed {
+                    flush(&mut buf, &mut offset, &mut written, &mut buf_since)?;
+                    return Ok(written);
+                }
+
+                if timed_out
+                    || buf_since.is_some_and(|since| since.elapsed() >= CHUNK_FLUSH_INTERVAL)
+                {
+                    flush(&mut buf, &mut offset, &mut written, &mut buf_since)?;
+                }
             }
-            Ok(written)
         });
         Self { tx, join }
     }
 
     async fn send(&self, bytes: Bytes) -> bool {
-        self.tx.send(bytes).await.is_ok()
+        let Ok(permit) = self.tx.channel.permits.acquire().await else {
+            return false;
+        };
+        let mut q = self.tx.channel.queue.lock();
+        if q.receiver_closed {
+            return false;
+        }
+        q.items.push_back(bytes);
+        permit.forget();
+        drop(q);
+        self.tx.channel.not_empty.notify_one();
+        true
     }
 
     async fn finish(self) -> Result<u64, String> {
@@ -3790,11 +4103,39 @@ async fn run_single_download(
         None,
     );
 
+    let mut last_activity = tokio::time::Instant::now();
+    let sleep = tokio::time::sleep_until(
+        last_activity + idle_timeout.unwrap_or(std::time::Duration::from_secs(3600)),
+    );
+    tokio::pin!(sleep);
+    let cancelled = cancel_token.cancelled();
+    tokio::pin!(cancelled);
     let result: Result<(), String> = loop {
-        let next = match with_idle_timeout(idle_timeout, &cancel_token, stream.next()).await {
-            Ok(next) => next,
-            Err(IdleError::Cancelled) => break Err("Download cancelled".to_string()),
-            Err(IdleError::TimedOut) => break Err("Download failed: read timeout".to_string()),
+        let next = loop {
+            if let Some(limit) = idle_timeout {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => break Err("Download cancelled".to_string()),
+                    item = stream.next() => break Ok(item),
+                    _ = &mut sleep => {
+                        let now = tokio::time::Instant::now();
+                        if now.saturating_duration_since(last_activity) >= limit {
+                            break Err("Download failed: read timeout".to_string());
+                        }
+                        sleep.as_mut().reset(last_activity + limit);
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => break Err("Download cancelled".to_string()),
+                    item = stream.next() => break Ok(item),
+                }
+            }
+        };
+        let next = match next {
+            Ok(item) => item,
+            Err(err) => break Err(err),
         };
         match next {
             Some(Ok(bytes)) => {
@@ -3802,6 +4143,9 @@ async fn run_single_download(
                 throttle.acquire(len).await;
                 if !writer.send(bytes).await {
                     break Err("Writer task closed unexpectedly".to_string());
+                }
+                if idle_timeout.is_some() {
+                    last_activity = tokio::time::Instant::now();
                 }
             }
             Some(Err(e)) => {
@@ -4808,6 +5152,53 @@ mod tests {
         assert_eq!(piece_completed.load(Ordering::Relaxed), 0);
     }
 
+    #[tokio::test]
+    async fn chunk_writer_flushes_partial_buffer_after_flush_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.bin");
+        let file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .read(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap(),
+        );
+        let completed = Arc::new(AtomicU64::new(0));
+        let worker_completed = Arc::new(AtomicU64::new(0));
+        let piece_completed = Arc::new(AtomicU32::new(0));
+        let writer = ChunkWriter::spawn(
+            file,
+            0,
+            None,
+            Arc::clone(&completed),
+            Some(Arc::clone(&worker_completed)),
+            Some(Arc::clone(&piece_completed)),
+        );
+
+        assert!(writer.send(Bytes::from_static(b"small-chunk")).await);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while completed.load(Ordering::Relaxed) < 11
+            || worker_completed.load(Ordering::Relaxed) < 11
+            || piece_completed.load(Ordering::Relaxed) < 11
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "ChunkWriter did not flush partial buffer within deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(completed.load(Ordering::Relaxed), 11);
+        assert_eq!(worker_completed.load(Ordering::Relaxed), 11);
+        assert_eq!(piece_completed.load(Ordering::Relaxed), 11);
+        assert_eq!(std::fs::read(&path).unwrap(), b"small-chunk");
+
+        assert_eq!(writer.finish().await.unwrap(), 11);
+    }
+
     #[test]
     fn relocate_partial_moves_part_and_chunks_sidecar() {
         let dir = tempfile::tempdir().unwrap();
@@ -4972,7 +5363,7 @@ mod tests {
         q.pieces[0]
             .completed
             .store(PIECE_SIZE as u32, Ordering::Relaxed);
-        q.pieces[0].state.store(PIECE_DONE, Ordering::Release);
+        q.complete(0);
         q.pieces[1]
             .completed
             .store(PIECE_SIZE as u32 / 2, Ordering::Relaxed);

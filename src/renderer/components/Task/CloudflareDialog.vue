@@ -315,16 +315,20 @@ export default {
 		},
 	},
 	watch: {
-		visible(value: boolean) {
-			if (value) {
-				this.refreshBrowsers();
-				this.skipForDomain = false;
-				this.imported = null;
-				this.userAgentDraft =
-					(usePreferenceStore().config.userAgent as string | undefined) || "";
-			} else {
-				this.selectedBrowser = "";
-			}
+		visible: {
+			immediate: true,
+			flush: "post",
+			handler(value: boolean) {
+				if (value) {
+					this.refreshBrowsers();
+					this.skipForDomain = false;
+					this.imported = null;
+					this.userAgentDraft =
+						(usePreferenceStore().config.userAgent as string | undefined) || "";
+				} else {
+					this.selectedBrowser = "";
+				}
+			},
 		},
 	},
 	methods: {

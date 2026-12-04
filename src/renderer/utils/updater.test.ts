@@ -179,8 +179,11 @@ async function waitForCheckCall(): Promise<void> {
 before(async () => {
 	server = await createServer({
 		root,
+		configFile: false,
 		appType: "custom",
 		logLevel: "silent",
+		server: { middlewareMode: true, watch: null },
+		optimizeDeps: { noDiscovery: true },
 		plugins: [createMockPlugin()],
 		resolve: {
 			alias: [

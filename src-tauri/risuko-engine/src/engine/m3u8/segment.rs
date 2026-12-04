@@ -65,27 +65,66 @@ impl ProgressState {
     }
 }
 
-struct AttemptError {
-    message: String,
-    retryable: bool,
+#[derive(Debug)]
+enum AttemptError {
+    Retryable(String),
+    Fatal(String),
+    Cancelled,
 }
 
 impl AttemptError {
     fn fatal(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            retryable: false,
-        }
+        Self::Fatal(message.into())
     }
 }
 
 impl From<String> for AttemptError {
     fn from(message: String) -> Self {
-        Self {
-            message,
-            retryable: true,
-        }
+        Self::Retryable(message)
     }
+}
+
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+fn unique_temp_path(output_path: &Path) -> PathBuf {
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let mut name = output_path
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    output_path.with_file_name(name)
+}
+
+fn write_decrypted_segment(
+    out_path: &Path,
+    plaintext: &[u8],
+    cancel_token: &CancellationToken,
+) -> Result<(), AttemptError> {
+    if cancel_token.is_cancelled() {
+        return Err(AttemptError::Cancelled);
+    }
+    let tmp_path = unique_temp_path(out_path);
+    if let Err(e) = std::fs::write(&tmp_path, plaintext) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write segment: {e}").into());
+    }
+    if cancel_token.is_cancelled() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AttemptError::Cancelled);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to finalize segment: {e}").into());
+    }
+    Ok(())
 }
 
 type KeyCell = Arc<tokio::sync::OnceCell<[u8; 16]>>;
@@ -217,23 +256,27 @@ pub(super) async fn download_segments(
         total_segments,
     });
 
+    let run_cancel = cancel_token.child_token();
+    let _cancel_guard = CancelOnDrop(run_cancel.clone());
     let mut queue = pending.into_iter();
     let mut running: JoinSet<Result<(), String>> = JoinSet::new();
 
     loop {
+        if run_cancel.is_cancelled() {
+            cancel_and_drain(&run_cancel, &mut running).await;
+            return Err("cancelled".to_string());
+        }
         while running.len() < max_concurrent.max(1) {
             let Some(index) = queue.next() else { break };
             let ctx = ctx.clone();
             let segment = segments[index].clone();
             let seg_path = segment_paths[index].clone();
             let seq = media_sequence + index as u64;
-            let cancel_token = cancel_token.clone();
+            let worker_cancel = run_cancel.clone();
             running.spawn(async move {
                 ctx.connections.fetch_add(1, Ordering::Relaxed);
-                let result = tokio::select! {
-                    result = download_single_segment(&ctx, &segment, seq, &seg_path) => result,
-                    _ = cancel_token.cancelled() => Err("cancelled".to_string()),
-                };
+                let result =
+                    download_single_segment(&ctx, &segment, seq, &seg_path, &worker_cancel).await;
                 ctx.connections.fetch_sub(1, Ordering::Relaxed);
                 let bytes = result?;
                 let estimate = ctx.stats.record(bytes, ctx.total_segments);
@@ -254,8 +297,8 @@ pub(super) async fn download_segments(
 
         let joined = tokio::select! {
             joined = running.join_next() => joined,
-            _ = cancel_token.cancelled() => {
-                abort_all(&mut running).await;
+            _ = run_cancel.cancelled() => {
+                cancel_and_drain(&run_cancel, &mut running).await;
                 return Err("cancelled".to_string());
             }
         };
@@ -264,17 +307,17 @@ pub(super) async fn download_segments(
             None => break,
             Some(Ok(Ok(()))) => {}
             Some(Ok(Err(e))) => {
-                if e.contains("cancelled") {
-                    abort_all(&mut running).await;
+                if e == "cancelled" {
+                    cancel_and_drain(&run_cancel, &mut running).await;
                     return Err("cancelled".to_string());
                 }
                 cancel_token.cancel();
-                abort_all(&mut running).await;
+                cancel_and_drain(&run_cancel, &mut running).await;
                 return Err(e);
             }
             Some(Err(e)) => {
                 cancel_token.cancel();
-                abort_all(&mut running).await;
+                cancel_and_drain(&run_cancel, &mut running).await;
                 return Err(format!("Segment task panicked: {e}"));
             }
         }
@@ -283,8 +326,11 @@ pub(super) async fn download_segments(
     Ok((segment_paths, ctx.progress.clone()))
 }
 
-async fn abort_all(running: &mut JoinSet<Result<(), String>>) {
-    running.abort_all();
+async fn cancel_and_drain(
+    cancel_token: &CancellationToken,
+    running: &mut JoinSet<Result<(), String>>,
+) {
+    cancel_token.cancel();
     while running.join_next().await.is_some() {}
 }
 
@@ -293,32 +339,52 @@ async fn download_single_segment(
     segment: &Segment,
     sequence_number: u64,
     output_path: &Path,
+    cancel_token: &CancellationToken,
 ) -> Result<u64, String> {
     let mut retries = 0;
 
     loop {
+        if cancel_token.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
         let mut added: u64 = 0;
-        match attempt_segment_download(ctx, segment, sequence_number, output_path, &mut added).await
+        match attempt_segment_download(
+            ctx,
+            segment,
+            sequence_number,
+            output_path,
+            &mut added,
+            cancel_token,
+        )
+        .await
         {
             Ok(bytes) => {
                 crate::engine::util::atomic_saturating_sub(&ctx.completed, added);
                 ctx.completed.fetch_add(bytes, Ordering::Relaxed);
                 return Ok(bytes);
             }
-            Err(e) => {
+            Err(AttemptError::Cancelled) => {
                 crate::engine::util::atomic_saturating_sub(&ctx.completed, added);
-                if !e.retryable {
-                    return Err(format!("Segment {} failed: {}", segment.url, e.message));
-                }
+                return Err("cancelled".to_string());
+            }
+            Err(AttemptError::Fatal(message)) => {
+                crate::engine::util::atomic_saturating_sub(&ctx.completed, added);
+                return Err(format!("Segment {} failed: {message}", segment.url));
+            }
+            Err(AttemptError::Retryable(message)) => {
+                crate::engine::util::atomic_saturating_sub(&ctx.completed, added);
                 retries += 1;
                 if retries >= SEGMENT_MAX_RETRIES {
                     return Err(format!(
-                        "Segment {} failed after {SEGMENT_MAX_RETRIES} retries: {}",
-                        segment.url, e.message
+                        "Segment {} failed after {SEGMENT_MAX_RETRIES} retries: {message}",
+                        segment.url
                     ));
                 }
                 let delay = std::time::Duration::from_millis(500 * 2u64.pow(retries - 1));
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = cancel_token.cancelled() => return Err("cancelled".to_string()),
+                }
             }
         }
     }
@@ -345,7 +411,12 @@ async fn attempt_segment_download(
     sequence_number: u64,
     output_path: &Path,
     added: &mut u64,
+    cancel_token: &CancellationToken,
 ) -> Result<u64, AttemptError> {
+    if cancel_token.is_cancelled() {
+        return Err(AttemptError::Cancelled);
+    }
+
     let client = &ctx.client;
     let mut request = client
         .get(&segment.url)
@@ -360,10 +431,13 @@ async fn attempt_segment_download(
         }
     }
 
-    let resp = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, request.send())
-        .await
-        .map_err(|_| "Segment request timed out".to_string())?
-        .map_err(|e| format!("Segment request failed: {e}"))?;
+    let resp = tokio::select! {
+        res = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, request.send()) => {
+            res.map_err(|_| "Segment request timed out".to_string())?
+                .map_err(|e| format!("Segment request failed: {e}"))?
+        }
+        _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
+    };
 
     if !resp.status().is_success() {
         return Err(format!("Segment HTTP {}", resp.status()).into());
@@ -393,9 +467,19 @@ async fn attempt_segment_download(
     }
     let capacity = expected.min(64 << 20) as usize;
     let mut stream = resp.bytes_stream();
-    let mut file = tokio::fs::File::create(output_path)
-        .await
-        .map_err(|e| format!("Failed to create segment file: {e}"))?;
+    let mut file = if encryption.is_none() {
+        if cancel_token.is_cancelled() {
+            return Err(AttemptError::Cancelled);
+        }
+        Some(tokio::io::BufWriter::with_capacity(
+            256 * 1024,
+            tokio::fs::File::create(output_path)
+                .await
+                .map_err(|e| format!("Failed to create segment file: {e}"))?,
+        ))
+    } else {
+        None
+    };
     let mut ciphertext: Vec<u8> = if encryption.is_some() {
         Vec::with_capacity(capacity)
     } else {
@@ -404,10 +488,13 @@ async fn attempt_segment_download(
     let mut bytes_written: u64 = 0;
 
     loop {
-        let Some(chunk) = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, stream.next())
-            .await
-            .map_err(|_| "Segment body stalled".to_string())?
-        else {
+        let next_chunk = tokio::select! {
+            res = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, stream.next()) => {
+                res.map_err(|_| "Segment body stalled".to_string())?
+            }
+            _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
+        };
+        let Some(chunk) = next_chunk else {
             break;
         };
         let chunk = chunk.map_err(|e| format!("Failed to read segment body: {e}"))?;
@@ -420,15 +507,19 @@ async fn attempt_segment_download(
             *left -= keep as u64;
         }
         let len = chunk.len();
-        ctx.throttle.acquire(len).await;
+        tokio::select! {
+            _ = ctx.throttle.acquire(len) => {}
+            _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
+        }
 
         if encryption.is_some() {
             if ciphertext.len() + len > MAX_ENCRYPTED_SEGMENT_BYTES {
                 return Err(encrypted_segment_too_large());
             }
             ciphertext.extend_from_slice(chunk);
-        } else {
-            file.write_all(chunk)
+        } else if let Some(ref mut writer) = file {
+            writer
+                .write_all(chunk)
                 .await
                 .map_err(|e| format!("Failed to write segment: {e}"))?;
             bytes_written += len as u64;
@@ -441,16 +532,21 @@ async fn attempt_segment_download(
     }
 
     if let Some(enc) = encryption {
+        if cancel_token.is_cancelled() {
+            return Err(AttemptError::Cancelled);
+        }
         let cell = ctx.key_cache.lock().await.cell(&enc.key_uri);
-        let key = key_from_cell(&cell, async {
-            tokio::time::timeout(
-                KEY_FETCH_TIMEOUT,
-                fetch_decryption_key(&enc.key_uri, client, &ctx.headers),
-            )
-            .await
-            .map_err(|_| "Decryption key fetch timed out".to_string())?
-        })
-        .await?;
+        let key = tokio::select! {
+            res = key_from_cell(&cell, async {
+                tokio::time::timeout(
+                    KEY_FETCH_TIMEOUT,
+                    fetch_decryption_key(&enc.key_uri, client, &ctx.headers),
+                )
+                .await
+                .map_err(|_| "Decryption key fetch timed out".to_string())?
+            }) => res?,
+            _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
+        };
         let iv = match &enc.iv {
             Some(iv_bytes) => {
                 let mut iv = [0u8; 16];
@@ -460,16 +556,26 @@ async fn attempt_segment_download(
             }
             None => iv_from_sequence(sequence_number),
         };
-        let plaintext = decrypt_segment(ciphertext, &key, &iv)?;
-        bytes_written = plaintext.len() as u64;
-        file.write_all(&plaintext)
-            .await
-            .map_err(|e| format!("Failed to write segment: {e}"))?;
-    }
-
-    file.flush()
+        let out_path = output_path.to_path_buf();
+        let decrypt_cancel = cancel_token.clone();
+        // Join the blocking decrypt/write task to completion so cancellation
+        // cannot leave a detached write racing with a resumed attempt.
+        bytes_written = tokio::task::spawn_blocking(move || -> Result<u64, AttemptError> {
+            if decrypt_cancel.is_cancelled() {
+                return Err(AttemptError::Cancelled);
+            }
+            let plaintext = decrypt_segment(ciphertext, &key, &iv)?;
+            write_decrypted_segment(&out_path, &plaintext, &decrypt_cancel)?;
+            Ok(plaintext.len() as u64)
+        })
         .await
-        .map_err(|e| format!("Failed to flush segment: {e}"))?;
+        .map_err(|e| format!("Segment decrypt task failed: {e}"))??;
+    } else if let Some(mut writer) = file {
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("Failed to flush segment: {e}"))?;
+    }
 
     Ok(bytes_written)
 }
@@ -716,5 +822,70 @@ mod tests {
         let counter = AtomicU64::new(5);
         crate::engine::util::atomic_saturating_sub(&counter, 9);
         assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn write_decrypted_segment_skips_output_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir.path().join("seg_000000.ts");
+        std::fs::write(&seg_path, b"new-attempt-data").unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let result = write_decrypted_segment(&seg_path, b"stale-data", &cancel);
+        assert!(matches!(result, Err(AttemptError::Cancelled)));
+        assert_eq!(std::fs::read(&seg_path).unwrap(), b"new-attempt-data");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn write_decrypted_segment_replaces_atomically_when_not_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir.path().join("seg_000000.ts");
+        std::fs::write(&seg_path, b"old-data").unwrap();
+        let cancel = CancellationToken::new();
+
+        write_decrypted_segment(&seg_path, b"fresh-data", &cancel).unwrap();
+        assert_eq!(std::fs::read(&seg_path).unwrap(), b"fresh-data");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_and_drain_joins_in_flight_blocking_job_before_returning() {
+        use std::sync::atomic::AtomicBool;
+
+        let cancel = CancellationToken::new();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut running: JoinSet<Result<(), String>> = JoinSet::new();
+
+        let worker_cancel = cancel.clone();
+        let worker_started = started.clone();
+        let worker_finished = finished.clone();
+        running.spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                worker_started.notify_one();
+                while !worker_cancel.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                worker_finished.store(true, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+            Err("cancelled".to_string())
+        });
+
+        started.notified().await;
+        cancel_and_drain(&cancel, &mut running).await;
+        assert!(finished.load(Ordering::SeqCst));
     }
 }

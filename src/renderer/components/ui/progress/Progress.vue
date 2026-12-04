@@ -28,7 +28,7 @@ const delegatedProps = reactiveOmit(props, "class");
   >
     <ProgressIndicator
       data-slot="progress-indicator"
-      class="bg-primary h-full w-full flex-1 -translate-x-(--progress-rest) transition-all rtl:translate-x-(--progress-rest)"
+      class="bg-primary h-full w-full flex-1 -translate-x-(--progress-rest) transition-transform rtl:translate-x-(--progress-rest)"
       :style="{ '--progress-rest': `${100 - (props.modelValue ?? 0)}%` }"
     />
   </ProgressRoot>

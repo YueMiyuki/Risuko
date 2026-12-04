@@ -224,10 +224,15 @@ export default {
 			previewLoadingFolders: [] as string[],
 			previewTotalCount: 0,
 			previewExcludedRanges: [] as PreviewIndexRange[],
-			previewSelectRangesCache: {} as Record<string, PreviewIndexRange[]>,
 			parseVersion: 0,
 			resolvingTorrent: false,
 		};
+	},
+	created() {
+		this.selectRangesCache = new Map<string, PreviewIndexRange[]>();
+	},
+	beforeUnmount() {
+		this.selectRangesCache?.clear();
 	},
 	computed: {
 		torrents() {
@@ -345,7 +350,7 @@ export default {
 				this.resetPreviewState();
 				this.previewTotalCount = Number(resolved.fileCount || 0);
 				this.previewExcludedRanges = [];
-				this.previewSelectRangesCache = {};
+				this.selectRangesCache?.clear();
 				this.files = this.previewDisabled
 					? []
 					: listTorrentFiles(resolved.files || []);
@@ -665,9 +670,21 @@ export default {
 			if (normalized <= 0) {
 				return false;
 			}
-			return this.previewExcludedRanges.some(
-				(range) => normalized >= range.start && normalized <= range.end,
-			);
+			const ranges = this.previewExcludedRanges;
+			let low = 0;
+			let high = ranges.length - 1;
+			while (low <= high) {
+				const mid = (low + high) >> 1;
+				const range = ranges[mid];
+				if (normalized < range.start) {
+					high = mid - 1;
+				} else if (normalized > range.end) {
+					low = mid + 1;
+				} else {
+					return true;
+				}
+			}
+			return false;
 		},
 		getPreviewRowSelectableRanges(row: PreviewTreeRow): PreviewIndexRange[] {
 			if (!row) {
@@ -679,15 +696,16 @@ export default {
 			}
 			if (row.type === "folder") {
 				const cacheKey = `${row.path}::${row.selectRanges}`;
-				const cached = this.previewSelectRangesCache[cacheKey];
+				if (!this.selectRangesCache) {
+					this.selectRangesCache = new Map<string, PreviewIndexRange[]>();
+				}
+				const cache: Map<string, PreviewIndexRange[]> = this.selectRangesCache;
+				const cached = cache.get(cacheKey);
 				if (cached) {
 					return cached;
 				}
 				const parsed = this.parsePreviewSelectRanges(row.selectRanges);
-				this.previewSelectRangesCache = {
-					...this.previewSelectRangesCache,
-					[cacheKey]: parsed,
-				};
+				cache.set(cacheKey, parsed);
 				return parsed;
 			}
 			return [];
@@ -1071,7 +1089,7 @@ export default {
 					this.updatePreviewFolderPageState("", resolved);
 				}
 				this.previewExcludedRanges = [];
-				this.previewSelectRangesCache = {};
+				this.selectRangesCache?.clear();
 				this.files = [];
 				this.emitPreviewSelectionChange();
 			} catch (err: unknown) {
@@ -1096,7 +1114,7 @@ export default {
 			this.resetPreviewState();
 			this.previewTotalCount = 0;
 			this.previewExcludedRanges = [];
-			this.previewSelectRangesCache = {};
+			this.selectRangesCache?.clear();
 			this.parseVersion += 1;
 			if (emitChange) {
 				this.$emit("change", "", NONE_SELECTED_FILES);

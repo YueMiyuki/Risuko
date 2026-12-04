@@ -139,6 +139,9 @@ export default {
 		totalPages() {
 			return useTaskStore().totalPages;
 		},
+		selectedSet(): Set<string> {
+			return new Set(this.selectedList);
+		},
 		virtualItemSize() {
 			if (usePreferenceStore().taskListStyle === "card") {
 				return is.android() ? 136 : 90;
@@ -146,7 +149,7 @@ export default {
 			return is.android() ? 98 : 74;
 		},
 		useVirtualList() {
-			if (this.taskList.length < VIRTUAL_LIST_THRESHOLD) {
+			if (this.paginatedTaskList.length < VIRTUAL_LIST_THRESHOLD) {
 				return false;
 			}
 			return !this.paginatedTaskList.some((task) => {
@@ -279,7 +282,7 @@ export default {
 		},
 		isItemSelected(item): boolean {
 			const key = item._displayKey;
-			return this.selectedList.includes(key);
+			return this.selectedSet.has(key);
 		},
 		onHandleDown({ task, event }) {
 			if (!this.canDrag) {

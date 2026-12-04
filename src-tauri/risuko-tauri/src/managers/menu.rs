@@ -44,6 +44,12 @@ pub fn setup_menu(app: &App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
+pub fn setup_menu_hidden(app: &App) {
+    set_menu_hidden(true);
+    setup_menu_event_handler(app);
+}
+
 #[cfg(target_os = "android")]
 pub fn setup_menu(_app: &App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())

@@ -24,7 +24,10 @@ use crate::engine::speed_limiter::{SpeedEma, SpeedLimiter};
 use crate::engine::ssh_known_hosts::TofuHandler;
 
 const BUF_SIZE: usize = 64 * 1024;
+const MAX_READ_LEN: usize = 256 * 1024;
+const WRITE_BUF_SIZE: usize = 512 * 1024;
 const SFTP_READ_AHEAD: usize = 64;
+const SFTP_CANCEL_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
 struct SftpReadChunk {
     offset: u64,
@@ -122,6 +125,132 @@ where
     }
 }
 
+async fn run_sftp_read_loop<F, Fut, W>(
+    mut read_range: F,
+    local_file: &mut tokio::io::BufWriter<W>,
+    file_size: u64,
+    resume_offset: u64,
+    max_read_len: usize,
+    completed: &AtomicU64,
+    speed: &AtomicU64,
+    cancel_token: &CancellationToken,
+    throttle: &Throttle,
+    read_timeout: Option<std::time::Duration>,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, usize) -> Fut,
+    Fut: std::future::Future<Output = Result<SftpReadChunk, String>>,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut bytes_downloaded = resume_offset;
+    let mut last_speed_time = Instant::now();
+    let mut interval_bytes: u64 = 0;
+    let mut ema = SpeedEma::new();
+    let mut next_read_offset = resume_offset;
+    let mut saw_eof = false;
+    let mut reads = FuturesUnordered::new();
+    let mut ordered = OrderedChunkBuffer::new(resume_offset);
+
+    while reads.len() < SFTP_READ_AHEAD {
+        let Some(len) = next_sftp_read_len(file_size, next_read_offset, max_read_len) else {
+            break;
+        };
+        reads.push(read_range(next_read_offset, len));
+        next_read_offset += len as u64;
+    }
+
+    let mut transfer_result: Result<(), String> = Ok(());
+
+    'transfer: while !reads.is_empty() {
+        if cancel_token.is_cancelled() {
+            transfer_result = Err("Download cancelled".to_string());
+            break;
+        }
+
+        let chunk = match tokio::select! {
+            result = next_read(&mut reads, read_timeout) => match result {
+                Ok(chunk) => chunk,
+                Err(e) => {
+                    transfer_result = Err(e);
+                    break;
+                }
+            },
+            _ = cancel_token.cancelled() => {
+                transfer_result = Err("Download cancelled".to_string());
+                break;
+            }
+        } {
+            Some(Ok(chunk)) => chunk,
+            Some(Err(e)) => {
+                transfer_result = Err(e);
+                break;
+            }
+            None => break,
+        };
+
+        if chunk.data.is_empty() {
+            saw_eof = true;
+        } else {
+            if let Some((gap_offset, gap_len)) = short_read_gap(&chunk, file_size) {
+                reads.push(read_range(gap_offset, gap_len));
+            }
+            ordered.push(chunk);
+
+            while let Some(data) = ordered.pop_ready() {
+                let n = data.len();
+                tokio::select! {
+                    _ = throttle.acquire(n) => {}
+                    _ = cancel_token.cancelled() => {
+                        transfer_result = Err("Download cancelled".to_string());
+                        break 'transfer;
+                    }
+                }
+
+                if let Err(e) = local_file.write_all(&data).await {
+                    drop(reads);
+                    return Err(format!("Failed to write: {e}"));
+                }
+
+                bytes_downloaded += n as u64;
+                completed.store(bytes_downloaded, Ordering::Relaxed);
+                interval_bytes += n as u64;
+
+                let elapsed = last_speed_time.elapsed();
+                if elapsed.as_millis() >= 500 {
+                    speed.store(
+                        ema.update(interval_bytes, elapsed.as_secs_f64()),
+                        Ordering::Relaxed,
+                    );
+                    interval_bytes = 0;
+                    last_speed_time = Instant::now();
+                }
+            }
+        }
+
+        while !saw_eof && reads.len() < SFTP_READ_AHEAD {
+            let Some(len) = next_sftp_read_len(file_size, next_read_offset, max_read_len) else {
+                break;
+            };
+            reads.push(read_range(next_read_offset, len));
+            next_read_offset += len as u64;
+        }
+    }
+
+    drop(reads);
+
+    let flush_result = local_file
+        .flush()
+        .await
+        .map_err(|e| format!("Failed to flush: {e}"));
+
+    match (transfer_result, flush_result) {
+        (Ok(()), Ok(())) => Ok(bytes_downloaded),
+        (Ok(()), Err(flush_err)) => Err(flush_err),
+        (Err(_), Err(flush_err)) => Err(flush_err),
+        (Err(err), Ok(())) => Err(err),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_sftp_download(
     parsed: &FtpUri,
@@ -196,6 +325,9 @@ pub async fn run_sftp_download(
     retry_transient(options, &cancel_token, || sftp_attempt(&job)).await?;
 
     crate::engine::http::verify_checksum_option(&output.part_path, options).await?;
+    if cancel_token.is_cancelled() {
+        return Err("Download cancelled".to_string());
+    }
 
     let final_path = super::ftp_download::finalize_download(
         &output.part_path,
@@ -304,7 +436,7 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         match sftp.limits().await {
             Ok(limits) => {
                 if limits.max_read_len > 0 {
-                    max_read_len = max_read_len.min(limits.max_read_len as usize);
+                    max_read_len = (limits.max_read_len as usize).min(MAX_READ_LEN);
                 }
                 sftp.set_limits(limits.into());
             }
@@ -364,7 +496,7 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         .map_err(|e| format!("SFTP open failed: {e}"))?
         .handle;
 
-    let mut local_file = if resume_offset > 0 {
+    let raw_file = if resume_offset > 0 {
         tokio::fs::OpenOptions::new()
             .write(true)
             .append(true)
@@ -376,118 +508,48 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
             .await
             .map_err(|e| format!("Failed to create part file: {e}"))?
     };
+    let mut local_file = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, raw_file);
     if resume_offset == 0 {
-        resume_meta::save(part_path, &current);
+        let meta_path = part_path.to_path_buf();
+        let meta = current.clone();
+        let _ = tokio::task::spawn_blocking(move || resume_meta::save(&meta_path, &meta)).await;
     }
 
-    let mut bytes_downloaded = resume_offset;
-    let mut last_speed_time = Instant::now();
-    let mut interval_bytes: u64 = 0;
-    let mut ema = SpeedEma::new();
-    let mut next_read_offset = resume_offset;
-    let mut saw_eof = false;
-    let mut reads = FuturesUnordered::new();
-    let mut ordered = OrderedChunkBuffer::new(resume_offset);
+    let transfer_result = run_sftp_read_loop(
+        |offset, len| read_sftp_range(sftp.clone(), handle.clone(), offset, len),
+        &mut local_file,
+        file_size,
+        resume_offset,
+        max_read_len,
+        completed.as_ref(),
+        speed.as_ref(),
+        cancel_token,
+        throttle,
+        read_timeout,
+    )
+    .await;
+    drop(local_file);
 
-    while reads.len() < SFTP_READ_AHEAD {
-        let Some(len) = next_sftp_read_len(file_size, next_read_offset, max_read_len) else {
-            break;
-        };
-        reads.push(read_sftp_range(
-            sftp.clone(),
-            handle.clone(),
-            next_read_offset,
-            len,
-        ));
-        next_read_offset += len as u64;
-    }
-
-    while !reads.is_empty() {
-        if cancel_token.is_cancelled() {
-            let _ = sftp.close(handle.clone()).await;
-            return Err("Download cancelled".to_string());
+    let bytes_downloaded = match transfer_result {
+        Ok(bytes) => {
+            sftp.close(handle)
+                .await
+                .map_err(|e| format!("SFTP close failed: {e}"))?;
+            bytes
         }
-
-        let chunk = match tokio::select! {
-            result = next_read(&mut reads, read_timeout) => result?,
-            _ = cancel_token.cancelled() => {
-                let _ = sftp.close(handle.clone()).await;
-                return Err("Download cancelled".to_string());
+        Err(err) => {
+            if err == "Download cancelled" {
+                let _ = tokio::time::timeout(SFTP_CANCEL_CLOSE_TIMEOUT, sftp.close(handle)).await;
             }
-        } {
-            Some(chunk) => chunk,
-            None => break,
-        };
-        let chunk = chunk?;
-
-        if chunk.data.is_empty() {
-            saw_eof = true;
-        } else {
-            if let Some((gap_offset, gap_len)) = short_read_gap(&chunk, file_size) {
-                reads.push(read_sftp_range(
-                    sftp.clone(),
-                    handle.clone(),
-                    gap_offset,
-                    gap_len,
-                ));
-            }
-            ordered.push(chunk);
-
-            while let Some(data) = ordered.pop_ready() {
-                let n = data.len();
-                throttle.acquire(n).await;
-
-                local_file
-                    .write_all(&data)
-                    .await
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-
-                bytes_downloaded += n as u64;
-                completed.store(bytes_downloaded, Ordering::Relaxed);
-                interval_bytes += n as u64;
-
-                let elapsed = last_speed_time.elapsed();
-                if elapsed.as_millis() >= 500 {
-                    speed.store(
-                        ema.update(interval_bytes, elapsed.as_secs_f64()),
-                        Ordering::Relaxed,
-                    );
-                    interval_bytes = 0;
-                    last_speed_time = Instant::now();
-                }
-            }
+            return Err(err);
         }
-
-        while !saw_eof && reads.len() < SFTP_READ_AHEAD {
-            let Some(len) = next_sftp_read_len(file_size, next_read_offset, max_read_len) else {
-                break;
-            };
-            reads.push(read_sftp_range(
-                sftp.clone(),
-                handle.clone(),
-                next_read_offset,
-                len,
-            ));
-            next_read_offset += len as u64;
-        }
-    }
-
-    sftp.close(handle)
-        .await
-        .map_err(|e| format!("SFTP close failed: {e}"))?;
+    };
 
     if file_size > 0 && bytes_downloaded != file_size {
-        let _ = local_file.flush().await;
         return Err(format!(
             "SFTP incomplete transfer: got {bytes_downloaded} of {file_size} bytes"
         ));
     }
-
-    local_file
-        .flush()
-        .await
-        .map_err(|e| format!("Failed to flush: {e}"))?;
-    drop(local_file);
 
     if file_size == 0 {
         total.store(bytes_downloaded, Ordering::Relaxed);
@@ -522,8 +584,13 @@ async fn load_private_key(
             .map_err(|e| format!("Failed to read SSH key file '{}': {e}", path.display()))?
     };
 
-    russh::keys::decode_secret_key(&pem_content, passphrase)
-        .map_err(|e| format!("Failed to decode SSH key: {e}"))
+    let pass = passphrase.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        russh::keys::decode_secret_key(&pem_content, pass.as_deref())
+            .map_err(|e| format!("Failed to decode SSH key: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Failed to decode SSH key: {e}"))?
 }
 
 #[cfg(test)]
@@ -568,5 +635,260 @@ mod tests {
         assert_eq!(next_sftp_read_len(0, u64::MAX, BUF_SIZE), Some(BUF_SIZE));
         assert_eq!(next_sftp_read_len(1 << 20, 0, 32 * 1024), Some(32 * 1024));
         assert_eq!(next_sftp_read_len(0, 0, 32 * 1024), Some(32 * 1024));
+    }
+
+    struct FailingFlushWriter;
+
+    impl tokio::io::AsyncWrite for FailingFlushWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("disk full")))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("disk full")))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_read_loop_flushes_buffered_bytes_on_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("file.bin.part");
+        let raw_file = tokio::fs::File::create(&part_path).await.unwrap();
+        let mut local_file = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, raw_file);
+        let completed = Arc::new(AtomicU64::new(0));
+        let speed = AtomicU64::new(0);
+        let cancel = CancellationToken::new();
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+
+        let result = run_sftp_read_loop(
+            |offset, len| {
+                let completed = Arc::clone(&completed);
+                async move {
+                    if offset == 0 {
+                        Ok(chunk(0, len, b"buffered-sftp-bytes"))
+                    } else {
+                        while completed.load(Ordering::Relaxed) < 19 {
+                            tokio::task::yield_now().await;
+                        }
+                        Err("SFTP read error: connection reset".to_string())
+                    }
+                }
+            },
+            &mut local_file,
+            38,
+            0,
+            19,
+            completed.as_ref(),
+            &speed,
+            &cancel,
+            &throttle,
+            None,
+        )
+        .await;
+        drop(local_file);
+
+        assert_eq!(result, Err("SFTP read error: connection reset".to_string()));
+        assert_eq!(completed.load(Ordering::Relaxed), 19);
+        assert_eq!(fs::read(&part_path).unwrap(), b"buffered-sftp-bytes");
+    }
+
+    #[tokio::test]
+    async fn sftp_read_loop_flushes_buffered_bytes_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("file.bin.part");
+        let raw_file = tokio::fs::File::create(&part_path).await.unwrap();
+        let mut local_file = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, raw_file);
+        let completed = Arc::new(AtomicU64::new(0));
+        let speed = AtomicU64::new(0);
+        let cancel = CancellationToken::new();
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+
+        let result = run_sftp_read_loop(
+            |offset, len| {
+                let cancel = cancel.clone();
+                let completed = Arc::clone(&completed);
+                async move {
+                    if offset == 0 {
+                        Ok(chunk(0, len, b"before-cancel"))
+                    } else {
+                        while completed.load(Ordering::Relaxed) < 13 {
+                            tokio::task::yield_now().await;
+                        }
+                        cancel.cancel();
+                        std::future::pending().await
+                    }
+                }
+            },
+            &mut local_file,
+            26,
+            0,
+            13,
+            completed.as_ref(),
+            &speed,
+            &cancel,
+            &throttle,
+            None,
+        )
+        .await;
+        drop(local_file);
+
+        assert_eq!(result, Err("Download cancelled".to_string()));
+        assert_eq!(completed.load(Ordering::Relaxed), 13);
+        assert_eq!(fs::read(&part_path).unwrap(), b"before-cancel");
+    }
+
+    #[tokio::test]
+    async fn sftp_read_loop_propagates_flush_failure_on_error() {
+        let mut local_file =
+            tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, FailingFlushWriter);
+        let completed = Arc::new(AtomicU64::new(0));
+        let speed = AtomicU64::new(0);
+        let cancel = CancellationToken::new();
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+
+        let result = run_sftp_read_loop(
+            |offset, len| {
+                let completed = Arc::clone(&completed);
+                async move {
+                    if offset == 0 {
+                        Ok(chunk(0, len, b"buffered"))
+                    } else {
+                        while completed.load(Ordering::Relaxed) < 8 {
+                            tokio::task::yield_now().await;
+                        }
+                        Err("SFTP read error: reset".to_string())
+                    }
+                }
+            },
+            &mut local_file,
+            16,
+            0,
+            8,
+            completed.as_ref(),
+            &speed,
+            &cancel,
+            &throttle,
+            None,
+        )
+        .await;
+
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|err| err.starts_with("Failed to flush:")),
+            "{result:?}"
+        );
+    }
+
+    #[derive(Default)]
+    struct DeferredWriteErrorWriter {
+        write_calls: usize,
+        flush_calls: usize,
+        fail_next_write: bool,
+        written: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncWrite for DeferredWriteErrorWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.write_calls += 1;
+            if self.write_calls == 1 {
+                self.fail_next_write = true;
+                return std::task::Poll::Ready(Ok(buf.len()));
+            }
+            if self.fail_next_write {
+                self.fail_next_write = false;
+                return std::task::Poll::Ready(Err(std::io::Error::other("disk full")));
+            }
+            self.written.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flush_calls += 1;
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_read_loop_does_not_flush_newer_bytes_after_write_error() {
+        let mut local_file =
+            tokio::io::BufWriter::with_capacity(16, DeferredWriteErrorWriter::default());
+        let completed = AtomicU64::new(0);
+        let speed = AtomicU64::new(0);
+        let cancel = CancellationToken::new();
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+
+        let err = run_sftp_read_loop(
+            |offset, len| async move {
+                let bytes: &[u8] = match offset {
+                    0 => b"0123456789",
+                    10 => b"abcdefghij",
+                    20 => b"klmnopqrst",
+                    _ => b"",
+                };
+                Ok(chunk(offset, len, &bytes[..len.min(bytes.len())]))
+            },
+            &mut local_file,
+            30,
+            0,
+            10,
+            &completed,
+            &speed,
+            &cancel,
+            &throttle,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err, "Failed to write: disk full");
+        let inner = local_file.into_inner();
+        assert_eq!(inner.write_calls, 2);
+        assert_eq!(inner.flush_calls, 0);
+        assert!(
+            inner.written.is_empty(),
+            "newer buffered bytes must not be flushed after a write error"
+        );
     }
 }

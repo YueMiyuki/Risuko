@@ -644,13 +644,17 @@ export default {
 		},
 	},
 	watch: {
-		visible(current) {
-			if (current) {
-				void this.handleOpen();
-			} else {
-				this.invalidateUriCommitSession();
-				this.uriDraft = "";
-			}
+		visible: {
+			immediate: true,
+			flush: "post",
+			handler(current) {
+				if (current) {
+					void this.handleOpen();
+				} else {
+					this.invalidateUriCommitSession();
+					this.uriDraft = "";
+				}
+			},
 		},
 		queue: {
 			deep: false,
@@ -691,9 +695,6 @@ export default {
 					}
 				).addListener(handler);
 			}
-		}
-		if (this.visible) {
-			void this.handleOpen();
 		}
 	},
 	beforeUnmount() {

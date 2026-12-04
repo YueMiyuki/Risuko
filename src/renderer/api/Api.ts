@@ -628,6 +628,10 @@ export default class Api {
 		return this.multicall("risuko.remove", params);
 	}
 
+	batchRemoveTaskRecord(params: { gids?: string[] } = {}) {
+		return this.multicall("risuko.removeDownloadResult", params);
+	}
+
 	batchResumeTask(params: { gids?: string[] } = {}) {
 		return this.multicall("risuko.unpause", params);
 	}
