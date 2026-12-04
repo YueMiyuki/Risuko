@@ -7,9 +7,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    div, px, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window,
 };
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::shell::{os_services, ShellBus, ShellCommand};
 
-use super::motion::{mo_enter, EnterPreset};
+use super::motion::{inline_presence, mo_enter, segmented_pill_overlay, EnterPreset};
 use super::theme::RisukoPalette;
 use super::{
     run_on_core, spawn_on_core, status_bar_color, status_dot_color, task_gid, task_name,
@@ -26,6 +26,8 @@ use super::{
 
 pub struct FlyoutView {
     core: Arc<RisukoCore>,
+    focus_handle: FocusHandle,
+    was_active: bool,
     filter: TaskViewFilter,
     show_add_bar: bool,
     search_input: Entity<InputState>,
@@ -34,17 +36,18 @@ pub struct FlyoutView {
     counts: TaskCounts,
     dl_speed: u64,
     ul_speed: u64,
-    _sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl FlyoutView {
     pub fn new(core: Arc<RisukoCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let t = core.i18n();
+        let focus_handle = cx.focus_handle();
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t.t("task.filter-placeholder")));
         let quick_url =
             cx.new(|cx| InputState::new(window, cx).placeholder(t.t("task.uri-task-tips")));
-        let sub = cx.subscribe_in(
+        let sub_search = cx.subscribe_in(
             &search_input,
             window,
             |this, _, ev: &InputEvent, window, cx| {
@@ -53,8 +56,20 @@ impl FlyoutView {
                 }
             },
         );
+        let sub_active = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.was_active = true;
+            } else if this.was_active {
+                if let Some(bus) = cx.try_global::<ShellBus>() {
+                    bus.send(ShellCommand::HideFlyout);
+                }
+            }
+        });
+        focus_handle.focus(window, cx);
         let mut view = Self {
             core,
+            focus_handle,
+            was_active: window.is_window_active(),
             filter: TaskViewFilter::All,
             show_add_bar: false,
             search_input,
@@ -63,7 +78,7 @@ impl FlyoutView {
             counts: TaskCounts::default(),
             dl_speed: 0,
             ul_speed: 0,
-            _sub: sub,
+            _subs: vec![sub_search, sub_active],
         };
         view.refresh(window, cx);
         view.start_poll(window, cx);
@@ -138,9 +153,10 @@ fn flyout_tab_title_key(filter: TaskViewFilter) -> &'static str {
 }
 
 impl Render for FlyoutView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
+        let rtl = t.is_rtl();
         let search_q = self.search_input.read(cx).value().to_string();
 
         let tabs: &[(TaskViewFilter, &str, IconName, usize)] = &[
@@ -176,30 +192,38 @@ impl Render for FlyoutView {
             ),
         ];
 
-        let mut tab_bar = h_flex()
-            .px(px(10.))
-            .py(px(6.))
-            .border_b_1()
-            .border_color(palette.border)
-            .gap(px(4.));
+        let active_idx = tabs
+            .iter()
+            .position(|&(flt, _, _, _)| flt == self.filter)
+            .unwrap_or(0);
+        let mut tab_inner = h_flex()
+            .relative()
+            .w_full()
+            .h(px(28.))
+            .child(segmented_pill_overlay(
+                "flyout-tab-pill",
+                active_idx,
+                tabs.len(),
+                rtl,
+                palette.primary_soft,
+                px(6.),
+                window,
+                cx,
+            ));
         for &(flt, id, icon, count) in tabs {
             let active = self.filter == flt;
-            tab_bar = tab_bar.child(
+            tab_inner = tab_inner.child(
                 h_flex()
                     .id(id)
+                    .relative()
                     .flex_1()
-                    .h(px(28.))
+                    .h_full()
                     .rounded(px(6.))
                     .items_center()
                     .justify_center()
                     .gap(px(4.))
                     .cursor_pointer()
-                    .bg(if active {
-                        palette.primary_soft
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .hover(|s| s.bg(palette.surface_2))
+                    .when(!active, |el| el.hover(|s| s.bg(palette.surface_2)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.filter = flt;
                         this.refresh(window, cx);
@@ -223,6 +247,14 @@ impl Render for FlyoutView {
                     }),
             );
         }
+        let tab_bar = h_flex()
+            .px(px(10.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(palette.border)
+            .child(tab_inner);
+        let add_bar_sample =
+            inline_presence("flyout-quick-add", self.show_add_bar, 140, 100, window, cx);
 
         let mut list = v_flex()
             .id("flyout-tasks")
@@ -451,192 +483,216 @@ impl Render for FlyoutView {
             }
         }
 
-        v_flex()
-            .size_full()
-            .bg(palette.bg)
-            .border_1()
-            .border_color(palette.border_strong)
-            .rounded(px(10.))
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .px(px(12.))
-                    .py(px(10.))
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_semibold()
-                                    .text_color(palette.text_1)
-                                    .child(t.t(flyout_tab_title_key(self.filter))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(palette.text_3)
-                                    .child(self.tasks.len().to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(palette.text_2)
-                            .child(format!(
-                                "↓ {}/s  ↑ {}/s",
-                                bytes_to_size(self.dl_speed),
-                                bytes_to_size(self.ul_speed)
-                            )),
-                    ),
-            )
-            .child(tab_bar)
-            .child(
-                div().px(px(10.)).pt(px(8.)).pb(px(4.)).child(
+        mo_enter(
+            v_flex()
+                .id("flyout-root")
+                .track_focus(&self.focus_handle)
+                .on_key_down(|ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                        if let Some(bus) = cx.try_global::<ShellBus>() {
+                            bus.send(ShellCommand::HideFlyout);
+                        }
+                    }
+                })
+                .size_full()
+                .bg(palette.bg)
+                .border_1()
+                .border_color(palette.border_strong)
+                .rounded(px(10.))
+                .overflow_hidden()
+                .child(
                     h_flex()
-                        .h(px(30.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .bg(palette.surface_2)
+                        .px(px(12.))
+                        .py(px(10.))
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .justify_between()
                         .items_center()
-                        .gap(px(6.))
                         .child(
-                            Icon::new(IconName::Search)
-                                .size(px(12.))
-                                .text_color(palette.text_3),
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_semibold()
+                                        .text_color(palette.text_1)
+                                        .child(t.t(flyout_tab_title_key(self.filter))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_3)
+                                        .child(self.tasks.len().to_string()),
+                                ),
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.5))
-                                .child(Input::new(&self.search_input).appearance(false)),
+                                .text_size(px(11.))
+                                .text_color(palette.text_2)
+                                .child(format!(
+                                    "↓ {}/s  ↑ {}/s",
+                                    bytes_to_size(self.dl_speed),
+                                    bytes_to_size(self.ul_speed)
+                                )),
                         ),
-                ),
-            )
-            .when(self.show_add_bar, |col| {
-                col.child(mo_enter(
-                    h_flex()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .gap(px(6.))
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface_1)
-                        .child(div().flex_1().child(Input::new(&self.quick_url)))
-                        .child(
-                            h_flex()
-                                .id("flyout-add-submit")
-                                .h(px(30.))
-                                .px(px(10.))
-                                .rounded(px(6.))
-                                .bg(palette.primary)
-                                .items_center()
-                                .cursor_pointer()
-                                .text_color(gpui_kit::white())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.quick_add(window, cx);
-                                }))
-                                .child(Icon::new(IconName::Plus).size(px(14.))),
-                        ),
-                    "flyout-add-slide",
-                    EnterPreset::FadeInDown,
+                )
+                .child(tab_bar)
+                .child(
+                    div().px(px(10.)).pt(px(8.)).pb(px(4.)).child(
+                        h_flex()
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .bg(palette.surface_2)
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(12.))
+                                    .text_color(palette.text_3),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .child(Input::new(&self.search_input).appearance(false)),
+                            ),
+                    ),
+                )
+                .when(add_bar_sample.should_render(), |col| {
+                    let p = add_bar_sample.progress.clamp(0.0, 1.0);
+                    col.child(
+                        h_flex()
+                            .relative()
+                            .top(px((1.0 - p) * -3.0))
+                            .opacity(p)
+                            .px(px(10.))
+                            .py(px(6.))
+                            .gap(px(6.))
+                            .border_b_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface_1)
+                            .child(div().flex_1().child(Input::new(&self.quick_url)))
+                            .child(
+                                h_flex()
+                                    .id("flyout-add-submit")
+                                    .h(px(30.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .bg(palette.primary)
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_color(gpui_kit::white())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.quick_add(window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::Plus).size(px(14.))),
+                            ),
+                    )
+                })
+                .child(mo_enter(
+                    v_flex().flex_1().min_h_0().child(list),
+                    SharedString::from(format!(
+                        "fly-list-{:?}-{}",
+                        self.filter,
+                        self.tasks.is_empty()
+                    )),
+                    EnterPreset::TabEnter,
                     cx,
                 ))
-            })
-            .child(list)
-            .child(
-                h_flex()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface_1)
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .gap(px(4.))
-                            .child(flyout_icon_btn(
-                                "flyout-pause",
-                                IconName::Pause,
-                                palette,
-                                false,
-                                cx.listener(|this, _, _, _| {
-                                    spawn_on_core(&this.core, |c| async move {
-                                        let _ = c.pause_all().await;
-                                    });
-                                }),
-                            ))
-                            .child(flyout_icon_btn(
-                                "flyout-resume",
-                                IconName::Play,
-                                palette,
-                                false,
-                                cx.listener(|this, _, _, _| {
-                                    spawn_on_core(&this.core, |c| async move {
-                                        let _ = c.unpause_all().await;
-                                    });
-                                }),
-                            ))
-                            .child(flyout_icon_btn(
-                                "flyout-toggle-add",
-                                IconName::Plus,
-                                palette,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.show_add_bar = !this.show_add_bar;
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(4.))
-                            .child(flyout_icon_btn(
-                                "flyout-open-main",
-                                IconName::ExternalLink,
-                                palette,
-                                false,
-                                |_, _, cx| {
-                                    if let Some(bus) = cx.try_global::<ShellBus>() {
-                                        bus.send(ShellCommand::HideFlyout);
-                                        bus.send(ShellCommand::ShowMain);
-                                    }
-                                },
-                            ))
-                            .child(flyout_icon_btn(
-                                "flyout-settings",
-                                IconName::Settings,
-                                palette,
-                                false,
-                                |_, _, cx| {
-                                    if let Some(bus) = cx.try_global::<ShellBus>() {
-                                        bus.send(ShellCommand::HideFlyout);
-                                        bus.send(ShellCommand::ShowMain);
-                                        bus.send(ShellCommand::NavigatePreferences);
-                                    }
-                                },
-                            ))
-                            .child(flyout_icon_btn(
-                                "flyout-quit",
-                                IconName::Power,
-                                palette,
-                                true,
-                                |_, _, cx| {
-                                    if let Some(bus) = cx.try_global::<ShellBus>() {
-                                        bus.send(ShellCommand::HideFlyout);
-                                        bus.send(ShellCommand::ConfirmQuit);
-                                    }
-                                },
-                            )),
-                    ),
-            )
+                .child(
+                    h_flex()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface_1)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .gap(px(4.))
+                                .child(flyout_icon_btn(
+                                    "flyout-pause",
+                                    IconName::Pause,
+                                    palette,
+                                    false,
+                                    cx.listener(|this, _, _, _| {
+                                        spawn_on_core(&this.core, |c| async move {
+                                            let _ = c.pause_all().await;
+                                        });
+                                    }),
+                                ))
+                                .child(flyout_icon_btn(
+                                    "flyout-resume",
+                                    IconName::Play,
+                                    palette,
+                                    false,
+                                    cx.listener(|this, _, _, _| {
+                                        spawn_on_core(&this.core, |c| async move {
+                                            let _ = c.unpause_all().await;
+                                        });
+                                    }),
+                                ))
+                                .child(flyout_icon_btn(
+                                    "flyout-toggle-add",
+                                    IconName::Plus,
+                                    palette,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_add_bar = !this.show_add_bar;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(4.))
+                                .child(flyout_icon_btn(
+                                    "flyout-open-main",
+                                    IconName::ExternalLink,
+                                    palette,
+                                    false,
+                                    |_, _, cx| {
+                                        if let Some(bus) = cx.try_global::<ShellBus>() {
+                                            bus.send(ShellCommand::HideFlyout);
+                                            bus.send(ShellCommand::ShowMain);
+                                        }
+                                    },
+                                ))
+                                .child(flyout_icon_btn(
+                                    "flyout-settings",
+                                    IconName::Settings,
+                                    palette,
+                                    false,
+                                    |_, _, cx| {
+                                        if let Some(bus) = cx.try_global::<ShellBus>() {
+                                            bus.send(ShellCommand::HideFlyout);
+                                            bus.send(ShellCommand::ShowMain);
+                                            bus.send(ShellCommand::NavigatePreferences);
+                                        }
+                                    },
+                                ))
+                                .child(flyout_icon_btn(
+                                    "flyout-quit",
+                                    IconName::Power,
+                                    palette,
+                                    true,
+                                    |_, _, cx| {
+                                        if let Some(bus) = cx.try_global::<ShellBus>() {
+                                            bus.send(ShellCommand::HideFlyout);
+                                            bus.send(ShellCommand::ConfirmQuit);
+                                        }
+                                    },
+                                )),
+                        ),
+                ),
+            "flyout-root-enter",
+            EnterPreset::PromptIn,
+            cx,
+        )
     }
 }
 

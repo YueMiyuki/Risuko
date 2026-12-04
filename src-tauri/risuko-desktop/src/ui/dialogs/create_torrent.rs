@@ -15,6 +15,7 @@ use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
+use crate::ui::motion::segmented_pill_overlay;
 use crate::ui::theme::RisukoPalette;
 use crate::ui::{run_on_core, BoxUiAction};
 
@@ -88,6 +89,10 @@ impl CreateTorrentView {
             error: None,
             on_close: Box::new(on_close),
         }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
     }
 
     fn inspect_source(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -167,9 +172,10 @@ impl CreateTorrentView {
 }
 
 impl Render for CreateTorrentView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
+        let rtl = t.is_rtl();
         let versions = [
             (
                 MetaVersion::Hybrid,
@@ -178,28 +184,42 @@ impl Render for CreateTorrentView {
             (MetaVersion::V2, t.t("task.create-torrent-format-v2")),
             (MetaVersion::V1, t.t("task.create-torrent-format-v1")),
         ];
-        let mut ver_row = h_flex()
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(palette.surface_2)
-            .gap(px(2.));
+        let active_idx = versions
+            .iter()
+            .position(|(v, _)| *v == self.version)
+            .unwrap_or(0);
+        let mut ver_inner = h_flex().relative().w_full().h(px(28.)).child(
+            segmented_pill_overlay(
+                "ctor-ver-pill",
+                active_idx,
+                versions.len(),
+                rtl,
+                palette.bg,
+                px(6.),
+                window,
+                cx,
+            )
+            .shadow_xs(),
+        );
         for (v, lbl) in versions {
             let active = self.version == v;
-            ver_row = ver_row.child(
+            ver_inner = ver_inner.child(
                 h_flex()
                     .id(SharedString::from(format!("tor-ver-{v:?}")))
+                    .relative()
                     .flex_1()
-                    .h(px(28.))
+                    .h_full()
                     .rounded(px(6.))
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .text_size(px(12.))
                     .font_medium()
-                    .when(active, |el| {
-                        el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
+                    .when(active, |el| el.text_color(palette.text_1))
+                    .when(!active, |el| {
+                        el.text_color(palette.text_2)
+                            .hover(|s| s.text_color(palette.text_1))
                     })
-                    .when(!active, |el| el.text_color(palette.text_2))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.version = v;
                         cx.notify();
@@ -207,6 +227,11 @@ impl Render for CreateTorrentView {
                     .child(lbl),
             );
         }
+        let ver_row = h_flex()
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(palette.surface_2)
+            .child(ver_inner);
 
         let (hashed, total) = self.progress.lock().map(|g| *g).unwrap_or((0, 0));
         let pct = if total > 0 {

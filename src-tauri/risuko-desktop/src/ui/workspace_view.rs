@@ -12,9 +12,10 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, px, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, WindowControlArea,
+    div, hsla, px, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    WindowControlArea,
 };
 use risuko_core::runtime_policies::CoreEvent;
 use risuko_core::utils::speed_limit::EngineMode;
@@ -34,7 +35,7 @@ use super::dialogs::modals::{
     render_schedule_dialog, render_script_approval, render_shutdown_banner,
 };
 use super::health_view::HealthView;
-use super::motion::{modal_presence, sheet_presence};
+use super::motion::{inline_presence, mo_enter, modal_presence, sheet_presence, EnterPreset};
 use super::preferences_view::PreferencesView;
 use super::share_view::ShareView;
 use super::sidebar::{render_sidebar, SidebarCallbacks, SidebarProps};
@@ -79,9 +80,14 @@ enum ActiveModal {
 
 pub struct WorkspaceView {
     core: Arc<RisukoCore>,
+    focus_handle: FocusHandle,
     section: NavSection,
     sidebar_collapsed: bool,
     filter: TaskViewFilter,
+    tasks_filter: TaskViewFilter,
+    refresh_seq: u64,
+    last_top_pill_y: f32,
+    last_bottom_pill_y: f32,
     selected_tag: Option<String>,
     sort_by: TaskSortBy,
     sort_asc: bool,
@@ -107,6 +113,7 @@ pub struct WorkspaceView {
     preferences_view: Entity<PreferencesView>,
     detail_open: bool,
     detail_panel: Option<Entity<TaskDetailPanel>>,
+    modal_open: bool,
     modal: Option<ActiveModal>,
     _subscriptions: Vec<Subscription>,
 }
@@ -199,9 +206,14 @@ impl WorkspaceView {
 
         let mut ws = Self {
             core,
+            focus_handle: cx.focus_handle(),
             section: NavSection::Tasks,
             sidebar_collapsed,
             filter: TaskViewFilter::All,
+            tasks_filter: TaskViewFilter::All,
+            refresh_seq: 0,
+            last_top_pill_y: 0.0,
+            last_bottom_pill_y: 0.0,
             selected_tag: None,
             sort_by: TaskSortBy::Default,
             sort_asc: true,
@@ -227,12 +239,40 @@ impl WorkspaceView {
             preferences_view,
             detail_open: false,
             detail_panel: None,
+            modal_open: false,
             modal: None,
             _subscriptions: subs,
         };
+        ws.focus_handle.focus(window, cx);
         ws.start_event_loops(window, cx);
         ws.refresh_tasks(window, cx);
         ws
+    }
+
+    fn open_modal(&mut self, modal: ActiveModal, cx: &mut Context<Self>) {
+        self.modal = Some(modal);
+        self.modal_open = true;
+        cx.notify();
+    }
+
+    fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.modal_open = false;
+        cx.notify();
+    }
+
+    fn dismiss_modal_outside(&mut self, cx: &mut Context<Self>) {
+        if !self.modal_open {
+            return;
+        }
+        match &self.modal {
+            Some(ActiveModal::ScriptApproval { .. }) | None => {}
+            Some(ActiveModal::CreateTorrent(ent)) => {
+                if !ent.read(cx).is_busy() {
+                    self.close_modal(cx);
+                }
+            }
+            Some(_) => self.close_modal(cx),
+        }
     }
 
     fn sync_config_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -357,16 +397,13 @@ impl WorkspaceView {
                 self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
             }
             CoreEvent::MissedSchedules { gids } if !gids.is_empty() => {
-                self.modal = Some(ActiveModal::MissedSchedules { gids });
-                cx.notify();
+                self.open_modal(ActiveModal::MissedSchedules { gids }, cx);
             }
             CoreEvent::CloudflareChallenge { gid, host, url, .. } => {
-                self.modal = Some(ActiveModal::Cloudflare { gid, host, url });
-                cx.notify();
+                self.open_modal(ActiveModal::Cloudflare { gid, host, url }, cx);
             }
             CoreEvent::ScriptApprovalRequired { command, args, .. } => {
-                self.modal = Some(ActiveModal::ScriptApproval { command, args });
-                cx.notify();
+                self.open_modal(ActiveModal::ScriptApproval { command, args }, cx);
             }
             CoreEvent::ShutdownCountdown { seconds_left } => {
                 self.shutdown_seconds = seconds_left;
@@ -459,19 +496,23 @@ impl WorkspaceView {
             }
             ShellCommand::CheckForUpdates => {
                 let t = self.core.i18n();
-                self.modal = Some(ActiveModal::About {
-                    update_status: Some(t.t("app.update-checking")),
-                    copied: false,
-                });
-                cx.notify();
+                self.open_modal(
+                    ActiveModal::About {
+                        update_status: Some(t.t("app.update-checking")),
+                        copied: false,
+                    },
+                    cx,
+                );
                 self.run_update_check(window, cx);
             }
             ShellCommand::ShowAbout => {
-                self.modal = Some(ActiveModal::About {
-                    update_status: None,
-                    copied: false,
-                });
-                cx.notify();
+                self.open_modal(
+                    ActiveModal::About {
+                        update_status: None,
+                        copied: false,
+                    },
+                    cx,
+                );
             }
             ShellCommand::ConfirmQuit => {
                 let confirm = self
@@ -481,8 +522,7 @@ impl WorkspaceView {
                     .and_then(|c| c.get("confirm-exit").and_then(Value::as_bool))
                     .unwrap_or(false);
                 if confirm {
-                    self.modal = Some(ActiveModal::ConfirmQuit);
-                    cx.notify();
+                    self.open_modal(ActiveModal::ConfirmQuit, cx);
                 } else {
                     self.perform_quit(window, cx);
                 }
@@ -501,11 +541,13 @@ impl WorkspaceView {
             ShellCommand::DeleteSelectedTasks => {
                 if !self.selected_gids.is_empty() {
                     let gids: Vec<String> = self.selected_gids.iter().cloned().collect();
-                    self.modal = Some(ActiveModal::ConfirmDelete {
-                        gids,
-                        delete_files: false,
-                    });
-                    cx.notify();
+                    self.open_modal(
+                        ActiveModal::ConfirmDelete {
+                            gids,
+                            delete_files: false,
+                        },
+                        cx,
+                    );
                 }
             }
         }
@@ -569,11 +611,12 @@ impl WorkspaceView {
                     Ok(Err(e)) => format!("{}: {e}", t.t("app.update-error")),
                     Err(_) => t.t("app.update-cancelled"),
                 };
-                ws.modal = Some(ActiveModal::About {
-                    update_status: Some(status),
-                    copied: false,
-                });
-                cx.notify();
+                if ws.modal_open {
+                    if let Some(ActiveModal::About { update_status, .. }) = &mut ws.modal {
+                        *update_status = Some(status);
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -593,6 +636,8 @@ impl WorkspaceView {
     }
 
     pub fn refresh_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        let seq = self.refresh_seq;
         let filter = self.filter;
         let query = self.search_input.read(cx).value().to_string();
         let tag = self.selected_tag.clone().unwrap_or_default();
@@ -606,7 +651,11 @@ impl WorkspaceView {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(snap)) = rx.await {
                 let _ = this.update(cx, |ws, cx| {
+                    if ws.refresh_seq != seq {
+                        return;
+                    }
                     ws.tasks = snap.tasks;
+                    ws.tasks_filter = filter;
                     ws.counts = snap.counts;
                     ws.tags = snap.tags;
                     ws.download_speed = snap.download_speed;
@@ -641,15 +690,13 @@ impl WorkspaceView {
                 cx,
                 move |window, cx| {
                     let _ = weak1.update(cx, |ws, cx| {
-                        ws.modal = None;
+                        ws.close_modal(cx);
                         ws.refresh_tasks(window, cx);
-                        cx.notify();
                     });
                 },
                 move |_window, cx| {
                     let _ = weak2.update(cx, |ws, cx| {
-                        ws.modal = None;
-                        cx.notify();
+                        ws.close_modal(cx);
                     });
                 },
                 move |window, cx| {
@@ -659,8 +706,7 @@ impl WorkspaceView {
                 },
             )
         });
-        self.modal = Some(ActiveModal::AddTask(view));
-        cx.notify();
+        self.open_modal(ActiveModal::AddTask(view), cx);
     }
 
     fn open_create_torrent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -668,13 +714,11 @@ impl WorkspaceView {
         let view = cx.new(|cx| {
             CreateTorrentView::new(self.core.clone(), window, cx, move |_window, cx| {
                 let _ = weak.update(cx, |ws, cx| {
-                    ws.modal = None;
-                    cx.notify();
+                    ws.close_modal(cx);
                 });
             })
         });
-        self.modal = Some(ActiveModal::CreateTorrent(view));
-        cx.notify();
+        self.open_modal(ActiveModal::CreateTorrent(view), cx);
     }
 
     fn open_edit_task(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -688,21 +732,18 @@ impl WorkspaceView {
                 cx,
                 move |window, cx| {
                     let _ = weak1.update(cx, |ws, cx| {
-                        ws.modal = None;
+                        ws.close_modal(cx);
                         ws.refresh_tasks(window, cx);
-                        cx.notify();
                     });
                 },
                 move |_window, cx| {
                     let _ = weak2.update(cx, |ws, cx| {
-                        ws.modal = None;
-                        cx.notify();
+                        ws.close_modal(cx);
                     });
                 },
             )
         });
-        self.modal = Some(ActiveModal::EditTask(view));
-        cx.notify();
+        self.open_modal(ActiveModal::EditTask(view), cx);
     }
 
     fn open_schedule_dialog(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -711,11 +752,13 @@ impl WorkspaceView {
             s.set_value("30", window, cx);
             s
         });
-        self.modal = Some(ActiveModal::Schedule {
-            gid,
-            minutes_input: input,
-        });
-        cx.notify();
+        self.open_modal(
+            ActiveModal::Schedule {
+                gid,
+                minutes_input: input,
+            },
+            cx,
+        );
     }
 
     fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -723,13 +766,11 @@ impl WorkspaceView {
         let view = cx.new(|cx| {
             LoginDialogView::new(self.core.clone(), window, cx, move |_window, cx| {
                 let _ = weak.update(cx, |ws, cx| {
-                    ws.modal = None;
-                    cx.notify();
+                    ws.close_modal(cx);
                 });
             })
         });
-        self.modal = Some(ActiveModal::Login(view));
-        cx.notify();
+        self.open_modal(ActiveModal::Login(view), cx);
     }
 
     fn open_detail(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -772,10 +813,30 @@ impl Render for WorkspaceView {
             panel.update(cx, |p, _| p.set_inline_mode(inline_detail_mode));
         }
 
+        match self.section {
+            NavSection::Tasks => {
+                let idx = match self.filter {
+                    TaskViewFilter::All => 0,
+                    TaskViewFilter::Active => 1,
+                    TaskViewFilter::Waiting => 2,
+                    TaskViewFilter::Completed => 3,
+                    TaskViewFilter::Stopped => 4,
+                    TaskViewFilter::Scheduled => 5,
+                };
+                self.last_top_pill_y = idx as f32 * 31.0;
+            }
+            NavSection::Share => self.last_top_pill_y = 199.0,
+            NavSection::Health => self.last_top_pill_y = 230.0,
+            NavSection::Stats => self.last_bottom_pill_y = 0.0,
+            NavSection::Preferences => self.last_bottom_pill_y = 31.0,
+        }
+
         let sidebar_props = SidebarProps {
             collapsed: self.sidebar_collapsed,
             section: self.section,
             filter: self.filter,
+            last_top_pill_y: self.last_top_pill_y,
+            last_bottom_pill_y: self.last_bottom_pill_y,
             counts: self.counts.clone(),
             download_speed: self.download_speed,
             upload_speed: self.upload_speed,
@@ -840,11 +901,13 @@ impl Render for WorkspaceView {
                 }),
                 on_open_about: Box::new(move |_, cx| {
                     let _ = w_about.update(cx, |ws, cx| {
-                        ws.modal = Some(ActiveModal::About {
-                            update_status: None,
-                            copied: false,
-                        });
-                        cx.notify();
+                        ws.open_modal(
+                            ActiveModal::About {
+                                update_status: None,
+                                copied: false,
+                            },
+                            cx,
+                        );
                     });
                 }),
             },
@@ -852,8 +915,28 @@ impl Render for WorkspaceView {
             cx,
         );
 
-        let inline_detail = if inline_detail_mode && self.detail_open {
-            self.detail_panel.clone().map(|p| p.into_any_element())
+        let inline_detail_should_open =
+            inline_detail_mode && self.detail_open && self.detail_panel.is_some();
+        let inline_detail_sample = inline_presence(
+            "task-detail-inline",
+            inline_detail_should_open,
+            180,
+            140,
+            window,
+            cx,
+        );
+        let inline_detail = if inline_detail_sample.should_render() {
+            let p = inline_detail_sample.progress.clamp(0.0, 1.0);
+            self.detail_panel.clone().map(|panel| {
+                div()
+                    .w(px(380.0 * p))
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .opacity(p)
+                    .child(panel)
+                    .into_any_element()
+            })
         } else {
             None
         };
@@ -949,11 +1032,13 @@ impl Render for WorkspaceView {
                                 });
                                 ws.refresh_after(rx, window, cx);
                             } else {
-                                ws.modal = Some(ActiveModal::ConfirmDelete {
-                                    gids: vec![gid],
-                                    delete_files: false,
-                                });
-                                cx.notify();
+                                ws.open_modal(
+                                    ActiveModal::ConfirmDelete {
+                                        gids: vec![gid],
+                                        delete_files: false,
+                                    },
+                                    cx,
+                                );
                             }
                         });
                     }),
@@ -1039,6 +1124,7 @@ impl Render for WorkspaceView {
                 render_tasks_view(
                     TasksViewProps {
                         filter: self.filter,
+                        tasks_filter: self.tasks_filter,
                         tasks: &self.tasks,
                         tags: &self.tags,
                         selected_tag: self.selected_tag.as_deref(),
@@ -1175,9 +1261,10 @@ impl Render for WorkspaceView {
                             let _ = w24.update(cx, |ws, cx| {
                                 let gids: Vec<String> = ws.selected_gids.iter().cloned().collect();
                                 if !gids.is_empty() {
-                                    ws.modal =
-                                        Some(ActiveModal::ConfirmDelete { gids, delete_files });
-                                    cx.notify();
+                                    ws.open_modal(
+                                        ActiveModal::ConfirmDelete { gids, delete_files },
+                                        cx,
+                                    );
                                 }
                             });
                         }),
@@ -1204,6 +1291,12 @@ impl Render for WorkspaceView {
         let sheet_should_open =
             !inline_detail_mode && self.detail_open && self.detail_panel.is_some();
         let sheet_sample = sheet_presence("task-detail-sheet", sheet_should_open, window, cx);
+        if !self.detail_open
+            && !sheet_sample.should_render()
+            && !inline_detail_sample.should_render()
+        {
+            self.detail_panel = None;
+        }
         let sheet_overlay = if sheet_sample.should_render() {
             self.detail_panel.clone().map(|panel| {
                 let p = sheet_sample.progress.clamp(0.0, 1.0);
@@ -1215,11 +1308,13 @@ impl Render for WorkspaceView {
                     .absolute()
                     .inset_0()
                     .bg(hsla(0.0, 0.0, 0.0, 0.80 * p))
-                    .on_click(move |_, _, cx| {
-                        let _ = w_bg.update(cx, |ws, cx| {
-                            ws.detail_open = false;
-                            cx.notify();
-                        });
+                    .when(self.detail_open, |el| {
+                        el.on_click(move |_, _, cx| {
+                            let _ = w_bg.update(cx, |ws, cx| {
+                                ws.detail_open = false;
+                                cx.notify();
+                            });
+                        })
                     })
                     .child(
                         div()
@@ -1239,7 +1334,15 @@ impl Render for WorkspaceView {
             None
         };
 
-        let modal_sample = modal_presence("workspace-modal", self.modal.is_some(), window, cx);
+        let modal_sample = modal_presence(
+            "workspace-modal",
+            self.modal_open && self.modal.is_some(),
+            window,
+            cx,
+        );
+        if !self.modal_open && !modal_sample.should_render() {
+            self.modal = None;
+        }
         let modal_overlay = if modal_sample.should_render() {
             self.modal.as_ref().map(|m| {
                 let p = modal_sample.progress.clamp(0.0, 1.0);
@@ -1273,7 +1376,7 @@ impl Render for WorkspaceView {
                                 let target = now_secs + mins * 60;
                                 let g = gid_c.clone();
                                 let _ = w_ok.update(cx, |ws, cx| {
-                                    ws.modal = None;
+                                    ws.close_modal(cx);
                                     let rx = run_on_core(&ws.core, |c| async move {
                                         c.set_task_schedule(&g, target).await
                                     });
@@ -1282,8 +1385,7 @@ impl Render for WorkspaceView {
                             }),
                             Rc::new(move |_, cx| {
                                 let _ = w_can.update(cx, |ws, cx| {
-                                    ws.modal = None;
-                                    cx.notify();
+                                    ws.close_modal(cx);
                                 });
                             }),
                         )
@@ -1321,8 +1423,7 @@ impl Render for WorkspaceView {
                             }),
                             Rc::new(move |_, cx| {
                                 let _ = w_cls.update(cx, |ws, cx| {
-                                    ws.modal = None;
-                                    cx.notify();
+                                    ws.close_modal(cx);
                                 });
                             }),
                             cx,
@@ -1340,8 +1441,7 @@ impl Render for WorkspaceView {
                             }),
                             Rc::new(move |_, cx| {
                                 let _ = w_c.update(cx, |ws, cx| {
-                                    ws.modal = None;
-                                    cx.notify();
+                                    ws.close_modal(cx);
                                 });
                             }),
                         )
@@ -1380,7 +1480,7 @@ impl Render for WorkspaceView {
                                             ..
                                         })
                                     );
-                                    ws.modal = None;
+                                    ws.close_modal(cx);
                                     ws.selected_gids.clear();
                                     let rx = run_on_core(&ws.core, |c| async move {
                                         c.batch_remove(&gids_now, del_f).await
@@ -1390,8 +1490,7 @@ impl Render for WorkspaceView {
                             }),
                             Rc::new(move |_, cx| {
                                 let _ = w_can.update(cx, |ws, cx| {
-                                    ws.modal = None;
-                                    cx.notify();
+                                    ws.close_modal(cx);
                                 });
                             }),
                         )
@@ -1408,7 +1507,7 @@ impl Render for WorkspaceView {
                             Rc::new(move |window, cx| {
                                 let list = gids_c.clone();
                                 let _ = w_st.update(cx, |ws, cx| {
-                                    ws.modal = None;
+                                    ws.close_modal(cx);
                                     let rx = run_on_core(&ws.core, |c| async move {
                                         for g in list {
                                             let _ = c.start_task_now(&g).await;
@@ -1419,8 +1518,7 @@ impl Render for WorkspaceView {
                             }),
                             Rc::new(move |_, cx| {
                                 let _ = w_dis.update(cx, |ws, cx| {
-                                    ws.modal = None;
-                                    cx.notify();
+                                    ws.close_modal(cx);
                                 });
                             }),
                         )
@@ -1442,7 +1540,7 @@ impl Render for WorkspaceView {
                             Rc::new(move |window, cx| {
                                 let g = gid_c.clone();
                                 let _ = w_ret.update(cx, |ws, cx| {
-                                    ws.modal = None;
+                                    ws.close_modal(cx);
                                     let rx = run_on_core(&ws.core, |c| async move {
                                         c.retry_with_cookies(
                                             &g,
@@ -1458,8 +1556,7 @@ impl Render for WorkspaceView {
                             }),
                             Rc::new(move |_, cx| {
                                 let _ = w_dis.update(cx, |ws, cx| {
-                                    ws.modal = None;
-                                    cx.notify();
+                                    ws.close_modal(cx);
                                 });
                             }),
                         )
@@ -1480,15 +1577,13 @@ impl Render for WorkspaceView {
                             Rc::new(move |_, cx| {
                                 let _ = w_ok.update(cx, |ws, cx| {
                                     let _ = ws.core.approve_completion_script(&cmd_c, &args_c);
-                                    ws.modal = None;
-                                    cx.notify();
+                                    ws.close_modal(cx);
                                 });
                             }),
                             Rc::new(move |_, cx| {
                                 let _ = w_no.update(cx, |ws, cx| {
                                     ws.core.decline_completion_script(&cmd_d, &args_d);
-                                    ws.modal = None;
-                                    cx.notify();
+                                    ws.close_modal(cx);
                                 });
                             }),
                         )
@@ -1496,18 +1591,30 @@ impl Render for WorkspaceView {
                     }
                 };
 
+                let w_backdrop = weak.clone();
                 div()
+                    .id("workspace-modal-backdrop")
                     .absolute()
                     .inset_0()
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(hsla(0.0, 0.0, 0.0, 0.45 * p))
+                    .when(self.modal_open, |el| {
+                        el.on_click(move |_, _, cx| {
+                            let _ = w_backdrop.update(cx, |ws, cx| {
+                                ws.dismiss_modal_outside(cx);
+                            });
+                        })
+                    })
+                    .test_support()
                     .child(
                         div()
+                            .id("workspace-modal-card")
                             .relative()
                             .top(px((1.0 - p) * 6.0))
                             .opacity(p)
+                            .on_click(|_, _, cx| cx.stop_propagation())
                             .child(content),
                     )
             })
@@ -1614,7 +1721,12 @@ impl Render for WorkspaceView {
                             .min_h_0()
                             .w_full()
                             .pt(px(36.))
-                            .child(main_pane),
+                            .child(mo_enter(
+                                v_flex().flex_1().min_h_0().w_full().child(main_pane),
+                                SharedString::from(format!("workspace-page-{:?}", self.section)),
+                                EnterPreset::PageEnter,
+                                cx,
+                            )),
                     )
                     .child(content_topbar)
                     .when_some(sheet_overlay, |el, ov| el.child(ov)),
@@ -1622,6 +1734,20 @@ impl Render for WorkspaceView {
 
         div()
             .id("workspace-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                    if this.modal_open {
+                        this.dismiss_modal_outside(cx);
+                    } else if this.open_toolbar_menu.is_some() {
+                        this.open_toolbar_menu = None;
+                        cx.notify();
+                    } else if this.detail_open {
+                        this.detail_open = false;
+                        cx.notify();
+                    }
+                }
+            }))
             .relative()
             .size_full()
             .flex()

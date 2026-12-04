@@ -11,6 +11,7 @@ use gpui_kit::{
 use risuko_core::RisukoCore;
 use serde_json::{json, Map, Value};
 
+use crate::ui::motion::{mo_enter, segmented_pill_overlay, EnterPreset};
 use crate::ui::theme::RisukoPalette;
 use crate::ui::{run_on_core, task_is_bt, BoxUiAction};
 
@@ -232,9 +233,10 @@ impl EditTaskView {
 }
 
 impl Render for EditTaskView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
+        let rtl = t.is_rtl();
 
         let tabs: Vec<(EditTab, String)> = if self.is_bt {
             vec![
@@ -250,17 +252,26 @@ impl Render for EditTaskView {
             ]
         };
 
-        let mut tab_bar = h_flex()
-            .h(px(34.))
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(palette.surface_2)
-            .gap(px(2.));
+        let active_idx = tabs.iter().position(|(tb, _)| *tb == self.tab).unwrap_or(0);
+        let mut tab_inner = h_flex().relative().w_full().h_full().child(
+            segmented_pill_overlay(
+                "edit-tab-pill",
+                active_idx,
+                tabs.len(),
+                rtl,
+                palette.bg,
+                px(6.),
+                window,
+                cx,
+            )
+            .shadow_xs(),
+        );
         for (tb, lbl) in tabs {
             let active = self.tab == tb;
-            tab_bar = tab_bar.child(
+            tab_inner = tab_inner.child(
                 h_flex()
                     .id(SharedString::from(format!("edit-tab-{tb:?}")))
+                    .relative()
                     .flex_1()
                     .h_full()
                     .rounded(px(6.))
@@ -269,10 +280,11 @@ impl Render for EditTaskView {
                     .cursor_pointer()
                     .text_size(px(12.))
                     .font_medium()
-                    .when(active, |el| {
-                        el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
+                    .when(active, |el| el.text_color(palette.text_1))
+                    .when(!active, |el| {
+                        el.text_color(palette.text_2)
+                            .hover(|s| s.text_color(palette.text_1))
                     })
-                    .when(!active, |el| el.text_color(palette.text_2))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tb;
                         cx.notify();
@@ -280,6 +292,12 @@ impl Render for EditTaskView {
                     .child(lbl),
             );
         }
+        let tab_bar = h_flex()
+            .h(px(34.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(palette.surface_2)
+            .child(tab_inner);
 
         let body = match self.tab {
             EditTab::General => v_flex()
@@ -385,7 +403,12 @@ impl Render for EditTaskView {
                     .py(px(16.))
                     .gap(px(14.))
                     .child(tab_bar)
-                    .child(body)
+                    .child(mo_enter(
+                        v_flex().child(body),
+                        SharedString::from(format!("edit-tab-body-{:?}", self.tab)),
+                        EnterPreset::TabEnter,
+                        cx,
+                    ))
                     .when_some(self.error.clone(), |col, e| {
                         col.child(
                             div()

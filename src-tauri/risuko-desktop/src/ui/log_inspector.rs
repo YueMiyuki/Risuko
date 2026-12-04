@@ -15,6 +15,7 @@ use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
 
+use super::motion::{mo_enter, EnterPreset};
 use super::theme::RisukoPalette;
 use super::BoxUiAction;
 
@@ -365,6 +366,15 @@ impl Render for LogInspectorView {
                         .child(t.t("health.logs-truncated")),
                 )
             })
-            .child(rows)
+            .child(mo_enter(
+                v_flex().flex_1().min_h_0().child(rows),
+                SharedString::from(format!(
+                    "log-rows-{}-{}",
+                    self.selected_file.as_deref().unwrap_or("none"),
+                    self.level_filter.as_deref().unwrap_or("all")
+                )),
+                EnterPreset::Fade,
+                cx,
+            ))
     }
 }

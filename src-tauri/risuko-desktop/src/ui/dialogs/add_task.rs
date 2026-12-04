@@ -18,7 +18,7 @@ use risuko_core::RisukoCore;
 use serde_json::{Map, Value};
 
 use crate::shell::os_services;
-use crate::ui::motion::{mo_enter, EnterPreset};
+use crate::ui::motion::{inline_presence, mo_enter, segmented_pill_overlay, EnterPreset};
 use crate::ui::theme::RisukoPalette;
 use crate::ui::{run_on_core, BoxUiAction};
 
@@ -381,69 +381,94 @@ impl AddTaskView {
 }
 
 impl Render for AddTaskView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
+        let rtl = t.is_rtl();
 
         let raw_urls = self.urls_input.read(cx).value().to_string();
         let has_magnet = raw_urls.to_ascii_lowercase().contains("magnet:");
         let uri_count = split_task_links_with_renames(&raw_urls).len();
         let queue_count = uri_count + self.selected_files.len();
 
+        let active_tab_idx = if self.tab == AddTaskTab::Links { 0 } else { 1 };
         let tab_bar = h_flex()
             .h(px(34.))
             .p(px(3.))
             .rounded(px(8.))
             .bg(palette.surface_2)
-            .gap(px(2.))
             .child(
                 h_flex()
-                    .id("add-tab-links")
-                    .flex_1()
+                    .relative()
+                    .w_full()
                     .h_full()
-                    .rounded(px(6.))
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .font_medium()
-                    .when(self.tab == AddTaskTab::Links, |el| {
-                        el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
-                    })
-                    .when(self.tab != AddTaskTab::Links, |el| {
-                        el.text_color(palette.text_2)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tab = AddTaskTab::Links;
-                        cx.notify();
-                    }))
-                    .child(t.t("task.add-tab-links"))
-                    .test_support(),
-            )
-            .child(
-                h_flex()
-                    .id("add-tab-mirrors")
-                    .flex_1()
-                    .h_full()
-                    .rounded(px(6.))
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .font_medium()
-                    .when(self.tab == AddTaskTab::Mirrors, |el| {
-                        el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
-                    })
-                    .when(self.tab != AddTaskTab::Mirrors, |el| {
-                        el.text_color(palette.text_2)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tab = AddTaskTab::Mirrors;
-                        cx.notify();
-                    }))
-                    .child(t.t("task.add-tab-mirrors"))
-                    .test_support(),
+                    .child(
+                        segmented_pill_overlay(
+                            "add-tab-pill",
+                            active_tab_idx,
+                            2,
+                            rtl,
+                            palette.bg,
+                            px(6.),
+                            window,
+                            cx,
+                        )
+                        .shadow_xs(),
+                    )
+                    .child(
+                        h_flex()
+                            .id("add-tab-links")
+                            .relative()
+                            .flex_1()
+                            .h_full()
+                            .rounded(px(6.))
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .font_medium()
+                            .when(self.tab == AddTaskTab::Links, |el| {
+                                el.text_color(palette.text_1)
+                            })
+                            .when(self.tab != AddTaskTab::Links, |el| {
+                                el.text_color(palette.text_2)
+                                    .hover(|s| s.text_color(palette.text_1))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tab = AddTaskTab::Links;
+                                cx.notify();
+                            }))
+                            .child(t.t("task.add-tab-links"))
+                            .test_support(),
+                    )
+                    .child(
+                        h_flex()
+                            .id("add-tab-mirrors")
+                            .relative()
+                            .flex_1()
+                            .h_full()
+                            .rounded(px(6.))
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .font_medium()
+                            .when(self.tab == AddTaskTab::Mirrors, |el| {
+                                el.text_color(palette.text_1)
+                            })
+                            .when(self.tab != AddTaskTab::Mirrors, |el| {
+                                el.text_color(palette.text_2)
+                                    .hover(|s| s.text_color(palette.text_1))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tab = AddTaskTab::Mirrors;
+                                cx.notify();
+                            }))
+                            .child(t.t("task.add-tab-mirrors"))
+                            .test_support(),
+                    ),
             );
+        let adv_sample = inline_presence("add-task-adv", self.show_advanced, 150, 110, window, cx);
 
         let mut dir_chips = h_flex().gap(px(4.)).flex_wrap();
         for d in self.dir_history.iter().take(4) {
@@ -713,7 +738,12 @@ impl Render for AddTaskView {
                     .py(px(16.))
                     .gap(px(12.))
                     .child(tab_bar)
-                    .child(tab_body)
+                    .child(mo_enter(
+                        v_flex().child(tab_body),
+                        SharedString::from(format!("add-tab-body-{:?}", self.tab)),
+                        EnterPreset::TabEnter,
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .gap(px(10.))
@@ -796,9 +826,13 @@ impl Render for AddTaskView {
                             )
                             .when(!self.dir_history.is_empty(), |col| col.child(dir_chips)),
                     )
-                    .when(self.show_advanced, |col| {
-                        col.child(mo_enter(
+                    .when(adv_sample.should_render(), |col| {
+                        let p = adv_sample.progress.clamp(0.0, 1.0);
+                        col.child(
                             v_flex()
+                                .relative()
+                                .top(px((1.0 - p) * -3.0))
+                                .opacity(p)
                                 .p(px(12.))
                                 .rounded(px(8.))
                                 .bg(palette.surface_1)
@@ -829,10 +863,7 @@ impl Render for AddTaskView {
                                             cx.notify();
                                         })),
                                 ),
-                            "add-advanced-body",
-                            EnterPreset::FadeInUp,
-                            cx,
-                        ))
+                        )
                     })
                     .when_some(self.status_msg.clone(), |col, msg| {
                         col.child(

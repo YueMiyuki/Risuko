@@ -13,7 +13,7 @@ use risuko_core::utils::downsample::bucket_by_time;
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
-use super::motion::{mo_enter, EnterPreset};
+use super::motion::{mo_enter, segmented_pill_overlay, EnterPreset};
 use super::run_on_core;
 use super::theme::RisukoPalette;
 
@@ -122,9 +122,10 @@ impl StatsView {
 }
 
 impl Render for StatsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
+        let rtl = t.is_rtl();
 
         let ranges = [
             StatsRange::Day,
@@ -133,27 +134,38 @@ impl Render for StatsView {
             StatsRange::SixMonths,
             StatsRange::Year,
         ];
-        let mut range_bar = h_flex().gap(px(4.));
+        let active_range_idx = ranges.iter().position(|&r| r == self.range).unwrap_or(2);
+        let mut range_inner = h_flex().relative().h(px(24.)).child(
+            segmented_pill_overlay(
+                "stats-range-pill",
+                active_range_idx,
+                ranges.len(),
+                rtl,
+                palette.bg,
+                px(5.),
+                window,
+                cx,
+            )
+            .shadow_xs(),
+        );
         for r in ranges {
             let active = self.range == r;
-            range_bar = range_bar.child(
+            range_inner = range_inner.child(
                 h_flex()
                     .id(SharedString::from(format!("stats-range-{r:?}")))
-                    .h(px(26.))
-                    .px(px(9.))
-                    .rounded(px(6.))
+                    .relative()
+                    .w(px(52.))
+                    .h_full()
+                    .rounded(px(5.))
                     .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .text_size(px(11.5))
-                    .bg(if active {
-                        palette.primary_soft
-                    } else {
-                        palette.surface_2
-                    })
-                    .text_color(if active {
-                        palette.primary
-                    } else {
-                        palette.text_2
+                    .font_medium()
+                    .when(active, |el| el.text_color(palette.text_1))
+                    .when(!active, |el| {
+                        el.text_color(palette.text_2)
+                            .hover(|s| s.text_color(palette.text_1))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.range = r;
@@ -162,6 +174,11 @@ impl Render for StatsView {
                     .child(t.t(r.key())),
             );
         }
+        let range_bar = h_flex()
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(palette.surface_2)
+            .child(range_inner);
 
         let total_received: u64 = self
             .view
@@ -174,65 +191,60 @@ impl Render for StatsView {
         #[cfg(target_os = "macos")]
         let header_pr = px(0.);
 
-        let header = mo_enter(
-            h_flex()
-                .mx(px(36.))
-                .pt(px(8.))
-                .pb(px(8.))
-                .pr(header_pr)
-                .border_b_1()
-                .border_color(palette.border)
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_semibold()
-                                .text_color(palette.text_1)
-                                .child(t.t("app.nav-stats")),
-                        )
-                        .child(
-                            div()
-                                .px(px(8.))
-                                .py(px(2.))
-                                .rounded(px(6.))
-                                .bg(palette.surface_2)
-                                .text_size(px(11.5))
-                                .text_color(palette.text_2)
-                                .child(format!(
-                                    "{}: {}",
-                                    t.t("stats.received"),
-                                    bytes_to_size(total_received)
-                                )),
-                        ),
-                )
-                .child(
-                    h_flex().gap(px(6.)).items_center().child(range_bar).child(
-                        h_flex()
-                            .id("stats-refresh")
-                            .w(px(26.))
-                            .h(px(26.))
+        let header = h_flex()
+            .mx(px(36.))
+            .pt(px(8.))
+            .pb(px(8.))
+            .pr(header_pr)
+            .border_b_1()
+            .border_color(palette.border)
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_semibold()
+                            .text_color(palette.text_1)
+                            .child(t.t("app.nav-stats")),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(2.))
                             .rounded(px(6.))
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
+                            .bg(palette.surface_2)
+                            .text_size(px(11.5))
                             .text_color(palette.text_2)
-                            .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reload(window, cx);
-                            }))
-                            .child(Icon::new(IconName::RefreshCw).size(px(13.))),
+                            .child(format!(
+                                "{}: {}",
+                                t.t("stats.received"),
+                                bytes_to_size(total_received)
+                            )),
                     ),
+            )
+            .child(
+                h_flex().gap(px(6.)).items_center().child(range_bar).child(
+                    h_flex()
+                        .id("stats-refresh")
+                        .w(px(26.))
+                        .h(px(26.))
+                        .rounded(px(6.))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(palette.text_2)
+                        .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reload(window, cx);
+                        }))
+                        .child(Icon::new(IconName::RefreshCw).size(px(13.))),
                 ),
-            "stats-header",
-            EnterPreset::FadeInDown,
-            cx,
-        );
+            );
 
         let mut body_inner = v_flex()
             .w_full()
@@ -641,8 +653,12 @@ impl Render for StatsView {
                     .flex_1()
                     .overflow_y_scroll()
                     .child(body_inner),
-                SharedString::from(format!("stats-body-{:?}", self.range)),
-                EnterPreset::FadeInUp,
+                SharedString::from(format!(
+                    "stats-body-{:?}-{}",
+                    self.range,
+                    self.protocol_filter.as_deref().unwrap_or("all")
+                )),
+                EnterPreset::TabEnter,
                 cx,
             ))
             .test_support()

@@ -28,7 +28,7 @@ use serde_json::{json, Map, Value};
 use crate::shell::os_services;
 use crate::shell::protocol_handlers::{self, DefaultProtocolClients};
 
-use super::motion::{mo_enter, spring_pill, EnterPreset};
+use super::motion::{glide_pill, inline_presence, mo_enter, segmented_pill_overlay, EnterPreset};
 use super::run_on_core;
 use super::theme::{apply_risuko_theme, font_family_for_pref, font_size_for_pref, RisukoPalette};
 use super::BoxUiAction;
@@ -751,9 +751,25 @@ impl Render for PreferencesView {
         ];
 
         let tab_width = 108.0f32;
-        let pill_x = spring_pill(
+        let pill_x = glide_pill(
             "settings-tab-pill-x",
             px(self.tab.index() as f32 * (tab_width + 4.0)),
+            window,
+            cx,
+        );
+        let usenet_form_sample = inline_presence(
+            "pref-add-usenet",
+            !has_search && self.tab == PrefTab::Usenet && self.show_usenet_form,
+            150,
+            110,
+            window,
+            cx,
+        );
+        let sink_form_sample = inline_presence(
+            "pref-add-sink",
+            !has_search && self.tab == PrefTab::CloudSinks && self.show_sink_form,
+            150,
+            110,
             window,
             cx,
         );
@@ -815,67 +831,64 @@ impl Render for PreferencesView {
         #[cfg(target_os = "macos")]
         let header_pr = px(0.);
 
-        let header = mo_enter(
-            h_flex()
-                .mx(px(36.))
-                .pt(px(8.))
-                .pb(px(8.))
-                .pr(header_pr)
-                .border_b_1()
-                .border_color(palette.border)
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_semibold()
-                        .text_color(palette.text_1)
-                        .child(t.t("app.preferences")),
-                )
-                .child(
-                    h_flex()
-                        .id("pref-search-input")
-                        .w(px(280.))
-                        .h(px(32.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .bg(palette.surface_2)
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            Icon::new(IconName::Search)
-                                .size(px(13.))
-                                .text_color(palette.text_3),
-                        )
-                        .child(
+        let header = h_flex()
+            .mx(px(36.))
+            .pt(px(8.))
+            .pb(px(8.))
+            .pr(header_pr)
+            .border_b_1()
+            .border_color(palette.border)
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .id("pref-page-title")
+                    .text_size(px(15.))
+                    .font_semibold()
+                    .text_color(palette.text_1)
+                    .child(t.t("subnav.preferences"))
+                    .test_support(),
+            )
+            .child(
+                h_flex()
+                    .id("pref-search-input")
+                    .w(px(280.))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .bg(palette.surface_2)
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(px(13.))
+                            .text_color(palette.text_3),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .child(Input::new(&self.search_input).appearance(false)),
+                    )
+                    .when(has_search, |el| {
+                        el.child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.))
-                                .child(Input::new(&self.search_input).appearance(false)),
+                                .id("pref-search-clear")
+                                .cursor_pointer()
+                                .text_color(palette.text_3)
+                                .hover(|s| s.text_color(palette.text_1))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.search_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::X).size(px(12.))),
                         )
-                        .when(has_search, |el| {
-                            el.child(
-                                div()
-                                    .id("pref-search-clear")
-                                    .cursor_pointer()
-                                    .text_color(palette.text_3)
-                                    .hover(|s| s.text_color(palette.text_1))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.search_input
-                                            .update(cx, |s, cx| s.set_value("", window, cx));
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::X).size(px(12.))),
-                            )
-                        })
-                        .test_support(),
-                ),
-            "pref-panel-header",
-            EnterPreset::FadeInDown,
-            cx,
-        );
+                    })
+                    .test_support(),
+            );
 
         let mut form_inner = v_flex()
             .w_full()
@@ -1024,18 +1037,31 @@ impl Render for PreferencesView {
                         ("serif", t.t("preferences.font-family-serif")),
                         ("mono", t.t("preferences.font-family-mono")),
                     ];
-                    let mut font_seg = h_flex()
-                        .p(px(3.))
-                        .rounded(px(8.))
-                        .bg(palette.surface_2)
-                        .gap(px(2.));
+                    let active_font_idx = fonts
+                        .iter()
+                        .position(|(v, _)| current_font.eq_ignore_ascii_case(v))
+                        .unwrap_or(0);
+                    let mut font_inner = h_flex().relative().w_full().h(px(28.)).child(
+                        segmented_pill_overlay(
+                            "pref-font-pill",
+                            active_font_idx,
+                            fonts.len(),
+                            rtl,
+                            palette.bg,
+                            px(6.),
+                            window,
+                            cx,
+                        )
+                        .shadow_xs(),
+                    );
                     for (val, lbl) in fonts {
                         let active = current_font.eq_ignore_ascii_case(val);
-                        font_seg = font_seg.child(
+                        font_inner = font_inner.child(
                             h_flex()
                                 .id(SharedString::from(format!("font-{val}")))
+                                .relative()
                                 .flex_1()
-                                .h(px(28.))
+                                .h_full()
                                 .px(px(10.))
                                 .rounded(px(6.))
                                 .items_center()
@@ -1043,16 +1069,22 @@ impl Render for PreferencesView {
                                 .cursor_pointer()
                                 .text_size(px(12.))
                                 .font_medium()
-                                .when(active, |el| {
-                                    el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
+                                .when(active, |el| el.text_color(palette.text_1))
+                                .when(!active, |el| {
+                                    el.text_color(palette.text_2)
+                                        .hover(|s| s.text_color(palette.text_1))
                                 })
-                                .when(!active, |el| el.text_color(palette.text_2))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_patch(json!({ "font-family": val }), window, cx);
                                 }))
                                 .child(lbl),
                         );
                     }
+                    let font_seg = h_flex()
+                        .p(px(3.))
+                        .rounded(px(8.))
+                        .bg(palette.surface_2)
+                        .child(font_inner);
 
                     let sizes = [
                         ("small", t.t("preferences.font-size-small-short")),
@@ -1063,19 +1095,35 @@ impl Render for PreferencesView {
                             t.t("preferences.font-size-extra-large-short"),
                         ),
                     ];
-                    let mut size_seg = h_flex()
-                        .p(px(3.))
-                        .rounded(px(8.))
-                        .bg(palette.surface_2)
-                        .gap(px(2.));
+                    let active_size_idx = sizes
+                        .iter()
+                        .position(|(v, _)| {
+                            current_size.eq_ignore_ascii_case(v)
+                                || (*v == "default" && current_size == "medium")
+                        })
+                        .unwrap_or(1);
+                    let mut size_inner = h_flex().relative().w_full().h(px(28.)).child(
+                        segmented_pill_overlay(
+                            "pref-size-pill",
+                            active_size_idx,
+                            sizes.len(),
+                            rtl,
+                            palette.bg,
+                            px(6.),
+                            window,
+                            cx,
+                        )
+                        .shadow_xs(),
+                    );
                     for (val, lbl) in sizes {
                         let active = current_size.eq_ignore_ascii_case(val)
                             || (val == "default" && current_size == "medium");
-                        size_seg = size_seg.child(
+                        size_inner = size_inner.child(
                             h_flex()
                                 .id(SharedString::from(format!("fsize-{val}")))
+                                .relative()
                                 .flex_1()
-                                .h(px(28.))
+                                .h_full()
                                 .px(px(10.))
                                 .rounded(px(6.))
                                 .items_center()
@@ -1083,50 +1131,75 @@ impl Render for PreferencesView {
                                 .cursor_pointer()
                                 .text_size(px(12.))
                                 .font_medium()
-                                .when(active, |el| {
-                                    el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
+                                .when(active, |el| el.text_color(palette.text_1))
+                                .when(!active, |el| {
+                                    el.text_color(palette.text_2)
+                                        .hover(|s| s.text_color(palette.text_1))
                                 })
-                                .when(!active, |el| el.text_color(palette.text_2))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_patch(json!({ "font-size": val }), window, cx);
                                 }))
                                 .child(lbl),
                         );
                     }
+                    let size_seg = h_flex()
+                        .p(px(3.))
+                        .rounded(px(8.))
+                        .bg(palette.surface_2)
+                        .child(size_inner);
 
                     let list_styles = [
                         ("compact", t.t("preferences.task-list-style-compact")),
                         ("card", t.t("preferences.task-list-style-card")),
                     ];
-                    let mut style_seg = h_flex()
-                        .w(px(240.))
-                        .p(px(3.))
-                        .rounded(px(8.))
-                        .bg(palette.surface_2)
-                        .gap(px(2.));
+                    let active_style_idx = list_styles
+                        .iter()
+                        .position(|(v, _)| current_style.eq_ignore_ascii_case(v))
+                        .unwrap_or(0);
+                    let mut style_inner = h_flex().relative().w_full().h(px(28.)).child(
+                        segmented_pill_overlay(
+                            "pref-style-pill",
+                            active_style_idx,
+                            list_styles.len(),
+                            rtl,
+                            palette.bg,
+                            px(6.),
+                            window,
+                            cx,
+                        )
+                        .shadow_xs(),
+                    );
                     for (val, lbl) in list_styles {
                         let active = current_style.eq_ignore_ascii_case(val);
-                        style_seg = style_seg.child(
+                        style_inner = style_inner.child(
                             h_flex()
                                 .id(SharedString::from(format!("list-style-{val}")))
+                                .relative()
                                 .flex_1()
-                                .h(px(28.))
+                                .h_full()
                                 .rounded(px(6.))
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
                                 .text_size(px(12.))
                                 .font_medium()
-                                .when(active, |el| {
-                                    el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
+                                .when(active, |el| el.text_color(palette.text_1))
+                                .when(!active, |el| {
+                                    el.text_color(palette.text_2)
+                                        .hover(|s| s.text_color(palette.text_1))
                                 })
-                                .when(!active, |el| el.text_color(palette.text_2))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_patch(json!({ "task-list-style": val }), window, cx);
                                 }))
                                 .child(lbl),
                         );
                     }
+                    let style_seg = h_flex()
+                        .w(px(240.))
+                        .p(px(3.))
+                        .rounded(px(8.))
+                        .bg(palette.surface_2)
+                        .child(style_inner);
 
                     let mut window_sec = v_flex()
                         .gap(px(12.))
@@ -2529,7 +2602,8 @@ impl Render for PreferencesView {
                             .child(t.t("preferences.usenet-add-profile")),
                     );
 
-                    if self.show_usenet_form {
+                    if usenet_form_sample.should_render() {
+                        let p = usenet_form_sample.progress.clamp(0.0, 1.0);
                         let sec_opts = [
                             ("implicit-tls", t.t("preferences.usenet-tls")),
                             ("starttls", t.t("preferences.usenet-starttls")),
@@ -2566,6 +2640,9 @@ impl Render for PreferencesView {
                         }
                         usenet_body = usenet_body.child(
                             v_flex()
+                                .relative()
+                                .top(px((1.0 - p) * -3.0))
+                                .opacity(p)
                                 .p(px(14.))
                                 .rounded(px(8.))
                                 .bg(palette.surface_1)
@@ -2970,7 +3047,8 @@ impl Render for PreferencesView {
                             .child(t.t("cloudSinks.addSink")),
                     );
 
-                    if self.show_sink_form {
+                    if sink_form_sample.should_render() {
+                        let p = sink_form_sample.progress.clamp(0.0, 1.0);
                         let kinds = [
                             (SinkKindChoice::Webdav, "WebDAV"),
                             (SinkKindChoice::S3, "S3"),
@@ -3008,6 +3086,9 @@ impl Render for PreferencesView {
                         }
                         sinks_body = sinks_body.child(
                             v_flex()
+                                .relative()
+                                .top(px((1.0 - p) * -3.0))
+                                .opacity(p)
                                 .p(px(14.))
                                 .rounded(px(8.))
                                 .bg(palette.surface_1)
@@ -3623,6 +3704,8 @@ impl Render for PreferencesView {
 
         let show_sticky_save =
             !has_search && matches!(self.tab, PrefTab::Basic | PrefTab::Advanced);
+        let sticky_save_sample =
+            inline_presence("pref-sticky-save", show_sticky_save, 150, 110, window, cx);
 
         let body_animated = mo_enter(
             v_flex()
@@ -3631,7 +3714,7 @@ impl Render for PreferencesView {
                 .overflow_y_scroll()
                 .child(form_inner),
             SharedString::from(format!("pref-body-{:?}-{has_search}", self.tab)),
-            EnterPreset::FadeInUp,
+            EnterPreset::TabEnter,
             cx,
         );
 
@@ -3662,9 +3745,13 @@ impl Render for PreferencesView {
                 )
             })
             .child(body_animated)
-            .when(show_sticky_save, |col| {
+            .when(sticky_save_sample.should_render(), |col| {
+                let p = sticky_save_sample.progress.clamp(0.0, 1.0);
                 col.child(
                     h_flex()
+                        .relative()
+                        .top(px((1.0 - p) * 4.0))
+                        .opacity(p)
                         .w_full()
                         .px(px(28.))
                         .py(px(12.))

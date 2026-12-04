@@ -1,14 +1,17 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, Global, WindowBounds,
-    WindowDecorations, WindowKind, WindowOptions,
+    point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, DisplayId, Global, Pixels,
+    Size, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
 };
 use risuko_core::RisukoCore;
 
 use crate::ui::clip_prompt_view::ClipPromptView;
 use crate::ui::flyout_view::FlyoutView;
 use crate::ui::workspace_view::WorkspaceView;
+
+const POPUP_MARGIN_X: f64 = 10.0;
+const POPUP_MARGIN_Y: f64 = 6.0;
 
 #[derive(Default)]
 pub struct WindowRegistry {
@@ -18,6 +21,106 @@ pub struct WindowRegistry {
 }
 
 impl Global for WindowRegistry {}
+
+fn popup_origin(
+    icon: Option<(f64, f64, f64, f64)>,
+    work: (f64, f64, f64, f64),
+    win: (f64, f64),
+    bottom_default: bool,
+) -> (f64, f64) {
+    let (wa_x, wa_y, wa_w, wa_h) = work;
+    let (win_w, win_h) = win;
+
+    let (min_x, max_x) = if wa_w >= win_w + POPUP_MARGIN_X * 2.0 {
+        (wa_x + POPUP_MARGIN_X, wa_x + wa_w - win_w - POPUP_MARGIN_X)
+    } else {
+        (wa_x, (wa_x + wa_w - win_w).max(wa_x))
+    };
+    let (min_y, max_y) = if wa_h >= win_h + POPUP_MARGIN_Y * 2.0 {
+        (wa_y + POPUP_MARGIN_Y, wa_y + wa_h - win_h - POPUP_MARGIN_Y)
+    } else {
+        (wa_y, (wa_y + wa_h - win_h).max(wa_y))
+    };
+
+    if let Some((ix, iy, iw, ih)) = icon.filter(|(_, _, w, h)| *w > 0.0 || *h > 0.0) {
+        let icon_center_x = ix + iw / 2.0;
+        let icon_center_y = iy + ih / 2.0;
+        let in_top_half = icon_center_y < wa_y + wa_h / 2.0;
+        let x = (icon_center_x - win_w / 2.0).clamp(min_x, max_x);
+        let raw_y = if in_top_half {
+            (iy + ih).max(wa_y) + POPUP_MARGIN_Y
+        } else {
+            iy - win_h - POPUP_MARGIN_Y
+        };
+        (x, raw_y.clamp(min_y, max_y))
+    } else {
+        let y = if bottom_default { max_y } else { min_y };
+        (max_x, y)
+    }
+}
+
+fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId>, Bounds<Pixels>) {
+    let win_w = f64::from(f32::from(win_size.width));
+    let win_h = f64::from(f32::from(win_size.height));
+
+    #[cfg(target_os = "macos")]
+    if let Some((cg_id, work, icon)) = super::tray::macos_popup_screen_and_anchor(cx) {
+        let target_id = (cg_id != 0).then(|| DisplayId::new(cg_id as u64));
+        let display_id = target_id
+            .and_then(|id| {
+                cx.displays()
+                    .into_iter()
+                    .find(|d| d.id() == id)
+                    .map(|d| d.id())
+            })
+            .or_else(|| cx.primary_display().map(|d| d.id()));
+        let (x, y) = popup_origin(icon, work, (win_w, win_h), false);
+        return (
+            display_id,
+            Bounds::new(point(px(x as f32), px(y as f32)), win_size),
+        );
+    }
+
+    let primary = cx.primary_display();
+    let display_id = primary.as_ref().map(|d| d.id());
+    let work = primary
+        .as_ref()
+        .map(|d| {
+            let vb = d.visible_bounds();
+            (
+                f64::from(f32::from(vb.origin.x)),
+                f64::from(f32::from(vb.origin.y)),
+                f64::from(f32::from(vb.size.width)),
+                f64::from(f32::from(vb.size.height)),
+            )
+        })
+        .unwrap_or((0.0, 28.0, 1440.0, 872.0));
+
+    #[cfg(not(target_os = "macos"))]
+    let icon = super::tray::last_tray_anchor(cx).and_then(|a| {
+        if a.width <= 0.0 && a.height <= 0.0 {
+            return None;
+        }
+        let disp_w = primary
+            .as_ref()
+            .map(|d| f64::from(f32::from(d.bounds().size.width)))
+            .unwrap_or(work.2);
+        let scale = if disp_w > 0.0 && a.x > disp_w * 1.1 {
+            2.0
+        } else {
+            1.0
+        };
+        Some((a.x / scale, a.y / scale, a.width / scale, a.height / scale))
+    });
+    #[cfg(target_os = "macos")]
+    let icon: Option<(f64, f64, f64, f64)> = None;
+
+    let (x, y) = popup_origin(icon, work, (win_w, win_h), cfg!(target_os = "windows"));
+    (
+        display_id,
+        Bounds::new(point(px(x as f32), px(y as f32)), win_size),
+    )
+}
 
 pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
     if let Some(handle) = cx.try_global::<WindowRegistry>().and_then(|r| r.main) {
@@ -66,9 +169,6 @@ pub fn toggle_flyout(core: Arc<RisukoCore>, cx: &mut App) {
                 window.remove_window();
             })
             .is_ok();
-        if let Some(reg) = cx.try_global::<WindowRegistry>() {
-            let _ = reg;
-        }
         if cx.has_global::<WindowRegistry>() {
             cx.global_mut::<WindowRegistry>().flyout = None;
         }
@@ -77,17 +177,10 @@ pub fn toggle_flyout(core: Arc<RisukoCore>, cx: &mut App) {
         }
     }
 
-    let origin = super::tray::last_tray_anchor(cx)
-        .map(|a| {
-            point(
-                px((a.x as f32 - 190.0).max(12.0)),
-                px((a.y as f32 + a.height as f32 + 6.0).max(28.0)),
-            )
-        })
-        .unwrap_or_else(|| point(px(800.), px(36.)));
-    let bounds = Bounds::new(origin, size(px(396.), px(540.)));
+    let (display_id, bounds) = popup_window_placement(size(px(376.), px(530.)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
         window_decorations: Some(WindowDecorations::Client),
         kind: WindowKind::PopUp,
         titlebar: None,
@@ -116,9 +209,10 @@ pub fn close_flyout(cx: &mut App) {
 
 pub fn show_clip_prompt(core: Arc<RisukoCore>, uri: String, cx: &mut App) {
     close_clip_prompt(cx);
-    let bounds = Bounds::centered(None, size(px(384.), px(156.)), cx);
+    let (display_id, bounds) = popup_window_placement(size(px(384.), px(156.)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
         window_decorations: Some(WindowDecorations::Client),
         kind: WindowKind::PopUp,
         titlebar: None,
@@ -144,5 +238,55 @@ pub fn close_clip_prompt(cx: &mut App) {
             window.remove_window();
         });
         cx.global_mut::<WindowRegistry>().clip_prompt = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{popup_origin, POPUP_MARGIN_X, POPUP_MARGIN_Y};
+
+    const MAC_WORK: (f64, f64, f64, f64) = (0.0, 37.0, 1512.0, 945.0);
+
+    #[test]
+    fn mac_top_right_tray_icon_clamps_to_right_edge() {
+        let (x, y) = popup_origin(
+            Some((1360.0, 0.0, 30.0, 37.0)),
+            MAC_WORK,
+            (376.0, 530.0),
+            false,
+        );
+        assert_eq!(x, 1512.0 - 376.0 - POPUP_MARGIN_X);
+        assert_eq!(y, 37.0 + POPUP_MARGIN_Y);
+    }
+
+    #[test]
+    fn mac_fallback_without_icon_opens_at_top_right_edge() {
+        let (x, y) = popup_origin(None, MAC_WORK, (376.0, 530.0), false);
+        assert_eq!(x, 1512.0 - 376.0 - POPUP_MARGIN_X);
+        assert_eq!(y, 37.0 + POPUP_MARGIN_Y);
+    }
+
+    #[test]
+    fn windows_bottom_taskbar_opens_above_icon() {
+        let work = (0.0, 0.0, 1920.0, 1040.0);
+        let (x, y) = popup_origin(
+            Some((1780.0, 1040.0, 32.0, 40.0)),
+            work,
+            (376.0, 530.0),
+            true,
+        );
+        assert_eq!(x, 1920.0 - 376.0 - POPUP_MARGIN_X);
+        assert_eq!(y, 1040.0 - 530.0 - POPUP_MARGIN_Y);
+    }
+
+    #[test]
+    fn oversized_popup_clamps_safely_to_work_origin() {
+        let (x, y) = popup_origin(
+            Some((500.0, 0.0, 20.0, 24.0)),
+            (10.0, 25.0, 300.0, 300.0),
+            (500.0, 600.0),
+            false,
+        );
+        assert_eq!((x, y), (10.0, 25.0));
     }
 }

@@ -10,7 +10,7 @@ use risuko_core::utils::format::bytes_to_size;
 use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::{TaskCounts, TaskViewFilter};
 
-use super::motion::{smooth_px, spring_pill};
+use super::motion::{glide_pill, smooth_f32, smooth_px};
 use super::theme::RisukoPalette;
 use super::{BoxUiAction, BoxUiActionArg, NavSection};
 
@@ -19,6 +19,8 @@ pub struct SidebarProps {
     pub collapsed: bool,
     pub section: NavSection,
     pub filter: TaskViewFilter,
+    pub last_top_pill_y: f32,
+    pub last_bottom_pill_y: f32,
     pub counts: TaskCounts,
     pub download_speed: u64,
     pub upload_speed: u64,
@@ -119,15 +121,33 @@ pub fn render_sidebar(
         _ => None,
     };
 
-    let top_pill_y = spring_pill(
+    let top_pill_y = glide_pill(
         "sidebar-top-pill-y",
-        px(top_pill_target.unwrap_or(0.0)),
+        px(top_pill_target.unwrap_or(props.last_top_pill_y)),
         window,
         cx,
     );
-    let bottom_pill_y = spring_pill(
+    let top_pill_op = smooth_f32(
+        "sidebar-top-pill-op",
+        if top_pill_target.is_some() { 1.0 } else { 0.0 },
+        150,
+        window,
+        cx,
+    );
+    let bottom_pill_y = glide_pill(
         "sidebar-bottom-pill-y",
-        px(bottom_pill_target.unwrap_or(0.0)),
+        px(bottom_pill_target.unwrap_or(props.last_bottom_pill_y)),
+        window,
+        cx,
+    );
+    let bottom_pill_op = smooth_f32(
+        "sidebar-bottom-pill-op",
+        if bottom_pill_target.is_some() {
+            1.0
+        } else {
+            0.0
+        },
+        150,
         window,
         cx,
     );
@@ -193,7 +213,7 @@ pub fn render_sidebar(
                     .child(count.to_string()),
             );
         }
-        group1 = group1.child(item);
+        group1 = group1.child(item.test_support());
     }
 
     let group2_items: &[(NavSection, &str, &str, IconName)] = &[
@@ -277,7 +297,7 @@ pub fn render_sidebar(
     ];
 
     let mut bottom_group = v_flex().relative().gap(px(1.));
-    if bottom_pill_target.is_some() {
+    if bottom_pill_op > 0.01 {
         bottom_group = bottom_group.child(
             div()
                 .absolute()
@@ -286,7 +306,8 @@ pub fn render_sidebar(
                 .top(bottom_pill_y)
                 .h(px(30.))
                 .rounded(px(6.))
-                .bg(palette.primary_soft),
+                .bg(palette.primary_soft)
+                .opacity(bottom_pill_op.clamp(0.0, 1.0)),
         );
     }
 
@@ -490,7 +511,7 @@ pub fn render_sidebar(
     let brand_pt = px(14.);
 
     let mut nav_container = v_flex().relative().flex_1().px(px(12.));
-    if top_pill_target.is_some() {
+    if top_pill_op > 0.01 {
         nav_container = nav_container.child(
             div()
                 .absolute()
@@ -499,7 +520,8 @@ pub fn render_sidebar(
                 .top(top_pill_y)
                 .h(px(30.))
                 .rounded(px(6.))
-                .bg(palette.primary_soft),
+                .bg(palette.primary_soft)
+                .opacity(top_pill_op.clamp(0.0, 1.0)),
         );
     }
     nav_container = nav_container.child(group1).child(group2);

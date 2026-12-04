@@ -1,10 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::base::LayoutDirection;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+use gpui_kit::{point, px, AppContext as _, TestAppContext, WindowOptions};
 use risuko_core::i18n::I18n;
 use risuko_core::paths::AppPaths;
 use risuko_core::RisukoCore;
@@ -71,8 +72,15 @@ fn all_i18n_keys_in_rust_sources_exist_in_en_us_and_zh_cn() {
     assert_eq!(en.t("task.all"), "All");
     assert_ne!(zh.t("task.all"), "task.all");
     assert_eq!(en.t("app.add-task"), "Add Task");
+    assert_eq!(en.t("subnav.preferences"), "Preferences");
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let pref_src = fs::read_to_string(manifest_dir.join("src/ui/preferences_view.rs"))
+        .expect("read preferences_view.rs");
+    assert!(
+        !pref_src.contains("\"app.preferences\""),
+        "preferences page header must use subnav.preferences without trailing ellipsis"
+    );
     let mut files = Vec::new();
     collect_rs_files(&manifest_dir.join("src"), &mut files);
     collect_rs_files(&manifest_dir.join("../risuko-core/src"), &mut files);
@@ -189,9 +197,104 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_some());
 
+        window.click_at("workspace-modal-backdrop", point(px(16.), px(16.)), cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    cx.executor().advance_clock(Duration::from_millis(220));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("add-task-dialog").is_none());
+        assert!(window.try_find("workspace-modal-backdrop").is_none());
+
         window.click("nav-about", cx);
         window.render_frame(cx);
         assert!(window.try_find("about-dialog").is_some());
+        assert!(window.try_find("workspace-modal-backdrop").is_some());
+    })
+    .expect("update window");
+
+    cx.executor().advance_clock(Duration::from_millis(220));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("about-dialog", cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    cx.executor().advance_clock(Duration::from_millis(220));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("about-dialog").is_some(),
+            "clicking inside About dialog must keep it open"
+        );
+
+        window.click_at("workspace-modal-backdrop", point(px(16.), px(16.)), cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    cx.executor().advance_clock(Duration::from_millis(220));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("about-dialog").is_none(),
+            "clicking outside About dialog must close it"
+        );
+        assert!(window.try_find("workspace-modal-backdrop").is_none());
+
+        window.click("nav-about", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("about-dialog").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    cx.executor().advance_clock(Duration::from_millis(220));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("about-dialog").is_none(),
+            "pressing Escape must close About dialog"
+        );
+
+        for id in [
+            "filter-active",
+            "filter-waiting",
+            "filter-complete",
+            "filter-stopped",
+            "filter-scheduled",
+            "filter-all",
+        ] {
+            window.click(id, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("tasks-view").is_some());
+            assert!(window.try_find("task-filter-title").is_some());
+        }
+
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pref-page-title").is_some());
+        for id in [
+            "pref-tab-basic",
+            "pref-tab-appearance",
+            "pref-tab-advanced",
+            "pref-tab-usenet",
+            "pref-tab-sinks",
+            "pref-tab-sync",
+        ] {
+            window.click(id, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("preferences-view").is_some());
+        }
     })
     .expect("update window");
 }

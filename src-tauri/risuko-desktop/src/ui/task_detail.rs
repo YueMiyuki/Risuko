@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 
 use crate::shell::os_services;
 
-use super::motion::{mo_enter, EnterPreset};
+use super::motion::{mo_enter, segmented_pill_overlay, EnterPreset};
 use super::theme::RisukoPalette;
 use super::{
     run_on_core, status_bar_color, status_dot_color, task_copy_uri, task_gid, task_is_bt,
@@ -394,18 +394,29 @@ impl Render for TaskDetailPanel {
             IconName::Files,
         ));
 
-        let mut tab_bar = h_flex()
-            .mx(px(16.))
-            .h(px(36.))
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(palette.surface_2)
-            .gap(px(2.));
+        let active_tab_idx = tabs
+            .iter()
+            .position(|(tb, _, _)| *tb == self.tab)
+            .unwrap_or(0);
+        let mut tab_inner = h_flex().relative().w_full().h_full().child(
+            segmented_pill_overlay(
+                SharedString::from(format!("detail-tab-pill-{}", tabs.len())),
+                active_tab_idx,
+                tabs.len(),
+                rtl,
+                palette.bg,
+                px(6.),
+                window,
+                cx,
+            )
+            .shadow_xs(),
+        );
         for (tb, label, icon) in tabs {
             let active = self.tab == tb;
-            tab_bar = tab_bar.child(
+            tab_inner = tab_inner.child(
                 h_flex()
                     .id(SharedString::from(format!("detail-tab-{tb:?}")))
+                    .relative()
                     .flex_1()
                     .h_full()
                     .px(px(6.))
@@ -414,9 +425,7 @@ impl Render for TaskDetailPanel {
                     .justify_center()
                     .gap(px(5.))
                     .cursor_pointer()
-                    .when(active, |el| {
-                        el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
-                    })
+                    .when(active, |el| el.text_color(palette.text_1))
                     .when(!active, |el| {
                         el.text_color(palette.text_2)
                             .hover(|s| s.text_color(palette.text_1))
@@ -435,6 +444,13 @@ impl Render for TaskDetailPanel {
                     ),
             );
         }
+        let tab_bar = h_flex()
+            .mx(px(16.))
+            .h(px(36.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(palette.surface_2)
+            .child(tab_inner);
 
         let header_title = self
             .snapshot
@@ -1225,7 +1241,7 @@ impl Render for TaskDetailPanel {
         let body_animated = mo_enter(
             v_flex().flex_1().min_h_0().child(body_inner),
             SharedString::from(format!("detail-body-{}-{:?}", self.gid, self.tab)),
-            EnterPreset::FadeInUp,
+            EnterPreset::TabEnter,
             cx,
         );
 
@@ -1388,10 +1404,14 @@ impl Render for TaskDetailPanel {
                             .child(Icon::new(IconName::RefreshCw).size(px(14.))),
                     );
             }
-            row
+            mo_enter(
+                row,
+                SharedString::from(format!("detail-footer-{}-{dirty}", self.gid)),
+                EnterPreset::Fade,
+                cx,
+            )
         };
 
-        let _ = window;
         let mut root = v_flex().h_full().bg(palette.bg);
         root = if self.inline_mode {
             root.w(px(380.)).flex_shrink_0()

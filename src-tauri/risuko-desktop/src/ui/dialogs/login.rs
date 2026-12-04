@@ -321,7 +321,7 @@ impl Render for LoginDialogView {
                         col.child(mo_enter(
                             step_body,
                             SharedString::from(format!("login-step-{}", self.otp_sent)),
-                            EnterPreset::FadeInUp,
+                            EnterPreset::TabEnter,
                             cx,
                         ))
                     })

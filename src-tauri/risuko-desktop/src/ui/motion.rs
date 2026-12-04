@@ -1,16 +1,18 @@
 use std::time::Duration;
 
 use gpui_kit::base::animation::{cubic_bezier, EffectTransition};
-use gpui_kit::base::motion::{spring, transition, Presence, PresenceSample, Spring, Transition};
+use gpui_kit::base::motion::{transition, Presence, PresenceSample, Transition, TransitionId};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    pulsating_between, px, Animation, AnimationExt as _, App, Div, ElementId, IntoElement, Pixels,
-    Styled, Window,
+    div, pulsating_between, px, relative, Animation, AnimationExt as _, App, Div, ElementId, Hsla,
+    IntoElement, Pixels, Styled, Window,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnterPreset {
-    FadeInUp,
-    FadeInDown,
+    PageEnter,
+    TabEnter,
+    TitleSwap,
     Fade,
     LogoPop,
     PromptIn,
@@ -38,21 +40,25 @@ pub fn mo_enter<E: IntoElement + Styled + 'static>(
         return el.into_any_element();
     }
     let effect = match preset {
-        EnterPreset::FadeInUp => EffectTransition::new(Duration::from_millis(200))
+        EnterPreset::PageEnter => EffectTransition::new(Duration::from_millis(160))
             .ease(risuko_ease_out())
             .fade(0.0, 1.0)
-            .slide_y(px(4.0), px(0.0)),
-        EnterPreset::FadeInDown => EffectTransition::new(Duration::from_millis(200))
+            .slide_y(px(3.0), px(0.0)),
+        EnterPreset::TabEnter => EffectTransition::new(Duration::from_millis(140))
             .ease(risuko_ease_out())
             .fade(0.0, 1.0)
-            .slide_y(px(-4.0), px(0.0)),
-        EnterPreset::Fade => EffectTransition::new(Duration::from_millis(150))
+            .slide_y(px(2.0), px(0.0)),
+        EnterPreset::TitleSwap => EffectTransition::new(Duration::from_millis(140))
+            .ease(risuko_ease_out())
+            .fade(0.0, 1.0)
+            .slide_y(px(2.0), px(0.0)),
+        EnterPreset::Fade => EffectTransition::new(Duration::from_millis(130))
             .ease(risuko_ease_out())
             .fade(0.0, 1.0),
-        EnterPreset::LogoPop => EffectTransition::new(Duration::from_millis(320))
+        EnterPreset::LogoPop => EffectTransition::new(Duration::from_millis(280))
             .ease(risuko_ease_logo())
             .fade(0.0, 1.0)
-            .slide_y(px(6.0), px(0.0)),
+            .slide_y(px(5.0), px(0.0)),
         EnterPreset::PromptIn => EffectTransition::new(Duration::from_millis(160))
             .ease(risuko_ease_out())
             .fade(0.0, 1.0)
@@ -61,26 +67,53 @@ pub fn mo_enter<E: IntoElement + Styled + 'static>(
     effect.apply(el.relative(), id).into_any_element()
 }
 
-pub fn spring_pill(
-    id: impl Into<gpui_kit::base::motion::TransitionId>,
+pub fn glide_pill(
+    id: impl Into<TransitionId>,
     target: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) -> Pixels {
-    let val = spring(
-        id,
-        f32::from(target),
-        Spring::new(Duration::from_millis(240))
-            .with_damping(0.9)
-            .with_epsilon(0.4),
-        window,
-        cx,
-    );
-    px(val)
+    smooth_px(id, target, 160, window, cx)
+}
+
+pub fn smooth_segment_frac(
+    id: impl Into<TransitionId>,
+    active_index: usize,
+    count: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let n = count.max(1) as f32;
+    let target = (active_index.min(count.saturating_sub(1)) as f32) / n;
+    smooth_f32(id, target, 160, window, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn segmented_pill_overlay(
+    id: impl Into<TransitionId>,
+    active_index: usize,
+    count: usize,
+    rtl: bool,
+    bg_color: Hsla,
+    radius: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let n = count.max(1);
+    let frac = smooth_segment_frac(id, active_index, n, window, cx);
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(relative(1.0 / n as f32))
+        .when(!rtl, |el| el.left(relative(frac)))
+        .when(rtl, |el| el.right(relative(frac)))
+        .rounded(radius)
+        .bg(bg_color)
 }
 
 pub fn smooth_px(
-    id: impl Into<gpui_kit::base::motion::TransitionId>,
+    id: impl Into<TransitionId>,
     target: Pixels,
     ms: u64,
     window: &mut Window,
@@ -90,7 +123,7 @@ pub fn smooth_px(
 }
 
 pub fn smooth_f32(
-    id: impl Into<gpui_kit::base::motion::TransitionId>,
+    id: impl Into<TransitionId>,
     target: f32,
     ms: u64,
     window: &mut Window,
@@ -99,28 +132,45 @@ pub fn smooth_f32(
     transition(id, target, ease_transition(ms), window, cx)
 }
 
-pub fn modal_presence(
-    id: impl Into<gpui_kit::base::motion::TransitionId>,
+pub fn inline_presence(
+    id: impl Into<TransitionId>,
     open: bool,
+    enter_ms: u64,
+    exit_ms: u64,
     window: &mut Window,
     cx: &mut App,
 ) -> PresenceSample {
-    let ms = if open { 180 } else { 140 };
+    let ms = if open { enter_ms } else { exit_ms };
     Presence::new(id, open)
         .transition(ease_transition(ms))
         .sample(window, cx)
 }
 
-pub fn sheet_presence(
-    id: impl Into<gpui_kit::base::motion::TransitionId>,
+pub fn popover_presence(
+    id: impl Into<TransitionId>,
     open: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> PresenceSample {
-    let ms = if open { 240 } else { 160 };
-    Presence::new(id, open)
-        .transition(ease_transition(ms))
-        .sample(window, cx)
+    inline_presence(id, open, 130, 90, window, cx)
+}
+
+pub fn modal_presence(
+    id: impl Into<TransitionId>,
+    open: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> PresenceSample {
+    inline_presence(id, open, 180, 140, window, cx)
+}
+
+pub fn sheet_presence(
+    id: impl Into<TransitionId>,
+    open: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> PresenceSample {
+    inline_presence(id, open, 220, 150, window, cx)
 }
 
 pub fn pulsing_dot(

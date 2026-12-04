@@ -16,7 +16,7 @@ use risuko_core::RisukoCore;
 use crate::shell::os_services;
 
 use super::log_inspector::LogInspectorView;
-use super::motion::{mo_enter, modal_presence, EnterPreset};
+use super::motion::{inline_presence, modal_presence};
 use super::run_on_core;
 use super::theme::RisukoPalette;
 use super::BoxAppActionArg;
@@ -188,7 +188,7 @@ impl Render for HealthView {
         #[cfg(target_os = "macos")]
         let header_pr = px(0.);
 
-        let header = mo_enter(
+        let header =
             h_flex()
                 .mx(px(36.))
                 .pt(px(8.))
@@ -283,11 +283,7 @@ impl Render for HealthView {
                                 .child(Icon::new(IconName::RefreshCw).size(px(13.)))
                                 .child(t.t("health.run-all")),
                         ),
-                ),
-            "health-header",
-            EnterPreset::FadeInDown,
-            cx,
-        );
+                );
 
         let mut groups = v_flex()
             .w_full()
@@ -395,8 +391,20 @@ impl Render for HealthView {
                             ),
                     );
 
-                if expanded {
+                let cat_sample = inline_presence(
+                    SharedString::from(format!("health-cat-{}", cat.id)),
+                    expanded,
+                    150,
+                    110,
+                    window,
+                    cx,
+                );
+                if cat_sample.should_render() {
+                    let p = cat_sample.progress.clamp(0.0, 1.0);
                     let mut checks_col = v_flex()
+                        .relative()
+                        .top(px((1.0 - p) * -3.0))
+                        .opacity(p)
                         .pl(px(41.))
                         .pr(px(14.))
                         .pb(px(10.))
@@ -571,16 +579,13 @@ impl Render for HealthView {
                         .child(msg),
                 )
             })
-            .child(mo_enter(
+            .child(
                 v_flex()
                     .id("health-body")
                     .flex_1()
                     .overflow_y_scroll()
                     .child(groups),
-                "health-body-enter",
-                EnterPreset::FadeInUp,
-                cx,
-            ))
+            )
             .when_some(log_modal, |root, modal| root.child(modal))
             .test_support()
     }

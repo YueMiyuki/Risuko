@@ -18,7 +18,7 @@ use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
 
-use super::motion::{mo_enter, EnterPreset};
+use super::motion::{mo_enter, segmented_pill_overlay, EnterPreset};
 use super::run_on_core;
 use super::theme::RisukoPalette;
 use super::BoxUiAction;
@@ -200,9 +200,10 @@ fn status_key(status: ShareStatus) -> &'static str {
 }
 
 impl Render for ShareView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
+        let rtl = t.is_rtl();
         let auth = self.core.auth_snapshot();
 
         #[cfg(not(target_os = "macos"))]
@@ -210,27 +211,22 @@ impl Render for ShareView {
         #[cfg(target_os = "macos")]
         let header_pr = px(0.);
 
-        let header = mo_enter(
-            h_flex()
-                .mx(px(36.))
-                .pt(px(8.))
-                .pb(px(8.))
-                .pr(header_pr)
-                .border_b_1()
-                .border_color(palette.border)
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_semibold()
-                        .text_color(palette.text_1)
-                        .child(t.t("share.title")),
-                ),
-            "share-header",
-            EnterPreset::FadeInDown,
-            cx,
-        );
+        let header = h_flex()
+            .mx(px(36.))
+            .pt(px(8.))
+            .pb(px(8.))
+            .pr(header_pr)
+            .border_b_1()
+            .border_color(palette.border)
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_semibold()
+                    .text_color(palette.text_1)
+                    .child(t.t("share.title")),
+            );
 
         let mut center = v_flex()
             .w_full()
@@ -299,58 +295,81 @@ impl Render for ShareView {
                     ),
             );
         } else {
+            let active_idx = if self.tab == ShareTab::Send { 0 } else { 1 };
             let tabs = h_flex()
                 .w(px(220.))
                 .h(px(34.))
                 .p(px(3.))
                 .rounded(px(8.))
                 .bg(palette.surface_2)
-                .gap(px(2.))
                 .child(
                     h_flex()
-                        .id("share-tab-send")
-                        .flex_1()
+                        .relative()
+                        .w_full()
                         .h_full()
-                        .rounded(px(6.))
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .font_medium()
-                        .when(self.tab == ShareTab::Send, |el| {
-                            el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
-                        })
-                        .when(self.tab != ShareTab::Send, |el| {
-                            el.text_color(palette.text_2)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tab = ShareTab::Send;
-                            cx.notify();
-                        }))
-                        .child(t.t("share.send")),
-                )
-                .child(
-                    h_flex()
-                        .id("share-tab-receive")
-                        .flex_1()
-                        .h_full()
-                        .rounded(px(6.))
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .font_medium()
-                        .when(self.tab == ShareTab::Receive, |el| {
-                            el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
-                        })
-                        .when(self.tab != ShareTab::Receive, |el| {
-                            el.text_color(palette.text_2)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tab = ShareTab::Receive;
-                            cx.notify();
-                        }))
-                        .child(t.t("share.receive")),
+                        .child(
+                            segmented_pill_overlay(
+                                "share-tab-pill",
+                                active_idx,
+                                2,
+                                rtl,
+                                palette.bg,
+                                px(6.),
+                                window,
+                                cx,
+                            )
+                            .shadow_xs(),
+                        )
+                        .child(
+                            h_flex()
+                                .id("share-tab-send")
+                                .relative()
+                                .flex_1()
+                                .h_full()
+                                .rounded(px(6.))
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(12.5))
+                                .font_medium()
+                                .when(self.tab == ShareTab::Send, |el| {
+                                    el.text_color(palette.text_1)
+                                })
+                                .when(self.tab != ShareTab::Send, |el| {
+                                    el.text_color(palette.text_2)
+                                        .hover(|s| s.text_color(palette.text_1))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tab = ShareTab::Send;
+                                    cx.notify();
+                                }))
+                                .child(t.t("share.send")),
+                        )
+                        .child(
+                            h_flex()
+                                .id("share-tab-receive")
+                                .relative()
+                                .flex_1()
+                                .h_full()
+                                .rounded(px(6.))
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(12.5))
+                                .font_medium()
+                                .when(self.tab == ShareTab::Receive, |el| {
+                                    el.text_color(palette.text_1)
+                                })
+                                .when(self.tab != ShareTab::Receive, |el| {
+                                    el.text_color(palette.text_2)
+                                        .hover(|s| s.text_color(palette.text_1))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.tab = ShareTab::Receive;
+                                    cx.notify();
+                                }))
+                                .child(t.t("share.receive")),
+                        ),
                 );
 
             let active_send = self.transfers.iter().find(|tr| {
@@ -828,7 +847,7 @@ impl Render for ShareView {
             center = center.child(tabs).child(mo_enter(
                 v_flex().child(tab_body),
                 SharedString::from(format!("share-tab-body-{:?}", self.tab)),
-                EnterPreset::FadeInUp,
+                EnterPreset::TabEnter,
                 cx,
             ));
 

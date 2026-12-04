@@ -9,7 +9,7 @@ use risuko_core::i18n::I18n;
 use risuko_core::utils::format::{bytes_to_size, format_eta};
 use serde_json::Value;
 
-use super::motion::{pulsing_dot, smooth_f32};
+use super::motion::{inline_presence, pulsing_dot, smooth_f32};
 use super::theme::RisukoPalette;
 use super::{
     status_bar_color, status_dot_color, task_copy_uri, task_gid, task_is_bt, task_is_seeding,
@@ -529,7 +529,21 @@ pub fn render_task_row(
                         &[("count", &files.len().to_string())],
                     )),
             );
-        if !files_collapsed {
+        let files_sample = inline_presence(
+            SharedString::from(format!("bt-files-{gid}")),
+            !files_collapsed,
+            150,
+            110,
+            window,
+            cx,
+        );
+        if files_sample.should_render() {
+            let p = files_sample.progress.clamp(0.0, 1.0);
+            let mut list_col = v_flex()
+                .relative()
+                .top(px((1.0 - p) * -2.0))
+                .opacity(p)
+                .gap(px(4.));
             for f in files.iter().take(12) {
                 let fp = f.get("path").and_then(Value::as_str).unwrap_or("");
                 let len = task_u64(f, "length");
@@ -539,7 +553,7 @@ pub fn render_task_row(
                 } else {
                     0.0
                 };
-                sub = sub.child(
+                list_col = list_col.child(
                     v_flex()
                         .gap(px(2.))
                         .child(
@@ -572,6 +586,7 @@ pub fn render_task_row(
                         ),
                 );
             }
+            sub = sub.child(list_col);
         }
         row = row.child(sub);
     } else if selected && mirrors.len() > 1 {
