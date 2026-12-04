@@ -1,6 +1,6 @@
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::engine::util::now_secs;
@@ -35,10 +35,16 @@ struct StoreFile {
     entries: HashMap<String, CookieEntry>,
 }
 
+#[derive(Default)]
+struct PersistState {
+    dirty: bool,
+    pending_removals: HashSet<String>,
+}
+
 pub struct CookieStore {
     path: PathBuf,
     state: RwLock<StoreFile>,
-    persist_lock: Mutex<()>,
+    persist_lock: Mutex<PersistState>,
 }
 
 impl CookieStore {
@@ -62,7 +68,7 @@ impl CookieStore {
                         return Self {
                             path: backup,
                             state: RwLock::new(StoreFile::default()),
-                            persist_lock: Mutex::new(()),
+                            persist_lock: Mutex::new(PersistState::default()),
                         };
                     }
                     tracing::info!("cookie store backup created at {}", backup.display());
@@ -73,7 +79,7 @@ impl CookieStore {
         Self {
             path,
             state: RwLock::new(state),
-            persist_lock: Mutex::new(()),
+            persist_lock: Mutex::new(PersistState::default()),
         }
     }
 
@@ -96,7 +102,7 @@ impl CookieStore {
     }
 
     pub fn upsert(&self, mut entry: CookieEntry) -> Result<(), String> {
-        let persist = self.persist_lock.lock();
+        let mut persist = self.persist_lock.lock();
         let now = now_secs();
         if entry.imported_at == 0 {
             entry.imported_at = now;
@@ -121,7 +127,7 @@ impl CookieStore {
             }
         }
         let json = serialize_store(&next)?;
-        self.write_serialized(&persist, &json)?;
+        self.write_serialized(&mut persist, &json)?;
         *self.state.write() = next;
         Ok(())
     }
@@ -137,7 +143,7 @@ impl CookieStore {
                 return;
             }
         }
-        let persist = self.persist_lock.lock();
+        let mut persist = self.persist_lock.lock();
         let now = now_secs();
         let mut next = {
             let s = self.state.read();
@@ -155,26 +161,31 @@ impl CookieStore {
         let Ok(json) = serialize_store(&next) else {
             return;
         };
-        if self.write_serialized(&persist, &json).is_ok() {
+        if self.write_serialized(&mut persist, &json).is_ok() {
             *self.state.write() = next;
         }
     }
 
     pub fn remove(&self, host: &str) -> Result<bool, String> {
         let host = host.to_ascii_lowercase();
-        let persist = self.persist_lock.lock();
-        // Revoke in memory before persisting so a disk write failure cannot
-        // keep serving deleted or invalidated credentials to new downloads.
-        let snapshot = {
+        let mut persist = self.persist_lock.lock();
+        // Revoke in memory before persisting so a disk write failure cannot keep serving deleted credentials
+        let (removed, was_pending, snapshot) = {
             let mut s = self.state.write();
-            if s.entries.remove(&host).is_none() {
+            let removed = s.entries.remove(&host).is_some();
+            let was_pending = persist.pending_removals.contains(&host);
+            if !removed && !persist.dirty {
                 return Ok(false);
             }
-            s.clone()
+            if removed {
+                persist.dirty = true;
+                persist.pending_removals.insert(host);
+            }
+            (removed, was_pending, s.clone())
         };
         let json = serialize_store(&snapshot)?;
-        self.write_serialized(&persist, &json)?;
-        Ok(true)
+        self.write_serialized(&mut persist, &json)?;
+        Ok(removed || was_pending)
     }
 
     pub fn list(&self) -> Vec<CookieEntry> {
@@ -185,20 +196,32 @@ impl CookieStore {
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        let persist = self.persist_lock.lock();
-        // Revoke all in-memory entries before persisting so a disk write
-        // failure cannot keep serving cleared credentials to new downloads.
+        let mut persist = self.persist_lock.lock();
+        // Revoke all in-memory entries before persisting so a disk write failure cannot keep serving cleared credentials
         {
-            self.state.write().entries.clear();
+            let mut s = self.state.write();
+            if !s.entries.is_empty() {
+                persist.dirty = true;
+                persist
+                    .pending_removals
+                    .extend(s.entries.drain().map(|(host, _)| host));
+            }
         }
         let json = serialize_store(&StoreFile::default())?;
-        self.write_serialized(&persist, &json)?;
+        self.write_serialized(&mut persist, &json)?;
         Ok(())
     }
 
-    fn write_serialized(&self, _persist: &MutexGuard<'_, ()>, json: &str) -> Result<(), String> {
+    fn write_serialized(
+        &self,
+        persist: &mut MutexGuard<'_, PersistState>,
+        json: &str,
+    ) -> Result<(), String> {
         crate::traits::write_file_atomically(&self.path, json.as_bytes())
-            .map_err(|e| format!("write cookie store failed: {e}"))
+            .map_err(|e| format!("write cookie store failed: {e}"))?;
+        persist.dirty = false;
+        persist.pending_removals.clear();
+        Ok(())
     }
 }
 
@@ -531,7 +554,7 @@ mod tests {
         let failing = CookieStore {
             path: blocker.join(STORE_FILE),
             state: RwLock::new(store.state.read().clone()),
-            persist_lock: Mutex::new(()),
+            persist_lock: Mutex::new(PersistState::default()),
         };
 
         assert!(failing.upsert(dummy_entry("uncommitted.example")).is_err());
@@ -542,45 +565,69 @@ mod tests {
     }
 
     #[test]
-    fn failed_remove_immediately_revokes_entry_in_memory() {
+    fn failed_remove_revokes_immediately_and_persists_on_retry_after_recovery() {
         let dir = TempDir::new().unwrap();
-        let store = CookieStore::new(dir.path());
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store = CookieStore::new(&store_dir);
         store.upsert(dummy_entry("evicted.example")).unwrap();
         store.upsert(dummy_entry("other.example")).unwrap();
 
-        let blocker = dir.path().join("not-a-dir");
-        std::fs::write(&blocker, b"file").unwrap();
-        let failing = CookieStore {
-            path: blocker.join(STORE_FILE),
-            state: RwLock::new(store.state.read().clone()),
-            persist_lock: Mutex::new(()),
-        };
+        let saved_dir = dir.path().join("store-saved");
+        std::fs::rename(&store_dir, &saved_dir).unwrap();
+        std::fs::write(&store_dir, b"blocked").unwrap();
 
-        assert!(failing.remove("evicted.example").is_err());
-        assert!(failing.find_for_url("https://evicted.example/a").is_none());
-        let remaining: Vec<String> = failing.list().into_iter().map(|e| e.host).collect();
+        assert!(store.remove("evicted.example").is_err());
+        assert!(store.find_for_url("https://evicted.example/a").is_none());
+        let remaining: Vec<String> = store.list().into_iter().map(|e| e.host).collect();
         assert_eq!(remaining, vec!["other.example"]);
-        assert_eq!(failing.remove("evicted.example"), Ok(false));
+        assert!(store.remove("evicted.example").is_err());
+
+        std::fs::remove_file(&store_dir).unwrap();
+        std::fs::rename(&saved_dir, &store_dir).unwrap();
+        assert!(
+            CookieStore::new(&store_dir)
+                .find_for_url("https://evicted.example/a")
+                .is_some(),
+            "stale entry should still be on disk before retry"
+        );
+
+        assert_eq!(store.remove("evicted.example"), Ok(true));
+        assert_eq!(store.remove("evicted.example"), Ok(false));
+
+        let reloaded = CookieStore::new(&store_dir);
+        assert!(reloaded.find_for_url("https://evicted.example/a").is_none());
+        assert!(reloaded.find_for_url("https://other.example/a").is_some());
     }
 
     #[test]
-    fn failed_clear_immediately_revokes_all_entries_in_memory() {
+    fn failed_clear_revokes_immediately_and_persists_on_retry_after_recovery() {
         let dir = TempDir::new().unwrap();
-        let store = CookieStore::new(dir.path());
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store = CookieStore::new(&store_dir);
         store.upsert(dummy_entry("first.example")).unwrap();
         store.upsert(dummy_entry("second.example")).unwrap();
 
-        let blocker = dir.path().join("not-a-dir");
-        std::fs::write(&blocker, b"file").unwrap();
-        let failing = CookieStore {
-            path: blocker.join(STORE_FILE),
-            state: RwLock::new(store.state.read().clone()),
-            persist_lock: Mutex::new(()),
-        };
+        let saved_dir = dir.path().join("store-saved");
+        std::fs::rename(&store_dir, &saved_dir).unwrap();
+        std::fs::write(&store_dir, b"blocked").unwrap();
 
-        assert!(failing.clear().is_err());
-        assert!(failing.find_for_url("https://first.example/a").is_none());
-        assert!(failing.find_for_url("https://second.example/a").is_none());
-        assert!(failing.list().is_empty());
+        assert!(store.clear().is_err());
+        assert!(store.find_for_url("https://first.example/a").is_none());
+        assert!(store.find_for_url("https://second.example/a").is_none());
+        assert!(store.list().is_empty());
+        assert!(store.remove("first.example").is_err());
+
+        std::fs::remove_file(&store_dir).unwrap();
+        std::fs::rename(&saved_dir, &store_dir).unwrap();
+
+        assert_eq!(store.remove("first.example"), Ok(true));
+        assert_eq!(store.remove("second.example"), Ok(false));
+
+        let reloaded = CookieStore::new(&store_dir);
+        assert!(reloaded.find_for_url("https://first.example/a").is_none());
+        assert!(reloaded.find_for_url("https://second.example/a").is_none());
+        assert!(reloaded.list().is_empty());
     }
 }

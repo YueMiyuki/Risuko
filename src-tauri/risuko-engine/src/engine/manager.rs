@@ -25,8 +25,9 @@ use super::session::SessionManager;
 use super::speed_limiter::{parse_speed_limit, SpeedLimiter};
 use super::task::{
     generate_gid, ChunkProgress, DownloadFile, DownloadTask, Ed2kKadTaskStatus, FileUri,
-    MirrorStat, PeerInfo, TaskFileStamp, TaskKind, TaskPatch, TaskStatus, UpdateTaskOutcome,
-    UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,
+    M3u8StagingMigration, MirrorStat, PeerInfo, TaskFileStamp, TaskKind, TaskPatch, TaskStatus,
+    UpdateTaskOutcome, UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions,
+    UsenetTaskSegment,
 };
 use super::torrent::{self, TorrentEngine};
 use super::upload::UploadFileSnapshot;
@@ -1316,6 +1317,33 @@ fn same_m3u8_temp_dir_namespace(a: &DownloadTask, b: &DownloadTask, gid: &str) -
             == super::m3u8::temp_dir_prefix(gid, b_uri, &b.out)
 }
 
+fn same_m3u8_legacy_namespace(a: &DownloadTask, b: &DownloadTask) -> bool {
+    let a_uri = a.uris.first().map_or("", String::as_str);
+    let b_uri = b.uris.first().map_or("", String::as_str);
+    same_dir_path(&a.dir, &b.dir)
+        && super::m3u8::legacy_temp_dir_prefix(a_uri, &a.out)
+            == super::m3u8::legacy_temp_dir_prefix(b_uri, &b.out)
+}
+
+fn task_uses_m3u8_gid(other: &DownloadTask, task: &DownloadTask, gid: &str) -> bool {
+    other.kind == TaskKind::M3u8
+        && (other.gid == gid
+            || other
+                .m3u8_staging_migration
+                .as_ref()
+                .is_some_and(|m| m.source_gid == gid))
+        && same_m3u8_temp_dir_namespace(other, task, gid)
+}
+
+fn merge_unique_sorted(target: &mut Vec<String>, items: impl IntoIterator<Item = String>) {
+    for item in items {
+        if !target.contains(&item) {
+            target.push(item);
+        }
+    }
+    target.sort();
+}
+
 fn derive_duplicate_gid(old_gid: &str, ordinal: usize, used: &HashSet<String>) -> String {
     use sha2::{Digest, Sha256};
 
@@ -1342,8 +1370,9 @@ fn is_unfinished_m3u8(task: &DownloadTask) -> bool {
 }
 
 struct M3u8TempCleanup {
-    own_gid: Option<String>,
-    migration_target: Option<String>,
+    gid_prefixes: Vec<String>,
+    exact_owner: Option<(String, Vec<String>)>,
+    include_legacy: bool,
     dir: String,
     uri: String,
     out: String,
@@ -1351,12 +1380,21 @@ struct M3u8TempCleanup {
 
 impl M3u8TempCleanup {
     fn execute(self) {
-        if let Some(gid) = self.own_gid {
-            super::m3u8::remove_temp_dirs(&gid, &self.dir, &self.uri, &self.out);
+        let exact = self
+            .exact_owner
+            .as_ref()
+            .map(|(gid, dirs)| (gid.as_str(), dirs.as_slice()));
+        if self.gid_prefixes.is_empty() && exact.is_none() && !self.include_legacy {
+            return;
         }
-        if let Some(target_gid) = self.migration_target {
-            super::m3u8::remove_temp_dirs(&target_gid, &self.dir, &self.uri, &self.out);
-        }
+        super::m3u8::remove_temp_dirs_for(
+            &self.dir,
+            &self.uri,
+            &self.out,
+            &self.gid_prefixes,
+            exact,
+            self.include_legacy,
+        );
     }
 }
 
@@ -1365,28 +1403,48 @@ fn plan_m3u8_temp_cleanup(
     mut is_live: impl FnMut(&DownloadTask) -> bool,
     all_tasks: &[DownloadTask],
 ) -> M3u8TempCleanup {
-    let mut live_shares_gid_dir = false;
-    let mut live_uses_target = false;
-    let target_gid = task.m3u8_migration_target.as_deref();
+    let mut live_uses_own_gid = false;
+    let mut live_uses_source_gid = false;
+    let mut live_shares_legacy = false;
+    let migration = task.m3u8_staging_migration.as_ref();
+    let source_gid = migration.map(|m| m.source_gid.as_str());
     for other in all_tasks {
-        if std::ptr::eq(other, task) || !is_live(other) {
+        if std::ptr::eq(other, task) || !is_live(other) || other.kind != TaskKind::M3u8 {
             continue;
         }
-        if other.gid == task.gid
-            && other.kind == TaskKind::M3u8
-            && same_m3u8_temp_dir_namespace(other, task, &task.gid)
-        {
-            live_shares_gid_dir = true;
+        if task_uses_m3u8_gid(other, task, &task.gid) {
+            live_uses_own_gid = true;
         }
-        if let Some(target) = target_gid {
-            if other.gid == target || other.m3u8_migration_target.as_deref() == Some(target) {
-                live_uses_target = true;
+        if let Some(src) = source_gid {
+            if task_uses_m3u8_gid(other, task, src) {
+                live_uses_source_gid = true;
             }
+        }
+        if same_m3u8_legacy_namespace(other, task) {
+            live_shares_legacy = true;
+        }
+    }
+    let mut gid_prefixes = Vec::new();
+    let mut exact_owner = None;
+    if !live_uses_own_gid {
+        if let Some(mig) = migration.filter(|m| !m.shared_with_owner || !m.blocked_dirs.is_empty())
+        {
+            if !mig.migrated_dirs.is_empty() {
+                exact_owner = Some((task.gid.clone(), mig.migrated_dirs.clone()));
+            }
+        } else {
+            gid_prefixes.push(task.gid.clone());
+        }
+    }
+    if let Some(src) = source_gid {
+        if !src.is_empty() && src != task.gid && !live_uses_source_gid {
+            gid_prefixes.push(src.to_string());
         }
     }
     M3u8TempCleanup {
-        own_gid: (!live_shares_gid_dir).then(|| task.gid.clone()),
-        migration_target: target_gid.filter(|_| !live_uses_target).map(str::to_string),
+        gid_prefixes,
+        exact_owner,
+        include_legacy: !live_shares_legacy,
         dir: task.dir.clone(),
         uri: task.uris.first().cloned().unwrap_or_default(),
         out: task.out.clone(),
@@ -1401,25 +1459,22 @@ fn deduplicate_session_gids(tasks: &mut [DownloadTask]) -> bool {
         if !all_gids.insert(task.gid.clone()) {
             has_duplicate_gids = true;
         }
-        if task.m3u8_migration_target.is_some() {
+        if task.m3u8_staging_migration.is_some() {
             has_pending_migration = true;
         }
     }
     if !has_duplicate_gids && !has_pending_migration {
         return false;
     }
-    // Reserve existing pending migration targets so no other duplicate task
-    // derives a GID that collides with an in-progress migration.
     for task in tasks.iter() {
-        if let Some(target) = task.m3u8_migration_target.as_deref() {
-            if !target.is_empty() {
-                all_gids.insert(target.to_string());
+        if let Some(mig) = task.m3u8_staging_migration.as_ref() {
+            if !mig.source_gid.is_empty() {
+                all_gids.insert(mig.source_gid.clone());
             }
         }
     }
 
     let mut seen: HashMap<String, usize> = HashMap::with_capacity(tasks.len());
-    let mut claimed_targets: HashSet<String> = HashSet::new();
     let mut duplicate_ordinals: HashMap<String, usize> = HashMap::new();
     let mut changed = false;
 
@@ -1431,37 +1486,31 @@ fn deduplicate_session_gids(tasks: &mut [DownloadTask]) -> bool {
                 *count += 1;
                 *count
             };
-            let reusable_target = tasks[idx]
-                .m3u8_migration_target
-                .as_deref()
-                .filter(|existing| {
-                    !existing.is_empty()
-                        && *existing != old_gid.as_str()
-                        && !seen.contains_key(*existing)
-                        && !claimed_targets.contains(*existing)
-                        && !tasks[idx + 1..].iter().any(|t| t.gid == *existing)
-                })
-                .map(str::to_string);
-            let fresh = match reusable_target {
-                Some(existing) => existing,
-                None => {
-                    let derived = derive_duplicate_gid(&old_gid, ordinal, &all_gids);
-                    all_gids.insert(derived.clone());
-                    derived
-                }
-            };
+            let fresh = derive_duplicate_gid(&old_gid, ordinal, &all_gids);
+            all_gids.insert(fresh.clone());
             tracing::warn!(
                 "Session contained duplicate GID {}; reassigning duplicate task to {}",
                 old_gid,
                 fresh
             );
+            tasks[idx].gid = fresh.clone();
+            seen.insert(fresh.clone(), idx);
+            changed = true;
+
             if is_unfinished_m3u8(&tasks[idx]) {
-                let owner_holds_temp_dir = tasks[..idx].iter().any(|t| {
-                    t.gid == old_gid
-                        && is_unfinished_m3u8(t)
-                        && same_m3u8_temp_dir_namespace(t, &tasks[idx], &old_gid)
+                let shared_with_owner = tasks.iter().enumerate().any(|(j, other)| {
+                    j != idx
+                        && is_unfinished_m3u8(other)
+                        && task_uses_m3u8_gid(other, &tasks[idx], &old_gid)
                 });
-                if !owner_holds_temp_dir {
+                if shared_with_owner {
+                    tasks[idx].m3u8_staging_migration = Some(M3u8StagingMigration {
+                        source_gid: old_gid,
+                        shared_with_owner: true,
+                        migrated_dirs: Vec::new(),
+                        blocked_dirs: Vec::new(),
+                    });
+                } else {
                     let uri = tasks[idx].uris.first().map_or("", String::as_str);
                     let outcome = super::m3u8::migrate_temp_dirs(
                         &old_gid,
@@ -1470,69 +1519,93 @@ fn deduplicate_session_gids(tasks: &mut [DownloadTask]) -> bool {
                         uri,
                         &tasks[idx].out,
                     );
-                    if !outcome.is_complete() {
+                    if outcome.is_complete() {
+                        tasks[idx].m3u8_staging_migration = None;
+                    } else {
                         tracing::warn!(
-                            "Deferring duplicate GID reassignment {} -> {} until M3U8 temp dir migration completes (migrated={}, failed={}, read_failed={})",
+                            "M3U8 temp dir migration {} -> {} incomplete (migrated={}, failed={}, read_failed={})",
                             old_gid,
                             fresh,
                             outcome.migrated,
                             outcome.failed,
                             outcome.read_failed,
                         );
-                        claimed_targets.insert(fresh.clone());
-                        if tasks[idx].m3u8_migration_target.as_deref() != Some(fresh.as_str()) {
-                            tasks[idx].m3u8_migration_target = Some(fresh);
-                            changed = true;
-                        }
-                        continue;
+                        tasks[idx].m3u8_staging_migration = Some(M3u8StagingMigration {
+                            source_gid: old_gid,
+                            shared_with_owner: false,
+                            migrated_dirs: outcome.migrated_dirs,
+                            blocked_dirs: outcome.blocked_dirs,
+                        });
                     }
                 }
+            } else if tasks[idx].kind != TaskKind::M3u8 {
+                tasks[idx].m3u8_staging_migration = None;
             }
-            tasks[idx].gid = fresh.clone();
-            tasks[idx].m3u8_migration_target = None;
-            seen.insert(fresh, idx);
-            changed = true;
         } else if is_unfinished_m3u8(&tasks[idx]) {
-            if let Some(existing) = tasks[idx].m3u8_migration_target.clone() {
-                let usable = !existing.is_empty()
-                    && existing != old_gid
-                    && !seen.contains_key(&existing)
-                    && !claimed_targets.contains(&existing)
-                    && !tasks[idx + 1..].iter().any(|t| t.gid == existing);
-                if usable {
-                    let uri = tasks[idx].uris.first().map_or("", String::as_str);
-                    let outcome = super::m3u8::migrate_temp_dirs(
-                        &old_gid,
-                        &existing,
-                        &tasks[idx].dir,
-                        uri,
-                        &tasks[idx].out,
-                    );
-                    if outcome.is_complete() {
-                        tasks[idx].gid = existing.clone();
-                        tasks[idx].m3u8_migration_target = None;
-                        seen.insert(existing, idx);
-                        changed = true;
-                        continue;
-                    }
-                    tracing::warn!(
-                        "Pending M3U8 temp dir migration {} -> {} still incomplete (migrated={}, failed={}, read_failed={})",
-                        old_gid,
-                        existing,
-                        outcome.migrated,
-                        outcome.failed,
-                        outcome.read_failed,
-                    );
-                    claimed_targets.insert(existing);
-                } else {
-                    tasks[idx].m3u8_migration_target = None;
+            if let Some(prev) = tasks[idx].m3u8_staging_migration.clone() {
+                if prev.source_gid.is_empty() || prev.source_gid == old_gid {
+                    tasks[idx].m3u8_staging_migration = None;
                     changed = true;
+                } else {
+                    let shared = tasks.iter().enumerate().any(|(j, other)| {
+                        j != idx
+                            && is_unfinished_m3u8(other)
+                            && task_uses_m3u8_gid(other, &tasks[idx], &prev.source_gid)
+                    });
+                    if shared {
+                        if !prev.shared_with_owner {
+                            let mut next = prev;
+                            next.shared_with_owner = true;
+                            tasks[idx].m3u8_staging_migration = Some(next);
+                            changed = true;
+                        }
+                    } else {
+                        let uri = tasks[idx].uris.first().map_or("", String::as_str);
+                        let outcome = super::m3u8::migrate_temp_dirs(
+                            &prev.source_gid,
+                            &old_gid,
+                            &tasks[idx].dir,
+                            uri,
+                            &tasks[idx].out,
+                        );
+                        let is_complete = outcome.is_complete();
+                        let migrated = outcome.migrated;
+                        let failed = outcome.failed;
+                        let read_failed = outcome.read_failed;
+                        let mut next = prev;
+                        next.shared_with_owner = false;
+                        merge_unique_sorted(&mut next.migrated_dirs, outcome.migrated_dirs);
+                        next.blocked_dirs.retain(|d| {
+                            !next.migrated_dirs.contains(d)
+                                && Path::new(&tasks[idx].dir).join(d).exists()
+                        });
+                        merge_unique_sorted(&mut next.blocked_dirs, outcome.blocked_dirs);
+                        if is_complete && next.blocked_dirs.is_empty() {
+                            tasks[idx].m3u8_staging_migration = None;
+                            changed = true;
+                        } else {
+                            if !is_complete {
+                                tracing::warn!(
+                                    "Pending M3U8 temp dir migration {} -> {} still incomplete (migrated={}, failed={}, read_failed={})",
+                                    next.source_gid,
+                                    old_gid,
+                                    migrated,
+                                    failed,
+                                    read_failed,
+                                );
+                            }
+                            if tasks[idx].m3u8_staging_migration.as_ref() != Some(&next) {
+                                tasks[idx].m3u8_staging_migration = Some(next);
+                                changed = true;
+                            }
+                        }
+                    }
                 }
             }
             seen.insert(old_gid, idx);
         } else {
             if tasks[idx].kind != TaskKind::M3u8
-                && tasks[idx].m3u8_migration_target.take().is_some()
+                && tasks[idx].m3u8_staging_migration.take().is_some()
             {
                 changed = true;
             }
@@ -4359,9 +4432,11 @@ impl TaskManager {
 
     fn spawn_m3u8_download(&self, task: &DownloadTask, merged_options: Map<String, Value>) {
         let gid = task.gid.clone();
-        let uri = task.uris.first().cloned().unwrap_or_default();
+        let uris = task.uris.clone();
+        let uri = uris.first().cloned().unwrap_or_default();
         let dir = task.dir.clone();
         let out = task.out.clone();
+        let staging_migration = task.m3u8_staging_migration.clone();
         let events = self.events.clone();
         let tasks = self.tasks.clone();
         let active = self.active_downloads.clone();
@@ -4376,6 +4451,8 @@ impl TaskManager {
         let counters = Counters::new(0, 0);
         let (worker_epoch, starting) =
             self.publish_starting_worker(&gid, counters.cancel_token.clone());
+        let resolved_dir: Arc<parking_lot::Mutex<Option<super::m3u8::ResolvedM3u8TempDir>>> =
+            Arc::new(parking_lot::Mutex::new(None));
         tokio::spawn(async move {
             register_active_download(
                 &active,
@@ -4399,8 +4476,45 @@ impl TaskManager {
                 return;
             }
 
+            let staging_resume = match staging_migration {
+                Some(mig) => {
+                    let can_adopt_source = if mig.shared_with_owner {
+                        let source_active = active.read().await.contains_key(&mig.source_gid);
+                        if source_active {
+                            let tasks_guard = tasks.read().await;
+                            !tasks_guard.iter().any(|other| {
+                                other.gid == mig.source_gid
+                                    && other.kind == TaskKind::M3u8
+                                    && same_dir_path(&other.dir, &dir)
+                                    && other.uris == uris
+                                    && super::m3u8::temp_dir_prefix(
+                                        &mig.source_gid,
+                                        other.uris.first().map_or("", String::as_str),
+                                        &other.out,
+                                    ) == super::m3u8::temp_dir_prefix(
+                                        &mig.source_gid,
+                                        &uri,
+                                        &out,
+                                    )
+                            })
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    };
+                    Some(super::m3u8::M3u8StagingResume {
+                        source_gid: Some(mig.source_gid),
+                        blocked_dirs: mig.blocked_dirs,
+                        can_adopt_source,
+                        resolved_dir: Some(resolved_dir.clone()),
+                    })
+                }
+                None => None,
+            };
+
             let c = counters.clone();
-            let download_result = super::m3u8::run_m3u8_download(
+            let download_result = super::m3u8::run_m3u8_download_with_resume(
                 &gid,
                 &uri,
                 &dir,
@@ -4413,9 +4527,12 @@ impl TaskManager {
                 c.cancel_token,
                 global_limiter,
                 task_speed_limiter,
+                staging_resume,
             )
             .await;
 
+            let resolved_snapshot = resolved_dir.lock().clone();
+            let resolved_for_ok = resolved_snapshot.clone();
             finish_task(
                 &tasks,
                 &active,
@@ -4425,8 +4542,34 @@ impl TaskManager {
                 "m3u8",
                 &counters,
                 download_result,
-                |_| {},
-                |task, _| task.total_length,
+                move |task| {
+                    let Some(resolved) = resolved_snapshot else {
+                        return;
+                    };
+                    if let Some(mig) = task.m3u8_staging_migration.as_mut() {
+                        if resolved.used_own_gid {
+                            if !mig.migrated_dirs.contains(&resolved.dir_name) {
+                                mig.migrated_dirs.push(resolved.dir_name.clone());
+                                mig.migrated_dirs.sort();
+                            }
+                            mig.blocked_dirs.retain(|d| d != &resolved.dir_name);
+                            if mig.shared_with_owner && mig.blocked_dirs.is_empty() {
+                                task.m3u8_staging_migration = None;
+                            }
+                        }
+                    }
+                },
+                move |task, _| {
+                    if let Some(mig) = task.m3u8_staging_migration.as_mut() {
+                        if let Some(resolved) = resolved_for_ok {
+                            mig.migrated_dirs.retain(|d| d != &resolved.dir_name);
+                        }
+                        if mig.shared_with_owner && mig.blocked_dirs.is_empty() {
+                            task.m3u8_staging_migration = None;
+                        }
+                    }
+                    task.total_length
+                },
                 |_, e| classify_error(e, "m3u8"),
             )
             .await;
@@ -7348,8 +7491,8 @@ impl TaskManager {
         for gid in &to_evict {
             self.forget_saved_torrent_file(gid).await;
             self.drop_torrent_engine_entry(gid).await;
-            self.cleanup_m3u8_temp(gid).await;
         }
+        self.cleanup_m3u8_temps(&to_evict, false).await;
         self.cleanup_ed2k_partials(&to_evict).await;
 
         let evict: std::collections::HashSet<&str> = to_evict.iter().map(String::as_str).collect();
@@ -7361,13 +7504,37 @@ impl TaskManager {
         }
     }
 
-    async fn cleanup_m3u8_temp(&self, gid: &str) {
+    async fn cleanup_m3u8_temps(&self, target_gids: &[String], purge_all_stopped: bool) {
+        if target_gids.is_empty() {
+            return;
+        }
         let targets: Vec<_> = {
+            let target_set: HashSet<&str> = target_gids.iter().map(String::as_str).collect();
             let tasks = self.tasks.read().await;
             tasks
                 .iter()
-                .filter(|t| t.gid == gid && t.kind == TaskKind::M3u8 && t.status.is_stopped())
-                .map(|t| plan_m3u8_temp_cleanup(t, |other| !other.status.is_stopped(), &tasks))
+                .filter(|t| {
+                    t.kind == TaskKind::M3u8
+                        && t.status.is_stopped()
+                        && target_set.contains(t.gid.as_str())
+                })
+                .map(|t| {
+                    plan_m3u8_temp_cleanup(
+                        t,
+                        |other| {
+                            if purge_all_stopped {
+                                !other.status.is_stopped()
+                            } else {
+                                !target_set.contains(other.gid.as_str())
+                                    && !matches!(
+                                        other.status,
+                                        TaskStatus::Complete | TaskStatus::Removed
+                                    )
+                            }
+                        },
+                        &tasks,
+                    )
+                })
                 .collect()
         };
         if !targets.is_empty() {
@@ -7467,9 +7634,7 @@ impl TaskManager {
                 .map(|t| t.gid.clone())
                 .collect()
         };
-        for gid in &stopped_m3u8_gids {
-            self.cleanup_m3u8_temp(gid).await;
-        }
+        self.cleanup_m3u8_temps(&stopped_m3u8_gids, true).await;
         let stopped_ed2k_gids: Vec<String> = {
             let tasks = self.tasks.read().await;
             tasks
@@ -7505,7 +7670,7 @@ impl TaskManager {
                 .any(|t| t.gid == gid && t.status.is_stopped() && t.kind == TaskKind::M3u8)
         };
         if is_stopped_m3u8 {
-            self.cleanup_m3u8_temp(gid).await;
+            self.cleanup_m3u8_temps(&[gid.to_string()], false).await;
         }
         let is_stopped_ed2k = {
             let tasks = self.tasks.read().await;
@@ -12075,6 +12240,15 @@ mod tests {
             .path()
             .join(format!(".m3u8_shared.ts_{}_{hash}", tasks[5].gid));
         assert!(!case3_stolen.exists());
+        assert_eq!(
+            tasks[5].m3u8_staging_migration,
+            Some(M3u8StagingMigration {
+                source_gid: "dup3".to_string(),
+                shared_with_owner: true,
+                migrated_dirs: Vec::new(),
+                blocked_dirs: Vec::new(),
+            })
+        );
     }
 
     #[test]
@@ -12103,36 +12277,34 @@ mod tests {
         std::fs::write(old2.join("seg1"), b"seg-two").unwrap();
 
         let expected_fresh = derive_duplicate_gid("dup", 1, &HashSet::from(["dup".to_string()]));
-        let blocker = dir
-            .path()
-            .join(format!(".m3u8_a.ts_{expected_fresh}_{hash2}"));
+        let new1_name = format!(".m3u8_a.ts_{expected_fresh}_{hash1}");
+        let blocker_name = format!(".m3u8_a.ts_{expected_fresh}_{hash2}");
+        let blocker = dir.path().join(&blocker_name);
         std::fs::create_dir_all(&blocker).unwrap();
 
         let mut tasks = vec![make_task("dup", TaskStatus::Paused), m3u8];
 
-        // First pass: hash1 moves to expected_fresh, hash2 conflicts -> keep old gid & persist target.
         assert!(deduplicate_session_gids(&mut tasks));
-        assert_eq!(tasks[1].gid, "dup");
+        assert_eq!(tasks[0].gid, "dup");
+        assert_eq!(tasks[1].gid, expected_fresh);
         assert_eq!(
-            tasks[1].m3u8_migration_target.as_deref(),
-            Some(expected_fresh.as_str())
+            tasks[1].m3u8_staging_migration,
+            Some(M3u8StagingMigration {
+                source_gid: "dup".to_string(),
+                shared_with_owner: false,
+                migrated_dirs: vec![new1_name.clone()],
+                blocked_dirs: vec![blocker_name],
+            })
         );
         assert!(!old1.exists());
         assert!(old2.exists());
-        let new1 = dir
-            .path()
-            .join(format!(".m3u8_a.ts_{expected_fresh}_{hash1}"));
+        let new1 = dir.path().join(&new1_name);
         assert_eq!(std::fs::read(new1.join("seg0")).unwrap(), b"seg-one");
 
-        // Second pass while still blocked: no redundant mutation, mapping preserved.
         assert!(!deduplicate_session_gids(&mut tasks));
-        assert_eq!(tasks[1].gid, "dup");
-        assert_eq!(
-            tasks[1].m3u8_migration_target.as_deref(),
-            Some(expected_fresh.as_str())
-        );
+        assert_eq!(tasks[1].gid, expected_fresh);
+        assert!(tasks[1].m3u8_staging_migration.is_some());
 
-        // Insert another duplicate ahead of the pending M3U8 task and clear the blocker.
         std::fs::remove_dir_all(&blocker).unwrap();
         tasks.insert(1, make_task("dup", TaskStatus::Complete));
 
@@ -12140,7 +12312,7 @@ mod tests {
         assert_ne!(tasks[1].gid, "dup");
         assert_ne!(tasks[1].gid, expected_fresh);
         assert_eq!(tasks[2].gid, expected_fresh);
-        assert_eq!(tasks[2].m3u8_migration_target, None);
+        assert_eq!(tasks[2].m3u8_staging_migration, None);
         assert!(!old2.exists());
         let new2 = dir
             .path()
@@ -12172,8 +12344,6 @@ mod tests {
 
         let original_session = vec![make_task("dup", TaskStatus::Paused), m3u8];
 
-        // First run migrates the temp dir to the deterministic target, then simulates a crash
-        // before the repaired session is saved to disk.
         let mut first_run = original_session.clone();
         assert!(deduplicate_session_gids(&mut first_run));
         let first_gid = first_run[1].gid.clone();
@@ -12187,12 +12357,10 @@ mod tests {
             b"persisted-seg"
         );
 
-        // Second run reloads the unmodified session and derives the exact same GID, adopting
-        // the already-migrated temp dir without stranding it.
         let mut restarted = original_session;
         assert!(deduplicate_session_gids(&mut restarted));
         assert_eq!(restarted[1].gid, first_gid);
-        assert_eq!(restarted[1].m3u8_migration_target, None);
+        assert_eq!(restarted[1].m3u8_staging_migration, None);
         assert_eq!(
             std::fs::read(migrated_dir.join("seg0")).unwrap(),
             b"persisted-seg"
@@ -12206,9 +12374,8 @@ mod tests {
         let target_gid = "1234567890abcdef";
         let hash1 = "0123456789abcdef";
         let hash2 = "fedcba9876543210";
-        let moved1 = dir
-            .path()
-            .join(format!(".m3u8_video.ts_{target_gid}_{hash1}"));
+        let moved1_name = format!(".m3u8_video.ts_{target_gid}_{hash1}");
+        let moved1 = dir.path().join(&moved1_name);
         let remaining2 = dir.path().join(format!(".m3u8_video.ts_dup_{hash2}"));
         std::fs::create_dir_all(&moved1).unwrap();
         std::fs::create_dir_all(&remaining2).unwrap();
@@ -12216,7 +12383,7 @@ mod tests {
         std::fs::write(remaining2.join("seg1"), b"still-old").unwrap();
 
         let mut m3u8 = DownloadTask::new_simple_protocol(
-            "dup".into(),
+            target_gid.into(),
             TaskKind::M3u8,
             "https://e.com/p.m3u8".into(),
             "video.ts".into(),
@@ -12226,12 +12393,17 @@ mod tests {
             Map::new(),
         );
         m3u8.status = TaskStatus::Paused;
-        m3u8.m3u8_migration_target = Some(target_gid.to_string());
+        m3u8.m3u8_staging_migration = Some(M3u8StagingMigration {
+            source_gid: "dup".to_string(),
+            shared_with_owner: false,
+            migrated_dirs: vec![moved1_name],
+            blocked_dirs: Vec::new(),
+        });
 
         let mut tasks = vec![m3u8];
         assert!(deduplicate_session_gids(&mut tasks));
         assert_eq!(tasks[0].gid, target_gid);
-        assert_eq!(tasks[0].m3u8_migration_target, None);
+        assert_eq!(tasks[0].m3u8_staging_migration, None);
         assert!(!remaining2.exists());
         let moved2 = dir
             .path()
@@ -12244,15 +12416,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deduplicate_session_gids_persists_repaired_session_on_startup_and_cleans_pending_target(
+    async fn deduplicate_session_gids_persists_repaired_session_on_startup_and_preserves_unowned_target_on_remove(
     ) {
         let dir = tempfile::TempDir::new().unwrap();
         let dl_dir = dir.path().join("downloads");
         std::fs::create_dir_all(&dl_dir).unwrap();
         let dl_dir_str = dl_dir.to_string_lossy().into_owned();
 
-        let hash = "0123456789abcdef";
-        let old_dir = dl_dir.join(format!(".m3u8_clip.ts_dup_{hash}"));
+        let hash1 = "0123456789abcdef";
+        let hash2 = "fedcba9876543210";
+        let old_dir = dl_dir.join(format!(".m3u8_clip.ts_dup_{hash1}"));
         std::fs::create_dir_all(&old_dir).unwrap();
         std::fs::write(old_dir.join("seg0"), b"startup-seg").unwrap();
 
@@ -12275,26 +12448,30 @@ mod tests {
 
         let mgr = make_test_manager_with_system_in(&dir, Map::new()).await;
 
-        // Repaired GID must already be persisted to session.json on startup without an explicit save.
         let persisted = session.load();
         assert_eq!(persisted.len(), 2);
         assert_eq!(persisted[0].gid, "dup");
         assert_ne!(persisted[1].gid, "dup");
-        assert_eq!(persisted[1].m3u8_migration_target, None);
-        let migrated_dir = dl_dir.join(format!(".m3u8_clip.ts_{}_{hash}", persisted[1].gid));
+        assert_eq!(persisted[1].m3u8_staging_migration, None);
+        let migrated_dir = dl_dir.join(format!(".m3u8_clip.ts_{}_{hash1}", persisted[1].gid));
         assert!(!old_dir.exists());
         assert_eq!(
             std::fs::read(migrated_dir.join("seg0")).unwrap(),
             b"startup-seg"
         );
 
-        // Removing a task with a pending migration target removes both old and target staging dirs.
-        let pending_gid = "pendingold";
-        let pending_target = "pendingtarget01";
-        let pending_old_dir = dl_dir.join(format!(".m3u8_part.ts_{pending_gid}_{hash}"));
-        let pending_new_dir = dl_dir.join(format!(".m3u8_part.ts_{pending_target}_{hash}"));
+        let pending_source = "pendingold";
+        let pending_gid = "pendingtarget01";
+        let owned_name = format!(".m3u8_part.ts_{pending_gid}_{hash1}");
+        let foreign_name = format!(".m3u8_part.ts_{pending_gid}_{hash2}");
+        let pending_old_dir = dl_dir.join(format!(".m3u8_part.ts_{pending_source}_{hash2}"));
+        let pending_owned_dir = dl_dir.join(&owned_name);
+        let pending_foreign_dir = dl_dir.join(&foreign_name);
         std::fs::create_dir_all(&pending_old_dir).unwrap();
-        std::fs::create_dir_all(&pending_new_dir).unwrap();
+        std::fs::create_dir_all(&pending_owned_dir).unwrap();
+        std::fs::create_dir_all(&pending_foreign_dir).unwrap();
+        std::fs::write(pending_foreign_dir.join("keep"), b"pre-existing").unwrap();
+
         let mut pending_task = DownloadTask::new_simple_protocol(
             pending_gid.into(),
             TaskKind::M3u8,
@@ -12306,12 +12483,130 @@ mod tests {
             Map::new(),
         );
         pending_task.status = TaskStatus::Paused;
-        pending_task.m3u8_migration_target = Some(pending_target.to_string());
+        pending_task.m3u8_staging_migration = Some(M3u8StagingMigration {
+            source_gid: pending_source.to_string(),
+            shared_with_owner: false,
+            migrated_dirs: vec![owned_name],
+            blocked_dirs: vec![foreign_name],
+        });
         mgr.tasks.write().await.push(pending_task);
 
         mgr.remove(pending_gid).await.unwrap();
         assert!(!pending_old_dir.exists());
-        assert!(!pending_new_dir.exists());
+        assert!(!pending_owned_dir.exists());
+        assert_eq!(
+            std::fs::read(pending_foreign_dir.join("keep")).unwrap(),
+            b"pre-existing"
+        );
+    }
+
+    #[test]
+    fn plan_m3u8_temp_cleanup_protects_legacy_dir_for_live_task_with_different_gid() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl_dir = dir.path().to_string_lossy().into_owned();
+        let hash = "0123456789abcdef";
+
+        let stopped_own = dir.path().join(format!(".m3u8_video.ts_gida_{hash}"));
+        let live_own = dir.path().join(format!(".m3u8_video.ts_gidb_{hash}"));
+        let legacy = dir.path().join(format!(".m3u8_video.ts_{hash}"));
+        for d in [&stopped_own, &live_own, &legacy] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(legacy.join("seg0"), b"legacy-seg").unwrap();
+
+        let mut stopped = DownloadTask::new_simple_protocol(
+            "gida".into(),
+            TaskKind::M3u8,
+            "https://e.com/a.m3u8".into(),
+            "video.ts".into(),
+            0,
+            dl_dir.clone(),
+            None,
+            Map::new(),
+        );
+        stopped.status = TaskStatus::Complete;
+
+        let mut live = DownloadTask::new_simple_protocol(
+            "gidb".into(),
+            TaskKind::M3u8,
+            "https://e.com/b.m3u8".into(),
+            "video.ts".into(),
+            0,
+            dl_dir,
+            None,
+            Map::new(),
+        );
+        live.status = TaskStatus::Paused;
+
+        let tasks = vec![stopped, live];
+        plan_m3u8_temp_cleanup(&tasks[0], |other| !other.status.is_stopped(), &tasks).execute();
+
+        assert!(!stopped_own.exists());
+        assert!(live_own.exists());
+        assert_eq!(std::fs::read(legacy.join("seg0")).unwrap(), b"legacy-seg");
+
+        plan_m3u8_temp_cleanup(&tasks[1], |other| !other.status.is_stopped(), &tasks).execute();
+        assert!(!live_own.exists());
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn deduplicate_session_gids_keeps_shared_alias_for_multiple_duplicate_m3u8_tasks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl_dir = dir.path().to_string_lossy().into_owned();
+        let hash1 = "0123456789abcdef";
+        let hash2 = "fedcba9876543210";
+        let old1 = dir.path().join(format!(".m3u8_shared.ts_dup_{hash1}"));
+        let old2 = dir.path().join(format!(".m3u8_shared.ts_dup_{hash2}"));
+        std::fs::create_dir_all(&old1).unwrap();
+        std::fs::create_dir_all(&old2).unwrap();
+
+        let make_m3u8 = |uri: &str| {
+            let mut task = DownloadTask::new_simple_protocol(
+                "dup".into(),
+                TaskKind::M3u8,
+                uri.into(),
+                "shared.ts".into(),
+                0,
+                dl_dir.clone(),
+                None,
+                Map::new(),
+            );
+            task.status = TaskStatus::Paused;
+            task
+        };
+
+        let mut tasks = vec![
+            make_task("dup", TaskStatus::Paused),
+            make_m3u8("https://e.com/ep1.m3u8"),
+            make_m3u8("https://e.com/ep2.m3u8"),
+        ];
+
+        assert!(deduplicate_session_gids(&mut tasks));
+        assert_eq!(tasks[0].gid, "dup");
+        assert_ne!(tasks[1].gid, "dup");
+        assert_ne!(tasks[2].gid, "dup");
+        assert_ne!(tasks[1].gid, tasks[2].gid);
+        assert!(old1.exists());
+        assert!(old2.exists());
+        assert_eq!(
+            tasks[1].m3u8_staging_migration,
+            Some(M3u8StagingMigration {
+                source_gid: "dup".to_string(),
+                shared_with_owner: true,
+                migrated_dirs: Vec::new(),
+                blocked_dirs: Vec::new(),
+            })
+        );
+        assert_eq!(
+            tasks[2].m3u8_staging_migration,
+            Some(M3u8StagingMigration {
+                source_gid: "dup".to_string(),
+                shared_with_owner: true,
+                migrated_dirs: Vec::new(),
+                blocked_dirs: Vec::new(),
+            })
+        );
     }
 
     #[tokio::test]

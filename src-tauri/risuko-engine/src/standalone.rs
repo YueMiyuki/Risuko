@@ -357,9 +357,9 @@ mod tests {
     }
 
     #[test]
-    fn app_identifier_matches_tauri_config() {
-        let conf: Value = serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
-        assert_eq!(conf["identifier"], APP_CONFIG_DIR_NAME);
+    fn app_identifier_matches_desktop_bundler() {
+        let bundler = include_str!("../../../scripts/bundle-desktop.mjs");
+        assert!(bundler.contains(&format!("<string>{APP_CONFIG_DIR_NAME}</string>")));
     }
 
     #[test]

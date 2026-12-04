@@ -368,6 +368,17 @@ pub struct MirrorStat {
     pub state: MirrorState,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct M3u8StagingMigration {
+    pub source_gid: String,
+    #[serde(default)]
+    pub shared_with_owner: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migrated_dirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_dirs: Vec<String>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DownloadTask {
     pub gid: String,
@@ -428,7 +439,7 @@ pub struct DownloadTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub m3u8_migration_target: Option<String>,
+    pub m3u8_staging_migration: Option<M3u8StagingMigration>,
     pub created_at: u64,
     #[serde(default)]
     pub seeding_since: u64,
