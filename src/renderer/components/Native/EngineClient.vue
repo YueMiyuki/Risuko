@@ -1113,9 +1113,9 @@ export default {
 				let activeTasksFetched = false;
 				const wantsActiveRows =
 					!hidden &&
+					!this.listDirty &&
 					(taskStore.currentList === "active" ||
 						(taskStore.currentList === "all" &&
-							!this.listDirty &&
 							this.activePatchTicks < 20 &&
 							taskStore.hasLoadedCurrentList()));
 				const activeKeys = wantsActiveRows ? TASK_LIST_KEYS : ACTIVE_POLL_KEYS;
@@ -1156,7 +1156,7 @@ export default {
 					const list = taskStore.currentList;
 					const hasFullActiveRows = wantsActiveRows && activeTasksFetched;
 					let handled = false;
-					if (hasFullActiveRows && list === "active") {
+					if (hasFullActiveRows && list === "active" && !dirty) {
 						handled = taskStore.applyActiveList(activeTasksForLowSpeedCheck);
 					} else if (
 						hasFullActiveRows &&
@@ -1183,9 +1183,6 @@ export default {
 						this.listDirty = false;
 						this.activePatchTicks = 0;
 						await taskStore.fetchList({ light: !dirty }).catch(() => {});
-					} else if (dirty) {
-						this.listDirty = false;
-						this.activePatchTicks = 0;
 					}
 				}
 

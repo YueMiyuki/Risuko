@@ -159,7 +159,6 @@ where
         next_read_offset += len as u64;
     }
 
-    let mut wrote_failed = false;
     let mut transfer_result: Result<(), String> = Ok(());
 
     'transfer: while !reads.is_empty() {
@@ -208,9 +207,8 @@ where
                 }
 
                 if let Err(e) = local_file.write_all(&data).await {
-                    wrote_failed = true;
-                    transfer_result = Err(format!("Failed to write: {e}"));
-                    break 'transfer;
+                    drop(reads);
+                    return Err(format!("Failed to write: {e}"));
                 }
 
                 bytes_downloaded += n as u64;
@@ -248,7 +246,6 @@ where
     match (transfer_result, flush_result) {
         (Ok(()), Ok(())) => Ok(bytes_downloaded),
         (Ok(()), Err(flush_err)) => Err(flush_err),
-        (Err(err), _) if wrote_failed => Err(err),
         (Err(_), Err(flush_err)) => Err(flush_err),
         (Err(err), Ok(())) => Err(err),
     }
@@ -328,6 +325,9 @@ pub async fn run_sftp_download(
     retry_transient(options, &cancel_token, || sftp_attempt(&job)).await?;
 
     crate::engine::http::verify_checksum_option(&output.part_path, options).await?;
+    if cancel_token.is_cancelled() {
+        return Err("Download cancelled".to_string());
+    }
 
     let final_path = super::ftp_download::finalize_download(
         &output.part_path,
@@ -801,6 +801,94 @@ mod tests {
                 .err()
                 .is_some_and(|err| err.starts_with("Failed to flush:")),
             "{result:?}"
+        );
+    }
+
+    #[derive(Default)]
+    struct DeferredWriteErrorWriter {
+        write_calls: usize,
+        flush_calls: usize,
+        fail_next_write: bool,
+        written: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncWrite for DeferredWriteErrorWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.write_calls += 1;
+            if self.write_calls == 1 {
+                self.fail_next_write = true;
+                return std::task::Poll::Ready(Ok(buf.len()));
+            }
+            if self.fail_next_write {
+                self.fail_next_write = false;
+                return std::task::Poll::Ready(Err(std::io::Error::other("disk full")));
+            }
+            self.written.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flush_calls += 1;
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_read_loop_does_not_flush_newer_bytes_after_write_error() {
+        let mut local_file =
+            tokio::io::BufWriter::with_capacity(16, DeferredWriteErrorWriter::default());
+        let completed = AtomicU64::new(0);
+        let speed = AtomicU64::new(0);
+        let cancel = CancellationToken::new();
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+
+        let err = run_sftp_read_loop(
+            |offset, len| async move {
+                let bytes: &[u8] = match offset {
+                    0 => b"0123456789",
+                    10 => b"abcdefghij",
+                    20 => b"klmnopqrst",
+                    _ => b"",
+                };
+                Ok(chunk(offset, len, &bytes[..len.min(bytes.len())]))
+            },
+            &mut local_file,
+            30,
+            0,
+            10,
+            &completed,
+            &speed,
+            &cancel,
+            &throttle,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err, "Failed to write: disk full");
+        let inner = local_file.into_inner();
+        assert_eq!(inner.write_calls, 2);
+        assert_eq!(inner.flush_calls, 0);
+        assert!(
+            inner.written.is_empty(),
+            "newer buffered bytes must not be flushed after a write error"
         );
     }
 }

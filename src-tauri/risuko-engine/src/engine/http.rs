@@ -5170,7 +5170,10 @@ mod tests {
         assert!(writer.send(Bytes::from_static(b"small-chunk")).await);
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        while completed.load(Ordering::Relaxed) < 11 {
+        while completed.load(Ordering::Relaxed) < 11
+            || worker_completed.load(Ordering::Relaxed) < 11
+            || piece_completed.load(Ordering::Relaxed) < 11
+        {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "ChunkWriter did not flush partial buffer within deadline"

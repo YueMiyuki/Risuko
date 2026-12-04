@@ -209,7 +209,6 @@ where
     let mut last_speed_time = Instant::now();
     let mut interval_bytes: u64 = 0;
     let mut ema = SpeedEma::new();
-    let mut wrote_failed = false;
 
     let transfer_result: Result<(), String> = loop {
         if cancel_token.is_cancelled() {
@@ -240,8 +239,7 @@ where
         }
 
         if let Err(e) = file.write_all(&buf[..n]).await {
-            wrote_failed = true;
-            break Err(format!("Failed to write: {e}"));
+            return Err(format!("Failed to write: {e}"));
         }
 
         bytes_downloaded += n as u64;
@@ -267,7 +265,6 @@ where
     match (transfer_result, flush_result) {
         (Ok(()), Ok(())) => Ok(bytes_downloaded),
         (Ok(()), Err(flush_err)) => Err(flush_err),
-        (Err(err), _) if wrote_failed => Err(err),
         (Err(_), Err(flush_err)) => Err(flush_err),
         (Err(err), Ok(())) => Err(err),
     }
@@ -365,6 +362,9 @@ pub async fn run_ftp_ftps_download(
     connections.store(0, Ordering::Relaxed);
 
     crate::engine::http::verify_checksum_option(&output.part_path, options).await?;
+    if cancel_token.is_cancelled() {
+        return Err("Download cancelled".to_string());
+    }
 
     let final_path = finalize_download(
         &output.part_path,
@@ -698,14 +698,20 @@ where
             outcome = &mut attempt_fut => outcome,
             _ = cancel_token.cancelled() => {
                 match tokio::time::timeout(CANCEL_GRACE_TIMEOUT, &mut attempt_fut).await {
-                    Ok(Ok(())) => return Ok(()),
                     Ok(Err(error)) if !is_transient_error(&error) => return Err(error),
-                    Ok(Err(_)) | Err(_) => return Err("Download cancelled".to_string()),
+                    Ok(Ok(())) | Ok(Err(_)) | Err(_) => {
+                        return Err("Download cancelled".to_string());
+                    }
                 }
             }
         };
         let error = match outcome {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if cancel_token.is_cancelled() {
+                    return Err("Download cancelled".to_string());
+                }
+                return Ok(());
+            }
             Err(error) => error,
         };
         tries += 1;
@@ -1339,5 +1345,144 @@ mod tests {
 
         assert_eq!(result, Err("Download cancelled".to_string()));
         assert_eq!(fs::read(&part_path).unwrap(), b"graceful flush");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_transient_returns_cancelled_when_attempt_finishes_ok_during_cancel_grace() {
+        let options = Map::new();
+        let token = CancellationToken::new();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (finish_tx, finish_rx) = oneshot::channel();
+        let started_tx = StdMutex::new(Some(started_tx));
+        let finish_rx = StdMutex::new(Some(finish_rx));
+        let finished_during_grace = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let canceller = token.clone();
+        let driver = tokio::spawn(async move {
+            started_rx.await.unwrap();
+            canceller.cancel();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = finish_tx.send(());
+        });
+
+        let flag = Arc::clone(&finished_during_grace);
+        let result = retry_transient(&options, &token, || {
+            let started_tx = started_tx.lock().unwrap().take();
+            let finish_rx = finish_rx.lock().unwrap().take();
+            let flag = Arc::clone(&flag);
+            async move {
+                if let Some(tx) = started_tx {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = finish_rx {
+                    let _ = rx.await;
+                }
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await;
+        driver.await.unwrap();
+
+        assert!(finished_during_grace.load(Ordering::SeqCst));
+        assert_eq!(result, Err("Download cancelled".to_string()));
+    }
+
+    struct MultiChunkReader {
+        chunks: std::collections::VecDeque<&'static [u8]>,
+    }
+
+    impl tokio::io::AsyncRead for MultiChunkReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(chunk) = self.chunks.pop_front() {
+                buf.put_slice(chunk);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Default)]
+    struct DeferredWriteErrorWriter {
+        write_calls: usize,
+        flush_calls: usize,
+        fail_next_write: bool,
+        written: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncWrite for DeferredWriteErrorWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.write_calls += 1;
+            if self.write_calls == 1 {
+                // Simulate a deferred async write failure: batch 1 is reported as
+                // accepted now, not persisted, and surfaces its error on the next write.
+                self.fail_next_write = true;
+                return Poll::Ready(Ok(buf.len()));
+            }
+            if self.fail_next_write {
+                self.fail_next_write = false;
+                return Poll::Ready(Err(io::Error::other("disk full")));
+            }
+            self.written.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flush_calls += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_ftp_stream_does_not_flush_newer_bytes_after_write_error() {
+        let mut reader = MultiChunkReader {
+            chunks: std::collections::VecDeque::from([
+                &b"0123456789"[..],
+                &b"abcdefghij"[..],
+                &b"klmnopqrst"[..],
+            ]),
+        };
+        let mut writer =
+            tokio::io::BufWriter::with_capacity(16, DeferredWriteErrorWriter::default());
+        let completed = AtomicU64::new(0);
+        let speed = AtomicU64::new(0);
+        let cancel = CancellationToken::new();
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+
+        let err = copy_ftp_stream_to_file(
+            &mut reader,
+            &mut writer,
+            0,
+            &completed,
+            &speed,
+            &cancel,
+            &throttle,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err, "Failed to write: disk full");
+        let inner = writer.into_inner();
+        assert_eq!(inner.write_calls, 2);
+        assert_eq!(inner.flush_calls, 0);
+        assert!(
+            inner.written.is_empty(),
+            "newer buffered bytes must not be flushed after a write error"
+        );
     }
 }

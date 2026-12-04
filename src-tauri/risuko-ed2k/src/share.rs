@@ -892,6 +892,32 @@ pub async fn remember_complete_file(
     .map_err(|e| format!("Known-file task failed: {e}"))?
 }
 
+enum KnownCheck {
+    Hit(VerifiedFile),
+    Miss(FileStamp),
+}
+
+fn check_known_file(
+    config_dir: &Path,
+    path: &Path,
+    file_hash: &[u8; 16],
+    file_size: u64,
+) -> Result<KnownCheck, String> {
+    let stamp = stamp_of(path)?;
+    if stamp.len != file_size {
+        return Err(format!(
+            "{} is {} bytes, expected {}",
+            path.display(),
+            stamp.len,
+            file_size
+        ));
+    }
+    if let Some(hashset) = load_known(config_dir, file_hash, path, stamp) {
+        return Ok(KnownCheck::Hit(VerifiedFile { hashset, stamp }));
+    }
+    Ok(KnownCheck::Miss(stamp))
+}
+
 pub async fn verify_complete_file(
     config_dir: PathBuf,
     path: PathBuf,
@@ -899,6 +925,25 @@ pub async fn verify_complete_file(
     file_size: u64,
     cancel: CancellationToken,
 ) -> Result<VerifiedFile, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    let precheck = {
+        let config_dir = config_dir.clone();
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            check_known_file(&config_dir, &path, &file_hash, file_size)
+        })
+        .await
+        .map_err(|e| format!("Hash task failed: {e}"))??
+    };
+    if let KnownCheck::Hit(verified) = precheck {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        return Ok(verified);
+    }
+
     let _permit = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err("cancelled".to_string()),
@@ -907,18 +952,10 @@ pub async fn verify_complete_file(
         }
     };
     tokio::task::spawn_blocking(move || {
-        let stamp = stamp_of(&path)?;
-        if stamp.len != file_size {
-            return Err(format!(
-                "{} is {} bytes, expected {}",
-                path.display(),
-                stamp.len,
-                file_size
-            ));
-        }
-        if let Some(hashset) = load_known(&config_dir, &file_hash, &path, stamp) {
-            return Ok(VerifiedFile { hashset, stamp });
-        }
+        let stamp = match check_known_file(&config_dir, &path, &file_hash, file_size)? {
+            KnownCheck::Hit(verified) => return Ok(verified),
+            KnownCheck::Miss(stamp) => stamp,
+        };
         let (hash, hashset) = hash_file(&path, &cancel).map_err(|e| {
             if e.kind() == io::ErrorKind::Interrupted {
                 "cancelled".to_string()
@@ -1233,5 +1270,39 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn verify_complete_file_returns_cached_hit_without_waiting_for_hash_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(64);
+        let path = write(dir.path(), "cached.bin", &bytes);
+        let (hash, set) = hash_file(&path, &CancellationToken::new()).unwrap();
+        let config = dir.path().join("cfg");
+        remember_complete_file(config.clone(), path.clone(), hash, set.clone())
+            .await
+            .unwrap();
+
+        let _permits = verify_slots()
+            .acquire_many(max_hash_workers() as u32)
+            .await
+            .unwrap();
+        assert_eq!(verify_slots().available_permits(), 0);
+
+        let verified = tokio::time::timeout(
+            Duration::from_secs(2),
+            verify_complete_file(
+                config,
+                path.clone(),
+                hash,
+                bytes.len() as u64,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("cached verify_complete_file must not block on verify_slots")
+        .unwrap();
+        assert_eq!(verified.hashset, set);
+        assert_eq!(verified.stamp, FileStamp::of(&path).unwrap());
     }
 }

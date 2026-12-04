@@ -234,6 +234,15 @@ impl BlockChecks {
         target: &PartFile<'_>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<(), String> {
+        self.verify_with_hook(target, cancel, |_| {}).await
+    }
+
+    async fn verify_with_hook(
+        &self,
+        target: &PartFile<'_>,
+        cancel: &tokio_util::sync::CancellationToken,
+        mut after_block: impl FnMut(usize),
+    ) -> Result<(), String> {
         if cancel.is_cancelled() {
             return Err("cancelled".into());
         }
@@ -283,17 +292,19 @@ impl BlockChecks {
             let senders = std::mem::take(&mut tree.senders[index]);
             if hashed == tree.leaves.hashes[index] {
                 tree.verified[index] = true;
-                continue;
-            }
-            let alone = senders.len() == 1;
-            for sender in senders {
-                if sender != UNKNOWN_SENDER {
-                    let strikes = strikes.entry(sender).or_default();
-                    *strikes = if alone { MAX_STRIKES } else { *strikes + 1 };
+            } else {
+                let alone = senders.len() == 1;
+                for sender in senders {
+                    if sender != UNKNOWN_SENDER {
+                        let strikes = strikes.entry(sender).or_default();
+                        *strikes = if alone { MAX_STRIKES } else { *strikes + 1 };
+                    }
                 }
+                target.plan().unsettle(start, end);
+                target.completed.fetch_sub(end - start, Ordering::Relaxed);
             }
-            target.plan().unsettle(start, end);
-            target.completed.fetch_sub(end - start, Ordering::Relaxed);
+            drop(inner);
+            after_block(index);
         }
         Ok(())
     }
@@ -678,24 +689,38 @@ mod tests {
         part.learn();
         part.arrive(1, 0, 4096, true);
 
-        let cancelled = tokio_util::sync::CancellationToken::new();
-        cancelled.cancel();
+        let cancel = tokio_util::sync::CancellationToken::new();
         let err = part
             .checks
-            .verify(&part.target(), &cancelled)
+            .verify_with_hook(&part.target(), &cancel, |index| {
+                if index == 0 {
+                    cancel.cancel();
+                }
+            })
             .await
             .unwrap_err();
         assert_eq!(err, "cancelled");
         assert!(!part.checks.all_verified());
+        {
+            let inner = part.checks.inner();
+            let tree = inner.tree.as_ref().unwrap();
+            assert_eq!(tree.verified, vec![true, false, false, false]);
+            assert_eq!(tree.checking, vec![false, false, false, false]);
+        }
 
         let mut file = None;
-        let hash_err = hash_range(&part.path, &mut file, 0, 4096, &cancelled)
+        let hash_err = hash_range(&part.path, &mut file, 0, 4096, &cancel)
             .await
             .unwrap_err();
         assert_eq!(hash_err, "cancelled");
 
         let fresh = tokio_util::sync::CancellationToken::new();
-        part.checks.verify(&part.target(), &fresh).await.unwrap();
+        let mut resumed_blocks = Vec::new();
+        part.checks
+            .verify_with_hook(&part.target(), &fresh, |index| resumed_blocks.push(index))
+            .await
+            .unwrap();
+        assert_eq!(resumed_blocks, vec![1, 2, 3]);
         assert!(part.checks.all_verified());
     }
 }

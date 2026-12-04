@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    io,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -674,51 +675,50 @@ async fn run_receive(
     match format {
         BlobFormat::Raw => {
             let name = files.first().map(|f| f.name.as_str()).unwrap_or("");
-            let target = dedupe_path(dest_dir.join(sanitize_rel_path(name))).await;
+            let target = dest_dir.join(sanitize_rel_path(name));
             if let Some(parent) = target.parent() {
-                tokio::fs::create_dir_all(parent).await.ok();
+                tokio::fs::create_dir_all(parent).await?;
             }
+            let mut reserved = reserve_target_path(target).await?;
             store
                 .blobs()
                 .export_with_opts(ExportOptions {
                     hash,
                     mode: ExportMode::TryReference,
-                    target,
+                    target: reserved.path().to_path_buf(),
                 })
                 .await?;
+            reserved.disarm();
         }
         _ => {
             let collection = Collection::load(hash, &store).await?;
             let mut created_dirs: HashSet<PathBuf> = HashSet::new();
-            let mut planned: Vec<(iroh_blobs::Hash, PathBuf)> =
-                Vec::with_capacity(collection.len());
+            let mut planned: Vec<(Hash, PathBuf)> = Vec::with_capacity(collection.len());
             for (name, child) in collection.iter() {
                 let target = dest_dir.join(sanitize_rel_path(name));
                 if let Some(parent) = target.parent() {
                     if !created_dirs.contains(parent) {
-                        tokio::fs::create_dir_all(parent).await.ok();
+                        tokio::fs::create_dir_all(parent).await?;
                         created_dirs.insert(parent.to_path_buf());
                     }
                 }
                 planned.push((*child, target));
             }
-            let mut reserved_targets: HashSet<ReservedPathKey> =
-                HashSet::with_capacity(planned.len());
-            let mut targets: Vec<(iroh_blobs::Hash, PathBuf)> = Vec::with_capacity(planned.len());
-            for (child, target) in planned {
-                let target = dedupe_path_with_reserved(target, &mut reserved_targets).await;
-                targets.push((child, target));
-            }
-            if targets.len() <= 1 {
-                if let Some((child, target)) = targets.into_iter().next() {
-                    store
-                        .blobs()
-                        .export_with_opts(ExportOptions {
-                            hash: child,
-                            mode: ExportMode::TryReference,
-                            target,
-                        })
-                        .await?;
+            let reserved = reserve_collection_targets(planned).await?;
+            let groups = group_targets_by_hash(reserved);
+            if groups.len() <= 1 {
+                if let Some((child, group_targets)) = groups.into_iter().next() {
+                    for mut reserved in group_targets {
+                        store
+                            .blobs()
+                            .export_with_opts(ExportOptions {
+                                hash: child,
+                                mode: ExportMode::TryReference,
+                                target: reserved.path().to_path_buf(),
+                            })
+                            .await?;
+                        reserved.disarm();
+                    }
                 }
             } else {
                 let concurrency = std::thread::available_parallelism()
@@ -726,22 +726,36 @@ async fn run_receive(
                     .clamp(1, 8);
                 let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
                 let mut set = tokio::task::JoinSet::new();
-                for (child, target) in targets {
+                for (child, group_targets) in groups {
                     let permit = sem.clone().acquire_owned().await?;
                     let blobs = store.blobs().clone();
                     set.spawn(async move {
                         let _permit = permit;
-                        blobs
-                            .export_with_opts(ExportOptions {
-                                hash: child,
-                                mode: ExportMode::TryReference,
-                                target,
-                            })
-                            .await
+                        for mut reserved in group_targets {
+                            blobs
+                                .export_with_opts(ExportOptions {
+                                    hash: child,
+                                    mode: ExportMode::TryReference,
+                                    target: reserved.path().to_path_buf(),
+                                })
+                                .await?;
+                            reserved.disarm();
+                        }
+                        Ok::<(), anyhow::Error>(())
                     });
                 }
                 while let Some(res) = set.join_next().await {
-                    res??;
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            set.shutdown().await;
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            set.shutdown().await;
+                            return Err(err.into());
+                        }
+                    }
                 }
             }
         }
@@ -840,58 +854,115 @@ fn collect_dir(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>) 
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos", target_os = "android"))]
-type ReservedPathKey = String;
-#[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
-type ReservedPathKey = PathBuf;
+struct ReservedTarget {
+    path: PathBuf,
+    armed: bool,
+}
 
-fn reservation_key(path: &Path) -> ReservedPathKey {
-    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
-    {
-        path.to_string_lossy().to_lowercase()
+impl ReservedTarget {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
-    {
-        path.to_path_buf()
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
-async fn dedupe_path(target: PathBuf) -> PathBuf {
-    let mut reserved = HashSet::new();
-    dedupe_path_with_reserved(target, &mut reserved).await
+impl Drop for ReservedTarget {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
-async fn dedupe_path_with_reserved(
-    target: PathBuf,
-    reserved: &mut HashSet<ReservedPathKey>,
-) -> PathBuf {
-    let key = reservation_key(&target);
-    if !reserved.contains(&key) && !tokio::fs::try_exists(&target).await.unwrap_or(false) {
-        reserved.insert(key);
-        return target;
+fn is_existing_entry_error(err: &io::Error, path: &Path) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::AlreadyExists | io::ErrorKind::IsADirectory
+    ) || (err.kind() == io::ErrorKind::PermissionDenied && std::fs::symlink_metadata(path).is_ok())
+}
+
+fn try_reserve_file_sync(path: &Path) -> io::Result<bool> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(_file) => Ok(true),
+        Err(err) if is_existing_entry_error(&err, path) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn reserve_target_path_sync(target: PathBuf) -> io::Result<ReservedTarget> {
+    if try_reserve_file_sync(&target)? {
+        return Ok(ReservedTarget::new(target));
     }
     let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = target
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".to_string());
-    let ext = target.extension().map(|s| s.to_string_lossy().to_string());
+    let ext = target
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty());
     for n in 1..=9999 {
         let name = match &ext {
             Some(ext) => format!("{stem} ({n}).{ext}"),
             None => format!("{stem} ({n})"),
         };
         let candidate = parent.join(name);
-        let candidate_key = reservation_key(&candidate);
-        if !reserved.contains(&candidate_key)
-            && !tokio::fs::try_exists(&candidate).await.unwrap_or(false)
-        {
-            reserved.insert(candidate_key);
-            return candidate;
+        if try_reserve_file_sync(&candidate)? {
+            return Ok(ReservedTarget::new(candidate));
         }
     }
-    reserved.insert(key);
-    target
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("too many colliding files for {}", target.display()),
+    ))
+}
+
+async fn reserve_target_path(target: PathBuf) -> Result<ReservedTarget> {
+    tokio::task::spawn_blocking(move || reserve_target_path_sync(target))
+        .await
+        .context("target path reservation task failed")?
+        .context("failed to reserve destination path")
+}
+
+async fn reserve_collection_targets(
+    planned: Vec<(Hash, PathBuf)>,
+) -> Result<Vec<(Hash, ReservedTarget)>> {
+    tokio::task::spawn_blocking(move || -> io::Result<Vec<(Hash, ReservedTarget)>> {
+        let mut reserved = Vec::with_capacity(planned.len());
+        for (child, target) in planned {
+            reserved.push((child, reserve_target_path_sync(target)?));
+        }
+        Ok(reserved)
+    })
+    .await
+    .context("collection target reservation task failed")?
+    .context("failed to reserve collection destination path")
+}
+
+fn group_targets_by_hash<T>(items: Vec<(Hash, T)>) -> Vec<(Hash, Vec<T>)> {
+    let mut groups: Vec<(Hash, Vec<T>)> = Vec::new();
+    let mut by_hash: HashMap<Hash, usize> = HashMap::new();
+    for (hash, target) in items {
+        if let Some(&idx) = by_hash.get(&hash) {
+            groups[idx].1.push(target);
+        } else {
+            by_hash.insert(hash, groups.len());
+            groups.push((hash, vec![target]));
+        }
+    }
+    groups
 }
 
 fn file_name(path: &Path) -> String {
@@ -1306,30 +1377,129 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dedupe_path_with_reserved_tracks_planned_and_existing_collisions() {
+    async fn reserve_target_path_tracks_collisions_matches_filesystem_identity_and_cleans_up() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path();
         std::fs::write(dest.join("plain.txt"), b"existing").unwrap();
+        std::fs::create_dir(dest.join("subdir")).unwrap();
 
-        let mut reserved = HashSet::new();
-        let first = dedupe_path_with_reserved(dest.join("plain.txt"), &mut reserved).await;
-        let second = dedupe_path_with_reserved(dest.join("plain.txt"), &mut reserved).await;
-        let colliding_suffix =
-            dedupe_path_with_reserved(dest.join("plain (1).txt"), &mut reserved).await;
-        let untouched = dedupe_path_with_reserved(dest.join("unique.txt"), &mut reserved).await;
+        let first = reserve_target_path(dest.join("plain.txt")).await.unwrap();
+        let second = reserve_target_path(dest.join("plain.txt")).await.unwrap();
+        let colliding_suffix = reserve_target_path(dest.join("plain (1).txt"))
+            .await
+            .unwrap();
+        let untouched = reserve_target_path(dest.join("unique.txt")).await.unwrap();
+        let dir_collision = reserve_target_path(dest.join("subdir")).await.unwrap();
 
-        assert_eq!(first, dest.join("plain (1).txt"));
-        assert_eq!(second, dest.join("plain (2).txt"));
-        assert_eq!(colliding_suffix, dest.join("plain (1) (1).txt"));
-        assert_eq!(untouched, dest.join("unique.txt"));
+        assert_eq!(first.path(), dest.join("plain (1).txt"));
+        assert_eq!(second.path(), dest.join("plain (2).txt"));
+        assert_eq!(colliding_suffix.path(), dest.join("plain (1) (1).txt"));
+        assert_eq!(untouched.path(), dest.join("unique.txt"));
+        assert_eq!(dir_collision.path(), dest.join("subdir (1)"));
 
-        let upper = dedupe_path_with_reserved(dest.join("UNIQUE.TXT"), &mut reserved).await;
-        if cfg!(any(windows, target_os = "macos", target_os = "android")) {
-            assert_eq!(upper, dest.join("UNIQUE (1).TXT"));
+        let case_collides = std::fs::symlink_metadata(dest.join("UNIQUE.TXT")).is_ok();
+        let upper = reserve_target_path(dest.join("UNIQUE.TXT")).await.unwrap();
+        if case_collides {
+            assert_eq!(upper.path(), dest.join("UNIQUE (1).TXT"));
         } else {
-            assert_eq!(upper, dest.join("UNIQUE.TXT"));
+            assert_eq!(upper.path(), dest.join("UNIQUE.TXT"));
         }
+
+        let nfc = reserve_target_path(dest.join("\u{00E9}.txt"))
+            .await
+            .unwrap();
+        assert_eq!(nfc.path(), dest.join("\u{00E9}.txt"));
+        let unicode_collides = std::fs::symlink_metadata(dest.join("e\u{0301}.txt")).is_ok();
+        let nfd = reserve_target_path(dest.join("e\u{0301}.txt"))
+            .await
+            .unwrap();
+        if unicode_collides {
+            assert_eq!(nfd.path(), dest.join("e\u{0301} (1).txt"));
+        } else {
+            assert_eq!(nfd.path(), dest.join("e\u{0301}.txt"));
+        }
+
+        let bare = reserve_target_path(dest.join("trailing")).await.unwrap();
+        assert_eq!(bare.path(), dest.join("trailing"));
+        let dot_collides = std::fs::symlink_metadata(dest.join("trailing.")).is_ok();
+        let dotted = reserve_target_path(dest.join("trailing.")).await.unwrap();
+        if dot_collides {
+            assert_eq!(dotted.path(), dest.join("trailing (1)"));
+        } else {
+            assert_eq!(dotted.path(), dest.join("trailing."));
+        }
+
+        let temp_reserved = reserve_target_path(dest.join("ephemeral.txt"))
+            .await
+            .unwrap();
+        let temp_path = temp_reserved.path().to_path_buf();
+        assert!(temp_path.exists());
+        drop(temp_reserved);
+        assert!(!temp_path.exists());
+
+        let mut kept = reserve_target_path(dest.join("kept.txt")).await.unwrap();
+        let kept_path = kept.path().to_path_buf();
+        kept.disarm();
+        drop(kept);
+        assert!(kept_path.exists());
+
         assert_eq!(std::fs::read(dest.join("plain.txt")).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn group_targets_by_hash_serializes_identical_hashes_in_order() {
+        let h1 = Hash::new(b"same");
+        let h2 = Hash::new(b"other");
+        let grouped = group_targets_by_hash(vec![(h1, "a"), (h2, "b"), (h1, "c")]);
+        assert_eq!(grouped, vec![(h1, vec!["a", "c"]), (h2, vec!["b"])]);
+    }
+
+    #[tokio::test]
+    async fn a_received_collection_with_identical_non_inline_files_exports_all_copies() {
+        let sending = tempfile::tempdir().unwrap();
+        let receiving = tempfile::tempdir().unwrap();
+        let src = sending.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // Exceed iroh-blobs' 16 KiB inline threshold so TryReference moves owned blob files.
+        let identical = vec![0x42u8; 64 * 1024];
+        let distinct = vec![0x24u8; 64 * 1024];
+        std::fs::write(src.join("copy1.bin"), &identical).unwrap();
+        std::fs::write(src.join("copy2.bin"), &identical).unwrap();
+        std::fs::write(src.join("copy3.bin"), &identical).unwrap();
+        std::fs::write(src.join("other.bin"), &distinct).unwrap();
+        let dest = receiving.path().join("dest");
+        let data = receiving.path().join("data");
+
+        let (send_tx, _send_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = ShareManager::new(sending.path().join("data"), send_tx);
+        let info = sender
+            .start_send(
+                "t4".to_string(),
+                vec![
+                    src.join("copy1.bin"),
+                    src.join("copy2.bin"),
+                    src.join("copy3.bin"),
+                    src.join("other.bin"),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let (recv_tx, mut recv_rx) = tokio::sync::mpsc::unbounded_channel();
+        let receiver = ShareManager::new(data.clone(), recv_tx);
+        receiver
+            .start_receive("t4".to_string(), info.ticket, dest.clone(), info.files)
+            .unwrap();
+
+        let outcome = wait_for_outcome(&mut recv_rx, "t4").await;
+        assert!(matches!(outcome, ShareEvent::Completed), "{outcome:?}");
+        wait_until_gone(&data.join("recv-t4")).await;
+
+        assert_eq!(std::fs::read(dest.join("copy1.bin")).unwrap(), identical);
+        assert_eq!(std::fs::read(dest.join("copy2.bin")).unwrap(), identical);
+        assert_eq!(std::fs::read(dest.join("copy3.bin")).unwrap(), identical);
+        assert_eq!(std::fs::read(dest.join("other.bin")).unwrap(), distinct);
+        sender.cancel("t4").await;
     }
 
     #[tokio::test]

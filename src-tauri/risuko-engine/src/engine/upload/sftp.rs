@@ -21,8 +21,17 @@ const MAX_WRITE_LEN: usize = 256 * 1024;
 // SSH_FXP_WRITE framing excluding handle bytes:
 // packet_len(4) + type(1) + id(4) + handle_len(4) + offset(8) + data_len(4)
 const WRITE_PACKET_OVERHEAD: usize = 25;
-const SFTP_WRITE_AHEAD: usize = 64;
+const SFTP_MAX_WRITE_AHEAD: usize = 64;
+const SFTP_MAX_IN_FLIGHT_BYTES: usize = 4 * 1024 * 1024;
+const SFTP_REQUEST_TIMEOUT: Duration = UPLOAD_STALL_TIMEOUT;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn write_ahead_limit(max_write_len: usize) -> usize {
+    let by_bytes = SFTP_MAX_IN_FLIGHT_BYTES
+        .checked_div(max_write_len)
+        .unwrap_or(SFTP_MAX_WRITE_AHEAD);
+    by_bytes.clamp(1, SFTP_MAX_WRITE_AHEAD)
+}
 
 fn max_write_len_for_handle(limits: Limits, handle_len: usize) -> Result<usize, UploadError> {
     let mut max_write_len = match limits.write_len.filter(|&limit| limit > 0) {
@@ -138,6 +147,7 @@ impl SftpSink {
             .map_err(|e| UploadError::transient(format!("SFTP subsystem request failed: {e}")))?;
 
         let mut sftp = RawSftpSession::new(channel.into_stream());
+        sftp.set_timeout(SFTP_REQUEST_TIMEOUT.as_secs());
         let version = sftp
             .init()
             .await
@@ -263,13 +273,14 @@ impl UploadSink for SftpSink {
             }
         };
 
+        let write_ahead = write_ahead_limit(max_write_len);
         let mut offset: u64 = 0;
         let mut sent: u64 = 0;
         let mut eof = false;
         let mut in_flight = FuturesUnordered::new();
 
         while !eof || !in_flight.is_empty() {
-            while !eof && in_flight.len() < SFTP_WRITE_AHEAD {
+            while !eof && in_flight.len() < write_ahead {
                 if ctl.cancel.is_cancelled() {
                     drop(in_flight);
                     discard_partial(handle, &sftp, &remote_tmp).await;
@@ -607,5 +618,28 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn write_ahead_limit_bounds_in_flight_bytes_and_request_count() {
+        assert_eq!(write_ahead_limit(MAX_WRITE_LEN), 16);
+        assert_eq!(write_ahead_limit(128 * 1024), 32);
+        assert_eq!(write_ahead_limit(64 * 1024), SFTP_MAX_WRITE_AHEAD);
+        assert_eq!(write_ahead_limit(DEFAULT_WRITE_LEN), SFTP_MAX_WRITE_AHEAD);
+        assert_eq!(write_ahead_limit(1), SFTP_MAX_WRITE_AHEAD);
+        assert_eq!(write_ahead_limit(0), SFTP_MAX_WRITE_AHEAD);
+        assert_eq!(write_ahead_limit(SFTP_MAX_IN_FLIGHT_BYTES + 1), 1);
+        for chunk_len in [
+            1,
+            4096,
+            DEFAULT_WRITE_LEN,
+            64 * 1024,
+            128 * 1024,
+            MAX_WRITE_LEN,
+        ] {
+            let ahead = write_ahead_limit(chunk_len);
+            assert!((1..=SFTP_MAX_WRITE_AHEAD).contains(&ahead));
+            assert!(ahead * chunk_len <= SFTP_MAX_IN_FLIGHT_BYTES);
+        }
     }
 }

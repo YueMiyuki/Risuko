@@ -1296,15 +1296,35 @@ fn rebuild_gid_index(index: &mut GidIndex, tasks: &[DownloadTask], rev: u64) {
     index.rev = rev;
 }
 
+fn same_dir_path(a: &str, b: &str) -> bool {
+    let pa = Path::new(a);
+    let pb = Path::new(b);
+    if pa == pb {
+        return true;
+    }
+    std::fs::canonicalize(pa)
+        .ok()
+        .zip(std::fs::canonicalize(pb).ok())
+        .is_some_and(|(ca, cb)| ca == cb)
+}
+
+fn same_m3u8_temp_dir_namespace(a: &DownloadTask, b: &DownloadTask, gid: &str) -> bool {
+    let a_uri = a.uris.first().map_or("", String::as_str);
+    let b_uri = b.uris.first().map_or("", String::as_str);
+    same_dir_path(&a.dir, &b.dir)
+        && super::m3u8::temp_dir_prefix(gid, a_uri, &a.out)
+            == super::m3u8::temp_dir_prefix(gid, b_uri, &b.out)
+}
+
 fn deduplicate_session_gids(tasks: &mut [DownloadTask]) {
     let mut all_gids: HashSet<String> = tasks.iter().map(|t| t.gid.clone()).collect();
     if all_gids.len() == tasks.len() {
         return;
     }
-    let mut seen: HashSet<String> = HashSet::with_capacity(tasks.len());
-    for task in tasks.iter_mut() {
-        if !seen.insert(task.gid.clone()) {
-            let old_gid = task.gid.clone();
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(tasks.len());
+    for idx in 0..tasks.len() {
+        let old_gid = tasks[idx].gid.clone();
+        if let Some(&owner_idx) = seen.get(&old_gid) {
             let mut fresh = generate_gid();
             while !all_gids.insert(fresh.clone()) {
                 fresh = generate_gid();
@@ -1314,8 +1334,33 @@ fn deduplicate_session_gids(tasks: &mut [DownloadTask]) {
                 old_gid,
                 fresh
             );
-            task.gid = fresh.clone();
-            seen.insert(fresh);
+            if tasks[idx].kind == TaskKind::M3u8
+                && !matches!(
+                    tasks[idx].status,
+                    TaskStatus::Complete | TaskStatus::Removed
+                )
+            {
+                let owner_holds_temp_dir = tasks[owner_idx].kind == TaskKind::M3u8
+                    && !matches!(
+                        tasks[owner_idx].status,
+                        TaskStatus::Complete | TaskStatus::Removed
+                    )
+                    && same_m3u8_temp_dir_namespace(&tasks[owner_idx], &tasks[idx], &old_gid);
+                if !owner_holds_temp_dir {
+                    let uri = tasks[idx].uris.first().map_or("", String::as_str);
+                    super::m3u8::migrate_temp_dirs(
+                        &old_gid,
+                        &fresh,
+                        &tasks[idx].dir,
+                        uri,
+                        &tasks[idx].out,
+                    );
+                }
+            }
+            tasks[idx].gid = fresh.clone();
+            seen.insert(fresh, idx);
+        } else {
+            seen.insert(old_gid, idx);
         }
     }
 }
@@ -11772,6 +11817,75 @@ mod tests {
         assert_eq!(tasks[2].out, "second.bin");
         assert_ne!(tasks[2].gid, "dup");
         assert_ne!(tasks[2].gid, "keep");
+    }
+
+    #[test]
+    fn deduplicate_session_gids_migrates_m3u8_temp_dirs_without_stealing_owner_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl_dir = dir.path().to_string_lossy().into_owned();
+        let make_m3u8 = |gid: &str, out: &str, status: TaskStatus| {
+            let mut task = DownloadTask::new_simple_protocol(
+                gid.into(),
+                TaskKind::M3u8,
+                "https://e.com/p.m3u8".into(),
+                out.into(),
+                0,
+                dl_dir.clone(),
+                None,
+                Map::new(),
+            );
+            task.status = status;
+            task
+        };
+
+        let hash = "0123456789abcdef";
+        // Case 1: HTTP owner keeps "dup1", duplicate M3U8 migrates its resume dir.
+        let case1_old = dir.path().join(format!(".m3u8_a.ts_dup1_{hash}"));
+        std::fs::create_dir_all(&case1_old).unwrap();
+        std::fs::write(case1_old.join("seg0"), b"c1").unwrap();
+
+        // Case 2: M3U8 owner with different filename keeps its dir, duplicate M3U8 migrates its own.
+        let case2_owner = dir.path().join(format!(".m3u8_first.ts_dup2_{hash}"));
+        let case2_dup = dir.path().join(format!(".m3u8_second.ts_dup2_{hash}"));
+        std::fs::create_dir_all(&case2_owner).unwrap();
+        std::fs::create_dir_all(&case2_dup).unwrap();
+        std::fs::write(case2_owner.join("seg0"), b"c2-owner").unwrap();
+        std::fs::write(case2_dup.join("seg0"), b"c2-dup").unwrap();
+
+        // Case 3: M3U8 owner sharing the same dir + filename keeps its resume dir intact.
+        let case3_shared = dir.path().join(format!(".m3u8_shared.ts_dup3_{hash}"));
+        std::fs::create_dir_all(&case3_shared).unwrap();
+        std::fs::write(case3_shared.join("seg0"), b"c3-owner").unwrap();
+
+        let mut tasks = vec![
+            make_task("dup1", TaskStatus::Paused),
+            make_m3u8("dup1", "a.ts", TaskStatus::Paused),
+            make_m3u8("dup2", "first.ts", TaskStatus::Paused),
+            make_m3u8("dup2", "second.ts", TaskStatus::Paused),
+            make_m3u8("dup3", "shared.ts", TaskStatus::Paused),
+            make_m3u8("dup3", "shared.ts", TaskStatus::Paused),
+        ];
+
+        deduplicate_session_gids(&mut tasks);
+
+        assert!(!case1_old.exists());
+        let case1_new = dir
+            .path()
+            .join(format!(".m3u8_a.ts_{}_{hash}", tasks[1].gid));
+        assert_eq!(std::fs::read(case1_new.join("seg0")).unwrap(), b"c1");
+
+        assert!(case2_owner.exists());
+        assert!(!case2_dup.exists());
+        let case2_new = dir
+            .path()
+            .join(format!(".m3u8_second.ts_{}_{hash}", tasks[3].gid));
+        assert_eq!(std::fs::read(case2_new.join("seg0")).unwrap(), b"c2-dup");
+
+        assert!(case3_shared.exists());
+        let case3_stolen = dir
+            .path()
+            .join(format!(".m3u8_shared.ts_{}_{hash}", tasks[5].gid));
+        assert!(!case3_stolen.exists());
     }
 
     #[tokio::test]

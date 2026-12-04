@@ -439,19 +439,23 @@ impl DownloadStatsManager {
         writes: StatsWrites,
     ) -> Result<(), String> {
         let storage = Arc::clone(&self.storage);
-        let (persist, result) = tokio::task::spawn_blocking(move || {
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || {
             let result = write_stats(storage.as_ref(), writes);
-            (persist, result)
+            let outcome = match result {
+                Ok(()) => Ok(()),
+                Err((unsaved, e)) => {
+                    if !unsaved.is_empty() {
+                        state.blocking_lock().dirty_parts.extend(unsaved);
+                    }
+                    Err(e)
+                }
+            };
+            drop(persist);
+            outcome
         })
         .await
-        .map_err(|e| format!("Failed to save download stats: {e}"))?;
-        if let Err((unsaved, e)) = result {
-            self.state.lock().await.dirty_parts.extend(unsaved);
-            drop(persist);
-            return Err(e);
-        }
-        drop(persist);
-        Ok(())
+        .map_err(|e| format!("Failed to save download stats: {e}"))?
     }
 
     fn save_locked(
@@ -1520,5 +1524,80 @@ mod tests {
         let view = whole_view(&reloaded).await;
         assert_eq!(view["monthly"], json!([]));
         assert_eq!(view["speed"], json!([]));
+    }
+
+    struct FailingFirstSaveStorage {
+        inner: FileStorage,
+        gate: std::sync::Mutex<Option<SaveGate>>,
+    }
+
+    impl StorageBackend for FailingFirstSaveStorage {
+        fn load(&self, key: &str) -> Result<Option<Value>, String> {
+            self.inner.load(key)
+        }
+
+        fn save(&self, key: &str, value: &Value) -> Result<(), String> {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let _ = gate.release.recv();
+                return Err("disk full".to_string());
+            }
+            self.inner.save(key, value)
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_failed_save_restores_dirty_partitions_for_next_save() {
+        let dir = TempDir::new().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let storage: Arc<dyn StorageBackend> = Arc::new(FailingFirstSaveStorage {
+            inner: FileStorage::new(dir.path().to_path_buf()),
+            gate: std::sync::Mutex::new(Some(SaveGate {
+                entered: entered_tx,
+                release: release_rx,
+            })),
+        });
+        let mgr = Arc::new(DownloadStatsManager::new(storage.clone()));
+
+        let save_mgr = Arc::clone(&mgr);
+        let save_task = tokio::spawn(async move {
+            save_mgr
+                .record_minute(at(
+                    BASE,
+                    vec![DownloadStatsTaskInput {
+                        first_completed_length: Some(0),
+                        ..task("a", 500, 100)
+                    }],
+                ))
+                .await
+        });
+
+        entered_rx.await.unwrap();
+        save_task.abort();
+        let _ = save_task.await;
+
+        release_tx.send(()).unwrap();
+
+        mgr.record_minute(at(BASE + 40 * DAY, vec![task("a", 700, 200)]))
+            .await
+            .unwrap();
+
+        let part_656 = stored(&*storage, &part_key(656));
+        assert!(part_656.get(BASE.to_string()).is_some());
+        let part_657 = stored(&*storage, &part_key(657));
+        assert!(part_657.get((BASE + 40 * DAY).to_string()).is_some());
+
+        let reloaded = DownloadStatsManager::new(storage);
+        reloaded.load().unwrap();
+        let view = whole_view(&reloaded).await;
+        let minutes: Vec<_> = view["speed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point["minute"].clone())
+            .collect();
+        assert_eq!(minutes, vec![json!(BASE), json!(BASE + 40 * DAY)]);
     }
 }

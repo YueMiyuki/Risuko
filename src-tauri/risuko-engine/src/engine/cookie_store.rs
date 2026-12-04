@@ -30,7 +30,7 @@ pub struct CookieEntry {
     pub last_validated_at: u64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoreFile {
     entries: HashMap<String, CookieEntry>,
 }
@@ -105,25 +105,25 @@ impl CookieStore {
 
         let key = entry.host.to_ascii_lowercase();
         entry.host = key.clone();
-        let json = {
-            let mut s = self.state.write();
-            s.entries.insert(key, entry);
+        let mut next = self.state.read().clone();
+        next.entries.insert(key, entry);
 
-            if s.entries.len() > MAX_ENTRIES {
-                let mut by_age: Vec<(String, u64)> = s
-                    .entries
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.last_validated_at))
-                    .collect();
-                by_age.sort_by_key(|(_, t)| *t);
-                let to_drop = s.entries.len() - MAX_ENTRIES;
-                for (host, _) in by_age.into_iter().take(to_drop) {
-                    s.entries.remove(&host);
-                }
+        if next.entries.len() > MAX_ENTRIES {
+            let mut by_age: Vec<(String, u64)> = next
+                .entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.last_validated_at))
+                .collect();
+            by_age.sort_by_key(|(_, t)| *t);
+            let to_drop = next.entries.len() - MAX_ENTRIES;
+            for (host, _) in by_age.into_iter().take(to_drop) {
+                next.entries.remove(&host);
             }
-            serialize_store(&s)?
-        };
-        self.write_serialized(&persist, &json)
+        }
+        let json = serialize_store(&next)?;
+        self.write_serialized(&persist, &json)?;
+        *self.state.write() = next;
+        Ok(())
     }
 
     pub fn touch(&self, host: &str) {
@@ -138,35 +138,42 @@ impl CookieStore {
             }
         }
         let persist = self.persist_lock.lock();
-        let json = {
-            let mut s = self.state.write();
-            let Some(entry) = s.entries.get_mut(&host) else {
+        let now = now_secs();
+        let mut next = {
+            let s = self.state.read();
+            let Some(entry) = s.entries.get(&host) else {
                 return;
             };
-            let now = now_secs();
             if now.saturating_sub(entry.last_validated_at) < TOUCH_MIN_INTERVAL_SECS {
                 return;
             }
-            entry.last_validated_at = now;
-            serialize_store(&s).ok()
+            s.clone()
         };
-        if let Some(json) = json {
-            let _ = self.write_serialized(&persist, &json);
+        if let Some(entry) = next.entries.get_mut(&host) {
+            entry.last_validated_at = now;
+        }
+        let Ok(json) = serialize_store(&next) else {
+            return;
+        };
+        if self.write_serialized(&persist, &json).is_ok() {
+            *self.state.write() = next;
         }
     }
 
     pub fn remove(&self, host: &str) -> Result<bool, String> {
         let host = host.to_ascii_lowercase();
         let persist = self.persist_lock.lock();
-        let json = {
-            let mut s = self.state.write();
-            let removed = s.entries.remove(&host).is_some();
-            if !removed {
+        let mut next = {
+            let s = self.state.read();
+            if !s.entries.contains_key(&host) {
                 return Ok(false);
             }
-            serialize_store(&s)?
+            s.clone()
         };
+        next.entries.remove(&host);
+        let json = serialize_store(&next)?;
         self.write_serialized(&persist, &json)?;
+        *self.state.write() = next;
         Ok(true)
     }
 
@@ -179,12 +186,11 @@ impl CookieStore {
 
     pub fn clear(&self) -> Result<(), String> {
         let persist = self.persist_lock.lock();
-        let json = {
-            let mut s = self.state.write();
-            s.entries.clear();
-            serialize_store(&s)?
-        };
-        self.write_serialized(&persist, &json)
+        let next = StoreFile::default();
+        let json = serialize_store(&next)?;
+        self.write_serialized(&persist, &json)?;
+        *self.state.write() = next;
+        Ok(())
     }
 
     fn write_serialized(&self, _persist: &MutexGuard<'_, ()>, json: &str) -> Result<(), String> {
@@ -509,5 +515,32 @@ mod tests {
         assert!(store.list().is_empty());
         let reloaded = CookieStore::new(dir.path());
         assert!(reloaded.list().is_empty());
+    }
+
+    #[test]
+    fn failed_persist_leaves_in_memory_state_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let store = CookieStore::new(dir.path());
+        store.upsert(dummy_entry("kept.example")).unwrap();
+
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let failing = CookieStore {
+            path: blocker.join(STORE_FILE),
+            state: RwLock::new(store.state.read().clone()),
+            persist_lock: Mutex::new(()),
+        };
+
+        assert!(failing.upsert(dummy_entry("uncommitted.example")).is_err());
+        assert!(failing
+            .find_for_url("https://uncommitted.example/a")
+            .is_none());
+        assert!(failing.find_for_url("https://kept.example/a").is_some());
+
+        assert!(failing.remove("kept.example").is_err());
+        assert!(failing.find_for_url("https://kept.example/a").is_some());
+
+        assert!(failing.clear().is_err());
+        assert!(failing.find_for_url("https://kept.example/a").is_some());
     }
 }

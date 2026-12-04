@@ -429,21 +429,70 @@ fn is_hash16(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
-    let filename = if out.is_empty() {
+fn resolved_filename(uri: &str, out: &str) -> String {
+    if out.is_empty() {
         infer_filename_from_uri(uri)
     } else {
         out.to_string()
+    }
+}
+
+fn temp_dir_prefix_for_filename(gid: &str, filename: &str) -> String {
+    format!(
+        ".m3u8_{}_{}_",
+        temp_dir_file_component(filename, gid),
+        gid_component(gid)
+    )
+}
+
+pub(crate) fn temp_dir_prefix(gid: &str, uri: &str, out: &str) -> String {
+    let filename = resolved_filename(uri, out);
+    temp_dir_prefix_for_filename(gid, &filename)
+}
+
+pub fn migrate_temp_dirs(old_gid: &str, new_gid: &str, dir: &str, uri: &str, out: &str) {
+    let filename = resolved_filename(uri, out);
+    let old_prefix = temp_dir_prefix_for_filename(old_gid, &filename);
+    let new_prefix = temp_dir_prefix_for_filename(new_gid, &filename);
+    if old_prefix == new_prefix {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(hash) = name.strip_prefix(&old_prefix) else {
+            continue;
+        };
+        if !is_hash16(hash) {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let target = Path::new(dir).join(format!("{new_prefix}{hash}"));
+        if target.exists() {
+            continue;
+        }
+        if let Err(e) = std::fs::rename(entry.path(), &target) {
+            tracing::warn!(
+                "[m3u8] Failed to migrate temp dir {} -> {}: {e}",
+                entry.path().display(),
+                target.display()
+            );
+        }
+    }
+}
+
+pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
+    let filename = resolved_filename(uri, out);
     let legacy_prefix = format!(
         ".m3u8_{}_",
         crate::engine::util::safe_filename(&filename, "download")
     );
-    let own_prefix = format!(
-        ".m3u8_{}_{}_",
-        temp_dir_file_component(&filename, gid),
-        gid_component(gid)
-    );
+    let own_prefix = temp_dir_prefix_for_filename(gid, &filename);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -856,6 +905,82 @@ mod tests {
         std::fs::create_dir_all(&temp).unwrap();
         remove_temp_dirs(gid, root.path().to_str().unwrap(), url, &long_name);
         assert!(!temp.exists());
+    }
+
+    #[test]
+    fn migrate_temp_dirs_renames_only_matching_gid_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let one = [seg("https://e.com/1.ts")];
+        let url = "https://e.com/p.m3u8";
+        let old_dir = root
+            .path()
+            .join(temp_dir_name_for("old", "video.ts", url, &one, 0));
+        let expected_new = root.path().join(temp_dir_name_for(
+            "0123456789abcdef",
+            "video.ts",
+            url,
+            &one,
+            0,
+        ));
+        let legacy = root
+            .path()
+            .join(legacy_temp_dir_name_for("video.ts", url, &one, 0));
+        let sibling = root
+            .path()
+            .join(temp_dir_name_for("othergid", "video.ts", url, &one, 0));
+        let different_file = root
+            .path()
+            .join(temp_dir_name_for("old", "other.ts", url, &one, 0));
+        for d in [&old_dir, &legacy, &sibling, &different_file] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(old_dir.join("seg0.ts"), b"segment-data").unwrap();
+
+        migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+
+        assert!(!old_dir.exists());
+        assert_eq!(
+            std::fs::read(expected_new.join("seg0.ts")).unwrap(),
+            b"segment-data"
+        );
+        assert!(legacy.exists());
+        assert!(sibling.exists());
+        assert!(different_file.exists());
+
+        // Also handles long filenames whose truncation width changes with GID length.
+        let long_name = format!("{}.ts", "a".repeat(240));
+        let long_old = root
+            .path()
+            .join(temp_dir_name_for("dup", &long_name, url, &one, 0));
+        let long_new = root.path().join(temp_dir_name_for(
+            "0123456789abcdef",
+            &long_name,
+            url,
+            &one,
+            0,
+        ));
+        std::fs::create_dir_all(&long_old).unwrap();
+        std::fs::write(long_old.join("seg1.ts"), b"long-seg").unwrap();
+
+        migrate_temp_dirs(
+            "dup",
+            "0123456789abcdef",
+            root.path().to_str().unwrap(),
+            url,
+            &long_name,
+        );
+
+        assert!(!long_old.exists());
+        assert_eq!(
+            std::fs::read(long_new.join("seg1.ts")).unwrap(),
+            b"long-seg"
+        );
     }
 
     #[tokio::test]
