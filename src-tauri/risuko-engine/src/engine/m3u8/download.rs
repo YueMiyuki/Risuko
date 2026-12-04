@@ -387,10 +387,13 @@ impl RequestHeaders {
         if let Some(cached) = self.cache.lock().get(&key) {
             return cached.clone();
         }
-        let computed = http::headers_for_uri(&self.base, url, &self.primary, &self.options);
-        let mut cache = self.cache.lock();
-        if cache.len() < 64 {
-            cache.insert(key, computed.clone());
+        let (computed, cacheable) =
+            http::headers_for_uri_checked(&self.base, url, &self.primary, &self.options);
+        if cacheable {
+            let mut cache = self.cache.lock();
+            if cache.len() < 64 {
+                cache.insert(key, computed.clone());
+            }
         }
         computed
     }
@@ -567,21 +570,209 @@ fn migration_marker_value(old_gid: &str, new_gid: &str) -> String {
     format!("{old_gid}->{new_gid}")
 }
 
+fn read_regular_marker(marker: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(marker).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(marker).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content).ok()?;
+    Some(content)
+}
+
 fn has_migration_marker(dir: &Path, expected: &str) -> bool {
     let marker = dir.join(MIGRATED_FROM_MARKER);
-    let Ok(meta) = std::fs::symlink_metadata(&marker) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
+    read_regular_marker(&marker).as_deref() == Some(expected)
+}
+
+fn create_new_marker(marker: &Path, expected: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)?;
+    if let Err(e) = file.write_all(expected.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(marker);
+        return Err(e);
     }
-    std::fs::read_to_string(&marker).ok().as_deref() == Some(expected)
+    Ok(())
+}
+
+fn write_migration_marker(dir: &Path, expected: &str) -> std::io::Result<bool> {
+    let marker = dir.join(MIGRATED_FROM_MARKER);
+    match create_new_marker(&marker, expected) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&marker)?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "migration marker path is not a regular file",
+                ));
+            }
+            if read_regular_marker(&marker).as_deref() == Some(expected) {
+                return Ok(false);
+            }
+            std::fs::remove_file(&marker)?;
+            create_new_marker(&marker, expected)?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_migration_marker_if_regular(dir: &Path) {
+    let marker = dir.join(MIGRATED_FROM_MARKER);
+    if let Ok(meta) = std::fs::symlink_metadata(&marker) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+}
+
+pub(crate) fn clear_migration_markers(dir: &str, dirs: &[String]) {
+    let root = Path::new(dir);
+    for name in dirs {
+        remove_migration_marker_if_regular(&root.join(name));
+    }
+}
+
+fn flip_first_ascii_alpha(name: &str) -> Option<String> {
+    let mut out = String::with_capacity(name.len());
+    let mut flipped = false;
+    for ch in name.chars() {
+        if !flipped && ch.is_ascii_alphabetic() {
+            out.push(if ch.is_ascii_lowercase() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            });
+            flipped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    flipped.then_some(out)
+}
+
+fn same_fs_entry(a: &Path, b: &Path) -> Option<bool> {
+    let a_meta = std::fs::symlink_metadata(a).ok()?;
+    let b_meta = match std::fs::symlink_metadata(b) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(a_meta.dev() == b_meta.dev() && a_meta.ino() == b_meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a_meta, b_meta);
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => Some(ca == cb),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn is_case_insensitive_dir(dir: &Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) {
+            // SAFETY: c_dir is a valid NUL-terminated path for the duration of pathconf
+            let res = unsafe { libc::pathconf(c_dir.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+            if res == 0 {
+                return true;
+            }
+            if res > 0 {
+                return false;
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten().take(64) {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(flipped) = flip_first_ascii_alpha(name) else {
+                continue;
+            };
+            if let Some(same) = same_fs_entry(&entry.path(), &dir.join(flipped)) {
+                return same;
+            }
+        }
+    }
+
+    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str())) {
+        let same_dev = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(dir)
+                    .ok()
+                    .zip(std::fs::metadata(parent).ok())
+                    .is_some_and(|(a, b)| a.dev() == b.dev())
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        };
+        if same_dev {
+            if let Some(flipped) = flip_first_ascii_alpha(name) {
+                if let Some(same) = same_fs_entry(dir, &parent.join(flipped)) {
+                    return same;
+                }
+            }
+        }
+    }
+
+    cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+}
+
+fn strip_prefix_case<'a>(name: &'a str, prefix: &str, case_insensitive: bool) -> Option<&'a str> {
+    if !case_insensitive {
+        return name.strip_prefix(prefix);
+    }
+    let mut name_chars = name.char_indices();
+    for p_ch in prefix.chars() {
+        let (_, n_ch) = name_chars.next()?;
+        if !n_ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
+        }
+    }
+    let rest_start = name_chars.next().map_or(name.len(), |(idx, _)| idx);
+    Some(&name[rest_start..])
 }
 
 fn canonical_lease_key(dir_path: &Path, dir_name: &str) -> PathBuf {
-    std::fs::canonicalize(dir_path)
-        .unwrap_or_else(|_| dir_path.to_path_buf())
-        .join(dir_name)
+    let base = std::fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
+    if is_case_insensitive_dir(&base) {
+        base.join(dir_name.to_lowercase())
+    } else {
+        base.join(dir_name)
+    }
 }
 
 fn dir_is_empty(path: &Path) -> bool {
@@ -604,8 +795,16 @@ async fn resolve_m3u8_temp_dir(
         .and_then(|r| r.source_gid.as_deref())
         .map(|old| temp_dir_name_for(old, filename, media_playlist_url, segments, media_sequence))
         .filter(|src| src != &new_name);
-    let new_is_blocked =
-        resume.is_some_and(|r| r.blocked_dirs.iter().any(|blocked| blocked == &new_name));
+    let case_insensitive = is_case_insensitive_dir(dir_path);
+    let new_name_lower = case_insensitive.then(|| new_name.to_lowercase());
+    let new_is_blocked = resume.is_some_and(|r| {
+        r.blocked_dirs.iter().any(|blocked| {
+            blocked == &new_name
+                || new_name_lower
+                    .as_deref()
+                    .is_some_and(|lower| blocked.to_lowercase() == lower)
+        })
+    });
     let can_adopt = resume.is_none_or(|r| r.can_adopt_source);
     let leases = resume.and_then(|r| r.leases.as_ref());
 
@@ -789,7 +988,10 @@ pub fn migrate_temp_dirs(
     let filename = resolved_filename(uri, out);
     let old_prefix = temp_dir_prefix_for_filename(old_gid, &filename);
     let new_prefix = temp_dir_prefix_for_filename(new_gid, &filename);
-    if old_prefix == new_prefix {
+    let case_insensitive = is_case_insensitive_dir(Path::new(dir));
+    if old_prefix == new_prefix
+        || (case_insensitive && old_prefix.to_lowercase() == new_prefix.to_lowercase())
+    {
         return outcome;
     }
     let entries = match std::fs::read_dir(dir) {
@@ -814,7 +1016,7 @@ pub fn migrate_temp_dirs(
         };
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if let Some(hash) = name.strip_prefix(&old_prefix) {
+        if let Some(hash) = strip_prefix_case(name, &old_prefix, case_insensitive) {
             if !is_hash16(hash) {
                 continue;
             }
@@ -831,7 +1033,7 @@ pub fn migrate_temp_dirs(
             }
             continue;
         }
-        if let Some(hash) = name.strip_prefix(&new_prefix) {
+        if let Some(hash) = strip_prefix_case(name, &new_prefix, case_insensitive) {
             if !is_hash16(hash) {
                 continue;
             }
@@ -866,22 +1068,26 @@ pub fn migrate_temp_dirs(
                 continue;
             }
         }
-        let marker_path = old_path.join(MIGRATED_FROM_MARKER);
-        if let Err(e) = std::fs::write(&marker_path, expected_marker.as_bytes()) {
-            tracing::warn!(
-                "[m3u8] Failed to write migration marker in {}: {e}",
-                old_path.display()
-            );
-            outcome.failed += 1;
-            continue;
-        }
+        let marker_created = match write_migration_marker(&old_path, &expected_marker) {
+            Ok(created) => created,
+            Err(e) => {
+                tracing::warn!(
+                    "[m3u8] Failed to write migration marker in {}: {e}",
+                    old_path.display()
+                );
+                outcome.failed += 1;
+                continue;
+            }
+        };
         match std::fs::rename(&old_path, &target) {
             Ok(()) => {
                 outcome.migrated += 1;
                 outcome.migrated_dirs.push(target_name);
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&marker_path);
+                if marker_created {
+                    remove_migration_marker_if_regular(&old_path);
+                }
                 tracing::warn!(
                     "[m3u8] Failed to migrate temp dir {} -> {}: {e}",
                     old_path.display(),
@@ -895,11 +1101,6 @@ pub fn migrate_temp_dirs(
     outcome.migrated_dirs.dedup();
     outcome.blocked_dirs.sort();
     outcome.blocked_dirs.dedup();
-    if outcome.is_complete() {
-        for migrated in &outcome.migrated_dirs {
-            let _ = std::fs::remove_file(Path::new(dir).join(migrated).join(MIGRATED_FROM_MARKER));
-        }
-    }
     outcome
 }
 
@@ -912,6 +1113,7 @@ pub(crate) fn remove_temp_dirs_for(
     include_legacy: bool,
 ) {
     let filename = resolved_filename(uri, out);
+    let case_insensitive = is_case_insensitive_dir(Path::new(dir));
     let legacy_prefix = include_legacy.then(|| {
         format!(
             ".m3u8_{}_",
@@ -926,8 +1128,14 @@ pub(crate) fn remove_temp_dirs_for(
         (
             temp_dir_prefix_for_filename(gid, &filename),
             dirs.iter()
-                .map(String::as_str)
-                .collect::<std::collections::HashSet<&str>>(),
+                .map(|d| {
+                    if case_insensitive {
+                        d.to_lowercase()
+                    } else {
+                        d.clone()
+                    }
+                })
+                .collect::<std::collections::HashSet<String>>(),
         )
     });
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -938,13 +1146,18 @@ pub(crate) fn remove_temp_dirs_for(
         let Some(name) = name.to_str() else { continue };
         let by_prefix = prefixes
             .iter()
-            .any(|prefix| name.strip_prefix(prefix).is_some_and(is_hash16));
+            .any(|prefix| strip_prefix_case(name, prefix, case_insensitive).is_some_and(is_hash16));
         let by_exact = exact.as_ref().is_some_and(|(prefix, dirs)| {
-            dirs.contains(name) && name.strip_prefix(prefix).is_some_and(is_hash16)
+            let key_matches = if case_insensitive {
+                dirs.contains(&name.to_lowercase())
+            } else {
+                dirs.contains(name)
+            };
+            key_matches && strip_prefix_case(name, prefix, case_insensitive).is_some_and(is_hash16)
         });
-        let by_legacy = legacy_prefix
-            .as_deref()
-            .is_some_and(|prefix| name.strip_prefix(prefix).is_some_and(is_hash16));
+        let by_legacy = legacy_prefix.as_deref().is_some_and(|prefix| {
+            strip_prefix_case(name, prefix, case_insensitive).is_some_and(is_hash16)
+        });
         if !(by_prefix || by_exact || by_legacy) {
             continue;
         }
@@ -1522,6 +1735,9 @@ mod tests {
         );
         assert!(finished.is_complete());
         assert!(!old_second.exists());
+        assert!(new_first.join(MIGRATED_FROM_MARKER).exists());
+        assert!(new_second.join(MIGRATED_FROM_MARKER).exists());
+        clear_migration_markers(root.path().to_str().unwrap(), &finished.migrated_dirs);
         assert!(!new_first.join(MIGRATED_FROM_MARKER).exists());
         assert!(!new_second.join(MIGRATED_FROM_MARKER).exists());
         assert_eq!(std::fs::read(new_first.join("seg0.ts")).unwrap(), b"first");
@@ -1643,6 +1859,56 @@ mod tests {
         assert!(recovered.is_complete());
         assert!(!old_dir.exists());
         assert_eq!(std::fs::read(new_dir.join("seg0.ts")).unwrap(), b"segment");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_temp_dirs_refuses_symlink_migration_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let old_dir = root
+            .path()
+            .join(temp_dir_name_for("old", "video.ts", url, &one, 0));
+        let new_dir = root.path().join(temp_dir_name_for(
+            "0123456789abcdef",
+            "video.ts",
+            url,
+            &one,
+            0,
+        ));
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let victim = root.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, old_dir.join(MIGRATED_FROM_MARKER)).unwrap();
+
+        let outcome = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(
+            outcome,
+            TempDirMigrationOutcome {
+                migrated: 0,
+                failed: 1,
+                read_failed: false,
+                migrated_dirs: Vec::new(),
+                blocked_dirs: Vec::new(),
+            }
+        );
+        assert!(!outcome.is_complete());
+        assert!(old_dir.exists());
+        assert!(!new_dir.exists());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(old_dir.join(MIGRATED_FROM_MARKER))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[tokio::test]
@@ -1911,5 +2177,30 @@ mod tests {
         assert_eq!(restarted.failed, 1);
         assert_eq!(restarted.migrated_dirs, vec![new1_name]);
         assert_eq!(restarted.blocked_dirs, vec![blocker_name]);
+    }
+
+    #[test]
+    fn request_headers_do_not_cache_failed_netrc_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let netrc_path = root.path().join("creds.netrc");
+        let mut options = Map::new();
+        options.insert(
+            "netrc-path".to_string(),
+            Value::String(netrc_path.to_string_lossy().into_owned()),
+        );
+        let headers = RequestHeaders::new(&options, "https://cdn.example/master.m3u8");
+        let seg_url = "https://cdn.example/seg0.ts";
+
+        let before = headers.for_url(seg_url);
+        assert!(!before.contains_key(risuko_http::header::AUTHORIZATION));
+
+        std::fs::write(
+            &netrc_path,
+            "machine cdn.example login alice password secret\n",
+        )
+        .unwrap();
+
+        let after = headers.for_url(seg_url);
+        assert!(after.contains_key(risuko_http::header::AUTHORIZATION));
     }
 }

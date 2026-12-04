@@ -1309,20 +1309,36 @@ fn same_dir_path(a: &str, b: &str) -> bool {
         .is_some_and(|(ca, cb)| ca == cb)
 }
 
+fn prefixes_match_in_dir(dir: &str, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.to_lowercase() != b.to_lowercase() {
+        return false;
+    }
+    super::m3u8::is_case_insensitive_dir(Path::new(dir))
+}
+
 fn same_m3u8_temp_dir_namespace(a: &DownloadTask, b: &DownloadTask, gid: &str) -> bool {
     let a_uri = a.uris.first().map_or("", String::as_str);
     let b_uri = b.uris.first().map_or("", String::as_str);
-    super::m3u8::temp_dir_prefix(gid, a_uri, &a.out)
-        == super::m3u8::temp_dir_prefix(gid, b_uri, &b.out)
-        && same_dir_path(&a.dir, &b.dir)
+    let pa = super::m3u8::temp_dir_prefix(gid, a_uri, &a.out);
+    let pb = super::m3u8::temp_dir_prefix(gid, b_uri, &b.out);
+    if pa != pb && pa.to_lowercase() != pb.to_lowercase() {
+        return false;
+    }
+    same_dir_path(&a.dir, &b.dir) && prefixes_match_in_dir(&a.dir, &pa, &pb)
 }
 
 fn same_m3u8_legacy_namespace(a: &DownloadTask, b: &DownloadTask) -> bool {
     let a_uri = a.uris.first().map_or("", String::as_str);
     let b_uri = b.uris.first().map_or("", String::as_str);
-    super::m3u8::legacy_temp_dir_prefix(a_uri, &a.out)
-        == super::m3u8::legacy_temp_dir_prefix(b_uri, &b.out)
-        && same_dir_path(&a.dir, &b.dir)
+    let pa = super::m3u8::legacy_temp_dir_prefix(a_uri, &a.out);
+    let pb = super::m3u8::legacy_temp_dir_prefix(b_uri, &b.out);
+    if pa != pb && pa.to_lowercase() != pb.to_lowercase() {
+        return false;
+    }
+    same_dir_path(&a.dir, &b.dir) && prefixes_match_in_dir(&a.dir, &pa, &pb)
 }
 
 fn can_adopt_shared_m3u8_source(
@@ -1335,6 +1351,7 @@ fn can_adopt_shared_m3u8_source(
     variant: Option<&str>,
 ) -> bool {
     let target_prefix = super::m3u8::temp_dir_prefix(source_gid, uri, out);
+    let target_variant = variant.filter(|v| !v.is_empty());
     !tasks.iter().any(|other| {
         if other.gid == gid || !is_unfinished_m3u8(other) {
             return false;
@@ -1348,17 +1365,24 @@ fn can_adopt_shared_m3u8_source(
             return false;
         }
         let other_uri = other.uris.first().map_or("", String::as_str);
-        if other_uri != uri
-            || other
-                .options
-                .get("m3u8-variant-url")
-                .and_then(Value::as_str)
-                != variant
+        if other_uri != uri {
+            return false;
+        }
+        let other_variant = other
+            .options
+            .get("m3u8-variant-url")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
+        if matches!((other_variant, target_variant), (Some(a), Some(b)) if a != b) {
+            return false;
+        }
+        let other_prefix = super::m3u8::temp_dir_prefix(source_gid, other_uri, &other.out);
+        if other_prefix != target_prefix
+            && other_prefix.to_lowercase() != target_prefix.to_lowercase()
         {
             return false;
         }
-        super::m3u8::temp_dir_prefix(source_gid, other_uri, &other.out) == target_prefix
-            && same_dir_path(&other.dir, dir)
+        same_dir_path(&other.dir, dir) && prefixes_match_in_dir(dir, &other_prefix, &target_prefix)
     })
 }
 
@@ -1488,7 +1512,14 @@ fn plan_m3u8_temp_cleanup(
     }
 }
 
+#[cfg(test)]
 fn deduplicate_session_gids(tasks: &mut [DownloadTask]) -> bool {
+    deduplicate_session_gids_with_markers(tasks).0
+}
+
+fn deduplicate_session_gids_with_markers(
+    tasks: &mut [DownloadTask],
+) -> (bool, Vec<(String, Vec<String>)>) {
     let mut all_gids: HashSet<String> = HashSet::with_capacity(tasks.len());
     let mut has_duplicate_gids = false;
     let mut has_pending_migration = false;
@@ -1501,7 +1532,7 @@ fn deduplicate_session_gids(tasks: &mut [DownloadTask]) -> bool {
         }
     }
     if !has_duplicate_gids && !has_pending_migration {
-        return false;
+        return (false, Vec::new());
     }
     for task in tasks.iter() {
         if let Some(mig) = task.m3u8_staging_migration.as_ref() {
@@ -1514,6 +1545,7 @@ fn deduplicate_session_gids(tasks: &mut [DownloadTask]) -> bool {
     let mut seen: HashMap<String, usize> = HashMap::with_capacity(tasks.len());
     let mut duplicate_ordinals: HashMap<String, usize> = HashMap::new();
     let mut changed = false;
+    let mut completed_markers: Vec<(String, Vec<String>)> = Vec::new();
 
     for idx in 0..tasks.len() {
         let old_gid = tasks[idx].gid.clone();
@@ -1557,6 +1589,9 @@ fn deduplicate_session_gids(tasks: &mut [DownloadTask]) -> bool {
                         &tasks[idx].out,
                     );
                     if outcome.is_complete() {
+                        if !outcome.migrated_dirs.is_empty() {
+                            completed_markers.push((tasks[idx].dir.clone(), outcome.migrated_dirs));
+                        }
                         tasks[idx].m3u8_staging_migration = None;
                     } else {
                         tracing::warn!(
@@ -1612,12 +1647,20 @@ fn deduplicate_session_gids(tasks: &mut [DownloadTask]) -> bool {
                         let mut next = prev;
                         next.shared_with_owner = false;
                         merge_unique_sorted(&mut next.migrated_dirs, outcome.migrated_dirs);
+                        let case_insensitive =
+                            super::m3u8::is_case_insensitive_dir(Path::new(&tasks[idx].dir));
                         next.blocked_dirs.retain(|d| {
-                            !next.migrated_dirs.contains(d)
-                                && Path::new(&tasks[idx].dir).join(d).exists()
+                            let owned = next.migrated_dirs.iter().any(|m| {
+                                m == d || (case_insensitive && m.to_lowercase() == d.to_lowercase())
+                            });
+                            !owned && Path::new(&tasks[idx].dir).join(d).exists()
                         });
                         merge_unique_sorted(&mut next.blocked_dirs, outcome.blocked_dirs);
                         if is_complete && next.blocked_dirs.is_empty() {
+                            if !next.migrated_dirs.is_empty() {
+                                completed_markers
+                                    .push((tasks[idx].dir.clone(), next.migrated_dirs));
+                            }
                             tasks[idx].m3u8_staging_migration = None;
                             changed = true;
                         } else {
@@ -1650,7 +1693,7 @@ fn deduplicate_session_gids(tasks: &mut [DownloadTask]) -> bool {
         }
     }
 
-    changed
+    (changed, completed_markers)
 }
 
 struct RevLock {
@@ -2108,7 +2151,8 @@ impl TaskManager {
             }
         }
         forget_failed_flushes_from_earlier_boots(&mut saved_tasks, super::boot_id::current());
-        let repaired_session = deduplicate_session_gids(&mut saved_tasks);
+        let (repaired_session, completed_migration_markers) =
+            deduplicate_session_gids_with_markers(&mut saved_tasks);
         for task in &mut saved_tasks {
             if task.kind == TaskKind::Usenet && task.status == TaskStatus::Complete {
                 task.drop_usenet_articles();
@@ -2232,8 +2276,17 @@ impl TaskManager {
         };
 
         if repaired_session {
-            if let Err(e) = manager.save_session().await {
-                tracing::warn!("Failed to persist repaired session after GID deduplication: {e}");
+            match manager.save_session().await {
+                Ok(()) => {
+                    for (dir, dirs) in completed_migration_markers {
+                        super::m3u8::clear_migration_markers(&dir, &dirs);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to persist repaired session after GID deduplication: {e}"
+                    );
+                }
             }
         }
 
@@ -12690,6 +12743,15 @@ mod tests {
             "video.ts",
             Some("https://e.com/1080p.m3u8"),
         ));
+        assert!(!can_adopt_shared_m3u8_source(
+            &tasks,
+            "fresh",
+            "dup",
+            &dl_dir,
+            "https://e.com/master.m3u8",
+            "video.ts",
+            None,
+        ));
         assert!(can_adopt_shared_m3u8_source(
             &tasks,
             "fresh",
@@ -12699,6 +12761,136 @@ mod tests {
             "video.ts",
             Some("https://e.com/720p.m3u8"),
         ));
+
+        let mut default_owner = DownloadTask::new_simple_protocol(
+            "dup".into(),
+            TaskKind::M3u8,
+            "https://e.com/master.m3u8".into(),
+            "video.ts".into(),
+            0,
+            dl_dir.clone(),
+            None,
+            Map::new(),
+        );
+        default_owner.status = TaskStatus::Paused;
+        assert!(!can_adopt_shared_m3u8_source(
+            &[default_owner],
+            "fresh",
+            "dup",
+            &dl_dir,
+            "https://e.com/master.m3u8",
+            "video.ts",
+            Some("https://e.com/720p.m3u8"),
+        ));
+    }
+
+    #[test]
+    fn deduplicate_session_gids_keeps_markers_until_save_when_final_retry_crashes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl_dir = dir.path().to_string_lossy().into_owned();
+        let hash = "fedcba9876543210";
+        let fresh = "0123456789abcdef";
+        let old_dir = dir.path().join(format!(".m3u8_a.ts_dup_{hash}"));
+        let target_name = format!(".m3u8_a.ts_{fresh}_{hash}");
+        let target_dir = dir.path().join(&target_name);
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("seg0"), b"saved-segments").unwrap();
+
+        let mut pending = DownloadTask::new_simple_protocol(
+            fresh.into(),
+            TaskKind::M3u8,
+            "https://e.com/p.m3u8".into(),
+            "a.ts".into(),
+            0,
+            dl_dir.clone(),
+            None,
+            Map::new(),
+        );
+        pending.status = TaskStatus::Paused;
+        pending.m3u8_staging_migration = Some(M3u8StagingMigration {
+            source_gid: "dup".to_string(),
+            shared_with_owner: false,
+            migrated_dirs: Vec::new(),
+            blocked_dirs: vec![target_name.clone()],
+        });
+        let saved_before_retry = vec![pending];
+
+        let mut interrupted = saved_before_retry.clone();
+        let (changed, markers) = deduplicate_session_gids_with_markers(&mut interrupted);
+        assert!(changed);
+        assert_eq!(interrupted[0].m3u8_staging_migration, None);
+        assert_eq!(markers, vec![(dl_dir.clone(), vec![target_name.clone()])]);
+        assert!(!old_dir.exists());
+        assert!(target_dir.join(".risuko-migrated-from").exists());
+
+        let mut restarted = saved_before_retry;
+        let (changed_after_crash, markers_after_crash) =
+            deduplicate_session_gids_with_markers(&mut restarted);
+        assert!(changed_after_crash);
+        assert_eq!(restarted[0].m3u8_staging_migration, None);
+        assert_eq!(
+            markers_after_crash,
+            vec![(dl_dir.clone(), vec![target_name.clone()])]
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("seg0")).unwrap(),
+            b"saved-segments"
+        );
+
+        for (d, dirs) in markers_after_crash {
+            crate::engine::m3u8::clear_migration_markers(&d, &dirs);
+        }
+        assert!(!target_dir.join(".risuko-migrated-from").exists());
+    }
+
+    #[test]
+    fn same_m3u8_temp_dir_namespace_matches_filesystem_case_sensitivity() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl_dir = dir.path().to_string_lossy().into_owned();
+        let probe_file = dir.path().join("CaseProbe.txt");
+        std::fs::write(&probe_file, b"x").unwrap();
+
+        let mut upper = DownloadTask::new_simple_protocol(
+            "dup".into(),
+            TaskKind::M3u8,
+            "https://e.com/p.m3u8".into(),
+            "Video.ts".into(),
+            0,
+            dl_dir.clone(),
+            None,
+            Map::new(),
+        );
+        upper.status = TaskStatus::Paused;
+        let mut lower = DownloadTask::new_simple_protocol(
+            "dup".into(),
+            TaskKind::M3u8,
+            "https://e.com/p.m3u8".into(),
+            "video.ts".into(),
+            0,
+            dl_dir,
+            None,
+            Map::new(),
+        );
+        lower.status = TaskStatus::Paused;
+
+        let expected = crate::engine::m3u8::is_case_insensitive_dir(dir.path());
+        assert_eq!(
+            same_m3u8_temp_dir_namespace(&upper, &lower, "dup"),
+            expected
+        );
+        assert_eq!(same_m3u8_legacy_namespace(&upper, &lower), expected);
+
+        let mut repaired = vec![upper, lower];
+        assert!(deduplicate_session_gids(&mut repaired));
+        if expected {
+            assert_eq!(
+                repaired[1]
+                    .m3u8_staging_migration
+                    .as_ref()
+                    .map(|m| m.shared_with_owner),
+                Some(true)
+            );
+        }
     }
 
     #[test]
