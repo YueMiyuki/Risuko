@@ -236,10 +236,18 @@ impl I18n {
     }
 
     pub fn raw(&self, key: &str) -> Option<&str> {
-        self.primary
-            .get(key)
-            .or_else(|| self.fallback.get(key))
-            .map(String::as_str)
+        if let Some(v) = self.primary.get(key).or_else(|| self.fallback.get(key)) {
+            return Some(v.as_str());
+        }
+        if let Some((area, rest)) = key.split_once(':') {
+            let normalized = format!("{area}.{rest}");
+            return self
+                .primary
+                .get(&normalized)
+                .or_else(|| self.fallback.get(&normalized))
+                .map(String::as_str);
+        }
+        None
     }
 
     pub fn t(&self, key: &str) -> String {
@@ -304,11 +312,12 @@ mod tests {
     fn interpolates_placeholders_and_falls_back_to_english() {
         let en = I18n::new("en-US");
         let zh = I18n::new("zh-CN");
-        assert!(!en.t("app:yes").is_empty());
-        assert!(!zh.t("app:yes").is_empty());
-        assert_ne!(en.t("app:yes"), zh.t("app:yes"));
-        let sample =
-            I18n::new("en-US").t_args("task:download-fail-message", &[("taskName", "a.zip")]);
-        assert!(sample.contains("a.zip") || sample == "task:download-fail-message");
+        assert_eq!(en.t("task.all"), "All");
+        assert_eq!(en.t("app.yes"), "Yes");
+        assert_eq!(en.t("app:yes"), "Yes");
+        assert_ne!(en.t("app.yes"), zh.t("app.yes"));
+        let sample = en.t_args("task.download-complete-message", &[("taskName", "a.zip")]);
+        assert!(sample.contains("a.zip"));
+        assert_ne!(sample, "task.download-complete-message");
     }
 }

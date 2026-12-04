@@ -1,16 +1,16 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, v_flex, Sizable as _, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    div, img, px, App, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::{TaskCounts, TaskViewFilter};
 
+use super::motion::{smooth_px, spring_pill};
 use super::theme::RisukoPalette;
 use super::{BoxUiAction, BoxUiActionArg, NavSection};
 
@@ -19,27 +19,18 @@ pub struct SidebarProps {
     pub collapsed: bool,
     pub section: NavSection,
     pub filter: TaskViewFilter,
-    pub selected_tag: Option<String>,
-    pub tags: Vec<String>,
     pub counts: TaskCounts,
     pub download_speed: u64,
     pub upload_speed: u64,
     pub engine_mode: EngineMode,
-    pub user_email: Option<String>,
-    pub syncing: bool,
-    pub show_speed_popover: bool,
 }
 
 pub struct SidebarCallbacks {
-    pub on_toggle_collapse: BoxUiAction,
     pub on_add_task: BoxUiAction,
     pub on_select_filter: BoxUiActionArg<TaskViewFilter>,
-    pub on_select_tag: BoxUiActionArg<Option<String>>,
     pub on_select_section: BoxUiActionArg<NavSection>,
-    pub on_toggle_speed_popover: BoxUiAction,
     pub on_toggle_engine_mode: BoxUiAction,
-    pub on_open_login: BoxUiAction,
-    pub on_sync_now: BoxUiAction,
+    pub on_open_about: BoxUiAction,
 }
 
 pub fn render_sidebar(
@@ -47,17 +38,18 @@ pub fn render_sidebar(
     t: &I18n,
     palette: RisukoPalette,
     cb: SidebarCallbacks,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
-    let width = if props.collapsed { px(64.) } else { px(228.) };
-    let on_collapse = std::rc::Rc::new(cb.on_toggle_collapse);
+    let target_w = if props.collapsed { px(64.) } else { px(240.) };
+    let width = smooth_px("sidebar-width", target_w, 200, window, cx);
+    let rtl = t.is_rtl();
+
     let on_add = std::rc::Rc::new(cb.on_add_task);
     let on_filter = std::rc::Rc::new(cb.on_select_filter);
-    let on_tag = std::rc::Rc::new(cb.on_select_tag);
     let on_section = std::rc::Rc::new(cb.on_select_section);
-    let on_speed_pop = std::rc::Rc::new(cb.on_toggle_speed_popover);
     let on_engine_mode = std::rc::Rc::new(cb.on_toggle_engine_mode);
-    let on_login = std::rc::Rc::new(cb.on_open_login);
-    let on_sync = std::rc::Rc::new(cb.on_sync_now);
+    let on_about = std::rc::Rc::new(cb.on_open_about);
 
     let filters: &[(TaskViewFilter, &str, &str, usize, IconName)] = &[
         (
@@ -72,21 +64,14 @@ pub fn render_sidebar(
             "filter-active",
             "task.active",
             props.counts.active,
-            IconName::ArrowDown,
+            IconName::Play,
         ),
         (
             TaskViewFilter::Waiting,
             "filter-waiting",
             "task.waiting",
             props.counts.waiting,
-            IconName::Clock,
-        ),
-        (
-            TaskViewFilter::Scheduled,
-            "filter-scheduled",
-            "task.scheduled",
-            props.counts.scheduled,
-            IconName::Calendar,
+            IconName::Pause,
         ),
         (
             TaskViewFilter::Completed,
@@ -100,164 +85,424 @@ pub fn render_sidebar(
             "filter-stopped",
             "task.stopped",
             props.counts.stopped,
-            IconName::CircleAlert,
+            IconName::Square,
+        ),
+        (
+            TaskViewFilter::Scheduled,
+            "filter-scheduled",
+            "task.scheduled",
+            props.counts.scheduled,
+            IconName::Clock,
         ),
     ];
 
-    let mut filter_col = v_flex().gap_0p5();
+    let top_pill_target: Option<f32> = match props.section {
+        NavSection::Tasks => {
+            let idx = match props.filter {
+                TaskViewFilter::All => 0,
+                TaskViewFilter::Active => 1,
+                TaskViewFilter::Waiting => 2,
+                TaskViewFilter::Completed => 3,
+                TaskViewFilter::Stopped => 4,
+                TaskViewFilter::Scheduled => 5,
+            };
+            Some(idx as f32 * 31.0)
+        }
+        NavSection::Share => Some(199.0),
+        NavSection::Health => Some(230.0),
+        _ => None,
+    };
+
+    let bottom_pill_target: Option<f32> = match props.section {
+        NavSection::Stats => Some(0.0),
+        NavSection::Preferences => Some(31.0),
+        _ => None,
+    };
+
+    let top_pill_y = spring_pill(
+        "sidebar-top-pill-y",
+        px(top_pill_target.unwrap_or(0.0)),
+        window,
+        cx,
+    );
+    let bottom_pill_y = spring_pill(
+        "sidebar-bottom-pill-y",
+        px(bottom_pill_target.unwrap_or(0.0)),
+        window,
+        cx,
+    );
+
+    let mut group1 = v_flex().gap(px(1.)).mb(px(14.));
     for &(flt, id, key, count, icon) in filters {
-        let active = props.section == NavSection::Tasks
-            && props.filter == flt
-            && props.selected_tag.is_none();
+        let active = props.section == NavSection::Tasks && props.filter == flt;
         let on_filter = on_filter.clone();
         let label = t.t(key);
-        let row_bg = if active {
-            palette.surface_2
-        } else {
-            gpui_kit::transparent_black()
-        };
-        let text_col = if active {
+        let icon_color = if active {
             palette.primary
         } else {
+            palette.text_3
+        };
+        let label_color = if active {
             palette.text_1
+        } else {
+            palette.text_2
         };
 
         let mut item = h_flex()
             .id(id)
-            .px_2p5()
-            .py_1p5()
-            .rounded_md()
-            .bg(row_bg)
-            .text_color(text_col)
-            .hover(|s| s.bg(palette.surface_2))
+            .h(px(30.))
+            .px(px(8.))
+            .rounded(px(6.))
             .cursor_pointer()
             .items_center()
-            .justify_between()
+            .when(props.collapsed, |el| el.justify_center())
+            .when(!props.collapsed, |el| el.justify_between())
+            .when(!active, |el| {
+                el.hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+            })
             .on_click(move |_, window, cx| on_filter(flt, window, cx))
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap(px(8.))
                     .items_center()
-                    .child(icon)
+                    .min_w_0()
+                    .child(
+                        Icon::new(icon)
+                            .size(px(15.))
+                            .text_color(icon_color)
+                            .flex_shrink_0(),
+                    )
                     .when(!props.collapsed, |el| {
-                        el.child(div().text_sm().child(label))
+                        el.child(
+                            div()
+                                .text_size(px(13.))
+                                .font_normal()
+                                .text_color(label_color)
+                                .truncate()
+                                .child(label),
+                        )
                     }),
             );
+
         if !props.collapsed && count > 0 {
             item = item.child(
                 div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(palette.bg)
-                    .text_xs()
-                    .text_color(palette.text_2)
+                    .text_size(px(11.))
+                    .text_color(palette.text_3)
+                    .flex_shrink_0()
                     .child(count.to_string()),
             );
         }
-        filter_col = filter_col.child(item);
+        group1 = group1.child(item);
     }
 
-    let mut tag_col = v_flex().gap_1();
-    if !props.collapsed && !props.tags.is_empty() {
-        let mut chips = h_flex().flex_wrap().gap_1().px_1();
-        for tag in &props.tags {
-            let tag_str = tag.clone();
-            let is_sel = props.selected_tag.as_deref() == Some(tag.as_str());
-            let on_tag = on_tag.clone();
-            chips = chips.child(
-                div()
-                    .id(SharedString::from(format!("tag-{tag}")))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(if is_sel {
-                        palette.primary
-                    } else {
-                        palette.surface_2
-                    })
-                    .text_color(if is_sel {
-                        gpui_kit::white()
-                    } else {
-                        palette.text_2
-                    })
-                    .on_click(move |_, window, cx| {
-                        let next = if is_sel { None } else { Some(tag_str.clone()) };
-                        on_tag(next, window, cx);
-                    })
-                    .child(format!("#{tag}")),
-            );
-        }
-        tag_col = tag_col.child(chips);
-    }
-
-    let nav_items: &[(NavSection, &str, &str, IconName)] = &[
+    let group2_items: &[(NavSection, &str, &str, IconName)] = &[
         (
             NavSection::Share,
             "nav-share",
-            "share.title",
+            "app.nav-share",
             IconName::Share2,
-        ),
-        (
-            NavSection::Stats,
-            "nav-stats",
-            "subnav.stats",
-            IconName::ChartBar,
         ),
         (
             NavSection::Health,
             "nav-health",
-            "health.title",
+            "app.nav-health",
             IconName::Activity,
-        ),
-        (
-            NavSection::Preferences,
-            "nav-preferences",
-            "app.preferences",
-            IconName::Settings,
         ),
     ];
 
-    let mut nav_col = v_flex().gap_0p5();
-    for &(sec, id, key, icon) in nav_items {
+    let mut group2 = v_flex().gap(px(1.)).mb(px(14.));
+    for &(sec, id, key, icon) in group2_items {
         let active = props.section == sec;
         let on_section = on_section.clone();
         let label = t.t(key);
-        nav_col = nav_col.child(
+        let icon_color = if active {
+            palette.primary
+        } else {
+            palette.text_3
+        };
+        let label_color = if active {
+            palette.text_1
+        } else {
+            palette.text_2
+        };
+
+        group2 = group2.child(
             h_flex()
                 .id(id)
-                .px_2p5()
-                .py_1p5()
-                .rounded_md()
+                .h(px(30.))
+                .px(px(8.))
+                .rounded(px(6.))
                 .cursor_pointer()
-                .bg(if active {
-                    palette.surface_2
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .text_color(if active {
-                    palette.primary
-                } else {
-                    palette.text_1
-                })
-                .hover(|s| s.bg(palette.surface_2))
                 .items_center()
-                .gap_2()
+                .gap(px(8.))
+                .when(props.collapsed, |el| el.justify_center())
+                .when(!active, |el| {
+                    el.hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+                })
                 .on_click(move |_, window, cx| on_section(sec, window, cx))
-                .child(icon)
+                .child(
+                    Icon::new(icon)
+                        .size(px(15.))
+                        .text_color(icon_color)
+                        .flex_shrink_0(),
+                )
                 .when(!props.collapsed, |el| {
-                    el.child(div().text_sm().child(label))
+                    el.child(
+                        div()
+                            .text_size(px(13.))
+                            .font_normal()
+                            .text_color(label_color)
+                            .truncate()
+                            .child(label),
+                    )
                 })
                 .test_support(),
         );
     }
 
-    let mode_label = match props.engine_mode {
-        EngineMode::Max => "MAX",
-        EngineMode::Limit => "LIMIT",
+    let bottom_nav_items: &[(NavSection, &str, &str, IconName)] = &[
+        (
+            NavSection::Stats,
+            "nav-stats",
+            "app.nav-stats",
+            IconName::Activity,
+        ),
+        (
+            NavSection::Preferences,
+            "nav-preferences",
+            "app.nav-settings",
+            IconName::Settings2,
+        ),
+    ];
+
+    let mut bottom_group = v_flex().relative().gap(px(1.));
+    if bottom_pill_target.is_some() {
+        bottom_group = bottom_group.child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(bottom_pill_y)
+                .h(px(30.))
+                .rounded(px(6.))
+                .bg(palette.primary_soft),
+        );
+    }
+
+    for &(sec, id, key, icon) in bottom_nav_items {
+        let active = props.section == sec;
+        let on_section = on_section.clone();
+        let label = t.t(key);
+        let icon_color = if active {
+            palette.primary
+        } else {
+            palette.text_3
+        };
+        let label_color = if active {
+            palette.text_1
+        } else {
+            palette.text_2
+        };
+
+        bottom_group = bottom_group.child(
+            h_flex()
+                .id(id)
+                .h(px(30.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .items_center()
+                .gap(px(8.))
+                .when(props.collapsed, |el| el.justify_center())
+                .when(!active, |el| {
+                    el.hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+                })
+                .on_click(move |_, window, cx| on_section(sec, window, cx))
+                .child(
+                    Icon::new(icon)
+                        .size(px(15.))
+                        .text_color(icon_color)
+                        .flex_shrink_0(),
+                )
+                .when(!props.collapsed, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(13.))
+                            .font_normal()
+                            .text_color(label_color)
+                            .truncate()
+                            .child(label),
+                    )
+                })
+                .test_support(),
+        );
+    }
+
+    let about_label = t.t("app.about");
+    bottom_group = bottom_group.child(
+        h_flex()
+            .id("nav-about")
+            .h(px(30.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .items_center()
+            .gap(px(8.))
+            .when(props.collapsed, |el| el.justify_center())
+            .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+            .on_click(move |_, window, cx| on_about(window, cx))
+            .child(
+                Icon::new(IconName::Info)
+                    .size(px(15.))
+                    .text_color(palette.text_3)
+                    .flex_shrink_0(),
+            )
+            .when(!props.collapsed, |el| {
+                el.child(
+                    div()
+                        .text_size(px(13.))
+                        .font_normal()
+                        .text_color(palette.text_2)
+                        .truncate()
+                        .child(about_label),
+                )
+            })
+            .test_support(),
+    );
+
+    let is_limit = props.engine_mode == EngineMode::Limit;
+    let mode_text = if is_limit { "LIMIT" } else { "MAX" };
+    let transfer_box = if props.collapsed {
+        h_flex()
+            .id("toggle-max-speed")
+            .mb(px(10.))
+            .h(px(28.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(if is_limit {
+                palette.primary_soft
+            } else {
+                palette.bg
+            })
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(move |_, window, cx| on_engine_mode(window, cx))
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .font_semibold()
+                    .text_color(if is_limit {
+                        palette.primary
+                    } else {
+                        palette.text_3
+                    })
+                    .child(if is_limit { "LIM" } else { "MAX" }),
+            )
+    } else {
+        h_flex()
+            .id("sidebar-speed-meter")
+            .mb(px(10.))
+            .px(px(9.))
+            .py(px(7.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.bg)
+            .items_center()
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .child(
+                        Icon::new(IconName::ArrowDown)
+                            .size(px(12.))
+                            .text_color(palette.text_3),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.text_2)
+                            .child(format!("{}/s", bytes_to_size(props.download_speed))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .child(
+                        Icon::new(IconName::ArrowUp)
+                            .size(px(12.))
+                            .text_color(palette.text_3),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(palette.text_2)
+                            .child(format!("{}/s", bytes_to_size(props.upload_speed))),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("toggle-max-speed")
+                    .min_w(px(44.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .bg(if is_limit {
+                        palette.primary_soft
+                    } else {
+                        palette.surface_2
+                    })
+                    .hover(|s| {
+                        s.bg(if is_limit {
+                            palette.primary_soft
+                        } else {
+                            palette.border_strong
+                        })
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(move |_, window, cx| on_engine_mode(window, cx))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_semibold()
+                            .text_color(if is_limit {
+                                palette.primary
+                            } else {
+                                palette.text_3
+                            })
+                            .child(mode_text),
+                    ),
+            )
     };
+
+    #[cfg(target_os = "macos")]
+    let brand_pt = px(38.);
+    #[cfg(not(target_os = "macos"))]
+    let brand_pt = px(14.);
+
+    let mut nav_container = v_flex().relative().flex_1().px(px(12.));
+    if top_pill_target.is_some() {
+        nav_container = nav_container.child(
+            div()
+                .absolute()
+                .left(px(12.))
+                .right(px(12.))
+                .top(top_pill_y)
+                .h(px(30.))
+                .rounded(px(6.))
+                .bg(palette.primary_soft),
+        );
+    }
+    nav_container = nav_container.child(group1).child(group2);
 
     v_flex()
         .id("sidebar")
@@ -265,181 +510,68 @@ pub fn render_sidebar(
         .h_full()
         .flex_shrink_0()
         .bg(palette.surface_1)
-        .border_r_1()
-        .border_color(palette.border)
-        .pt(px(36.))
-        .pb_3()
-        .px_2p5()
-        .justify_between()
+        .when(!rtl, |el| el.border_r_1().border_color(palette.border))
+        .when(rtl, |el| el.border_l_1().border_color(palette.border))
         .child(
-            v_flex()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .px_1()
-                        .when(!props.collapsed, |el| {
-                            el.child(
-                                div()
-                                    .text_base()
-                                    .font_semibold()
-                                    .text_color(palette.text_1)
-                                    .child("Risuko"),
-                            )
-                        })
-                        .child(
-                            Button::new("sidebar-collapse")
-                                .ghost()
-                                .xsmall()
-                                .icon(if props.collapsed {
-                                    IconName::PanelLeftOpen
-                                } else {
-                                    IconName::PanelLeftClose
-                                })
-                                .on_click(move |_, window, cx| on_collapse(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("sidebar-add-task")
-                        .primary()
-                        .w_full()
-                        .icon(IconName::Plus)
-                        .when(!props.collapsed, |b| b.label(t.t("task.new-task")))
-                        .on_click(move |_, window, cx| on_add(window, cx)),
-                )
-                .child(filter_col)
-                .child(tag_col)
-                .child(div().h(px(1.)).bg(palette.border).my_1())
-                .child(nav_col),
-        )
-        .child(
-            v_flex()
-                .gap_2()
-                .when(props.show_speed_popover && !props.collapsed, |el| {
-                    let on_mode = on_engine_mode.clone();
-                    el.child(
-                        v_flex()
-                            .p_2()
-                            .rounded_md()
-                            .bg(palette.bg)
-                            .border_1()
-                            .border_color(palette.border)
-                            .gap_1p5()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(palette.text_2)
-                                            .child(t.t("preferences.transfer-settings")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(palette.primary)
-                                            .child(mode_label),
-                                    ),
-                            )
-                            .child(
-                                Button::new("toggle-max-speed")
-                                    .small()
-                                    .w_full()
-                                    .label(if props.engine_mode == EngineMode::Max {
-                                        t.t("preferences.max-mode-disable")
-                                    } else {
-                                        t.t("preferences.max-mode-enable")
-                                    })
-                                    .on_click(move |_, window, cx| on_mode(window, cx)),
-                            ),
-                    )
-                })
-                .child(
-                    div()
-                        .id("sidebar-speed-meter")
-                        .px_2()
-                        .py_1p5()
-                        .rounded_md()
-                        .bg(palette.bg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .cursor_pointer()
-                        .on_click(move |_, window, cx| on_speed_pop(window, cx))
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .text_xs()
-                                        .text_color(palette.primary)
-                                        .child("↓")
-                                        .when(!props.collapsed, |el| {
-                                            el.child(format!(
-                                                "{}/s",
-                                                bytes_to_size(props.download_speed)
-                                            ))
-                                        }),
-                                )
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .text_xs()
-                                        .text_color(palette.success)
-                                        .child("↑")
-                                        .when(!props.collapsed, |el| {
-                                            el.child(format!(
-                                                "{}/s",
-                                                bytes_to_size(props.upload_speed)
-                                            ))
-                                        }),
-                                ),
-                        ),
-                )
+            h_flex()
+                .pt(brand_pt)
+                .px(px(16.))
+                .pb(px(10.))
+                .gap(px(8.))
+                .items_center()
+                .when(props.collapsed, |el| el.justify_center())
+                .child(img("logo.svg").size(px(20.)).flex_shrink_0())
                 .when(!props.collapsed, |el| {
-                    let on_login = on_login.clone();
-                    let on_sync = on_sync.clone();
                     el.child(
-                        h_flex()
-                            .px_2()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(palette.bg)
-                            .border_1()
-                            .border_color(palette.border)
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .id("sidebar-account")
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(palette.text_1)
-                                    .overflow_hidden()
-                                    .on_click(move |_, window, cx| on_login(window, cx))
-                                    .child(
-                                        props
-                                            .user_email
-                                            .clone()
-                                            .unwrap_or_else(|| t.t("sync.sign-in")),
-                                    ),
-                            )
-                            .when(props.user_email.is_some(), |row| {
-                                row.child(
-                                    Button::new("sidebar-sync-now")
-                                        .ghost()
-                                        .xsmall()
-                                        .loading(props.syncing)
-                                        .icon(IconName::RefreshCw)
-                                        .on_click(move |_, window, cx| on_sync(window, cx)),
-                                )
-                            }),
+                        div()
+                            .text_size(px(13.))
+                            .font_semibold()
+                            .text_color(palette.text_1)
+                            .child("Risuko"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(palette.text_3)
+                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
                     )
                 }),
+        )
+        .child(
+            div().px(px(12.)).pt(px(4.)).pb(px(10.)).child(
+                h_flex()
+                    .id("sidebar-add-task")
+                    .w_full()
+                    .h(px(30.))
+                    .rounded(px(6.))
+                    .bg(palette.primary)
+                    .hover(|s| s.bg(palette.primary_hover))
+                    .active(|s| s.bg(palette.primary_active))
+                    .cursor_pointer()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .text_color(gpui_kit::white())
+                    .on_click(move |_, window, cx| on_add(window, cx))
+                    .child(Icon::new(IconName::Plus).size(px(15.)))
+                    .when(!props.collapsed, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_semibold()
+                                .child(t.t("app.add-task")),
+                        )
+                    })
+                    .test_support(),
+            ),
+        )
+        .child(nav_container)
+        .child(
+            v_flex()
+                .px(px(12.))
+                .pb(px(10.))
+                .child(transfer_box)
+                .child(bottom_group),
         )
         .test_support()
 }

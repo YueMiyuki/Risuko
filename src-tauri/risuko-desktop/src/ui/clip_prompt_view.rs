@@ -1,106 +1,148 @@
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, v_flex, Sizable as _, StyledExt as _};
-use gpui_kit::{div, Context, IntoElement, ParentElement as _, Render, Styled as _, Window};
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::{
+    div, px, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window,
+};
 use risuko_core::RisukoCore;
 
 use crate::shell::{clipboard_watcher, ShellBus, ShellCommand};
 
-use super::spawn_on_core;
+use super::motion::{mo_enter, EnterPreset};
 use super::theme::RisukoPalette;
 
 pub struct ClipPromptView {
     core: Arc<RisukoCore>,
     uri: String,
+    focus_handle: FocusHandle,
 }
 
 impl ClipPromptView {
     pub fn new(
         core: Arc<RisukoCore>,
         uri: String,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
-        Self { core, uri }
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+        Self {
+            core,
+            uri,
+            focus_handle,
+        }
+    }
+
+    fn dismiss(&self, cx: &mut Context<Self>) {
+        if let Some(bus) = cx.try_global::<ShellBus>() {
+            bus.send(ShellCommand::HideClipPrompt);
+        }
+        clipboard_watcher::restore_prev_focus();
+    }
+
+    fn accept(&self, cx: &mut Context<Self>) {
+        if let Some(bus) = cx.try_global::<ShellBus>() {
+            bus.send(ShellCommand::HideClipPrompt);
+            bus.send(ShellCommand::ClipPromptAccept(self.uri.clone()));
+        }
+    }
+}
+
+impl Focusable for ClipPromptView {
+    fn focus_handle(&self, _cx: &gpui_kit::App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
 impl Render for ClipPromptView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = RisukoPalette::current(cx);
-        let uri_now = self.uri.clone();
-        let uri_opts = self.uri.clone();
+        let t = self.core.i18n();
 
-        v_flex()
+        let card = v_flex()
+            .id("clip-prompt-card")
+            .track_focus(&self.focus_handle)
             .size_full()
-            .p_4()
+            .p(px(16.))
             .justify_between()
             .bg(palette.bg)
             .border_1()
-            .border_color(palette.primary)
-            .rounded_lg()
+            .border_color(palette.border_strong)
+            .rounded(px(8.))
+            .shadow_lg()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.dismiss(cx);
+                } else if ev.keystroke.key == "enter" {
+                    this.accept(cx);
+                }
+            }))
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap(px(6.))
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(15.))
                             .font_semibold()
                             .text_color(palette.text_1)
-                            .child("Download link detected in clipboard"),
+                            .child(t.t("task.clipboard-download-prompt")),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(12.))
                             .text_color(palette.text_2)
-                            .overflow_hidden()
+                            .truncate()
                             .child(self.uri.clone()),
                     ),
             )
             .child(
                 h_flex()
                     .justify_end()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(
-                        Button::new("clip-dismiss")
-                            .ghost()
-                            .small()
-                            .label("Dismiss")
-                            .on_click(|_, _, cx| {
-                                if let Some(bus) = cx.try_global::<ShellBus>() {
-                                    bus.send(ShellCommand::HideClipPrompt);
-                                }
-                                clipboard_watcher::restore_prev_focus();
-                            }),
+                        h_flex()
+                            .id("clip-dismiss")
+                            .h(px(30.))
+                            .px(px(12.))
+                            .rounded(px(6.))
+                            .bg(palette.surface_2)
+                            .hover(|s| s.bg(palette.border_strong))
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .font_medium()
+                            .text_color(palette.text_1)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss(cx);
+                            }))
+                            .child(t.t("task.clipboard-download-ignore")),
                     )
                     .child(
-                        Button::new("clip-options")
-                            .small()
-                            .label("Options...")
-                            .on_click(move |_, _, cx| {
-                                if let Some(bus) = cx.try_global::<ShellBus>() {
-                                    bus.send(ShellCommand::HideClipPrompt);
-                                    bus.send(ShellCommand::ClipPromptAccept(uri_opts.clone()));
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("clip-download-now")
-                            .primary()
-                            .small()
-                            .label("Download Now")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let u = uri_now.clone();
-                                spawn_on_core(&this.core, |c| async move {
-                                    let _ = c.add_uri(vec![u], None, None).await;
-                                });
-                                if let Some(bus) = cx.try_global::<ShellBus>() {
-                                    bus.send(ShellCommand::HideClipPrompt);
-                                }
-                                clipboard_watcher::restore_prev_focus();
-                            })),
+                        h_flex()
+                            .id("clip-download-now")
+                            .h(px(30.))
+                            .px(px(14.))
+                            .rounded(px(6.))
+                            .bg(palette.primary)
+                            .hover(|s| s.bg(palette.primary_hover))
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .font_medium()
+                            .text_color(gpui_kit::white())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.accept(cx);
+                            }))
+                            .child(t.t("task.clipboard-download-accept")),
                     ),
-            )
+            );
+
+        div().size_full().p(px(8.)).child(mo_enter(
+            card,
+            "clip-prompt-in",
+            EnterPreset::PromptIn,
+            cx,
+        ))
     }
 }

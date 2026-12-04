@@ -37,14 +37,14 @@ pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
         }
     }
 
-    let bounds = Bounds::centered(None, size(px(1120.), px(740.)), cx);
+    let bounds = Bounds::centered(None, size(px(1024.), px(768.)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(860.), px(560.))),
+        window_min_size: Some(size(px(478.), px(420.))),
         titlebar: Some(gpui_kit::TitlebarOptions {
-            title: Some("Risuko".into()),
+            title: None,
             appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(14.))),
+            traffic_light_position: Some(point(px(14.), px(12.))),
         }),
         ..Default::default()
     };

@@ -42,13 +42,13 @@ fn decode_base_icon() -> Result<Icon, String> {
 
 fn build_tray_menu(t: &I18n) -> Result<Menu, String> {
     let menu = Menu::new();
-    let new_task = MenuItem::with_id("tray-new-task", t.t("menu.new-task"), true, None);
-    let new_bt_task = MenuItem::with_id("tray-new-bt-task", t.t("menu.new-bt-task"), true, None);
-    let open_file = MenuItem::with_id("tray-open-file", t.t("menu.open-file"), true, None);
+    let new_task = MenuItem::with_id("tray-new-task", t.t("task.new-task"), true, None);
+    let new_bt_task = MenuItem::with_id("tray-new-bt-task", t.t("task.new-bt-task"), true, None);
+    let open_file = MenuItem::with_id("tray-open-file", t.t("task.open-file"), true, None);
     let show = MenuItem::with_id("tray-show", t.t("app.show"), true, None);
-    let quick_panel = MenuItem::with_id("tray-quick-panel", t.t("menu.quick-panel"), true, None);
+    let quick_panel = MenuItem::with_id("tray-quick-panel", t.t("app.quick-panel"), true, None);
     let manual = MenuItem::with_id("tray-manual", t.t("help.manual"), true, None);
-    let task_list = MenuItem::with_id("tray-task-list", t.t("subnav.task-list"), true, None);
+    let task_list = MenuItem::with_id("tray-task-list", t.t("app.task-list"), true, None);
     let preferences = MenuItem::with_id("tray-preferences", t.t("app.preferences"), true, None);
     let quit = MenuItem::with_id("tray-quit", t.t("app.quit"), true, None);
 
@@ -183,9 +183,9 @@ pub fn update_tray_speed(
     let tooltip = if show_speedometer && (download_speed > 0 || upload_speed > 0) {
         format!(
             "Risuko\n{}: {}/s  {}: {}/s",
-            t.t("task.download-speed"),
+            t.t("task.task-download-speed"),
             bytes_to_size(download_speed),
-            t.t("task.upload-speed"),
+            t.t("task.task-upload-speed"),
             bytes_to_size(upload_speed)
         )
     } else {

@@ -21,7 +21,7 @@ fn flatten_value(area: &str, prefix: &str, value: &Value, out: &mut BTreeMap<Str
             }
         }
         Value::String(s) => {
-            out.insert(format!("{area}:{prefix}"), s.clone());
+            out.insert(format!("{area}.{prefix}"), s.clone());
         }
         _ => {}
     }

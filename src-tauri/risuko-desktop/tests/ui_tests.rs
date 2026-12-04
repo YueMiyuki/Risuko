@@ -1,11 +1,16 @@
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::base::LayoutDirection;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+use risuko_core::i18n::I18n;
 use risuko_core::paths::AppPaths;
 use risuko_core::RisukoCore;
 use risuko_desktop::shell::ShellBus;
+use risuko_desktop::ui::clip_prompt_view::ClipPromptView;
+use risuko_desktop::ui::flyout_view::FlyoutView;
 use risuko_desktop::ui::workspace_view::WorkspaceView;
 use serde_json::json;
 
@@ -22,6 +27,99 @@ fn temp_core(accept_legal: bool) -> (tempfile::TempDir, Arc<RisukoCore>) {
         });
     }
     (dir, core)
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn extract_i18n_literals(src: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let markers = [".t(\"", ".t_args(\"", "label_key: \""];
+    for marker in markers {
+        let mut rest = src;
+        while let Some(pos) = rest.find(marker) {
+            let after = &rest[pos + marker.len()..];
+            if let Some(end) = after.find('"') {
+                let key = &after[..end];
+                if !key.contains('{') && (key.contains('.') || key.contains(':')) {
+                    keys.push(key.to_string());
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    keys
+}
+
+#[test]
+fn all_i18n_keys_in_rust_sources_exist_in_en_us_and_zh_cn() {
+    let en = I18n::new("en-US");
+    let zh = I18n::new("zh-CN");
+    assert_eq!(en.t("task.all"), "All");
+    assert_ne!(zh.t("task.all"), "task.all");
+    assert_eq!(en.t("app.add-task"), "Add Task");
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    collect_rs_files(&manifest_dir.join("src"), &mut files);
+    collect_rs_files(&manifest_dir.join("../risuko-core/src"), &mut files);
+    assert!(!files.is_empty());
+
+    let mut missing = Vec::new();
+    for file in files {
+        let content = fs::read_to_string(&file).expect("read rs source");
+        for key in extract_i18n_literals(&content) {
+            if en.raw(&key).is_none() || zh.raw(&key).is_none() {
+                missing.push(format!("{}: {key}", file.display()));
+            }
+        }
+    }
+
+    for cat in [
+        "appearance",
+        "language",
+        "network",
+        "tracker",
+        "directories",
+        "download",
+        "media",
+        "stats",
+        "task-routing",
+        "notifications",
+        "low-speed",
+        "system",
+        "engine",
+        "dns",
+        "logs",
+        "bittorrent",
+        "ports",
+        "ftp",
+        "usenet",
+        "g2-gnutella",
+    ] {
+        let k = format!("sync.category-{cat}");
+        assert!(en.raw(&k).is_some(), "missing en-US key {k}");
+        assert!(zh.raw(&k).is_some(), "missing zh-CN key {k}");
+    }
+
+    assert!(
+        missing.is_empty(),
+        "missing translation keys:\n{}",
+        missing.join("\n")
+    );
 }
 
 #[gpui_kit::test]
@@ -50,7 +148,7 @@ fn legal_gate_accept_dismisses_overlay(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn sidebar_navigation_and_add_task_dialog(cx: &mut TestAppContext) {
+fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true);
     let (handle, _) = cx.update(|cx| {
@@ -87,9 +185,13 @@ fn sidebar_navigation_and_add_task_dialog(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_some());
 
-        window.click("add-tab-curl", cx);
+        window.click("add-tab-mirrors", cx);
         window.render_frame(cx);
-        assert!(window.try_find("parse-curl-btn").is_some());
+        assert!(window.try_find("add-task-dialog").is_some());
+
+        window.click("nav-about", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("about-dialog").is_some());
     })
     .expect("update window");
 }
@@ -115,6 +217,9 @@ fn preferences_rtl_language_switches_layout_direction(cx: &mut TestAppContext) {
         window.click("nav-preferences", cx);
         window.render_frame(cx);
         assert!(window.try_find("preferences-view").is_some());
+
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
         assert!(window.try_find("lang-ar").is_some());
 
         risuko_desktop::ui::theme::apply_risuko_theme(
@@ -123,6 +228,43 @@ fn preferences_rtl_language_switches_layout_direction(cx: &mut TestAppContext) {
             cx,
         );
         assert_eq!(LayoutDirection::global(cx), LayoutDirection::Rtl);
+        window.render_frame(cx);
     })
     .expect("update window");
+}
+
+#[gpui_kit::test]
+fn flyout_and_clip_prompt_render_cleanly(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true);
+    let (fly_handle, clip_handle) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(ShellBus::new());
+        let (f, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| FlyoutView::new(core.clone(), window, cx))
+        })
+        .expect("open flyout");
+        let (c, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| {
+                ClipPromptView::new(
+                    core.clone(),
+                    "https://example.com/archive.zip".to_string(),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .expect("open clip prompt");
+        (f, c)
+    });
+
+    cx.update_window(fly_handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render flyout");
+
+    cx.update_window(clip_handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render clip prompt");
 }

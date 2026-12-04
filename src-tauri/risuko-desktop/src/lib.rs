@@ -12,18 +12,68 @@ use crate::shell::{
 };
 use crate::ui::theme::apply_risuko_theme;
 
+const LOGO_SVG: &[u8] = include_bytes!("../../../static/logo.svg");
+
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
-        Activity, ChartBar, Clock, FilePlus, FileUp, FolderUp, LayoutGrid, LayoutList, Pencil,
-        Rows3, Share2, Trash, X,
+        Activity,
+        ArrowDownNarrowWide,
+        ArrowRight,
+        ArrowUpNarrowWide,
+        ChartBar,
+        Clock,
+        Cloud,
+        Dices,
+        Download,
+        Eraser,
+        FilePlus,
+        FileUp,
+        Files,
+        Folder,
+        FolderUp,
+        GripVertical,
+        Headphones,
+        Image,
+        Inbox,
+        LayoutGrid,
+        LayoutList,
+        Link,
+        ListChecks,
+        Magnet,
+        Maximize,
+        Minimize,
+        Minus,
+        Network,
+        Palette,
+        Pencil,
+        Power,
+        Radar,
+        Radio,
+        RotateCcw,
+        Rows3,
+        Search,
+        Settings2,
+        Share2,
+        ShieldAlert,
+        SlidersHorizontal,
+        Sparkles,
+        Square,
+        Trash,
+        Users,
+        Video,
+        Wrench,
+        X,
     ]
 );
 
-struct RisukoAssets;
+pub struct RisukoAssets;
 
 impl AssetSource for RisukoAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == "logo.svg" {
+            return Ok(Some(Cow::Borrowed(LOGO_SVG)));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -32,6 +82,9 @@ impl AssetSource for RisukoAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = gpui_kit::assets::Assets.list(path)?;
+        if "logo.svg".starts_with(path) {
+            items.push("logo.svg".into());
+        }
         for extra in ExtraIcons.list(path)? {
             if !items.contains(&extra) {
                 items.push(extra);
@@ -106,39 +159,80 @@ mod tests {
 
     #[test]
     fn all_desktop_icons_resolve_from_risuko_assets() {
+        let logo = RisukoAssets
+            .load("logo.svg")
+            .expect("logo load")
+            .expect("logo present");
+        assert!(!logo.is_empty());
+
         let icons = [
             IconName::Activity,
             IconName::ArrowDown,
+            IconName::ArrowDownNarrowWide,
+            IconName::ArrowRight,
             IconName::ArrowUp,
+            IconName::ArrowUpNarrowWide,
             IconName::Calendar,
             IconName::ChartBar,
+            IconName::Check,
             IconName::ChevronDown,
             IconName::ChevronRight,
             IconName::CircleAlert,
             IconName::CircleCheck,
             IconName::Clock,
+            IconName::Cloud,
             IconName::Copy,
+            IconName::Dices,
+            IconName::Download,
+            IconName::Eraser,
             IconName::ExternalLink,
             IconName::FilePlus,
             IconName::FileText,
             IconName::FileUp,
+            IconName::Files,
+            IconName::Folder,
             IconName::FolderOpen,
             IconName::FolderUp,
+            IconName::GripVertical,
+            IconName::Headphones,
+            IconName::Image,
+            IconName::Inbox,
             IconName::Info,
             IconName::LayoutGrid,
             IconName::LayoutList,
+            IconName::Link,
+            IconName::ListChecks,
+            IconName::Magnet,
+            IconName::Maximize,
+            IconName::Minimize,
+            IconName::Minus,
+            IconName::Network,
+            IconName::Palette,
             IconName::PanelLeftClose,
             IconName::PanelLeftOpen,
             IconName::Pause,
             IconName::Pencil,
             IconName::Play,
             IconName::Plus,
+            IconName::Power,
+            IconName::Radar,
+            IconName::Radio,
             IconName::RefreshCw,
+            IconName::RotateCcw,
             IconName::RotateCw,
             IconName::Rows3,
+            IconName::Search,
             IconName::Settings,
+            IconName::Settings2,
             IconName::Share2,
+            IconName::ShieldAlert,
+            IconName::SlidersHorizontal,
+            IconName::Sparkles,
+            IconName::Square,
             IconName::Trash,
+            IconName::Users,
+            IconName::Video,
+            IconName::Wrench,
             IconName::X,
         ];
         for icon in icons {

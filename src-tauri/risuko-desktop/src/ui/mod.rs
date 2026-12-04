@@ -3,6 +3,7 @@ pub mod dialogs;
 pub mod flyout_view;
 pub mod health_view;
 pub mod log_inspector;
+pub mod motion;
 pub mod preferences_view;
 pub mod share_view;
 pub mod sidebar;
@@ -17,9 +18,11 @@ use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::{hsla, rgb, App, Hsla, Window};
+use gpui_kit::{App, Hsla, Window};
 use risuko_core::RisukoCore;
 use serde_json::Value;
+
+use crate::ui::theme::RisukoPalette;
 
 pub type UiAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type BoxUiAction = Box<dyn Fn(&mut Window, &mut App)>;
@@ -75,6 +78,23 @@ pub fn task_gid(task: &Value) -> &str {
 
 pub fn task_status(task: &Value) -> &str {
     task.get("status").and_then(Value::as_str).unwrap_or("")
+}
+
+pub fn task_is_bt(task: &Value) -> bool {
+    task.get("bittorrent").is_some_and(|v| !v.is_null())
+        || task
+            .get("infoHash")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+}
+
+pub fn task_is_seeding(task: &Value) -> bool {
+    if task_status(task) != "active" || !task_is_bt(task) {
+        return false;
+    }
+    let total = task_u64(task, "totalLength");
+    let completed = task_u64(task, "completedLength");
+    total > 0 && completed >= total
 }
 
 pub fn task_name(task: &Value) -> String {
@@ -142,7 +162,7 @@ pub fn task_progress(task: &Value) -> f32 {
 }
 
 pub fn task_protocol_label(task: &Value) -> &'static str {
-    if task.get("bittorrent").is_some_and(|v| !v.is_null()) || task.get("infoHash").is_some() {
+    if task_is_bt(task) {
         return "BT";
     }
     if task.get("ed2k").is_some_and(|v| !v.is_null()) {
@@ -151,16 +171,7 @@ pub fn task_protocol_label(task: &Value) -> &'static str {
     if task.get("usenet").is_some_and(|v| !v.is_null()) {
         return "Usenet";
     }
-    if let Some(uri) = task
-        .get("files")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(|f| f.get("uris"))
-        .and_then(Value::as_array)
-        .and_then(|u| u.first())
-        .and_then(|u| u.get("uri"))
-        .and_then(Value::as_str)
-    {
+    if let Some(uri) = task_copy_uri(task) {
         let lower = uri.to_ascii_lowercase();
         if lower.starts_with("magnet:") {
             return "Magnet";
@@ -173,6 +184,30 @@ pub fn task_protocol_label(task: &Value) -> &'static str {
         }
     }
     "HTTP"
+}
+
+pub fn task_copy_uri(task: &Value) -> Option<String> {
+    if let Some(uri) = task
+        .get("files")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|f| f.get("uris"))
+        .and_then(Value::as_array)
+        .and_then(|u| u.first())
+        .and_then(|u| u.get("uri"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(uri.to_string());
+    }
+    if let Some(hash) = task
+        .get("infoHash")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("magnet:?xt=urn:btih:{hash}"));
+    }
+    None
 }
 
 pub fn task_primary_path(task: &Value) -> Option<String> {
@@ -190,63 +225,62 @@ pub fn task_primary_path(task: &Value) -> Option<String> {
     (!dir.is_empty()).then(|| dir.to_string())
 }
 
+pub fn task_tag(task: &Value) -> Option<&str> {
+    task.get("tag")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn status_dot_color(task: &Value, palette: &RisukoPalette) -> Hsla {
+    if task_is_seeding(task) {
+        return palette.status_seeding;
+    }
+    match task_status(task) {
+        "active" => palette.status_active,
+        "waiting" | "paused" => palette.status_waiting,
+        "complete" => palette.status_complete,
+        "error" => palette.status_error,
+        "scheduled" => palette.status_scheduled,
+        _ => palette.text_3,
+    }
+}
+
+pub fn status_bar_color(task: &Value, palette: &RisukoPalette) -> Hsla {
+    if task_is_seeding(task) {
+        return palette.status_seeding;
+    }
+    match task_status(task) {
+        "active" => palette.status_active,
+        "complete" => palette.status_complete,
+        "error" => palette.status_error,
+        "scheduled" => palette.status_scheduled,
+        _ => palette.text_3,
+    }
+}
+
 pub fn status_accent(status: &str, dark: bool) -> Hsla {
+    let palette = if dark {
+        RisukoPalette::dark()
+    } else {
+        RisukoPalette::light()
+    };
     match status {
-        "active" => {
-            if dark {
-                rgb(0x5c7cfa).into()
-            } else {
-                rgb(0x4c6ef5).into()
-            }
-        }
-        "complete" => {
-            if dark {
-                rgb(0x34d399).into()
-            } else {
-                rgb(0x16a34a).into()
-            }
-        }
-        "paused" => {
-            if dark {
-                rgb(0xfbbf24).into()
-            } else {
-                rgb(0xd97706).into()
-            }
-        }
-        "waiting" => {
-            if dark {
-                rgb(0x60a5fa).into()
-            } else {
-                rgb(0x2563eb).into()
-            }
-        }
-        "error" => {
-            if dark {
-                rgb(0xf87171).into()
-            } else {
-                rgb(0xdc2626).into()
-            }
-        }
-        _ => hsla(0.0, 0.0, 0.55, 1.0),
+        "active" => palette.status_active,
+        "seeding" => palette.status_seeding,
+        "complete" => palette.status_complete,
+        "paused" | "waiting" => palette.status_waiting,
+        "error" => palette.status_error,
+        "scheduled" => palette.status_scheduled,
+        _ => palette.text_3,
     }
 }
 
 pub fn piece_heat_color(level: u8, dark: bool) -> Hsla {
-    if dark {
-        match level {
-            0 => rgb(0x1e1e24).into(),
-            1 => rgb(0x1e2a4a).into(),
-            2 => rgb(0x2b4480).into(),
-            3 => rgb(0x3b5bdb).into(),
-            _ => rgb(0x5c7cfa).into(),
-        }
+    let palette = if dark {
+        RisukoPalette::dark()
     } else {
-        match level {
-            0 => rgb(0xf4f4f5).into(),
-            1 => rgb(0xdbe4ff).into(),
-            2 => rgb(0x91a7ff).into(),
-            3 => rgb(0x5c7cfa).into(),
-            _ => rgb(0x4c6ef5).into(),
-        }
-    }
+        RisukoPalette::light()
+    };
+    palette.graphic[(level as usize).min(4)]
 }

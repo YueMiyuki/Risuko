@@ -1,17 +1,19 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{h_flex, v_flex, Sizable as _, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, rgb, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    canvas, div, point, px, rgb, Context, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathBuilder, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::engine::stats::{DownloadStatsQuery, DownloadStatsView};
 use risuko_core::utils::downsample::bucket_by_time;
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
+use super::motion::{mo_enter, EnterPreset};
 use super::run_on_core;
 use super::theme::RisukoPalette;
 
@@ -20,18 +22,18 @@ enum StatsRange {
     Day,
     Week,
     Month,
-    Quarter,
-    All,
+    SixMonths,
+    Year,
 }
 
 impl StatsRange {
-    fn label(self) -> &'static str {
+    fn key(self) -> &'static str {
         match self {
-            Self::Day => "24h",
-            Self::Week => "7d",
-            Self::Month => "30d",
-            Self::Quarter => "90d",
-            Self::All => "All",
+            Self::Day => "stats.preset-1d",
+            Self::Week => "stats.preset-7d",
+            Self::Month => "stats.preset-30d",
+            Self::SixMonths => "stats.preset-6mo",
+            Self::Year => "stats.preset-1yr",
         }
     }
 
@@ -40,15 +42,35 @@ impl StatsRange {
             Self::Day => 24 * 60,
             Self::Week => 7 * 24 * 60,
             Self::Month => 30 * 24 * 60,
-            Self::Quarter => 90 * 24 * 60,
-            Self::All => 365 * 24 * 60,
+            Self::SixMonths => 180 * 24 * 60,
+            Self::Year => 365 * 24 * 60,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpeedDir {
+    Down,
+    Up,
+    Both,
+}
+
+fn protocol_color(proto: &str) -> Hsla {
+    match proto.to_ascii_lowercase().as_str() {
+        "http" | "https" => rgb(0x619eff).into(),
+        "bt" | "bittorrent" => rgb(0xa78bfa).into(),
+        "ed2k" => rgb(0xf59e0b).into(),
+        "ftp" | "sftp" => rgb(0x14b8a6).into(),
+        "usenet" | "nzb" => rgb(0xec4899).into(),
+        "media" | "hls" => rgb(0x22c55e).into(),
+        _ => rgb(0x94a3b8).into(),
     }
 }
 
 pub struct StatsView {
     core: Arc<RisukoCore>,
     range: StatsRange,
+    speed_dir: SpeedDir,
     protocol_filter: Option<String>,
     view: Option<DownloadStatsView>,
     loading: bool,
@@ -59,6 +81,7 @@ impl StatsView {
         let mut s = Self {
             core,
             range: StatsRange::Month,
+            speed_dir: SpeedDir::Both,
             protocol_filter: None,
             view: None,
             loading: false,
@@ -107,124 +130,188 @@ impl Render for StatsView {
             StatsRange::Day,
             StatsRange::Week,
             StatsRange::Month,
-            StatsRange::Quarter,
-            StatsRange::All,
+            StatsRange::SixMonths,
+            StatsRange::Year,
         ];
-        let mut range_bar = h_flex().gap_1();
+        let mut range_bar = h_flex().gap(px(4.));
         for r in ranges {
             let active = self.range == r;
             range_bar = range_bar.child(
-                div()
+                h_flex()
                     .id(SharedString::from(format!("stats-range-{r:?}")))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded(px(6.))
+                    .items_center()
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(px(11.5))
                     .bg(if active {
-                        palette.primary
+                        palette.primary_soft
                     } else {
                         palette.surface_2
                     })
                     .text_color(if active {
-                        gpui_kit::white()
+                        palette.primary
                     } else {
-                        palette.text_1
+                        palette.text_2
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.range = r;
                         this.reload(window, cx);
                     }))
-                    .child(r.label()),
+                    .child(t.t(r.key())),
             );
         }
 
-        let mut content = v_flex().gap_4();
-        if let Some(data) = &self.view {
-            let proto_flt = self.protocol_filter.as_deref();
-            let total_dl: u64 = data
-                .protocol_totals
-                .iter()
-                .filter(|p| proto_flt.is_none_or(|f| f == p.protocol))
-                .map(|p| p.received_bytes)
-                .sum();
+        let total_received: u64 = self
+            .view
+            .as_ref()
+            .map(|d| d.protocol_totals.iter().map(|p| p.received_bytes).sum())
+            .unwrap_or(0);
 
-            let mut peak_dl = 0u64;
-            let mut sum_dl = 0u64;
-            let mut active_mins = 0u64;
-            let mut raw_pts = Vec::with_capacity(data.speed.len());
+        #[cfg(not(target_os = "macos"))]
+        let header_pr = px(128.);
+        #[cfg(target_os = "macos")]
+        let header_pr = px(0.);
 
-            for pt in &data.speed {
-                let (dl, ul) = pt
-                    .protocols
-                    .iter()
-                    .filter(|p| proto_flt.is_none_or(|f| f == p.protocol))
-                    .fold((0u64, 0u64), |(d, u), p| {
-                        (
-                            d.saturating_add(p.download_speed),
-                            u.saturating_add(p.upload_speed),
+        let header = mo_enter(
+            h_flex()
+                .mx(px(36.))
+                .pt(px(8.))
+                .pb(px(8.))
+                .pr(header_pr)
+                .border_b_1()
+                .border_color(palette.border)
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_semibold()
+                                .text_color(palette.text_1)
+                                .child(t.t("app.nav-stats")),
                         )
-                    });
-                if dl > 0 || ul > 0 {
-                    active_mins += 1;
-                    sum_dl = sum_dl.saturating_add(dl);
-                    peak_dl = peak_dl.max(dl);
-                }
-                raw_pts.push((pt.minute as f64 * 60.0, dl as f64, ul as f64));
-            }
-            let avg_dl = sum_dl.checked_div(active_mins).unwrap_or(0);
+                        .child(
+                            div()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .bg(palette.surface_2)
+                                .text_size(px(11.5))
+                                .text_color(palette.text_2)
+                                .child(format!(
+                                    "{}: {}",
+                                    t.t("stats.received"),
+                                    bytes_to_size(total_received)
+                                )),
+                        ),
+                )
+                .child(
+                    h_flex().gap(px(6.)).items_center().child(range_bar).child(
+                        h_flex()
+                            .id("stats-refresh")
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(palette.text_2)
+                            .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reload(window, cx);
+                            }))
+                            .child(Icon::new(IconName::RefreshCw).size(px(13.))),
+                    ),
+                ),
+            "stats-header",
+            EnterPreset::FadeInDown,
+            cx,
+        );
 
-            let mut proto_chips = h_flex().gap_1p5().flex_wrap();
+        let mut body_inner = v_flex()
+            .w_full()
+            .max_w(px(880.))
+            .mx_auto()
+            .px(px(36.))
+            .py(px(20.))
+            .gap(px(24.));
+
+        if let Some(data) = &self.view {
+            let max_month = data
+                .monthly
+                .iter()
+                .map(|m| m.total)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+
+            let mut legend = h_flex().gap(px(10.)).flex_wrap();
             let all_active = self.protocol_filter.is_none();
-            proto_chips = proto_chips.child(
-                div()
+            legend = legend.child(
+                h_flex()
                     .id("stats-proto-all")
-                    .px_2p5()
-                    .py_1()
-                    .rounded_full()
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .items_center()
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(px(11.))
                     .bg(if all_active {
-                        palette.primary
+                        palette.primary_soft
                     } else {
                         palette.surface_2
                     })
                     .text_color(if all_active {
-                        gpui_kit::white()
+                        palette.primary
                     } else {
-                        palette.text_1
+                        palette.text_2
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.protocol_filter = None;
                         cx.notify();
                     }))
-                    .child("All Protocols"),
+                    .child(t.t("stats.overall")),
             );
             for p in &data.protocol_totals {
                 let name = p.protocol.clone();
                 let active = self.protocol_filter.as_deref() == Some(name.as_str());
-                proto_chips = proto_chips.child(
-                    div()
+                legend = legend.child(
+                    h_flex()
                         .id(SharedString::from(format!("stats-proto-{name}")))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_full()
+                        .h(px(24.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .items_center()
+                        .gap(px(5.))
                         .cursor_pointer()
-                        .text_xs()
+                        .text_size(px(11.))
                         .bg(if active {
-                            palette.primary
+                            palette.primary_soft
                         } else {
                             palette.surface_2
                         })
                         .text_color(if active {
-                            gpui_kit::white()
+                            palette.primary
                         } else {
-                            palette.text_1
+                            palette.text_2
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.protocol_filter = Some(name.clone());
                             cx.notify();
                         }))
+                        .child(
+                            div()
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded_full()
+                                .bg(protocol_color(&p.protocol)),
+                        )
                         .child(format!(
                             "{} ({})",
                             p.protocol,
@@ -233,86 +320,129 @@ impl Render for StatsView {
                 );
             }
 
-            content = content.child(proto_chips).child(
-                h_flex()
-                    .gap_3()
-                    .child(kpi_card(
-                        "Total Downloaded",
-                        &bytes_to_size(total_dl),
-                        palette.primary,
-                        palette,
-                    ))
-                    .child(kpi_card(
-                        "Peak Speed",
-                        &format!("{}/s", bytes_to_size(peak_dl)),
-                        palette.success,
-                        palette,
-                    ))
-                    .child(kpi_card(
-                        "Average Speed",
-                        &format!("{}/s", bytes_to_size(avg_dl)),
-                        palette.text_1,
-                        palette,
-                    ))
-                    .child(kpi_card(
-                        "Active Minutes",
-                        &format!("{active_mins}m"),
-                        palette.warning,
-                        palette,
-                    )),
-            );
-
-            let max_month = data
-                .monthly
-                .iter()
-                .map(|m| m.total)
-                .max()
-                .unwrap_or(1)
-                .max(1);
-            let mut month_bars = h_flex()
-                .h(px(140.))
-                .items_end()
-                .gap_2()
-                .p_3()
-                .rounded_lg()
-                .bg(palette.surface_1)
+            let mut monthly_bars = v_flex().gap(px(8.));
+            let mut monthly_table = v_flex()
+                .rounded(px(8.))
                 .border_1()
-                .border_color(palette.border);
-            for m in data.monthly.iter().rev().take(12).rev() {
-                let val: u64 = if let Some(flt) = proto_flt {
-                    m.protocols
-                        .iter()
-                        .filter(|p| p.protocol == flt)
-                        .map(|p| p.received_bytes)
-                        .sum()
-                } else {
-                    m.total
-                };
-                let frac = (val as f32 / max_month as f32).clamp(0.05, 1.0);
-                month_bars = month_bars.child(
-                    v_flex()
-                        .flex_1()
-                        .h_full()
-                        .justify_end()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .w_full()
-                                .h(gpui_kit::relative(frac))
-                                .rounded_t_sm()
-                                .bg(palette.primary),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text_2)
-                                .child(m.month.clone()),
-                        ),
+                .border_color(palette.border)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .px(px(12.))
+                        .py(px(7.))
+                        .bg(palette.surface_1)
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .text_size(px(11.))
+                        .font_medium()
+                        .text_color(palette.text_3)
+                        .child(div().w(px(110.)).child(t.t("stats.month")))
+                        .child(div().flex_1().child(t.t("stats.protocol")))
+                        .child(div().w(px(110.)).child(t.t("stats.received"))),
                 );
+
+            if data.monthly.is_empty() {
+                monthly_bars = monthly_bars.child(
+                    div()
+                        .py(px(24.))
+                        .text_size(px(12.5))
+                        .text_color(palette.text_3)
+                        .child(t.t("stats.empty")),
+                );
+            } else {
+                for m in data.monthly.iter().rev().take(12) {
+                    let mut segs = h_flex()
+                        .flex_1()
+                        .h(px(14.))
+                        .rounded(px(4.))
+                        .bg(palette.surface_2)
+                        .overflow_hidden();
+                    for mp in &m.protocols {
+                        if self
+                            .protocol_filter
+                            .as_deref()
+                            .is_some_and(|f| f != mp.protocol)
+                        {
+                            continue;
+                        }
+                        let frac = (mp.received_bytes as f32 / max_month as f32).clamp(0.0, 1.0);
+                        if frac > 0.002 {
+                            segs = segs.child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative(frac))
+                                    .bg(protocol_color(&mp.protocol)),
+                            );
+                        }
+                        monthly_table = monthly_table.child(
+                            h_flex()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .border_b_1()
+                                .border_color(palette.border)
+                                .text_size(px(12.))
+                                .child(
+                                    div()
+                                        .w(px(110.))
+                                        .text_color(palette.text_2)
+                                        .child(m.month.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_color(palette.text_1)
+                                        .child(mp.protocol.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(110.))
+                                        .text_color(palette.text_2)
+                                        .child(bytes_to_size(mp.received_bytes)),
+                                ),
+                        );
+                    }
+                    monthly_bars = monthly_bars.child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .w(px(74.))
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_2)
+                                    .child(m.month.clone()),
+                            )
+                            .child(segs)
+                            .child(
+                                div()
+                                    .w(px(76.))
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_3)
+                                    .child(bytes_to_size(m.total)),
+                            ),
+                    );
+                }
             }
 
-            let buckets = bucket_by_time(&raw_pts, 80, 180.0, |p| p.0);
+            let proto_flt = self.protocol_filter.as_deref();
+            let raw_pts: Vec<(f64, f64, f64)> = data
+                .speed
+                .iter()
+                .map(|pt| {
+                    let (dl, ul) = pt
+                        .protocols
+                        .iter()
+                        .filter(|p| proto_flt.is_none_or(|f| f == p.protocol))
+                        .fold((0u64, 0u64), |(d, u), p| {
+                            (
+                                d.saturating_add(p.download_speed),
+                                u.saturating_add(p.upload_speed),
+                            )
+                        });
+                    (pt.minute as f64 * 60.0, dl as f64, ul as f64)
+                })
+                .collect();
+            let buckets = bucket_by_time(&raw_pts, 120, 180.0, |p| p.0);
             let sampled: Vec<(f64, f64)> = buckets
                 .into_iter()
                 .map(|b| {
@@ -322,116 +452,199 @@ impl Render for StatsView {
                     (dl, ul)
                 })
                 .collect();
-            let max_s = sampled.iter().map(|p| p.0.max(p.1)).fold(1.0_f64, f64::max);
+            let max_s = sampled
+                .iter()
+                .map(|p| p.0.max(p.1))
+                .fold(1024.0_f64, f64::max);
+            let dir_mode = self.speed_dir;
+            let grid_col = palette.border;
+            let dl_col: Hsla = rgb(0x14b8a6).into();
+            let ul_col: Hsla = rgb(0xfb923c).into();
 
-            let mut speed_bars = h_flex()
-                .h(px(120.))
-                .items_end()
-                .gap(px(2.))
-                .p_3()
-                .rounded_lg()
-                .bg(palette.surface_1)
-                .border_1()
-                .border_color(palette.border);
-            for pt in &sampled {
-                let h_frac = (pt.0 / max_s).clamp(0.03, 1.0) as f32;
-                speed_bars = speed_bars.child(
-                    div()
-                        .flex_1()
-                        .h(gpui_kit::relative(h_frac))
-                        .rounded_t_sm()
-                        .bg(rgb(0x4c6ef5)),
+            let dir_tabs = [
+                (SpeedDir::Down, t.t("stats.down")),
+                (SpeedDir::Up, t.t("stats.up")),
+                (SpeedDir::Both, t.t("stats.both")),
+            ];
+            let mut dir_bar = h_flex()
+                .p(px(2.))
+                .rounded(px(6.))
+                .bg(palette.surface_2)
+                .gap(px(2.));
+            for (d, lbl) in dir_tabs {
+                let active = self.speed_dir == d;
+                dir_bar = dir_bar.child(
+                    h_flex()
+                        .id(SharedString::from(format!("stats-dir-{d:?}")))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .rounded(px(5.))
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .when(active, |el| {
+                            el.bg(palette.bg).shadow_xs().text_color(palette.text_1)
+                        })
+                        .when(!active, |el| el.text_color(palette.text_2))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.speed_dir = d;
+                            cx.notify();
+                        }))
+                        .child(lbl),
                 );
             }
 
-            content = content
+            let speed_chart = v_flex()
+                .p(px(16.))
+                .rounded(px(10.))
+                .bg(palette.surface_1)
+                .border_1()
+                .border_color(palette.border)
+                .gap(px(10.))
                 .child(
-                    v_flex()
-                        .gap_1p5()
+                    h_flex()
+                        .justify_between()
+                        .items_center()
                         .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(palette.text_1)
-                                .child("Monthly Traffic"),
+                            h_flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_semibold()
+                                        .text_color(palette.text_1)
+                                        .child(t.t("stats.speed")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(palette.text_3)
+                                        .child(format!("{}/s", bytes_to_size(max_s as u64))),
+                                ),
                         )
-                        .child(month_bars),
+                        .child(dir_bar),
                 )
+                .child(if sampled.len() < 2 {
+                    div()
+                        .h(px(220.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .text_color(palette.text_3)
+                        .child(t.t("stats.speed-empty"))
+                } else {
+                    div().w_full().h(px(300.)).child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let w = f32::from(bounds.size.width).max(1.0);
+                                let h = f32::from(bounds.size.height).max(1.0);
+                                for step in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                                    let y = bounds.origin.y + px(h * step);
+                                    let mut grid =
+                                        PathBuilder::stroke(px(1.)).dash_array(&[px(4.), px(3.)]);
+                                    grid.move_to(point(bounds.origin.x, y));
+                                    grid.line_to(point(bounds.origin.x + px(w), y));
+                                    if let Ok(path) = grid.build() {
+                                        window.paint_path(path, grid_col);
+                                    }
+                                }
+                                let denom = (sampled.len() - 1) as f32;
+                                if matches!(dir_mode, SpeedDir::Down | SpeedDir::Both) {
+                                    let mut pb = PathBuilder::stroke(px(2.));
+                                    for (i, &(dl, _)) in sampled.iter().enumerate() {
+                                        let x = bounds.origin.x + px(w * (i as f32 / denom));
+                                        let y = bounds.origin.y
+                                            + px(h
+                                                - ((dl / max_s) as f32).clamp(0.0, 1.0)
+                                                    * (h - 8.0)
+                                                - 4.0);
+                                        if i == 0 {
+                                            pb.move_to(point(x, y));
+                                        } else {
+                                            pb.line_to(point(x, y));
+                                        }
+                                    }
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, dl_col);
+                                    }
+                                }
+                                if matches!(dir_mode, SpeedDir::Up | SpeedDir::Both) {
+                                    let mut pb =
+                                        PathBuilder::stroke(px(1.75)).dash_array(&[px(5.), px(3.)]);
+                                    for (i, &(_, ul)) in sampled.iter().enumerate() {
+                                        let x = bounds.origin.x + px(w * (i as f32 / denom));
+                                        let y = bounds.origin.y
+                                            + px(h
+                                                - ((ul / max_s) as f32).clamp(0.0, 1.0)
+                                                    * (h - 8.0)
+                                                - 4.0);
+                                        if i == 0 {
+                                            pb.move_to(point(x, y));
+                                        } else {
+                                            pb.line_to(point(x, y));
+                                        }
+                                    }
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, ul_col);
+                                    }
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+                });
+
+            body_inner = body_inner
+                .child(legend)
                 .child(
                     v_flex()
-                        .gap_1p5()
+                        .p(px(16.))
+                        .rounded(px(10.))
+                        .bg(palette.surface_1)
+                        .border_1()
+                        .border_color(palette.border)
+                        .gap(px(12.))
                         .child(
                             div()
-                                .text_sm()
-                                .font_medium()
+                                .text_size(px(13.5))
+                                .font_semibold()
                                 .text_color(palette.text_1)
-                                .child("Speed Timeline"),
+                                .child(t.t("stats.monthly-chart-label")),
                         )
-                        .child(speed_bars),
-                );
+                        .child(monthly_bars),
+                )
+                .when(!data.monthly.is_empty(), |col| col.child(monthly_table))
+                .child(speed_chart);
+        } else if self.loading {
+            body_inner = body_inner.child(
+                div()
+                    .py(px(48.))
+                    .text_size(px(13.))
+                    .text_color(palette.text_3)
+                    .child(t.t("stats.loading")),
+            );
         }
 
         v_flex()
             .id("stats-view")
             .flex_1()
             .h_full()
-            .overflow_y_scroll()
-            .p_5()
-            .gap_4()
+            .min_w_0()
             .bg(palette.bg)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_semibold()
-                            .text_color(palette.text_1)
-                            .child(t.t("subnav.stats")),
-                    )
-                    .child(
-                        h_flex().gap_2().items_center().child(range_bar).child(
-                            Button::new("stats-refresh")
-                                .small()
-                                .loading(self.loading)
-                                .icon(IconName::RefreshCw)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.reload(window, cx);
-                                })),
-                        ),
-                    ),
-            )
-            .child(content)
+            .child(header)
+            .child(mo_enter(
+                v_flex()
+                    .id("stats-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(body_inner),
+                SharedString::from(format!("stats-body-{:?}", self.range)),
+                EnterPreset::FadeInUp,
+                cx,
+            ))
             .test_support()
     }
-}
-
-fn kpi_card(
-    label: &str,
-    value: &str,
-    accent: gpui_kit::Hsla,
-    palette: RisukoPalette,
-) -> impl IntoElement {
-    v_flex()
-        .flex_1()
-        .p_3()
-        .rounded_lg()
-        .bg(palette.surface_1)
-        .border_1()
-        .border_color(palette.border)
-        .gap_1()
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.text_2)
-                .child(label.to_string()),
-        )
-        .child(
-            div()
-                .text_lg()
-                .font_bold()
-                .text_color(accent)
-                .child(value.to_string()),
-        )
 }

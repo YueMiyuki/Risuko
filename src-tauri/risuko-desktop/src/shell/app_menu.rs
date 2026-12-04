@@ -90,43 +90,27 @@ pub fn update_native_menus(cx: &mut App, t: &I18n) {
     app_items.push(MenuItem::action(t.t("app.quit"), QuitApp));
 
     let task_items = vec![
-        MenuItem::action(t.t("menu.new-task"), NewTask),
-        MenuItem::action(t.t("menu.new-bt-task"), NewBtTask),
-        MenuItem::action(t.t("menu.open-file"), OpenTorrentFile),
+        MenuItem::action(t.t("task.new-task"), NewTask),
+        MenuItem::action(t.t("task.new-bt-task"), NewBtTask),
+        MenuItem::action(t.t("task.open-file"), OpenTorrentFile),
         MenuItem::separator(),
         MenuItem::action(t.t("task.resume-all-task"), ResumeAll),
         MenuItem::action(t.t("task.pause-all-task"), PauseAll),
     ];
 
     let edit_items = vec![
-        MenuItem::os_action(
-            t.t("edit.undo"),
-            gpui_kit::component::input::Undo,
-            OsAction::Undo,
-        ),
-        MenuItem::os_action(
-            t.t("edit.redo"),
-            gpui_kit::component::input::Redo,
-            OsAction::Redo,
-        ),
+        MenuItem::os_action("Undo", gpui_kit::component::input::Undo, OsAction::Undo),
+        MenuItem::os_action("Redo", gpui_kit::component::input::Redo, OsAction::Redo),
         MenuItem::separator(),
-        MenuItem::os_action(
-            t.t("edit.cut"),
-            gpui_kit::component::input::Cut,
-            OsAction::Cut,
-        ),
+        MenuItem::os_action("Cut", gpui_kit::component::input::Cut, OsAction::Cut),
         MenuItem::os_action(
             t.t("edit.copy"),
             gpui_kit::component::input::Copy,
             OsAction::Copy,
         ),
+        MenuItem::os_action("Paste", gpui_kit::component::input::Paste, OsAction::Paste),
         MenuItem::os_action(
-            t.t("edit.paste"),
-            gpui_kit::component::input::Paste,
-            OsAction::Paste,
-        ),
-        MenuItem::os_action(
-            t.t("edit.select-all"),
+            t.t("task.select-all-task"),
             gpui_kit::component::input::SelectAll,
             OsAction::SelectAll,
         ),
@@ -134,7 +118,7 @@ pub fn update_native_menus(cx: &mut App, t: &I18n) {
 
     let window_items = vec![
         MenuItem::action(t.t("window.reload"), ReloadUi),
-        MenuItem::action(t.t("menu.quick-panel"), ShowQuickPanel),
+        MenuItem::action(t.t("app.quick-panel"), ShowQuickPanel),
     ];
 
     let help_items = vec![MenuItem::action(t.t("help.manual"), OpenDocs)];
