@@ -5,7 +5,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::{
     div, px, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 use risuko_core::i18n::I18n;
 
@@ -47,6 +47,7 @@ fn outline_btn(
         .text_color(palette.text_1)
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(label)
+        .test_support()
 }
 
 fn solid_btn(
@@ -71,10 +72,13 @@ fn solid_btn(
         .text_color(gpui_kit::white())
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(label)
+        .test_support()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_confirm_delete(
     count: usize,
+    task_name: &str,
     delete_files: bool,
     t: &I18n,
     palette: RisukoPalette,
@@ -88,7 +92,7 @@ pub fn render_confirm_delete(
         t.t("task.delete-selected-tasks")
     };
     let body = if count <= 1 {
-        t.t_args("task.delete-task-confirm", &[("taskName", "")])
+        t.t_args("task.delete-task-confirm", &[("taskName", task_name)])
     } else {
         t.t_args(
             "task.batch-delete-task-confirm",
@@ -96,6 +100,7 @@ pub fn render_confirm_delete(
         )
     };
     dialog_shell(410., palette)
+        .id("confirm-delete-dialog")
         .child(
             div()
                 .text_size(px(15.))
@@ -133,15 +138,26 @@ pub fn render_confirm_delete(
                     on_confirm,
                 )),
         )
+        .test_support()
 }
 
 pub fn render_confirm_quit(
+    active_count: usize,
     t: &I18n,
     palette: RisukoPalette,
     on_quit: UiAction,
     on_cancel: UiAction,
 ) -> impl IntoElement {
+    let body = if active_count > 0 {
+        t.t_args(
+            "app.quit-confirm-active",
+            &[("count", &active_count.to_string())],
+        )
+    } else {
+        t.t("app.quit-confirm")
+    };
     dialog_shell(390., palette)
+        .id("confirm-quit-dialog")
         .child(
             div()
                 .text_size(px(15.))
@@ -153,7 +169,7 @@ pub fn render_confirm_quit(
             div()
                 .text_size(px(13.))
                 .text_color(palette.text_2)
-                .child(t.t("app.quit-confirm-active")),
+                .child(body),
         )
         .child(
             h_flex()
@@ -161,7 +177,7 @@ pub fn render_confirm_quit(
                 .gap(px(8.))
                 .child(outline_btn(
                     "quit-cancel",
-                    t.t("app.cancel"),
+                    t.t("app.no"),
                     palette,
                     on_cancel,
                 ))
@@ -173,6 +189,7 @@ pub fn render_confirm_quit(
                     on_quit,
                 )),
         )
+        .test_support()
 }
 
 pub fn render_schedule_dialog(

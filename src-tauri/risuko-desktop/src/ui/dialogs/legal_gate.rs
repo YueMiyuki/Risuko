@@ -19,6 +19,8 @@ pub fn render_legal_gate(
         .id("legal-gate-overlay")
         .absolute()
         .inset_0()
+        .occlude()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .flex()
         .items_center()
         .justify_center()

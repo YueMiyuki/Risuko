@@ -26,7 +26,7 @@ fn temp_core(accept_legal: bool) -> (tempfile::TempDir, Arc<RisukoCore>) {
         let c = core.clone();
         core.runtime_handle().block_on(async move {
             let _ = c
-                .save_preference(json!({ "legal-disclaimer-accepted": true }), true)
+                .save_preference(json!({ "legal-accepted": true }), true)
                 .await;
         });
     }
@@ -165,6 +165,24 @@ fn legal_gate_accept_dismisses_overlay(cx: &mut TestAppContext) {
         assert!(window.try_find("sidebar").is_some());
     })
     .expect("update window");
+
+    let mut persisted = false;
+    for _ in 0..40 {
+        if core
+            .get_config()
+            .ok()
+            .and_then(|c| c.get("legal-accepted").and_then(|v| v.as_bool()))
+            .unwrap_or(false)
+        {
+            persisted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        persisted,
+        "accepting legal gate must persist legal-accepted"
+    );
 }
 
 #[gpui_kit::test]
@@ -496,4 +514,114 @@ fn create_torrent_health_bounds_and_preferences_layout(cx: &mut TestAppContext) 
         window.render_frame(cx);
     })
     .expect("health and preferences assertions");
+}
+
+#[gpui_kit::test]
+fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) {
+    let modals_src = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ui/dialogs/modals.rs"),
+    )
+    .expect("read modals.rs");
+    assert!(
+        !modals_src.contains("(\"taskName\", \"\")"),
+        "delete confirmation must pass real task name"
+    );
+
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true);
+    let bus = ShellBus::new();
+    let (handle, _) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(bus.clone());
+        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
+        })
+        .expect("open window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-add-task", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("add-task-dialog").is_some());
+        assert!(window.try_find("add-queued-item-0").is_none());
+
+        window.input("https://example.com/archive.zip", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("add-queued-item-0").is_some(),
+            "hitting Enter in Add Task must stage link into queued list"
+        );
+        assert!(
+            window.try_find("add-task-dialog").is_some(),
+            "hitting Enter must keep Add Task dialog open"
+        );
+
+        window.input("https://example.com/second.tar.gz", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("add-queued-item-1").is_some(),
+            "second Enter must append second staged task"
+        );
+
+        window.click("add-rm-item-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("add-queued-item-1").is_none());
+
+        window.input("https://example.com/third.iso", cx);
+        window.render_frame(cx);
+        #[cfg(target_os = "macos")]
+        window.press("cmd-enter", cx);
+        #[cfg(not(target_os = "macos"))]
+        window.press("ctrl-enter", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("add-queued-item-1").is_some(),
+            "Cmd+Enter must commit draft into batch and trigger submit"
+        );
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .expect("add task enter queue");
+
+    cx.executor().advance_clock(Duration::from_millis(220));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("add-task-dialog").is_none());
+
+        #[cfg(target_os = "macos")]
+        window.press("cmd-q", cx);
+        #[cfg(not(target_os = "macos"))]
+        window.press("ctrl-q", cx);
+        window.render_frame(cx);
+    })
+    .expect("dispatch cmd-q");
+
+    cx.executor().advance_clock(Duration::from_millis(60));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("confirm-quit-dialog").is_some(),
+            "Cmd+Q must open quit confirmation modal"
+        );
+        window.click("quit-cancel", cx);
+        window.render_frame(cx);
+    })
+    .expect("cancel confirm quit");
+
+    cx.executor().advance_clock(Duration::from_millis(220));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("confirm-quit-dialog").is_none());
+    })
+    .expect("quit dialog dismissed");
 }

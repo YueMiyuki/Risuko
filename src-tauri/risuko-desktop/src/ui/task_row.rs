@@ -184,6 +184,7 @@ pub fn render_task_row(
     );
 
     let mut actions = h_flex()
+        .h(px(18.))
         .items_center()
         .gap(px(1.))
         .flex_shrink_0()
@@ -289,6 +290,7 @@ pub fn render_task_row(
         .id(SharedString::from(format!("task-row-{gid}")))
         .group(group_name.clone())
         .w_full()
+        .flex_shrink_0()
         .cursor_pointer()
         .on_click(move |ev, window, cx| {
             if ev.click_count() >= 2 {
@@ -309,10 +311,10 @@ pub fn render_task_row(
 
     row = match density {
         TaskDensity::Compact => row
-            .min_h(px(64.))
-            .p(px(8.))
+            .py(px(10.))
+            .px(px(8.))
             .mx(px(-8.))
-            .mb(px(10.))
+            .mb(px(8.))
             .border_b_1()
             .border_color(palette.border)
             .bg(if selected {
@@ -325,7 +327,6 @@ pub fn render_task_row(
                 el.hover(|s| s.bg(palette.surface_1).rounded(px(6.)))
             }),
         TaskDensity::Card => row
-            .min_h(px(82.))
             .px(px(14.))
             .py(px(12.))
             .mb(px(8.))
@@ -349,6 +350,7 @@ pub fn render_task_row(
     row = row
         .child(
             h_flex()
+                .h(px(18.))
                 .items_center()
                 .gap(px(10.))
                 .when(can_reorder, |el| {
@@ -401,8 +403,8 @@ pub fn render_task_row(
         .child(
             v_flex()
                 .pl(progress_indent)
-                .mt(px(6.))
-                .gap(px(6.))
+                .mt(px(7.))
+                .gap(px(7.))
                 .child(
                     div()
                         .w_full()
@@ -420,6 +422,7 @@ pub fn render_task_row(
                 )
                 .child(
                     h_flex()
+                        .h(px(16.))
                         .items_center()
                         .justify_between()
                         .gap(px(8.))

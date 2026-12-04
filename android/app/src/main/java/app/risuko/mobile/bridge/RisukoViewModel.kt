@@ -197,7 +197,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             val theme = cfg.optString("theme", "auto")
-            val legalAccepted = cfg.optBoolean("legal-disclaimer-accepted", false)
+            val legalAccepted = cfg.optBoolean("legal-accepted", false)
             val engineMode = cfg.optString("engine-mode", "MAX")
 
             _state.update {
@@ -216,7 +216,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun acceptLegal() {
-        savePreference(JSONObject().put("legal-disclaimer-accepted", true))
+        savePreference(JSONObject().put("legal-accepted", true))
         _state.update { it.copy(legalAccepted = true) }
     }
 

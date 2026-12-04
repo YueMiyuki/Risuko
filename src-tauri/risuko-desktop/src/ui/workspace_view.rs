@@ -62,6 +62,7 @@ enum ActiveModal {
     ConfirmQuit,
     ConfirmDelete {
         gids: Vec<String>,
+        task_name: String,
         delete_files: bool,
     },
     MissedSchedules {
@@ -142,7 +143,7 @@ impl WorkspaceView {
         apply_risuko_theme(&cfg, window.appearance(), cx);
         let t = core.i18n();
         let legal_accepted = cfg
-            .get("legal-disclaimer-accepted")
+            .get("legal-accepted")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let sidebar_collapsed = cfg
@@ -541,17 +542,10 @@ impl WorkspaceView {
                 );
             }
             ShellCommand::ConfirmQuit => {
-                let confirm = self
-                    .core
-                    .get_config()
-                    .ok()
-                    .and_then(|c| c.get("confirm-exit").and_then(Value::as_bool))
-                    .unwrap_or(false);
-                if confirm {
-                    self.open_modal(ActiveModal::ConfirmQuit, cx);
-                } else {
-                    self.perform_quit(window, cx);
-                }
+                windows::close_flyout(cx);
+                window.activate_window();
+                self.focus_handle.focus(window, cx);
+                self.open_modal(ActiveModal::ConfirmQuit, cx);
             }
             ShellCommand::QuitNow => self.perform_quit(window, cx),
             ShellCommand::ReloadUi => self.refresh_tasks(window, cx),
@@ -567,16 +561,35 @@ impl WorkspaceView {
             ShellCommand::DeleteSelectedTasks => {
                 if !self.selected_gids.is_empty() {
                     let gids: Vec<String> = self.selected_gids.iter().cloned().collect();
-                    self.open_modal(
-                        ActiveModal::ConfirmDelete {
-                            gids,
-                            delete_files: false,
-                        },
-                        cx,
-                    );
+                    self.open_confirm_delete(gids, false, cx);
                 }
             }
         }
+    }
+
+    fn open_confirm_delete(
+        &mut self,
+        gids: Vec<String>,
+        delete_files: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let task_name = gids
+            .first()
+            .and_then(|g| {
+                self.tasks
+                    .iter()
+                    .find(|t| task_gid(t) == g.as_str())
+                    .map(super::task_name)
+            })
+            .unwrap_or_default();
+        self.open_modal(
+            ActiveModal::ConfirmDelete {
+                gids,
+                task_name,
+                delete_files,
+            },
+            cx,
+        );
     }
 
     fn handle_deep_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -717,12 +730,14 @@ impl WorkspaceView {
                 move |window, cx| {
                     let _ = weak1.update(cx, |ws, cx| {
                         ws.close_modal(cx);
+                        ws.focus_handle.focus(window, cx);
                         ws.refresh_tasks(window, cx);
                     });
                 },
-                move |_window, cx| {
+                move |window, cx| {
                     let _ = weak2.update(cx, |ws, cx| {
                         ws.close_modal(cx);
+                        ws.focus_handle.focus(window, cx);
                     });
                 },
                 move |window, cx| {
@@ -738,12 +753,14 @@ impl WorkspaceView {
     fn open_create_torrent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         let view = cx.new(|cx| {
-            CreateTorrentView::new(self.core.clone(), window, cx, move |_window, cx| {
+            CreateTorrentView::new(self.core.clone(), window, cx, move |window, cx| {
                 let _ = weak.update(cx, |ws, cx| {
                     ws.close_modal(cx);
+                    ws.focus_handle.focus(window, cx);
                 });
             })
         });
+        self.focus_handle.focus(window, cx);
         self.open_modal(ActiveModal::CreateTorrent(view), cx);
     }
 
@@ -759,16 +776,19 @@ impl WorkspaceView {
                 move |window, cx| {
                     let _ = weak1.update(cx, |ws, cx| {
                         ws.close_modal(cx);
+                        ws.focus_handle.focus(window, cx);
                         ws.refresh_tasks(window, cx);
                     });
                 },
-                move |_window, cx| {
+                move |window, cx| {
                     let _ = weak2.update(cx, |ws, cx| {
                         ws.close_modal(cx);
+                        ws.focus_handle.focus(window, cx);
                     });
                 },
             )
         });
+        self.focus_handle.focus(window, cx);
         self.open_modal(ActiveModal::EditTask(view), cx);
     }
 
@@ -778,6 +798,7 @@ impl WorkspaceView {
             s.set_value("30", window, cx);
             s
         });
+        self.focus_handle.focus(window, cx);
         self.open_modal(
             ActiveModal::Schedule {
                 gid,
@@ -790,12 +811,14 @@ impl WorkspaceView {
     fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         let view = cx.new(|cx| {
-            LoginDialogView::new(self.core.clone(), window, cx, move |_window, cx| {
+            LoginDialogView::new(self.core.clone(), window, cx, move |window, cx| {
                 let _ = weak.update(cx, |ws, cx| {
                     ws.close_modal(cx);
+                    ws.focus_handle.focus(window, cx);
                 });
             })
         });
+        self.focus_handle.focus(window, cx);
         self.open_modal(ActiveModal::Login(view), cx);
     }
 
@@ -1058,13 +1081,7 @@ impl Render for WorkspaceView {
                                 });
                                 ws.refresh_after(rx, window, cx);
                             } else {
-                                ws.open_modal(
-                                    ActiveModal::ConfirmDelete {
-                                        gids: vec![gid],
-                                        delete_files: false,
-                                    },
-                                    cx,
-                                );
+                                ws.open_confirm_delete(vec![gid], false, cx);
                             }
                         });
                     }),
@@ -1287,10 +1304,7 @@ impl Render for WorkspaceView {
                             let _ = w24.update(cx, |ws, cx| {
                                 let gids: Vec<String> = ws.selected_gids.iter().cloned().collect();
                                 if !gids.is_empty() {
-                                    ws.open_modal(
-                                        ActiveModal::ConfirmDelete { gids, delete_files },
-                                        cx,
-                                    );
+                                    ws.open_confirm_delete(gids, delete_files, cx);
                                 }
                             });
                         }),
@@ -1335,12 +1349,14 @@ impl Render for WorkspaceView {
                     .inset_0()
                     .bg(hsla(0.0, 0.0, 0.0, 0.80 * p))
                     .when(self.detail_open, |el| {
-                        el.on_click(move |_, _, cx| {
-                            let _ = w_bg.update(cx, |ws, cx| {
-                                ws.detail_open = false;
-                                cx.notify();
-                            });
-                        })
+                        el.occlude()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                let _ = w_bg.update(cx, |ws, cx| {
+                                    ws.detail_open = false;
+                                    cx.notify();
+                                });
+                            })
                     })
                     .child(
                         div()
@@ -1461,6 +1477,7 @@ impl Render for WorkspaceView {
                         let w_q = weak.clone();
                         let w_c = weak.clone();
                         render_confirm_quit(
+                            self.counts.active,
                             &t,
                             palette,
                             Rc::new(move |window, cx| {
@@ -1474,7 +1491,11 @@ impl Render for WorkspaceView {
                         )
                         .into_any_element()
                     }
-                    ActiveModal::ConfirmDelete { gids, delete_files } => {
+                    ActiveModal::ConfirmDelete {
+                        gids,
+                        task_name,
+                        delete_files,
+                    } => {
                         let count = gids.len();
                         let df = *delete_files;
                         let gids_c = gids.clone();
@@ -1483,6 +1504,7 @@ impl Render for WorkspaceView {
                         let w_can = weak.clone();
                         render_confirm_delete(
                             count,
+                            task_name,
                             df,
                             &t,
                             palette,
@@ -1628,11 +1650,14 @@ impl Render for WorkspaceView {
                     .justify_center()
                     .bg(hsla(0.0, 0.0, 0.0, 0.45 * p))
                     .when(self.modal_open, |el| {
-                        el.on_click(move |_, _, cx| {
-                            let _ = w_backdrop.update(cx, |ws, cx| {
-                                ws.dismiss_modal_outside(cx);
-                            });
-                        })
+                        el.occlude()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                let _ = w_backdrop.update(cx, |ws, cx| {
+                                    ws.dismiss_modal_outside(cx);
+                                    ws.focus_handle.focus(window, cx);
+                                });
+                            })
                     })
                     .test_support()
                     .child(
@@ -1768,10 +1793,11 @@ impl Render for WorkspaceView {
         div()
             .id("workspace-root")
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     if this.modal_open {
                         this.dismiss_modal_outside(cx);
+                        this.focus_handle.focus(window, cx);
                     } else if this.open_toolbar_menu.is_some() {
                         this.open_toolbar_menu = None;
                         cx.notify();
@@ -1813,10 +1839,7 @@ impl Render for WorkspaceView {
                             ws.legal_accepted = true;
                             spawn_on_core(&ws.core, |c| async move {
                                 let _ = c
-                                    .save_preference(
-                                        json!({ "legal-disclaimer-accepted": true }),
-                                        false,
-                                    )
+                                    .save_preference(json!({ "legal-accepted": true }), false)
                                     .await;
                             });
                             cx.notify();

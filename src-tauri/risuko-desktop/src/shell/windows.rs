@@ -209,7 +209,7 @@ pub fn close_flyout(cx: &mut App) {
 
 pub fn show_clip_prompt(core: Arc<RisukoCore>, uri: String, cx: &mut App) {
     close_clip_prompt(cx);
-    let (display_id, bounds) = popup_window_placement(size(px(384.), px(156.)), cx);
+    let (display_id, bounds) = popup_window_placement(size(px(368.), px(136.)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,

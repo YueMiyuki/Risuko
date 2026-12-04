@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter as InputEnter, Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    div, px, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::parsers::batch_links::split_task_links_with_renames;
 use risuko_core::parsers::curl::parse_curl_command;
@@ -28,6 +28,78 @@ pub enum AddTaskTab {
     Mirrors,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QueuedBatchItem {
+    Uri {
+        uri: String,
+        label: String,
+        out: Option<String>,
+    },
+    File {
+        path: String,
+        label: String,
+    },
+}
+
+fn is_likely_task_link(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    [
+        "http://",
+        "https://",
+        "ftp://",
+        "sftp://",
+        "magnet:",
+        "ed2k://",
+        "thunder://",
+        "adc://",
+        "adcs://",
+        "dchub://",
+        "nmdc://",
+        "gnutella:",
+        "g2:",
+        "curl ",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn uri_display_label(uri: &str, out: Option<&str>) -> String {
+    if let Some(name) = out.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_string();
+    }
+    let lower = uri.to_ascii_lowercase();
+    if lower.starts_with("magnet:") {
+        if let Ok(parsed) = risuko_http::Url::parse(uri) {
+            if let Some((_, dn)) = parsed.query_pairs().find(|(k, _)| k == "dn") {
+                if !dn.trim().is_empty() {
+                    return dn.into_owned();
+                }
+            }
+        }
+    } else if lower.starts_with("ed2k://|file|") {
+        if let Some(name) = uri.split('|').nth(2).filter(|s| !s.is_empty()) {
+            return name.to_string();
+        }
+    } else if let Ok(parsed) = risuko_http::Url::parse(uri) {
+        if let Some(seg) = parsed
+            .path_segments()
+            .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+        {
+            return seg.to_string();
+        }
+    }
+    uri.to_string()
+}
+
+fn file_display_label(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
+
 pub struct AddTaskView {
     core: Arc<RisukoCore>,
     tab: AddTaskTab,
@@ -41,7 +113,7 @@ pub struct AddTaskView {
     referer_input: Entity<InputState>,
     cookie_input: Entity<InputState>,
     proxy_input: Entity<InputState>,
-    selected_files: Vec<String>,
+    queued_items: Vec<QueuedBatchItem>,
     jump_to_downloading: bool,
     show_advanced: bool,
     magnet_preview: Vec<(usize, String, u64)>,
@@ -95,13 +167,7 @@ impl AddTaskView {
             .unwrap_or_default();
 
         let uri_ph = t.t("task.uri-task-tips");
-        let urls_input = cx.new(|cx| {
-            let mut s = TextareaState::new(window, cx).rows(3).placeholder(uri_ph);
-            if let Some(u) = initial_uri {
-                s.set_value(u, window, cx);
-            }
-            s
-        });
+        let urls_input = cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder(uri_ph));
         let mir_ph = t.t("task.mirror-list-placeholder");
         let mirrors_input = cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder(mir_ph));
         let dir_ph = t.t("task.task-dir");
@@ -130,7 +196,7 @@ impl AddTaskView {
         let proxy_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t.t("task.task-proxy-placeholder")));
 
-        Self {
+        let mut view = Self {
             core,
             tab: initial_tab,
             urls_input,
@@ -143,7 +209,7 @@ impl AddTaskView {
             referer_input,
             cookie_input,
             proxy_input,
-            selected_files: Vec::new(),
+            queued_items: Vec::new(),
             jump_to_downloading,
             show_advanced: false,
             magnet_preview: Vec::new(),
@@ -153,13 +219,118 @@ impl AddTaskView {
             on_done: Box::new(on_done),
             on_cancel: Box::new(on_cancel),
             on_create_torrent: Box::new(on_create_torrent),
+        };
+
+        if let Some(seeded) = initial_uri.filter(|u| !u.trim().is_empty()) {
+            view.enqueue_raw_uris(&seeded, window, cx);
+        } else if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            if clip.len() <= 4096 {
+                let first_line = clip.lines().next().unwrap_or("");
+                if is_likely_task_link(first_line) {
+                    let trimmed = clip.trim().to_string();
+                    view.urls_input
+                        .update(cx, |s, cx| s.set_value(trimmed, window, cx));
+                }
+            }
         }
+
+        match initial_tab {
+            AddTaskTab::Links => view.urls_input.focus_handle(cx).focus(window, cx),
+            AddTaskTab::Mirrors => view.mirrors_input.focus_handle(cx).focus(window, cx),
+        }
+
+        view
     }
 
     pub fn set_local_files(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
-        self.selected_files = paths;
+        for path in paths {
+            let exists = self
+                .queued_items
+                .iter()
+                .any(|it| matches!(it, QueuedBatchItem::File { path: p, .. } if p == &path));
+            if !exists {
+                let label = file_display_label(&path);
+                self.queued_items
+                    .push(QueuedBatchItem::File { path, label });
+            }
+        }
         self.tab = AddTaskTab::Links;
         cx.notify();
+    }
+
+    fn enqueue_raw_uris(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut added = false;
+        if trimmed.starts_with("curl ") {
+            if let Some(parsed) = parse_curl_command(trimmed) {
+                let mut applied_adv = false;
+                if let Some(ua) = parsed.headers.user_agent {
+                    self.ua_input
+                        .update(cx, |s, cx| s.set_value(ua, window, cx));
+                    applied_adv = true;
+                }
+                if let Some(rf) = parsed.headers.referer {
+                    self.referer_input
+                        .update(cx, |s, cx| s.set_value(rf, window, cx));
+                    applied_adv = true;
+                }
+                if let Some(ck) = parsed.headers.cookie {
+                    self.cookie_input
+                        .update(cx, |s, cx| s.set_value(ck, window, cx));
+                    applied_adv = true;
+                }
+                if let Some(auth) = parsed.headers.authorization {
+                    self.auth_input
+                        .update(cx, |s, cx| s.set_value(auth, window, cx));
+                    applied_adv = true;
+                }
+                if let Some(proxy) = parsed.proxy {
+                    self.proxy_input
+                        .update(cx, |s, cx| s.set_value(proxy, window, cx));
+                    applied_adv = true;
+                }
+                if applied_adv {
+                    self.show_advanced = true;
+                }
+                let label = uri_display_label(&parsed.uri, parsed.out.as_deref());
+                self.queued_items.push(QueuedBatchItem::Uri {
+                    uri: parsed.uri,
+                    label,
+                    out: parsed.out,
+                });
+                added = true;
+            }
+        } else {
+            for item in split_task_links_with_renames(trimmed) {
+                let label = uri_display_label(&item.uri, item.out.as_deref());
+                self.queued_items.push(QueuedBatchItem::Uri {
+                    uri: item.uri,
+                    label,
+                    out: item.out,
+                });
+                added = true;
+            }
+        }
+        added
+    }
+
+    fn commit_uri_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.busy {
+            return false;
+        }
+        let raw = self.urls_input.read(cx).value().to_string();
+        if !self.enqueue_raw_uris(&raw, window, cx) {
+            return false;
+        }
+        self.urls_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.urls_input.focus_handle(cx).focus(window, cx);
+        self.status_msg = None;
+        cx.notify();
+        true
     }
 
     fn build_options(&self, cx: &App) -> Map<String, Value> {
@@ -194,12 +365,22 @@ impl AddTaskView {
 
     fn resolve_magnet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.urls_input.read(cx).value().to_string();
-        let Some(magnet) = raw
+        let magnet = raw
             .lines()
             .map(str::trim)
             .find(|l| l.to_ascii_lowercase().starts_with("magnet:"))
             .map(str::to_string)
-        else {
+            .or_else(|| {
+                self.queued_items.iter().find_map(|it| match it {
+                    QueuedBatchItem::Uri { uri, .. }
+                        if uri.to_ascii_lowercase().starts_with("magnet:") =>
+                    {
+                        Some(uri.clone())
+                    }
+                    _ => None,
+                })
+            });
+        let Some(magnet) = magnet else {
             return;
         };
         self.busy = true;
@@ -241,11 +422,14 @@ impl AddTaskView {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let dir = self.dir_input.read(cx).value().trim().to_string();
-        let mut opts = self.build_options(cx);
 
         match self.tab {
             AddTaskTab::Mirrors => {
+                let opts = self.build_options(cx);
                 let raw = self.mirrors_input.read(cx).value().to_string();
                 let mirrors: Vec<String> = raw
                     .lines()
@@ -283,38 +467,29 @@ impl AddTaskView {
                 .detach();
             }
             AddTaskTab::Links => {
-                let raw = self.urls_input.read(cx).value().to_string();
+                let _ = self.commit_uri_draft(window, cx);
+                let mut opts = self.build_options(cx);
                 let mut uris = Vec::new();
                 let mut inline_outs = Vec::new();
-                if raw.trim_start().starts_with("curl ") {
-                    if let Some(parsed) = parse_curl_command(&raw) {
-                        uris.push(parsed.uri);
-                        if let Some(ua) = parsed.headers.user_agent {
-                            opts.insert("user-agent".into(), Value::String(ua));
+                let mut files = Vec::new();
+                for item in &self.queued_items {
+                    match item {
+                        QueuedBatchItem::Uri { uri, out, .. } => {
+                            uris.push(uri.clone());
+                            inline_outs.push(out.clone().unwrap_or_default());
                         }
-                        if let Some(rf) = parsed.headers.referer {
-                            opts.insert("referer".into(), Value::String(rf));
+                        QueuedBatchItem::File { path, .. } => {
+                            files.push(path.clone());
                         }
-                        if let Some(ck) = parsed.headers.cookie {
-                            opts.insert(
-                                "header".into(),
-                                Value::Array(vec![Value::String(format!("Cookie: {ck}"))]),
-                            );
-                        }
-                        inline_outs.push(parsed.out.unwrap_or_default());
-                    }
-                } else {
-                    for item in split_task_links_with_renames(&raw) {
-                        uris.push(item.uri);
-                        inline_outs.push(item.out.unwrap_or_default());
                     }
                 }
-
-                let files = self.selected_files.clone();
                 if uris.is_empty() && files.is_empty() {
                     self.status_msg = Some(self.core.i18n().t("task.new-task-uris-required"));
                     cx.notify();
                     return;
+                }
+                if uris.len() > 1 {
+                    opts.remove("out");
                 }
                 let outs = inline_outs
                     .iter()
@@ -387,9 +562,28 @@ impl Render for AddTaskView {
         let rtl = t.is_rtl();
 
         let raw_urls = self.urls_input.read(cx).value().to_string();
-        let has_magnet = raw_urls.to_ascii_lowercase().contains("magnet:");
-        let uri_count = split_task_links_with_renames(&raw_urls).len();
-        let queue_count = uri_count + self.selected_files.len();
+        let draft_count = if raw_urls.trim_start().starts_with("curl ") {
+            usize::from(parse_curl_command(&raw_urls).is_some())
+        } else {
+            split_task_links_with_renames(&raw_urls).len()
+        };
+        let has_magnet = raw_urls.to_ascii_lowercase().contains("magnet:")
+            || self.queued_items.iter().any(|it| {
+                matches!(
+                    it,
+                    QueuedBatchItem::Uri { uri, .. } if uri.to_ascii_lowercase().starts_with("magnet:")
+                )
+            });
+        let mirror_has_any = self
+            .mirrors_input
+            .read(cx)
+            .value()
+            .lines()
+            .any(|l| !l.trim().is_empty());
+        let submit_count = match self.tab {
+            AddTaskTab::Links => self.queued_items.len() + draft_count,
+            AddTaskTab::Mirrors => usize::from(mirror_has_any),
+        };
 
         let active_tab_idx = if self.tab == AddTaskTab::Links { 0 } else { 1 };
         let tab_bar = h_flex()
@@ -492,44 +686,94 @@ impl Render for AddTaskView {
             );
         }
 
-        let mut queued_files = v_flex().gap(px(4.));
-        for (idx, p) in self.selected_files.iter().enumerate() {
-            let name = Path::new(p)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(p)
-                .to_string();
-            queued_files = queued_files.child(
+        let mut queued_list = v_flex().id("add-queued-list").gap(px(4.));
+        for (idx, item) in self.queued_items.iter().enumerate() {
+            let (icon, label, subtitle) = match item {
+                QueuedBatchItem::Uri { uri, label, out } => {
+                    let ic = if uri.to_ascii_lowercase().starts_with("magnet:") {
+                        IconName::Magnet
+                    } else {
+                        IconName::Link
+                    };
+                    let sub = if out.is_some() || label != uri {
+                        Some(uri.clone())
+                    } else {
+                        None
+                    };
+                    (ic, label.clone(), sub)
+                }
+                QueuedBatchItem::File { label, .. } => (IconName::FileText, label.clone(), None),
+            };
+            queued_list = queued_list.child(
                 h_flex()
+                    .id(SharedString::from(format!("add-queued-item-{idx}")))
                     .px(px(10.))
-                    .py(px(6.))
+                    .py(px(7.))
                     .rounded(px(6.))
                     .bg(palette.surface_1)
                     .border_1()
                     .border_color(palette.border)
                     .justify_between()
                     .items_center()
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(palette.text_1)
-                            .truncate()
-                            .child(name),
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Icon::new(icon)
+                                    .size(px(13.))
+                                    .text_color(palette.primary)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_medium()
+                                            .text_color(palette.text_1)
+                                            .truncate()
+                                            .child(label),
+                                    )
+                                    .when_some(subtitle, |col, uri_text| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(palette.text_3)
+                                                .truncate()
+                                                .child(uri_text),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("add-rm-file-{idx}")))
+                        h_flex()
+                            .id(SharedString::from(format!("add-rm-item-{idx}")))
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded(px(4.))
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .text_color(palette.text_3)
-                            .hover(|s| s.text_color(palette.danger))
+                            .hover(|s| s.bg(palette.surface_2).text_color(palette.danger))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if idx < this.selected_files.len() {
-                                    this.selected_files.remove(idx);
+                                if idx < this.queued_items.len() {
+                                    this.queued_items.remove(idx);
                                     cx.notify();
                                 }
                             }))
-                            .child(Icon::new(IconName::X).size(px(12.))),
-                    ),
+                            .child(Icon::new(IconName::X).size(px(12.)))
+                            .test_support(),
+                    )
+                    .test_support(),
             );
         }
 
@@ -539,6 +783,29 @@ impl Render for AddTaskView {
                 .child(
                     div()
                         .id("add-task-urls")
+                        .capture_action(cx.listener(|this, ev: &InputEnter, window, cx| {
+                            if ev.secondary && !ev.shift {
+                                cx.stop_propagation();
+                                this.submit(window, cx);
+                            } else if !ev.secondary && !ev.shift {
+                                cx.stop_propagation();
+                                this.commit_uri_draft(window, cx);
+                            }
+                        }))
+                        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                            if ev.keystroke.key.eq_ignore_ascii_case("enter") {
+                                let m = &ev.keystroke.modifiers;
+                                if (m.platform || m.control) && !m.alt && !m.shift {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    this.submit(window, cx);
+                                } else if !m.shift && !m.platform && !m.control && !m.alt {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    this.commit_uri_draft(window, cx);
+                                }
+                            }
+                        }))
                         .child(Textarea::new(&self.urls_input))
                         .test_support(),
                 )
@@ -547,7 +814,7 @@ impl Render for AddTaskView {
                         .id("add-pick-files")
                         .h(px(46.))
                         .px(px(12.))
-                        .rounded(px(8.))
+                        .rounded(px(6.))
                         .border_1()
                         .border_color(palette.border_strong)
                         .bg(palette.surface_1)
@@ -570,13 +837,11 @@ impl Render for AddTaskView {
                             cx.spawn_in(window, async move |this, cx| {
                                 if let Ok(paths) = rx.await {
                                     let _ = this.update(cx, |v, cx| {
-                                        for p in paths {
-                                            let s = p.to_string_lossy().into_owned();
-                                            if !v.selected_files.contains(&s) {
-                                                v.selected_files.push(s);
-                                            }
-                                        }
-                                        cx.notify();
+                                        let list: Vec<String> = paths
+                                            .into_iter()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .collect();
+                                        v.set_local_files(list, cx);
                                     });
                                 }
                             })
@@ -610,8 +875,8 @@ impl Render for AddTaskView {
                             .child(t.t("task.torrent-preview-anyway")),
                     )
                 })
-                .when(!self.selected_files.is_empty(), |col| {
-                    col.child(queued_files)
+                .when(!self.queued_items.is_empty(), |col| {
+                    col.child(queued_list.test_support())
                 })
                 .when(!self.magnet_preview.is_empty(), |col| {
                     let mut list = v_flex()
@@ -647,14 +912,31 @@ impl Render for AddTaskView {
                 ),
         };
 
-        let submit_label = if queue_count > 1 {
-            t.t_args("task.batch-submit", &[("count", &queue_count.to_string())])
+        let submit_label = if self.busy {
+            t.t("task.loading-add-task")
         } else {
-            t.t("task.new-task")
+            t.t_args("task.batch-submit", &[("count", &submit_count.to_string())])
         };
 
         v_flex()
             .id("add-task-dialog")
+            .capture_action(cx.listener(|this, ev: &InputEnter, window, cx| {
+                if ev.secondary && !ev.shift {
+                    cx.stop_propagation();
+                    this.submit(window, cx);
+                }
+            }))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("enter")
+                    && (ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control)
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.shift
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.submit(window, cx);
+                }
+            }))
             .w(px(580.))
             .max_h(px(660.))
             .rounded(px(8.))
@@ -936,7 +1218,10 @@ impl Render for AddTaskView {
                                     .px(px(16.))
                                     .rounded(px(6.))
                                     .bg(palette.primary)
-                                    .hover(|s| s.bg(palette.primary_hover))
+                                    .when(submit_count == 0 || self.busy, |el| el.opacity(0.5))
+                                    .when(submit_count > 0 && !self.busy, |el| {
+                                        el.hover(|s| s.bg(palette.primary_hover))
+                                    })
                                     .items_center()
                                     .cursor_pointer()
                                     .text_size(px(12.5))
@@ -945,7 +1230,8 @@ impl Render for AddTaskView {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit(window, cx);
                                     }))
-                                    .child(submit_label),
+                                    .child(submit_label)
+                                    .test_support(),
                             ),
                     ),
             )

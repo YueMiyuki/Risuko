@@ -60,17 +60,14 @@ impl Render for ClipPromptView {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
 
-        let card = v_flex()
+        #[allow(unused_mut)]
+        let mut card = v_flex()
             .id("clip-prompt-card")
             .track_focus(&self.focus_handle)
             .size_full()
             .p(px(16.))
             .justify_between()
             .bg(palette.bg)
-            .border_1()
-            .border_color(palette.border_strong)
-            .rounded(px(8.))
-            .shadow_lg()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
                     this.dismiss(cx);
@@ -138,11 +135,14 @@ impl Render for ClipPromptView {
                     ),
             );
 
-        div().size_full().p(px(8.)).child(mo_enter(
-            card,
-            "clip-prompt-in",
-            EnterPreset::PromptIn,
-            cx,
-        ))
+        #[cfg(not(target_os = "macos"))]
+        {
+            card = card
+                .border_1()
+                .border_color(palette.border_strong)
+                .rounded(px(8.));
+        }
+
+        mo_enter(card, "clip-prompt-in", EnterPreset::PromptIn, cx)
     }
 }
