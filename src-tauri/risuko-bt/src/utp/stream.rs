@@ -1377,6 +1377,7 @@ async fn flush(shared: &Arc<Shared>, cfg: &DriverConfig) {
     }
     let datagrams = std::mem::take(&mut shared.state.lock().outbox);
     let mut datagrams = datagrams.into_iter();
+    let mut sent_any = false;
     while let Some(d) = datagrams.next() {
         let result = match &cfg.transport {
             DatagramTransport::Direct(sender) => sender.send_to(&d, cfg.remote).await,
@@ -1388,6 +1389,9 @@ async fn flush(shared: &Arc<Shared>, cfg: &DriverConfig) {
         };
         if let Err(error) = result {
             let mut st = shared.state.lock();
+            if sent_any {
+                st.record_send_success();
+            }
             if is_recoverable_send_error(&error) {
                 let mut pending = vec![d];
                 pending.extend(datagrams);
@@ -1400,6 +1404,9 @@ async fn flush(shared: &Arc<Shared>, cfg: &DriverConfig) {
             }
             return;
         }
+        sent_any = true;
+    }
+    if sent_any {
         shared.state.lock().record_send_success();
     }
 }

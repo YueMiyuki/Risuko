@@ -225,7 +225,7 @@ async fn serve(shared: &Shared, target: &Target, served: &mut bool) -> Exit {
         .open(&shared.part_path)
         .await;
     let mut file = match file {
-        Ok(file) => file,
+        Ok(file) => tokio::io::BufWriter::with_capacity(256 * 1024, file),
         Err(error) => return Exit::Fatal(error.to_string()),
     };
     if !shared.checks.known() {
@@ -300,7 +300,7 @@ fn exit_for(error: PeerError) -> Exit {
 async fn fetch(
     shared: &Shared,
     peer: &mut Peer,
-    file: &mut tokio::fs::File,
+    file: &mut tokio::io::BufWriter<tokio::fs::File>,
     claim: (u64, u64),
     buf: &mut [u8],
     received: &mut u64,

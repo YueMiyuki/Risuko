@@ -437,13 +437,17 @@ export default {
 		},
 	},
 	watch: {
-		visible(open: boolean) {
-			if (!open && this.busy) {
-				this.cancel();
-			}
-			if (open && !this.busy) {
-				this.reset();
-			}
+		visible: {
+			immediate: true,
+			flush: "post",
+			handler(open: boolean) {
+				if (!open && this.busy) {
+					this.cancel();
+				}
+				if (open && !this.busy) {
+					this.reset();
+				}
+			},
 		},
 		"form.path"() {
 			this.inspectSource();

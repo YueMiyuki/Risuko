@@ -34,8 +34,6 @@ import {
 import { isEmpty } from "lodash";
 import { defineStore } from "pinia";
 import api from "@/api";
-import { useSyncStore } from "@/store/sync";
-import { useTaskStore } from "@/store/task";
 
 export const usePreferenceStore = defineStore("preference", {
 	state: () => ({
@@ -59,7 +57,7 @@ export const usePreferenceStore = defineStore("preference", {
 			try {
 				const config = await api.fetchPreference();
 				this.updatePreference(config);
-				await this.fetchVaultStatus();
+				void this.fetchVaultStatus();
 				return config;
 			} catch (err: unknown) {
 				logger.warn("[Risuko] fetchPreference failed:", (err as Error).message);
@@ -67,9 +65,6 @@ export const usePreferenceStore = defineStore("preference", {
 			}
 		},
 		async save(config: Partial<AppConfig>, options?: { skipSync?: boolean }) {
-			const taskStore = useTaskStore();
-			taskStore.saveSession();
-
 			if (isEmpty(config)) {
 				return;
 			}
@@ -127,6 +122,7 @@ export const usePreferenceStore = defineStore("preference", {
 
 			if (!options?.skipSync) {
 				try {
+					const { useSyncStore } = await import("@/store/sync");
 					useSyncStore().syncOnChange(config);
 				} catch (err) {
 					logger.warn("[Risuko] syncOnChange failed:", (err as Error).message);

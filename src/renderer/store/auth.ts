@@ -295,17 +295,21 @@ export const useAuthStore = defineStore("auth", {
 		},
 
 		async initFromConfig(): Promise<void> {
-			await Promise.race([
-				this.fetchServerConfig(),
-				new Promise<void>((resolve) =>
-					setTimeout(resolve, STARTUP_CONFIG_WAIT_MS),
-				),
-			]);
 			const token = api.config?.cloudSyncToken as string | undefined;
+			const syncEnabled = Boolean(api.config?.cloudSyncEnabled);
+			const hasPendingLogin = readPendingLoginSecret() !== null;
 			if (token) {
 				this.token = token;
 				this.isLoggedIn = true;
-				this.fetchMe();
+				void this.fetchMe();
+			}
+			if (token || syncEnabled || hasPendingLogin) {
+				await Promise.race([
+					this.fetchServerConfig(),
+					new Promise<void>((resolve) =>
+						setTimeout(resolve, STARTUP_CONFIG_WAIT_MS),
+					),
+				]);
 			}
 		},
 	},

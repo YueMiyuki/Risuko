@@ -45,6 +45,7 @@ pub fn toggle_flyout(app: &AppHandle) {
         if window.is_visible().unwrap_or(false) {
             #[cfg(target_os = "macos")]
             demote_if_ui_hidden(app);
+            let _ = window.emit("flyout:hide", ());
             let _ = window.hide();
             return;
         }

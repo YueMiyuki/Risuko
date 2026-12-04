@@ -141,6 +141,8 @@ export default {
 		return {
 			levelFilter: "all" as LogLevel | "all",
 			searchText: "",
+			debouncedQuery: "",
+			searchTimer: null as ReturnType<typeof setTimeout> | null,
 			levels: LOG_LEVELS,
 		};
 	},
@@ -153,22 +155,54 @@ export default {
 			"logsError",
 			"logsTruncated",
 		]),
+		indexedEntries(): Array<{ entry: LogEntry; haystack: string }> {
+			const entries = this.logEntries as LogEntry[];
+			return entries.map((entry) => ({
+				entry,
+				haystack: `${entry.raw} ${entry.message}`.toLowerCase(),
+			}));
+		},
 		displayEntries(): LogEntry[] {
-			const query = this.searchText.trim().toLocaleLowerCase();
+			const query = this.debouncedQuery;
 			if (!query) {
 				return this.logEntries as LogEntry[];
 			}
-			return (this.logEntries as LogEntry[]).filter((entry) =>
-				`${entry.raw} ${entry.message}`.toLocaleLowerCase().includes(query),
-			);
+			const matched: LogEntry[] = [];
+			for (const item of this.indexedEntries) {
+				if (item.haystack.includes(query)) {
+					matched.push(item.entry);
+				}
+			}
+			return matched;
 		},
 	},
 	watch: {
+		searchText(value: string) {
+			if (this.searchTimer !== null) {
+				clearTimeout(this.searchTimer);
+			}
+			const trimmed = value.trim().toLowerCase();
+			if (!trimmed) {
+				this.debouncedQuery = "";
+				this.searchTimer = null;
+				return;
+			}
+			this.searchTimer = setTimeout(() => {
+				this.debouncedQuery = trimmed;
+				this.searchTimer = null;
+			}, 120);
+		},
 		open(value: boolean) {
 			if (value) {
 				this.refreshLogs();
 			}
 		},
+	},
+	beforeUnmount() {
+		if (this.searchTimer !== null) {
+			clearTimeout(this.searchTimer);
+			this.searchTimer = null;
+		}
 	},
 	methods: {
 		onDialogOpenChange(value: boolean) {
@@ -306,6 +340,8 @@ export default {
 	border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
 	font-size: 11px;
 	line-height: 1.45;
+	content-visibility: auto;
+	contain-intrinsic-size: auto 28px;
 }
 .health-log-entry:last-child {
 	border-bottom: 0;

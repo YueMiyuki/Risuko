@@ -137,17 +137,18 @@ export function checkLocales({ reference, locales, baseline, texts }) {
 let importCount = 0;
 
 export async function loadLocaleObjects(dir) {
-	const areas = new Map();
 	const files = readdirSync(dir)
 		.filter((file) => file.endsWith(".ts") && file !== "index.ts")
 		.sort();
-	for (const file of files) {
-		importCount += 1;
-		const url = `${pathToFileURL(join(dir, file)).href}?load=${importCount}`;
-		const module = await import(url);
-		areas.set(basename(file, ".ts"), module.default);
-	}
-	return areas;
+	const loaded = await Promise.all(
+		files.map(async (file) => {
+			importCount += 1;
+			const url = `${pathToFileURL(join(dir, file)).href}?load=${importCount}`;
+			const module = await import(url);
+			return [basename(file, ".ts"), module.default];
+		}),
+	);
+	return new Map(loaded);
 }
 
 export function keysByArea(objects) {
@@ -200,17 +201,19 @@ async function main() {
 		.filter((entry) => entry.isDirectory() && entry.name !== REFERENCE)
 		.map((entry) => entry.name)
 		.sort();
-	const referenceObjects = await loadLocaleObjects(
-		join(LOCALES_DIR, REFERENCE),
-	);
+	const [referenceObjects, ...tagObjects] = await Promise.all([
+		loadLocaleObjects(join(LOCALES_DIR, REFERENCE)),
+		...tags.map((tag) => loadLocaleObjects(join(LOCALES_DIR, tag))),
+	]);
 	const reference = keysByArea(referenceObjects);
 	const locales = new Map();
 	const texts = {
 		reference: textsByArea(referenceObjects),
 		locales: new Map(),
 	};
-	for (const tag of tags) {
-		const objects = await loadLocaleObjects(join(LOCALES_DIR, tag));
+	for (let i = 0; i < tags.length; i++) {
+		const tag = tags[i];
+		const objects = tagObjects[i];
 		locales.set(tag, keysByArea(objects));
 		texts.locales.set(tag, textsByArea(objects));
 	}

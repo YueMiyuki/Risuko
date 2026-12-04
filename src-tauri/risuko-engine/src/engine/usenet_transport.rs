@@ -391,10 +391,11 @@ impl NntpConnection {
         if response.code != 220 && response.code != 221 && response.code != 222 {
             return Err(article_error(response));
         }
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(64 * 1024);
         let throttle = self.throttle.clone();
         let received = self.received.clone();
         let mut unpaid = 0usize;
+        let mut received_pending = 0u64;
         let mut partial: Vec<u8> = Vec::new();
         loop {
             if self.reader.buffer().is_empty() {
@@ -405,6 +406,11 @@ impl NntpConnection {
             }
             let available = self.reader.buffer();
             if available.is_empty() {
+                if received_pending > 0 {
+                    if let Some(received) = &received {
+                        received.fetch_add(received_pending, Ordering::Relaxed);
+                    }
+                }
                 return Err(NntpError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "NNTP server closed the connection",
@@ -413,9 +419,7 @@ impl NntpConnection {
             let newline = available.iter().position(|byte| *byte == b'\n');
             let take = newline.map_or(available.len(), |index| index + 1);
             unpaid += take;
-            if let Some(received) = &received {
-                received.fetch_add(take as u64, Ordering::Relaxed);
-            }
+            received_pending += take as u64;
             let Some(index) = newline else {
                 if partial.len().saturating_add(take) > MAX_LINE {
                     return Err(NntpError::ResponseTooLong);
@@ -439,10 +443,21 @@ impl NntpConnection {
                 done
             };
             if finished {
+                if received_pending > 0 {
+                    if let Some(received) = &received {
+                        received.fetch_add(received_pending, Ordering::Relaxed);
+                    }
+                }
                 pay(throttle.as_ref(), unpaid).await;
                 break;
             }
             if unpaid >= THROTTLE_BATCH_BYTES {
+                if received_pending > 0 {
+                    if let Some(received) = &received {
+                        received
+                            .fetch_add(std::mem::take(&mut received_pending), Ordering::Relaxed);
+                    }
+                }
                 pay(throttle.as_ref(), std::mem::take(&mut unpaid)).await;
             }
         }

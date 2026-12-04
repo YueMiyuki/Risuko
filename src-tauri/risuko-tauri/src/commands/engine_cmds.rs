@@ -1233,6 +1233,10 @@ pub async fn multicall_engine(
                 .remove(gid)
                 .await
                 .map(|_| Value::String(gid.clone())),
+            "risuko.removeDownloadResult" => manager
+                .remove_download_result(gid)
+                .await
+                .map(|_| Value::String("OK".into())),
             "risuko.pause" | "risuko.forcePause" => {
                 manager.pause(gid).await.map(|_| Value::String(gid.clone()))
             }
@@ -1246,6 +1250,9 @@ pub async fn multicall_engine(
             Ok(v) => results.push(Value::Array(vec![v])),
             Err(e) => results.push(json!({ "code": 1, "message": e })),
         }
+    }
+    if method == "risuko.removeDownloadResult" {
+        let _ = manager.save_session().await;
     }
     Ok(Value::Array(results))
 }

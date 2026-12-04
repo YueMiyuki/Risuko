@@ -14,6 +14,21 @@ const KEY_CHECK_INPUTS = new Set([
 	"src-tauri/risuko-engine/src/config/defaults.rs",
 ]);
 
+const TYPECHECK_EXTS = [".ts", ".tsx", ".vue", ".d.ts"];
+const TYPECHECK_FILES = new Set([
+	"tsconfig.json",
+	"package.json",
+	"vite.renderer.config.ts",
+]);
+
+export function needsTypecheck(staged) {
+	return staged.some(
+		(file) =>
+			TYPECHECK_FILES.has(file) ||
+			TYPECHECK_EXTS.some((ext) => file.endsWith(ext)),
+	);
+}
+
 export function needsKeyCheck(staged) {
 	return staged.some((file) => KEY_CHECK_INPUTS.has(file));
 }
@@ -36,6 +51,16 @@ function main() {
 	const staged = list("diff", "--cached", "--name-only", "--diff-filter=ACMR");
 	if (staged.length === 0) {
 		return;
+	}
+	if (needsTypecheck(staged)) {
+		const tc = spawnSync("pnpm", ["typecheck"], {
+			stdio: "inherit",
+			shell: process.platform === "win32",
+		});
+		if (tc.status !== 0) {
+			process.exitCode = tc.status ?? 1;
+			return;
+		}
 	}
 	const { restage, skipped } = splitStaged(
 		staged,

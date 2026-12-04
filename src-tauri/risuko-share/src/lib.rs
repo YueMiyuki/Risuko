@@ -689,20 +689,55 @@ async fn run_receive(
         }
         _ => {
             let collection = Collection::load(hash, &store).await?;
+            let mut created_dirs: std::collections::HashSet<PathBuf> =
+                std::collections::HashSet::new();
+            let mut targets: Vec<(iroh_blobs::Hash, PathBuf)> =
+                Vec::with_capacity(collection.len());
             for (name, child) in collection.iter() {
                 let target = dest_dir.join(sanitize_rel_path(name));
                 if let Some(parent) = target.parent() {
-                    tokio::fs::create_dir_all(parent).await.ok();
+                    if !created_dirs.contains(parent) {
+                        tokio::fs::create_dir_all(parent).await.ok();
+                        created_dirs.insert(parent.to_path_buf());
+                    }
                 }
                 let target = dedupe_path(target).await;
-                store
-                    .blobs()
-                    .export_with_opts(ExportOptions {
-                        hash: *child,
-                        mode: ExportMode::TryReference,
-                        target,
-                    })
-                    .await?;
+                targets.push((*child, target));
+            }
+            if targets.len() <= 1 {
+                if let Some((child, target)) = targets.into_iter().next() {
+                    store
+                        .blobs()
+                        .export_with_opts(ExportOptions {
+                            hash: child,
+                            mode: ExportMode::TryReference,
+                            target,
+                        })
+                        .await?;
+                }
+            } else {
+                let concurrency = std::thread::available_parallelism()
+                    .map_or(4, |n| n.get())
+                    .clamp(1, 8);
+                let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+                let mut set = tokio::task::JoinSet::new();
+                for (child, target) in targets {
+                    let permit = sem.clone().acquire_owned().await?;
+                    let blobs = store.blobs().clone();
+                    set.spawn(async move {
+                        let _permit = permit;
+                        blobs
+                            .export_with_opts(ExportOptions {
+                                hash: child,
+                                mode: ExportMode::TryReference,
+                                target,
+                            })
+                            .await
+                    });
+                }
+                while let Some(res) = set.join_next().await {
+                    res??;
+                }
             }
         }
     }

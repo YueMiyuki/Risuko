@@ -15,11 +15,11 @@ import UiProgress from "@/components/ui/compat/UiProgress.vue";
 import UiSwitch from "@/components/ui/compat/UiSwitch.vue";
 import UiTooltip from "@/components/ui/compat/UiTooltip.vue";
 import router from "@/router";
+import is from "@/shims/platform";
 import store from "@/store";
 import { useAuthStore } from "@/store/auth";
 import { TASK_FILE_RE } from "@/store/batchQueue";
 import { usePreferenceStore } from "@/store/preference";
-import { useSyncStore } from "@/store/sync";
 import {
 	detectPackageManagedInstall,
 	maybeCheckForUpdates,
@@ -136,8 +136,6 @@ async function init(config: AppConfig) {
 	const localeManager = getLocaleManager();
 	await localeManager.changeLanguageByLocale(locale);
 	const i18n = localeManager.getI18n();
-	updateAppMenuLabels(i18n);
-	updateTrayMenuLabels(i18n);
 
 	const app = createApp(App);
 	app.use(store);
@@ -159,7 +157,13 @@ async function init(config: AppConfig) {
 
 	router.isReady().then(async () => {
 		window.__app = app.mount("#app") as unknown as RisukoApp;
-		window.__app.trayWorker = initTrayWorker();
+		if (is.macOS()) {
+			window.__app.trayWorker = initTrayWorker();
+		}
+		if (!is.android()) {
+			updateAppMenuLabels(i18n);
+			updateTrayMenuLabels(i18n);
+		}
 
 		const isOpenedAtLogin = await invoke("is_opened_at_login").catch(
 			() => false,
@@ -174,7 +178,7 @@ async function init(config: AppConfig) {
 		}
 
 		const authStore = useAuthStore();
-		await authStore.initFromConfig();
+		const authReady = authStore.initFromConfig();
 
 		const sanitizeUrl = (url: string): string => {
 			try {
@@ -248,6 +252,7 @@ async function init(config: AppConfig) {
 					continue;
 				}
 				try {
+					await authReady;
 					const outcome = await authStore.completeLogin(
 						new URL(url).searchParams.get("code"),
 					);
@@ -300,8 +305,12 @@ async function init(config: AppConfig) {
 			openTaskFile(startupFile);
 		}
 
-		const syncStore = useSyncStore();
-		syncStore.syncOnStartup();
+		void authReady.then(async () => {
+			if (authStore.isLoggedIn || config.cloudSyncEnabled) {
+				const { useSyncStore } = await import("@/store/sync");
+				useSyncStore().syncOnStartup();
+			}
+		});
 
 		void detectPackageManagedInstall();
 		maybeCheckForUpdates(config);

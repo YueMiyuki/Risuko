@@ -8,6 +8,7 @@
 </template>
 
 <script lang="ts">
+import { bytesToSize } from "@shared/utils";
 import trayIconDarkActive from "@static/tray-dark-active@2x.png";
 import trayIconDarkNormal from "@static/tray-dark-normal@2x.png";
 import trayIconLightActive from "@static/tray-light-active@2x.png";
@@ -30,6 +31,7 @@ export default {
 			trayIconLightActive,
 			trayIconDarkNormal,
 			trayIconDarkActive,
+			lastDrawSig: "",
 		};
 	},
 	computed: {
@@ -88,14 +90,25 @@ export default {
 			return result;
 		},
 		async drawTray() {
+			const worker = window.__app?.trayWorker;
+			if (!worker) {
+				return;
+			}
 			const { theme, uploadSpeed, downloadSpeed, iconKey, showSpeed } = this;
+			const sig = showSpeed
+				? `${theme}|${iconKey}|1|${bytesToSize(downloadSpeed)}|${bytesToSize(uploadSpeed)}`
+				: `${theme}|${iconKey}|0`;
+			if (sig === this.lastDrawSig) {
+				return;
+			}
 
 			const icon = await this.getIcon(iconKey);
 			if (!icon) {
 				return;
 			}
+			this.lastDrawSig = sig;
 
-			window.__app.trayWorker.postMessage({
+			worker.postMessage({
 				type: "tray:draw",
 				payload: {
 					theme,

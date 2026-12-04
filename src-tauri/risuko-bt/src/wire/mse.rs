@@ -61,11 +61,13 @@ impl DhKeys {
     }
 
     pub fn shared_secret(&self, peer_public_be: &[u8; DH_LEN]) -> io::Result<[u8; DH_LEN]> {
+        static ONE: OnceLock<BigUint> = OnceLock::new();
+        static P_MINUS_ONE: OnceLock<BigUint> = OnceLock::new();
         let y = BigUint::from_bytes_be(peer_public_be);
         let p = modulus();
-        let one = BigUint::from(1u32);
-        let p_minus_1 = p - &one;
-        if y <= one || y >= p_minus_1 {
+        let one = ONE.get_or_init(|| BigUint::from(1u32));
+        let p_minus_1 = P_MINUS_ONE.get_or_init(|| p - one);
+        if &y <= one || &y >= p_minus_1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid DH public key",

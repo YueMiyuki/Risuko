@@ -28,6 +28,7 @@ use risuko_bt::limiter::Throttle;
 
 const PART_SUFFIX: &str = ".part";
 const BUF_SIZE: usize = 64 * 1024;
+const WRITE_BUF_SIZE: usize = 256 * 1024;
 const PROXY_BRIDGE_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const PROXY_BRIDGE_TOKEN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const PROXY_BRIDGE_TOKEN_LEN: usize = 32;
@@ -131,7 +132,7 @@ macro_rules! ftp_transfer {
                 tracing::info!("Resuming FTP download from byte {resume_offset}");
             }
 
-            let mut file = if resume_offset > 0 {
+            let raw_file = if resume_offset > 0 {
                 tokio::fs::OpenOptions::new()
                     .write(true)
                     .append(true)
@@ -143,8 +144,12 @@ macro_rules! ftp_transfer {
                     .await
                     .map_err(|e| format!("Failed to create part file: {e}"))?
             };
+            let mut file = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, raw_file);
             if resume_offset == 0 {
-                resume_meta::save(&$part_path, &current);
+                let meta_path = $part_path.to_path_buf();
+                let meta = current.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || resume_meta::save(&meta_path, &meta)).await;
             }
 
             let mut bytes_downloaded = resume_offset;

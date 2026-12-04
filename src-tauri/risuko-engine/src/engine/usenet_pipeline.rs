@@ -7,9 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 const RESUME_VERSION: u8 = 2;
@@ -341,12 +340,22 @@ pub fn decode_yenc_part(input: &[u8]) -> Result<DecodedYencPart, String> {
     let mut in_payload = false;
     let mut output = Vec::new();
     let mut decoded_cap = None;
+    let mut reserved = false;
 
-    for line in input
-        .split(|byte| *byte == b'\r' || *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
+    let mut pos = 0usize;
+    let len = input.len();
+    while pos < len {
+        while pos < len && (input[pos] == b'\r' || input[pos] == b'\n') {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        let rest = &input[pos..];
         if !in_payload {
+            let line_end = find_line_end(rest);
+            let line = &rest[..line_end];
+            pos += line_end;
             if line.starts_with(b"=ybegin ") {
                 let header = parse_yenc_header(line, "=ybegin")?;
                 decoded_cap = header_u64(&header, "size")?;
@@ -355,25 +364,47 @@ pub fn decode_yenc_part(input: &[u8]) -> Result<DecodedYencPart, String> {
             }
             continue;
         }
-        if line.starts_with(b"=ypart ") {
-            if part_header.is_some() {
-                return Err("multiple =ypart headers in one yEnc article".into());
+        if rest[0] == b'=' {
+            if rest.starts_with(b"=ypart ") {
+                let line_end = find_line_end(rest);
+                let line = &rest[..line_end];
+                pos += line_end;
+                if part_header.is_some() {
+                    return Err("multiple =ypart headers in one yEnc article".into());
+                }
+                let header = parse_yenc_header(line, "=ypart")?;
+                if let Some(end_inclusive) = header_u64(&header, "end")? {
+                    decoded_cap = Some(match decoded_cap {
+                        Some(cap) => cap.min(end_inclusive),
+                        None => end_inclusive,
+                    });
+                    if let Some(begin) = header_u64(&header, "begin")? {
+                        if end_inclusive >= begin && !reserved {
+                            let expected =
+                                (end_inclusive - begin + 1).min(input.len() as u64) as usize;
+                            output.reserve(expected);
+                            reserved = true;
+                        }
+                    }
+                }
+                part_header = Some(header);
+                continue;
             }
-            let header = parse_yenc_header(line, "=ypart")?;
-            if let Some(end_inclusive) = header_u64(&header, "end")? {
-                decoded_cap = Some(match decoded_cap {
-                    Some(cap) => cap.min(end_inclusive),
-                    None => end_inclusive,
-                });
+            if rest.starts_with(b"=yend ") {
+                let line_end = find_line_end(rest);
+                let line = &rest[..line_end];
+                end_header = Some(parse_yenc_header(line, "=yend")?);
+                break;
             }
-            part_header = Some(header);
-            continue;
         }
-        if line.starts_with(b"=yend ") {
-            end_header = Some(parse_yenc_header(line, "=yend")?);
-            break;
+        if !reserved {
+            let expected = decoded_cap.map_or(input.len() - pos, |cap| {
+                cap.min((input.len() - pos) as u64) as usize
+            });
+            output.reserve(expected);
+            reserved = true;
         }
-        decode_yenc_line(line, &mut output)?;
+        pos = decode_yenc_line_inplace(input, pos, &mut output, decoded_cap)?;
         if let Some(cap) = decoded_cap {
             if output.len() as u64 > cap {
                 return Err("yEnc payload exceeds the declared file size".into());
@@ -521,21 +552,129 @@ fn validate_crc32(data: &[u8], encoded: &str, field: &str) -> Result<(), String>
     Ok(())
 }
 
-fn decode_yenc_line(line: &[u8], output: &mut Vec<u8>) -> Result<(), String> {
-    let mut index = 0;
-    while index < line.len() {
-        let mut value = line[index];
-        index += 1;
-        if value == b'=' {
-            if index >= line.len() {
-                return Err("truncated yEnc escape".to_string());
-            }
-            value = line[index].wrapping_sub(64);
-            index += 1;
+fn find_line_end(bytes: &[u8]) -> usize {
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i + 16 <= len {
+        let mut hit = false;
+        for k in 0..16 {
+            let b = bytes[i + k];
+            hit |= b == b'\r' || b == b'\n';
         }
-        output.push(value.wrapping_sub(42));
+        if hit {
+            break;
+        }
+        i += 16;
     }
-    Ok(())
+    while i < len {
+        let b = bytes[i];
+        if b == b'\r' || b == b'\n' {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn decode_yenc_line_inplace(
+    input: &[u8],
+    mut pos: usize,
+    output: &mut Vec<u8>,
+    decoded_cap: Option<u64>,
+) -> Result<usize, String> {
+    let len = input.len();
+    let max_out = decoded_cap.map_or(usize::MAX, |cap| cap.min(usize::MAX as u64) as usize);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8, vst1q_u8, vsubq_u8,
+        };
+        let eq_v = unsafe { vdupq_n_u8(b'=') };
+        let cr_v = unsafe { vdupq_n_u8(b'\r') };
+        let lf_v = unsafe { vdupq_n_u8(b'\n') };
+        let sub42 = unsafe { vdupq_n_u8(42) };
+        while pos < len {
+            let avail_in = len - pos;
+            let avail_cap = max_out.saturating_sub(output.len());
+            let run_chunks = avail_in.min(avail_cap).min(4096) / 16;
+            if run_chunks > 0 {
+                output.reserve(run_chunks * 16);
+                let mut out_len = output.len();
+                let in_ptr = input.as_ptr();
+                let out_ptr = output.as_mut_ptr();
+                let mut c = 0;
+                while c < run_chunks {
+                    // SAFETY: pos + 16 <= len and out_len + 16 <= output.capacity()
+                    unsafe {
+                        let v = vld1q_u8(in_ptr.add(pos));
+                        let m = vorrq_u8(
+                            vceqq_u8(v, eq_v),
+                            vorrq_u8(vceqq_u8(v, cr_v), vceqq_u8(v, lf_v)),
+                        );
+                        if vmaxvq_u8(m) != 0 {
+                            break;
+                        }
+                        vst1q_u8(out_ptr.add(out_len), vsubq_u8(v, sub42));
+                    }
+                    pos += 16;
+                    out_len += 16;
+                    c += 1;
+                }
+                // SAFETY: we initialized every byte up to out_len within capacity
+                unsafe {
+                    output.set_len(out_len);
+                }
+            }
+            if pos >= len {
+                break;
+            }
+            let byte = input[pos];
+            if byte == b'\r' || byte == b'\n' {
+                break;
+            }
+            if byte == b'=' {
+                if pos + 1 >= len || input[pos + 1] == b'\r' || input[pos + 1] == b'\n' {
+                    return Err("truncated yEnc escape".to_string());
+                }
+                output.push(input[pos + 1].wrapping_sub(64).wrapping_sub(42));
+                pos += 2;
+            } else {
+                output.push(byte.wrapping_sub(42));
+                pos += 1;
+            }
+            if output.len() > max_out {
+                return Err("yEnc payload exceeds the declared file size".into());
+            }
+        }
+        Ok(pos)
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let line_end = find_line_end(&input[pos..]);
+        let mut line = &input[pos..pos + line_end];
+        output.reserve(line.len());
+        while !line.is_empty() {
+            if let Some(eq_pos) = line.iter().position(|&b| b == b'=') {
+                if eq_pos > 0 {
+                    output.extend(line[..eq_pos].iter().map(|&b| b.wrapping_sub(42)));
+                }
+                if eq_pos + 1 >= line.len() {
+                    return Err("truncated yEnc escape".to_string());
+                }
+                output.push(line[eq_pos + 1].wrapping_sub(64).wrapping_sub(42));
+                line = &line[eq_pos + 2..];
+            } else {
+                output.extend(line.iter().map(|&b| b.wrapping_sub(42)));
+                break;
+            }
+        }
+        if output.len() > max_out {
+            return Err("yEnc payload exceeds the declared file size".into());
+        }
+        Ok(pos + line_end)
+    }
 }
 
 const fn build_crc32_tables() -> [[u32; 256]; 8] {
@@ -570,7 +709,27 @@ const fn build_crc32_tables() -> [[u32; 256]; 8] {
 
 static CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32_aarch64(bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32b, __crc32d};
+    let mut crc = 0xffff_ffffu32;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        crc = __crc32d(crc, u64::from_le_bytes(*chunk));
+    }
+    for &byte in remainder {
+        crc = __crc32b(crc, byte);
+    }
+    !crc
+}
+
 pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("crc") {
+        // SAFETY: guarded by runtime feature check for ARMv8 CRC instructions
+        return unsafe { crc32_aarch64(bytes) };
+    }
     let tables = &CRC32_TABLES;
     let mut crc = 0xffff_ffffu32;
     let (chunks, remainder) = bytes.as_chunks::<8>();
@@ -768,35 +927,68 @@ fn fits_free_space(current_len: u64, expected_size: u64, available: u64) -> bool
     expected_size.saturating_sub(current_len) <= available
 }
 
+fn write_all_at(file: &std::fs::File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let _ = &mut data;
+        let _ = &mut offset;
+        file.write_all_at(data, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !data.is_empty() {
+            let written = file.seek_write(data, offset)?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            data = &data[written..];
+            offset += written as u64;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Seek, Write};
+        let mut handle = file;
+        handle.seek(std::io::SeekFrom::Start(offset))?;
+        handle.write_all(data)
+    }
+}
+
 async fn resize_assembled_part(
-    file: &mut tokio::fs::File,
+    file: &Arc<std::fs::File>,
     dir: &Path,
     expected_size: u64,
     limits: YencAssemblyLimits,
 ) -> Result<(), String> {
     limits.validate_file_size(expected_size)?;
-    let current_len = file
-        .metadata()
-        .await
-        .map_err(|error| format!("read assembled part metadata: {error}"))?
-        .len();
-    if expected_size > current_len {
-        let dir = dir.to_path_buf();
-        let available = tokio::task::spawn_blocking(move || fs4::available_space(&dir).ok())
-            .await
-            .ok()
-            .flatten();
-        if available
-            .is_some_and(|available| !fits_free_space(current_len, expected_size, available))
-        {
-            return Err(format!(
-                "not enough free space to assemble a {expected_size}-byte file"
-            ));
+    let file = Arc::clone(file);
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let current_len = file
+            .metadata()
+            .map_err(|error| format!("read assembled part metadata: {error}"))?
+            .len();
+        if expected_size > current_len {
+            let available = fs4::available_space(&dir).ok();
+            if available
+                .is_some_and(|available| !fits_free_space(current_len, expected_size, available))
+            {
+                return Err(format!(
+                    "not enough free space to assemble a {expected_size}-byte file"
+                ));
+            }
         }
-    }
-    file.set_len(expected_size)
-        .await
-        .map_err(|error| format!("size assembled part: {error}"))
+        file.set_len(expected_size)
+            .map_err(|error| format!("size assembled part: {error}"))
+    })
+    .await
+    .map_err(|error| format!("size assembled part: {error}"))?
 }
 
 fn validate_decoded_part(
@@ -960,17 +1152,23 @@ pub(crate) async fn assemble_file_with_report_with_limits_at_offset<S: ArticleSo
             limits.reserve_file(budget, size, listed_bytes)?;
         }
     }
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&part_path)
+    let open_path = part_path.clone();
+    let file = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&open_path)
+        })
         .await
-        .map_err(|error| format!("open assembled part: {error}"))?;
+        .map_err(|error| format!("open assembled part: {error}"))?
+        .map_err(|error| format!("open assembled part: {error}"))?,
+    );
     let part_dir = part_path.parent().unwrap_or_else(|| Path::new("."));
     if let Some(size) = sidecar.expected_size {
-        resize_assembled_part(&mut file, part_dir, size, limits).await?;
+        resize_assembled_part(&file, part_dir, size, limits).await?;
     }
     let mut resized_expected_size = sidecar.expected_size;
     let mut bytes_since_checkpoint = 0u64;
@@ -983,19 +1181,28 @@ pub(crate) async fn assemble_file_with_report_with_limits_at_offset<S: ArticleSo
     let mut unavailable_segments = Vec::new();
 
     async fn checkpoint(
-        file: &mut tokio::fs::File,
+        file: &Arc<std::fs::File>,
         sidecar: &ResumeSidecar,
         sidecar_path: &Path,
+        sync_all: bool,
     ) -> Result<(), String> {
-        file.sync_data()
-            .await
-            .map_err(|error| format!("flush assembled part: {error}"))?;
+        let sync_file = Arc::clone(file);
+        tokio::task::spawn_blocking(move || {
+            if sync_all {
+                sync_file.sync_all()
+            } else {
+                sync_file.sync_data()
+            }
+        })
+        .await
+        .map_err(|error| format!("flush assembled part: {error}"))?
+        .map_err(|error| format!("flush assembled part: {error}"))?;
         sidecar.save_atomic(sidecar_path).await
     }
 
     macro_rules! return_after_checkpoint {
         ($error:expr) => {{
-            checkpoint(&mut file, &sidecar, &sidecar_path).await?;
+            checkpoint(&file, &sidecar, &sidecar_path, false).await?;
             return Err($error);
         }};
     }
@@ -1094,31 +1301,37 @@ pub(crate) async fn assemble_file_with_report_with_limits_at_offset<S: ArticleSo
             if decoded.range.end > expected_size {
                 return_after_checkpoint!("yEnc part exceeds the assembled file size".into());
             }
-            let candidate_receipt = ResumeSegment {
-                offset: decoded.range.start,
-                length: receipt_length,
-                sha256: hex::encode(Sha256::digest(&decoded.data)),
-            };
             if overlaps_occupied(&occupied, &invalid_receipts, decoded.range, segment.number) {
                 return_after_checkpoint!("yEnc part overlaps a completed segment".into());
             }
             if resized_expected_size != Some(expected_size) {
                 if let Err(error) =
-                    resize_assembled_part(&mut file, part_dir, expected_size, limits).await
+                    resize_assembled_part(&file, part_dir, expected_size, limits).await
                 {
                     return_after_checkpoint!(error);
                 }
                 resized_expected_size = Some(expected_size);
             }
-            if let Err(error) = file
-                .seek(std::io::SeekFrom::Start(decoded.range.start))
-                .await
+            let write_file = Arc::clone(&file);
+            let offset = decoded.range.start;
+            let data = decoded.data;
+            let sha256 = match tokio::task::spawn_blocking(move || {
+                let digest = hex::encode(Sha256::digest(&data));
+                write_all_at(&write_file, &data, offset)
+                    .map_err(|error| format!("write assembled part: {error}"))?;
+                Ok::<String, String>(digest)
+            })
+            .await
             {
-                return_after_checkpoint!(format!("seek assembled part: {error}"));
-            }
-            if let Err(error) = file.write_all(&decoded.data).await {
-                return_after_checkpoint!(format!("write assembled part: {error}"));
-            }
+                Ok(Ok(digest)) => digest,
+                Ok(Err(error)) => return_after_checkpoint!(error),
+                Err(error) => return_after_checkpoint!(format!("write assembled part: {error}")),
+            };
+            let candidate_receipt = ResumeSegment {
+                offset,
+                length: receipt_length,
+                sha256,
+            };
             occupied.insert(decoded.range.start, (decoded.range.end, segment.number));
             sidecar.completed_segments.insert(segment.number);
             sidecar
@@ -1139,17 +1352,14 @@ pub(crate) async fn assemble_file_with_report_with_limits_at_offset<S: ArticleSo
             if bytes_since_checkpoint >= CHECKPOINT_BYTE_INTERVAL
                 || last_checkpoint.elapsed() >= CHECKPOINT_TIME_INTERVAL
             {
-                checkpoint(&mut file, &sidecar, &sidecar_path).await?;
+                checkpoint(&file, &sidecar, &sidecar_path, false).await?;
                 bytes_since_checkpoint = 0;
                 last_checkpoint = Instant::now();
             }
             publish_assembly_progress(progress, progress_base, completed_article_bytes);
         }
     }
-    checkpoint(&mut file, &sidecar, &sidecar_path).await?;
-    file.sync_all()
-        .await
-        .map_err(|error| format!("flush assembled part: {error}"))?;
+    checkpoint(&file, &sidecar, &sidecar_path, true).await?;
     drop(file);
 
     let part_len = tokio::fs::metadata(&part_path)

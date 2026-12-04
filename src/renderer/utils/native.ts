@@ -201,28 +201,19 @@ export const getTaskRevealPath = (task: DownloadTask): string => {
 	}
 
 	if (isMagnetTask(task)) {
-		const result = `${task?.dir || ""}`.trim();
-		logger.info(`[Risuko] getTaskRevealPath (magnet): "${result}"`);
-		return result;
+		return `${task?.dir || ""}`.trim();
 	}
 
 	const files = Array.isArray(task?.files) ? task.files : [];
 	const candidate =
 		`${files.find((file) => `${file?.path || ""}`.trim())?.path || ""}`.trim();
 	if (!candidate) {
-		const fallback = getTaskFullPath(task);
-		logger.info(
-			`[Risuko] getTaskRevealPath (no file.path, using getTaskFullPath): "${fallback}"`,
-		);
-		return fallback;
+		return getTaskFullPath(task);
 	}
 
-	const result =
-		task?.status === TASK_STATUS.COMPLETE
-			? stripTempDownloadSuffix(candidate)
-			: candidate;
-	logger.info(`[Risuko] getTaskRevealPath (from file.path): "${result}"`);
-	return result;
+	return task?.status === TASK_STATUS.COMPLETE
+		? stripTempDownloadSuffix(candidate)
+		: candidate;
 };
 
 export const finalizeCompletedDownloadPath = async (

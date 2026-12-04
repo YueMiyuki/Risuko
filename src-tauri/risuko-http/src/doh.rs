@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use crate::client::{Client, ClientBuilder};
 use crate::error::{Error, Result};
@@ -12,6 +14,7 @@ const MIN_TTL: Duration = Duration::from_secs(30);
 const MAX_TTL: Duration = Duration::from_secs(3600);
 const NEGATIVE_TTL: Duration = Duration::from_secs(5);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CACHE_ENTRIES: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct DohConfig {
@@ -37,7 +40,28 @@ struct Inner {
     client: Client,
     gai: GaiResolver,
     cache: RwLock<HashMap<String, CacheEntry>>,
+    inflight: Mutex<HashMap<String, Arc<watch::Sender<()>>>>,
     next_id: AtomicU16,
+}
+
+struct InflightGuard {
+    inner: Arc<Inner>,
+    host: String,
+    tx: Arc<watch::Sender<()>>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut inflight) = self.inner.inflight.lock() {
+            if inflight
+                .get(&self.host)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.tx))
+            {
+                inflight.remove(&self.host);
+            }
+        }
+        let _ = self.tx.send(());
+    }
 }
 
 impl DohResolver {
@@ -74,6 +98,7 @@ impl DohResolver {
                 client,
                 gai: GaiResolver,
                 cache: RwLock::new(HashMap::new()),
+                inflight: Mutex::new(HashMap::new()),
                 next_id: AtomicU16::new(1),
             }),
         })
@@ -95,14 +120,25 @@ impl DohResolver {
     fn cache_put(&self, host: &str, addrs: Vec<IpAddr>, nxdomain: bool, ttl: Duration) {
         if let Ok(mut cache) = self.inner.cache.write() {
             let now = Instant::now();
-            cache.retain(|_, entry| entry.expires > now);
+            if cache.len() >= MAX_CACHE_ENTRIES {
+                cache.retain(|_, entry| entry.expires > now);
+                if cache.len() >= MAX_CACHE_ENTRIES {
+                    if let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.expires)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest);
+                    }
+                }
+            }
 
             cache.insert(
                 host.to_string(),
                 CacheEntry {
                     addrs,
                     nxdomain,
-                    expires: Instant::now() + ttl,
+                    expires: now + ttl,
                 },
             );
         }
@@ -168,29 +204,59 @@ impl Resolve for DohResolver {
                 return Ok(ips_to_addrs(vec![ip]));
             }
 
-            if let Some((cached, nxdomain)) = this.cache_get(&host) {
-                if cached.is_empty() {
-                    if this.inner.fallback && !nxdomain {
-                        return this.inner.gai.resolve(&host).await;
+            loop {
+                if let Some((cached, nxdomain)) = this.cache_get(&host) {
+                    if cached.is_empty() {
+                        if this.inner.fallback && !nxdomain {
+                            return this.inner.gai.resolve(&host).await;
+                        }
+                        return Err(Error::NoRecords);
                     }
-                    return Err(Error::NoRecords);
+                    return Ok(ips_to_addrs(cached));
                 }
-                return Ok(ips_to_addrs(cached));
-            }
 
-            match this.resolve_doh(&host).await {
-                Ok((addrs, ttl)) => {
-                    this.cache_put(&host, addrs.clone(), false, ttl);
-                    Ok(ips_to_addrs(addrs))
-                }
-                Err(e) => {
-                    let nxdomain = matches!(e, Error::NoRecords);
-                    this.cache_put(&host, Vec::new(), nxdomain, NEGATIVE_TTL);
-                    if this.inner.fallback && !nxdomain {
-                        tracing::warn!("DoH resolve failed for {host}: {e}; using system DNS");
-                        this.inner.gai.resolve(&host).await
+                let state = {
+                    let mut inflight = this
+                        .inner
+                        .inflight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(tx) = inflight.get(&host) {
+                        Err(tx.subscribe())
                     } else {
-                        Err(e)
+                        let (tx, _rx) = watch::channel(());
+                        let tx = Arc::new(tx);
+                        inflight.insert(host.clone(), tx.clone());
+                        Ok(InflightGuard {
+                            inner: this.inner.clone(),
+                            host: host.clone(),
+                            tx,
+                        })
+                    }
+                };
+                match state {
+                    Ok(_guard) => {
+                        return match this.resolve_doh(&host).await {
+                            Ok((addrs, ttl)) => {
+                                this.cache_put(&host, addrs.clone(), false, ttl);
+                                Ok(ips_to_addrs(addrs))
+                            }
+                            Err(e) => {
+                                let nxdomain = matches!(e, Error::NoRecords);
+                                this.cache_put(&host, Vec::new(), nxdomain, NEGATIVE_TTL);
+                                if this.inner.fallback && !nxdomain {
+                                    tracing::warn!(
+                                        "DoH resolve failed for {host}: {e}; using system DNS"
+                                    );
+                                    this.inner.gai.resolve(&host).await
+                                } else {
+                                    Err(e)
+                                }
+                            }
+                        };
+                    }
+                    Err(mut rx) => {
+                        let _ = rx.changed().await;
                     }
                 }
             }

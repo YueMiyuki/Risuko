@@ -283,7 +283,7 @@ import type {
 	SpeedPoint,
 } from "@shared/types/stats";
 import { bytesToSize } from "@shared/utils";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import api from "@/api";
 import { getLocaleManager } from "@/components/Locale";
 import DateTimePicker from "@/components/ui/date-time-picker/DateTimePicker.vue";
@@ -356,7 +356,7 @@ const startAt = ref(nowSeconds() - presets[2].seconds);
 const endAt = ref(nowSeconds());
 const loading = ref(false);
 const error = ref("");
-const stats = ref<{
+const stats = shallowRef<{
 	monthly: MonthlyProtocolTotal[];
 	speed: SpeedPoint[];
 	protocolTotals: ProtocolTotal[];
@@ -715,9 +715,25 @@ const speedTooltipStyle = computed(() => {
 	};
 });
 
+let hoverRafId: number | null = null;
+let pendingHoverMove: {
+	target: HTMLElement;
+	clientX: number;
+	clientY: number;
+} | null = null;
+
 function clearSpeedHover() {
+	pendingHoverMove = null;
+	if (hoverRafId !== null) {
+		cancelAnimationFrame(hoverRafId);
+		hoverRafId = null;
+	}
 	speedHover.value = null;
 }
+
+onBeforeUnmount(() => {
+	clearSpeedHover();
+});
 
 function nearestBucketIndex(time: number) {
 	const buckets = speedBuckets.value;
@@ -737,24 +753,24 @@ function nearestBucketIndex(time: number) {
 	return low;
 }
 
-function onSpeedChartMove(event: MouseEvent) {
+function applySpeedChartMove(
+	target: HTMLElement,
+	clientX: number,
+	clientY: number,
+) {
 	const buckets = speedBuckets.value;
 	const lines = speedLines.value;
 	if (!buckets.length || !lines.length) {
-		clearSpeedHover();
-		return;
-	}
-	const target = event.currentTarget as HTMLElement | null;
-	if (!target) {
+		speedHover.value = null;
 		return;
 	}
 	const rect = target.getBoundingClientRect();
 	if (rect.width <= 0) {
-		clearSpeedHover();
+		speedHover.value = null;
 		return;
 	}
 	const plotWidth = CHART_WIDTH - CHART_PAD_X - CHART_PAD_RIGHT;
-	const relX = ((event.clientX - rect.left) / rect.width) * CHART_WIDTH;
+	const relX = ((clientX - rect.left) / rect.width) * CHART_WIDTH;
 	const clamped = Math.min(
 		CHART_WIDTH - CHART_PAD_RIGHT,
 		Math.max(CHART_PAD_X, relX),
@@ -780,9 +796,31 @@ function onSpeedChartMove(event: MouseEvent) {
 		x: speedX(buckets[index].time),
 		label: formatTimeTick(buckets[index].time),
 		points: hoverPoints,
+		clientX,
+		clientY,
+	};
+}
+
+function onSpeedChartMove(event: MouseEvent) {
+	const target = event.currentTarget as HTMLElement | null;
+	if (!target) {
+		return;
+	}
+	pendingHoverMove = {
+		target,
 		clientX: event.clientX,
 		clientY: event.clientY,
 	};
+	if (hoverRafId === null) {
+		hoverRafId = requestAnimationFrame(() => {
+			hoverRafId = null;
+			const pending = pendingHoverMove;
+			pendingHoverMove = null;
+			if (pending) {
+				applySpeedChartMove(pending.target, pending.clientX, pending.clientY);
+			}
+		});
+	}
 }
 
 async function loadStats() {

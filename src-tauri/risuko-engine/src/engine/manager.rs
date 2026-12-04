@@ -1282,19 +1282,26 @@ fn apply_select_file(files: &mut [DownloadFile], options: &Map<String, Value>) {
 
 struct RevLock {
     inner: RwLock<Vec<DownloadTask>>,
+    gid_index: parking_lot::RwLock<(u64, HashMap<String, usize>)>,
     rev: AtomicU64,
 }
 
 impl RevLock {
     fn new(tasks: Vec<DownloadTask>) -> Self {
+        let index: HashMap<String, usize> = tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.gid.clone(), i))
+            .collect();
         Self {
             inner: RwLock::new(tasks),
+            gid_index: parking_lot::RwLock::new((0, index)),
             rev: AtomicU64::new(0),
         }
     }
 
     fn rev(&self) -> u64 {
-        self.rev.load(Ordering::Relaxed)
+        self.rev.load(Ordering::Acquire)
     }
 
     async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, Vec<DownloadTask>> {
@@ -1306,6 +1313,38 @@ impl RevLock {
             guard: self.inner.write().await,
             rev: &self.rev,
         }
+    }
+
+    fn find_index(&self, tasks: &[DownloadTask], gid: &str) -> Option<usize> {
+        let cur_rev = self.rev.load(Ordering::Acquire);
+        {
+            let guard = self.gid_index.read();
+            if let Some(&idx) = guard.1.get(gid) {
+                if tasks.get(idx).is_some_and(|t| t.gid == gid) {
+                    return Some(idx);
+                }
+            } else if guard.0 == cur_rev {
+                return None;
+            }
+        }
+        let mut guard = self.gid_index.write();
+        if guard.0 != cur_rev || guard.1.len() != tasks.len() {
+            guard.1.clear();
+            guard.1.reserve(tasks.len());
+            for (i, t) in tasks.iter().enumerate() {
+                guard.1.insert(t.gid.clone(), i);
+            }
+            guard.0 = cur_rev;
+        }
+        guard
+            .1
+            .get(gid)
+            .copied()
+            .filter(|&idx| tasks.get(idx).is_some_and(|t| t.gid == gid))
+    }
+
+    fn find_task<'a>(&self, tasks: &'a [DownloadTask], gid: &str) -> Option<&'a DownloadTask> {
+        self.find_index(tasks, gid).map(|idx| &tasks[idx])
     }
 }
 
@@ -1340,7 +1379,7 @@ impl Drop for UpdatingGuard {
 
 impl Drop for RevWriteGuard<'_> {
     fn drop(&mut self) {
-        self.rev.fetch_add(1, Ordering::Relaxed);
+        self.rev.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -5099,6 +5138,17 @@ impl TaskManager {
     async fn check_scheduled_tasks(&self) {
         const GRACE_SECS: u64 = 300;
         let now = crate::engine::util::now_secs();
+        {
+            let tasks = self.tasks.read().await;
+            let any_due = tasks.iter().any(|task| {
+                task.status == TaskStatus::Scheduled
+                    && !task.schedule_missed
+                    && task.start_at.is_some_and(|ts| now >= ts)
+            });
+            if !any_due {
+                return;
+            }
+        }
         let mut tasks = self.tasks.write().await;
         for task in tasks.iter_mut() {
             if task.status != TaskStatus::Scheduled || task.schedule_missed {
@@ -5361,32 +5411,41 @@ impl TaskManager {
     }
 
     pub async fn tell_status(&self, gid: &str, keys: &[String]) -> Result<Value, String> {
+        let mask = super::task::RpcKeyMask::from_keys(keys);
         let tasks = self.tasks.read().await;
-        tasks
-            .iter()
-            .find(|t| t.gid == gid)
-            .map(|t| t.to_rpc_status(keys))
+        self.tasks
+            .find_task(&tasks, gid)
+            .map(|t| t.to_rpc_status_masked(mask))
             .ok_or_else(|| format!("GID {} not found", gid))
     }
 
     pub async fn tell_statuses(&self, gids: &[String], keys: &[String]) -> Value {
-        let wanted: HashSet<&str> = gids.iter().map(String::as_str).collect();
+        if gids.is_empty() {
+            return Value::Array(Vec::new());
+        }
+        let mask = super::task::RpcKeyMask::from_keys(keys);
         let tasks = self.tasks.read().await;
+        let mut indices: Vec<usize> = gids
+            .iter()
+            .filter_map(|gid| self.tasks.find_index(&tasks, gid))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
         Value::Array(
-            tasks
-                .iter()
-                .filter(|t| wanted.contains(t.gid.as_str()))
-                .map(|t| t.to_rpc_status(keys))
+            indices
+                .into_iter()
+                .map(|idx| tasks[idx].to_rpc_status_masked(mask))
                 .collect(),
         )
     }
 
     pub async fn tell_active(&self, keys: &[String]) -> Value {
+        let mask = super::task::RpcKeyMask::from_keys(keys);
         let tasks = self.tasks.read().await;
         let active: Vec<Value> = tasks
             .iter()
             .filter(|t| t.status == TaskStatus::Active)
-            .map(|t| t.to_rpc_status(keys))
+            .map(|t| t.to_rpc_status_masked(mask))
             .collect();
         Value::Array(active)
     }
@@ -5424,6 +5483,7 @@ impl TaskManager {
         num: usize,
         keys: &[String],
     ) -> Vec<Value> {
+        let mask = super::task::RpcKeyMask::from_keys(keys);
         let len = items.len();
         let (start, end) = if offset >= 0 {
             let end = len.saturating_sub(offset as usize);
@@ -5437,7 +5497,7 @@ impl TaskManager {
         };
         items[start..end]
             .iter()
-            .map(|t| t.to_rpc_status(keys))
+            .map(|t| t.to_rpc_status_masked(mask))
             .collect()
     }
 
@@ -6713,9 +6773,8 @@ impl TaskManager {
 
     pub async fn get_option(&self, gid: &str) -> Result<Value, String> {
         let tasks = self.tasks.read().await;
-        tasks
-            .iter()
-            .find(|t| t.gid == gid)
+        self.tasks
+            .find_task(&tasks, gid)
             .map(|t| Value::Object(t.options.clone()))
             .ok_or_else(|| format!("GID {} not found", gid))
     }
@@ -6726,7 +6785,7 @@ impl TaskManager {
 
     pub async fn get_peers(&self, gid: &str) -> Value {
         let tasks = self.tasks.read().await;
-        if let Some(task) = tasks.iter().find(|t| t.gid == gid) {
+        if let Some(task) = self.tasks.find_task(&tasks, gid) {
             let peers: Vec<Value> = task
                 .peers
                 .iter()
@@ -6765,9 +6824,9 @@ impl TaskManager {
 
     pub async fn get_uris(&self, gid: &str) -> Result<Value, String> {
         let tasks = self.tasks.read().await;
-        let task = tasks
-            .iter()
-            .find(|t| t.gid == gid)
+        let task = self
+            .tasks
+            .find_task(&tasks, gid)
             .ok_or_else(|| format!("GID {} not found", gid))?;
         let uris: Vec<Value> = match task.files.first().filter(|f| !f.uris.is_empty()) {
             Some(file) => file
@@ -6797,9 +6856,9 @@ impl TaskManager {
 
     pub async fn get_files(&self, gid: &str) -> Result<Value, String> {
         let tasks = self.tasks.read().await;
-        let task = tasks
-            .iter()
-            .find(|t| t.gid == gid)
+        let task = self
+            .tasks
+            .find_task(&tasks, gid)
             .ok_or_else(|| format!("GID {} not found", gid))?;
         let files: Vec<Value> = task
             .files
@@ -6820,11 +6879,8 @@ impl TaskManager {
         gid: &str,
     ) -> Option<(Vec<UploadFileSnapshot>, String, Option<String>)> {
         let tasks = self.tasks.read().await;
-        let task = tasks.iter().find(|t| t.gid == gid)?;
-        let kind = serde_json::to_value(task.kind)
-            .ok()
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_default();
+        let task = self.tasks.find_task(&tasks, gid)?;
+        let kind = task.kind.as_str().to_string();
         let override_sink_id = task
             .options
             .get("upload-sink-id")
@@ -7341,7 +7397,7 @@ impl TaskManager {
     pub async fn resolve_gid(&self, prefix: &str) -> Result<String, String> {
         let tasks = self.tasks.read().await;
 
-        if tasks.iter().any(|t| t.gid == prefix) {
+        if self.tasks.find_index(&tasks, prefix).is_some() {
             return Ok(prefix.to_string());
         }
 

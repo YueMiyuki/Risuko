@@ -393,9 +393,16 @@ async fn attempt_segment_download(
     }
     let capacity = expected.min(64 << 20) as usize;
     let mut stream = resp.bytes_stream();
-    let mut file = tokio::fs::File::create(output_path)
-        .await
-        .map_err(|e| format!("Failed to create segment file: {e}"))?;
+    let mut file = if encryption.is_none() {
+        Some(tokio::io::BufWriter::with_capacity(
+            256 * 1024,
+            tokio::fs::File::create(output_path)
+                .await
+                .map_err(|e| format!("Failed to create segment file: {e}"))?,
+        ))
+    } else {
+        None
+    };
     let mut ciphertext: Vec<u8> = if encryption.is_some() {
         Vec::with_capacity(capacity)
     } else {
@@ -427,8 +434,9 @@ async fn attempt_segment_download(
                 return Err(encrypted_segment_too_large());
             }
             ciphertext.extend_from_slice(chunk);
-        } else {
-            file.write_all(chunk)
+        } else if let Some(ref mut writer) = file {
+            writer
+                .write_all(chunk)
                 .await
                 .map_err(|e| format!("Failed to write segment: {e}"))?;
             bytes_written += len as u64;
@@ -460,16 +468,21 @@ async fn attempt_segment_download(
             }
             None => iv_from_sequence(sequence_number),
         };
-        let plaintext = decrypt_segment(ciphertext, &key, &iv)?;
-        bytes_written = plaintext.len() as u64;
-        file.write_all(&plaintext)
-            .await
-            .map_err(|e| format!("Failed to write segment: {e}"))?;
-    }
-
-    file.flush()
+        let out_path = output_path.to_path_buf();
+        bytes_written = tokio::task::spawn_blocking(move || -> Result<u64, String> {
+            let plaintext = decrypt_segment(ciphertext, &key, &iv)?;
+            std::fs::write(&out_path, &plaintext)
+                .map_err(|e| format!("Failed to write segment: {e}"))?;
+            Ok(plaintext.len() as u64)
+        })
         .await
-        .map_err(|e| format!("Failed to flush segment: {e}"))?;
+        .map_err(|e| format!("Segment decrypt task failed: {e}"))??;
+    } else if let Some(mut writer) = file {
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("Failed to flush segment: {e}"))?;
+    }
 
     Ok(bytes_written)
 }

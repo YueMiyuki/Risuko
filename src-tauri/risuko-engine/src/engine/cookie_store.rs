@@ -1,4 +1,4 @@
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -38,6 +38,7 @@ struct StoreFile {
 pub struct CookieStore {
     path: PathBuf,
     state: RwLock<StoreFile>,
+    persist_lock: Mutex<()>,
 }
 
 impl CookieStore {
@@ -61,6 +62,7 @@ impl CookieStore {
                         return Self {
                             path: backup,
                             state: RwLock::new(StoreFile::default()),
+                            persist_lock: Mutex::new(()),
                         };
                     }
                     tracing::info!("cookie store backup created at {}", backup.display());
@@ -71,6 +73,7 @@ impl CookieStore {
         Self {
             path,
             state: RwLock::new(state),
+            persist_lock: Mutex::new(()),
         }
     }
 
@@ -101,45 +104,58 @@ impl CookieStore {
 
         let key = entry.host.to_ascii_lowercase();
         entry.host = key.clone();
-        let mut s = self.state.write();
-        s.entries.insert(key, entry);
+        let json = {
+            let mut s = self.state.write();
+            s.entries.insert(key, entry);
 
-        if s.entries.len() > MAX_ENTRIES {
-            let mut by_age: Vec<(String, u64)> = s
-                .entries
-                .iter()
-                .map(|(k, v)| (k.clone(), v.last_validated_at))
-                .collect();
-            by_age.sort_by_key(|(_, t)| *t);
-            let to_drop = s.entries.len() - MAX_ENTRIES;
-            for (host, _) in by_age.into_iter().take(to_drop) {
-                s.entries.remove(&host);
+            if s.entries.len() > MAX_ENTRIES {
+                let mut by_age: Vec<(String, u64)> = s
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.last_validated_at))
+                    .collect();
+                by_age.sort_by_key(|(_, t)| *t);
+                let to_drop = s.entries.len() - MAX_ENTRIES;
+                for (host, _) in by_age.into_iter().take(to_drop) {
+                    s.entries.remove(&host);
+                }
             }
-        }
-        write_to_disk(&self.path, &s)
+            serialize_store(&s)?
+        };
+        self.write_serialized(&json)
     }
 
     pub fn touch(&self, host: &str) {
         let host = host.to_ascii_lowercase();
-        let mut s = self.state.write();
-        if let Some(entry) = s.entries.get_mut(&host) {
+        let json = {
+            let mut s = self.state.write();
+            let Some(entry) = s.entries.get_mut(&host) else {
+                return;
+            };
             let now = now_secs();
             if now.saturating_sub(entry.last_validated_at) < TOUCH_MIN_INTERVAL_SECS {
                 return;
             }
             entry.last_validated_at = now;
-            let _ = write_to_disk(&self.path, &s);
+            serialize_store(&s).ok()
+        };
+        if let Some(json) = json {
+            let _ = self.write_serialized(&json);
         }
     }
 
     pub fn remove(&self, host: &str) -> Result<bool, String> {
         let host = host.to_ascii_lowercase();
-        let mut s = self.state.write();
-        let removed = s.entries.remove(&host).is_some();
-        if removed {
-            write_to_disk(&self.path, &s)?;
-        }
-        Ok(removed)
+        let json = {
+            let mut s = self.state.write();
+            let removed = s.entries.remove(&host).is_some();
+            if !removed {
+                return Ok(false);
+            }
+            serialize_store(&s)?
+        };
+        self.write_serialized(&json)?;
+        Ok(true)
     }
 
     pub fn list(&self) -> Vec<CookieEntry> {
@@ -150,9 +166,18 @@ impl CookieStore {
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        let mut s = self.state.write();
-        s.entries.clear();
-        write_to_disk(&self.path, &s)
+        let json = {
+            let mut s = self.state.write();
+            s.entries.clear();
+            serialize_store(&s)?
+        };
+        self.write_serialized(&json)
+    }
+
+    fn write_serialized(&self, json: &str) -> Result<(), String> {
+        let _guard = self.persist_lock.lock();
+        crate::traits::write_file_atomically(&self.path, json.as_bytes())
+            .map_err(|e| format!("write cookie store failed: {e}"))
     }
 }
 
@@ -172,12 +197,15 @@ pub(crate) fn host_of(target_url: &str) -> Option<String> {
 }
 
 pub(crate) fn host_matches(request_host: &str, entry_host: &str) -> bool {
-    let r = request_host.to_ascii_lowercase();
-    let e = entry_host.to_ascii_lowercase();
-    if r == e {
-        return true;
+    if request_host.len() == entry_host.len() {
+        return request_host.eq_ignore_ascii_case(entry_host);
     }
-    r.ends_with(&format!(".{e}"))
+    if request_host.len() > entry_host.len() {
+        let split = request_host.len() - entry_host.len();
+        return request_host.as_bytes()[split - 1] == b'.'
+            && request_host[split..].eq_ignore_ascii_case(entry_host);
+    }
+    false
 }
 
 fn load_from_disk(path: &Path) -> Result<StoreFile, String> {
@@ -189,11 +217,8 @@ fn load_from_disk(path: &Path) -> Result<StoreFile, String> {
     serde_json::from_str(&data).map_err(|e| format!("parse cookie store failed: {e}"))
 }
 
-fn write_to_disk(path: &Path, state: &StoreFile) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("serialize cookie store failed: {e}"))?;
-    crate::traits::write_file_atomically(path, json.as_bytes())
-        .map_err(|e| format!("write cookie store failed: {e}"))
+fn serialize_store(state: &StoreFile) -> Result<String, String> {
+    serde_json::to_string_pretty(state).map_err(|e| format!("serialize cookie store failed: {e}"))
 }
 
 pub fn eligible_cookies(cookies: &[StoredCookie]) -> Vec<&StoredCookie> {

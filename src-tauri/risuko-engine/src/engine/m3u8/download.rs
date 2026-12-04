@@ -242,6 +242,8 @@ pub(super) struct RequestHeaders {
     base: risuko_http::header::HeaderMap,
     primary: String,
     options: Map<String, Value>,
+    cache:
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, risuko_http::header::HeaderMap>>>,
 }
 
 impl RequestHeaders {
@@ -250,11 +252,34 @@ impl RequestHeaders {
             base: http::build_headers(options),
             primary: primary.to_string(),
             options: options.clone(),
+            cache: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
     pub(super) fn for_url(&self, url: &str) -> risuko_http::header::HeaderMap {
-        http::headers_for_uri(&self.base, url, &self.primary, &self.options)
+        let key = header_cache_key(url);
+        if let Some(cached) = self.cache.lock().get(&key) {
+            return cached.clone();
+        }
+        let computed = http::headers_for_uri(&self.base, url, &self.primary, &self.options);
+        let mut cache = self.cache.lock();
+        if cache.len() < 64 {
+            cache.insert(key, computed.clone());
+        }
+        computed
+    }
+}
+
+fn header_cache_key(url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(url) {
+        let scheme = parsed.scheme();
+        let user = parsed.username();
+        let pass = parsed.password().unwrap_or_default();
+        let host = parsed.host_str().unwrap_or_default();
+        let port = parsed.port_or_known_default().unwrap_or(0);
+        format!("{scheme}://{user}:{pass}@{host}:{port}")
+    } else {
+        url.to_string()
     }
 }
 
@@ -474,19 +499,40 @@ async fn concatenate_segments(segment_paths: &[PathBuf], output_path: &Path) -> 
     let segment_paths = segment_paths.to_vec();
     let output_path = output_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let output = std::fs::OpenOptions::new()
+        use std::io::{Read, Write};
+        let mut output = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
             .open(&output_path)
             .map_err(|e| format!("Failed to create output file: {e}"))?;
-        let mut output = std::io::BufWriter::with_capacity(1 << 20, output);
+        #[cfg(not(target_os = "linux"))]
+        let mut buf = vec![0u8; 2 * 1024 * 1024];
         for path in &segment_paths {
             let mut seg_file = std::fs::File::open(path)
                 .map_err(|e| format!("Failed to open segment {}: {e}", path.display()))?;
-            std::io::copy(&mut seg_file, &mut output)
-                .map_err(|e| format!("Failed to write to output: {e}"))?;
+            #[cfg(target_os = "linux")]
+            {
+                std::io::copy(&mut seg_file, &mut output)
+                    .map_err(|e| format!("Failed to write to output: {e}"))?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                loop {
+                    let n = seg_file
+                        .read(&mut buf)
+                        .map_err(|e| format!("Failed to read segment {}: {e}", path.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    output
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("Failed to write to output: {e}"))?;
+                }
+            }
         }
-        std::io::Write::flush(&mut output).map_err(|e| format!("Failed to flush output: {e}"))
+        output
+            .flush()
+            .map_err(|e| format!("Failed to flush output: {e}"))
     })
     .await
     .map_err(|e| format!("Segment merge task failed: {e}"))?

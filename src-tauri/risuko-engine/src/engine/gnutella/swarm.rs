@@ -624,7 +624,7 @@ async fn round_trip(
 async fn copy(
     shared: &Shared,
     conn: &mut Conn,
-    file: &mut tokio::fs::File,
+    file: &mut tokio::io::BufWriter<tokio::fs::File>,
     len: u64,
     held: &mut Held,
 ) -> Result<(), Exit> {
@@ -725,7 +725,7 @@ async fn learn_tree(
 
 async fn settle(
     shared: &Shared,
-    file: &mut tokio::fs::File,
+    file: &mut tokio::io::BufWriter<tokio::fs::File>,
     held: &Held,
     sender: u32,
 ) -> Result<(), Exit> {
@@ -748,7 +748,7 @@ async fn settle(
     Ok(())
 }
 
-async fn seek(file: &mut tokio::fs::File, offset: u64) -> Result<(), Exit> {
+async fn seek(file: &mut tokio::io::BufWriter<tokio::fs::File>, offset: u64) -> Result<(), Exit> {
     file.seek(std::io::SeekFrom::Start(offset))
         .await
         .map(|_| ())
@@ -759,7 +759,7 @@ async fn transfer(
     shared: &Shared,
     addr: &SourceAddr,
     conn: &mut Option<Conn>,
-    file: &mut tokio::fs::File,
+    file: &mut tokio::io::BufWriter<tokio::fs::File>,
     held: &mut Held,
     view: &mut View,
 ) -> Result<(), Exit> {
@@ -852,7 +852,7 @@ async fn transfer(
 async fn stream_whole(
     shared: &Shared,
     link: &mut Conn,
-    file: &mut tokio::fs::File,
+    file: &mut tokio::io::BufWriter<tokio::fs::File>,
     held: &mut Held,
     close_delimited: bool,
     sender: u32,
@@ -922,7 +922,7 @@ async fn work(shared: &Shared, addr: &SourceAddr, view: &mut View) -> Exit {
         .open(&shared.part_path)
         .await;
     let mut file = match opened {
-        Ok(file) => file,
+        Ok(file) => tokio::io::BufWriter::with_capacity(256 * 1024, file),
         Err(error) => return Exit::Fatal(error.to_string()),
     };
     let mut conn: Option<Conn> = None;

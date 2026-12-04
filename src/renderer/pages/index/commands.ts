@@ -6,8 +6,9 @@ import { commands } from "@/components/CommandManager/instance";
 import { getLocaleManager } from "@/components/Locale";
 import { confirm } from "@/components/ui/confirm-dialog";
 import router from "@/router";
-import { useAppStore, useTaskStore } from "@/store";
+import { useAppStore } from "@/store/app";
 import { batchItemForFilePath } from "@/store/batchQueue";
+import { useTaskStore } from "@/store/task";
 import { decodeThunderLink } from "@/utils/thunder";
 import { checkForUpdates } from "@/utils/updater";
 

@@ -8,7 +8,7 @@ const dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(dirname, "src/renderer/pages/index");
 const outDir = path.resolve(dirname, "dist/outputs");
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
 	root: rootDir,
 	base: "",
 	plugins: [vue(), tailwindcss()],
@@ -41,10 +41,10 @@ export default defineConfig({
 	},
 	define: {
 		"process.env.NODE_ENV": JSON.stringify(
-			process.env.NODE_ENV || "development",
+			process.env.NODE_ENV || mode || "development",
 		),
 		__VUE_OPTIONS_API__: true,
 		__VUE_PROD_DEVTOOLS__: false,
 		__VUE_PROD_HYDRATION_MISMATCH_DETAILS__: false,
 	},
-});
+}));

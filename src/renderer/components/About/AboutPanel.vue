@@ -211,13 +211,17 @@ export default {
 		},
 	},
 	watch: {
-		visible(val) {
-			if (val) {
-				this.handleOpen();
-			} else {
-				this.clearCopiedTimer();
-				this.copied = false;
-			}
+		visible: {
+			immediate: true,
+			flush: "post",
+			handler(val) {
+				if (val) {
+					this.handleOpen();
+				} else {
+					this.clearCopiedTimer();
+					this.copied = false;
+				}
+			},
 		},
 	},
 	methods: {

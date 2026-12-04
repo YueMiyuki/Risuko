@@ -62,6 +62,9 @@ export default {
 		let start = { x: 0, y: 0 };
 		let end = { x: 0, y: 0 };
 		let dragging = false;
+		let cachedTargets: Array<{ key: string; rect: DOMRect }> = [];
+		let dragRafId: number | null = null;
+		let pendingPoint: { clientX: number; clientY: number } | null = null;
 
 		function touchStart(e) {
 			e.preventDefault();
@@ -73,11 +76,29 @@ export default {
 			drag(e.touches[0]);
 		}
 
+		function captureTargets() {
+			const list: Array<{ key: string; rect: DOMRect }> = [];
+			const children = container.children;
+			const attr = self.attribute;
+			for (let i = 0; i < children.length; i++) {
+				const child = children[i];
+				if (child === box) {
+					continue;
+				}
+				const key = child.getAttribute(attr);
+				if (key !== null) {
+					list.push({ key, rect: child.getBoundingClientRect() });
+				}
+			}
+			cachedTargets = list;
+		}
+
 		function startDrag(e) {
 			containerRect = container.getBoundingClientRect();
 			start = getCoords(e, containerRect);
 			end = start;
 			dragging = false;
+			captureTargets();
 			document.addEventListener("mousemove", drag);
 			if (!is.android()) {
 				document.addEventListener("touchmove", touchMove);
@@ -91,8 +112,8 @@ export default {
 			container.prepend(box);
 		}
 
-		function drag(e) {
-			end = getCoords(e, containerRect);
+		function applyDrag(point: { clientX: number; clientY: number }) {
+			end = getCoords(point, containerRect);
 			const dimensions = getDimensions(start, end);
 
 			if (!dragging) {
@@ -104,19 +125,45 @@ export default {
 				return;
 			}
 
-			if (end.x < start.x) {
-				box.style.left = `${end.x}px`;
-			}
-			if (end.y < start.y) {
-				box.style.top = `${end.y}px`;
-			}
+			const left = Math.min(end.x, start.x);
+			const top = Math.min(end.y, start.y);
+			box.style.left = `${left}px`;
+			box.style.top = `${top}px`;
 			box.style.width = `${dimensions.width}px`;
 			box.style.height = `${dimensions.height}px`;
 
-			self.intersection(box);
+			self.intersectionFromCache(
+				{
+					left: containerRect.left + left,
+					top: containerRect.top + top,
+					width: dimensions.width,
+					height: dimensions.height,
+				},
+				cachedTargets,
+			);
+		}
+
+		function drag(e) {
+			pendingPoint = { clientX: e.clientX, clientY: e.clientY };
+			if (dragRafId === null) {
+				dragRafId = requestAnimationFrame(() => {
+					dragRafId = null;
+					const point = pendingPoint;
+					pendingPoint = null;
+					if (point) {
+						applyDrag(point);
+					}
+				});
+			}
 		}
 
 		function endDrag() {
+			if (dragRafId !== null) {
+				cancelAnimationFrame(dragRafId);
+				dragRafId = null;
+			}
+			pendingPoint = null;
+			cachedTargets = [];
 			start = { x: 0, y: 0 };
 			end = { x: 0, y: 0 };
 			dragging = false;
@@ -170,21 +217,16 @@ export default {
 
 			return box;
 		},
-		intersection(box) {
-			const containerEl = this.$refs.container;
-			const rect = box.getBoundingClientRect();
+		intersectionFromCache(
+			rect: { left: number; top: number; width: number; height: number },
+			targets: Array<{ key: string; rect: DOMRect }>,
+		) {
 			const intersected = [];
-			const children = containerEl.children;
 
-			for (let i = 0; i < children.length; i++) {
-				const child = children[i];
-				if (child === box) {
-					continue;
-				}
-				if (collisionCheck(rect, child.getBoundingClientRect())) {
-					if (child.hasAttribute(this.attribute)) {
-						intersected.push(child.getAttribute(this.attribute));
-					}
+			for (let i = 0; i < targets.length; i++) {
+				const target = targets[i];
+				if (collisionCheck(rect, target.rect)) {
+					intersected.push(target.key);
 				}
 			}
 

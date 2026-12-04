@@ -591,9 +591,14 @@ impl FilesystemStorage {
 
     fn queue_evicted_targets(&self, targets: &[(usize, Arc<std::fs::File>)]) {
         for (idx, handle) in targets {
-            let (cache, path) = match self.shadow_path(*idx).filter(|_| self.is_shadowed(*idx)) {
-                Some(path) => (&self.shadow_handles, path),
-                None => (&self.handles, self.layout.files()[*idx].path.clone()),
+            let shadow = self
+                .is_shadowed(*idx)
+                .then(|| self.shadow_path(*idx))
+                .flatten();
+            let cache = if shadow.is_some() {
+                &self.shadow_handles
+            } else {
+                &self.handles
             };
             let cached = cache
                 .lock()
@@ -601,6 +606,7 @@ impl FilesystemStorage {
                 .and_then(Option::as_ref)
                 .is_some_and(|slot| Arc::ptr_eq(&slot.file, handle));
             if !cached {
+                let path = shadow.unwrap_or_else(|| self.layout.files()[*idx].path.clone());
                 self.unsynced.lock().insert(path);
             }
         }
@@ -725,20 +731,35 @@ impl FilesystemStorage {
         &self,
         selected: Option<&std::collections::HashSet<usize>>,
     ) -> Result<(), StorageError> {
-        for (_, f) in self
+        let items: Vec<_> = self
             .layout
             .files()
             .iter()
             .enumerate()
             .filter(|(idx, f)| !f.padding && selected.is_none_or(|set| set.contains(idx)))
-        {
-            let path = f.path.clone();
-            let target_len = f.length;
-            #[cfg(unix)]
-            let executable = f.executable;
-            task::spawn_blocking(move || -> io::Result<()> {
+            .map(|(_, f)| {
+                #[cfg(unix)]
+                {
+                    (f.path.clone(), f.length, f.executable)
+                }
+                #[cfg(not(unix))]
+                {
+                    (f.path.clone(), f.length, false)
+                }
+            })
+            .collect();
+        if items.is_empty() {
+            return Ok(());
+        }
+        task::spawn_blocking(move || -> io::Result<()> {
+            let mut created_dirs: std::collections::HashSet<std::path::PathBuf> =
+                std::collections::HashSet::new();
+            for (path, target_len, _executable) in items {
                 if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    if !created_dirs.contains(parent) {
+                        std::fs::create_dir_all(parent)?;
+                        created_dirs.insert(parent.to_path_buf());
+                    }
                 }
                 let file = std::fs::OpenOptions::new()
                     .create(true)
@@ -752,16 +773,16 @@ impl FilesystemStorage {
                     file.set_len(target_len)?;
                 }
                 #[cfg(unix)]
-                if executable && target_len == 0 {
+                if _executable && target_len == 0 {
                     if let Err(e) = set_executable(&path) {
                         tracing::debug!("could not mark {} executable: {e}", path.display());
                     }
                 }
-                Ok(())
-            })
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))??;
-        }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))??;
         Ok(())
     }
 
@@ -775,6 +796,56 @@ impl FilesystemStorage {
         let data = self.read_owned(offset, buf.len()).await?;
         buf.copy_from_slice(&data);
         Ok(())
+    }
+
+    pub async fn read_and_verify<F>(
+        &self,
+        offset: u64,
+        len: usize,
+        mut buf: Vec<u8>,
+        verify: F,
+    ) -> Result<(bool, Vec<u8>), StorageError>
+    where
+        F: FnOnce(&[u8]) -> bool + Send + 'static,
+    {
+        let total = self.layout.total_length();
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(StorageError::OutOfRange { offset, total })?;
+        if end > total {
+            return Err(StorageError::OutOfRange { offset, total });
+        }
+        let spans: Vec<_> = self.layout.spans_for(offset, len as u64).collect();
+        let _shared = self.io_gate.read().await;
+        let mut jobs = Vec::with_capacity(spans.len());
+        let mut pads = Vec::new();
+        let mut cursor = 0usize;
+        for span in spans {
+            let n = span.len as usize;
+            if self.is_padding(span.file_index) {
+                pads.push((cursor, n));
+            } else {
+                let handle = self.span_handle(span.file_index, false).await?;
+                jobs.push((handle, span.file_offset, cursor, n));
+            }
+            cursor += n;
+        }
+        let out = task::spawn_blocking(move || -> io::Result<(bool, Vec<u8>)> {
+            if buf.len() < len {
+                buf.resize(len, 0);
+            }
+            for (c, n) in pads {
+                buf[c..c + n].fill(0);
+            }
+            for (handle, file_offset, cursor, n) in jobs {
+                pread_exact(&handle, file_offset, &mut buf[cursor..cursor + n])?;
+            }
+            let ok = verify(&buf[..len]);
+            Ok((ok, buf))
+        })
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))??;
+        Ok(out)
     }
 
     pub async fn read_owned(&self, offset: u64, len: usize) -> Result<Vec<u8>, StorageError> {

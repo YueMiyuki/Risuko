@@ -11,6 +11,7 @@ import {
 import logger from "@shared/utils/logger";
 import { UiPauseTracker } from "@shared/utils/pauseTracker";
 import { defineStore } from "pinia";
+import { markRaw } from "vue";
 import api from "@/api";
 import { useAppStore } from "@/store/app";
 import {
@@ -235,8 +236,17 @@ const filterListRows = (type: string, rows: DownloadTask[]): DownloadTask[] => {
 	return rows;
 };
 
+const taskSortNameCache = new WeakMap<object, string>();
+const nameCollator = new Intl.Collator();
+
 const getTaskSortName = (task: DownloadTask | DisplayTask): string => {
-	return getTaskName(task, { defaultName: "", maxLen: -1 }).toLowerCase();
+	const cached = taskSortNameCache.get(task);
+	if (cached !== undefined) {
+		return cached;
+	}
+	const name = getTaskName(task, { defaultName: "", maxLen: -1 }).toLowerCase();
+	taskSortNameCache.set(task, name);
+	return name;
 };
 
 const getTaskSortSize = (task: DownloadTask | DisplayTask): number => {
@@ -245,6 +255,28 @@ const getTaskSortSize = (task: DownloadTask | DisplayTask): number => {
 
 const getTaskSortTime = (task: DownloadTask | DisplayTask): number => {
 	return Number(task.createdAt) || 0;
+};
+
+const sameOrder = (
+	a: readonly string[],
+	b: readonly DownloadTask[],
+): boolean => {
+	if (a.length !== b.length) {
+		return false;
+	}
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i].gid) {
+			return false;
+		}
+	}
+	return true;
+};
+
+const markRawRows = (rows: DownloadTask[]): DownloadTask[] => {
+	for (let i = 0; i < rows.length; i++) {
+		markRaw(rows[i]);
+	}
+	return rows;
 };
 
 export const useTaskStore = defineStore("task", {
@@ -336,27 +368,26 @@ export const useTaskStore = defineStore("task", {
 		},
 		sortedTaskList(state) {
 			const list = this.filteredTaskList;
-			if (state.sortBy === "default") {
+			if (state.sortBy === "default" || list.length < 2) {
 				return list;
 			}
-			const sorted = [...list];
 			const order = state.sortOrder === "desc" ? -1 : 1;
-			sorted.sort((a: DisplayTask, b: DisplayTask) => {
-				let cmp = 0;
-				switch (state.sortBy) {
-					case "name":
-						cmp = getTaskSortName(a).localeCompare(getTaskSortName(b));
-						break;
-					case "size":
-						cmp = getTaskSortSize(a) - getTaskSortSize(b);
-						break;
-					case "time":
-						cmp = getTaskSortTime(a) - getTaskSortTime(b);
-						break;
-				}
-				return cmp * order;
-			});
-			return sorted;
+			if (state.sortBy === "name") {
+				const keyed = list.map((task: DisplayTask) => ({
+					task,
+					key: getTaskSortName(task),
+				}));
+				keyed.sort((a, b) => nameCollator.compare(a.key, b.key) * order);
+				return keyed.map((entry) => entry.task);
+			}
+			const getNum =
+				state.sortBy === "size" ? getTaskSortSize : getTaskSortTime;
+			const keyed = list.map((task: DisplayTask) => ({
+				task,
+				key: getNum(task),
+			}));
+			keyed.sort((a, b) => (a.key - b.key) * order);
+			return keyed.map((entry) => entry.task);
 		},
 		totalPages(state) {
 			return Math.max(
@@ -389,13 +420,18 @@ export const useTaskStore = defineStore("task", {
 			if (!order || order.length === 0 || tasks.length < 2) {
 				return tasks;
 			}
+			if (sameOrder(order, tasks)) {
+				return tasks;
+			}
 
-			const orderIndex = new Map<string, number>(
-				order.map((gid, index) => [gid, index]),
-			);
-			const fallbackIndex = new Map<string, number>(
-				tasks.map((task, index) => [task.gid, index]),
-			);
+			const orderIndex = new Map<string, number>();
+			for (let i = 0; i < order.length; i++) {
+				orderIndex.set(order[i], i);
+			}
+			const fallbackIndex = new Map<string, number>();
+			for (let i = 0; i < tasks.length; i++) {
+				fallbackIndex.set(tasks[i].gid, i);
+			}
 
 			return [...tasks].sort(
 				(a, b) =>
@@ -403,6 +439,95 @@ export const useTaskStore = defineStore("task", {
 						(orderIndex.get(b.gid) ?? Number.MAX_SAFE_INTEGER) ||
 					(fallbackIndex.get(a.gid) || 0) - (fallbackIndex.get(b.gid) || 0),
 			);
+		},
+		hasLoadedCurrentList(): boolean {
+			return lastListType === this.currentList;
+		},
+		commitListRows(type: string, rows: DownloadTask[]) {
+			for (let i = 0; i < rows.length; i++) {
+				const task = rows[i];
+				(task as DisplayTask)._displayKey = task.gid;
+			}
+			const reused = reuseUnchangedRows(this.taskList, rows);
+			const orderedData = markRawRows(this.applyTaskOrder(type, reused));
+			if (orderedData !== this.taskList) {
+				this.taskList = orderedData;
+			}
+			if (this.taskCountMap[type] !== orderedData.length) {
+				this.taskCountMap = {
+					...this.taskCountMap,
+					[type]: orderedData.length,
+				};
+			}
+			this.ensurePageInRange(type);
+			const currentOrder = this.taskOrderMap[type] || [];
+			if (!sameOrder(currentOrder, orderedData)) {
+				this.updateTaskOrder(
+					type,
+					orderedData.map((task) => task.gid),
+				);
+			}
+
+			if (this.selectedGidList.length > 0) {
+				const visibleKeys = new Set<string>();
+				for (let i = 0; i < orderedData.length; i++) {
+					visibleKeys.add(
+						(orderedData[i] as DisplayTask)._displayKey || orderedData[i].gid,
+					);
+				}
+				const filtered = this.selectedGidList.filter((key) =>
+					visibleKeys.has(key),
+				);
+				if (filtered.length !== this.selectedGidList.length) {
+					this.selectedGidList = filtered;
+				}
+			}
+			return orderedData;
+		},
+		applyActiveList(activeTasks: DownloadTask[]) {
+			if (this.currentList !== "active") {
+				return false;
+			}
+			++fetchListSeq;
+			lastListType = "active";
+			lightRefreshesSinceFull = 0;
+			this.commitListRows("active", activeTasks);
+			return true;
+		},
+		patchActiveTasksInAll(activeTasks: DownloadTask[]): boolean {
+			if (this.currentList !== "all" || lastListType !== "all") {
+				return false;
+			}
+			const activeByGid = new Map<string, DownloadTask>();
+			for (let i = 0; i < activeTasks.length; i++) {
+				const task = activeTasks[i];
+				activeByGid.set(task.gid, task);
+			}
+			let matched = 0;
+			const next = this.taskList.slice();
+			let changed = false;
+			for (let i = 0; i < next.length; i++) {
+				const row = next[i];
+				const fresh = activeByGid.get(row.gid);
+				if (fresh) {
+					matched += 1;
+					(fresh as DisplayTask)._displayKey = fresh.gid;
+					next[i] = fresh;
+					changed = true;
+				} else if (
+					row.status === TASK_STATUS.ACTIVE ||
+					row.status === TASK_STATUS.SEEDING
+				) {
+					return false;
+				}
+			}
+			if (matched !== activeByGid.size) {
+				return false;
+			}
+			if (changed) {
+				this.commitListRows("all", next);
+			}
+			return true;
 		},
 		updateTaskOrder(type: string, gids: string[] = []) {
 			this.taskOrderMap = {
@@ -499,11 +624,12 @@ export const useTaskStore = defineStore("task", {
 					if (merged.missing.length === 0) {
 						rows = merged.rows;
 					} else if (merged.missing.length <= LIGHT_REFRESH_MAX_MISSING) {
-						const items = await Promise.all(
-							merged.missing.map((gid) =>
-								api.fetchTaskItem({ gid, keys: ROW_FILE_KEYS }),
-							),
-						).catch(() => null);
+						const items = await api
+							.fetchTaskItems({
+								gids: merged.missing,
+								keys: ROW_FILE_KEYS,
+							})
+							.catch(() => null);
 						if (isStale()) {
 							return [];
 						}
@@ -526,30 +652,7 @@ export const useTaskStore = defineStore("task", {
 				lastListType = type;
 				lightRefreshesSinceFull = light ? lightRefreshesSinceFull + 1 : 0;
 
-				let data = rows;
-				for (const task of data) {
-					(task as DisplayTask)._displayKey = task.gid;
-				}
-				data = reuseUnchangedRows(this.taskList, data);
-				const orderedData = this.applyTaskOrder(type, data);
-				this.taskList = orderedData;
-				this.taskCountMap = {
-					...this.taskCountMap,
-					[type]: orderedData.length,
-				};
-				this.ensurePageInRange(type);
-				this.updateTaskOrder(
-					type,
-					orderedData.map((task) => task.gid),
-				);
-
-				const visibleKeys = new Set(
-					this.displayTaskList.map((row) => row._displayKey),
-				);
-				this.selectedGidList = this.selectedGidList.filter((key) =>
-					visibleKeys.has(key),
-				);
-				return orderedData;
+				return this.commitListRows(type, rows);
 			} catch (err: unknown) {
 				logger.warn("[Risuko] fetchList failed:", (err as Error).message);
 				if (isStale()) {
@@ -895,13 +998,7 @@ export const useTaskStore = defineStore("task", {
 		batchRemoveTask(gids: string[]) {
 			return api
 				.batchRemoveTask({ gids })
-				.then(() =>
-					Promise.all(
-						gids.map((gid) =>
-							api.removeTaskRecord({ gid }).catch(() => undefined),
-						),
-					),
-				)
+				.then(() => api.batchRemoveTaskRecord({ gids }).catch(() => undefined))
 				.finally(() => {
 					const appStore = useAppStore();
 					for (const gid of gids) {

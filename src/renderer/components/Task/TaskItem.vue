@@ -93,15 +93,15 @@
         <button
           type="button"
           class="task-files-toggle"
-          :title="$t('task.bt-files-count', { count: displayFiles.length })"
-          :aria-label="$t('task.bt-files-count', { count: displayFiles.length })"
+          :title="$t('task.bt-files-count', { count: selectedFileCount })"
+          :aria-label="$t('task.bt-files-count', { count: selectedFileCount })"
           @click.stop="toggleFiles"
         >
           <ChevronDown v-if="filesExpanded" :size="12" />
           <ChevronRight v-else :size="12" />
-          <span>{{ $t('task.bt-files-count', { count: displayFiles.length }) }}</span>
+          <span>{{ $t('task.bt-files-count', { count: selectedFileCount }) }}</span>
         </button>
-        <div v-show="filesExpanded" class="task-files-list">
+        <div v-if="filesExpanded" class="task-files-list">
           <div
             v-for="file in displayFiles"
             :key="file.index"
@@ -112,11 +112,16 @@
               <span class="task-file-name" :title="file.path">{{ file.name }}</span>
               <span class="task-file-pct">{{ file.percent }}%</span>
             </div>
-            <task-progress
-              :completed="file.completed"
-              :total="file.total"
-              :status="file.status"
-            />
+            <div
+              data-slot="progress"
+              :class="['bg-primary/20 relative h-2 w-full overflow-hidden rounded-full ui-progress', file.status ? `ui-progress--${file.status}` : '']"
+            >
+              <div
+                data-slot="progress-indicator"
+                class="bg-primary h-full w-full flex-1 -translate-x-(--progress-rest) transition-transform rtl:translate-x-(--progress-rest)"
+                :style="{ '--progress-rest': `${100 - file.progressValue}%` }"
+              />
+            </div>
             <div class="task-file-meta">
               <span>{{ formatBytes(file.completed) }} / {{ formatBytes(file.total) }}</span>
             </div>
@@ -141,6 +146,7 @@ import {
 import { TASK_STATUS } from "@shared/constants";
 import {
 	bytesToSize,
+	calcProgress,
 	checkTaskIsBT,
 	formatProgressPercent,
 	getDisplayTaskStatus,
@@ -224,28 +230,54 @@ export default {
 			const files = Array.isArray(this.task.files) ? this.task.files : [];
 			return checkTaskIsBT(this.task) && files.length > 1;
 		},
-		displayFiles() {
+		selectedFileCount(): number {
 			const files = Array.isArray(this.task.files) ? this.task.files : [];
-			return files
-				.filter((f) => f.selected !== "false")
-				.map((f) => {
-					const total = Number(f.length || 0);
-					const completed = Number(f.completedLength || 0);
-					const isComplete = total > 0 && completed >= total;
-					const segs = `${f.path || ""}`.split(/[/\\]/);
-					const name = segs[segs.length - 1] || f.path || "";
-					const percent = formatProgressPercent(total, completed);
-					return {
-						index: f.index,
-						path: f.path,
-						name,
-						total,
-						completed,
-						percent,
-						isComplete,
-						status: isComplete ? TASK_STATUS.COMPLETE : this.taskStatus,
-					};
+			let count = 0;
+			for (let i = 0; i < files.length; i++) {
+				if (files[i].selected !== "false") {
+					count += 1;
+				}
+			}
+			return count;
+		},
+		displayFiles() {
+			if (!this.isMultiFileBT || !this.filesExpanded) {
+				return [];
+			}
+			const files = Array.isArray(this.task.files) ? this.task.files : [];
+			const out = [];
+			for (let i = 0; i < files.length; i++) {
+				const f = files[i];
+				if (f.selected === "false") {
+					continue;
+				}
+				const total = Number(f.length || 0);
+				const completed = Number(f.completedLength || 0);
+				const isComplete = total > 0 && completed >= total;
+				const rawPath = `${f.path || ""}`;
+				const lastSep = Math.max(
+					rawPath.lastIndexOf("/"),
+					rawPath.lastIndexOf("\\"),
+				);
+				const name = lastSep >= 0 ? rawPath.slice(lastSep + 1) : rawPath;
+				const percent = formatProgressPercent(total, completed);
+				const progressValue = Math.max(
+					0,
+					Math.min(100, calcProgress(total, completed)),
+				);
+				out.push({
+					index: f.index,
+					path: f.path,
+					name,
+					total,
+					completed,
+					percent,
+					progressValue,
+					isComplete,
+					status: isComplete ? TASK_STATUS.COMPLETE : this.taskStatus,
 				});
+			}
+			return out;
 		},
 		taskStatus() {
 			return getDisplayTaskStatus(this.task);

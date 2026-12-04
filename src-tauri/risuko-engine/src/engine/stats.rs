@@ -350,7 +350,12 @@ impl DownloadStatsManager {
     }
 
     pub async fn clear(&self) -> Result<(), String> {
-        let stored_parts = self.partitions_holding_data(current_secs());
+        let storage = Arc::clone(&self.storage);
+        let now = current_secs();
+        let stored_parts =
+            tokio::task::spawn_blocking(move || partitions_holding_data(storage.as_ref(), now))
+                .await
+                .map_err(|e| format!("Failed to scan stats partitions: {e}"))?;
         let mut state = self.state.lock().await;
         state.reset(stored_parts);
         drop(state);
@@ -362,7 +367,7 @@ impl DownloadStatsManager {
     }
 
     fn clear_sync_at(&self, now: i64) -> Result<(), String> {
-        let stored_parts = self.partitions_holding_data(now);
+        let stored_parts = partitions_holding_data(self.storage.as_ref(), now);
         let mut state = self
             .state
             .try_lock()
@@ -406,23 +411,13 @@ impl DownloadStatsManager {
         }
     }
 
-    fn partitions_holding_data(&self, now: i64) -> Vec<i64> {
-        recent_partitions(now)
-            .filter(|&part| match self.storage.load(&partition_key(part)) {
-                Ok(Some(val)) => !val
-                    .get("data")
-                    .unwrap_or(&val)
-                    .as_object()
-                    .is_some_and(serde_json::Map::is_empty),
-                Ok(None) => false,
-                Err(_) => true,
-            })
-            .collect()
-    }
-
     async fn save(&self) -> Result<(), String> {
         let writes = self.state.lock().await.take_writes()?;
-        if let Err((unsaved, e)) = self.write(writes) {
+        let storage = Arc::clone(&self.storage);
+        let result = tokio::task::spawn_blocking(move || write_stats(storage.as_ref(), writes))
+            .await
+            .map_err(|e| format!("Failed to save download stats: {e}"))?;
+        if let Err((unsaved, e)) = result {
             self.state.lock().await.dirty_parts.extend(unsaved);
             return Err(e);
         }
@@ -432,7 +427,7 @@ impl DownloadStatsManager {
     fn save_locked(&self, mut state: MutexGuard<'_, StatsState>) -> Result<(), String> {
         let writes = state.take_writes()?;
         drop(state);
-        if let Err((unsaved, e)) = self.write(writes) {
+        if let Err((unsaved, e)) = write_stats(self.storage.as_ref(), writes) {
             if let Ok(mut state) = self.state.try_lock() {
                 state.dirty_parts.extend(unsaved);
             }
@@ -440,21 +435,38 @@ impl DownloadStatsManager {
         }
         Ok(())
     }
+}
 
-    fn write(&self, writes: StatsWrites) -> Result<(), (Vec<i64>, String)> {
-        let mut parts = writes.parts.into_iter();
-        while let Some((part, value)) = parts.next() {
-            if let Err(e) = self.storage.save(&partition_key(part), &value) {
-                let unsaved = std::iter::once(part)
-                    .chain(parts.map(|(part, _)| part))
-                    .collect();
-                return Err((unsaved, e));
-            }
+fn partitions_holding_data(storage: &dyn StorageBackend, now: i64) -> Vec<i64> {
+    recent_partitions(now)
+        .filter(|&part| match storage.load(&partition_key(part)) {
+            Ok(Some(val)) => !val
+                .get("data")
+                .unwrap_or(&val)
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty),
+            Ok(None) => false,
+            Err(_) => true,
+        })
+        .collect()
+}
+
+fn write_stats(
+    storage: &dyn StorageBackend,
+    writes: StatsWrites,
+) -> Result<(), (Vec<i64>, String)> {
+    let mut parts = writes.parts.into_iter();
+    while let Some((part, value)) = parts.next() {
+        if let Err(e) = storage.save(&partition_key(part), &value) {
+            let unsaved = std::iter::once(part)
+                .chain(parts.map(|(part, _)| part))
+                .collect();
+            return Err((unsaved, e));
         }
-        self.storage
-            .save(STATS_STORE_KEY, &writes.main)
-            .map_err(|e| (Vec::new(), e))
     }
+    storage
+        .save(STATS_STORE_KEY, &writes.main)
+        .map_err(|e| (Vec::new(), e))
 }
 
 fn build_view(store: &DownloadStatsStore, query: DownloadStatsQuery) -> DownloadStatsView {

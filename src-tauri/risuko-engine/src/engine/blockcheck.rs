@@ -3,8 +3,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
 use super::adc::proto::{tiger, TigerTree, HASH_LEN};
 use super::gnutella::swarm::Plan;
 
@@ -251,7 +249,7 @@ impl BlockChecks {
             }
             (tree.epoch, jobs)
         };
-        let mut file = None;
+        let mut file: Option<std::sync::Arc<std::fs::File>> = None;
         let mut jobs = jobs.into_iter();
         while let Some((index, start, end)) = jobs.next() {
             let hashed = hash_range(target.part_path, &mut file, start, end).await;
@@ -292,61 +290,73 @@ impl BlockChecks {
 
 async fn hash_range(
     path: &Path,
-    file: &mut Option<tokio::fs::File>,
+    file: &mut Option<std::sync::Arc<std::fs::File>>,
     start: u64,
     end: u64,
 ) -> Result<[u8; HASH_LEN], String> {
-    if file.is_none() {
-        *file = Some(
-            tokio::fs::File::open(path)
+    let opened = match file.as_ref() {
+        Some(f) => std::sync::Arc::clone(f),
+        None => {
+            let open_path = path.to_path_buf();
+            let f = tokio::task::spawn_blocking(move || std::fs::File::open(&open_path))
                 .await
-                .map_err(|error| error.to_string())?,
-        );
-    }
-    let file = file.as_mut().expect("opened above");
-    file.seek(std::io::SeekFrom::Start(start))
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut tree = TigerTree::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut left = end - start;
-    while left > 0 {
-        let take = buf.len().min(left as usize);
-        let n = file
-            .read(&mut buf[..take])
-            .await
-            .map_err(|error| error.to_string())?;
-        if n == 0 {
-            return Err("the partial file is shorter than expected".into());
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            let arc = std::sync::Arc::new(f);
+            *file = Some(std::sync::Arc::clone(&arc));
+            arc
         }
-        tree.update(&buf[..n]);
-        left -= n as u64;
-    }
-    Ok(tree.finalize())
+    };
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek};
+        let mut handle = &*opened;
+        handle
+            .seek(std::io::SeekFrom::Start(start))
+            .map_err(|error| error.to_string())?;
+        let mut tree = TigerTree::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut left = end - start;
+        while left > 0 {
+            let take = buf.len().min(left as usize);
+            let n = handle
+                .read(&mut buf[..take])
+                .map_err(|error| error.to_string())?;
+            if n == 0 {
+                return Err("the partial file is shorter than expected".into());
+            }
+            tree.update(&buf[..n]);
+            left -= n as u64;
+        }
+        Ok(tree.finalize())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub(crate) async fn whole_file_root(
     path: &Path,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<[u8; HASH_LEN], String> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut tree = TigerTree::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        if cancel.is_cancelled() {
-            return Err("cancelled".into());
+    let path = path.to_path_buf();
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+        let mut tree = TigerTree::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            let n = file.read(&mut buf).map_err(|error| error.to_string())?;
+            if n == 0 {
+                return Ok(tree.finalize());
+            }
+            tree.update(&buf[..n]);
         }
-        let n = file
-            .read(&mut buf)
-            .await
-            .map_err(|error| error.to_string())?;
-        if n == 0 {
-            return Ok(tree.finalize());
-        }
-        tree.update(&buf[..n]);
-    }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(test)]

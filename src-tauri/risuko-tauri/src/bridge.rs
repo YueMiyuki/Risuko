@@ -109,10 +109,14 @@ impl StorageBackend for TauriStorage {
     }
 
     fn save(&self, key: &str, value: &Value) -> Result<(), String> {
+        #[derive(serde::Serialize)]
+        struct Envelope<'a> {
+            data: &'a Value,
+        }
         let path = self.path_for(key)?;
-        let data = serde_json::to_string_pretty(&serde_json::json!({ "data": value }))
+        let data = serde_json::to_vec(&Envelope { data: value })
             .map_err(|e| format!("Failed to serialize: {e}"))?;
-        write_file_atomically(&path, data.as_bytes())
+        write_file_atomically(&path, &data)
     }
 }
 

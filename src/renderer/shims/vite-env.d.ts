@@ -1,5 +1,5 @@
 interface RisukoApp {
-	trayWorker: Worker;
+	trayWorker?: Worker;
 	[key: string]: unknown;
 }
 

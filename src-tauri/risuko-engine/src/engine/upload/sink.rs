@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -71,7 +72,7 @@ impl std::fmt::Display for UploadError {
 pub(super) const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(180);
 pub(super) const UPLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn stalled() -> String {
+pub(super) fn stalled() -> String {
     format!(
         "upload stalled: no data moved for {}s",
         UPLOAD_STALL_TIMEOUT.as_secs()

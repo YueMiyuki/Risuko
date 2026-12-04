@@ -379,6 +379,7 @@ pub fn run(context: tauri::Context) {
             });
         }
 
+        #[cfg(any(target_os = "macos", target_os = "android"))]
         managers::menu::setup_menu(app)?;
 
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
@@ -395,8 +396,9 @@ pub fn run(context: tauri::Context) {
                 })
                 .unwrap_or(true);
             if hide_menu {
-                managers::menu::set_menu_hidden(true);
-                let _ = app.handle().remove_menu();
+                managers::menu::setup_menu_hidden(app);
+            } else {
+                managers::menu::setup_menu(app)?;
             }
         }
 
@@ -420,6 +422,7 @@ pub fn run(context: tauri::Context) {
             #[cfg(not(target_os = "android"))]
             if window.label() == managers::flyout::FLYOUT_LABEL {
                 api.prevent_close();
+                let _ = window.emit("flyout:hide", ());
                 let _ = window.hide();
                 return;
             }
@@ -451,6 +454,7 @@ pub fn run(context: tauri::Context) {
                 // blur also fires when the flyout hands focus to the main window; demoting then strands the UI
                 #[cfg(target_os = "macos")]
                 managers::flyout::demote_if_ui_hidden(window.app_handle());
+                let _ = window.emit("flyout:hide", ());
                 let _ = window.hide();
             }
 

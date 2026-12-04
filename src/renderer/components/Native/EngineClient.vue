@@ -6,6 +6,7 @@
 import { TASK_STATUS } from "@shared/constants";
 import type { DownloadTask } from "@shared/types/task";
 import {
+	bytesToSize,
 	checkTaskIsBT,
 	formatUsenetRepairFailure,
 	getTaskName,
@@ -35,6 +36,7 @@ import {
 	finalizeCompletedDownloadPath,
 	showItemInFolder,
 } from "@/utils/native";
+import { TASK_LIST_KEYS } from "@/utils/taskRows";
 
 const RETRY_STRATEGY_STATIC = "static";
 const RETRY_STRATEGY_EXPONENTIAL = "exponential";
@@ -131,6 +133,11 @@ export default {
 			shutdownCountdownTimer: null as ReturnType<typeof setInterval> | null,
 			shutdownCountdownSecondsLeft: 0,
 			shutdownToastId: null as string | number | null,
+			listDirty: true,
+			activePatchTicks: 0,
+			lastStatCountsSig: "",
+			lastTraySpeedSig: "",
+			lastProgressSig: "",
 		};
 	},
 	computed: {
@@ -242,16 +249,10 @@ export default {
 			}
 		},
 		progress(val) {
-			invoke("on_progress_change", {
-				progress: val,
-				showProgressBar: this.showProgressBar,
-			}).catch(() => {});
+			this.syncProgressBar(val, this.showProgressBar);
 		},
 		showProgressBar(val) {
-			invoke("on_progress_change", {
-				progress: this.progress,
-				showProgressBar: parseBooleanConfig(val),
-			}).catch(() => {});
+			this.syncProgressBar(this.progress, parseBooleanConfig(val));
 		},
 		interval() {
 			if (this.timer) {
@@ -542,13 +543,42 @@ export default {
 				uploadLabel: this.$t("task.task-upload-speed"),
 			};
 		},
+		syncProgressBar(progress: number, showProgressBar: boolean) {
+			if (is.android()) {
+				return;
+			}
+			const quantized =
+				progress < 0 || progress > 1
+					? progress
+					: Math.round(progress * 200) / 200;
+			const sig = `${showProgressBar ? 1 : 0}|${quantized}`;
+			if (sig === this.lastProgressSig) {
+				return;
+			}
+			this.lastProgressSig = sig;
+			invoke("on_progress_change", {
+				progress: quantized,
+				showProgressBar,
+			}).catch(() => {});
+		},
 		syncTraySpeedTooltip(showTraySpeed = this.traySpeedometer) {
+			if (is.android()) {
+				return;
+			}
+			const enabled = !!showTraySpeed;
+			const sig = enabled
+				? `1|${bytesToSize(this.downloadSpeed)}|${bytesToSize(this.uploadSpeed)}`
+				: "0";
+			if (sig === this.lastTraySpeedSig) {
+				return;
+			}
+			this.lastTraySpeedSig = sig;
 			const { appName, downloadLabel, uploadLabel } =
 				this.getTraySpeedLabelPayload();
 			invoke("on_speed_change", {
 				uploadSpeed: this.uploadSpeed,
 				downloadSpeed: this.downloadSpeed,
-				showTraySpeed: !!showTraySpeed,
+				showTraySpeed: enabled,
 				appName,
 				downloadLabel,
 				uploadLabel,
@@ -595,6 +625,7 @@ export default {
 			});
 		},
 		onDownloadStart(payload: { gid: string }) {
+			this.listDirty = true;
 			const { gid } = payload;
 			if (this.autoRetryResumingMap[gid]) {
 				delete this.autoRetryResumingMap[gid];
@@ -632,6 +663,7 @@ export default {
 			});
 		},
 		onDownloadPause(payload: { gid: string }) {
+			this.listDirty = true;
 			const { gid } = payload;
 			const taskStore = useTaskStore();
 			requestListRefresh();
@@ -675,6 +707,7 @@ export default {
 			}, 400);
 		},
 		onDownloadStop(payload: { gid: string }) {
+			this.listDirty = true;
 			const { gid } = payload;
 			this.clearAutoRetryState(gid);
 			this.fetchTaskItem({ gid }).then((task) => {
@@ -687,6 +720,7 @@ export default {
 			});
 		},
 		onDownloadError(payload: { gid: string }) {
+			this.listDirty = true;
 			const { gid } = payload;
 			this.fetchTaskItem({ gid }).then((task) => {
 				if (!task) {
@@ -773,6 +807,7 @@ export default {
 			});
 		},
 		onDownloadComplete(payload: { gid: string; seeded?: boolean }) {
+			this.listDirty = true;
 			const taskStore = useTaskStore();
 			requestListRefresh();
 			this.ensurePolling();
@@ -792,6 +827,7 @@ export default {
 			});
 		},
 		onBtDownloadComplete(payload: { gid: string; seeding?: boolean }) {
+			this.listDirty = true;
 			const taskStore = useTaskStore();
 			requestListRefresh();
 			this.ensurePolling();
@@ -812,6 +848,7 @@ export default {
 			});
 		},
 		onTaskListChanged() {
+			this.listDirty = true;
 			requestListRefresh();
 			void useAppStore().fetchGlobalStat();
 		},
@@ -1071,13 +1108,18 @@ export default {
 			try {
 				const appStore = useAppStore();
 				const taskStore = useTaskStore();
+				const hidden = document.hidden;
 				let activeTasksForLowSpeedCheck: DownloadTask[] = [];
+				let activeTasksFetched = false;
+				const activeKeys = hidden ? ACTIVE_POLL_KEYS : TASK_LIST_KEYS;
+
 				const jobs: Array<Promise<unknown>> = [
 					appStore.fetchGlobalStat(),
 					api
-						.fetchActiveTaskList({ keys: ACTIVE_POLL_KEYS })
+						.fetchActiveTaskList({ keys: activeKeys })
 						.then((tasks) => {
 							activeTasksForLowSpeedCheck = tasks;
+							activeTasksFetched = true;
 							return Promise.all([
 								appStore.fetchProgress(tasks),
 								taskStore.sampleActiveSpeeds(tasks),
@@ -1091,15 +1133,54 @@ export default {
 						}),
 				];
 
-				if (!document.hidden) {
-					jobs.push(useTaskStore().fetchList({ light: true }));
-				}
-
-				if (!document.hidden && this.taskDetailVisible && this.currentTaskGid) {
-					jobs.push(useTaskStore().fetchItem(this.currentTaskGid));
+				if (!hidden && this.taskDetailVisible && this.currentTaskGid) {
+					jobs.push(taskStore.fetchItem(this.currentTaskGid));
 				}
 
 				await Promise.allSettled(jobs);
+
+				if (!hidden) {
+					const stat = appStore.stat as Record<string, number>;
+					const countsSig = `${stat.numActive || 0}|${stat.numWaiting || 0}|${stat.numScheduled || 0}|${stat.numCompleted || 0}|${stat.numStoppedError || 0}`;
+					const countsChanged = countsSig !== this.lastStatCountsSig;
+					this.lastStatCountsSig = countsSig;
+
+					const dirty = this.listDirty || countsChanged;
+					const list = taskStore.currentList;
+					let handled = false;
+					if (activeTasksFetched && list === "active") {
+						handled = taskStore.applyActiveList(activeTasksForLowSpeedCheck);
+					} else if (
+						activeTasksFetched &&
+						list === "all" &&
+						!dirty &&
+						this.activePatchTicks < 20
+					) {
+						handled = taskStore.patchActiveTasksInAll(
+							activeTasksForLowSpeedCheck,
+						);
+						if (handled) {
+							this.activePatchTicks += 1;
+						}
+					} else if (
+						!dirty &&
+						list !== "all" &&
+						list !== "active" &&
+						taskStore.hasLoadedCurrentList()
+					) {
+						handled = true;
+					}
+
+					if (!handled) {
+						this.listDirty = false;
+						this.activePatchTicks = 0;
+						await taskStore.fetchList({ light: !dirty }).catch(() => {});
+					} else if (dirty) {
+						this.listDirty = false;
+						this.activePatchTicks = 0;
+					}
+				}
+
 				if (this.autoDetectLowSpeedTasks) {
 					await this.handleLowSpeedTasks(activeTasksForLowSpeedCheck);
 				}
@@ -1131,6 +1212,7 @@ export default {
 				flushDownloadStatsMinute();
 				return;
 			}
+			this.listDirty = true;
 			if (this.timer !== null) {
 				this.startPolling();
 				this.polling().catch(() => {});

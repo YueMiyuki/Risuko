@@ -1061,16 +1061,58 @@ async fn restore_verified_parts(
     if let Some(hashes) = met.decoded_hashset() {
         chunks.set_chunk_hashes(hashes);
     }
-    for job in chunks.restore_jobs(&met.verified) {
-        if cancel.is_cancelled() {
-            return;
-        }
-        let (index, expected) = (job.index, job.expected);
-        if let Ok(Ok(hash)) = tokio::task::spawn_blocking(move || hash_part_from_disk(&job)).await {
-            if hash == expected {
-                chunks.restore_verified(index);
+    let jobs = chunks.restore_jobs(&met.verified);
+    if jobs.is_empty() || cancel.is_cancelled() {
+        return;
+    }
+    let cancel_bg = cancel.clone();
+    let verified = tokio::task::spawn_blocking(move || -> Vec<usize> {
+        let Ok(file) = std::fs::File::open(&jobs[0].path) else {
+            return Vec::new();
+        };
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 8)
+            .min(jobs.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let verified_parts: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let file_ref = &file;
+                let jobs_ref = &jobs;
+                let next_ref = &next;
+                let cancel_ref = &cancel_bg;
+                let out_ref = &verified_parts;
+                s.spawn(move || {
+                    let mut buf = vec![0u8; 256 * 1024];
+                    loop {
+                        if cancel_ref.is_cancelled() {
+                            break;
+                        }
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(job) = jobs_ref.get(i) else {
+                            break;
+                        };
+                        if let Ok(hash) = crate::chunks::hash_part_from_file(
+                            file_ref, job.start, job.end, &mut buf,
+                        ) {
+                            if hash == job.expected {
+                                out_ref.lock().push(job.index);
+                            }
+                        }
+                    }
+                });
             }
-        }
+        });
+        let mut out = verified_parts.into_inner();
+        out.sort_unstable();
+        out
+    })
+    .await
+    .unwrap_or_default();
+
+    for index in verified {
+        chunks.restore_verified(index);
     }
 }
 
@@ -1089,7 +1131,31 @@ async fn verify_ready_parts(
     chunks: &Arc<Mutex<ChunkManager>>,
     completed: &AtomicU64,
 ) -> Result<(), String> {
-    let mut jobs = chunks.lock().await.take_verify_jobs().into_iter();
+    let (jobs, pending_met) = {
+        let mut cm = chunks.lock().await;
+        if !cm.has_pending_work_for_verify_or_met() {
+            return Ok(());
+        }
+        let jobs = cm.take_verify_jobs();
+        let met = if jobs.is_empty() {
+            cm.take_met_save()
+        } else {
+            None
+        };
+        (jobs, met)
+    };
+    if let Some((path, met)) = pending_met {
+        match tokio::task::spawn_blocking(move || partial::save_met(&path, &met)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("[ed2k] could not save resume state: {e}"),
+            Err(e) => tracing::warn!("[ed2k] resume state task failed: {e}"),
+        }
+        return Ok(());
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let mut jobs = jobs.into_iter();
     while let Some(job) = jobs.next() {
         let index = job.index;
         let expected = job.expected;
@@ -1244,8 +1310,7 @@ async fn block_wanted(
     len: usize,
 ) -> Result<bool, String> {
     let manager = chunks.lock().await;
-    let wanted = manager.begin_write(peer, offset, len)?.is_some();
-    Ok(wanted)
+    manager.wants_block(peer, offset, len)
 }
 
 fn can_serve(file_size: u64, caps: &PeerCaps) -> bool {

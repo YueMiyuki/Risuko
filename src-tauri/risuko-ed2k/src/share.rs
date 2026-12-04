@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use risuko_util::limiter::RateLimiter;
 
 use super::chunks::ED2K_BLOCK_SIZE;
-use super::md4::{md4, Md4};
+use super::md4::Md4;
 use super::protocol::{is_user_hash, new_user_hash};
 use super::types::*;
 
@@ -498,40 +498,117 @@ impl Drop for ShareHandle {
     }
 }
 
-pub fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<([u8; 16], Vec<[u8; 16]>)> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut buf = vec![0u8; 256 * 1024];
-    let count = part_hash_count(size);
-    let mut hashes = Vec::with_capacity(count as usize);
-    let mut remaining = size;
-    for _ in 0..count {
-        let mut hasher = Md4::new();
-        let mut left = remaining.min(ED2K_CHUNK_SIZE);
-        remaining -= left;
-        while left > 0 {
-            if cancel.is_cancelled() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-            }
-            let want = left.min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..want])?;
-            hasher.update(&buf[..want]);
-            left -= want as u64;
+fn hash_part_range(
+    file: &std::fs::File,
+    start: u64,
+    len: u64,
+    buf: &mut [u8],
+    cancel: &CancellationToken,
+) -> io::Result<[u8; 16]> {
+    let mut hasher = Md4::new();
+    let mut offset = start;
+    let mut left = len;
+    while left > 0 {
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        hashes.push(hasher.finalize());
+        let want = left.min(buf.len() as u64) as usize;
+        read_exact_at(file, &mut buf[..want], offset)?;
+        hasher.update(&buf[..want]);
+        offset += want as u64;
+        left -= want as u64;
     }
+    Ok(hasher.finalize())
+}
+
+fn md4_hashset(hashes: &[[u8; 16]]) -> [u8; 16] {
+    let mut root = Md4::new();
+    for h in hashes {
+        root.update(h);
+    }
+    root.finalize()
+}
+
+pub fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<([u8; 16], Vec<[u8; 16]>)> {
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let count = part_hash_count(size) as usize;
+    if count <= 1 {
+        let mut buf = vec![0u8; 256 * 1024];
+        let hash = hash_part_range(&file, 0, size, &mut buf, cancel)?;
+        return Ok((hash, Vec::new()));
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8)
+        .min(count);
+    let next_part = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<parking_lot::Mutex<Option<[u8; 16]>>> =
+        (0..count).map(|_| parking_lot::Mutex::new(None)).collect();
+    let first_err: parking_lot::Mutex<Option<io::Error>> = parking_lot::Mutex::new(None);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let file_ref = &file;
+            let next_ref = &next_part;
+            let results_ref = &results;
+            let err_ref = &first_err;
+            let failed_ref = &failed;
+            s.spawn(move || {
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    if failed_ref.load(std::sync::atomic::Ordering::Relaxed)
+                        || cancel.is_cancelled()
+                    {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= count {
+                        break;
+                    }
+                    let start = (idx as u64) * ED2K_CHUNK_SIZE;
+                    let len = size.saturating_sub(start).min(ED2K_CHUNK_SIZE);
+                    match hash_part_range(file_ref, start, len, &mut buf, cancel) {
+                        Ok(digest) => {
+                            *results_ref[idx].lock() = Some(digest);
+                        }
+                        Err(e) => {
+                            failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let mut guard = err_ref.lock();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner() {
+        return Err(err);
+    }
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    let hashes: Vec<[u8; 16]> = results
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("every part hashed"))
+        .collect();
     if size < ED2K_CHUNK_SIZE {
         return Ok((hashes[0], Vec::new()));
     }
-    Ok((md4(&hashes.concat()), hashes))
+    Ok((md4_hashset(&hashes), hashes))
 }
 
 pub(crate) fn hashset_matches(file_hash: &[u8; 16], size: u64, hashset: &[[u8; 16]]) -> bool {
     if size < ED2K_CHUNK_SIZE {
         return hashset.is_empty();
     }
-    hashset.len() as u64 == part_hash_count(size) && md4(&hashset.concat()) == *file_hash
+    hashset.len() as u64 == part_hash_count(size) && md4_hashset(hashset) == *file_hash
 }
 
 #[derive(Serialize, Deserialize)]
@@ -702,6 +779,7 @@ pub fn load_or_create_user_hash(config_dir: &Path) -> io::Result<[u8; 16]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::md4::md4;
 
     fn data(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()

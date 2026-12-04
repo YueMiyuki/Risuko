@@ -24,6 +24,8 @@ use crate::engine::speed_limiter::{SpeedEma, SpeedLimiter};
 use crate::engine::ssh_known_hosts::TofuHandler;
 
 const BUF_SIZE: usize = 64 * 1024;
+const MAX_READ_LEN: usize = 256 * 1024;
+const WRITE_BUF_SIZE: usize = 512 * 1024;
 const SFTP_READ_AHEAD: usize = 64;
 
 struct SftpReadChunk {
@@ -304,7 +306,7 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         match sftp.limits().await {
             Ok(limits) => {
                 if limits.max_read_len > 0 {
-                    max_read_len = max_read_len.min(limits.max_read_len as usize);
+                    max_read_len = (limits.max_read_len as usize).min(MAX_READ_LEN);
                 }
                 sftp.set_limits(limits.into());
             }
@@ -364,7 +366,7 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         .map_err(|e| format!("SFTP open failed: {e}"))?
         .handle;
 
-    let mut local_file = if resume_offset > 0 {
+    let raw_file = if resume_offset > 0 {
         tokio::fs::OpenOptions::new()
             .write(true)
             .append(true)
@@ -376,8 +378,11 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
             .await
             .map_err(|e| format!("Failed to create part file: {e}"))?
     };
+    let mut local_file = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, raw_file);
     if resume_offset == 0 {
-        resume_meta::save(part_path, &current);
+        let meta_path = part_path.to_path_buf();
+        let meta = current.clone();
+        let _ = tokio::task::spawn_blocking(move || resume_meta::save(&meta_path, &meta)).await;
     }
 
     let mut bytes_downloaded = resume_offset;
@@ -522,8 +527,13 @@ async fn load_private_key(
             .map_err(|e| format!("Failed to read SSH key file '{}': {e}", path.display()))?
     };
 
-    russh::keys::decode_secret_key(&pem_content, passphrase)
-        .map_err(|e| format!("Failed to decode SSH key: {e}"))
+    let pass = passphrase.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        russh::keys::decode_secret_key(&pem_content, pass.as_deref())
+            .map_err(|e| format!("Failed to decode SSH key: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Failed to decode SSH key: {e}"))?
 }
 
 #[cfg(test)]
