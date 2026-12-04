@@ -2096,7 +2096,7 @@ fn register_staging_record(
     seq: u64,
     token: &str,
     staged_path: &Path,
-) -> io::Result<(PathBuf, std::fs::File)> {
+) -> io::Result<(PathBuf, std::fs::File, Option<RecoveryVolumeId>)> {
     std::fs::create_dir_all(records_dir)?;
     let abs_staged = std::fs::canonicalize(staged_path)
         .or_else(|_| std::path::absolute(staged_path))
@@ -2150,7 +2150,7 @@ fn register_staging_record(
             ACTIVE_STAGING_RECORDS.lock().unwrap().remove(&record_path);
             return Err(err);
         }
-        return Ok((record_path, file));
+        return Ok((record_path, file, parent_vol));
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -2166,13 +2166,22 @@ fn cleanup_staging_sync(
     canonical_path: Option<PathBuf>,
     record_path: Option<PathBuf>,
     record_file: Option<std::fs::File>,
+    recorded_vol: Option<RecoveryVolumeId>,
 ) {
-    let dir_removed = if path.as_os_str().is_empty() {
+    let target = canonical_path.as_deref().unwrap_or(path);
+    let dir_removed = if target.as_os_str().is_empty() {
         true
     } else {
-        match std::fs::remove_dir_all(path) {
+        match std::fs::remove_dir_all(target) {
             Ok(()) => true,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if record_path.is_some() {
+                    canonical_path.is_some()
+                        && is_destination_volume_online(target, recorded_vol.as_ref())
+                } else {
+                    true
+                }
+            }
             Err(_) => false,
         }
     };
@@ -2193,6 +2202,7 @@ struct StagingDir {
     canonical_path: Option<PathBuf>,
     record_path: Option<PathBuf>,
     record_file: Option<std::fs::File>,
+    recorded_vol: Option<RecoveryVolumeId>,
     cleaned: bool,
 }
 
@@ -2331,19 +2341,22 @@ impl StagingDir {
                 let _ = std::fs::remove_dir_all(&candidate);
                 return Err(err);
             }
-            let (record_path, record_file) = match records_dir {
+            let canonical_path = std::fs::canonicalize(&candidate).ok();
+            let (record_path, record_file, recorded_vol) = match records_dir {
                 Some(records_dir) => {
-                    match register_staging_record(records_dir, id, seq, &token, &candidate) {
-                        Ok((record_path, record_file)) => (Some(record_path), Some(record_file)),
+                    let stage_for_record = canonical_path.as_deref().unwrap_or(&candidate);
+                    match register_staging_record(records_dir, id, seq, &token, stage_for_record) {
+                        Ok((record_path, record_file, recorded_vol)) => {
+                            (Some(record_path), Some(record_file), recorded_vol)
+                        }
                         Err(err) => {
-                            let _ = std::fs::remove_dir_all(&candidate);
+                            let _ = std::fs::remove_dir_all(stage_for_record);
                             return Err(err);
                         }
                     }
                 }
-                None => (None, None),
+                None => (None, None, None),
             };
-            let canonical_path = std::fs::canonicalize(&candidate).ok();
             if let Some(canonical) = canonical_path.as_ref() {
                 ACTIVE_STAGING_DIRS
                     .lock()
@@ -2355,6 +2368,7 @@ impl StagingDir {
                 canonical_path,
                 record_path,
                 record_file,
+                recorded_vol,
                 cleaned: false,
             });
         }
@@ -2378,9 +2392,16 @@ impl StagingDir {
 
     #[cfg(test)]
     async fn cleanup(mut self) {
-        let (path, canonical_path, record_path, record_file) = self.take_cleanup_parts();
+        let (path, canonical_path, record_path, record_file, recorded_vol) =
+            self.take_cleanup_parts();
         let _ = tokio::task::spawn_blocking(move || {
-            cleanup_staging_sync(&path, canonical_path, record_path, record_file);
+            cleanup_staging_sync(
+                &path,
+                canonical_path,
+                record_path,
+                record_file,
+                recorded_vol,
+            );
         })
         .await;
     }
@@ -2392,6 +2413,7 @@ impl StagingDir {
         Option<PathBuf>,
         Option<PathBuf>,
         Option<std::fs::File>,
+        Option<RecoveryVolumeId>,
     ) {
         self.cleaned = true;
         (
@@ -2399,6 +2421,7 @@ impl StagingDir {
             self.canonical_path.take(),
             self.record_path.take(),
             self.record_file.take(),
+            self.recorded_vol.take(),
         )
     }
 }
@@ -2503,8 +2526,14 @@ impl StagingPool {
             return;
         }
         let _ = tokio::task::spawn_blocking(move || {
-            for (path, canonical_path, record_path, record_file) in parts {
-                cleanup_staging_sync(&path, canonical_path, record_path, record_file);
+            for (path, canonical_path, record_path, record_file, recorded_vol) in parts {
+                cleanup_staging_sync(
+                    &path,
+                    canonical_path,
+                    record_path,
+                    record_file,
+                    recorded_vol,
+                );
             }
         })
         .await;
@@ -2516,8 +2545,15 @@ impl Drop for StagingDir {
         if self.cleaned {
             return;
         }
-        let (path, canonical_path, record_path, record_file) = self.take_cleanup_parts();
-        cleanup_staging_sync(&path, canonical_path, record_path, record_file);
+        let (path, canonical_path, record_path, record_file, recorded_vol) =
+            self.take_cleanup_parts();
+        cleanup_staging_sync(
+            &path,
+            canonical_path,
+            record_path,
+            record_file,
+            recorded_vol,
+        );
     }
 }
 
@@ -4635,7 +4671,7 @@ mod tests {
         let canonical_stage = std::fs::canonicalize(staging.path()).unwrap();
         assert!(canonical_stage.starts_with(std::fs::canonicalize(&real_a).unwrap()));
         std::fs::write(staging.file_path(0), b"orphaned").unwrap();
-        let (_, canonical_path, record_path, record_file) = staging.take_cleanup_parts();
+        let (_, canonical_path, record_path, record_file, _) = staging.take_cleanup_parts();
         if let Some(canonical) = canonical_path {
             ACTIVE_STAGING_DIRS.lock().unwrap().remove(&canonical);
         }
@@ -4649,5 +4685,28 @@ mod tests {
         reclaim_abandoned_staging_record(&record_path);
         assert!(!canonical_stage.exists());
         assert!(!record_path.exists());
+
+        std::fs::remove_file(&inbox).unwrap();
+        std::os::unix::fs::symlink(&real_a, &inbox).unwrap();
+        let (pool, staged_paths) = StagingPool::create_for_targets(
+            &inbox,
+            "sym-clean",
+            &[inbox.join("item.txt")],
+            Some(&data),
+        )
+        .await
+        .unwrap();
+        let normal_canonical_stage =
+            std::fs::canonicalize(staged_paths[0].parent().unwrap()).unwrap();
+        assert!(normal_canonical_stage.starts_with(std::fs::canonicalize(&real_a).unwrap()));
+        std::fs::write(&staged_paths[0], b"cancelled-payload").unwrap();
+
+        std::fs::remove_file(&inbox).unwrap();
+        std::os::unix::fs::symlink(&real_b, &inbox).unwrap();
+
+        pool.cleanup().await;
+        assert!(!normal_canonical_stage.exists());
+        assert!(staging_record_files(&data).is_empty());
+        assert_eq!(std::fs::read_dir(&real_b).unwrap().count(), 0);
     }
 }
