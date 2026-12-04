@@ -205,9 +205,14 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
         theme.colors.primary = palette.primary;
         theme.colors.primary_hover = palette.primary_hover;
         theme.colors.primary_active = palette.primary_active;
+        theme.colors.primary_foreground = gpui_kit::white();
         theme.colors.button_primary = palette.primary;
         theme.colors.button_primary_hover = palette.primary_hover;
         theme.colors.button_primary_active = palette.primary_active;
+        theme.colors.button_primary_foreground = gpui_kit::white();
+        theme.colors.input = palette.border_strong;
+        theme.colors.switch = palette.border_strong;
+        theme.colors.switch_thumb = gpui_kit::white();
         theme.colors.secondary = palette.surface_2;
         theme.colors.secondary_foreground = palette.text_1;
         theme.colors.sidebar = palette.surface_1;
@@ -222,7 +227,8 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
         theme.colors.warning = palette.warning;
         theme.font_family = font_family_for_pref(font_pref).into();
         theme.font_size = px(font_size_for_pref(size_pref));
-        theme.radius = px(8.0);
+        theme.radius = px(6.0);
+        theme.radius_lg = px(8.0);
     });
 
     let resolved_locale = i18n::match_supported_locale(locale);

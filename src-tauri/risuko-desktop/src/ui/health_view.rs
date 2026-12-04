@@ -188,108 +188,125 @@ impl Render for HealthView {
         #[cfg(target_os = "macos")]
         let header_pr = px(0.);
 
-        let header =
-            h_flex()
-                .mx(px(36.))
-                .pt(px(8.))
-                .pb(px(10.))
-                .pr(header_pr)
-                .border_b_1()
-                .border_color(palette.border)
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    v_flex()
-                        .gap(px(2.))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
+        let side_px = if window.viewport_size().width < px(680.) {
+            px(20.)
+        } else {
+            px(36.)
+        };
+
+        let header = v_flex()
+            .mx(side_px)
+            .pt(px(8.))
+            .pb(px(10.))
+            .pr(header_pr)
+            .border_b_1()
+            .border_color(palette.border)
+            .gap(px(4.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_semibold()
+                                    .text_color(palette.text_1)
+                                    .child(t.t("health.title")),
+                            )
+                            .when_some(overall_status, |row, st| {
+                                let col = status_color(st, palette);
+                                row.child(
                                     div()
-                                        .text_size(px(15.))
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .bg(col.opacity(0.14))
+                                        .text_size(px(10.5))
                                         .font_semibold()
-                                        .text_color(palette.text_1)
-                                        .child(t.t("health.title")),
+                                        .text_color(col)
+                                        .child(t.t(status_key(st))),
                                 )
-                                .when_some(overall_status, |row, st| {
-                                    let col = status_color(st, palette);
-                                    row.child(
-                                        div()
-                                            .px(px(7.))
-                                            .py(px(2.))
-                                            .rounded_full()
-                                            .bg(col.opacity(0.14))
-                                            .text_size(px(10.5))
-                                            .font_semibold()
-                                            .text_color(col)
-                                            .child(t.t(status_key(st))),
-                                    )
-                                }),
-                        )
-                        .child(div().text_size(px(11.5)).text_color(palette.text_3).child(
-                            format!(
-                                "{} · {}: {}",
-                                t.t("health.subtitle"),
-                                t.t("health.last-run"),
-                                last_run_text
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .id("health-toggle-logs")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(palette.border_strong)
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(palette.text_1)
+                                    .hover(|s| s.bg(palette.surface_2))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_logs = true;
+                                        this.log_inspector.update(cx, |v, cx| v.reload(cx));
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(IconName::FileText).size(px(13.)))
+                                    .child(t.t("health.inspect-logs"))
+                                    .test_support(),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("health-full")
+                                    .h(px(30.))
+                                    .px(px(12.))
+                                    .rounded(px(6.))
+                                    .bg(palette.primary)
+                                    .hover(|s| s.bg(palette.primary_hover))
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .font_medium()
+                                    .text_color(gpui_kit::white())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_check(None, true, window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::RefreshCw).size(px(13.)))
+                                    .child(t.t("health.run-all"))
+                                    .test_support(),
                             ),
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .id("health-toggle-logs")
-                                .h(px(30.))
-                                .px(px(12.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(palette.border_strong)
-                                .items_center()
-                                .gap(px(6.))
-                                .cursor_pointer()
-                                .text_size(px(12.))
-                                .text_color(palette.text_1)
-                                .hover(|s| s.bg(palette.surface_2))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_logs = true;
-                                    this.log_inspector.update(cx, |v, cx| v.reload(cx));
-                                    cx.notify();
-                                }))
-                                .child(Icon::new(IconName::FileText).size(px(13.)))
-                                .child(t.t("health.inspect-logs")),
-                        )
-                        .child(
-                            h_flex()
-                                .id("health-full")
-                                .h(px(30.))
-                                .px(px(12.))
-                                .rounded(px(6.))
-                                .bg(palette.primary)
-                                .hover(|s| s.bg(palette.primary_hover))
-                                .items_center()
-                                .gap(px(6.))
-                                .cursor_pointer()
-                                .text_size(px(12.))
-                                .font_medium()
-                                .text_color(gpui_kit::white())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.run_check(None, true, window, cx);
-                                }))
-                                .child(Icon::new(IconName::RefreshCw).size(px(13.)))
-                                .child(t.t("health.run-all")),
-                        ),
-                );
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .text_color(palette.text_3)
+                    .child(format!(
+                        "{} · {}: {}",
+                        t.t("health.subtitle"),
+                        t.t("health.last-run"),
+                        last_run_text
+                    )),
+            );
 
         let mut groups = v_flex()
             .w_full()
             .max_w(px(880.))
             .mx_auto()
-            .px(px(36.))
+            .px(side_px)
             .py(px(20.))
             .gap(px(8.));
 
@@ -551,7 +568,7 @@ impl Render for HealthView {
                         .opacity(p)
                         .w(px(modal_w))
                         .h(px(modal_h))
-                        .rounded(px(10.))
+                        .rounded(px(8.))
                         .border_1()
                         .border_color(palette.border_strong)
                         .shadow_xl()
@@ -572,7 +589,7 @@ impl Render for HealthView {
             .when_some(self.notice.clone(), |col, msg| {
                 col.child(
                     div()
-                        .px(px(36.))
+                        .px(side_px)
                         .pt(px(8.))
                         .text_size(px(12.))
                         .text_color(palette.primary)

@@ -78,6 +78,24 @@ enum ActiveModal {
     },
 }
 
+impl ActiveModal {
+    fn kind_key(&self) -> &'static str {
+        match self {
+            Self::AddTask(_) => "add-task",
+            Self::CreateTorrent(_) => "create-torrent",
+            Self::EditTask(_) => "edit-task",
+            Self::Login(_) => "login",
+            Self::Schedule { .. } => "schedule",
+            Self::About { .. } => "about",
+            Self::ConfirmQuit => "confirm-quit",
+            Self::ConfirmDelete { .. } => "confirm-delete",
+            Self::MissedSchedules { .. } => "missed-schedules",
+            Self::Cloudflare { .. } => "cloudflare",
+            Self::ScriptApproval { .. } => "script-approval",
+        }
+    }
+}
+
 pub struct WorkspaceView {
     core: Arc<RisukoCore>,
     focus_handle: FocusHandle,
@@ -361,6 +379,7 @@ impl WorkspaceView {
             CoreEvent::GlobalStatUpdated {
                 download_speed,
                 upload_speed,
+                num_active,
                 ..
             } => {
                 self.download_speed = download_speed;
@@ -372,7 +391,14 @@ impl WorkspaceView {
                     .and_then(|c| c.get("tray-speedometer").and_then(Value::as_bool))
                     .unwrap_or(false);
                 let t = self.core.i18n();
-                tray::update_tray_speed(cx, download_speed, upload_speed, show_speed, &t);
+                tray::update_tray_speed(
+                    cx,
+                    download_speed,
+                    upload_speed,
+                    num_active,
+                    show_speed,
+                    &t,
+                );
                 cx.notify();
             }
             CoreEvent::DownloadComplete { name, .. } => {
@@ -1346,6 +1372,7 @@ impl Render for WorkspaceView {
         let modal_overlay = if modal_sample.should_render() {
             self.modal.as_ref().map(|m| {
                 let p = modal_sample.progress.clamp(0.0, 1.0);
+                let kind_key = m.kind_key();
                 let content = match m {
                     ActiveModal::AddTask(v) => v.clone().into_any_element(),
                     ActiveModal::CreateTorrent(v) => v.clone().into_any_element(),
@@ -1612,10 +1639,16 @@ impl Render for WorkspaceView {
                         div()
                             .id("workspace-modal-card")
                             .relative()
-                            .top(px((1.0 - p) * 6.0))
-                            .opacity(p)
+                            .when(!self.modal_open, |el| {
+                                el.top(px((1.0 - p) * 6.0)).opacity(p)
+                            })
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(content),
+                            .child(mo_enter(
+                                div().child(content),
+                                SharedString::from(format!("workspace-modal-kind-{kind_key}")),
+                                EnterPreset::DialogEnter,
+                                cx,
+                            )),
                     )
             })
         } else {

@@ -16,6 +16,7 @@ pub enum EnterPreset {
     Fade,
     LogoPop,
     PromptIn,
+    DialogEnter,
 }
 
 pub fn risuko_ease_out() -> impl Fn(f32) -> f32 + 'static {
@@ -63,6 +64,10 @@ pub fn mo_enter<E: IntoElement + Styled + 'static>(
             .ease(risuko_ease_out())
             .fade(0.0, 1.0)
             .slide_y(px(-4.0), px(0.0)),
+        EnterPreset::DialogEnter => EffectTransition::new(Duration::from_millis(160))
+            .ease(risuko_ease_out())
+            .fade(0.0, 1.0)
+            .slide_y(px(6.0), px(0.0)),
     };
     effect.apply(el.relative(), id).into_any_element()
 }

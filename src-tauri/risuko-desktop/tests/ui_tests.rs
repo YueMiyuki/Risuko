@@ -4,8 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::base::LayoutDirection;
+use gpui_kit::component::theme::Theme;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{point, px, AppContext as _, TestAppContext, WindowOptions};
+use gpui_kit::{
+    point, px, size, AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions,
+};
 use risuko_core::i18n::I18n;
 use risuko_core::paths::AppPaths;
 use risuko_core::RisukoCore;
@@ -370,4 +373,118 @@ fn flyout_and_clip_prompt_render_cleanly(cx: &mut TestAppContext) {
         window.render_frame(cx);
     })
     .expect("render clip prompt");
+}
+
+#[gpui_kit::test]
+fn create_torrent_health_bounds_and_preferences_layout(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true);
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(860.), px(640.)),
+        ))),
+        ..Default::default()
+    };
+    let (handle, _) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(ShellBus::new());
+        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
+        risuko_desktop::ui::theme::apply_risuko_theme(
+            &json!({ "theme": "dark", "font-family": "mono" }),
+            gpui_kit::WindowAppearance::Dark,
+            cx,
+        );
+        let theme = Theme::global(cx);
+        assert_eq!(theme.radius, px(6.0));
+        assert_eq!(theme.radius_lg, px(8.0));
+        assert_eq!(theme.colors.primary_foreground, gpui_kit::white());
+        assert_eq!(theme.colors.switch_thumb, gpui_kit::white());
+
+        gpui_kit::open_window(opts, cx, |window, cx| {
+            cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
+        })
+        .expect("open window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        window.click("sidebar-add-task", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("add-task-dialog").is_some());
+
+        window.click("add-open-create-torrent", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("create-torrent-dialog").is_some(),
+            "clicking Create Torrent inside Add Task must open CreateTorrentView"
+        );
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .expect("create torrent transition");
+
+    cx.executor().advance_clock(Duration::from_millis(220));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("create-torrent-dialog").is_none());
+
+        window.click("nav-health", cx);
+        window.render_frame(cx);
+        let vw = window.viewport_size().width;
+        let run_all = window
+            .try_find("health-full")
+            .expect("health-full button must exist");
+        let logs_btn = window
+            .try_find("health-toggle-logs")
+            .expect("health-toggle-logs button must exist");
+        assert!(
+            run_all.bounds().right() <= vw,
+            "health-full button overflows viewport: right={:?}, viewport={:?}",
+            run_all.bounds().right(),
+            vw
+        );
+        assert!(
+            logs_btn.bounds().right() <= vw,
+            "health-toggle-logs button overflows viewport: right={:?}, viewport={:?}",
+            logs_btn.bounds().right(),
+            vw
+        );
+
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        for id in [
+            "pref-tab-basic",
+            "pref-tab-appearance",
+            "pref-tab-advanced",
+            "pref-tab-usenet",
+            "pref-tab-sinks",
+            "pref-tab-sync",
+        ] {
+            let tab = window.try_find(id).expect("pref tab must exist");
+            assert!(
+                tab.bounds().right() <= vw,
+                "pref tab {id} overflows viewport: right={:?}, viewport={:?}",
+                tab.bounds().right(),
+                vw
+            );
+        }
+
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        for id in ["theme-card-auto", "theme-card-light", "theme-card-dark"] {
+            assert!(window.try_find(id).is_some(), "missing {id}");
+        }
+
+        window.click("pref-tab-advanced", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sw-doh-enable").is_some());
+        window.click("sw-doh-enable", cx);
+        window.render_frame(cx);
+    })
+    .expect("health and preferences assertions");
 }

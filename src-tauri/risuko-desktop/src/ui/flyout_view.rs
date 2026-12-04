@@ -17,7 +17,9 @@ use serde_json::Value;
 
 use crate::shell::{os_services, ShellBus, ShellCommand};
 
-use super::motion::{inline_presence, mo_enter, segmented_pill_overlay, EnterPreset};
+use super::motion::{
+    inline_presence, mo_enter, segmented_pill_overlay, smooth_f32, smooth_px, EnterPreset,
+};
 use super::theme::RisukoPalette;
 use super::{
     run_on_core, spawn_on_core, status_bar_color, status_dot_color, task_gid, task_name,
@@ -36,6 +38,7 @@ pub struct FlyoutView {
     counts: TaskCounts,
     dl_speed: u64,
     ul_speed: u64,
+    hovered_gid: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -60,6 +63,7 @@ impl FlyoutView {
             if window.is_window_active() {
                 this.was_active = true;
             } else if this.was_active {
+                this.hovered_gid = None;
                 if let Some(bus) = cx.try_global::<ShellBus>() {
                     bus.send(ShellCommand::HideFlyout);
                 }
@@ -78,6 +82,7 @@ impl FlyoutView {
             counts: TaskCounts::default(),
             dl_speed: 0,
             ul_speed: 0,
+            hovered_gid: None,
             _subs: vec![sub_search, sub_active],
         };
         view.refresh(window, cx);
@@ -96,6 +101,11 @@ impl FlyoutView {
             if let Ok(Ok(snap)) = rx.await {
                 let _ = this.update(cx, |v, cx| {
                     v.tasks = snap.tasks;
+                    if let Some(ref hovered) = v.hovered_gid {
+                        if !v.tasks.iter().any(|t| task_gid(t) == hovered.as_str()) {
+                            v.hovered_gid = None;
+                        }
+                    }
                     v.counts = snap.counts;
                     v.dl_speed = snap.download_speed;
                     v.ul_speed = snap.upload_speed;
@@ -288,6 +298,7 @@ impl Render for FlyoutView {
         } else {
             for task in self.tasks.iter().take(24) {
                 let gid = task_gid(task).to_string();
+                let gid_h = gid.clone();
                 let gid_p = gid.clone();
                 let gid_d = gid.clone();
                 let st = task_status(task).to_string();
@@ -299,7 +310,23 @@ impl Render for FlyoutView {
                 let dot_col = status_dot_color(task, &palette);
                 let bar_col = status_bar_color(task, &palette);
                 let path_opt = task_primary_path(task);
-                let grp = SharedString::from(format!("fly-row-{gid}"));
+                let is_hovered = self.hovered_gid.as_deref() == Some(gid.as_str());
+                let btn_count = if path_opt.is_some() { 3.0 } else { 2.0 };
+                let actions_target_w = 8.0 + btn_count * 26.0 + (btn_count - 1.0) * 2.0;
+                let act_w = smooth_px(
+                    SharedString::from(format!("fly-act-w-{gid}")),
+                    px(if is_hovered { actions_target_w } else { 0.0 }),
+                    140,
+                    window,
+                    cx,
+                );
+                let act_op = smooth_f32(
+                    SharedString::from(format!("fly-act-op-{gid}")),
+                    if is_hovered { 1.0 } else { 0.0 },
+                    120,
+                    window,
+                    cx,
+                );
 
                 let status_icon = match st.as_str() {
                     "active" => IconName::ArrowDown,
@@ -311,17 +338,30 @@ impl Render for FlyoutView {
                 list = list.child(
                     h_flex()
                         .id(SharedString::from(format!("fly-item-{gid}")))
-                        .group(grp.clone())
+                        .w_full()
                         .px(px(8.))
                         .py(px(7.))
                         .rounded(px(6.))
+                        .when(is_hovered, |el| el.bg(palette.surface_1))
                         .hover(|s| s.bg(palette.surface_1))
+                        .on_hover(cx.listener(move |this, &hovered, _, cx| {
+                            if hovered {
+                                if this.hovered_gid.as_deref() != Some(gid_h.as_str()) {
+                                    this.hovered_gid = Some(gid_h.clone());
+                                    cx.notify();
+                                }
+                            } else if this.hovered_gid.as_deref() == Some(gid_h.as_str()) {
+                                this.hovered_gid = None;
+                                cx.notify();
+                            }
+                        }))
                         .items_center()
-                        .gap(px(8.))
                         .child(
                             h_flex()
                                 .w(px(26.))
                                 .h(px(26.))
+                                .when(!rtl, |el| el.mr(px(8.)))
+                                .when(rtl, |el| el.ml(px(8.)))
                                 .rounded_full()
                                 .bg(dot_col.opacity(0.14))
                                 .items_center()
@@ -387,96 +427,131 @@ impl Render for FlyoutView {
                                 ),
                         )
                         .child(
-                            h_flex()
-                                .gap(px(2.))
-                                .opacity(0.0)
-                                .group_hover(grp, |s| s.opacity(1.0))
+                            div()
+                                .w(act_w)
+                                .overflow_hidden()
+                                .flex_shrink_0()
+                                .opacity(act_op)
                                 .child(
                                     h_flex()
-                                        .id(SharedString::from(format!("fly-tog-{gid}")))
-                                        .w(px(26.))
-                                        .h(px(26.))
-                                        .rounded(px(6.))
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .text_color(palette.text_2)
-                                        .hover(|s| {
-                                            s.bg(palette.surface_2).text_color(palette.text_1)
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let g = gid_p.clone();
-                                            let s_cur = st_p.clone();
-                                            let rx = run_on_core(&this.core, |c| async move {
-                                                if s_cur == "active" {
-                                                    c.pause_task(&g).await
-                                                } else {
-                                                    c.unpause_task(&g).await
-                                                }
-                                            });
-                                            cx.spawn_in(window, async move |ent, cx| {
-                                                let _ = rx.await;
-                                                let _ =
-                                                    ent.update_in(cx, |v, w, cx| v.refresh(w, cx));
-                                            })
-                                            .detach();
-                                        }))
+                                        .when(!rtl, |el| el.pl(px(8.)))
+                                        .when(rtl, |el| el.pr(px(8.)))
+                                        .gap(px(2.))
                                         .child(
-                                            Icon::new(if st == "active" {
-                                                IconName::Pause
-                                            } else {
-                                                IconName::Play
-                                            })
-                                            .size(px(13.)),
-                                        ),
-                                )
-                                .when_some(path_opt, |r, p| {
-                                    r.child(
-                                        h_flex()
-                                            .id(SharedString::from(format!("fly-dir-{gid}")))
-                                            .w(px(26.))
-                                            .h(px(26.))
-                                            .rounded(px(6.))
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_color(palette.text_2)
-                                            .hover(|s| {
-                                                s.bg(palette.surface_2).text_color(palette.text_1)
-                                            })
-                                            .on_click(move |_, _, _| {
-                                                let _ =
-                                                    os_services::reveal_in_folder(Path::new(&p));
-                                            })
-                                            .child(Icon::new(IconName::Folder).size(px(13.))),
-                                    )
-                                })
-                                .child(
-                                    h_flex()
-                                        .id(SharedString::from(format!("fly-del-{gid}")))
-                                        .w(px(26.))
-                                        .h(px(26.))
-                                        .rounded(px(6.))
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .text_color(palette.text_2)
-                                        .hover(|s| {
-                                            s.bg(palette.surface_2).text_color(palette.danger)
+                                            h_flex()
+                                                .id(SharedString::from(format!("fly-tog-{gid}")))
+                                                .w(px(26.))
+                                                .h(px(26.))
+                                                .rounded(px(6.))
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_color(palette.text_2)
+                                                .hover(|s| {
+                                                    s.bg(palette.surface_2)
+                                                        .text_color(palette.text_1)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        let g = gid_p.clone();
+                                                        let s_cur = st_p.clone();
+                                                        let rx = run_on_core(
+                                                            &this.core,
+                                                            |c| async move {
+                                                                if s_cur == "active" {
+                                                                    c.pause_task(&g).await
+                                                                } else {
+                                                                    c.unpause_task(&g).await
+                                                                }
+                                                            },
+                                                        );
+                                                        cx.spawn_in(
+                                                            window,
+                                                            async move |ent, cx| {
+                                                                let _ = rx.await;
+                                                                let _ = ent
+                                                                    .update_in(cx, |v, w, cx| {
+                                                                        v.refresh(w, cx)
+                                                                    });
+                                                            },
+                                                        )
+                                                        .detach();
+                                                    },
+                                                ))
+                                                .child(
+                                                    Icon::new(if st == "active" {
+                                                        IconName::Pause
+                                                    } else {
+                                                        IconName::Play
+                                                    })
+                                                    .size(px(13.)),
+                                                ),
+                                        )
+                                        .when_some(path_opt, |r, p| {
+                                            r.child(
+                                                h_flex()
+                                                    .id(SharedString::from(format!(
+                                                        "fly-dir-{gid}"
+                                                    )))
+                                                    .w(px(26.))
+                                                    .h(px(26.))
+                                                    .rounded(px(6.))
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_color(palette.text_2)
+                                                    .hover(|s| {
+                                                        s.bg(palette.surface_2)
+                                                            .text_color(palette.text_1)
+                                                    })
+                                                    .on_click(move |_, _, _| {
+                                                        let _ = os_services::reveal_in_folder(
+                                                            Path::new(&p),
+                                                        );
+                                                    })
+                                                    .child(
+                                                        Icon::new(IconName::Folder).size(px(13.)),
+                                                    ),
+                                            )
                                         })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let g = gid_d.clone();
-                                            let rx = run_on_core(&this.core, |c| async move {
-                                                c.remove_task(&g, false).await
-                                            });
-                                            cx.spawn_in(window, async move |ent, cx| {
-                                                let _ = rx.await;
-                                                let _ =
-                                                    ent.update_in(cx, |v, w, cx| v.refresh(w, cx));
-                                            })
-                                            .detach();
-                                        }))
-                                        .child(Icon::new(IconName::Trash).size(px(13.))),
+                                        .child(
+                                            h_flex()
+                                                .id(SharedString::from(format!("fly-del-{gid}")))
+                                                .w(px(26.))
+                                                .h(px(26.))
+                                                .rounded(px(6.))
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_color(palette.text_2)
+                                                .hover(|s| {
+                                                    s.bg(palette.surface_2)
+                                                        .text_color(palette.danger)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        let g = gid_d.clone();
+                                                        let rx = run_on_core(
+                                                            &this.core,
+                                                            |c| async move {
+                                                                c.remove_task(&g, false).await
+                                                            },
+                                                        );
+                                                        cx.spawn_in(
+                                                            window,
+                                                            async move |ent, cx| {
+                                                                let _ = rx.await;
+                                                                let _ = ent
+                                                                    .update_in(cx, |v, w, cx| {
+                                                                        v.refresh(w, cx)
+                                                                    });
+                                                            },
+                                                        )
+                                                        .detach();
+                                                    },
+                                                ))
+                                                .child(Icon::new(IconName::Trash).size(px(13.))),
+                                        ),
                                 ),
                         ),
                 );
@@ -498,7 +573,7 @@ impl Render for FlyoutView {
                 .bg(palette.bg)
                 .border_1()
                 .border_color(palette.border_strong)
-                .rounded(px(10.))
+                .rounded(px(8.))
                 .overflow_hidden()
                 .child(
                     h_flex()

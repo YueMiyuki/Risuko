@@ -657,7 +657,7 @@ impl Render for AddTaskView {
             .id("add-task-dialog")
             .w(px(580.))
             .max_h(px(660.))
-            .rounded(px(10.))
+            .rounded(px(8.))
             .bg(palette.bg)
             .border_1()
             .border_color(palette.border_strong)
@@ -709,7 +709,8 @@ impl Render for AddTaskView {
                                         (this.on_create_torrent)(window, cx);
                                     }))
                                     .child(Icon::new(IconName::FilePlus).size(px(13.)))
-                                    .child(t.t("task.create-torrent")),
+                                    .child(t.t("task.create-torrent"))
+                                    .test_support(),
                             )
                             .child(
                                 h_flex()

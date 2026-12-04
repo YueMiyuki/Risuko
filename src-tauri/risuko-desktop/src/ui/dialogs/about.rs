@@ -67,7 +67,7 @@ pub fn render_about_dialog(
     v_flex()
         .id("about-dialog")
         .w(px(420.))
-        .rounded(px(12.))
+        .rounded(px(8.))
         .bg(palette.bg)
         .border_1()
         .border_color(palette.border_strong)

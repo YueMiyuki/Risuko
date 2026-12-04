@@ -359,7 +359,7 @@ impl Render for EditTaskView {
 
         v_flex()
             .w(px(576.))
-            .rounded(px(10.))
+            .rounded(px(8.))
             .bg(palette.bg)
             .border_1()
             .border_color(palette.border_strong)

@@ -27,7 +27,7 @@ pub fn render_legal_gate(
             v_flex()
                 .w(px(480.))
                 .p(px(24.))
-                .rounded(px(12.))
+                .rounded(px(8.))
                 .bg(palette.bg)
                 .border_1()
                 .border_color(palette.border_strong)

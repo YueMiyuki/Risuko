@@ -1,18 +1,19 @@
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, rgb, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    canvas, div, px, rgb, App, AppContext as _, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::engine::upload::{
     FtpConfig, PostUploadAction, S3Config, SftpConfig, SinkConfig, UploadRule, UploadSinkRecord,
@@ -121,9 +122,17 @@ enum SinkKindChoice {
     Ftp,
 }
 
+#[derive(Default)]
+struct PrefTabBounds {
+    strip_origin: (f32, f32),
+    tabs: [(f32, f32, f32); 6],
+    placed: (f32, f32),
+}
+
 pub struct PreferencesView {
     core: Arc<RisukoCore>,
     tab: PrefTab,
+    tab_bounds: Rc<RefCell<PrefTabBounds>>,
     config: Value,
     search_input: Entity<InputState>,
     dir_input: Entity<InputState>,
@@ -287,6 +296,7 @@ impl PreferencesView {
         let mut view = Self {
             core,
             tab: PrefTab::Basic,
+            tab_bounds: Rc::new(RefCell::new(PrefTabBounds::default())),
             config,
             search_input,
             dir_input,
@@ -590,25 +600,7 @@ impl PreferencesView {
             let preview = match val {
                 "light" => mini_shell_preview(false, palette.primary),
                 "dark" => mini_shell_preview(true, palette.primary),
-                _ => h_flex()
-                    .w(px(88.))
-                    .h(px(56.))
-                    .rounded(px(8.))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w(px(44.))
-                            .h_full()
-                            .overflow_hidden()
-                            .child(mini_shell_preview(false, palette.primary)),
-                    )
-                    .child(
-                        div()
-                            .w(px(44.))
-                            .h_full()
-                            .overflow_hidden()
-                            .child(mini_shell_preview(true, palette.primary)),
-                    ),
+                _ => auto_shell_preview(palette.primary),
             };
 
             row = row.child(
@@ -622,7 +614,7 @@ impl PreferencesView {
                     }))
                     .child(
                         div()
-                            .rounded(px(8.))
+                            .rounded(px(6.))
                             .p(px(2.))
                             .border_2()
                             .border_color(if active {
@@ -642,7 +634,8 @@ impl PreferencesView {
                                 palette.text_2
                             })
                             .child(lbl),
-                    ),
+                    )
+                    .test_support(),
             );
         }
         row
@@ -654,46 +647,142 @@ fn mini_shell_preview(dark: bool, primary: gpui_kit::Hsla) -> gpui_kit::Div {
     let sb = if dark { rgb(0x161616) } else { rgb(0xf8f8f9) };
     let bar = if dark { rgb(0x282828) } else { rgb(0xe5e7eb) };
     h_flex()
-        .w(px(88.))
-        .h(px(56.))
-        .rounded(px(6.))
-        .overflow_hidden()
-        .bg(bg)
+        .w(px(84.))
+        .h(px(52.))
+        .rounded(px(4.))
         .child(
             v_flex()
-                .w(px(24.))
+                .w(px(22.))
                 .h_full()
                 .bg(sb)
+                .rounded_tl(px(4.))
+                .rounded_bl(px(4.))
                 .p(px(4.))
                 .gap(px(4.))
-                .child(div().w(px(14.)).h(px(4.)).rounded(px(2.)).bg(primary))
-                .child(div().w(px(14.)).h(px(3.)).rounded(px(1.)).bg(bar))
-                .child(div().w(px(12.)).h(px(3.)).rounded(px(1.)).bg(bar)),
+                .child(div().w(px(13.)).h(px(4.)).rounded(px(2.)).bg(primary))
+                .child(div().w(px(13.)).h(px(3.)).rounded(px(1.)).bg(bar))
+                .child(div().w(px(10.)).h(px(3.)).rounded(px(1.)).bg(bar)),
         )
         .child(
             v_flex()
                 .flex_1()
                 .h_full()
+                .bg(bg)
+                .rounded_tr(px(4.))
+                .rounded_br(px(4.))
                 .p(px(6.))
                 .gap(px(5.))
-                .child(div().w(px(26.)).h(px(4.)).rounded(px(2.)).bg(bar))
+                .child(div().w(px(24.)).h(px(4.)).rounded(px(2.)).bg(bar))
                 .child(
                     v_flex()
                         .gap(px(3.))
                         .child(div().w_full().h(px(3.)).rounded_full().bg(primary))
-                        .child(div().w(px(34.)).h(px(3.)).rounded_full().bg(bar)),
+                        .child(div().w(px(32.)).h(px(3.)).rounded_full().bg(bar)),
                 )
                 .child(
                     v_flex()
                         .gap(px(3.))
                         .child(
                             div()
-                                .w(px(42.))
+                                .w(px(38.))
                                 .h(px(3.))
                                 .rounded_full()
                                 .bg(primary.opacity(0.6)),
                         )
-                        .child(div().w(px(28.)).h(px(3.)).rounded_full().bg(bar)),
+                        .child(div().w(px(26.)).h(px(3.)).rounded_full().bg(bar)),
+                ),
+        )
+}
+
+fn auto_shell_preview(primary: gpui_kit::Hsla) -> gpui_kit::Div {
+    let l_bg = rgb(0xffffff);
+    let l_sb = rgb(0xf8f8f9);
+    let l_bar = rgb(0xe5e7eb);
+    let d_bg = rgb(0x111111);
+    let d_sb = rgb(0x161616);
+    let d_bar = rgb(0x282828);
+    h_flex()
+        .w(px(84.))
+        .h(px(52.))
+        .rounded(px(4.))
+        .child(
+            v_flex()
+                .w(px(13.))
+                .h_full()
+                .bg(l_sb)
+                .rounded_tl(px(4.))
+                .rounded_bl(px(4.))
+                .p(px(3.))
+                .gap(px(4.))
+                .child(div().w_full().h(px(3.5)).rounded(px(1.5)).bg(primary))
+                .child(div().w_full().h(px(2.5)).rounded(px(1.)).bg(l_bar))
+                .child(div().w(px(5.)).h(px(2.5)).rounded(px(1.)).bg(l_bar)),
+        )
+        .child(
+            v_flex()
+                .w(px(29.))
+                .h_full()
+                .bg(l_bg)
+                .p(px(5.))
+                .gap(px(5.))
+                .child(div().w(px(16.)).h(px(3.5)).rounded(px(1.5)).bg(l_bar))
+                .child(
+                    v_flex()
+                        .gap(px(3.))
+                        .child(div().w_full().h(px(3.)).rounded_full().bg(primary))
+                        .child(div().w(px(14.)).h(px(3.)).rounded_full().bg(l_bar)),
+                )
+                .child(
+                    v_flex()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .w(px(17.))
+                                .h(px(3.))
+                                .rounded_full()
+                                .bg(primary.opacity(0.6)),
+                        )
+                        .child(div().w(px(12.)).h(px(3.)).rounded_full().bg(l_bar)),
+                ),
+        )
+        .child(
+            v_flex()
+                .w(px(13.))
+                .h_full()
+                .bg(d_sb)
+                .p(px(3.))
+                .gap(px(4.))
+                .child(div().w_full().h(px(3.5)).rounded(px(1.5)).bg(primary))
+                .child(div().w_full().h(px(2.5)).rounded(px(1.)).bg(d_bar))
+                .child(div().w(px(5.)).h(px(2.5)).rounded(px(1.)).bg(d_bar)),
+        )
+        .child(
+            v_flex()
+                .w(px(29.))
+                .h_full()
+                .bg(d_bg)
+                .rounded_tr(px(4.))
+                .rounded_br(px(4.))
+                .p(px(5.))
+                .gap(px(5.))
+                .child(div().w(px(16.)).h(px(3.5)).rounded(px(1.5)).bg(d_bar))
+                .child(
+                    v_flex()
+                        .gap(px(3.))
+                        .child(div().w_full().h(px(3.)).rounded_full().bg(primary))
+                        .child(div().w(px(14.)).h(px(3.)).rounded_full().bg(d_bar)),
+                )
+                .child(
+                    v_flex()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .w(px(17.))
+                                .h(px(3.))
+                                .rounded_full()
+                                .bg(primary.opacity(0.6)),
+                        )
+                        .child(div().w(px(12.)).h(px(3.)).rounded_full().bg(d_bar)),
                 ),
         )
 }
@@ -750,13 +839,27 @@ impl Render for PreferencesView {
             ),
         ];
 
-        let tab_width = 108.0f32;
-        let pill_x = glide_pill(
-            "settings-tab-pill-x",
-            px(self.tab.index() as f32 * (tab_width + 4.0)),
-            window,
-            cx,
-        );
+        let active_ix = self.tab.index();
+        let (target_x, target_w, use_gliding_pill) = {
+            let mut b = self.tab_bounds.borrow_mut();
+            let (tx, _ty, tw) = b.tabs[active_ix];
+            let single_row = b.tabs.iter().all(|t| t.2 > 0.0)
+                && b.tabs.iter().all(|t| (t.1 - b.tabs[0].1).abs() < 4.0);
+            let rel_x = (tx - b.strip_origin.0).max(0.0);
+            if single_row && tw > 0.0 {
+                b.placed = (rel_x, tw);
+                (rel_x, tw, true)
+            } else {
+                (0.0, 0.0, false)
+            }
+        };
+        let pill_x = glide_pill("settings-tab-pill-x", px(target_x), window, cx);
+        let pill_w = glide_pill("settings-tab-pill-w", px(target_w), window, cx);
+        let pill_bg = if palette.is_dark {
+            palette.surface_2
+        } else {
+            palette.bg
+        };
         let usenet_form_sample = inline_presence(
             "pref-add-usenet",
             !has_search && self.tab == PrefTab::Usenet && self.show_usenet_form,
@@ -774,37 +877,98 @@ impl Render for PreferencesView {
             cx,
         );
 
-        let mut tab_strip = h_flex().relative().gap(px(4.));
-        tab_strip = tab_strip.child(
-            div()
+        let bounds_for_strip = self.tab_bounds.clone();
+        let mut tab_strip = h_flex()
+            .relative()
+            .flex_wrap()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface_1)
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_for_strip.borrow_mut().strip_origin =
+                            (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                    },
+                    |_, _, _, _| {},
+                )
                 .absolute()
-                .top_0()
-                .bottom_0()
-                .left(pill_x)
-                .w(px(tab_width))
-                .rounded(px(6.))
-                .bg(palette.primary_soft),
-        );
-        for &(tb, id, key, icon) in tabs {
+                .inset_0()
+                .size_full(),
+            );
+        if use_gliding_pill {
+            tab_strip = tab_strip.child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(pill_x)
+                    .w(pill_w)
+                    .h(px(28.))
+                    .rounded(px(5.))
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(palette.border),
+            );
+        }
+        let weak_view = cx.entity().downgrade();
+        for (idx, &(tb, id, key, icon)) in tabs.iter().enumerate() {
             let active = self.tab == tb;
+            let bounds_for_tab = self.tab_bounds.clone();
+            let weak_for_tab = weak_view.clone();
             tab_strip = tab_strip.child(
                 h_flex()
                     .id(id)
-                    .w(px(tab_width))
-                    .h(px(30.))
-                    .px(px(8.))
-                    .rounded(px(6.))
+                    .relative()
+                    .h(px(28.))
+                    .px(px(12.))
+                    .rounded(px(5.))
+                    .flex_shrink_0()
                     .items_center()
-                    .justify_center()
                     .gap(px(6.))
                     .cursor_pointer()
-                    .when(!active, |el| {
-                        el.hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+                    .when(!use_gliding_pill && active, |el| {
+                        el.bg(pill_bg).border_1().border_color(palette.border)
                     })
+                    .when(!active, |el| el.hover(|s| s.text_color(palette.text_1)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tb;
                         cx.notify();
                     }))
+                    .child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                let bx = f32::from(bounds.origin.x);
+                                let by = f32::from(bounds.origin.y);
+                                let bw = f32::from(bounds.size.width);
+                                let mut b = bounds_for_tab.borrow_mut();
+                                b.tabs[idx] = (bx, by, bw);
+                                if active {
+                                    let rel_x = (bx - b.strip_origin.0).max(0.0);
+                                    let all_measured = b.tabs.iter().all(|t| t.2 > 0.0);
+                                    let single_row = all_measured
+                                        && b.tabs.iter().all(|t| (t.1 - b.tabs[0].1).abs() < 4.0);
+                                    if single_row
+                                        && ((rel_x - b.placed.0).abs() > 0.5
+                                            || (bw - b.placed.1).abs() > 0.5)
+                                    {
+                                        b.placed = (rel_x, bw);
+                                        let weak = weak_for_tab.clone();
+                                        window.defer(cx, move |_, cx| {
+                                            let _ = weak.update(cx, |_, cx| cx.notify());
+                                        });
+                                    }
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     .child(Icon::new(icon).size(px(14.)).text_color(if active {
                         palette.primary
                     } else {
@@ -812,6 +976,7 @@ impl Render for PreferencesView {
                     }))
                     .child(
                         div()
+                            .whitespace_nowrap()
                             .text_size(px(12.5))
                             .font_medium()
                             .text_color(if active {
@@ -819,12 +984,17 @@ impl Render for PreferencesView {
                             } else {
                                 palette.text_2
                             })
-                            .truncate()
                             .child(t.t(key)),
                     )
                     .test_support(),
             );
         }
+
+        let side_px = if window.viewport_size().width < px(680.) {
+            px(20.)
+        } else {
+            px(36.)
+        };
 
         #[cfg(not(target_os = "macos"))]
         let header_pr = px(128.);
@@ -832,7 +1002,7 @@ impl Render for PreferencesView {
         let header_pr = px(0.);
 
         let header = h_flex()
-            .mx(px(36.))
+            .mx(side_px)
             .pt(px(8.))
             .pb(px(8.))
             .pr(header_pr)
@@ -3728,7 +3898,7 @@ impl Render for PreferencesView {
             .child(header)
             .child(
                 h_flex()
-                    .px(px(36.))
+                    .px(side_px)
                     .py(px(8.))
                     .border_b_1()
                     .border_color(palette.border)
@@ -3737,7 +3907,7 @@ impl Render for PreferencesView {
             .when_some(self.status_notice.clone(), |col, msg| {
                 col.child(
                     div()
-                        .px(px(36.))
+                        .px(side_px)
                         .pt(px(8.))
                         .text_size(px(12.))
                         .text_color(palette.primary)
@@ -3904,16 +4074,43 @@ fn left_switch_row(
     on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     h_flex()
+        .id(id)
+        .min_w_0()
+        .py(px(4.))
         .items_start()
         .gap(px(10.))
-        .child(Switch::new(id).checked(checked).on_change(on_change))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| on_change(&!checked, window, cx))
+        .child(
+            h_flex()
+                .mt(px(2.))
+                .w(px(16.))
+                .h(px(16.))
+                .flex_shrink_0()
+                .rounded(px(4.))
+                .border_1()
+                .items_center()
+                .justify_center()
+                .when(checked, |el| {
+                    el.bg(palette.primary).border_color(palette.primary).child(
+                        Icon::new(IconName::Check)
+                            .size(px(11.))
+                            .text_color(gpui_kit::white()),
+                    )
+                })
+                .when(!checked, |el| {
+                    el.bg(palette.surface_1).border_color(palette.border_strong)
+                }),
+        )
         .child(
             v_flex()
                 .flex_1()
+                .min_w_0()
                 .gap(px(2.))
                 .child(
                     div()
                         .text_size(px(13.))
+                        .font_medium()
                         .text_color(palette.text_1)
                         .child(label.to_string()),
                 )
@@ -3926,4 +4123,5 @@ fn left_switch_row(
                     )
                 }),
         )
+        .test_support()
 }

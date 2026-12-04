@@ -8,10 +8,14 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use super::os_services::updates_via_package_manager;
-use super::speedometer::{render_speedometer_rgba, BADGE_HEIGHT, BADGE_WIDTH};
+#[cfg(target_os = "macos")]
+use super::speedometer::{
+    render_speedometer_rgba, render_tray_template_rgba, BADGE_HEIGHT, BADGE_WIDTH,
+};
 use super::{ShellBus, ShellCommand};
 
-const TRAY_PNG: &[u8] = include_bytes!("../../../icons/icon.png");
+#[cfg(not(target_os = "macos"))]
+const TRAY_PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
 
 #[derive(Clone, Copy, Debug)]
 pub struct TrayAnchor {
@@ -23,18 +27,28 @@ pub struct TrayAnchor {
 
 pub struct TrayGlobal {
     tray: TrayIcon,
-    base_icon: Icon,
+    #[cfg(target_os = "macos")]
+    normal_icon: Icon,
+    #[cfg(target_os = "macos")]
+    active_icon: Icon,
     anchor: Arc<Mutex<Option<TrayAnchor>>>,
     last_tooltip: Mutex<String>,
+    #[cfg(target_os = "macos")]
     last_icon_hash: Mutex<u64>,
 }
 
 impl Global for TrayGlobal {}
 
+#[cfg(target_os = "macos")]
+fn decode_base_icon(active: bool) -> Result<Icon, String> {
+    let (rgba, w, h) = render_tray_template_rgba(active)?;
+    Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn decode_base_icon() -> Result<Icon, String> {
     let img = image::load_from_memory(TRAY_PNG)
         .map_err(|e| e.to_string())?
-        .resize_exact(44, 44, image::imageops::FilterType::Lanczos3)
         .into_rgba8();
     let (w, h) = img.dimensions();
     Icon::from_rgba(img.into_raw(), w, h).map_err(|e| e.to_string())
@@ -81,7 +95,16 @@ fn build_tray_menu(t: &I18n) -> Result<Menu, String> {
 }
 
 pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
-    let Ok(base_icon) = decode_base_icon() else {
+    #[cfg(target_os = "macos")]
+    let (normal_icon, active_icon) = match (decode_base_icon(false), decode_base_icon(true)) {
+        (Ok(normal), Ok(active)) => (normal, active),
+        _ => {
+            tracing::warn!("Failed to decode tray icon PNG");
+            return;
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let Ok(normal_icon) = decode_base_icon() else {
         tracing::warn!("Failed to decode tray icon PNG");
         return;
     };
@@ -138,10 +161,10 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
 
     let built = TrayIconBuilder::new()
         .with_id("main")
-        .with_icon(base_icon.clone())
+        .with_icon(normal_icon.clone())
         .with_menu(Box::new(menu))
         .with_tooltip("Risuko")
-        .with_icon_as_template(true)
+        .with_icon_as_template(cfg!(target_os = "macos"))
         .with_menu_on_left_click(false)
         .build();
 
@@ -149,9 +172,13 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
         Ok(tray) => {
             cx.set_global(TrayGlobal {
                 tray,
-                base_icon,
+                #[cfg(target_os = "macos")]
+                normal_icon,
+                #[cfg(target_os = "macos")]
+                active_icon,
                 anchor,
                 last_tooltip: Mutex::new("Risuko".to_string()),
+                #[cfg(target_os = "macos")]
                 last_icon_hash: Mutex::new(0),
             });
         }
@@ -174,6 +201,7 @@ pub fn update_tray_speed(
     cx: &App,
     download_speed: u64,
     upload_speed: u64,
+    num_active: u64,
     show_speedometer: bool,
     t: &I18n,
 ) {
@@ -201,9 +229,10 @@ pub fn update_tray_speed(
     #[cfg(target_os = "macos")]
     {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let active_badge = show_speedometer && (download_speed > 0 || upload_speed > 0);
-        active_badge.hash(&mut hasher);
-        if active_badge {
+        let active = num_active > 0;
+        show_speedometer.hash(&mut hasher);
+        active.hash(&mut hasher);
+        if show_speedometer {
             (download_speed / 1024).hash(&mut hasher);
             (upload_speed / 1024).hash(&mut hasher);
         }
@@ -211,27 +240,25 @@ pub fn update_tray_speed(
         if let Ok(mut last_hash) = global.last_icon_hash.lock() {
             if *last_hash != hash {
                 *last_hash = hash;
-                if active_badge {
-                    let rgba = render_speedometer_rgba(download_speed, upload_speed);
+                if show_speedometer {
+                    let rgba = render_speedometer_rgba(download_speed, upload_speed, active);
                     if let Ok(icon) = Icon::from_rgba(rgba, BADGE_WIDTH, BADGE_HEIGHT) {
                         let _ = global.tray.set_icon_with_as_template(Some(icon), true);
                     }
                 } else {
-                    let _ = global
-                        .tray
-                        .set_icon_with_as_template(Some(global.base_icon.clone()), true);
+                    let icon = if active {
+                        global.active_icon.clone()
+                    } else {
+                        global.normal_icon.clone()
+                    };
+                    let _ = global.tray.set_icon_with_as_template(Some(icon), true);
                 }
             }
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (
-            &global.base_icon,
-            &global.last_icon_hash,
-            render_speedometer_rgba,
-        );
-        let _ = (BADGE_WIDTH, BADGE_HEIGHT);
+        let _ = num_active;
         let mut _h = std::collections::hash_map::DefaultHasher::new();
         0u8.hash(&mut _h);
     }

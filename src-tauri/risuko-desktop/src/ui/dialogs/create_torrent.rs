@@ -7,7 +7,8 @@ use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window,
 };
 use risuko_bt::core::MetaVersion;
 use risuko_core::torrent_ops::{CreateTorrentRequest, CreateTorrentResult};
@@ -241,8 +242,9 @@ impl Render for CreateTorrentView {
         };
 
         v_flex()
+            .id("create-torrent-dialog")
             .w(px(560.))
-            .rounded(px(10.))
+            .rounded(px(8.))
             .bg(palette.bg)
             .border_1()
             .border_color(palette.border_strong)
@@ -545,5 +547,6 @@ impl Render for CreateTorrentView {
                             .child(t.t("task.create-torrent-create")),
                     ),
             )
+            .test_support()
     }
 }

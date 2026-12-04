@@ -240,7 +240,7 @@ impl Render for ShareView {
             center = center.child(
                 v_flex()
                     .p(px(32.))
-                    .rounded(px(10.))
+                    .rounded(px(8.))
                     .bg(palette.surface_1)
                     .border_1()
                     .border_color(palette.border)
@@ -404,7 +404,7 @@ impl Render for ShareView {
                                     let cell = (160.0 / qr.width.max(1) as f32).floor().max(2.0);
                                     let mut rows = v_flex()
                                         .p(px(10.))
-                                        .rounded(px(10.))
+                                        .rounded(px(8.))
                                         .bg(gpui_kit::white())
                                         .border_1()
                                         .border_color(palette.border);
@@ -423,7 +423,7 @@ impl Render for ShareView {
 
                         v_flex()
                             .p(px(20.))
-                            .rounded(px(10.))
+                            .rounded(px(8.))
                             .bg(palette.surface_1)
                             .border_1()
                             .border_color(palette.border)
@@ -643,7 +643,7 @@ impl Render for ShareView {
 
                         v_flex()
                             .p(px(20.))
-                            .rounded(px(10.))
+                            .rounded(px(8.))
                             .bg(palette.surface_1)
                             .border_1()
                             .border_color(palette.border)
@@ -745,7 +745,7 @@ impl Render for ShareView {
                 }
                 ShareTab::Receive => v_flex()
                     .p(px(20.))
-                    .rounded(px(10.))
+                    .rounded(px(8.))
                     .bg(palette.surface_1)
                     .border_1()
                     .border_color(palette.border)

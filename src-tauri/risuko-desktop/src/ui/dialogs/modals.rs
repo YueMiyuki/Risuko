@@ -17,7 +17,7 @@ fn dialog_shell(width: f32, palette: RisukoPalette) -> gpui_kit::Div {
         .w(px(width))
         .p(px(20.))
         .gap(px(14.))
-        .rounded(px(10.))
+        .rounded(px(8.))
         .bg(palette.bg)
         .border_1()
         .border_color(palette.border_strong)

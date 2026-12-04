@@ -1,5 +1,67 @@
-pub const BADGE_WIDTH: u32 = 88;
-pub const BADGE_HEIGHT: u32 = 44;
+use image::imageops::FilterType;
+
+pub const TRAY_ICON_SIZE: u32 = 32;
+pub const BADGE_WIDTH: u32 = 112;
+pub const BADGE_HEIGHT: u32 = 32;
+
+const TRAY_TEMPLATE_NORMAL_PNG: &[u8] =
+    include_bytes!("../../../../static/tray-dark-normal@2x.png");
+const TRAY_TEMPLATE_ACTIVE_PNG: &[u8] =
+    include_bytes!("../../../../static/tray-dark-active@2x.png");
+
+fn decode_template_glyph(active: bool, target_size: u32) -> Result<image::RgbaImage, String> {
+    let bytes = if active {
+        TRAY_TEMPLATE_ACTIVE_PNG
+    } else {
+        TRAY_TEMPLATE_NORMAL_PNG
+    };
+    let img = image::load_from_memory(bytes)
+        .map_err(|e| e.to_string())?
+        .resize_exact(target_size, target_size, FilterType::Lanczos3)
+        .into_rgba8();
+    Ok(img)
+}
+
+fn blit_template_glyph(
+    buf: &mut [u8],
+    buf_w: usize,
+    buf_h: usize,
+    glyph: &image::RgbaImage,
+    offset_x: usize,
+    offset_y: usize,
+) {
+    let (gw, gh) = glyph.dimensions();
+    for y in 0..gh as usize {
+        let dy = offset_y + y;
+        if dy >= buf_h {
+            continue;
+        }
+        for x in 0..gw as usize {
+            let dx = offset_x + x;
+            if dx >= buf_w {
+                continue;
+            }
+            let px = glyph.get_pixel(x as u32, y as u32);
+            let alpha = px[3];
+            if alpha > 0 {
+                let idx = (dy * buf_w + dx) * 4;
+                buf[idx] = 255;
+                buf[idx + 1] = 255;
+                buf[idx + 2] = 255;
+                buf[idx + 3] = alpha;
+            }
+        }
+    }
+}
+
+pub fn render_tray_template_rgba(active: bool) -> Result<(Vec<u8>, u32, u32), String> {
+    let w = TRAY_ICON_SIZE as usize;
+    let h = TRAY_ICON_SIZE as usize;
+    let glyph = decode_template_glyph(active, 28)?;
+    let mut buf = vec![0u8; w * h * 4];
+    blit_template_glyph(&mut buf, w, h, &glyph, 2, 2);
+    Ok((buf, TRAY_ICON_SIZE, TRAY_ICON_SIZE))
+}
 
 pub fn format_compact_speed(bytes_per_sec: u64) -> String {
     const KB: f64 = 1024.0;
@@ -21,17 +83,40 @@ pub fn format_compact_speed(bytes_per_sec: u64) -> String {
     }
 }
 
-pub fn render_speedometer_rgba(download_speed: u64, upload_speed: u64) -> Vec<u8> {
+pub fn render_speedometer_rgba(download_speed: u64, upload_speed: u64, active: bool) -> Vec<u8> {
     let w = BADGE_WIDTH as usize;
     let h = BADGE_HEIGHT as usize;
     let mut buf = vec![0u8; w * h * 4];
 
+    if let Ok(glyph) = decode_template_glyph(active, 28) {
+        blit_template_glyph(&mut buf, w, h, &glyph, 0, 2);
+    }
+
     let ul = format!("^{}", format_compact_speed(upload_speed));
     let dl = format!("v{}", format_compact_speed(download_speed));
 
-    draw_text(&mut buf, w, h, &ul, 4, 4, 2);
-    draw_text(&mut buf, w, h, &dl, 4, 24, 2);
+    draw_text_right_aligned(&mut buf, w, h, &ul, w.saturating_sub(2), 1, 2);
+    draw_text_right_aligned(&mut buf, w, h, &dl, w.saturating_sub(2), 17, 2);
     buf
+}
+
+fn draw_text_right_aligned(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    text: &str,
+    right_x: usize,
+    start_y: usize,
+    scale: usize,
+) {
+    let char_count = text.chars().count();
+    let text_w = if char_count == 0 {
+        0
+    } else {
+        char_count * 6 * scale - scale
+    };
+    let start_x = right_x.saturating_sub(text_w).max(32);
+    draw_text(buf, width, height, text, start_x, start_y, scale);
 }
 
 fn draw_text(
@@ -97,9 +182,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn renders_transparent_corner_tray_template() {
+        for active in [false, true] {
+            let (rgba, w, h) = render_tray_template_rgba(active).expect("decode tray template");
+            assert_eq!((w, h), (TRAY_ICON_SIZE, TRAY_ICON_SIZE));
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            assert_eq!(rgba[3], 0, "top-left corner must be transparent");
+            let br_alpha = rgba[((h - 1) * w + (w - 1)) as usize * 4 + 3];
+            assert_eq!(br_alpha, 0, "bottom-right corner must be transparent");
+            assert!(
+                rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+                "interior silhouette must contain opaque pixels"
+            );
+            let row18_gap_alpha = rgba[(18 * w + 4) as usize * 4 + 3];
+            assert_eq!(
+                row18_gap_alpha, 0,
+                "middle tray slot cutout must remain transparent"
+            );
+        }
+    }
+
+    #[test]
     fn renders_non_empty_speedometer_rgba() {
-        let rgba = render_speedometer_rgba(12 * 1024 * 1024, 512 * 1024);
+        let rgba = render_speedometer_rgba(12 * 1024 * 1024, 512 * 1024, true);
         assert_eq!(rgba.len(), (BADGE_WIDTH * BADGE_HEIGHT * 4) as usize);
-        assert!(rgba.iter().any(|&b| b > 0));
+        let w = BADGE_WIDTH as usize;
+        let has_left_icon =
+            (0..BADGE_HEIGHT as usize).any(|y| (0..28).any(|x| rgba[(y * w + x) * 4 + 3] > 200));
+        let has_right_text =
+            (0..BADGE_HEIGHT as usize).any(|y| (32..w).any(|x| rgba[(y * w + x) * 4 + 3] > 200));
+        assert!(has_left_icon, "speedometer must render tray icon on left");
+        assert!(
+            has_right_text,
+            "speedometer must render speed text on right"
+        );
     }
 }

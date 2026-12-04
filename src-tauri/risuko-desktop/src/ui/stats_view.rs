@@ -508,7 +508,7 @@ impl Render for StatsView {
 
             let speed_chart = v_flex()
                 .p(px(16.))
-                .rounded(px(10.))
+                .rounded(px(8.))
                 .bg(palette.surface_1)
                 .border_1()
                 .border_color(palette.border)
@@ -614,7 +614,7 @@ impl Render for StatsView {
                 .child(
                     v_flex()
                         .p(px(16.))
-                        .rounded(px(10.))
+                        .rounded(px(8.))
                         .bg(palette.surface_1)
                         .border_1()
                         .border_color(palette.border)
