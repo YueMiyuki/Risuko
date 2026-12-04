@@ -56,7 +56,7 @@ pub fn render_legal_gate(
                                 .id("legal-terms-link")
                                 .cursor_pointer()
                                 .on_click(|_, _, _| {
-                                    let _ = os_services::open_url("https://risuko.app/terms");
+                                    let _ = os_services::open_url("https://risuko.app/legal/terms");
                                 })
                                 .child(t.t("app.legal-terms")),
                         )
@@ -65,7 +65,8 @@ pub fn render_legal_gate(
                                 .id("legal-privacy-link")
                                 .cursor_pointer()
                                 .on_click(|_, _, _| {
-                                    let _ = os_services::open_url("https://risuko.app/privacy");
+                                    let _ =
+                                        os_services::open_url("https://risuko.app/legal/privacy");
                                 })
                                 .child(t.t("app.legal-privacy")),
                         ),

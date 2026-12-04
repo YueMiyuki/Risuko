@@ -135,6 +135,15 @@ fn all_i18n_keys_in_rust_sources_exist_in_en_us_and_zh_cn() {
 
 #[gpui_kit::test]
 fn legal_gate_accept_dismisses_overlay(cx: &mut TestAppContext) {
+    let legal_src = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ui/dialogs/legal_gate.rs"),
+    )
+    .expect("read legal_gate.rs");
+    assert!(legal_src.contains("https://risuko.app/legal/privacy"));
+    assert!(legal_src.contains("https://risuko.app/legal/terms"));
+    assert!(!legal_src.contains("https://risuko.app/privacy\""));
+    assert!(!legal_src.contains("https://risuko.app/terms\""));
+
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(false);
     let (handle, _) = cx.update(|cx| {
