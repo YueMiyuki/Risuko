@@ -663,20 +663,27 @@ fn normalize_method(method: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn multicall_methods_slice(params: &[Value]) -> &[Value] {
-    if let Some(methods) = params.first().and_then(Value::as_array) {
-        return methods;
+fn multicall_methods_index(params: &[Value]) -> Option<usize> {
+    if params.first().is_some_and(Value::is_array) {
+        return Some(0);
     }
     if params
         .first()
         .and_then(Value::as_str)
         .is_some_and(|s| s.starts_with("token:"))
+        && params.get(1).is_some_and(Value::is_array)
     {
-        if let Some(methods) = params.get(1).and_then(Value::as_array) {
-            return methods;
-        }
+        return Some(1);
     }
-    &[]
+    None
+}
+
+fn multicall_methods_slice(params: &[Value]) -> &[Value] {
+    multicall_methods_index(params)
+        .and_then(|idx| params.get(idx))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
 }
 
 #[cfg(test)]
@@ -685,22 +692,13 @@ fn extract_multicall_methods(params: &[Value]) -> Vec<Value> {
 }
 
 fn take_multicall_methods(mut params: Vec<Value>) -> Vec<Value> {
-    if params.first().is_some_and(Value::is_array) {
-        if let Value::Array(methods) = params.swap_remove(0) {
-            return methods;
-        }
+    let Some(idx) = multicall_methods_index(&params) else {
+        return Vec::new();
+    };
+    match params.swap_remove(idx) {
+        Value::Array(methods) => methods,
+        _ => Vec::new(),
     }
-    if params
-        .first()
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.starts_with("token:"))
-        && params.get(1).is_some_and(Value::is_array)
-    {
-        if let Value::Array(methods) = params.swap_remove(1) {
-            return methods;
-        }
-    }
-    Vec::new()
 }
 
 #[derive(Debug)]
@@ -1806,6 +1804,26 @@ mod tests {
         let params = vec![json!("secret"), json!([call])];
         let methods = extract_multicall_methods(&params);
         assert!(methods.is_empty());
+    }
+
+    #[test]
+    fn take_multicall_methods_matches_slice_across_shapes() {
+        let call = json!({
+            "methodName": "aria2.tellActive",
+            "params": ["token:secret", ["gid"]]
+        });
+        for params in [
+            vec![json!([call.clone()])],
+            vec![json!("token:secret"), json!([call.clone()])],
+            vec![json!("secret"), json!([call])],
+            vec![json!("token:secret")],
+            Vec::new(),
+        ] {
+            assert_eq!(
+                take_multicall_methods(params.clone()),
+                multicall_methods_slice(&params).to_vec()
+            );
+        }
     }
 
     #[tokio::test]

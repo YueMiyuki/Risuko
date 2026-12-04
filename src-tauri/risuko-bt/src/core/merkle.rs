@@ -121,18 +121,8 @@ pub fn pad_hash(blocks: u32) -> Id32 {
     if blocks <= 1 {
         return ZERO_ID;
     }
-    let level = blocks.next_power_of_two().trailing_zeros() as usize;
-    let table = zero_pad_table();
-    if level < table.len() {
-        return table[level];
-    }
-    let mut pad = *table.last().unwrap();
-    let mut span = 1u64 << (table.len() - 1);
-    while span < blocks as u64 {
-        pad = hash_pair(&pad, &pad);
-        span = span.saturating_mul(2);
-    }
-    pad
+    let level = (u32::BITS - (blocks - 1).leading_zeros()) as usize;
+    zero_pad_table()[level]
 }
 
 pub fn compute_root_with_pad(leaves: &[Id32], padded_len: usize, pad: Id32) -> Id32 {
@@ -1513,5 +1503,37 @@ mod tests {
         let mut bad = data[..16 * 1024].to_vec();
         bad[7] ^= 1;
         assert_eq!(verifier.verify(0, &bad), Err(VerifyError::HashMismatch));
+    }
+
+    #[test]
+    fn pad_hash_matches_reference_across_u32_boundaries() {
+        fn reference_pad_hash(blocks: u32) -> Id32 {
+            let mut pad = Id32([0u8; 32]);
+            let mut span = 1u32;
+            while span < blocks {
+                pad = hash_pair(&pad, &pad);
+                span = span.saturating_mul(2);
+            }
+            pad
+        }
+
+        for blocks in [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            1 << 31,
+            (1 << 31) + 1,
+            u32::MAX - 1,
+            u32::MAX,
+        ] {
+            assert_eq!(
+                pad_hash(blocks),
+                reference_pad_hash(blocks),
+                "blocks={blocks}"
+            );
+        }
     }
 }

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -689,9 +689,8 @@ async fn run_receive(
         }
         _ => {
             let collection = Collection::load(hash, &store).await?;
-            let mut created_dirs: std::collections::HashSet<PathBuf> =
-                std::collections::HashSet::new();
-            let mut targets: Vec<(iroh_blobs::Hash, PathBuf)> =
+            let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+            let mut planned: Vec<(iroh_blobs::Hash, PathBuf)> =
                 Vec::with_capacity(collection.len());
             for (name, child) in collection.iter() {
                 let target = dest_dir.join(sanitize_rel_path(name));
@@ -701,8 +700,14 @@ async fn run_receive(
                         created_dirs.insert(parent.to_path_buf());
                     }
                 }
-                let target = dedupe_path(target).await;
-                targets.push((*child, target));
+                planned.push((*child, target));
+            }
+            let mut reserved_targets: HashSet<ReservedPathKey> =
+                HashSet::with_capacity(planned.len());
+            let mut targets: Vec<(iroh_blobs::Hash, PathBuf)> = Vec::with_capacity(planned.len());
+            for (child, target) in planned {
+                let target = dedupe_path_with_reserved(target, &mut reserved_targets).await;
+                targets.push((child, target));
             }
             if targets.len() <= 1 {
                 if let Some((child, target)) = targets.into_iter().next() {
@@ -835,8 +840,34 @@ fn collect_dir(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>) 
     Ok(())
 }
 
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
+type ReservedPathKey = String;
+#[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+type ReservedPathKey = PathBuf;
+
+fn reservation_key(path: &Path) -> ReservedPathKey {
+    #[cfg(any(windows, target_os = "macos", target_os = "android"))]
+    {
+        path.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
+    {
+        path.to_path_buf()
+    }
+}
+
 async fn dedupe_path(target: PathBuf) -> PathBuf {
-    if !tokio::fs::try_exists(&target).await.unwrap_or(false) {
+    let mut reserved = HashSet::new();
+    dedupe_path_with_reserved(target, &mut reserved).await
+}
+
+async fn dedupe_path_with_reserved(
+    target: PathBuf,
+    reserved: &mut HashSet<ReservedPathKey>,
+) -> PathBuf {
+    let key = reservation_key(&target);
+    if !reserved.contains(&key) && !tokio::fs::try_exists(&target).await.unwrap_or(false) {
+        reserved.insert(key);
         return target;
     }
     let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -851,10 +882,15 @@ async fn dedupe_path(target: PathBuf) -> PathBuf {
             None => format!("{stem} ({n})"),
         };
         let candidate = parent.join(name);
-        if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+        let candidate_key = reservation_key(&candidate);
+        if !reserved.contains(&candidate_key)
+            && !tokio::fs::try_exists(&candidate).await.unwrap_or(false)
+        {
+            reserved.insert(candidate_key);
             return candidate;
         }
     }
+    reserved.insert(key);
     target
 }
 
@@ -1267,5 +1303,76 @@ mod tests {
         wait_until_gone(&data.join("recv-t2")).await;
         assert_eq!(files_under(receiving.path()), Vec::<PathBuf>::new());
         sender.cancel("t2").await;
+    }
+
+    #[tokio::test]
+    async fn dedupe_path_with_reserved_tracks_planned_and_existing_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path();
+        std::fs::write(dest.join("plain.txt"), b"existing").unwrap();
+
+        let mut reserved = HashSet::new();
+        let first = dedupe_path_with_reserved(dest.join("plain.txt"), &mut reserved).await;
+        let second = dedupe_path_with_reserved(dest.join("plain.txt"), &mut reserved).await;
+        let colliding_suffix =
+            dedupe_path_with_reserved(dest.join("plain (1).txt"), &mut reserved).await;
+        let untouched = dedupe_path_with_reserved(dest.join("unique.txt"), &mut reserved).await;
+
+        assert_eq!(first, dest.join("plain (1).txt"));
+        assert_eq!(second, dest.join("plain (2).txt"));
+        assert_eq!(colliding_suffix, dest.join("plain (1) (1).txt"));
+        assert_eq!(untouched, dest.join("unique.txt"));
+
+        let upper = dedupe_path_with_reserved(dest.join("UNIQUE.TXT"), &mut reserved).await;
+        if cfg!(any(windows, target_os = "macos", target_os = "android")) {
+            assert_eq!(upper, dest.join("UNIQUE (1).TXT"));
+        } else {
+            assert_eq!(upper, dest.join("UNIQUE.TXT"));
+        }
+        assert_eq!(std::fs::read(dest.join("plain.txt")).unwrap(), b"existing");
+    }
+
+    #[tokio::test]
+    async fn a_received_collection_dedupes_colliding_entries_without_clobbering() {
+        let sending = tempfile::tempdir().unwrap();
+        let receiving = tempfile::tempdir().unwrap();
+        let src_a = sending.path().join("a");
+        let src_b = sending.path().join("b");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&src_b).unwrap();
+        std::fs::write(src_a.join("dup.txt"), b"first").unwrap();
+        std::fs::write(src_b.join("dup.txt"), b"second").unwrap();
+        let dest = receiving.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("dup.txt"), b"already here").unwrap();
+        let data = receiving.path().join("data");
+
+        let (send_tx, _send_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = ShareManager::new(sending.path().join("data"), send_tx);
+        let info = sender
+            .start_send(
+                "t3".to_string(),
+                vec![src_a.join("dup.txt"), src_b.join("dup.txt")],
+            )
+            .await
+            .unwrap();
+
+        let (recv_tx, mut recv_rx) = tokio::sync::mpsc::unbounded_channel();
+        let receiver = ShareManager::new(data.clone(), recv_tx);
+        receiver
+            .start_receive("t3".to_string(), info.ticket, dest.clone(), info.files)
+            .unwrap();
+
+        let outcome = wait_for_outcome(&mut recv_rx, "t3").await;
+        assert!(matches!(outcome, ShareEvent::Completed), "{outcome:?}");
+        wait_until_gone(&data.join("recv-t3")).await;
+
+        assert_eq!(
+            std::fs::read(dest.join("dup.txt")).unwrap(),
+            b"already here"
+        );
+        assert_eq!(std::fs::read(dest.join("dup (1).txt")).unwrap(), b"first");
+        assert_eq!(std::fs::read(dest.join("dup (2).txt")).unwrap(), b"second");
+        sender.cancel("t3").await;
     }
 }

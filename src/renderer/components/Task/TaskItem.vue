@@ -114,6 +114,12 @@
             </div>
             <div
               data-slot="progress"
+              role="progressbar"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              :aria-valuenow="file.progressValue"
+              :aria-valuetext="`${file.percent}%`"
+              :aria-label="file.name || undefined"
               :class="['bg-primary/20 relative h-2 w-full overflow-hidden rounded-full ui-progress', file.status ? `ui-progress--${file.status}` : '']"
             >
               <div

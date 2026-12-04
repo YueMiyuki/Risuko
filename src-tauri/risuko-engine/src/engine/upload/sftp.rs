@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use russh::client;
-use russh_sftp::client::RawSftpSession;
+use russh_sftp::client::{rawsession::Limits, RawSftpSession};
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::AsyncReadExt;
 
@@ -18,8 +18,29 @@ use crate::engine::ssh_known_hosts::TofuHandler;
 
 const DEFAULT_WRITE_LEN: usize = 32 * 1024;
 const MAX_WRITE_LEN: usize = 256 * 1024;
+// SSH_FXP_WRITE framing excluding handle bytes:
+// packet_len(4) + type(1) + id(4) + handle_len(4) + offset(8) + data_len(4)
+const WRITE_PACKET_OVERHEAD: usize = 25;
 const SFTP_WRITE_AHEAD: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn max_write_len_for_handle(limits: Limits, handle_len: usize) -> Result<usize, UploadError> {
+    let mut max_write_len = match limits.write_len.filter(|&limit| limit > 0) {
+        Some(limit) => limit.min(MAX_WRITE_LEN as u64) as usize,
+        None => DEFAULT_WRITE_LEN,
+    };
+    if let Some(max_packet_len) = limits.packet_len.filter(|&limit| limit > 0) {
+        let framing = (WRITE_PACKET_OVERHEAD as u64).saturating_add(handle_len as u64);
+        let payload_budget = max_packet_len.saturating_sub(framing);
+        if payload_budget == 0 {
+            return Err(UploadError::fatal(format!(
+                "SFTP server max packet length ({max_packet_len}) is too small for a write packet ({framing} bytes of framing)"
+            )));
+        }
+        max_write_len = max_write_len.min(payload_budget.min(MAX_WRITE_LEN as u64) as usize);
+    }
+    Ok(max_write_len)
+}
 
 fn sftp_error(context: &str, error: &russh_sftp::client::error::Error) -> UploadError {
     use russh_sftp::client::error::Error;
@@ -62,7 +83,7 @@ impl SftpSink {
 
     async fn connect(
         &self,
-    ) -> Result<(client::Handle<TofuHandler>, Arc<RawSftpSession>, usize), UploadError> {
+    ) -> Result<(client::Handle<TofuHandler>, Arc<RawSftpSession>, Limits), UploadError> {
         let config = Arc::new(client::Config {
             window_size: 16 * 1024 * 1024,
             maximum_packet_size: 256 * 1024,
@@ -121,28 +142,21 @@ impl SftpSink {
             .init()
             .await
             .map_err(|e| sftp_error("SFTP session init failed", &e))?;
-        let mut max_write_len = DEFAULT_WRITE_LEN;
+        let mut limits = Limits::default();
         if version
             .extensions
             .get(russh_sftp::extensions::LIMITS)
             .is_some_and(|v| v == "1")
         {
             match sftp.limits().await {
-                Ok(limits) => {
-                    if limits.max_write_len > 0 {
-                        max_write_len =
-                            (limits.max_write_len as usize).clamp(16 * 1024, MAX_WRITE_LEN);
-                    }
-                    if limits.max_packet_len > 256 {
-                        max_write_len =
-                            max_write_len.min((limits.max_packet_len as usize).saturating_sub(256));
-                    }
-                    sftp.set_limits(limits.into());
+                Ok(ext) => {
+                    limits = ext.into();
+                    sftp.set_limits(limits);
                 }
                 Err(e) => tracing::warn!("SFTP limits extension failed: {e}"),
             }
         }
-        Ok((session, Arc::new(sftp), max_write_len))
+        Ok((session, Arc::new(sftp), limits))
     }
 
     async fn ensure_parent_dirs(
@@ -196,7 +210,7 @@ impl UploadSink for SftpSink {
             return Err(UploadError::fatal("cancelled"));
         }
 
-        let (_ssh, sftp, max_write_len) = tokio::time::timeout(CONNECT_TIMEOUT, self.connect())
+        let (_ssh, sftp, limits) = tokio::time::timeout(CONNECT_TIMEOUT, self.connect())
             .await
             .map_err(|_| UploadError::transient("SFTP connect timed out"))?
             .inspect_err(|e| tracing::error!("SFTP connect failed: {e}"))?;
@@ -222,11 +236,6 @@ impl UploadSink for SftpSink {
             })?
             .handle;
 
-        let local: PathBuf = file.local_path.clone();
-        let mut local_file = tokio::fs::File::open(&local)
-            .await
-            .map_err(|e| UploadError::fatal(format!("open {}: {e}", local.display())))?;
-
         async fn discard_partial(handle: String, sftp: &RawSftpSession, remote_tmp: &str) {
             let cleanup = async {
                 let _ = sftp.close(handle).await;
@@ -236,6 +245,23 @@ impl UploadSink for SftpSink {
             };
             let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, cleanup).await;
         }
+
+        let max_write_len = match max_write_len_for_handle(limits, handle.len()) {
+            Ok(len) => len,
+            Err(e) => {
+                discard_partial(handle, &sftp, &remote_tmp).await;
+                return Err(e);
+            }
+        };
+
+        let local: PathBuf = file.local_path.clone();
+        let mut local_file = match tokio::fs::File::open(&local).await {
+            Ok(file) => file,
+            Err(e) => {
+                discard_partial(handle, &sftp, &remote_tmp).await;
+                return Err(UploadError::fatal(format!("open {}: {e}", local.display())));
+            }
+        };
 
         let mut offset: u64 = 0;
         let mut sent: u64 = 0;
@@ -469,5 +495,117 @@ mod tests {
     fn full_remote_strips_leading_relative_slash() {
         let s = SftpSink::new(cfg("h", "u", "p", "", "/data")).unwrap();
         assert_eq!(s.full_remote_path("/file.bin"), "/data/file.bin");
+    }
+
+    #[test]
+    fn max_write_len_respects_small_server_limit_and_caps_large_limit() {
+        assert_eq!(
+            max_write_len_for_handle(Limits::default(), 4).unwrap(),
+            DEFAULT_WRITE_LEN
+        );
+        assert_eq!(
+            max_write_len_for_handle(
+                Limits {
+                    write_len: Some(4096),
+                    ..Default::default()
+                },
+                4,
+            )
+            .unwrap(),
+            4096
+        );
+        assert_eq!(
+            max_write_len_for_handle(
+                Limits {
+                    write_len: Some(1),
+                    ..Default::default()
+                },
+                4,
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            max_write_len_for_handle(
+                Limits {
+                    write_len: Some(1024 * 1024),
+                    ..Default::default()
+                },
+                4,
+            )
+            .unwrap(),
+            MAX_WRITE_LEN
+        );
+    }
+
+    #[test]
+    fn max_write_len_accounts_for_actual_handle_framing_and_matches_wire_packet() {
+        let handle = "h".repeat(256);
+        let packet_len = 32 * 1024;
+        let limits = Limits {
+            packet_len: Some(packet_len as u64),
+            write_len: Some(MAX_WRITE_LEN as u64),
+            ..Default::default()
+        };
+        let chunk_len = max_write_len_for_handle(limits, handle.len()).unwrap();
+        assert_eq!(chunk_len, packet_len - WRITE_PACKET_OVERHEAD - handle.len());
+
+        let encoded = bytes::Bytes::try_from(russh_sftp::protocol::Packet::Write(
+            russh_sftp::protocol::Write {
+                id: 1,
+                handle,
+                offset: 0,
+                data: vec![0u8; chunk_len],
+            },
+        ))
+        .unwrap();
+        assert_eq!(encoded.len(), packet_len);
+
+        // Constrained packet limits <= 256 bytes are still bounded accurately.
+        let small = max_write_len_for_handle(
+            Limits {
+                packet_len: Some(200),
+                ..Default::default()
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(small, 200 - WRITE_PACKET_OVERHEAD - 4);
+    }
+
+    #[test]
+    fn max_write_len_rejects_packet_limit_too_small_for_framing() {
+        let exact_framing = (WRITE_PACKET_OVERHEAD + 8) as u64;
+        let err = max_write_len_for_handle(
+            Limits {
+                packet_len: Some(exact_framing),
+                ..Default::default()
+            },
+            8,
+        )
+        .unwrap_err();
+        assert!(!err.retryable);
+
+        let tiny = max_write_len_for_handle(
+            Limits {
+                packet_len: Some(10),
+                ..Default::default()
+            },
+            4,
+        )
+        .unwrap_err();
+        assert!(!tiny.retryable);
+
+        assert_eq!(
+            max_write_len_for_handle(
+                Limits {
+                    packet_len: Some(exact_framing + 1),
+                    ..Default::default()
+                },
+                8,
+            )
+            .unwrap(),
+            1
+        );
     }
 }

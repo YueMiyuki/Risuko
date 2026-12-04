@@ -393,9 +393,8 @@ impl NntpConnection {
         }
         let mut bytes = Vec::with_capacity(64 * 1024);
         let throttle = self.throttle.clone();
-        let received = self.received.clone();
+        let mut received = ReceivedByteFlusher::new(self.received.clone());
         let mut unpaid = 0usize;
-        let mut received_pending = 0u64;
         let mut partial: Vec<u8> = Vec::new();
         loop {
             if self.reader.buffer().is_empty() {
@@ -406,11 +405,6 @@ impl NntpConnection {
             }
             let available = self.reader.buffer();
             if available.is_empty() {
-                if received_pending > 0 {
-                    if let Some(received) = &received {
-                        received.fetch_add(received_pending, Ordering::Relaxed);
-                    }
-                }
                 return Err(NntpError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "NNTP server closed the connection",
@@ -419,7 +413,7 @@ impl NntpConnection {
             let newline = available.iter().position(|byte| *byte == b'\n');
             let take = newline.map_or(available.len(), |index| index + 1);
             unpaid += take;
-            received_pending += take as u64;
+            received.record(take as u64);
             let Some(index) = newline else {
                 if partial.len().saturating_add(take) > MAX_LINE {
                     return Err(NntpError::ResponseTooLong);
@@ -443,21 +437,12 @@ impl NntpConnection {
                 done
             };
             if finished {
-                if received_pending > 0 {
-                    if let Some(received) = &received {
-                        received.fetch_add(received_pending, Ordering::Relaxed);
-                    }
-                }
+                received.flush();
                 pay(throttle.as_ref(), unpaid).await;
                 break;
             }
             if unpaid >= THROTTLE_BATCH_BYTES {
-                if received_pending > 0 {
-                    if let Some(received) = &received {
-                        received
-                            .fetch_add(std::mem::take(&mut received_pending), Ordering::Relaxed);
-                    }
-                }
+                received.flush();
                 pay(throttle.as_ref(), std::mem::take(&mut unpaid)).await;
             }
         }
@@ -580,6 +565,39 @@ fn nodelay(stream: TcpStream) -> Result<TcpStream, NntpError> {
 async fn pay(throttle: Option<&Throttle>, bytes: usize) {
     if let Some(throttle) = throttle {
         throttle.acquire(bytes).await;
+    }
+}
+
+struct ReceivedByteFlusher {
+    counter: Option<Arc<AtomicU64>>,
+    pending: u64,
+}
+
+impl ReceivedByteFlusher {
+    fn new(counter: Option<Arc<AtomicU64>>) -> Self {
+        Self {
+            counter,
+            pending: 0,
+        }
+    }
+
+    fn record(&mut self, bytes: u64) {
+        self.pending = self.pending.saturating_add(bytes);
+    }
+
+    fn flush(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        if pending > 0 {
+            if let Some(counter) = &self.counter {
+                counter.fetch_add(pending, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for ReceivedByteFlusher {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -1426,6 +1444,52 @@ mod tests {
         assert!(connection.article("id@example").await.is_err());
         assert_eq!(received.load(Ordering::Relaxed), truncated.len() as u64);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_short_article_read_flushes_pending_received_bytes() {
+        let (mut peer, stream) = tokio::io::duplex(1024);
+        let partial_body = b"short line\r\n";
+        peer.write_all(b"220 0 <a@b>\r\n").await.unwrap();
+        peer.write_all(partial_body).await.unwrap();
+        peer.flush().await.unwrap();
+
+        let received = Arc::new(AtomicU64::new(0));
+        let mut connection = NntpConnection {
+            reader: BufReader::with_capacity(64, BoxedStream(Box::new(stream))),
+            profile_id: "cancel".into(),
+            greeted: true,
+            throttle: None,
+            received: Some(received.clone()),
+        };
+
+        let result = timeout(Duration::from_millis(50), connection.read_article()).await;
+        assert!(result.is_err());
+        assert_eq!(received.load(Ordering::Relaxed), partial_body.len() as u64);
+        drop(peer);
+    }
+
+    #[tokio::test]
+    async fn oversized_article_line_flushes_pending_received_bytes() {
+        let (mut peer, stream) = tokio::io::duplex(MAX_LINE + 128);
+        let oversized = vec![b'x'; MAX_LINE + 1];
+        peer.write_all(b"220 0 <a@b>\r\n").await.unwrap();
+        peer.write_all(&oversized).await.unwrap();
+        peer.flush().await.unwrap();
+
+        let received = Arc::new(AtomicU64::new(0));
+        let mut connection = NntpConnection {
+            reader: BufReader::with_capacity(4096, BoxedStream(Box::new(stream))),
+            profile_id: "oversized".into(),
+            greeted: true,
+            throttle: None,
+            received: Some(received.clone()),
+        };
+
+        let error = connection.read_article().await.unwrap_err();
+        assert!(matches!(error, NntpError::ResponseTooLong));
+        assert_eq!(received.load(Ordering::Relaxed), oversized.len() as u64);
+        drop(peer);
     }
 
     #[tokio::test]

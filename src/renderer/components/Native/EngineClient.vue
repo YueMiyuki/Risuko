@@ -1111,7 +1111,14 @@ export default {
 				const hidden = document.hidden;
 				let activeTasksForLowSpeedCheck: DownloadTask[] = [];
 				let activeTasksFetched = false;
-				const activeKeys = hidden ? ACTIVE_POLL_KEYS : TASK_LIST_KEYS;
+				const wantsActiveRows =
+					!hidden &&
+					(taskStore.currentList === "active" ||
+						(taskStore.currentList === "all" &&
+							!this.listDirty &&
+							this.activePatchTicks < 20 &&
+							taskStore.hasLoadedCurrentList()));
+				const activeKeys = wantsActiveRows ? TASK_LIST_KEYS : ACTIVE_POLL_KEYS;
 
 				const jobs: Array<Promise<unknown>> = [
 					appStore.fetchGlobalStat(),
@@ -1147,11 +1154,12 @@ export default {
 
 					const dirty = this.listDirty || countsChanged;
 					const list = taskStore.currentList;
+					const hasFullActiveRows = wantsActiveRows && activeTasksFetched;
 					let handled = false;
-					if (activeTasksFetched && list === "active") {
+					if (hasFullActiveRows && list === "active") {
 						handled = taskStore.applyActiveList(activeTasksForLowSpeedCheck);
 					} else if (
-						activeTasksFetched &&
+						hasFullActiveRows &&
 						list === "all" &&
 						!dirty &&
 						this.activePatchTicks < 20

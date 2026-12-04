@@ -578,11 +578,10 @@ fn find_line_end(bytes: &[u8]) -> usize {
 
 fn decode_yenc_line_inplace(
     input: &[u8],
-    mut pos: usize,
+    pos: usize,
     output: &mut Vec<u8>,
     decoded_cap: Option<u64>,
 ) -> Result<usize, String> {
-    let len = input.len();
     let max_out = decoded_cap.map_or(usize::MAX, |cap| cap.min(usize::MAX as u64) as usize);
 
     #[cfg(target_arch = "aarch64")]
@@ -590,6 +589,8 @@ fn decode_yenc_line_inplace(
         use std::arch::aarch64::{
             vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8, vst1q_u8, vsubq_u8,
         };
+        let mut pos = pos;
+        let len = input.len();
         let eq_v = unsafe { vdupq_n_u8(b'=') };
         let cr_v = unsafe { vdupq_n_u8(b'\r') };
         let lf_v = unsafe { vdupq_n_u8(b'\n') };
@@ -927,17 +928,17 @@ fn fits_free_space(current_len: u64, expected_size: u64, available: u64) -> bool
     expected_size.saturating_sub(current_len) <= available
 }
 
-fn write_all_at(file: &std::fs::File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
+fn write_all_at(file: &std::fs::File, data: &[u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        let _ = &mut data;
-        let _ = &mut offset;
         file.write_all_at(data, offset)
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
+        let mut data = data;
+        let mut offset = offset;
         while !data.is_empty() {
             let written = file.seek_write(data, offset)?;
             if written == 0 {

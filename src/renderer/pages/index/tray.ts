@@ -75,27 +75,38 @@ function createPoller() {
 		}
 	};
 
-	const start = () => {
-		active = true;
-		if (timer === null) {
-			timer = window.setInterval(tick, POLL_INTERVAL);
-		}
-		void tick();
-	};
-
-	const stop = () => {
-		active = false;
+	const clearTimer = () => {
 		if (timer !== null) {
 			window.clearInterval(timer);
 			timer = null;
 		}
 	};
 
+	const resume = () => {
+		if (!active || document.hidden) {
+			return;
+		}
+		if (timer === null) {
+			timer = window.setInterval(tick, POLL_INTERVAL);
+		}
+		void tick();
+	};
+
+	const start = () => {
+		active = true;
+		resume();
+	};
+
+	const stop = () => {
+		active = false;
+		clearTimer();
+	};
+
 	document.addEventListener("visibilitychange", () => {
 		if (document.hidden) {
-			stop();
+			clearTimer();
 		} else if (active) {
-			start();
+			resume();
 		}
 	});
 
@@ -127,14 +138,25 @@ async function init(config: AppConfig) {
 		applyTheme();
 	});
 
+	let visibilityGen = 0;
+
 	await listen("flyout:show", async () => {
+		const gen = ++visibilityGen;
 		playEntrance();
-		await applyLocale(await usePreferenceStore().fetchPreference());
-		applyTheme();
 		poller.start();
+		const nextConfig = await usePreferenceStore().fetchPreference();
+		if (gen !== visibilityGen) {
+			return;
+		}
+		await applyLocale(nextConfig);
+		if (gen !== visibilityGen) {
+			return;
+		}
+		applyTheme();
 	});
 
 	await listen("flyout:hide", () => {
+		visibilityGen += 1;
 		poller.stop();
 	});
 

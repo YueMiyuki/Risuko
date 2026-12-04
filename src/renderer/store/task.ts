@@ -525,6 +525,7 @@ export const useTaskStore = defineStore("task", {
 				return false;
 			}
 			if (changed) {
+				++fetchListSeq;
 				this.commitListRows("all", next);
 			}
 			return true;

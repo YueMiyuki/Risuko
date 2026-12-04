@@ -19,6 +19,7 @@ const TYPECHECK_FILES = new Set([
 	"tsconfig.json",
 	"package.json",
 	"vite.renderer.config.ts",
+	"src/shared/configKeys.json",
 ]);
 
 export function needsTypecheck(staged) {
@@ -48,11 +49,11 @@ function list(...args) {
 }
 
 function main() {
-	const staged = list("diff", "--cached", "--name-only", "--diff-filter=ACMR");
-	if (staged.length === 0) {
+	const allStaged = list("diff", "--cached", "--name-only", "--no-renames");
+	if (allStaged.length === 0) {
 		return;
 	}
-	if (needsTypecheck(staged)) {
+	if (needsTypecheck(allStaged)) {
 		const tc = spawnSync("pnpm", ["typecheck"], {
 			stdio: "inherit",
 			shell: process.platform === "win32",
@@ -62,36 +63,40 @@ function main() {
 			return;
 		}
 	}
-	const { restage, skipped } = splitStaged(
-		staged,
-		list("diff", "--name-only"),
-	);
 
-	execFileSync(
-		"pnpm",
-		[
-			"exec",
-			"biome",
-			"check",
-			"--write",
-			"--staged",
-			"--no-errors-on-unmatched",
-			"--max-diagnostics",
-			"none",
-		],
-		{ stdio: "inherit", shell: process.platform === "win32" },
-	);
-
-	if (restage.length > 0) {
-		execFileSync("git", ["add", "--", ...restage], { stdio: "inherit" });
-	}
-	if (skipped.length > 0) {
-		console.warn(
-			`Formatted but not re-staged because only part of the file is staged: ${skipped.join(", ")}`,
+	const staged = list("diff", "--cached", "--name-only", "--diff-filter=ACMR");
+	if (staged.length > 0) {
+		const { restage, skipped } = splitStaged(
+			staged,
+			list("diff", "--name-only"),
 		);
+
+		execFileSync(
+			"pnpm",
+			[
+				"exec",
+				"biome",
+				"check",
+				"--write",
+				"--staged",
+				"--no-errors-on-unmatched",
+				"--max-diagnostics",
+				"none",
+			],
+			{ stdio: "inherit", shell: process.platform === "win32" },
+		);
+
+		if (restage.length > 0) {
+			execFileSync("git", ["add", "--", ...restage], { stdio: "inherit" });
+		}
+		if (skipped.length > 0) {
+			console.warn(
+				`Formatted but not re-staged because only part of the file is staged: ${skipped.join(", ")}`,
+			);
+		}
 	}
 
-	if (needsKeyCheck(staged)) {
+	if (needsKeyCheck(allStaged)) {
 		const result = spawnSync(process.execPath, [KEY_CHECK_SCRIPT], {
 			stdio: "inherit",
 		});

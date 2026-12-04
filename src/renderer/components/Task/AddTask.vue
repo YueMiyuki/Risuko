@@ -696,9 +696,6 @@ export default {
 				).addListener(handler);
 			}
 		}
-		if (this.visible) {
-			void this.handleOpen();
-		}
 	},
 	beforeUnmount() {
 		this.invalidateUriCommitSession();

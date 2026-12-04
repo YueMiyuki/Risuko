@@ -1,4 +1,4 @@
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -96,6 +96,7 @@ impl CookieStore {
     }
 
     pub fn upsert(&self, mut entry: CookieEntry) -> Result<(), String> {
+        let persist = self.persist_lock.lock();
         let now = now_secs();
         if entry.imported_at == 0 {
             entry.imported_at = now;
@@ -122,11 +123,21 @@ impl CookieStore {
             }
             serialize_store(&s)?
         };
-        self.write_serialized(&json)
+        self.write_serialized(&persist, &json)
     }
 
     pub fn touch(&self, host: &str) {
         let host = host.to_ascii_lowercase();
+        {
+            let s = self.state.read();
+            let Some(entry) = s.entries.get(&host) else {
+                return;
+            };
+            if now_secs().saturating_sub(entry.last_validated_at) < TOUCH_MIN_INTERVAL_SECS {
+                return;
+            }
+        }
+        let persist = self.persist_lock.lock();
         let json = {
             let mut s = self.state.write();
             let Some(entry) = s.entries.get_mut(&host) else {
@@ -140,12 +151,13 @@ impl CookieStore {
             serialize_store(&s).ok()
         };
         if let Some(json) = json {
-            let _ = self.write_serialized(&json);
+            let _ = self.write_serialized(&persist, &json);
         }
     }
 
     pub fn remove(&self, host: &str) -> Result<bool, String> {
         let host = host.to_ascii_lowercase();
+        let persist = self.persist_lock.lock();
         let json = {
             let mut s = self.state.write();
             let removed = s.entries.remove(&host).is_some();
@@ -154,7 +166,7 @@ impl CookieStore {
             }
             serialize_store(&s)?
         };
-        self.write_serialized(&json)?;
+        self.write_serialized(&persist, &json)?;
         Ok(true)
     }
 
@@ -166,16 +178,16 @@ impl CookieStore {
     }
 
     pub fn clear(&self) -> Result<(), String> {
+        let persist = self.persist_lock.lock();
         let json = {
             let mut s = self.state.write();
             s.entries.clear();
             serialize_store(&s)?
         };
-        self.write_serialized(&json)
+        self.write_serialized(&persist, &json)
     }
 
-    fn write_serialized(&self, json: &str) -> Result<(), String> {
-        let _guard = self.persist_lock.lock();
+    fn write_serialized(&self, _persist: &MutexGuard<'_, ()>, json: &str) -> Result<(), String> {
         crate::traits::write_file_atomically(&self.path, json.as_bytes())
             .map_err(|e| format!("write cookie store failed: {e}"))
     }
@@ -469,5 +481,33 @@ mod tests {
             .last_validated_at = fresh - 2 * TOUCH_MIN_INTERVAL_SECS;
         store.touch("example.com");
         assert!(stamp(&store) >= fresh);
+    }
+
+    #[test]
+    fn persist_lock_serializes_mutations_without_blocking_readers() {
+        let dir = TempDir::new().unwrap();
+        let store = std::sync::Arc::new(CookieStore::new(dir.path()));
+        store.upsert(dummy_entry("example.com")).unwrap();
+
+        let guard = store.persist_lock.lock();
+        assert!(store.find_for_url("https://example.com").is_some());
+        assert_eq!(store.list().len(), 1);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store_bg = std::sync::Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            store_bg.clear().unwrap();
+        });
+        rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(store.find_for_url("https://example.com").is_some());
+
+        drop(guard);
+        handle.join().unwrap();
+
+        assert!(store.list().is_empty());
+        let reloaded = CookieStore::new(dir.path());
+        assert!(reloaded.list().is_empty());
     }
 }

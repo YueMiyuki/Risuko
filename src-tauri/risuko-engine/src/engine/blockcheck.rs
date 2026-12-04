@@ -229,7 +229,14 @@ impl BlockChecks {
         }
     }
 
-    pub async fn verify(&self, target: &PartFile<'_>) -> Result<(), String> {
+    pub async fn verify(
+        &self,
+        target: &PartFile<'_>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
         let (epoch, jobs) = {
             let mut inner = self.inner();
             let Some(tree) = inner.tree.as_mut() else {
@@ -252,7 +259,11 @@ impl BlockChecks {
         let mut file: Option<std::sync::Arc<std::fs::File>> = None;
         let mut jobs = jobs.into_iter();
         while let Some((index, start, end)) = jobs.next() {
-            let hashed = hash_range(target.part_path, &mut file, start, end).await;
+            let hashed = if cancel.is_cancelled() {
+                Err("cancelled".into())
+            } else {
+                hash_range(target.part_path, &mut file, start, end, cancel).await
+            };
             let mut inner = self.inner();
             let Inner { tree, strikes } = &mut *inner;
             let tree = tree.as_mut().expect("the tree is never taken away");
@@ -288,20 +299,39 @@ impl BlockChecks {
     }
 }
 
+struct CancelOnDrop(tokio_util::sync::CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 async fn hash_range(
     path: &Path,
     file: &mut Option<std::sync::Arc<std::fs::File>>,
     start: u64,
     end: u64,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<[u8; HASH_LEN], String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let child_cancel = cancel.child_token();
+    let _cancel_on_drop = CancelOnDrop(child_cancel.clone());
     let opened = match file.as_ref() {
         Some(f) => std::sync::Arc::clone(f),
         None => {
             let open_path = path.to_path_buf();
-            let f = tokio::task::spawn_blocking(move || std::fs::File::open(&open_path))
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?;
+            let open_cancel = child_cancel.clone();
+            let f = tokio::task::spawn_blocking(move || {
+                if open_cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                std::fs::File::open(&open_path).map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())??;
             let arc = std::sync::Arc::new(f);
             *file = Some(std::sync::Arc::clone(&arc));
             arc
@@ -309,6 +339,9 @@ async fn hash_range(
     };
     tokio::task::spawn_blocking(move || {
         use std::io::{Read, Seek};
+        if child_cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
         let mut handle = &*opened;
         handle
             .seek(std::io::SeekFrom::Start(start))
@@ -317,6 +350,9 @@ async fn hash_range(
         let mut buf = vec![0u8; 1024 * 1024];
         let mut left = end - start;
         while left > 0 {
+            if child_cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
             let take = buf.len().min(left as usize);
             let n = handle
                 .read(&mut buf[..take])
@@ -571,29 +607,31 @@ mod tests {
 
     #[tokio::test]
     async fn the_only_sender_of_a_bad_block_is_banned_at_once() {
+        let cancel = tokio_util::sync::CancellationToken::new();
         let part = Partial::new(4096);
         part.learn();
         part.arrive(1, 0, 2048, true);
         part.arrive(2, 2048, 4096, false);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert!(part.checks.banned(2) && !part.checks.banned(1));
         assert_eq!(part.done(), 2048);
         assert_eq!(part.completed.load(Ordering::Relaxed), 2048);
         assert!(!part.checks.all_verified());
 
         part.arrive(1, 2048, 4096, true);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert!(part.checks.all_verified() && !part.checks.banned(1));
     }
 
     #[tokio::test]
     async fn senders_who_share_a_bad_block_are_banned_after_three_of_them() {
+        let cancel = tokio_util::sync::CancellationToken::new();
         let part = Partial::new(4096);
         part.learn();
         for round in 1..=3u32 {
             part.arrive(1, 0, 512, true);
             part.arrive(2, 512, 1024, false);
-            part.checks.verify(&part.target()).await.unwrap();
+            part.checks.verify(&part.target(), &cancel).await.unwrap();
             assert_eq!(part.done(), 0, "round {round}");
             assert_eq!(part.checks.banned(1), round == 3, "round {round}");
             assert_eq!(part.checks.banned(2), round == 3, "round {round}");
@@ -602,33 +640,62 @@ mod tests {
 
     #[tokio::test]
     async fn bytes_from_before_the_tree_was_known_are_pinned_on_nobody() {
+        let cancel = tokio_util::sync::CancellationToken::new();
         let part = Partial::new(4096);
         part.arrive(1, 0, 512, false);
         part.learn();
         part.arrive(2, 512, 1024, true);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert_eq!(part.done(), 0);
         assert!(!part.checks.banned(1) && !part.checks.banned(2));
 
         part.arrive(2, 0, 1024, false);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert!(part.checks.banned(2));
     }
 
     #[tokio::test]
     async fn forgetting_makes_every_block_be_checked_again() {
+        let cancel = tokio_util::sync::CancellationToken::new();
         let part = Partial::new(2048);
         part.learn();
         part.arrive(1, 0, 2048, true);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert!(part.checks.all_verified());
 
         part.plan.lock().unwrap().unsettle(0, 2048);
         part.checks.forget();
         assert!(!part.checks.all_verified());
         part.arrive(3, 0, 2048, false);
-        part.checks.verify(&part.target()).await.unwrap();
+        part.checks.verify(&part.target(), &cancel).await.unwrap();
         assert!(part.checks.banned(3));
         assert_eq!(part.done(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_verify_stops_and_allows_later_verification() {
+        let part = Partial::new(4096);
+        part.learn();
+        part.arrive(1, 0, 4096, true);
+
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        cancelled.cancel();
+        let err = part
+            .checks
+            .verify(&part.target(), &cancelled)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(!part.checks.all_verified());
+
+        let mut file = None;
+        let hash_err = hash_range(&part.path, &mut file, 0, 4096, &cancelled)
+            .await
+            .unwrap_err();
+        assert_eq!(hash_err, "cancelled");
+
+        let fresh = tokio_util::sync::CancellationToken::new();
+        part.checks.verify(&part.target(), &fresh).await.unwrap();
+        assert!(part.checks.all_verified());
     }
 }

@@ -88,29 +88,24 @@ pub fn hash_part_from_file(
 }
 
 #[cfg(unix)]
-fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.read_at(buf, offset)?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        buf = &mut buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
+    file.read_exact_at(buf, offset)
 }
 
 #[cfg(windows)]
 fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
-        let n = file.seek_read(buf, offset)?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        buf = &mut buf[n..];
-        offset += n as u64;
     }
     Ok(())
 }
@@ -145,6 +140,7 @@ pub struct ChunkManager {
     in_flight: Arc<parking_lot::Mutex<Vec<(u64, u64)>>>,
     met_path: Option<PathBuf>,
     met_dirty: bool,
+    met_save_lock: Arc<Mutex<()>>,
     cancel: Option<CancellationToken>,
     part_map: Option<PartMap>,
 }
@@ -255,6 +251,7 @@ impl ChunkManager {
             in_flight: Arc::new(parking_lot::Mutex::new(Vec::new())),
             met_path: None,
             met_dirty: false,
+            met_save_lock: Arc::new(Mutex::new(())),
             cancel: None,
             part_map: None,
         }
@@ -308,6 +305,20 @@ impl ChunkManager {
 
     pub fn has_pending_work_for_verify_or_met(&self) -> bool {
         self.verifying_parts > 0 || self.met_dirty
+    }
+
+    pub fn has_active_verify(&self) -> bool {
+        self.hashing.iter().any(|&h| h)
+    }
+
+    pub fn has_pending_met_save(&self) -> bool {
+        self.met_dirty
+            && self.met_path.is_some()
+            && !self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+    }
+
+    pub fn met_save_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.met_save_lock)
     }
 
     pub fn set_chunk_hashes(&mut self, hashes: Vec<[u8; 16]>) -> bool {
@@ -971,5 +982,21 @@ mod tests {
             .iter()
             .all(|r| r.0 > u64::from(u32::MAX) && r.1 > r.0));
         assert!(ranges.windows(2).all(|w| w[0].1 == w[1].0));
+    }
+
+    #[test]
+    fn hash_part_from_file_uses_positional_reads_and_reports_short_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.bin");
+        let data: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let file = std::fs::File::open(&path).unwrap();
+        let mut buf = vec![0u8; 64];
+        let got = hash_part_from_file(&file, 100, 700, &mut buf).unwrap();
+        assert_eq!(got, md4(&data[100..700]));
+
+        let err = hash_part_from_file(&file, 900, 1200, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

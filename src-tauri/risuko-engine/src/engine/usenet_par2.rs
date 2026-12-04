@@ -28,6 +28,8 @@ const MAX_PAR2_REPAIR_BLOCKS: u32 = 1_024;
 const PAR2_REPAIR_MATRIX_BYTES_PER_CELL: u64 = 8;
 const PAR2_REPAIR_BATCH_BLOCKS: u64 = 24;
 const SPARSE_COPY_BUFFER_BYTES: usize = 256 * 1024;
+const SPARSE_COPY_ZERO_CHUNK_BYTES: usize = 128 * 1024;
+const PAR2_INDEX_BUFFER_BYTES: usize = 4 * 1024;
 const VERIFY_HASH_BUFFER_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -566,10 +568,11 @@ fn verify_with_cancel_inner(
         let outcomes = std::thread::scope(
             |scope| -> Result<Vec<Vec<(usize, FileVerifyOutcome)>>, Par2Error> {
                 let mut handles = Vec::with_capacity(workers);
+                let mut spawn_err: Option<io::Error> = None;
                 for _ in 0..workers {
                     let files = &files;
                     let next_index = &next_index;
-                    handles.push(scope.spawn(move || {
+                    match std::thread::Builder::new().spawn_scoped(scope, move || {
                         let mut local = Vec::new();
                         loop {
                             let idx = next_index.fetch_add(1, Ordering::Relaxed);
@@ -586,9 +589,16 @@ fn verify_with_cancel_inner(
                             local.push((idx, outcome));
                         }
                         Ok::<_, Par2Error>(local)
-                    }));
+                    }) {
+                        Ok(handle) => handles.push(handle),
+                        Err(err) => {
+                            next_index.store(files.len(), Ordering::Relaxed);
+                            spawn_err = Some(err);
+                            break;
+                        }
+                    }
                 }
-                let mut all = Vec::with_capacity(workers);
+                let mut all = Vec::with_capacity(handles.len());
                 let mut first_err: Option<Par2Error> = None;
                 for handle in handles {
                     match handle.join() {
@@ -609,6 +619,9 @@ fn verify_with_cancel_inner(
                 }
                 if let Some(err) = first_err {
                     return Err(err);
+                }
+                if let Some(err) = spawn_err {
+                    return Err(Par2Error::Io(err));
                 }
                 Ok(all)
             },
@@ -929,13 +942,14 @@ fn repair_from_verify_with_cancel(
         .zip(outputs)
         .collect::<Vec<_>>();
     let mut files_touched = HashSet::new();
-    let mut write_handles: HashMap<String, fs::File> = HashMap::new();
+    let mut current_write: Option<(String, fs::File)> = None;
     for (global_index, data) in &repaired_blocks {
         check_cancel(cancel)?;
         let (filename, offset, write_len) = block_map.global_to_file(*global_index, slice_size);
-        let file = match write_handles.entry(filename.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
+        let (open_name, mut file) = match current_write.take() {
+            Some((open_name, file)) if open_name == filename => (open_name, file),
+            previous => {
+                drop(previous);
                 let path = dir.join(&filename);
                 let file = fs::OpenOptions::new()
                     .create(true)
@@ -951,14 +965,15 @@ fn repair_from_verify_with_cancel(
                 if file.metadata()?.len() < expected_size {
                     file.set_len(expected_size)?;
                 }
-                entry.insert(file)
+                (filename.clone(), file)
             }
         };
         file.seek(SeekFrom::Start(offset as u64))?;
         file.write_all(&data[..write_len])?;
         files_touched.insert(filename);
+        current_write = Some((open_name, file));
     }
-    drop(write_handles);
+    drop(current_write);
 
     let mut recheck = files_touched.clone();
     recheck.extend(
@@ -1082,20 +1097,27 @@ fn gf_mul_add_tiled_parallel(
         }
     }
 
+    const CANCEL_CHECK_BYTES: usize = 1024 * 1024;
     let process_tile =
         |(offset, mut dst_chunks): (usize, Vec<&mut [u8]>)| -> Result<(), Par2Error> {
-            check_cancel(cancel)?;
             for (row, dst_chunk) in dst_chunks.iter_mut().enumerate() {
+                check_cancel(cancel)?;
                 let len = dst_chunk.len();
                 let row_coeffs = &coeffs[row];
+                let mut work_since_check = 0usize;
                 for (col, src) in sources.iter().enumerate() {
                     let coeff = row_coeffs[col];
                     if coeff != 0 {
+                        if work_since_check >= CANCEL_CHECK_BYTES {
+                            check_cancel(cancel)?;
+                            work_since_check = 0;
+                        }
                         rust_par2::gf_simd_public::mul_add_buffer(
                             dst_chunk,
                             &src[offset..offset + len],
                             coeff,
                         );
+                        work_since_check = work_since_check.saturating_add(len);
                     }
                 }
             }
@@ -1113,21 +1135,37 @@ fn gf_mul_add_tiled_parallel(
     let thread_count = workers.min(num_tiles);
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(thread_count);
+        let mut spawn_err: Option<io::Error> = None;
         for _ in 0..thread_count {
             let queue = &queue;
-            handles.push(scope.spawn(move || -> Result<(), Par2Error> {
-                loop {
-                    let next = queue
+            let process_tile = &process_tile;
+            match std::thread::Builder::new().spawn_scoped(
+                scope,
+                move || -> Result<(), Par2Error> {
+                    loop {
+                        let next = queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .next();
+                        let Some(tile) = next else {
+                            break;
+                        };
+                        process_tile(tile)?;
+                    }
+                    Ok(())
+                },
+            ) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    let mut guard = queue
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .next();
-                    let Some(tile) = next else {
-                        break;
-                    };
-                    process_tile(tile)?;
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for _ in &mut *guard {}
+                    drop(guard);
+                    spawn_err = Some(err);
+                    break;
                 }
-                Ok(())
-            }));
+            }
         }
         let mut first_err: Option<Par2Error> = None;
         for handle in handles {
@@ -1145,10 +1183,13 @@ fn gf_mul_add_tiled_parallel(
                 }
             }
         }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
+        if let Some(err) = first_err {
+            return Err(err);
         }
+        if let Some(err) = spawn_err {
+            return Err(Par2Error::Io(err));
+        }
+        Ok(())
     })
 }
 
@@ -1175,10 +1216,10 @@ fn index_recovery_packets(
         check_cancel(cancel)?;
         let raw_file = fs::File::open(path)?;
         let file_size = raw_file.metadata()?.len();
-        let mut reader = BufReader::with_capacity(256 * 1024, raw_file);
+        let mut reader = BufReader::with_capacity(PAR2_INDEX_BUFFER_BYTES, raw_file);
         let mut position = 0u64;
         let mut cursor = 0u64;
-        while position + PAR2_HEADER_BYTES <= file_size {
+        while file_size.saturating_sub(position) >= PAR2_HEADER_BYTES {
             check_cancel(cancel)?;
             if position != cursor {
                 let delta = position as i128 - cursor as i128;
@@ -2269,18 +2310,25 @@ fn sparse_copy(
         .open(destination)?;
     let mut buffer = vec![0u8; SPARSE_COPY_BUFFER_BYTES];
     let mut written = 0u64;
+    let mut skipped_zeros = false;
     loop {
         check_cancel(cancel)?;
         let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
-        if is_all_zero(&buffer[..read]) {
-            writer.seek(SeekFrom::Current(read as i64))?;
-        } else {
-            writer.write_all(&buffer[..read])?;
+        for chunk in buffer[..read].chunks(SPARSE_COPY_ZERO_CHUNK_BYTES) {
+            if is_all_zero(chunk) {
+                skipped_zeros = true;
+            } else {
+                if skipped_zeros {
+                    writer.seek(SeekFrom::Start(written))?;
+                    skipped_zeros = false;
+                }
+                writer.write_all(chunk)?;
+            }
+            written += chunk.len() as u64;
         }
-        written += read as u64;
     }
     if written != source_length {
         return Err(Par2Error::Io(io::Error::new(
@@ -3360,6 +3408,146 @@ pub(crate) mod tests {
 
         assert_eq!(result.report.outcome, Par2Outcome::Verified);
         assert_eq!(fs::read(dir.path().join("data.bin")).unwrap(), complete);
+    }
+
+    #[test]
+    fn sparse_copy_handles_128k_zero_subranges_and_trailing_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mixed = Vec::with_capacity(SPARSE_COPY_BUFFER_BYTES * 2 + 17);
+        mixed.extend(std::iter::repeat_n(0xABu8, SPARSE_COPY_ZERO_CHUNK_BYTES));
+        mixed.extend(std::iter::repeat_n(0u8, SPARSE_COPY_ZERO_CHUNK_BYTES * 2));
+        mixed.extend(std::iter::repeat_n(0xCDu8, SPARSE_COPY_ZERO_CHUNK_BYTES));
+        mixed.extend(std::iter::repeat_n(0u8, 17));
+
+        let mixed_src = dir.path().join("mixed.src");
+        let mixed_dst = dir.path().join("mixed.dst");
+        fs::write(&mixed_src, &mixed).unwrap();
+        sparse_copy(&mixed_src, &mixed_dst, None, false).unwrap();
+        assert_eq!(fs::read(&mixed_dst).unwrap(), mixed);
+
+        let leading_zero = [
+            vec![0u8; SPARSE_COPY_ZERO_CHUNK_BYTES],
+            vec![0x5Eu8; SPARSE_COPY_ZERO_CHUNK_BYTES],
+        ]
+        .concat();
+        let leading_src = dir.path().join("leading.src");
+        let leading_dst = dir.path().join("leading.dst");
+        fs::write(&leading_src, &leading_zero).unwrap();
+        sparse_copy(&leading_src, &leading_dst, None, false).unwrap();
+        assert_eq!(fs::read(&leading_dst).unwrap(), leading_zero);
+
+        let all_zero = vec![0u8; SPARSE_COPY_BUFFER_BYTES + 4096];
+        let zero_src = dir.path().join("zero.src");
+        let zero_dst = dir.path().join("zero.dst");
+        fs::write(&zero_src, &all_zero).unwrap();
+        sparse_copy(&zero_src, &zero_dst, None, false).unwrap();
+        assert_eq!(fs::read(&zero_dst).unwrap(), all_zero);
+    }
+
+    #[test]
+    fn repairs_multiple_damaged_files_in_one_recovery_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let parity = tempfile::tempdir().unwrap();
+        let set_id = [0x9a; 16];
+        let data_a = b"ABCDEFGH";
+        let data_b = b"IJKLMNOP";
+        let index = index_packets(
+            set_id,
+            &[
+                ([0x11; 16], "a.bin", data_a.as_slice()),
+                ([0x22; 16], "b.bin", data_b.as_slice()),
+            ],
+        );
+        let index_path = parity.path().join("multi.par2");
+        fs::write(&index_path, &index).unwrap();
+
+        let all_blocks: Vec<&[u8]> = data_a
+            .chunks(FIXTURE_SLICE_BYTES)
+            .chain(data_b.chunks(FIXTURE_SLICE_BYTES))
+            .collect();
+        let constants = rust_par2::matrix::par2_input_constants(all_blocks.len());
+        let mut volume = index;
+        for exponent in 0..3u32 {
+            let mut rec = vec![0u8; FIXTURE_SLICE_BYTES];
+            for (idx, block) in all_blocks.iter().enumerate() {
+                let coeff = rust_par2::gf::pow(constants[idx], exponent);
+                rust_par2::gf_simd_public::mul_add_buffer(&mut rec, block, coeff);
+            }
+            let mut body = exponent.to_le_bytes().to_vec();
+            body.extend_from_slice(&rec);
+            volume.extend_from_slice(&build_packet(set_id, TYPE_RECOVERY, &body));
+        }
+        let volume_path = parity.path().join("multi.vol00+3.par2");
+        fs::write(&volume_path, volume).unwrap();
+
+        fs::write(dir.path().join("a.bin.part"), b"\0\0\0\0\0\0\0\0").unwrap();
+        fs::write(dir.path().join("b.bin.part"), b"IJKL\0\0\0\0").unwrap();
+
+        let mut request = repair_request(dir.path(), vec![index_path, volume_path]);
+        request.data_files = ["a.bin", "b.bin"]
+            .into_iter()
+            .map(|name| Par2InputFile {
+                manifest_name: name.into(),
+                source_path: dir.path().join(format!("{name}.part")),
+                output_path: dir.path().join(name),
+                expected_size: Some(8),
+                listed_bytes: u64::MAX,
+            })
+            .collect();
+        request.required_incomplete_names =
+            BTreeSet::from(["a.bin".to_string(), "b.bin".to_string()]);
+
+        let result = verify_or_repair(&request).unwrap();
+
+        assert_eq!(result.report.outcome, Par2Outcome::Repaired);
+        assert_eq!(fs::read(dir.path().join("a.bin")).unwrap(), data_a);
+        assert_eq!(fs::read(dir.path().join("b.bin")).unwrap(), data_b);
+    }
+
+    #[test]
+    fn index_recovery_packets_scans_large_slices_and_unaligned_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let set_id = [0x4c; 16];
+        let slice_size = 16 * 1024usize;
+        let mut bytes = vec![0xFFu8; 12];
+        let mut main_body = (slice_size as u64).to_le_bytes().to_vec();
+        main_body.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&build_packet(set_id, TYPE_MAIN, &main_body));
+
+        let first_payload_offset = (bytes.len() as u64) + PAR2_HEADER_BYTES + 4;
+        let mut first_body = 7u32.to_le_bytes().to_vec();
+        first_body.extend(std::iter::repeat_n(0x11u8, slice_size));
+        bytes.extend_from_slice(&build_packet(set_id, TYPE_RECOVERY, &first_body));
+
+        let second_payload_offset = (bytes.len() as u64) + PAR2_HEADER_BYTES + 4;
+        let mut second_body = 2u32.to_le_bytes().to_vec();
+        second_body.extend(std::iter::repeat_n(0x22u8, slice_size));
+        bytes.extend_from_slice(&build_packet(set_id, TYPE_RECOVERY, &second_body));
+
+        fs::write(dir.path().join("vol.par2"), &bytes).unwrap();
+
+        let (paths, index) =
+            index_recovery_packets(dir.path(), &set_id, slice_size as u64, None).unwrap();
+
+        assert_eq!(paths.len(), 1);
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.get(&7), Some(&(0, first_payload_offset)));
+        assert_eq!(index.get(&2), Some(&(0, second_payload_offset)));
+    }
+
+    #[test]
+    fn gf_mul_add_tiled_parallel_returns_cancelled_when_token_is_cancelled() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut destinations = vec![vec![0u8; 64]];
+        let src = vec![0x5Au8; 64];
+        let sources = [src.as_slice()];
+        let coeffs = vec![vec![1u16]];
+
+        let error = gf_mul_add_tiled_parallel(&mut destinations, &sources, &coeffs, Some(&cancel))
+            .unwrap_err();
+
+        assert!(matches!(error, Par2Error::Cancelled));
     }
 
     fn bench_env_u64(name: &str, default: u64) -> u64 {

@@ -1070,10 +1070,15 @@ fn write_socks5_udp_frame(
             pos += 2;
         }
         ProxyTarget::Host(host, port) => {
+            let host = normalize_target_host(host);
             let bytes = host.as_bytes();
-            let len = u8::try_from(bytes.len()).map_err(|_| {
-                Error::ProxyProtocol("proxy target hostname exceeds 255 bytes".into())
-            })?;
+            let len = u8::try_from(bytes.len())
+                .map_err(|_| Error::ProxyProtocol("SOCKS5 hostname exceeds 255 bytes".into()))?;
+            if bytes.is_empty() {
+                return Err(Error::ProxyProtocol(
+                    "empty SOCKS5 destination hostname".into(),
+                ));
+            }
             out[pos] = 3;
             pos += 1;
             out[pos] = len;
@@ -2450,6 +2455,38 @@ mod tests {
         let (offset, source) = parse_socks5_udp_packet(&frame).unwrap();
         assert_eq!(&frame[offset..], payload.as_slice());
         assert_eq!(source, ProxyDatagramSource::Host(host, 65535));
+    }
+
+    #[test]
+    fn write_socks5_udp_frame_rejects_empty_and_oversized_hostnames() {
+        let mut stack = [0u8; SOCKS5_UDP_STACK_PAYLOAD_LIMIT + SOCKS5_UDP_MAX_ADDRESS_OVERHEAD];
+        for empty in ["", "   ", "[]"] {
+            let err = write_socks5_udp_frame(
+                &mut stack,
+                b"ping",
+                &ProxyTarget::Host(empty.to_string(), 6969),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::ProxyProtocol(ref msg) if msg.contains("empty SOCKS5 destination hostname")),
+                "expected empty hostname error for {empty:?}, got {err:?}"
+            );
+        }
+
+        let too_long = "a".repeat(256);
+        let err = write_socks5_udp_frame(&mut stack, b"ping", &ProxyTarget::Host(too_long, 6969))
+            .unwrap_err();
+        assert!(matches!(err, Error::ProxyProtocol(_)));
+
+        let max_host = "a".repeat(255);
+        let len = write_socks5_udp_frame(
+            &mut stack,
+            b"ping",
+            &ProxyTarget::Host(max_host.clone(), 65535),
+        )
+        .unwrap();
+        let expected = socks5_udp_frame(b"ping", &ProxyTarget::Host(max_host, 65535)).unwrap();
+        assert_eq!(&stack[..len], expected.as_slice());
     }
 
     #[tokio::test]

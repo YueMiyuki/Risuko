@@ -3410,10 +3410,7 @@ async fn download_piece_stream(
                         let _ = writer.finish().await;
                         return Err(PieceDownloadError::Cancelled);
                     }
-                    item = stream.next() => {
-                        last_activity = tokio::time::Instant::now();
-                        break item;
-                    }
+                    item = stream.next() => break item,
                     _ = &mut sleep => {
                         let now = tokio::time::Instant::now();
                         if now.saturating_duration_since(last_activity) >= limit {
@@ -3457,6 +3454,9 @@ async fn download_piece_stream(
                 if received >= max_bytes {
                     finish_piece_writer(writer).await?;
                     return Ok(());
+                }
+                if idle_timeout.is_some() {
+                    last_activity = tokio::time::Instant::now();
                 }
             }
             Some(Err(e)) => {
@@ -3571,9 +3571,44 @@ async fn sync_file(file: &Arc<std::fs::File>) -> Result<(), String> {
 
 const CHUNK_WRITE_BUF_BYTES: usize = 256 * 1024;
 const CHUNK_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+const CHUNK_CHANNEL_CAPACITY: usize = 32;
+
+struct ChunkQueue {
+    items: std::collections::VecDeque<Bytes>,
+    sender_closed: bool,
+    receiver_closed: bool,
+}
+
+struct ChunkChannel {
+    queue: parking_lot::Mutex<ChunkQueue>,
+    not_empty: parking_lot::Condvar,
+    permits: tokio::sync::Semaphore,
+}
+
+struct ChunkSender {
+    channel: Arc<ChunkChannel>,
+}
+
+impl Drop for ChunkSender {
+    fn drop(&mut self) {
+        let mut q = self.channel.queue.lock();
+        q.sender_closed = true;
+        drop(q);
+        self.channel.not_empty.notify_one();
+    }
+}
+
+struct ChunkReceiverGuard(Arc<ChunkChannel>);
+
+impl Drop for ChunkReceiverGuard {
+    fn drop(&mut self) {
+        self.0.queue.lock().receiver_closed = true;
+        self.0.permits.close();
+    }
+}
 
 struct ChunkWriter {
-    tx: tokio::sync::mpsc::Sender<Bytes>,
+    tx: ChunkSender,
     join: tokio::task::JoinHandle<Result<u64, String>>,
 }
 
@@ -3586,20 +3621,34 @@ impl ChunkWriter {
         worker_completed: Option<Arc<AtomicU64>>,
         piece_completed: Option<Arc<AtomicU32>>,
     ) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(32);
+        let channel = Arc::new(ChunkChannel {
+            queue: parking_lot::Mutex::new(ChunkQueue {
+                items: std::collections::VecDeque::with_capacity(CHUNK_CHANNEL_CAPACITY),
+                sender_closed: false,
+                receiver_closed: false,
+            }),
+            not_empty: parking_lot::Condvar::new(),
+            permits: tokio::sync::Semaphore::new(CHUNK_CHANNEL_CAPACITY),
+        });
+        let tx = ChunkSender {
+            channel: Arc::clone(&channel),
+        };
         let join = tokio::task::spawn_blocking(move || {
+            let _receiver_guard = ChunkReceiverGuard(Arc::clone(&channel));
             let mut offset = start_offset;
             let mut written: u64 = 0;
             let mut remaining = max_bytes;
             let mut buf: Vec<u8> = Vec::new();
-            let mut last_flush = std::time::Instant::now();
+            let mut buf_since: Option<std::time::Instant> = None;
+            let mut batch: Vec<Bytes> = Vec::new();
 
             let flush = |buf: &mut Vec<u8>,
                          offset: &mut u64,
                          written: &mut u64,
-                         last_flush: &mut std::time::Instant|
+                         buf_since: &mut Option<std::time::Instant>|
              -> Result<(), String> {
                 if buf.is_empty() {
+                    *buf_since = None;
                     return Ok(());
                 }
                 if let Err(e) = pwrite_all(&file, *offset, buf) {
@@ -3609,7 +3658,7 @@ impl ChunkWriter {
                 *offset += n;
                 *written += n;
                 buf.clear();
-                *last_flush = std::time::Instant::now();
+                *buf_since = None;
                 completed.fetch_add(n, Ordering::Relaxed);
                 if let Some(ref wc) = worker_completed {
                     wc.fetch_add(n, Ordering::Relaxed);
@@ -3625,7 +3674,7 @@ impl ChunkWriter {
                               buf: &mut Vec<u8>,
                               offset: &mut u64,
                               written: &mut u64,
-                              last_flush: &mut std::time::Instant|
+                              buf_since: &mut Option<std::time::Instant>|
              -> Result<(), String> {
                 if let Some(rem) = *remaining {
                     if rem == 0 {
@@ -3648,7 +3697,6 @@ impl ChunkWriter {
                     }
                     *offset += n;
                     *written += n;
-                    *last_flush = std::time::Instant::now();
                     completed.fetch_add(n, Ordering::Relaxed);
                     if let Some(ref wc) = worker_completed {
                         wc.fetch_add(n, Ordering::Relaxed);
@@ -3658,56 +3706,83 @@ impl ChunkWriter {
                     }
                     return Ok(());
                 }
+                if buf.is_empty() {
+                    *buf_since = Some(std::time::Instant::now());
+                }
                 if buf.capacity() == 0 {
                     buf.reserve(CHUNK_WRITE_BUF_BYTES);
                 }
                 buf.extend_from_slice(&bytes);
                 if buf.len() >= CHUNK_WRITE_BUF_BYTES {
-                    flush(buf, offset, written, last_flush)?;
+                    flush(buf, offset, written, buf_since)?;
                 }
                 Ok(())
             };
 
-            while let Some(bytes) = rx.blocking_recv() {
-                push_chunk(
-                    bytes,
-                    &mut remaining,
-                    &mut buf,
-                    &mut offset,
-                    &mut written,
-                    &mut last_flush,
-                )?;
-                while buf.len() < CHUNK_WRITE_BUF_BYTES {
-                    match rx.try_recv() {
-                        Ok(more) => {
-                            push_chunk(
-                                more,
-                                &mut remaining,
-                                &mut buf,
-                                &mut offset,
-                                &mut written,
-                                &mut last_flush,
-                            )?;
+            loop {
+                let (closed, timed_out) = {
+                    let mut q = channel.queue.lock();
+                    let mut timed_out = false;
+                    if let Some(since) = buf_since {
+                        let deadline = since + CHUNK_FLUSH_INTERVAL;
+                        while q.items.is_empty() && !q.sender_closed {
+                            if channel.not_empty.wait_until(&mut q, deadline).timed_out() {
+                                timed_out = true;
+                                break;
+                            }
                         }
-                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                            flush(&mut buf, &mut offset, &mut written, &mut last_flush)?;
-                            return Ok(written);
+                    } else {
+                        while q.items.is_empty() && !q.sender_closed {
+                            channel.not_empty.wait(&mut q);
                         }
                     }
+                    batch.extend(q.items.drain(..));
+                    (q.sender_closed, timed_out)
+                };
+
+                let drained = batch.len();
+                if drained > 0 {
+                    for bytes in batch.drain(..) {
+                        push_chunk(
+                            bytes,
+                            &mut remaining,
+                            &mut buf,
+                            &mut offset,
+                            &mut written,
+                            &mut buf_since,
+                        )?;
+                    }
+                    channel.permits.add_permits(drained);
                 }
-                if !buf.is_empty() && last_flush.elapsed() >= CHUNK_FLUSH_INTERVAL {
-                    flush(&mut buf, &mut offset, &mut written, &mut last_flush)?;
+
+                if closed {
+                    flush(&mut buf, &mut offset, &mut written, &mut buf_since)?;
+                    return Ok(written);
+                }
+
+                if timed_out
+                    || buf_since.is_some_and(|since| since.elapsed() >= CHUNK_FLUSH_INTERVAL)
+                {
+                    flush(&mut buf, &mut offset, &mut written, &mut buf_since)?;
                 }
             }
-            flush(&mut buf, &mut offset, &mut written, &mut last_flush)?;
-            Ok(written)
         });
         Self { tx, join }
     }
 
     async fn send(&self, bytes: Bytes) -> bool {
-        self.tx.send(bytes).await.is_ok()
+        let Ok(permit) = self.tx.channel.permits.acquire().await else {
+            return false;
+        };
+        let mut q = self.tx.channel.queue.lock();
+        if q.receiver_closed {
+            return false;
+        }
+        q.items.push_back(bytes);
+        permit.forget();
+        drop(q);
+        self.tx.channel.not_empty.notify_one();
+        true
     }
 
     async fn finish(self) -> Result<u64, String> {
@@ -4031,10 +4106,7 @@ async fn run_single_download(
                 tokio::select! {
                     biased;
                     _ = &mut cancelled => break Err("Download cancelled".to_string()),
-                    item = stream.next() => {
-                        last_activity = tokio::time::Instant::now();
-                        break Ok(item);
-                    }
+                    item = stream.next() => break Ok(item),
                     _ = &mut sleep => {
                         let now = tokio::time::Instant::now();
                         if now.saturating_duration_since(last_activity) >= limit {
@@ -4061,6 +4133,9 @@ async fn run_single_download(
                 throttle.acquire(len).await;
                 if !writer.send(bytes).await {
                     break Err("Writer task closed unexpectedly".to_string());
+                }
+                if idle_timeout.is_some() {
+                    last_activity = tokio::time::Instant::now();
                 }
             }
             Some(Err(e)) => {
@@ -5065,6 +5140,50 @@ mod tests {
         assert!(matches!(error, PieceDownloadError::Storage(_)));
         assert_eq!(completed.load(Ordering::Relaxed), 0);
         assert_eq!(piece_completed.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn chunk_writer_flushes_partial_buffer_after_flush_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.bin");
+        let file = Arc::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .read(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap(),
+        );
+        let completed = Arc::new(AtomicU64::new(0));
+        let worker_completed = Arc::new(AtomicU64::new(0));
+        let piece_completed = Arc::new(AtomicU32::new(0));
+        let writer = ChunkWriter::spawn(
+            file,
+            0,
+            None,
+            Arc::clone(&completed),
+            Some(Arc::clone(&worker_completed)),
+            Some(Arc::clone(&piece_completed)),
+        );
+
+        assert!(writer.send(Bytes::from_static(b"small-chunk")).await);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while completed.load(Ordering::Relaxed) < 11 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "ChunkWriter did not flush partial buffer within deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(completed.load(Ordering::Relaxed), 11);
+        assert_eq!(worker_completed.load(Ordering::Relaxed), 11);
+        assert_eq!(piece_completed.load(Ordering::Relaxed), 11);
+        assert_eq!(std::fs::read(&path).unwrap(), b"small-chunk");
+
+        assert_eq!(writer.finish().await.unwrap(), 11);
     }
 
     #[test]

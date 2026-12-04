@@ -159,7 +159,7 @@ export default {
 			const entries = this.logEntries as LogEntry[];
 			return entries.map((entry) => ({
 				entry,
-				haystack: `${entry.raw} ${entry.message}`.toLowerCase(),
+				haystack: `${entry.raw} ${entry.message}`.toLocaleLowerCase(),
 			}));
 		},
 		displayEntries(): LogEntry[] {
@@ -181,7 +181,7 @@ export default {
 			if (this.searchTimer !== null) {
 				clearTimeout(this.searchTimer);
 			}
-			const trimmed = value.trim().toLowerCase();
+			const trimmed = value.trim().toLocaleLowerCase();
 			if (!trimmed) {
 				this.debouncedQuery = "";
 				this.searchTimer = null;

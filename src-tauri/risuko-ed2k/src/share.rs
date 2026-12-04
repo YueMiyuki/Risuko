@@ -1,13 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, UNIX_EPOCH};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use risuko_util::limiter::RateLimiter;
@@ -376,12 +376,15 @@ fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Resul
 fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
-        let n = file.seek_read(buf, offset)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
-        buf = &mut buf[n..];
-        offset += n as u64;
     }
     Ok(())
 }
@@ -529,7 +532,235 @@ fn md4_hashset(hashes: &[[u8; 16]]) -> [u8; 16] {
     root.finalize()
 }
 
+fn max_hash_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8)
+}
+
+fn verify_slots() -> &'static Semaphore {
+    static SLOTS: OnceLock<Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| Semaphore::new(max_hash_workers()))
+}
+
+struct HashJobState {
+    file: Option<Arc<std::fs::File>>,
+    next_part: usize,
+    active_workers: usize,
+    finished_parts: usize,
+    results: Vec<Option<[u8; 16]>>,
+    first_err: Option<io::Error>,
+    aborted: bool,
+}
+
+struct HashJob {
+    size: u64,
+    count: usize,
+    cancel: CancellationToken,
+    state: Mutex<HashJobState>,
+    done: Condvar,
+}
+
+struct HashPoolInner {
+    queue: Mutex<VecDeque<Arc<HashJob>>>,
+    available: Condvar,
+}
+
+struct HashPool {
+    inner: Arc<HashPoolInner>,
+    worker_count: usize,
+}
+
+impl HashPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<HashPool> = OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let inner = Arc::new(HashPoolInner {
+            queue: Mutex::new(VecDeque::new()),
+            available: Condvar::new(),
+        });
+        let target = max_hash_workers();
+        let mut spawned = 0usize;
+        for i in 0..target {
+            let worker_inner = Arc::clone(&inner);
+            if std::thread::Builder::new()
+                .name(format!("ed2k-hash-{i}"))
+                .spawn(move || hash_pool_worker(worker_inner))
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        Self {
+            inner,
+            worker_count: spawned,
+        }
+    }
+
+    fn hash_parts(
+        &self,
+        file: std::fs::File,
+        size: u64,
+        count: usize,
+        cancel: &CancellationToken,
+    ) -> io::Result<Vec<[u8; 16]>> {
+        if self.worker_count == 0 {
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut hashes = Vec::with_capacity(count);
+            for idx in 0..count {
+                let start = (idx as u64) * ED2K_CHUNK_SIZE;
+                let len = size.saturating_sub(start).min(ED2K_CHUNK_SIZE);
+                hashes.push(hash_part_range(&file, start, len, &mut buf, cancel)?);
+            }
+            return Ok(hashes);
+        }
+
+        let job = Arc::new(HashJob {
+            size,
+            count,
+            cancel: cancel.clone(),
+            state: Mutex::new(HashJobState {
+                file: Some(Arc::new(file)),
+                next_part: 0,
+                active_workers: 0,
+                finished_parts: 0,
+                results: vec![None; count],
+                first_err: None,
+                aborted: false,
+            }),
+            done: Condvar::new(),
+        });
+
+        {
+            let mut queue = self.inner.queue.lock();
+            queue.push_back(Arc::clone(&job));
+            self.inner.available.notify_all();
+        }
+
+        let mut removed_from_queue = false;
+        loop {
+            let mut st = job.state.lock();
+            if cancel.is_cancelled() {
+                st.aborted = true;
+            }
+            if st.aborted {
+                if !removed_from_queue {
+                    drop(st);
+                    self.inner
+                        .queue
+                        .lock()
+                        .retain(|queued| !Arc::ptr_eq(queued, &job));
+                    removed_from_queue = true;
+                    continue;
+                }
+                while st.active_workers > 0 {
+                    job.done.wait(&mut st);
+                }
+                st.file = None;
+                break;
+            }
+            if st.active_workers == 0 && st.finished_parts == count {
+                st.file = None;
+                break;
+            }
+            job.done.wait_for(&mut st, Duration::from_millis(25));
+        }
+
+        let mut st = job.state.lock();
+        if let Some(err) = st.first_err.take() {
+            return Err(err);
+        }
+        if cancel.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        std::mem::take(&mut st.results)
+            .into_iter()
+            .collect::<Option<Vec<[u8; 16]>>>()
+            .ok_or_else(|| io::Error::other("incomplete eD2K file hash"))
+    }
+}
+
+fn hash_pool_worker(inner: Arc<HashPoolInner>) {
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let (job, file, idx) = {
+            let mut queue = inner.queue.lock();
+            loop {
+                let Some(front) = queue.front() else {
+                    inner.available.wait(&mut queue);
+                    continue;
+                };
+                let claim = {
+                    let mut st = front.state.lock();
+                    if st.aborted || front.cancel.is_cancelled() || st.next_part >= front.count {
+                        if front.cancel.is_cancelled() {
+                            st.aborted = true;
+                        }
+                        None
+                    } else if let Some(file) = st.file.as_ref().map(Arc::clone) {
+                        let idx = st.next_part;
+                        st.next_part += 1;
+                        st.active_workers += 1;
+                        Some((file, idx, st.next_part >= front.count))
+                    } else {
+                        None
+                    }
+                };
+                match claim {
+                    Some((file, idx, exhausted)) => {
+                        let job = Arc::clone(front);
+                        if exhausted {
+                            queue.pop_front();
+                        }
+                        break (job, file, idx);
+                    }
+                    None => {
+                        if let Some(job) = queue.pop_front() {
+                            let st = job.state.lock();
+                            if st.active_workers == 0 {
+                                job.done.notify_all();
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let start = (idx as u64) * ED2K_CHUNK_SIZE;
+        let len = job.size.saturating_sub(start).min(ED2K_CHUNK_SIZE);
+        let res = hash_part_range(&file, start, len, &mut buf, &job.cancel);
+        drop(file);
+
+        let mut st = job.state.lock();
+        st.active_workers -= 1;
+        match res {
+            Ok(digest) => {
+                st.results[idx] = Some(digest);
+                st.finished_parts += 1;
+            }
+            Err(e) => {
+                st.aborted = true;
+                if st.first_err.is_none() {
+                    st.first_err = Some(e);
+                }
+            }
+        }
+        if job.cancel.is_cancelled() {
+            st.aborted = true;
+        }
+        if st.active_workers == 0 && (st.aborted || st.finished_parts == job.count) {
+            job.done.notify_all();
+        }
+    }
+}
+
 pub fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<([u8; 16], Vec<[u8; 16]>)> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
     let file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     let count = part_hash_count(size) as usize;
@@ -539,65 +770,7 @@ pub fn hash_file(path: &Path, cancel: &CancellationToken) -> io::Result<([u8; 16
         return Ok((hash, Vec::new()));
     }
 
-    let workers = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8)
-        .min(count);
-    let next_part = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<parking_lot::Mutex<Option<[u8; 16]>>> =
-        (0..count).map(|_| parking_lot::Mutex::new(None)).collect();
-    let first_err: parking_lot::Mutex<Option<io::Error>> = parking_lot::Mutex::new(None);
-    let failed = std::sync::atomic::AtomicBool::new(false);
-
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let file_ref = &file;
-            let next_ref = &next_part;
-            let results_ref = &results;
-            let err_ref = &first_err;
-            let failed_ref = &failed;
-            s.spawn(move || {
-                let mut buf = vec![0u8; 256 * 1024];
-                loop {
-                    if failed_ref.load(std::sync::atomic::Ordering::Relaxed)
-                        || cancel.is_cancelled()
-                    {
-                        break;
-                    }
-                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= count {
-                        break;
-                    }
-                    let start = (idx as u64) * ED2K_CHUNK_SIZE;
-                    let len = size.saturating_sub(start).min(ED2K_CHUNK_SIZE);
-                    match hash_part_range(file_ref, start, len, &mut buf, cancel) {
-                        Ok(digest) => {
-                            *results_ref[idx].lock() = Some(digest);
-                        }
-                        Err(e) => {
-                            failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                            let mut guard = err_ref.lock();
-                            if guard.is_none() {
-                                *guard = Some(e);
-                            }
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    if let Some(err) = first_err.into_inner() {
-        return Err(err);
-    }
-    if cancel.is_cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-    }
-    let hashes: Vec<[u8; 16]> = results
-        .into_iter()
-        .map(|slot| slot.into_inner().expect("every part hashed"))
-        .collect();
+    let hashes = HashPool::global().hash_parts(file, size, count, cancel)?;
     if size < ED2K_CHUNK_SIZE {
         return Ok((hashes[0], Vec::new()));
     }
@@ -726,6 +899,13 @@ pub async fn verify_complete_file(
     file_size: u64,
     cancel: CancellationToken,
 ) -> Result<VerifiedFile, String> {
+    let _permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("cancelled".to_string()),
+        permit = verify_slots().acquire() => {
+            permit.map_err(|_| "Hash semaphore closed".to_string())?
+        }
+    };
     tokio::task::spawn_blocking(move || {
         let stamp = stamp_of(&path)?;
         if stamp.len != file_size {
@@ -1012,5 +1192,46 @@ mod tests {
         std::fs::write(dir.path().join(USER_HASH_FILENAME), "garbage").unwrap();
         let replaced = load_or_create_user_hash(dir.path()).unwrap();
         assert_eq!((replaced[5], replaced[14]), (14, 111));
+    }
+
+    #[test]
+    fn concurrent_hash_file_shares_bounded_pool_and_returns_consistent_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(ED2K_CHUNK_SIZE as usize + 123);
+        let path = write(dir.path(), "multi.bin", &bytes);
+        let expected = hash_file(&path, &CancellationToken::new()).unwrap();
+
+        let pool = HashPool::global();
+        assert!(pool.worker_count <= 8);
+
+        let handles: Vec<_> = (0..12)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || hash_file(&path, &CancellationToken::new()).unwrap())
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_complete_file_respects_cancellation_before_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(64);
+        let path = write(dir.path(), "cancel.bin", &bytes);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = verify_complete_file(
+            dir.path().join("cfg"),
+            path,
+            md4(&bytes),
+            bytes.len() as u64,
+            cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "cancelled");
     }
 }

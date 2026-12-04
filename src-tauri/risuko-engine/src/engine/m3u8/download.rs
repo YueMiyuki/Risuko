@@ -499,7 +499,9 @@ async fn concatenate_segments(segment_paths: &[PathBuf], output_path: &Path) -> 
     let segment_paths = segment_paths.to_vec();
     let output_path = output_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Write};
+        #[cfg(not(target_os = "linux"))]
+        use std::io::Read;
+        use std::io::Write;
         let mut output = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)

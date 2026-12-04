@@ -8,6 +8,7 @@ import { usePreferenceStore } from "./preference";
 
 const syncAxios = axios.create({ timeout: 10_000 });
 const STARTUP_CONFIG_WAIT_MS = 1500;
+let serverConfigInFlight: { url: string; promise: Promise<void> } | null = null;
 
 const SYNC_CLIENT_VERSION = "2";
 const PENDING_LOGIN_KEY = "risuko.pendingLogin";
@@ -104,20 +105,38 @@ export const useAuthStore = defineStore("auth", {
 		},
 
 		async fetchServerConfig(): Promise<void> {
-			try {
-				const { data } = await syncAxios.get(`${this.serverUrl}/config`);
-				this.serverConfig = {
-					email: data.authMethods?.email === true,
-					github: data.authMethods?.github === true,
-					loginHandoff: data.loginHandoff === true,
-				};
-			} catch (err) {
-				logger.warn(
-					"[Risuko] fetchServerConfig failed:",
-					(err as Error).message,
-				);
-				this.serverConfig = null;
+			const url = this.serverUrl;
+			if (serverConfigInFlight?.url === url) {
+				return serverConfigInFlight.promise;
 			}
+			const request = (async () => {
+				try {
+					const { data } = await syncAxios.get(`${url}/config`);
+					if (this.serverUrl !== url) {
+						return;
+					}
+					this.serverConfig = {
+						email: data.authMethods?.email === true,
+						github: data.authMethods?.github === true,
+						loginHandoff: data.loginHandoff === true,
+					};
+				} catch (err) {
+					if (this.serverUrl !== url) {
+						return;
+					}
+					logger.warn(
+						"[Risuko] fetchServerConfig failed:",
+						(err as Error).message,
+					);
+					this.serverConfig = null;
+				} finally {
+					if (serverConfigInFlight?.promise === request) {
+						serverConfigInFlight = null;
+					}
+				}
+			})();
+			serverConfigInFlight = { url, promise: request };
+			return request;
 		},
 
 		async requestOTP(email: string): Promise<{ linkOnly: boolean }> {

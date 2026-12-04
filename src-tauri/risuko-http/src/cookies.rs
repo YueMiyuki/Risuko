@@ -31,7 +31,6 @@ impl Jar {
         let mut buf = BufReader::new(reader);
         let mut line = String::new();
         let mut url_str = String::with_capacity(128);
-        let mut store = self.inner.lock().ok();
         while buf.read_line(&mut line)? > 0 {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
@@ -106,8 +105,9 @@ impl Jar {
                                             .ok(),
                                         );
                                     }
-                                    if let Some(ref mut store) = store {
-                                        let _ = store.insert_raw(&builder.build(), &url);
+                                    let built = builder.build();
+                                    if let Ok(mut store) = self.inner.lock() {
+                                        let _ = store.insert_raw(&built, &url);
                                     }
                                     count += 1;
                                 }
@@ -271,5 +271,51 @@ mod tests {
         let http = Url::parse("http://example.com/").unwrap();
         assert!(jar.cookies(&http).is_none());
         assert!(jar.cookies(&https).is_some());
+    }
+
+    #[test]
+    fn load_netscape_does_not_hold_lock_while_reading() {
+        struct BlockingReader {
+            entered: Option<std::sync::mpsc::Sender<()>>,
+            release: Option<std::sync::mpsc::Receiver<()>>,
+            data: std::io::Cursor<&'static [u8]>,
+        }
+
+        impl Read for BlockingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(tx) = self.entered.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.take() {
+                    let _ = rx.recv();
+                }
+                self.data.read(buf)
+            }
+        }
+
+        let jar = Arc::new(Jar::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reader = BlockingReader {
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+            data: std::io::Cursor::new(b".example.com\tTRUE\t/\tFALSE\t0\tloaded\t1\n"),
+        };
+
+        let loader_jar = Arc::clone(&jar);
+        let loader = std::thread::spawn(move || loader_jar.load_netscape(reader));
+        entered_rx.recv().unwrap();
+
+        let url = Url::parse("http://example.com/").unwrap();
+        let live = HeaderValue::from_static("live=yes; Path=/; Domain=example.com");
+        jar.set_cookies(&mut std::iter::once(&live), &url);
+        assert_eq!(jar.cookies(&url).unwrap().to_str().unwrap(), "live=yes");
+
+        release_tx.send(()).unwrap();
+        assert_eq!(loader.join().unwrap().unwrap(), 1);
+        let merged = jar.cookies(&url).unwrap();
+        let merged = merged.to_str().unwrap();
+        assert!(merged.contains("live=yes"));
+        assert!(merged.contains("loaded=1"));
     }
 }

@@ -29,6 +29,7 @@ use risuko_bt::limiter::Throttle;
 const PART_SUFFIX: &str = ".part";
 const BUF_SIZE: usize = 64 * 1024;
 const WRITE_BUF_SIZE: usize = 256 * 1024;
+const CANCEL_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
 const PROXY_BRIDGE_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const PROXY_BRIDGE_TOKEN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const PROXY_BRIDGE_TOKEN_LEN: usize = 32;
@@ -152,55 +153,19 @@ macro_rules! ftp_transfer {
                     tokio::task::spawn_blocking(move || resume_meta::save(&meta_path, &meta)).await;
             }
 
-            let mut bytes_downloaded = resume_offset;
-            let mut buf = vec![0u8; BUF_SIZE];
-            let mut last_speed_time = Instant::now();
-            let mut interval_bytes: u64 = 0;
-            let mut ema = SpeedEma::new();
-
-            loop {
-                if $cancel_token.is_cancelled() {
-                    return Err("Download cancelled".to_string());
-                }
-
-                let n = tokio::select! {
-                    result = read_with_timeout(&mut data_stream, &mut buf, $read_timeout) => {
-                        result.map_err(|e| format!("FTP read error: {e}"))?
-                    }
-                    _ = $cancel_token.cancelled() => {
-                        return Err("Download cancelled".to_string());
-                    }
-                };
-
-                if n == 0 {
-                    break;
-                }
-
-                $throttle.acquire(n).await;
-
-                file.write_all(&buf[..n])
-                    .await
-                    .map_err(|e| format!("Failed to write: {e}"))?;
-
-                bytes_downloaded += n as u64;
-                $completed.store(bytes_downloaded, Ordering::Relaxed);
-                interval_bytes += n as u64;
-
-                let elapsed = last_speed_time.elapsed();
-                if elapsed.as_millis() >= 500 {
-                    $speed.store(
-                        ema.update(interval_bytes, elapsed.as_secs_f64()),
-                        Ordering::Relaxed,
-                    );
-                    interval_bytes = 0;
-                    last_speed_time = Instant::now();
-                }
-            }
-
-            file.flush()
-                .await
-                .map_err(|e| format!("Failed to flush: {e}"))?;
+            let transfer = copy_ftp_stream_to_file(
+                &mut data_stream,
+                &mut file,
+                resume_offset,
+                $completed.as_ref(),
+                $speed.as_ref(),
+                $cancel_token,
+                $throttle,
+                $read_timeout,
+            )
+            .await;
             drop(file);
+            let bytes_downloaded = transfer?;
 
             // Idle control connection can fail the closing 226 although every byte arrived
             let finished = control_step($read_timeout, data_stream.finish())
@@ -223,6 +188,89 @@ macro_rules! ftp_transfer {
         }
         Ok::<(), String>(())
     }};
+}
+
+async fn copy_ftp_stream_to_file<R, W>(
+    data_stream: &mut R,
+    file: &mut tokio::io::BufWriter<W>,
+    resume_offset: u64,
+    completed: &AtomicU64,
+    speed: &AtomicU64,
+    cancel_token: &CancellationToken,
+    throttle: &Throttle,
+    read_timeout: Option<Duration>,
+) -> Result<u64, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut bytes_downloaded = resume_offset;
+    let mut buf = vec![0u8; BUF_SIZE];
+    let mut last_speed_time = Instant::now();
+    let mut interval_bytes: u64 = 0;
+    let mut ema = SpeedEma::new();
+    let mut wrote_failed = false;
+
+    let transfer_result: Result<(), String> = loop {
+        if cancel_token.is_cancelled() {
+            break Err("Download cancelled".to_string());
+        }
+
+        let n = tokio::select! {
+            result = read_with_timeout(data_stream, &mut buf, read_timeout) => {
+                match result {
+                    Ok(n) => n,
+                    Err(e) => break Err(format!("FTP read error: {e}")),
+                }
+            }
+            _ = cancel_token.cancelled() => {
+                break Err("Download cancelled".to_string());
+            }
+        };
+
+        if n == 0 {
+            break Ok(());
+        }
+
+        tokio::select! {
+            _ = throttle.acquire(n) => {}
+            _ = cancel_token.cancelled() => {
+                break Err("Download cancelled".to_string());
+            }
+        }
+
+        if let Err(e) = file.write_all(&buf[..n]).await {
+            wrote_failed = true;
+            break Err(format!("Failed to write: {e}"));
+        }
+
+        bytes_downloaded += n as u64;
+        completed.store(bytes_downloaded, Ordering::Relaxed);
+        interval_bytes += n as u64;
+
+        let elapsed = last_speed_time.elapsed();
+        if elapsed.as_millis() >= 500 {
+            speed.store(
+                ema.update(interval_bytes, elapsed.as_secs_f64()),
+                Ordering::Relaxed,
+            );
+            interval_bytes = 0;
+            last_speed_time = Instant::now();
+        }
+    };
+
+    let flush_result = file
+        .flush()
+        .await
+        .map_err(|e| format!("Failed to flush: {e}"));
+
+    match (transfer_result, flush_result) {
+        (Ok(()), Ok(())) => Ok(bytes_downloaded),
+        (Ok(()), Err(flush_err)) => Err(flush_err),
+        (Err(err), _) if wrote_failed => Err(err),
+        (Err(_), Err(flush_err)) => Err(flush_err),
+        (Err(err), Ok(())) => Err(err),
+    }
 }
 
 fn non_transient_refusal(error: &suppaftp::FtpError) -> bool {
@@ -640,10 +688,21 @@ where
     let wait = Duration::from_secs(option_u64(options, "retry-wait").unwrap_or(0).max(1));
     let mut tries: u64 = 0;
     loop {
+        if cancel_token.is_cancelled() {
+            return Err("Download cancelled".to_string());
+        }
+        let attempt_fut = attempt();
+        tokio::pin!(attempt_fut);
         let outcome = tokio::select! {
             biased;
-            outcome = attempt() => outcome,
-            _ = cancel_token.cancelled() => return Err("Download cancelled".to_string()),
+            outcome = &mut attempt_fut => outcome,
+            _ = cancel_token.cancelled() => {
+                match tokio::time::timeout(CANCEL_GRACE_TIMEOUT, &mut attempt_fut).await {
+                    Ok(Ok(())) => return Ok(()),
+                    Ok(Err(error)) if !is_transient_error(&error) => return Err(error),
+                    Ok(Err(_)) | Err(_) => return Err("Download cancelled".to_string()),
+                }
+            }
         };
         let error = match outcome {
             Ok(()) => return Ok(()),
@@ -652,6 +711,9 @@ where
         tries += 1;
         if !is_transient_error(&error) || (max_tries != 0 && tries >= max_tries) {
             return Err(error);
+        }
+        if cancel_token.is_cancelled() {
+            return Err("Download cancelled".to_string());
         }
         tracing::warn!("Transfer attempt {tries} failed ({error}), retrying in {wait:?}");
         tokio::select! {
@@ -1058,5 +1120,224 @@ mod tests {
 
         drop(bridged);
         drop(stalled);
+    }
+
+    struct ChunkThenActionReader {
+        first_chunk: Option<Vec<u8>>,
+        action: ChunkAfterAction,
+    }
+
+    enum ChunkAfterAction {
+        Error(io::ErrorKind),
+        Cancel(CancellationToken),
+    }
+
+    impl tokio::io::AsyncRead for ChunkThenActionReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(chunk) = self.first_chunk.take() {
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
+            }
+            match &self.action {
+                ChunkAfterAction::Error(kind) => Poll::Ready(Err(io::Error::from(*kind))),
+                ChunkAfterAction::Cancel(token) => {
+                    token.cancel();
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    struct FailingFlushWriter;
+
+    impl tokio::io::AsyncWrite for FailingFlushWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::other("disk full")))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other("disk full")))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_ftp_stream_flushes_buffered_bytes_on_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("file.bin.part");
+        let raw = tokio::fs::File::create(&part_path).await.unwrap();
+        let mut file = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, raw);
+        let mut reader = ChunkThenActionReader {
+            first_chunk: Some(b"hello buffered ftp".to_vec()),
+            action: ChunkAfterAction::Error(io::ErrorKind::ConnectionReset),
+        };
+        let completed = AtomicU64::new(0);
+        let speed = AtomicU64::new(0);
+        let cancel = CancellationToken::new();
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+
+        let err = copy_ftp_stream_to_file(
+            &mut reader,
+            &mut file,
+            0,
+            &completed,
+            &speed,
+            &cancel,
+            &throttle,
+            None,
+        )
+        .await
+        .unwrap_err();
+        drop(file);
+
+        assert!(err.starts_with("FTP read error:"), "{err}");
+        assert_eq!(completed.load(Ordering::Relaxed), 18);
+        assert_eq!(fs::read(&part_path).unwrap(), b"hello buffered ftp");
+    }
+
+    #[tokio::test]
+    async fn copy_ftp_stream_flushes_buffered_bytes_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("file.bin.part");
+        let raw = tokio::fs::File::create(&part_path).await.unwrap();
+        let mut file = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, raw);
+        let cancel = CancellationToken::new();
+        let mut reader = ChunkThenActionReader {
+            first_chunk: Some(b"partial before cancel".to_vec()),
+            action: ChunkAfterAction::Cancel(cancel.clone()),
+        };
+        let completed = AtomicU64::new(0);
+        let speed = AtomicU64::new(0);
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+
+        let err = copy_ftp_stream_to_file(
+            &mut reader,
+            &mut file,
+            0,
+            &completed,
+            &speed,
+            &cancel,
+            &throttle,
+            None,
+        )
+        .await
+        .unwrap_err();
+        drop(file);
+
+        assert_eq!(err, "Download cancelled");
+        assert_eq!(completed.load(Ordering::Relaxed), 21);
+        assert_eq!(fs::read(&part_path).unwrap(), b"partial before cancel");
+    }
+
+    #[tokio::test]
+    async fn copy_ftp_stream_propagates_flush_failure_on_error_and_cancel() {
+        let cancel = CancellationToken::new();
+        let completed = AtomicU64::new(0);
+        let speed = AtomicU64::new(0);
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+
+        let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, FailingFlushWriter);
+        let mut reader = ChunkThenActionReader {
+            first_chunk: Some(b"buffered".to_vec()),
+            action: ChunkAfterAction::Error(io::ErrorKind::ConnectionReset),
+        };
+        let err = copy_ftp_stream_to_file(
+            &mut reader,
+            &mut writer,
+            0,
+            &completed,
+            &speed,
+            &cancel,
+            &throttle,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Failed to flush:"), "{err}");
+
+        let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, FailingFlushWriter);
+        let mut reader = ChunkThenActionReader {
+            first_chunk: Some(b"buffered".to_vec()),
+            action: ChunkAfterAction::Cancel(cancel.clone()),
+        };
+        let err = copy_ftp_stream_to_file(
+            &mut reader,
+            &mut writer,
+            0,
+            &completed,
+            &speed,
+            &cancel,
+            &throttle,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Failed to flush:"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn retry_transient_lets_cancelled_attempt_flush_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("flushed.part");
+        let options = Map::new();
+        let token = CancellationToken::new();
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+        let completed = AtomicU64::new(0);
+        let speed = AtomicU64::new(0);
+
+        let result = retry_transient(&options, &token, || {
+            let part_path = part_path.clone();
+            let token = token.clone();
+            let throttle = &throttle;
+            let completed = &completed;
+            let speed = &speed;
+            async move {
+                let raw = tokio::fs::File::create(&part_path).await.unwrap();
+                let mut file = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, raw);
+                let mut reader = ChunkThenActionReader {
+                    first_chunk: Some(b"graceful flush".to_vec()),
+                    action: ChunkAfterAction::Cancel(token.clone()),
+                };
+                copy_ftp_stream_to_file(
+                    &mut reader,
+                    &mut file,
+                    0,
+                    completed,
+                    speed,
+                    &token,
+                    throttle,
+                    None,
+                )
+                .await
+                .map(|_| ())
+            }
+        })
+        .await;
+
+        assert_eq!(result, Err("Download cancelled".to_string()));
+        assert_eq!(fs::read(&part_path).unwrap(), b"graceful flush");
     }
 }

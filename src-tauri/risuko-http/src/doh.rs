@@ -235,15 +235,27 @@ impl Resolve for DohResolver {
                     }
                 };
                 match state {
-                    Ok(_guard) => {
+                    Ok(guard) => {
+                        if let Some((cached, nxdomain)) = this.cache_get(&host) {
+                            drop(guard);
+                            if cached.is_empty() {
+                                if this.inner.fallback && !nxdomain {
+                                    return this.inner.gai.resolve(&host).await;
+                                }
+                                return Err(Error::NoRecords);
+                            }
+                            return Ok(ips_to_addrs(cached));
+                        }
                         return match this.resolve_doh(&host).await {
                             Ok((addrs, ttl)) => {
                                 this.cache_put(&host, addrs.clone(), false, ttl);
+                                drop(guard);
                                 Ok(ips_to_addrs(addrs))
                             }
                             Err(e) => {
                                 let nxdomain = matches!(e, Error::NoRecords);
                                 this.cache_put(&host, Vec::new(), nxdomain, NEGATIVE_TTL);
+                                drop(guard);
                                 if this.inner.fallback && !nxdomain {
                                     tracing::warn!(
                                         "DoH resolve failed for {host}: {e}; using system DNS"
@@ -527,5 +539,77 @@ mod tests {
             fallback: true,
         };
         assert!(DohResolver::new(cfg).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_rechecks_cache_after_winning_inflight_registration() {
+        let cfg = DohConfig {
+            url: "https://127.0.0.1:1/dns-query".into(),
+            bootstrap: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            fallback: false,
+        };
+        let resolver = DohResolver::new(cfg).unwrap();
+        let host = "cached-after-miss.example";
+        let expected = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let resolver_blocker = resolver.clone();
+        let blocker = std::thread::spawn(move || {
+            let _guard = resolver_blocker.inner.inflight.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            resolver_blocker.cache_put(host, vec![expected], false, Duration::from_secs(60));
+        });
+        locked_rx.recv().unwrap();
+
+        let resolver_task = resolver.clone();
+        let task = tokio::spawn(async move { resolver_task.resolve(host).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release_tx.send(()).unwrap();
+        blocker.join().unwrap();
+
+        let addrs: Vec<SocketAddr> = task.await.unwrap().unwrap().collect();
+        assert_eq!(addrs, vec![SocketAddr::new(expected, 0)]);
+        assert!(!resolver.inner.inflight.lock().unwrap().contains_key(host));
+    }
+
+    #[tokio::test]
+    async fn inflight_guard_drop_wakes_waiter_to_read_negative_cache() {
+        let cfg = DohConfig {
+            url: "https://127.0.0.1:1/dns-query".into(),
+            bootstrap: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            fallback: false,
+        };
+        let resolver = DohResolver::new(cfg).unwrap();
+        let host = "nxdomain.example";
+
+        let (tx, _rx) = watch::channel(());
+        let tx = Arc::new(tx);
+        resolver
+            .inner
+            .inflight
+            .lock()
+            .unwrap()
+            .insert(host.to_string(), tx.clone());
+        let guard = InflightGuard {
+            inner: resolver.inner.clone(),
+            host: host.to_string(),
+            tx,
+        };
+
+        let waiter_resolver = resolver.clone();
+        let waiter = tokio::spawn(async move { waiter_resolver.resolve(host).await });
+        tokio::task::yield_now().await;
+
+        resolver.cache_put(host, Vec::new(), true, NEGATIVE_TTL);
+        drop(guard);
+
+        let res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter should wake immediately after guard drop")
+            .unwrap();
+        assert!(matches!(res, Err(Error::NoRecords)));
+        assert!(!resolver.inner.inflight.lock().unwrap().contains_key(host));
     }
 }

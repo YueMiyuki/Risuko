@@ -1116,7 +1116,8 @@ async fn restore_verified_parts(
     }
 }
 
-async fn persist_met(chunks: &Arc<Mutex<ChunkManager>>) {
+async fn persist_met_with_lock(chunks: &Arc<Mutex<ChunkManager>>, save_lock: Arc<Mutex<()>>) {
+    let _save_guard = save_lock.lock().await;
     let Some((path, met)) = chunks.lock().await.take_met_save() else {
         return;
     };
@@ -1127,29 +1128,36 @@ async fn persist_met(chunks: &Arc<Mutex<ChunkManager>>) {
     }
 }
 
+async fn persist_met(chunks: &Arc<Mutex<ChunkManager>>) {
+    let save_lock = {
+        let cm = chunks.lock().await;
+        if !cm.has_pending_met_save() {
+            return;
+        }
+        cm.met_save_lock()
+    };
+    persist_met_with_lock(chunks, save_lock).await;
+}
+
 async fn verify_ready_parts(
     chunks: &Arc<Mutex<ChunkManager>>,
     completed: &AtomicU64,
 ) -> Result<(), String> {
-    let (jobs, pending_met) = {
+    let (jobs, save_lock) = {
         let mut cm = chunks.lock().await;
         if !cm.has_pending_work_for_verify_or_met() {
             return Ok(());
         }
         let jobs = cm.take_verify_jobs();
-        let met = if jobs.is_empty() {
-            cm.take_met_save()
+        let save_lock = if jobs.is_empty() && !cm.has_active_verify() && cm.has_pending_met_save() {
+            Some(cm.met_save_lock())
         } else {
             None
         };
-        (jobs, met)
+        (jobs, save_lock)
     };
-    if let Some((path, met)) = pending_met {
-        match tokio::task::spawn_blocking(move || partial::save_met(&path, &met)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("[ed2k] could not save resume state: {e}"),
-            Err(e) => tracing::warn!("[ed2k] resume state task failed: {e}"),
-        }
+    if let Some(save_lock) = save_lock {
+        persist_met_with_lock(chunks, save_lock).await;
         return Ok(());
     }
     if jobs.is_empty() {
@@ -1623,6 +1631,62 @@ mod tests {
         cm.finish_verify(0, true);
         cancel.cancel();
         assert!(cm.take_met_save().is_none());
+    }
+
+    #[tokio::test]
+    async fn verify_ready_parts_defers_met_save_while_verification_is_active() {
+        let (data, hashes, fh) = two_part_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let fin = dir.path().join("f.bin");
+        let part_path = partial::part_path(&fin);
+        let met_path = partial::met_path(&fin);
+        let cancel = CancellationToken::new();
+        let mut cm = ChunkManager::new(part_path, data.len() as u64)
+            .with_file_hash(fh)
+            .with_met(met_path.clone(), cancel);
+        cm.init_file().await.unwrap();
+        assert!(cm.set_chunk_hashes(hashes));
+
+        // Mark part 0 as already verified (met_dirty = true) and part 1 as actively verifying.
+        cm.finish_verify(0, true);
+        let part1_ranges = cm.assign_blocks(1, &[false, true], 100);
+        assert!(!part1_ranges.is_empty());
+        let chunks = Arc::new(Mutex::new(cm));
+        for (start, end) in part1_ranges {
+            assert!(write_block(
+                &chunks,
+                1,
+                start,
+                data[start as usize..end as usize].to_vec()
+            )
+            .await
+            .unwrap());
+        }
+        let jobs = chunks.lock().await.take_verify_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].index, 1);
+
+        let completed = AtomicU64::new(0);
+        verify_ready_parts(&chunks, &completed).await.unwrap();
+        assert!(
+            !met_path.exists(),
+            "intermediate .met save must be deferred while part 1 is still verifying"
+        );
+        assert!(chunks.lock().await.has_pending_met_save());
+
+        chunks.lock().await.finish_verify(1, true);
+        verify_ready_parts(&chunks, &completed).await.unwrap();
+
+        let link = Ed2kFileLink {
+            file_name: "f.bin".into(),
+            file_size: data.len() as u64,
+            file_hash: hex::encode(fh),
+            file_hash_bytes: fh,
+            sources: Vec::new(),
+            aich_hash: None,
+        };
+        let saved = partial::load_met(&met_path, &link).expect("met should be saved after verify");
+        assert_eq!(saved.verified, vec![0, 1]);
     }
 
     use super::super::protocol::Ed2kPacket;

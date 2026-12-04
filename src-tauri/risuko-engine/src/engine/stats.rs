@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 use crate::traits::StorageBackend;
 
@@ -193,6 +193,7 @@ impl StatsState {
 
 pub struct DownloadStatsManager {
     state: Arc<Mutex<StatsState>>,
+    persist_lock: Arc<Mutex<()>>,
     storage: Arc<dyn StorageBackend>,
 }
 
@@ -200,6 +201,7 @@ impl DownloadStatsManager {
     pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
         Self {
             state: Arc::new(Mutex::new(StatsState::default())),
+            persist_lock: Arc::new(Mutex::new(())),
             storage,
         }
     }
@@ -209,6 +211,11 @@ impl DownloadStatsManager {
     }
 
     fn load_at(&self, now: i64) -> Result<(), String> {
+        // `try_lock` avoids the `blocking_lock()` panic on a Tokio worker
+        let persist = self
+            .persist_lock
+            .try_lock()
+            .map_err(|_| "stats store busy during load".to_string())?;
         let Some(val) = self.storage.load(STATS_STORE_KEY)? else {
             return Ok(());
         };
@@ -236,7 +243,6 @@ impl DownloadStatsManager {
             }
         }
 
-        // `try_lock` avoids the `blocking_lock()` panic on a Tokio worker
         let mut state = self
             .state
             .try_lock()
@@ -249,7 +255,7 @@ impl DownloadStatsManager {
         if state.dirty_parts.is_empty() {
             return Ok(());
         }
-        if let Err(e) = self.save_locked(state) {
+        if let Err(e) = self.save_locked(&persist, state) {
             tracing::warn!("Failed to save download stats in partitions: {e}");
         }
         Ok(())
@@ -262,63 +268,67 @@ impl DownloadStatsManager {
 
         let minute = input.minute - input.minute.rem_euclid(60);
         let month = normalize_month(&input.month);
-        let mut guard = self.state.lock().await;
-        let state = &mut *guard;
-        let store = &mut state.store;
+        let persist = Arc::clone(&self.persist_lock).lock_owned().await;
+        let writes = {
+            let mut guard = self.state.lock().await;
+            let state = &mut *guard;
+            let store = &mut state.store;
 
-        for task in input.tasks {
-            let gid = task.gid.trim();
-            if gid.is_empty() {
-                continue;
+            for task in input.tasks {
+                let gid = task.gid.trim();
+                if gid.is_empty() {
+                    continue;
+                }
+                let kind = normalize_kind(&task.kind);
+                let samples = task.samples.max(1);
+                let first_completed_length =
+                    task.first_completed_length.unwrap_or(task.completed_length);
+                let baseline =
+                    store
+                        .baselines
+                        .entry(gid.to_string())
+                        .or_insert_with(|| TaskBaseline {
+                            completed_length: first_completed_length,
+                            kind: kind.clone(),
+                            seen_minute: minute,
+                        });
+
+                let received = task
+                    .completed_length
+                    .saturating_sub(baseline.completed_length);
+                baseline.completed_length = task.completed_length;
+                baseline.kind = kind.clone();
+                baseline.seen_minute = minute;
+
+                if received > 0 {
+                    *store
+                        .monthly
+                        .entry(month.clone())
+                        .or_default()
+                        .entry(kind.clone())
+                        .or_default() += received;
+                }
+
+                let bucket = store
+                    .speed
+                    .entry(minute)
+                    .or_insert_with(|| SpeedMinuteBucket {
+                        month: month.clone(),
+                        protocols: BTreeMap::new(),
+                    });
+                let speed = bucket.protocols.entry(kind).or_default();
+                speed.download_sum = speed.download_sum.saturating_add(task.download_speed_sum);
+                speed.upload_sum = speed.upload_sum.saturating_add(task.upload_speed_sum);
+                speed.samples = speed.samples.saturating_add(samples);
+                speed.received_bytes = speed.received_bytes.saturating_add(received);
+                state.dirty_parts.insert(speed_partition(minute));
             }
-            let kind = normalize_kind(&task.kind);
-            let samples = task.samples.max(1);
-            let first_completed_length =
-                task.first_completed_length.unwrap_or(task.completed_length);
-            let baseline = store
-                .baselines
-                .entry(gid.to_string())
-                .or_insert_with(|| TaskBaseline {
-                    completed_length: first_completed_length,
-                    kind: kind.clone(),
-                    seen_minute: minute,
-                });
 
-            let received = task
-                .completed_length
-                .saturating_sub(baseline.completed_length);
-            baseline.completed_length = task.completed_length;
-            baseline.kind = kind.clone();
-            baseline.seen_minute = minute;
-
-            if received > 0 {
-                *store
-                    .monthly
-                    .entry(month.clone())
-                    .or_default()
-                    .entry(kind.clone())
-                    .or_default() += received;
-            }
-
-            let bucket = store
-                .speed
-                .entry(minute)
-                .or_insert_with(|| SpeedMinuteBucket {
-                    month: month.clone(),
-                    protocols: BTreeMap::new(),
-                });
-            let speed = bucket.protocols.entry(kind).or_default();
-            speed.download_sum = speed.download_sum.saturating_add(task.download_speed_sum);
-            speed.upload_sum = speed.upload_sum.saturating_add(task.upload_speed_sum);
-            speed.samples = speed.samples.saturating_add(samples);
-            speed.received_bytes = speed.received_bytes.saturating_add(received);
-            state.dirty_parts.insert(speed_partition(minute));
-        }
-
-        prune_baselines(&mut store.baselines, minute);
-        prune_speed(state, minute);
-        drop(guard);
-        self.save().await
+            prune_baselines(&mut store.baselines, minute);
+            prune_speed(state, minute);
+            state.take_writes()?
+        };
+        self.persist_writes(persist, writes).await
     }
 
     pub async fn query(&self, query: DownloadStatsQuery) -> Result<DownloadStatsView, String> {
@@ -336,30 +346,38 @@ impl DownloadStatsManager {
         let data_val = value.get("data").cloned().unwrap_or(value);
         let incoming: DownloadStatsStore = serde_json::from_value(data_val)
             .map_err(|e| format!("Failed to parse stats data: {e}"))?;
-        let mut guard = self.state.lock().await;
-        let state = &mut *guard;
-        state
-            .dirty_parts
-            .extend(incoming.speed.keys().map(|minute| speed_partition(*minute)));
-        merge_store(&mut state.store, incoming);
-        if let Some(last_minute) = state.store.speed.keys().next_back().copied() {
-            prune_speed(state, last_minute);
-        }
-        drop(guard);
-        self.save().await
+        let persist = Arc::clone(&self.persist_lock).lock_owned().await;
+        let writes = {
+            let mut guard = self.state.lock().await;
+            let state = &mut *guard;
+            state
+                .dirty_parts
+                .extend(incoming.speed.keys().map(|minute| speed_partition(*minute)));
+            merge_store(&mut state.store, incoming);
+            if let Some(last_minute) = state.store.speed.keys().next_back().copied() {
+                prune_speed(state, last_minute);
+            }
+            state.take_writes()?
+        };
+        self.persist_writes(persist, writes).await
     }
 
     pub async fn clear(&self) -> Result<(), String> {
+        let persist = Arc::clone(&self.persist_lock).lock_owned().await;
         let storage = Arc::clone(&self.storage);
         let now = current_secs();
-        let stored_parts =
-            tokio::task::spawn_blocking(move || partitions_holding_data(storage.as_ref(), now))
-                .await
-                .map_err(|e| format!("Failed to scan stats partitions: {e}"))?;
-        let mut state = self.state.lock().await;
-        state.reset(stored_parts);
-        drop(state);
-        self.save().await
+        let (persist, stored_parts) = tokio::task::spawn_blocking(move || {
+            let stored_parts = partitions_holding_data(storage.as_ref(), now);
+            (persist, stored_parts)
+        })
+        .await
+        .map_err(|e| format!("Failed to scan stats partitions: {e}"))?;
+        let writes = {
+            let mut state = self.state.lock().await;
+            state.reset(stored_parts);
+            state.take_writes()?
+        };
+        self.persist_writes(persist, writes).await
     }
 
     pub fn clear_sync(&self) -> Result<(), String> {
@@ -367,13 +385,17 @@ impl DownloadStatsManager {
     }
 
     fn clear_sync_at(&self, now: i64) -> Result<(), String> {
+        let persist = self
+            .persist_lock
+            .try_lock()
+            .map_err(|_| "stats store busy during clear".to_string())?;
         let stored_parts = partitions_holding_data(self.storage.as_ref(), now);
         let mut state = self
             .state
             .try_lock()
             .map_err(|_| "stats store busy during clear".to_string())?;
         state.reset(stored_parts);
-        self.save_locked(state)
+        self.save_locked(&persist, state)
     }
 
     fn load_partition(
@@ -411,20 +433,32 @@ impl DownloadStatsManager {
         }
     }
 
-    async fn save(&self) -> Result<(), String> {
-        let writes = self.state.lock().await.take_writes()?;
+    async fn persist_writes(
+        &self,
+        persist: OwnedMutexGuard<()>,
+        writes: StatsWrites,
+    ) -> Result<(), String> {
         let storage = Arc::clone(&self.storage);
-        let result = tokio::task::spawn_blocking(move || write_stats(storage.as_ref(), writes))
-            .await
-            .map_err(|e| format!("Failed to save download stats: {e}"))?;
+        let (persist, result) = tokio::task::spawn_blocking(move || {
+            let result = write_stats(storage.as_ref(), writes);
+            (persist, result)
+        })
+        .await
+        .map_err(|e| format!("Failed to save download stats: {e}"))?;
         if let Err((unsaved, e)) = result {
             self.state.lock().await.dirty_parts.extend(unsaved);
+            drop(persist);
             return Err(e);
         }
+        drop(persist);
         Ok(())
     }
 
-    fn save_locked(&self, mut state: MutexGuard<'_, StatsState>) -> Result<(), String> {
+    fn save_locked(
+        &self,
+        _persist: &MutexGuard<'_, ()>,
+        mut state: MutexGuard<'_, StatsState>,
+    ) -> Result<(), String> {
         let writes = state.take_writes()?;
         drop(state);
         if let Err((unsaved, e)) = write_stats(self.storage.as_ref(), writes) {
@@ -1354,5 +1388,137 @@ mod tests {
 
         assert_eq!(stored(&*storage, &part_key(656)), json!({}));
         assert_eq!(stored(&*storage, &part_key(657)), json!({}));
+    }
+
+    struct SaveGate {
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    struct BlockingFirstSaveStorage {
+        inner: FileStorage,
+        gate: std::sync::Mutex<Option<SaveGate>>,
+    }
+
+    impl StorageBackend for BlockingFirstSaveStorage {
+        fn load(&self, key: &str) -> Result<Option<Value>, String> {
+            self.inner.load(key)
+        }
+
+        fn save(&self, key: &str, value: &Value) -> Result<(), String> {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                let _ = gate.release.recv();
+            }
+            self.inner.save(key, value)
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_waits_for_in_flight_save_and_is_not_overwritten() {
+        let dir = TempDir::new().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let storage: Arc<dyn StorageBackend> = Arc::new(BlockingFirstSaveStorage {
+            inner: FileStorage::new(dir.path().to_path_buf()),
+            gate: std::sync::Mutex::new(Some(SaveGate {
+                entered: entered_tx,
+                release: release_rx,
+            })),
+        });
+        let mgr = Arc::new(DownloadStatsManager::new(storage.clone()));
+
+        let save_mgr = Arc::clone(&mgr);
+        let save_task = tokio::spawn(async move {
+            save_mgr
+                .record_minute(at(
+                    BASE,
+                    vec![DownloadStatsTaskInput {
+                        first_completed_length: Some(0),
+                        ..task("a", 500, 100)
+                    }],
+                ))
+                .await
+        });
+
+        entered_rx.await.unwrap();
+
+        let clear_mgr = Arc::clone(&mgr);
+        let clear_task = tokio::spawn(async move { clear_mgr.clear().await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !clear_task.is_finished(),
+            "clear must wait for the earlier save to finish"
+        );
+
+        release_tx.send(()).unwrap();
+        save_task.await.unwrap().unwrap();
+        clear_task.await.unwrap().unwrap();
+
+        assert_eq!(stored(&*storage, STATS_STORE_KEY)["monthly"], json!({}));
+        assert_eq!(stored(&*storage, STATS_STORE_KEY)["speedParts"], json!([]));
+        assert_eq!(stored(&*storage, &part_key(656)), json!({}));
+
+        let reloaded = DownloadStatsManager::new(storage);
+        reloaded.load().unwrap();
+        let view = whole_view(&reloaded).await;
+        assert_eq!(view["monthly"], json!([]));
+        assert_eq!(view["speed"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn clear_waits_even_if_in_flight_save_future_is_aborted() {
+        let dir = TempDir::new().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let storage: Arc<dyn StorageBackend> = Arc::new(BlockingFirstSaveStorage {
+            inner: FileStorage::new(dir.path().to_path_buf()),
+            gate: std::sync::Mutex::new(Some(SaveGate {
+                entered: entered_tx,
+                release: release_rx,
+            })),
+        });
+        let mgr = Arc::new(DownloadStatsManager::new(storage.clone()));
+
+        let save_mgr = Arc::clone(&mgr);
+        let save_task = tokio::spawn(async move {
+            save_mgr
+                .record_minute(at(
+                    BASE,
+                    vec![DownloadStatsTaskInput {
+                        first_completed_length: Some(0),
+                        ..task("a", 500, 100)
+                    }],
+                ))
+                .await
+        });
+
+        entered_rx.await.unwrap();
+        save_task.abort();
+        let _ = save_task.await;
+
+        let clear_mgr = Arc::clone(&mgr);
+        let clear_task = tokio::spawn(async move { clear_mgr.clear().await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !clear_task.is_finished(),
+            "clear must wait for the orphaned blocking write to finish"
+        );
+
+        release_tx.send(()).unwrap();
+        clear_task.await.unwrap().unwrap();
+
+        assert_eq!(stored(&*storage, STATS_STORE_KEY)["monthly"], json!({}));
+        assert_eq!(stored(&*storage, STATS_STORE_KEY)["speedParts"], json!([]));
+        assert_eq!(stored(&*storage, &part_key(656)), json!({}));
+
+        let reloaded = DownloadStatsManager::new(storage);
+        reloaded.load().unwrap();
+        let view = whole_view(&reloaded).await;
+        assert_eq!(view["monthly"], json!([]));
+        assert_eq!(view["speed"], json!([]));
     }
 }

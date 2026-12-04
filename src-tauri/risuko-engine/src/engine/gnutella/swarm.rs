@@ -718,7 +718,17 @@ async fn learn_tree(
     };
     let target = shared.part_file();
     if shared.checks.offer(leaves, &target).is_some() {
-        shared.checks.verify(&target).await.map_err(Exit::Fatal)?;
+        shared
+            .checks
+            .verify(&target, &shared.cancel)
+            .await
+            .map_err(|error| {
+                if shared.cancel.is_cancelled() {
+                    Exit::Cancelled
+                } else {
+                    Exit::Fatal(error)
+                }
+            })?;
     }
     Ok(())
 }
@@ -740,7 +750,17 @@ async fn settle(
     shared.checks.settled(sender, start, start + received);
     if !shared.cancel.is_cancelled() {
         let target = shared.part_file();
-        shared.checks.verify(&target).await.map_err(Exit::Fatal)?;
+        shared
+            .checks
+            .verify(&target, &shared.cancel)
+            .await
+            .map_err(|error| {
+                if shared.cancel.is_cancelled() {
+                    Exit::Cancelled
+                } else {
+                    Exit::Fatal(error)
+                }
+            })?;
     }
     if shared.checks.banned(sender) {
         return Err(Exit::Corrupt);
@@ -1073,7 +1093,11 @@ pub(crate) async fn fetch(
                 break Ok(());
             }
             if running.is_empty() {
-                if let Err(error) = shared.checks.verify(&shared.part_file()).await {
+                if let Err(error) = shared
+                    .checks
+                    .verify(&shared.part_file(), &shared.cancel)
+                    .await
+                {
                     break Err(GnutellaError::Network(error));
                 }
                 if shared.checks.all_verified() {

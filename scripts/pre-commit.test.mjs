@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { needsKeyCheck, splitStaged } from "./pre-commit.mjs";
+import { needsKeyCheck, needsTypecheck, splitStaged } from "./pre-commit.mjs";
 
 test("fully staged files are re-staged and partly staged ones are left alone", () => {
 	assert.deepEqual(
@@ -34,4 +34,20 @@ test("the key check is skipped for unrelated files", () => {
 	);
 	assert.equal(needsKeyCheck(["src/shared/constants.ts"]), false);
 	assert.equal(needsKeyCheck([]), false);
+});
+
+test("typecheck runs for TypeScript, Vue, config, and imported JSON files", () => {
+	assert.equal(needsTypecheck(["src/renderer/App.vue"]), true);
+	assert.equal(needsTypecheck(["src/shared/constants.ts"]), true);
+	assert.equal(needsTypecheck(["src/shared/configKeys.json"]), true);
+	assert.equal(needsTypecheck(["tsconfig.json"]), true);
+	assert.equal(needsTypecheck(["package.json"]), true);
+	assert.equal(needsTypecheck(["vite.renderer.config.ts"]), true);
+	assert.equal(needsTypecheck(["README.md", "src/shared/configKeys.json"]), true);
+});
+
+test("typecheck is skipped for unrelated files", () => {
+	assert.equal(needsTypecheck(["README.md", "scripts/pre-commit.mjs"]), false);
+	assert.equal(needsTypecheck(["src-tauri/risuko-engine/src/lib.rs"]), false);
+	assert.equal(needsTypecheck([]), false);
 });

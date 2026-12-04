@@ -1280,22 +1280,63 @@ fn apply_select_file(files: &mut [DownloadFile], options: &Map<String, Value>) {
     }
 }
 
+struct GidIndex {
+    rev: u64,
+    first_by_gid: HashMap<String, usize>,
+    has_duplicates: bool,
+}
+
+fn rebuild_gid_index(index: &mut GidIndex, tasks: &[DownloadTask], rev: u64) {
+    index.first_by_gid.clear();
+    index.first_by_gid.reserve(tasks.len());
+    for (i, t) in tasks.iter().enumerate() {
+        index.first_by_gid.entry(t.gid.clone()).or_insert(i);
+    }
+    index.has_duplicates = index.first_by_gid.len() < tasks.len();
+    index.rev = rev;
+}
+
+fn deduplicate_session_gids(tasks: &mut [DownloadTask]) {
+    let mut all_gids: HashSet<String> = tasks.iter().map(|t| t.gid.clone()).collect();
+    if all_gids.len() == tasks.len() {
+        return;
+    }
+    let mut seen: HashSet<String> = HashSet::with_capacity(tasks.len());
+    for task in tasks.iter_mut() {
+        if !seen.insert(task.gid.clone()) {
+            let old_gid = task.gid.clone();
+            let mut fresh = generate_gid();
+            while !all_gids.insert(fresh.clone()) {
+                fresh = generate_gid();
+            }
+            tracing::warn!(
+                "Session contained duplicate GID {}; reassigning duplicate task to {}",
+                old_gid,
+                fresh
+            );
+            task.gid = fresh.clone();
+            seen.insert(fresh);
+        }
+    }
+}
+
 struct RevLock {
     inner: RwLock<Vec<DownloadTask>>,
-    gid_index: parking_lot::RwLock<(u64, HashMap<String, usize>)>,
+    gid_index: parking_lot::RwLock<GidIndex>,
     rev: AtomicU64,
 }
 
 impl RevLock {
     fn new(tasks: Vec<DownloadTask>) -> Self {
-        let index: HashMap<String, usize> = tasks
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.gid.clone(), i))
-            .collect();
+        let mut gid_index = GidIndex {
+            rev: 0,
+            first_by_gid: HashMap::new(),
+            has_duplicates: false,
+        };
+        rebuild_gid_index(&mut gid_index, &tasks, 0);
         Self {
             inner: RwLock::new(tasks),
-            gid_index: parking_lot::RwLock::new((0, index)),
+            gid_index: parking_lot::RwLock::new(gid_index),
             rev: AtomicU64::new(0),
         }
     }
@@ -1315,29 +1356,52 @@ impl RevLock {
         }
     }
 
+    fn has_duplicates(&self, tasks: &[DownloadTask]) -> bool {
+        let cur_rev = self.rev.load(Ordering::Acquire);
+        {
+            let guard = self.gid_index.read();
+            if guard.rev == cur_rev {
+                return guard.has_duplicates;
+            }
+            if !guard.has_duplicates && guard.first_by_gid.len() == tasks.len() {
+                return false;
+            }
+        }
+        let mut guard = self.gid_index.write();
+        if guard.rev != cur_rev {
+            rebuild_gid_index(&mut guard, tasks, cur_rev);
+        }
+        guard.has_duplicates
+    }
+
     fn find_index(&self, tasks: &[DownloadTask], gid: &str) -> Option<usize> {
         let cur_rev = self.rev.load(Ordering::Acquire);
         {
             let guard = self.gid_index.read();
-            if let Some(&idx) = guard.1.get(gid) {
-                if tasks.get(idx).is_some_and(|t| t.gid == gid) {
+            if guard.rev == cur_rev {
+                return guard
+                    .first_by_gid
+                    .get(gid)
+                    .copied()
+                    .filter(|&idx| tasks.get(idx).is_some_and(|t| t.gid == gid));
+            }
+            if !guard.has_duplicates && guard.first_by_gid.len() == tasks.len() {
+                if let Some(idx) = guard
+                    .first_by_gid
+                    .get(gid)
+                    .copied()
+                    .filter(|&idx| tasks.get(idx).is_some_and(|t| t.gid == gid))
+                {
                     return Some(idx);
                 }
-            } else if guard.0 == cur_rev {
-                return None;
             }
         }
         let mut guard = self.gid_index.write();
-        if guard.0 != cur_rev || guard.1.len() != tasks.len() {
-            guard.1.clear();
-            guard.1.reserve(tasks.len());
-            for (i, t) in tasks.iter().enumerate() {
-                guard.1.insert(t.gid.clone(), i);
-            }
-            guard.0 = cur_rev;
+        if guard.rev != cur_rev {
+            rebuild_gid_index(&mut guard, tasks, cur_rev);
         }
         guard
-            .1
+            .first_by_gid
             .get(gid)
             .copied()
             .filter(|&idx| tasks.get(idx).is_some_and(|t| t.gid == gid))
@@ -1715,6 +1779,7 @@ impl TaskManager {
             }
         }
         forget_failed_flushes_from_earlier_boots(&mut saved_tasks, super::boot_id::current());
+        deduplicate_session_gids(&mut saved_tasks);
         for task in &mut saved_tasks {
             if task.kind == TaskKind::Usenet && task.status == TaskStatus::Complete {
                 task.drop_usenet_articles();
@@ -5425,6 +5490,16 @@ impl TaskManager {
         }
         let mask = super::task::RpcKeyMask::from_keys(keys);
         let tasks = self.tasks.read().await;
+        if self.tasks.has_duplicates(&tasks) {
+            let wanted: HashSet<&str> = gids.iter().map(String::as_str).collect();
+            return Value::Array(
+                tasks
+                    .iter()
+                    .filter(|t| wanted.contains(t.gid.as_str()))
+                    .map(|t| t.to_rpc_status_masked(mask))
+                    .collect(),
+            );
+        }
         let mut indices: Vec<usize> = gids
             .iter()
             .filter_map(|gid| self.tasks.find_index(&tasks, gid))
@@ -11676,6 +11751,66 @@ mod tests {
             })
             .collect();
         assert_eq!(rows, [("old", "paused"), ("done", "complete")]);
+    }
+
+    #[test]
+    fn deduplicate_session_gids_reassigns_duplicates_without_dropping_tasks() {
+        let mut tasks = vec![
+            make_task("dup", TaskStatus::Paused),
+            make_task("keep", TaskStatus::Waiting),
+            make_task("dup", TaskStatus::Complete),
+        ];
+        tasks[0].out = "first.bin".into();
+        tasks[2].out = "second.bin".into();
+
+        deduplicate_session_gids(&mut tasks);
+
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].gid, "dup");
+        assert_eq!(tasks[0].out, "first.bin");
+        assert_eq!(tasks[1].gid, "keep");
+        assert_eq!(tasks[2].out, "second.bin");
+        assert_ne!(tasks[2].gid, "dup");
+        assert_ne!(tasks[2].gid, "keep");
+    }
+
+    #[tokio::test]
+    async fn gid_index_selects_first_match_and_updates_after_move() {
+        let mut first = make_task("dup", TaskStatus::Paused);
+        first.out = "first.bin".into();
+        let other = make_task("other", TaskStatus::Waiting);
+        let mut second = make_task("dup", TaskStatus::Complete);
+        second.out = "second.bin".into();
+        let mgr = make_test_manager(vec![first, other, second]);
+
+        let status = mgr
+            .tell_status("dup", &["status".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(status["status"], "paused");
+
+        let both = mgr
+            .tell_statuses(&["dup".to_string()], &["status".to_string()])
+            .await;
+        let statuses: Vec<&str> = both
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(statuses, vec!["paused", "complete"]);
+
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let moved = tasks.remove(2);
+            tasks.insert(0, moved);
+        }
+
+        let status_after_move = mgr
+            .tell_status("dup", &["status".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(status_after_move["status"], "complete");
     }
 
     #[tokio::test]
