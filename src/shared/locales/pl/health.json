@@ -1,0 +1,58 @@
+{
+	"title": "Kontrole stanu",
+	"subtitle": "Sprawdź stan silnika, sieci i systemu",
+	"run-all": "Uruchom wszystkie kontrole",
+	"inspect-logs": "Sprawdź dzienniki",
+	"run-group": "Uruchom",
+	"last-run": "Ostatnia kontrola",
+	"never-run": "Nigdy",
+	"collapse": "Zwiń",
+	"expand": "Rozwiń",
+	"justNow": "przed chwilą",
+	"secondsAgo": "{{count}} s temu",
+	"minutesAgo": "{{count}} min temu",
+	"hoursAgo": "{{count}} godz. temu",
+	"loading": "Wykonywanie kontroli…",
+	"error": "Kontrole nie powiodły się: {{error}}",
+	"logs-title": "Dzienniki aplikacji",
+	"logs-file": "Plik dziennika",
+	"logs-level": "Poziom",
+	"logs-all-levels": "Wszystkie poziomy",
+	"logs-search": "Szukaj w dziennikach",
+	"logs-search-placeholder": "Filtruj wiadomości...",
+	"logs-refresh": "Odśwież dzienniki",
+	"logs-loading": "Wczytywanie dzienników...",
+	"logs-no-files": "Nie znaleziono plików dziennika",
+	"logs-empty": "Brak wpisów pasujących do filtrów",
+	"logs-error": "Nie można odczytać dzienników: {{error}}",
+	"logs-truncated": "Wyświetlana jest tylko najnowsza ograniczona część pliku.",
+	"log-levels": {
+		"trace": "Śledzenie",
+		"debug": "Debugowanie",
+		"info": "Informacje",
+		"warn": "Ostrzeżenie",
+		"error": "Błąd",
+		"unknown": "Nieznane"
+	},
+	"statuses": {
+		"ok": "Sprawny",
+		"warn": "Ostrzeżenie",
+		"fail": "Błąd",
+		"skipped": "Nieaktywny"
+	},
+	"categories": {
+		"general": "Ogólne",
+		"network": "Sieć",
+		"bittorrent": "BitTorrent",
+		"disk": "Dysk",
+		"system": "System",
+		"config": "Konfiguracja",
+		"logs": "Dzienniki",
+		"tools": "Narzędzia"
+	},
+	"fixes": {
+		"open-preference": "Otwórz preferencje",
+		"restart-engine": "Uruchom ponownie silnik",
+		"open-log-dir": "Otwórz folder dzienników"
+	}
+}

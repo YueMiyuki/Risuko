@@ -1,0 +1,58 @@
+{
+	"title": "การตรวจสอบระบบ",
+	"subtitle": "ตรวจสอบสถานะของเอนจิน เครือข่าย และระบบ",
+	"run-all": "รันการตรวจสอบทั้งหมด",
+	"inspect-logs": "ตรวจสอบบันทึก",
+	"run-group": "รัน",
+	"last-run": "ตรวจสอบล่าสุด",
+	"never-run": "ไม่เคย",
+	"collapse": "ย่อ",
+	"expand": "ขยาย",
+	"justNow": "เมื่อสักครู่",
+	"secondsAgo": "{{count}} วินาทีที่แล้ว",
+	"minutesAgo": "{{count}} นาทีที่แล้ว",
+	"hoursAgo": "{{count}} ชั่วโมงที่แล้ว",
+	"loading": "กำลังรันการตรวจสอบ…",
+	"error": "การตรวจสอบล้มเหลว: {{error}}",
+	"logs-title": "บันทึกของแอป",
+	"logs-file": "ไฟล์บันทึก",
+	"logs-level": "ระดับ",
+	"logs-all-levels": "ทุกระดับ",
+	"logs-search": "ค้นหาบันทึก",
+	"logs-search-placeholder": "กรองข้อความ...",
+	"logs-refresh": "รีเฟรชบันทึก",
+	"logs-loading": "กำลังโหลดบันทึก...",
+	"logs-no-files": "ไม่พบไฟล์บันทึก",
+	"logs-empty": "ไม่มีรายการที่ตรงกับตัวกรอง",
+	"logs-error": "อ่านบันทึกไม่ได้: {{error}}",
+	"logs-truncated": "แสดงเฉพาะส่วนล่าสุดที่จำกัดของไฟล์นี้",
+	"log-levels": {
+		"trace": "ติดตาม",
+		"debug": "ดีบัก",
+		"info": "ข้อมูล",
+		"warn": "คำเตือน",
+		"error": "ข้อผิดพลาด",
+		"unknown": "ไม่ทราบ"
+	},
+	"statuses": {
+		"ok": "ปกติ",
+		"warn": "คำเตือน",
+		"fail": "ล้มเหลว",
+		"skipped": "ไม่ทำงาน"
+	},
+	"categories": {
+		"general": "ทั่วไป",
+		"network": "เครือข่าย",
+		"bittorrent": "BitTorrent",
+		"disk": "ดิสก์",
+		"system": "ระบบ",
+		"config": "การตั้งค่า",
+		"logs": "บันทึก",
+		"tools": "เครื่องมือ"
+	},
+	"fixes": {
+		"open-preference": "เปิดการตั้งค่า",
+		"restart-engine": "รีสตาร์ทเอนจิน",
+		"open-log-dir": "เปิดโฟลเดอร์บันทึก"
+	}
+}

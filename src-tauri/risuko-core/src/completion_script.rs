@@ -1,0 +1,278 @@
+use std::collections::HashSet;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use risuko_engine::traits::write_file_atomically;
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::time::timeout;
+
+const APPROVALS_FILE: &str = "completion-script-approvals.json";
+const MAX_COMMAND_CHARS: usize = 400;
+const MAX_ARGS_CHARS: usize = 600;
+const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const MAX_TIMEOUT_MS: u64 = 5 * 60_000;
+const MAX_OUTPUT_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ScriptPair {
+    pub command: String,
+    pub args: String,
+}
+
+impl ScriptPair {
+    pub fn new(command: &str, args: &str) -> Self {
+        Self {
+            command: command.trim().to_string(),
+            args: args.to_string(),
+        }
+    }
+
+    pub fn too_long(&self) -> bool {
+        self.command.chars().count() > MAX_COMMAND_CHARS
+            || self.args.chars().count() > MAX_ARGS_CHARS
+    }
+
+    pub fn visible_summary(&self) -> (String, String) {
+        (visible(&self.command), visible(&self.args))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptRunResult {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: u128,
+    pub timed_out: bool,
+    pub message: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ApprovalsFile {
+    approved: Vec<ScriptPair>,
+}
+
+pub struct ApprovalStore {
+    file: PathBuf,
+    approved: Mutex<HashSet<ScriptPair>>,
+    declined: Mutex<HashSet<ScriptPair>>,
+}
+
+impl ApprovalStore {
+    pub fn open_in(config_dir: &Path) -> Self {
+        let file = config_dir.join(APPROVALS_FILE);
+        let approved = load_approvals(&file);
+        Self {
+            file,
+            approved: Mutex::new(approved),
+            declined: Mutex::default(),
+        }
+    }
+
+    pub fn is_approved(&self, pair: &ScriptPair) -> bool {
+        self.approved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(pair)
+    }
+
+    pub fn is_declined(&self, pair: &ScriptPair) -> bool {
+        self.declined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(pair)
+    }
+
+    pub fn approve(&self, pair: &ScriptPair) -> Result<(), String> {
+        if pair.too_long() {
+            return Err("Completion script exceeds maximum allowed length".to_string());
+        }
+        let mut list: Vec<ScriptPair> = {
+            let mut set = self.approved.lock().unwrap_or_else(PoisonError::into_inner);
+            set.insert(pair.clone());
+            set.iter().cloned().collect()
+        };
+        self.declined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(pair);
+        list.sort();
+        let data = serde_json::to_vec_pretty(&ApprovalsFile { approved: list })
+            .map_err(|e| format!("Failed to serialize approvals: {e}"))?;
+        write_file_atomically(&self.file, &data)
+    }
+
+    pub fn decline(&self, pair: &ScriptPair) {
+        self.declined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(pair.clone());
+    }
+}
+
+fn load_approvals(file: &Path) -> HashSet<ScriptPair> {
+    let Ok(bytes) = std::fs::read(file) else {
+        return HashSet::new();
+    };
+    serde_json::from_slice::<ApprovalsFile>(&bytes)
+        .map(|f| f.approved.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                ) =>
+            {
+                let _ = write!(out, "\\u{{{:04x}}}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn build_script_args(template: &str, path: &str, hash: &str, status: &str) -> Vec<String> {
+    template
+        .split_whitespace()
+        .map(|tok| {
+            tok.replace("{hash}", hash)
+                .replace("{status}", status)
+                .replace("{path}", path)
+        })
+        .collect()
+}
+
+pub async fn run_script(
+    command: &str,
+    args_template: &str,
+    path: &str,
+    hash: &str,
+    status: &str,
+    timeout_ms: Option<u64>,
+) -> ScriptRunResult {
+    let start = Instant::now();
+    let timeout_ms = timeout_ms
+        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .clamp(1_000, MAX_TIMEOUT_MS);
+    let args = build_script_args(args_template, path, hash, status);
+    let mut cmd = Command::new(command.trim());
+    cmd.args(&args)
+        .env("RISUKO_PATH", path)
+        .env("RISUKO_HASH", hash)
+        .env("RISUKO_STATUS", status)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return ScriptRunResult {
+                success: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: start.elapsed().as_millis(),
+                timed_out: false,
+                message: Some(format!("spawn failed: {e}")),
+            }
+        }
+    };
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let work = async {
+        let out_fut = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = out_pipe {
+                let mut limited = pipe.take((MAX_OUTPUT_BYTES + 1) as u64);
+                let _ = limited.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let err_fut = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = err_pipe {
+                let mut limited = pipe.take((MAX_OUTPUT_BYTES + 1) as u64);
+                let _ = limited.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (stdout_buf, stderr_buf, exit) = tokio::join!(out_fut, err_fut, child.wait());
+        (stdout_buf, stderr_buf, exit)
+    };
+
+    match timeout(Duration::from_millis(timeout_ms), work).await {
+        Ok((out_buf, err_buf, exit)) => {
+            let exit_code = exit.ok().and_then(|s| s.code());
+            ScriptRunResult {
+                success: exit_code == Some(0),
+                exit_code,
+                stdout: format_capped(&out_buf),
+                stderr: format_capped(&err_buf),
+                duration_ms: start.elapsed().as_millis(),
+                timed_out: false,
+                message: None,
+            }
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            ScriptRunResult {
+                success: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: start.elapsed().as_millis(),
+                timed_out: true,
+                message: Some(format!("script timed out after {timeout_ms}ms")),
+            }
+        }
+    }
+}
+
+fn format_capped(buf: &[u8]) -> String {
+    if buf.len() > MAX_OUTPUT_BYTES {
+        let mut s = String::from_utf8_lossy(&buf[..MAX_OUTPUT_BYTES]).into_owned();
+        s.push_str("\n...[truncated]");
+        s
+    } else {
+        String::from_utf8_lossy(buf).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_store_persists_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ApprovalStore::open_in(dir.path());
+        let pair = ScriptPair::new("/bin/echo", "{path}");
+        assert!(!store.is_approved(&pair));
+        store.approve(&pair).unwrap();
+        assert!(store.is_approved(&pair));
+        let reloaded = ApprovalStore::open_in(dir.path());
+        assert!(reloaded.is_approved(&pair));
+    }
+}

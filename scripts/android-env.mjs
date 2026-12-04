@@ -3,7 +3,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { canonicalizeCargoTargetDir, cleanAndroidJniLibs } from "./android-jni-libs.mjs";
+import {
+	canonicalizeCargoTargetDir,
+	cleanAndroidJniLibs,
+} from "./android-jni-libs.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -38,10 +41,13 @@ const sdkRoot =
 	process.env.ANDROID_SDK_ROOT ||
 	"/opt/homebrew/share/android-commandlinetools";
 const ndkVersion = process.env.ANDROID_NDK_VERSION || "27.2.12479018";
-const ndkHome = process.env.ANDROID_NDK_HOME || join(sdkRoot, "ndk", ndkVersion);
+const ndkHome =
+	process.env.ANDROID_NDK_HOME || join(sdkRoot, "ndk", ndkVersion);
 const prebuiltRoot = join(ndkHome, "toolchains", "llvm", "prebuilt");
 const prebuiltHostCandidates = [
-	process.platform === "darwin" && process.arch === "arm64" ? "darwin-arm64" : "",
+	process.platform === "darwin" && process.arch === "arm64"
+		? "darwin-arm64"
+		: "",
 	process.platform === "darwin" ? "darwin-x86_64" : "",
 	process.platform === "linux" ? "linux-x86_64" : "",
 	process.platform === "win32" ? "windows-x86_64" : "",
@@ -54,7 +60,9 @@ const prebuiltHost = prebuiltHostCandidates.find((host) =>
 	existsSync(join(prebuiltRoot, host)),
 );
 if (!prebuiltHost) {
-	console.error(`Android NDK prebuilt toolchain not found under: ${prebuiltRoot}`);
+	console.error(
+		`Android NDK prebuilt toolchain not found under: ${prebuiltRoot}`,
+	);
 	process.exit(1);
 }
 const llvmBin = join(prebuiltRoot, prebuiltHost, "bin");
@@ -75,9 +83,7 @@ if (!existsSync(llvmBin)) {
 	process.exit(1);
 }
 
-cleanAndroidJniLibs(
-	join(projectRoot, "src-tauri/gen/android/app/src/main/jniLibs"),
-);
+cleanAndroidJniLibs(join(projectRoot, "android/app/src/main/jniLibs"));
 
 const sccache = findSccache();
 if (sccache) {
@@ -96,17 +102,28 @@ const env = canonicalizeCargoTargetDir({
 	ANDROID_NDK_HOME: ndkHome,
 	NDK_HOME: ndkHome,
 	...(javaHome ? { JAVA_HOME: javaHome } : {}),
-	PATH: [javaBin, llvmBin, process.env.PATH || ""].filter(Boolean).join(delimiter),
+	PATH: [javaBin, llvmBin, process.env.PATH || ""]
+		.filter(Boolean)
+		.join(delimiter),
 	CC_aarch64_linux_android: join(llvmBin, `aarch64-linux-android${api}-clang`),
-	CXX_aarch64_linux_android: join(llvmBin, `aarch64-linux-android${api}-clang++`),
+	CXX_aarch64_linux_android: join(
+		llvmBin,
+		`aarch64-linux-android${api}-clang++`,
+	),
 	AR_aarch64_linux_android: join(llvmBin, "llvm-ar"),
 	RANLIB_aarch64_linux_android: join(llvmBin, "llvm-ranlib"),
 	CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: join(
 		llvmBin,
 		`aarch64-linux-android${api}-clang`,
 	),
-	CC_armv7_linux_androideabi: join(llvmBin, `armv7a-linux-androideabi${api}-clang`),
-	CXX_armv7_linux_androideabi: join(llvmBin, `armv7a-linux-androideabi${api}-clang++`),
+	CC_armv7_linux_androideabi: join(
+		llvmBin,
+		`armv7a-linux-androideabi${api}-clang`,
+	),
+	CXX_armv7_linux_androideabi: join(
+		llvmBin,
+		`armv7a-linux-androideabi${api}-clang++`,
+	),
 	AR_armv7_linux_androideabi: join(llvmBin, "llvm-ar"),
 	RANLIB_armv7_linux_androideabi: join(llvmBin, "llvm-ranlib"),
 	CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER: join(

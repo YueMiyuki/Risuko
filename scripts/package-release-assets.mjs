@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import {
 	appendFileSync,
 	copyFileSync,
@@ -8,9 +9,8 @@ import {
 	statSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
-import { walkFiles } from "./walk-files.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { walkFiles } from "./walk-files.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(SCRIPT_DIR, "..");
@@ -51,11 +51,18 @@ function readVersion(root) {
 	return match[1];
 }
 
-export function resolveVersion({ version, githubRef, githubRefName, root = ROOT } = {}) {
+export function resolveVersion({
+	version,
+	githubRef,
+	githubRefName,
+	root = ROOT,
+} = {}) {
 	if (version) return String(version).replace(/^v/i, "");
 	if (githubRef?.startsWith("refs/tags/")) {
 		if (!githubRefName) {
-			throw new Error("GITHUB_REF_NAME is required for tagged release packaging");
+			throw new Error(
+				"GITHUB_REF_NAME is required for tagged release packaging",
+			);
 		}
 		return githubRefName.replace(/^v/i, "");
 	}
@@ -131,7 +138,11 @@ function copyLinuxPackage(bundleDir, outputDir, version, arch, extension) {
 		(path) => path.endsWith(`.${extension}`),
 		`Linux ${extension.toUpperCase()} package`,
 	);
-	return copyAsset(source, outputDir, canonicalAssetName(version, "linux", arch, extension));
+	return copyAsset(
+		source,
+		outputDir,
+		canonicalAssetName(version, "linux", arch, extension),
+	);
 }
 
 export function packageReleaseAssets(options = {}) {
@@ -152,7 +163,8 @@ export function packageReleaseAssets(options = {}) {
 		githubRefName,
 		root,
 	});
-	if (!target) throw new Error("MATRIX_TARGET is required for release packaging");
+	if (!target)
+		throw new Error("MATRIX_TARGET is required for release packaging");
 
 	const cargoTargetDir = resolveCargoTargetDir(root);
 	const bundleDir = resolve(
@@ -182,8 +194,16 @@ export function packageReleaseAssets(options = {}) {
 				(path) => path.endsWith(".app.tar.gz.sig"),
 				"macOS updater signature",
 			);
-			copyAsset(sourceFromSignature(signature, "macOS updater"), outputDir, appAsset);
-			result.updaterSignature = copySignature(signature.slice(0, -4), outputDir, appAsset);
+			copyAsset(
+				sourceFromSignature(signature, "macOS updater"),
+				outputDir,
+				appAsset,
+			);
+			result.updaterSignature = copySignature(
+				signature.slice(0, -4),
+				outputDir,
+				appAsset,
+			);
 
 			const dmg = findOne(
 				join(bundleDir, "dmg"),
@@ -203,49 +223,71 @@ export function packageReleaseAssets(options = {}) {
 		}
 		result.appAsset = appAsset;
 	} else if (os === "linux") {
-		const appImage = findOne(
-			join(bundleDir, "appimage"),
-			(path) => path.endsWith(".AppImage"),
-			"Linux AppImage",
-		);
-
-		if (tagged) {
-			const bundleFiles = listFiles(bundleDir);
-			const updaterSignatures = bundleFiles.filter((path) =>
-				path.endsWith(".AppImage.tar.gz.sig"),
+		const appImageDir = join(bundleDir, "appimage");
+		if (!existsSync(appImageDir)) {
+			const tarball = findOne(
+				join(bundleDir, "linux"),
+				(path) => path.endsWith(".tar.gz"),
+				"Linux tarball",
 			);
-			const fallbackSignatures = bundleFiles.filter((path) =>
-				path.endsWith(".AppImage.sig"),
-			);
-			const signatures = updaterSignatures.length > 0 ? updaterSignatures : fallbackSignatures;
-			if (signatures.length !== 1) {
-				const found = signatures.length === 0 ? "none" : signatures.join(", ");
-				throw new Error(`Expected exactly one Linux updater signature; found ${found}`);
-			}
-			const updaterSignature = signatures[0];
-			const updaterSource = sourceFromSignature(updaterSignature, "Linux updater");
-			const extension = updaterSource.endsWith(".AppImage.tar.gz")
-				? "AppImage.tar.gz"
-				: "AppImage";
-			const appAsset = canonicalAssetName(version, os, arch, extension);
-			copyAsset(updaterSource, outputDir, appAsset);
-			result.updaterSignature = copySignature(updaterSource, outputDir, appAsset);
-			result.appAsset = appAsset;
-
-			const plainAppImage = canonicalAssetName(version, os, arch, "AppImage");
-			if (plainAppImage !== appAsset) {
-				copyAsset(appImage, outputDir, plainAppImage);
-				result.plainAppImageAsset = plainAppImage;
-				extraAssets.push(plainAppImage, `${plainAppImage}.sha256`);
-			}
-
-			result.linuxPackages = [
-				copyLinuxPackage(bundleDir, outputDir, version, arch, "deb"),
-				copyLinuxPackage(bundleDir, outputDir, version, arch, "rpm"),
-			];
+			result.appAsset = canonicalAssetName(version, os, arch, "tar.gz");
+			copyAsset(tarball, outputDir, result.appAsset);
 		} else {
-			result.appAsset = canonicalAssetName(version, os, arch, "AppImage");
-			copyAsset(appImage, outputDir, result.appAsset);
+			const appImage = findOne(
+				appImageDir,
+				(path) => path.endsWith(".AppImage"),
+				"Linux AppImage",
+			);
+
+			if (tagged) {
+				const bundleFiles = listFiles(bundleDir);
+				const updaterSignatures = bundleFiles.filter((path) =>
+					path.endsWith(".AppImage.tar.gz.sig"),
+				);
+				const fallbackSignatures = bundleFiles.filter((path) =>
+					path.endsWith(".AppImage.sig"),
+				);
+				const signatures =
+					updaterSignatures.length > 0 ? updaterSignatures : fallbackSignatures;
+				if (signatures.length !== 1) {
+					const found =
+						signatures.length === 0 ? "none" : signatures.join(", ");
+					throw new Error(
+						`Expected exactly one Linux updater signature; found ${found}`,
+					);
+				}
+				const updaterSignature = signatures[0];
+				const updaterSource = sourceFromSignature(
+					updaterSignature,
+					"Linux updater",
+				);
+				const extension = updaterSource.endsWith(".AppImage.tar.gz")
+					? "AppImage.tar.gz"
+					: "AppImage";
+				const appAsset = canonicalAssetName(version, os, arch, extension);
+				copyAsset(updaterSource, outputDir, appAsset);
+				result.updaterSignature = copySignature(
+					updaterSource,
+					outputDir,
+					appAsset,
+				);
+				result.appAsset = appAsset;
+
+				const plainAppImage = canonicalAssetName(version, os, arch, "AppImage");
+				if (plainAppImage !== appAsset) {
+					copyAsset(appImage, outputDir, plainAppImage);
+					result.plainAppImageAsset = plainAppImage;
+					extraAssets.push(plainAppImage, `${plainAppImage}.sha256`);
+				}
+
+				result.linuxPackages = [
+					copyLinuxPackage(bundleDir, outputDir, version, arch, "deb"),
+					copyLinuxPackage(bundleDir, outputDir, version, arch, "rpm"),
+				];
+			} else {
+				result.appAsset = canonicalAssetName(version, os, arch, "AppImage");
+				copyAsset(appImage, outputDir, result.appAsset);
+			}
 		}
 	} else {
 		const nsisDir = join(bundleDir, "nsis");
@@ -256,8 +298,16 @@ export function packageReleaseAssets(options = {}) {
 				(path) => path.endsWith("-setup.exe.sig"),
 				"Windows updater signature",
 			);
-			copyAsset(sourceFromSignature(signature, "Windows updater"), outputDir, appAsset);
-			result.updaterSignature = copySignature(signature.slice(0, -4), outputDir, appAsset);
+			copyAsset(
+				sourceFromSignature(signature, "Windows updater"),
+				outputDir,
+				appAsset,
+			);
+			result.updaterSignature = copySignature(
+				signature.slice(0, -4),
+				outputDir,
+				appAsset,
+			);
 		} else {
 			const setup = findOne(
 				nsisDir,
@@ -272,14 +322,22 @@ export function packageReleaseAssets(options = {}) {
 			join(cargoTargetDir, target, "release", "Risuko.exe"),
 			"Windows portable executable",
 		);
-		result.portableAsset = canonicalAssetName(version, os, arch, "portable.exe");
+		result.portableAsset = canonicalAssetName(
+			version,
+			os,
+			arch,
+			"portable.exe",
+		);
 		copyAsset(portable, outputDir, result.portableAsset);
 	}
 
 	return result;
 }
 
-export function writeGithubEnvironment(result, envFile = process.env.GITHUB_ENV) {
+export function writeGithubEnvironment(
+	result,
+	envFile = process.env.GITHUB_ENV,
+) {
 	if (!envFile) return;
 
 	const values = {
@@ -295,7 +353,10 @@ export function writeGithubEnvironment(result, envFile = process.env.GITHUB_ENV)
 
 	for (const [key, value] of Object.entries(values)) {
 		if (value.includes("\n")) {
-			appendFileSync(envFile, `${key}<<RISUKO_RELEASE_ASSETS\n${value}\nRISUKO_RELEASE_ASSETS\n`);
+			appendFileSync(
+				envFile,
+				`${key}<<RISUKO_RELEASE_ASSETS\n${value}\nRISUKO_RELEASE_ASSETS\n`,
+			);
 		} else {
 			appendFileSync(envFile, `${key}=${value}\n`);
 		}
@@ -321,6 +382,9 @@ function run() {
 	);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (
+	process.argv[1] &&
+	import.meta.url === pathToFileURL(process.argv[1]).href
+) {
 	run();
 }

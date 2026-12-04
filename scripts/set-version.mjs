@@ -17,7 +17,9 @@ export function normalizeVersion(raw) {
 }
 
 function isRisukoPackage(name) {
-	return name.startsWith("@risuko/") || name === "risuko-js" || name === "risuko-cli";
+	return (
+		name.startsWith("@risuko/") || name === "risuko-js" || name === "risuko-cli"
+	);
 }
 
 function updateJson(path, version, changes) {
@@ -45,18 +47,6 @@ function packageJsonsUnder(dir) {
 	);
 }
 
-function replaceOnce(path, pattern, replacement, changes) {
-	const raw = readFileSync(path, "utf8");
-	if (!pattern.test(raw)) {
-		throw new Error(`No version field found in ${path}`);
-	}
-	const next = raw.replace(pattern, replacement);
-	if (next !== raw) {
-		writeFileSync(path, next);
-		changes.push(path);
-	}
-}
-
 function tableBody(text, header) {
 	const escaped = header.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 	const match = new RegExp(`^\\[${escaped}\\][ \\t]*$`, "m").exec(text);
@@ -70,7 +60,9 @@ function tableBody(text, header) {
 
 function workspaceCrates(tauriDir) {
 	const manifests = [join(tauriDir, "Cargo.toml")];
-	const members = readFileSync(manifests[0], "utf8").match(/^members\s*=\s*\[([^\]]*)\]/m);
+	const members = readFileSync(manifests[0], "utf8").match(
+		/^members\s*=\s*\[([^\]]*)\]/m,
+	);
 	for (const member of members?.[1].match(/"([^"]+)"/g) ?? []) {
 		manifests.push(join(tauriDir, member.slice(1, -1), "Cargo.toml"));
 	}
@@ -112,7 +104,8 @@ function updateCargoLock(path, crates, version, changes) {
 	const wanted = new Set(crates);
 	const next = raw.replace(
 		/^(\[\[package\]\]\nname = "([^"]+)"\nversion = ")[^"]*(")$/gm,
-		(whole, head, name, tail) => (wanted.has(name) ? `${head}${version}${tail}` : whole),
+		(whole, head, name, tail) =>
+			wanted.has(name) ? `${head}${version}${tail}` : whole,
 	);
 	if (next !== raw) {
 		writeFileSync(path, next);
@@ -126,7 +119,11 @@ export function setVersion(root, rawVersion) {
 	const tauriDir = join(root, "src-tauri");
 
 	updateJson(join(root, "package.json"), version, changes);
-	for (const dir of ["packages/risuko-cli", "packages/risuko-js", "packages/risuko-app"]) {
+	for (const dir of [
+		"packages/risuko-cli",
+		"packages/risuko-js",
+		"packages/risuko-app",
+	]) {
 		const pkgDir = join(root, dir);
 		if (existsSync(pkgDir)) {
 			for (const path of packageJsonsUnder(pkgDir)) {
@@ -135,14 +132,13 @@ export function setVersion(root, rawVersion) {
 		}
 	}
 
-	replaceOnce(
-		join(tauriDir, "tauri.conf.json"),
-		/("version"\s*:\s*")[^"]*(")/,
-		`$1${version}$2`,
+	setWorkspaceVersion(join(tauriDir, "Cargo.toml"), version, changes);
+	updateCargoLock(
+		join(tauriDir, "Cargo.lock"),
+		workspaceCrates(tauriDir),
+		version,
 		changes,
 	);
-	setWorkspaceVersion(join(tauriDir, "Cargo.toml"), version, changes);
-	updateCargoLock(join(tauriDir, "Cargo.lock"), workspaceCrates(tauriDir), version, changes);
 	return { version, changes };
 }
 
@@ -151,7 +147,9 @@ function isDirectExecution(entryPath = process.argv[1]) {
 		return false;
 	}
 	try {
-		return realpathSync(entryPath) === realpathSync(fileURLToPath(import.meta.url));
+		return (
+			realpathSync(entryPath) === realpathSync(fileURLToPath(import.meta.url))
+		);
 	} catch {
 		return false;
 	}

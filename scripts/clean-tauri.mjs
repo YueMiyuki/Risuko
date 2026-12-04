@@ -7,7 +7,7 @@ import { iterFiles } from "./walk-files.mjs";
 const ROOT = resolve(import.meta.dirname, "..");
 const TAURI = join(ROOT, "src-tauri");
 const TARGET = join(TAURI, "target");
-const GEN_ANDROID = join(TAURI, "gen", "android");
+const ANDROID_DIR = join(ROOT, "android");
 
 const args = new Set(process.argv.slice(2));
 const dryRun = args.has("--dry-run");
@@ -34,7 +34,10 @@ function dirSizeBytes(path) {
 		if (process.platform !== "win32") {
 			const out = spawnSync("du", ["-sk", path], { encoding: "utf8" });
 			if (out.status === 0 && out.stdout) {
-				const kb = Number.parseInt(out.stdout.trim().split(/\s+/)[0] ?? "0", 10);
+				const kb = Number.parseInt(
+					out.stdout.trim().split(/\s+/)[0] ?? "0",
+					10,
+				);
 				if (Number.isFinite(kb)) return kb * 1024;
 			}
 		}
@@ -58,9 +61,9 @@ function queue(path, label = path) {
 }
 
 function queueGradleArtifacts() {
-	queue(join(GEN_ANDROID, "app", "build"), "gen/android/app/build");
-	queue(join(GEN_ANDROID, "build"), "gen/android/build");
-	queue(join(GEN_ANDROID, ".gradle"), "gen/android/.gradle");
+	queue(join(ANDROID_DIR, "app", "build"), "android/app/build");
+	queue(join(ANDROID_DIR, "build"), "android/build");
+	queue(join(ANDROID_DIR, ".gradle"), "android/.gradle");
 }
 
 function queueCrossTargets() {
@@ -97,7 +100,9 @@ function removeQueued() {
 	let total = 0;
 	for (const { path, label, size } of removals) {
 		total += size;
-		console.log(`${dryRun ? "[dry-run] " : ""}remove ${label} (${formatBytes(size)})`);
+		console.log(
+			`${dryRun ? "[dry-run] " : ""}remove ${label} (${formatBytes(size)})`,
+		);
 		if (!dryRun) rmSync(path, { recursive: true, force: true });
 	}
 	return total;
@@ -114,8 +119,14 @@ if (full) {
 	if (!skipGradle) queueGradleArtifacts();
 	if (withAndroidRust) queueCrossTargets();
 	else {
-		queue(join(TARGET, "x86_64-pc-windows-msvc"), "target/x86_64-pc-windows-msvc");
-		queue(join(TARGET, "x86_64-unknown-linux-gnu"), "target/x86_64-unknown-linux-gnu");
+		queue(
+			join(TARGET, "x86_64-pc-windows-msvc"),
+			"target/x86_64-pc-windows-msvc",
+		);
+		queue(
+			join(TARGET, "x86_64-unknown-linux-gnu"),
+			"target/x86_64-unknown-linux-gnu",
+		);
 	}
 	queueReleaseAndIncremental();
 	runCargoClean();
@@ -130,8 +141,12 @@ if (!full && !withAndroidRust) {
 	);
 }
 if (!full && !withIncremental) {
-	console.log("Pass --incremental to drop target/debug/incremental (~20+ GB on large workspaces).");
+	console.log(
+		"Pass --incremental to drop target/debug/incremental (~20+ GB on large workspaces).",
+	);
 }
 if (!full) {
-	console.log("Pass --full for cargo clean (slowest next build, maximum space recovery).");
+	console.log(
+		"Pass --full for cargo clean (slowest next build, maximum space recovery).",
+	);
 }

@@ -1,0 +1,182 @@
+import assert from "node:assert/strict";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+
+import {
+	bundleDesktop,
+	FILE_ASSOCIATIONS,
+	renderMacInfoPlist,
+	URL_SCHEMES,
+} from "./bundle-desktop.mjs";
+
+function write(path, contents) {
+	mkdirSync(dirname(path), { recursive: true });
+	writeFileSync(path, contents);
+}
+
+function withFixture(callback) {
+	const root = mkdtempSync(join(tmpdir(), "risuko-bundle-desktop-"));
+	try {
+		write(
+			join(root, "src-tauri", "Cargo.toml"),
+			'[workspace]\nmembers = []\n\n[workspace.package]\nversion = "1.3.0"\n',
+		);
+		write(join(root, "src-tauri", "icons", "icon.icns"), "icns");
+		write(join(root, "src-tauri", "icons", "128x128.png"), "png");
+		write(
+			join(root, "src-tauri", "linux", "app.risuko.Risuko.desktop"),
+			"[Desktop Entry]\n",
+		);
+		write(
+			join(root, "src-tauri", "linux", "app.risuko.Risuko.metainfo.xml"),
+			"<component/>\n",
+		);
+		return callback(root);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}
+
+test("renderMacInfoPlist includes identifier, executable, all 11 schemes, and all document types", () => {
+	const plist = renderMacInfoPlist({ version: "1.3.0" });
+	assert.match(
+		plist,
+		/<key>CFBundleIdentifier<\/key>\s*<string>app\.risuko\.Risuko<\/string>/,
+	);
+	assert.match(
+		plist,
+		/<key>CFBundleExecutable<\/key>\s*<string>Risuko<\/string>/,
+	);
+	assert.match(
+		plist,
+		/<key>LSMinimumSystemVersion<\/key>\s*<string>10\.15<\/string>/,
+	);
+	assert.match(plist, /<key>NSAppleEventsUsageDescription<\/key>/);
+	for (const scheme of URL_SCHEMES) {
+		assert.match(
+			plist,
+			new RegExp(`<string>${scheme}</string>`),
+			`missing scheme ${scheme}`,
+		);
+	}
+	assert.equal(URL_SCHEMES.length, 11);
+	for (const assoc of FILE_ASSOCIATIONS) {
+		for (const ext of assoc.extensions) {
+			assert.match(
+				plist,
+				new RegExp(`<string>${ext}</string>`),
+				`missing ext ${ext}`,
+			);
+		}
+	}
+});
+
+test("bundleDesktop creates macOS Risuko.app with Info.plist, icon, and Risuko executable", () => {
+	withFixture((root) => {
+		const targetDir = join(root, "src-tauri", "target");
+		const bin = join(targetDir, "aarch64-apple-darwin", "release", "risuko");
+		write(bin, "#!/bin/sh\necho ok\n");
+
+		const res = bundleDesktop({
+			root,
+			cargoTargetDir: targetDir,
+			target: "aarch64-apple-darwin",
+			skipSystemTools: true,
+		});
+
+		assert.equal(res.platform, "darwin");
+		assert.equal(
+			existsSync(join(res.appDir, "Contents", "MacOS", "Risuko")),
+			true,
+		);
+		assert.equal(
+			existsSync(join(res.appDir, "Contents", "Resources", "icon.icns")),
+			true,
+		);
+		const plist = readFileSync(
+			join(res.appDir, "Contents", "Info.plist"),
+			"utf8",
+		);
+		assert.match(plist, /<string>1\.3\.0<\/string>/);
+	});
+});
+
+test("bundleDesktop creates Linux staging tree with binary, desktop file, metainfo, and icon", () => {
+	withFixture((root) => {
+		const targetDir = join(root, "src-tauri", "target");
+		const bin = join(
+			targetDir,
+			"x86_64-unknown-linux-gnu",
+			"release",
+			"risuko",
+		);
+		write(bin, "elf");
+
+		const res = bundleDesktop({
+			root,
+			cargoTargetDir: targetDir,
+			target: "x86_64-unknown-linux-gnu",
+			skipSystemTools: true,
+		});
+
+		assert.equal(res.platform, "linux");
+		assert.equal(existsSync(join(res.stageDir, "usr", "bin", "risuko")), true);
+		assert.equal(
+			existsSync(
+				join(
+					res.stageDir,
+					"usr",
+					"share",
+					"applications",
+					"app.risuko.Risuko.desktop",
+				),
+			),
+			true,
+		);
+		assert.equal(
+			existsSync(
+				join(
+					res.stageDir,
+					"usr",
+					"share",
+					"metainfo",
+					"app.risuko.Risuko.metainfo.xml",
+				),
+			),
+			true,
+		);
+	});
+});
+
+test("bundleDesktop copies Windows executable to Risuko.exe and nsis setup fallback", () => {
+	withFixture((root) => {
+		const targetDir = join(root, "src-tauri", "target");
+		const bin = join(
+			targetDir,
+			"x86_64-pc-windows-msvc",
+			"release",
+			"risuko.exe",
+		);
+		write(bin, "mz");
+
+		const res = bundleDesktop({
+			root,
+			cargoTargetDir: targetDir,
+			target: "x86_64-pc-windows-msvc",
+			skipSystemTools: true,
+		});
+
+		assert.equal(res.platform, "win32");
+		assert.equal(existsSync(res.portableDest), true);
+		assert.equal(existsSync(res.setupFallback), true);
+	});
+});

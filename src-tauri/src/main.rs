@@ -4,7 +4,7 @@
 )]
 
 use clap::Parser;
-use risuko_tauri::cli;
+use risuko_core::cli;
 
 fn main() {
     let args: Vec<String> = std::env::args_os()
@@ -26,7 +26,7 @@ fn main() {
             match cli::run(command).await {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("Error: {}", e);
+                    eprintln!("Error: {e}");
                     1
                 }
             }
@@ -35,5 +35,6 @@ fn main() {
         std::process::exit(code);
     }
 
-    risuko_tauri::run(tauri::generate_context!());
+    #[cfg(not(target_os = "android"))]
+    risuko_desktop::run();
 }

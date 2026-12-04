@@ -1,10 +1,16 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const CONFIG_KEYS_FILE = join(ROOT, "src", "shared", "configKeys.json");
+const SYNC_CATEGORIES_JSON_FILE = join(
+	ROOT,
+	"src",
+	"shared",
+	"syncCategories.json",
+);
 const SYNC_CATEGORIES_FILE = join(ROOT, "src", "shared", "syncCategories.ts");
 const DEFAULTS_FILE = join(
 	ROOT,
@@ -49,6 +55,20 @@ export function rustDefaultKeys(source) {
 }
 
 export function syncCategoryKeys(source) {
+	const trimmed = source.trimStart();
+	if (trimmed.startsWith("{")) {
+		const parsed = JSON.parse(source);
+		const names = new Set();
+		for (const key of parsed.deviceLocalKeys ?? []) {
+			names.add(key);
+		}
+		for (const category of parsed.categories ?? []) {
+			for (const key of category.keys ?? []) {
+				names.add(key);
+			}
+		}
+		return [...names];
+	}
 	const start = source.indexOf("const DEVICE_LOCAL_KEYS");
 	const end = source.indexOf("const categorizedKeys");
 	if (start === -1 || end === -1 || end < start) {
@@ -137,7 +157,10 @@ async function main() {
 		startupOnly: startupOnlyKeys,
 	} = JSON.parse(readFileSync(CONFIG_KEYS_FILE, "utf8"));
 	const defaults = rustDefaultKeys(readFileSync(DEFAULTS_FILE, "utf8"));
-	const syncKeys = syncCategoryKeys(readFileSync(SYNC_CATEGORIES_FILE, "utf8"));
+	const syncFile = existsSync(SYNC_CATEGORIES_JSON_FILE)
+		? SYNC_CATEGORIES_JSON_FILE
+		: SYNC_CATEGORIES_FILE;
+	const syncKeys = syncCategoryKeys(readFileSync(syncFile, "utf8"));
 	const exceptions = JSON.parse(readFileSync(EXCEPTIONS_FILE, "utf8"));
 
 	const failures = checkConfigKeys({

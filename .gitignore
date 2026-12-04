@@ -10,26 +10,23 @@ thumbs.db
 .omc
 .venv
 
-# npm package
 .npmrc
 npm-debug.log.*
 .pnpm-store
 
-# Eslint Cache
 .eslintcache*
 
 *.provisionprofile
 build/*.plist
 dist
-
-# release
 release
 
-# tauri
 src-tauri/target
-src-tauri/gen/*
-!src-tauri/gen/android/
-!src-tauri/gen/android/**
+
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
 
 *.node
 packages/risuko-cli/npm/*/risuko

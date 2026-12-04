@@ -1,0 +1,58 @@
+{
+	"title": "Statusprüfung",
+	"subtitle": "Engine, Netzwerk und Systemstatus prüfen",
+	"run-all": "Alle Prüfungen ausführen",
+	"inspect-logs": "Protokolle prüfen",
+	"run-group": "Ausführen",
+	"last-run": "Zuletzt geprüft",
+	"never-run": "Nie",
+	"collapse": "Einklappen",
+	"expand": "Erweitern",
+	"justNow": "gerade eben",
+	"secondsAgo": "vor {{count}} Sek.",
+	"minutesAgo": "vor {{count}} Min.",
+	"hoursAgo": "vor {{count}} Std.",
+	"loading": "Prüfungen laufen…",
+	"error": "Prüfungen fehlgeschlagen: {{error}}",
+	"logs-title": "Anwendungsprotokolle",
+	"logs-file": "Protokolldatei",
+	"logs-level": "Stufe",
+	"logs-all-levels": "Alle Stufen",
+	"logs-search": "Protokolle durchsuchen",
+	"logs-search-placeholder": "Nachrichten filtern...",
+	"logs-refresh": "Protokolle aktualisieren",
+	"logs-loading": "Protokolle werden geladen...",
+	"logs-no-files": "Keine Protokolldateien gefunden",
+	"logs-empty": "Keine Einträge entsprechen den Filtern",
+	"logs-error": "Protokolle konnten nicht gelesen werden: {{error}}",
+	"logs-truncated": "Nur der neueste begrenzte Teil dieser Datei wird angezeigt.",
+	"log-levels": {
+		"trace": "Trace",
+		"debug": "Debug",
+		"info": "Info",
+		"warn": "Warnung",
+		"error": "Fehler",
+		"unknown": "Unbekannt"
+	},
+	"statuses": {
+		"ok": "Gesund",
+		"warn": "Warnung",
+		"fail": "Fehler",
+		"skipped": "Inaktiv"
+	},
+	"categories": {
+		"general": "Allgemein",
+		"network": "Netzwerk",
+		"bittorrent": "BitTorrent",
+		"disk": "Festplatte",
+		"system": "System",
+		"config": "Konfiguration",
+		"logs": "Protokolle",
+		"tools": "Werkzeuge"
+	},
+	"fixes": {
+		"open-preference": "Einstellungen öffnen",
+		"restart-engine": "Engine neu starten",
+		"open-log-dir": "Protokollordner öffnen"
+	}
+}

@@ -137,9 +137,19 @@ export function checkLocales({ reference, locales, baseline, texts }) {
 let importCount = 0;
 
 export async function loadLocaleObjects(dir) {
-	const files = readdirSync(dir)
-		.filter((file) => file.endsWith(".ts") && file !== "index.ts")
-		.sort();
+	const entries = readdirSync(dir).sort();
+	const jsonFiles = entries.filter((file) => file.endsWith(".json"));
+	if (jsonFiles.length > 0) {
+		return new Map(
+			jsonFiles.map((file) => [
+				basename(file, ".json"),
+				JSON.parse(readFileSync(join(dir, file), "utf8")),
+			]),
+		);
+	}
+	const files = entries.filter(
+		(file) => file.endsWith(".ts") && file !== "index.ts",
+	);
 	const loaded = await Promise.all(
 		files.map(async (file) => {
 			importCount += 1;

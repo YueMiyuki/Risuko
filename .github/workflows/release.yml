@@ -63,19 +63,19 @@ jobs:
           all='[
             {"platform":"darwin/x64","os":"macos-latest","target":"x86_64-apple-darwin"},
             {"platform":"darwin/arm64","os":"macos-latest","target":"aarch64-apple-darwin"},
-            {"platform":"linux/x64","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","tauri_args":"--config src-tauri/tauri.linux.x64.conf.json"},
-            {"platform":"linux/arm64","os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu","tauri_args":"--config src-tauri/tauri.linux.arm64.conf.json"},
+            {"platform":"linux/x64","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},
+            {"platform":"linux/arm64","os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu"},
             {"platform":"win32/x64","os":"windows-latest","target":"x86_64-pc-windows-msvc"},
             {"platform":"win32/ia32","os":"windows-latest","target":"i686-pc-windows-msvc"}
           ]'
           if [[ "$GITHUB_EVENT_NAME" == "release" ]]; then
             platforms='["darwin/x64","darwin/arm64","linux/x64","linux/arm64","win32/x64","win32/ia32"]'
-            android_targets=""
+            android_targets=":app:assembleArmRelease :app:assembleArm64Release :app:assembleX86Release :app:assembleX86_64Release"
             android_rust_targets="aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android"
             android_abis="arm arm64 x86 x86_64"
           else
             platforms='["darwin/x64","win32/x64"]'
-            android_targets="--target aarch64"
+            android_targets=":app:assembleArm64Release"
             android_rust_targets="aarch64-linux-android"
             android_abis="arm64"
           fi
@@ -174,7 +174,7 @@ jobs:
 
       - name: Build Android release APKs
         shell: bash
-        run: pnpm android:build $ANDROID_TARGETS
+        run: node scripts/android-env.mjs ./android/gradlew -p android $ANDROID_TARGETS
         env:
           ANDROID_TARGETS: ${{ needs.meta.outputs.android_targets }}
           ANDROID_NDK_VERSION: 27.2.12479018
@@ -226,10 +226,10 @@ jobs:
             [x86_64]=x64
           )
           for abi in $abis; do
-            src="src-tauri/gen/android/app/build/outputs/apk/${abi}/release/app-${abi}-release.apk"
+            src="android/app/build/outputs/apk/${abi}/release/app-${abi}-release.apk"
             if [[ ! -f "$src" ]]; then
               echo "::error::Signed Android APK not found: $src"
-              find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -print || true
+              find android/app/build/outputs/apk -type f -name '*.apk' -print || true
               exit 1
             fi
             dest="dist/android/Risuko_${version}_android_${labels[$abi]}${suffix}.apk"
@@ -322,61 +322,33 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libssl-dev \
+            pkg-config \
             xdg-utils \
             file
-          mkdir -p "$HOME/.cache/tauri"
-          plugin="$HOME/.cache/tauri/linuxdeploy-plugin-gtk.sh"
-          source_plugin="$HOME/.cache/tauri/linuxdeploy-plugin-gtk.upstream.sh"
-          plugin_url="https://raw.githubusercontent.com/tauri-apps/linuxdeploy-plugin-gtk/b5eb8d05b4c0ed40107fe2158c5d8527f94568ef/linuxdeploy-plugin-gtk.sh"
-          expected_sha256="cb379f9b0733e9ad9f8bd78f8c2fa038aef2478523bb7d4c8e64ff6a1ea3501a"
-          if [ ! -f "$source_plugin" ]; then
-            curl -fsSL -o "$source_plugin" \
-              "$plugin_url"
-          fi
-          actual_sha256="$(sha256sum "$source_plugin" | awk '{print $1}')"
-          if [ "$actual_sha256" != "$expected_sha256" ]; then
-            echo "::error::linuxdeploy-plugin-gtk.sh checksum mismatch"
-            exit 1
-          fi
-          cp "$source_plugin" "$plugin"
-          chmod +x "$plugin"
-          sed -i 's/ln $verbose -s /ln $verbose -sfn /' "$plugin"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
         env:
           HUSKY: 0
 
-      - name: Inject updater public key from secrets
-        if: github.event_name == 'release'
-        run: |
-          node -e "const fs=require('node:fs');const p='src-tauri/tauri.conf.json';const key=(process.env.TAURI_UPDATER_PUBKEY||'').trim();if(!key){console.error('TAURI_UPDATER_PUBKEY secret is required for tagged releases');process.exit(1);}const c=JSON.parse(fs.readFileSync(p,'utf8'));c.plugins??={};c.plugins.updater??={};c.plugins.updater.pubkey=key;c.bundle??={};c.bundle.createUpdaterArtifacts=true;fs.writeFileSync(p,JSON.stringify(c,null,2)+'\n');console.log('Enabled updater artifacts + injected pubkey into tauri.conf.json for this workflow run.');"
-        env:
-          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-
       - name: Check that Cargo.lock matches the manifests
         shell: bash
         working-directory: src-tauri
         run: cargo metadata --locked --format-version 1 > /dev/null
 
-      - name: Build release artifacts (tag)
-        if: github.event_name == 'release'
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f
-        with:
-          args: --target ${{ matrix.target }} ${{ matrix.tauri_args }}
-          includeUpdaterJson: false
+      - name: Build native desktop binary
+        working-directory: src-tauri
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin risuko
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RISUKO_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
 
-      - name: Build release artifacts (manual)
-        if: github.event_name != 'release'
-        run: pnpm tauri build --target ${{ matrix.target }} ${{ matrix.tauri_args }}
+      - name: Bundle native desktop artifacts
+        run: node scripts/bundle-desktop.mjs --target ${{ matrix.target }} ${{ github.event_name == 'release' && runner.os == 'macOS' && '--dmg' || '' }}
 
       - name: Verify local bundle output exists
         shell: bash
@@ -389,13 +361,6 @@ jobs:
             exit 1
           fi
           find "$bundle_dir" -maxdepth 3 -type f | sed 's/^/built: /'
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            deb="$(find "$bundle_dir/deb" -name '*.deb' -print -quit)"
-            if ! dpkg-deb -f "$deb" Depends | grep -q appindicator; then
-              echo "::error::$deb does not depend on appindicator, so tauri-cli missed the tray-icon feature and the AppImage lacks the tray library"
-              exit 1
-            fi
-          fi
 
       - name: Package canonical desktop assets
         shell: bash
@@ -495,15 +460,12 @@ jobs:
           node scripts/write-sha256-sidecar.mjs "$PORTABLE_ASSET"
 
       - name: Sign Windows portable exe
-        if: runner.os == 'Windows' && github.event_name == 'release'
+        if: runner.os == 'Windows' && github.event_name == 'release' && secrets.MINISIGN_PRIVATE_KEY != ''
         shell: bash
         run: |
           set -euo pipefail
-          pnpm tauri signer sign "$PORTABLE_ASSET"
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$PORTABLE_ASSET" -x "$PORTABLE_ASSET.sig"
           test -s "$PORTABLE_ASSET.sig"
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
       - name: Upload Windows portable exe to GitHub Release
         if: runner.os == 'Windows' && github.event_name == 'release'

@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,10 +19,7 @@ if (existsSync(envFile)) {
 	process.loadEnvFile(envFile);
 }
 
-const apkRoot = resolve(
-	projectRoot,
-	"src-tauri/gen/android/app/build/outputs/apk",
-);
+const apkRoot = resolve(projectRoot, "android/app/build/outputs/apk");
 
 function fail(message) {
 	throw new Error(message);
@@ -57,7 +60,9 @@ function findBuildTool(name) {
 	}
 	const sdkRoot = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
 	if (!sdkRoot) {
-		fail("ANDROID_HOME or ANDROID_SDK_ROOT is required to locate Android build tools");
+		fail(
+			"ANDROID_HOME or ANDROID_SDK_ROOT is required to locate Android build tools",
+		);
 	}
 	const buildToolsRoot = join(sdkRoot, "build-tools");
 	if (!existsSync(buildToolsRoot)) {
@@ -136,7 +141,9 @@ if (!process.env.ANDROID_SIGNING_KEY_PASSWORD) {
 const debugMode = process.argv.includes("--debug");
 const apksigner = findBuildTool("apksigner");
 const zipalign = findBuildTool("zipalign");
-const apksToSign = debugMode ? findDebugApks(apkRoot) : findUnsignedApks(apkRoot);
+const apksToSign = debugMode
+	? findDebugApks(apkRoot)
+	: findUnsignedApks(apkRoot);
 
 if (apksToSign.length === 0) {
 	fail(

@@ -1,0 +1,58 @@
+{
+	"title": "Kiểm tra tình trạng",
+	"subtitle": "Kiểm tra trạng thái của bộ máy, mạng và hệ thống",
+	"run-all": "Chạy tất cả kiểm tra",
+	"inspect-logs": "Kiểm tra nhật ký",
+	"run-group": "Chạy",
+	"last-run": "Lần kiểm tra gần nhất",
+	"never-run": "Chưa bao giờ",
+	"collapse": "Thu gọn",
+	"expand": "Mở rộng",
+	"justNow": "vừa xong",
+	"secondsAgo": "{{count}} giây trước",
+	"minutesAgo": "{{count}} phút trước",
+	"hoursAgo": "{{count}} giờ trước",
+	"loading": "Đang chạy kiểm tra…",
+	"error": "Kiểm tra thất bại: {{error}}",
+	"logs-title": "Nhật ký ứng dụng",
+	"logs-file": "Tệp nhật ký",
+	"logs-level": "Mức",
+	"logs-all-levels": "Tất cả mức",
+	"logs-search": "Tìm trong nhật ký",
+	"logs-search-placeholder": "Lọc thông báo...",
+	"logs-refresh": "Làm mới nhật ký",
+	"logs-loading": "Đang tải nhật ký...",
+	"logs-no-files": "Không tìm thấy tệp nhật ký",
+	"logs-empty": "Không có mục nhật ký khớp bộ lọc",
+	"logs-error": "Không thể đọc nhật ký: {{error}}",
+	"logs-truncated": "Chỉ hiển thị phần mới nhất có giới hạn của tệp này.",
+	"log-levels": {
+		"trace": "Theo dõi",
+		"debug": "Gỡ lỗi",
+		"info": "Thông tin",
+		"warn": "Cảnh báo",
+		"error": "Lỗi",
+		"unknown": "Không rõ"
+	},
+	"statuses": {
+		"ok": "Bình thường",
+		"warn": "Cảnh báo",
+		"fail": "Thất bại",
+		"skipped": "Không hoạt động"
+	},
+	"categories": {
+		"general": "Chung",
+		"network": "Mạng",
+		"bittorrent": "BitTorrent",
+		"disk": "Đĩa",
+		"system": "Hệ thống",
+		"config": "Cấu hình",
+		"logs": "Nhật ký",
+		"tools": "Công cụ"
+	},
+	"fixes": {
+		"open-preference": "Mở tùy chọn",
+		"restart-engine": "Khởi động lại bộ máy",
+		"open-log-dir": "Mở thư mục nhật ký"
+	}
+}

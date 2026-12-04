@@ -8,27 +8,10 @@ const KEY_CHECK_SCRIPT = resolve(import.meta.dirname, "check-config-keys.mjs");
 const KEY_CHECK_INPUTS = new Set([
 	"scripts/check-config-keys.mjs",
 	"scripts/config-key-exceptions.json",
-	"src/shared/configKeys.ts",
 	"src/shared/configKeys.json",
-	"src/shared/syncCategories.ts",
+	"src/shared/syncCategories.json",
 	"src-tauri/risuko-engine/src/config/defaults.rs",
 ]);
-
-const TYPECHECK_EXTS = [".ts", ".tsx", ".vue", ".d.ts"];
-const TYPECHECK_FILES = new Set([
-	"tsconfig.json",
-	"package.json",
-	"vite.renderer.config.ts",
-	"src/shared/configKeys.json",
-]);
-
-export function needsTypecheck(staged) {
-	return staged.some(
-		(file) =>
-			TYPECHECK_FILES.has(file) ||
-			TYPECHECK_EXTS.some((ext) => file.endsWith(ext)),
-	);
-}
 
 export function needsKeyCheck(staged) {
 	return staged.some((file) => KEY_CHECK_INPUTS.has(file));
@@ -52,16 +35,6 @@ function main() {
 	const allStaged = list("diff", "--cached", "--name-only", "--no-renames");
 	if (allStaged.length === 0) {
 		return;
-	}
-	if (needsTypecheck(allStaged)) {
-		const tc = spawnSync("pnpm", ["typecheck"], {
-			stdio: "inherit",
-			shell: process.platform === "win32",
-		});
-		if (tc.status !== 0) {
-			process.exitCode = tc.status ?? 1;
-			return;
-		}
 	}
 
 	const staged = list("diff", "--cached", "--name-only", "--diff-filter=ACMR");

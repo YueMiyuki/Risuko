@@ -1,0 +1,58 @@
+{
+	"title": "健康檢查",
+	"subtitle": "檢查引擎、網路與系統狀態",
+	"run-all": "執行全部檢查",
+	"inspect-logs": "檢查記錄",
+	"run-group": "執行",
+	"last-run": "上次檢查",
+	"never-run": "從未",
+	"collapse": "收合",
+	"expand": "展開",
+	"justNow": "剛剛",
+	"secondsAgo": "{{count}} 秒前",
+	"minutesAgo": "{{count}} 分鐘前",
+	"hoursAgo": "{{count}} 小時前",
+	"loading": "正在執行檢查…",
+	"error": "檢查失敗: {{error}}",
+	"logs-title": "應用程式記錄",
+	"logs-file": "記錄檔",
+	"logs-level": "層級",
+	"logs-all-levels": "所有層級",
+	"logs-search": "搜尋記錄",
+	"logs-search-placeholder": "篩選訊息...",
+	"logs-refresh": "重新整理記錄",
+	"logs-loading": "正在載入記錄...",
+	"logs-no-files": "找不到記錄檔",
+	"logs-empty": "沒有符合篩選條件的記錄",
+	"logs-error": "無法讀取記錄: {{error}}",
+	"logs-truncated": "僅顯示此檔案最新的限定部分。",
+	"log-levels": {
+		"trace": "追蹤",
+		"debug": "除錯",
+		"info": "資訊",
+		"warn": "警告",
+		"error": "錯誤",
+		"unknown": "未知"
+	},
+	"statuses": {
+		"ok": "正常",
+		"warn": "警告",
+		"fail": "失敗",
+		"skipped": "未啟用"
+	},
+	"categories": {
+		"general": "概覽",
+		"network": "網路",
+		"bittorrent": "BitTorrent",
+		"disk": "磁碟",
+		"system": "系統",
+		"config": "設定",
+		"logs": "日誌",
+		"tools": "工具"
+	},
+	"fixes": {
+		"open-preference": "開啟偏好設定",
+		"restart-engine": "重新啟動引擎",
+		"open-log-dir": "開啟日誌資料夾"
+	}
+}

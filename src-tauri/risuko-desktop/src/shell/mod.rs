@@ -1,0 +1,67 @@
+pub mod app_menu;
+pub mod clipboard_watcher;
+pub mod os_services;
+pub mod protocol_handlers;
+pub mod single_instance;
+pub mod speedometer;
+pub mod tray;
+pub mod updater;
+pub mod windows;
+
+use gpui_kit::Global;
+
+#[derive(Debug, Clone)]
+pub enum ShellCommand {
+    ShowMain,
+    HideMain,
+    ToggleFlyout,
+    HideFlyout,
+    ShowClipPrompt(String),
+    HideClipPrompt,
+    ClipPromptAccept(String),
+    OpenNewTask(Option<String>),
+    OpenNewBtTask,
+    OpenFileDialog,
+    OpenLocalFile(String),
+    OpenDeepLink(String),
+    NavigateTasks,
+    NavigatePreferences,
+    NavigateShare,
+    NavigateStats,
+    NavigateHealth,
+    PauseAll,
+    ResumeAll,
+    CheckForUpdates,
+    ShowAbout,
+    ConfirmQuit,
+    QuitNow,
+    ReloadUi,
+    FocusSearch,
+    SelectAllTasks,
+    DeleteSelectedTasks,
+}
+
+#[derive(Clone)]
+pub struct ShellBus {
+    pub tx: async_channel::Sender<ShellCommand>,
+    pub rx: async_channel::Receiver<ShellCommand>,
+}
+
+impl ShellBus {
+    pub fn new() -> Self {
+        let (tx, rx) = async_channel::unbounded();
+        Self { tx, rx }
+    }
+
+    pub fn send(&self, cmd: ShellCommand) {
+        let _ = self.tx.try_send(cmd);
+    }
+}
+
+impl Default for ShellBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Global for ShellBus {}
