@@ -380,7 +380,7 @@
 	"last-check-update-time": "Legutolsó frissítés:",
 	"completion-script": "Befejezési szkript",
 	"completion-script-enabled": "Szkript futtatása a letöltés befejezésekor",
-	"completion-script-tips": "A tauri-plugin-shell sandboxában fut. Feladatonként egyszer fut le a végén (siker vagy hiba).",
+	"completion-script-tips": "A risuko-core sandboxában fut. Feladatonként egyszer fut le a végén (siker vagy hiba).",
 	"completion-script-command": "Parancs",
 	"completion-script-command-placeholder": "pl. /usr/local/bin/notify.sh vagy C:\\Tools\\notify.exe",
 	"completion-script-args": "Argumentumok",

@@ -383,7 +383,7 @@
 	"last-check-update-time": "上次檢查更新時間",
 	"completion-script": "完成後腳本",
 	"completion-script-enabled": "下載完成後執行腳本",
-	"completion-script-tips": "透過 tauri-plugin-shell 在沙盒中執行。每個任務結束時（成功或失敗）執行一次。",
+	"completion-script-tips": "透過 risuko-core 在沙盒中執行。每個任務結束時（成功或失敗）執行一次。",
 	"completion-script-command": "命令",
 	"completion-script-command-placeholder": "例如：/usr/local/bin/notify.sh 或 C:\\Tools\\notify.exe",
 	"completion-script-args": "參數",

@@ -380,7 +380,7 @@
 	"last-check-update-time": "Última revisión de actualizaciones",
 	"completion-script": "Script al completar",
 	"completion-script-enabled": "Ejecutar un script al completar la descarga",
-	"completion-script-tips": "Se ejecuta en sandbox mediante tauri-plugin-shell. Se ejecuta una vez al finalizar cada tarea (éxito o error).",
+	"completion-script-tips": "Se ejecuta en sandbox mediante risuko-core. Se ejecuta una vez al finalizar cada tarea (éxito o error).",
 	"completion-script-command": "Comando",
 	"completion-script-command-placeholder": "p. ej. /usr/local/bin/notify.sh o C:\\Tools\\notify.exe",
 	"completion-script-args": "Argumentos",

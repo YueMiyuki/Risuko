@@ -380,7 +380,7 @@
 	"last-check-update-time": "Siste gang sjekket for oppdatering",
 	"completion-script": "Skript ved fullføring",
 	"completion-script-enabled": "Kjør et skript når nedlastingen er fullført",
-	"completion-script-tips": "Kjøres i sandbox via tauri-plugin-shell. Kjøres én gang når hver oppgave avsluttes (suksess eller feil).",
+	"completion-script-tips": "Kjøres i sandbox via risuko-core. Kjøres én gang når hver oppgave avsluttes (suksess eller feil).",
 	"completion-script-command": "Kommando",
 	"completion-script-command-placeholder": "f.eks. /usr/local/bin/notify.sh eller C:\\Tools\\notify.exe",
 	"completion-script-args": "Argumenter",

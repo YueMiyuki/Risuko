@@ -380,7 +380,7 @@
 	"last-check-update-time": "Son Kontrol Güncelleme Saati",
 	"completion-script": "Tamamlanma sonrası betik",
 	"completion-script-enabled": "İndirme tamamlandığında bir betik çalıştır",
-	"completion-script-tips": "tauri-plugin-shell ile sandbox içinde çalışır. Her görev sonunda (başarılı veya hatalı) bir kez çalışır.",
+	"completion-script-tips": "risuko-core ile sandbox içinde çalışır. Her görev sonunda (başarılı veya hatalı) bir kez çalışır.",
 	"completion-script-command": "Komut",
 	"completion-script-command-placeholder": "örn. /usr/local/bin/notify.sh veya C:\\Tools\\notify.exe",
 	"completion-script-args": "Argümanlar",

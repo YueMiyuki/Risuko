@@ -380,7 +380,7 @@
 	"last-check-update-time": "Остання перевірка оновлень",
 	"completion-script": "Скрипт після завершення",
 	"completion-script-enabled": "Запускати скрипт після завершення завантаження",
-	"completion-script-tips": "Виконується в пісочниці через tauri-plugin-shell. Запускається один раз наприкінці кожного завдання (успіх або помилка).",
+	"completion-script-tips": "Виконується в пісочниці через risuko-core. Запускається один раз наприкінці кожного завдання (успіх або помилка).",
 	"completion-script-command": "Команда",
 	"completion-script-command-placeholder": "напр. /usr/local/bin/notify.sh або C:\\Tools\\notify.exe",
 	"completion-script-args": "Аргументи",

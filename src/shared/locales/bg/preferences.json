@@ -380,7 +380,7 @@
 	"last-check-update-time": "последната актуализация е проверена",
 	"completion-script": "Скрипт при завършване",
 	"completion-script-enabled": "Изпълни скрипт при завършване на изтеглянето",
-	"completion-script-tips": "Изпълнява се в изолирана среда чрез tauri-plugin-shell. Стартира веднъж при край на всяка задача (успех или грешка).",
+	"completion-script-tips": "Изпълнява се в изолирана среда чрез risuko-core. Стартира веднъж при край на всяка задача (успех или грешка).",
 	"completion-script-command": "Команда",
 	"completion-script-command-placeholder": "напр. /usr/local/bin/notify.sh или C:\\Tools\\notify.exe",
 	"completion-script-args": "Аргументи",

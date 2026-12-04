@@ -380,7 +380,7 @@
 	"last-check-update-time": "前回更新確認時間",
 	"completion-script": "完了時スクリプト",
 	"completion-script-enabled": "ダウンロード完了時にスクリプトを実行",
-	"completion-script-tips": "tauri-plugin-shell のサンドボックス内で実行されます。各タスク終了時（成功またはエラー）に1回実行されます。",
+	"completion-script-tips": "risuko-core のサンドボックス内で実行されます。各タスク終了時（成功またはエラー）に1回実行されます。",
 	"completion-script-command": "コマンド",
 	"completion-script-command-placeholder": "例: /usr/local/bin/notify.sh または C:\\Tools\\notify.exe",
 	"completion-script-args": "引数",

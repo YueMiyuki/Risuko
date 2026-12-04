@@ -380,7 +380,7 @@
 	"last-check-update-time": "آخر مرة تم التحقق من وجود تحديثات",
 	"completion-script": "برنامج نصي عند الاكتمال",
 	"completion-script-enabled": "تشغيل برنامج نصي عند اكتمال التنزيل",
-	"completion-script-tips": "يعمل ضمن صندوق حماية tauri-plugin-shell. يُشغَّل مرة واحدة عند انتهاء كل مهمة (نجاح أو خطأ).",
+	"completion-script-tips": "يعمل ضمن صندوق حماية risuko-core. يُشغَّل مرة واحدة عند انتهاء كل مهمة (نجاح أو خطأ).",
 	"completion-script-command": "الأمر",
 	"completion-script-command-placeholder": "مثال: /usr/local/bin/notify.sh أو C:\\Tools\\notify.exe",
 	"completion-script-args": "الوسائط",

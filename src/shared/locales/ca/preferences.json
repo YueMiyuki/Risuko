@@ -380,7 +380,7 @@
 	"last-check-update-time": "Última revisió d'actualitzacions",
 	"completion-script": "Script en finalitzar",
 	"completion-script-enabled": "Executa un script en completar la baixada",
-	"completion-script-tips": "S’executa en entorn aïllat amb tauri-plugin-shell. S’executa un cop al final de cada tasca (èxit o error).",
+	"completion-script-tips": "S’executa en entorn aïllat amb risuko-core. S’executa un cop al final de cada tasca (èxit o error).",
 	"completion-script-command": "Ordre",
 	"completion-script-command-placeholder": "p. ex. /usr/local/bin/notify.sh o C:\\Tools\\notify.exe",
 	"completion-script-args": "Paràmetres",

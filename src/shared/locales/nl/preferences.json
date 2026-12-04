@@ -380,7 +380,7 @@
 	"last-check-update-time": "Laatste keer gecontroleerd op updates",
 	"completion-script": "Script bij voltooiing",
 	"completion-script-enabled": "Script uitvoeren bij voltooiing van de download",
-	"completion-script-tips": "Wordt in sandbox uitgevoerd via tauri-plugin-shell. Draait eenmaal bij het einde van elke taak (succes of fout).",
+	"completion-script-tips": "Wordt in sandbox uitgevoerd via risuko-core. Draait eenmaal bij het einde van elke taak (succes of fout).",
 	"completion-script-command": "Commando",
 	"completion-script-command-placeholder": "bijv. /usr/local/bin/notify.sh of C:\\Tools\\notify.exe",
 	"completion-script-args": "Argumenten",

@@ -380,7 +380,7 @@
 	"last-check-update-time": "آخرین زمان بررسی برای به‌روز رسانی",
 	"completion-script": "اسکریپت پس از اتمام",
 	"completion-script-enabled": "اجرای اسکریپت پس از اتمام دانلود",
-	"completion-script-tips": "با tauri-plugin-shell در محیط ایزوله اجرا می‌شود. برای پایان هر وظیفه (موفقیت یا خطا) یک‌بار اجرا می‌شود.",
+	"completion-script-tips": "با risuko-core در محیط ایزوله اجرا می‌شود. برای پایان هر وظیفه (موفقیت یا خطا) یک‌بار اجرا می‌شود.",
 	"completion-script-command": "دستور",
 	"completion-script-command-placeholder": "مثال: /usr/local/bin/notify.sh یا C:\\Tools\\notify.exe",
 	"completion-script-args": "آرگومان‌ها",

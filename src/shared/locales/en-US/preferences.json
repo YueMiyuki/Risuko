@@ -383,7 +383,7 @@
 	"last-check-update-time": "Last checked for an update",
 	"completion-script": "On-Completion Script",
 	"completion-script-enabled": "Run a script on download completion",
-	"completion-script-tips": "Sandboxed via tauri-plugin-shell. Runs once per task end (success or error).",
+	"completion-script-tips": "Sandboxed via risuko-core. Runs once per task end (success or error).",
 	"completion-script-command": "Command",
 	"completion-script-command-placeholder": "e.g. /usr/local/bin/notify.sh or C:\\Tools\\notify.exe",
 	"completion-script-args": "Arguments",

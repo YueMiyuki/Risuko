@@ -380,7 +380,7 @@
 	"last-check-update-time": "Terakhir Kali Memeriksa Pembaruan",
 	"completion-script": "Skrip saat selesai",
 	"completion-script-enabled": "Jalankan skrip saat unduhan selesai",
-	"completion-script-tips": "Dijalankan dalam sandbox melalui tauri-plugin-shell. Dijalankan sekali ketika tiap tugas berakhir (berhasil atau gagal).",
+	"completion-script-tips": "Dijalankan dalam sandbox melalui risuko-core. Dijalankan sekali ketika tiap tugas berakhir (berhasil atau gagal).",
 	"completion-script-command": "Perintah",
 	"completion-script-command-placeholder": "mis. /usr/local/bin/notify.sh atau C:\\Tools\\notify.exe",
 	"completion-script-args": "Argumen",

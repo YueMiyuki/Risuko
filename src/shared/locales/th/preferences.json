@@ -380,7 +380,7 @@
 	"last-check-update-time": "ตรวจสอบการอัพเดทครั้งล่าสุด",
 	"completion-script": "สคริปต์เมื่อเสร็จสิ้น",
 	"completion-script-enabled": "รันสคริปต์เมื่อดาวน์โหลดเสร็จ",
-	"completion-script-tips": "ทำงานใน sandbox ผ่าน tauri-plugin-shell และจะรันหนึ่งครั้งเมื่อแต่ละงานสิ้นสุด (สำเร็จหรือผิดพลาด)",
+	"completion-script-tips": "ทำงานใน sandbox ผ่าน risuko-core และจะรันหนึ่งครั้งเมื่อแต่ละงานสิ้นสุด (สำเร็จหรือผิดพลาด)",
 	"completion-script-command": "คำสั่ง",
 	"completion-script-command-placeholder": "เช่น /usr/local/bin/notify.sh หรือ C:\\Tools\\notify.exe",
 	"completion-script-args": "อาร์กิวเมนต์",

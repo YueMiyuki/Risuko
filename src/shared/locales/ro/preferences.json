@@ -380,7 +380,7 @@
 	"last-check-update-time": "Ultima dată când au fost verificate actualizările disponibile",
 	"completion-script": "Script la finalizare",
 	"completion-script-enabled": "Rulează un script la finalizarea descărcării",
-	"completion-script-tips": "Se rulează în sandbox prin tauri-plugin-shell. Rulează o dată la finalul fiecărei sarcini (succes sau eroare).",
+	"completion-script-tips": "Se rulează în sandbox prin risuko-core. Rulează o dată la finalul fiecărei sarcini (succes sau eroare).",
 	"completion-script-command": "Comandă",
 	"completion-script-command-placeholder": "ex. /usr/local/bin/notify.sh sau C:\\Tools\\notify.exe",
 	"completion-script-args": "Argumente",

@@ -26,16 +26,29 @@ actions!(
 );
 
 pub fn install_app_menus_and_keys(cx: &mut App, t: &I18n) {
-    cx.bind_keys([
-        KeyBinding::new("secondary-n", NewTask, None),
-        KeyBinding::new("secondary-shift-n", NewBtTask, None),
-        KeyBinding::new("secondary-o", OpenTorrentFile, None),
-        KeyBinding::new("secondary-,", OpenPreferences, None),
-        KeyBinding::new("secondary-q", QuitApp, None),
-        KeyBinding::new("secondary-r", ReloadUi, None),
-        KeyBinding::new("secondary-f", FocusSearch, None),
-        KeyBinding::new("secondary-a", SelectAllTasks, None),
-    ]);
+    #[cfg(target_os = "macos")]
+    let bindings = [
+        KeyBinding::new("cmd-n", NewTask, None),
+        KeyBinding::new("cmd-shift-n", NewBtTask, None),
+        KeyBinding::new("cmd-o", OpenTorrentFile, None),
+        KeyBinding::new("cmd-,", OpenPreferences, None),
+        KeyBinding::new("cmd-q", QuitApp, None),
+        KeyBinding::new("cmd-r", ReloadUi, None),
+        KeyBinding::new("cmd-f", FocusSearch, None),
+        KeyBinding::new("cmd-a", SelectAllTasks, None),
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let bindings = [
+        KeyBinding::new("ctrl-n", NewTask, None),
+        KeyBinding::new("ctrl-shift-n", NewBtTask, None),
+        KeyBinding::new("ctrl-o", OpenTorrentFile, None),
+        KeyBinding::new("ctrl-,", OpenPreferences, None),
+        KeyBinding::new("ctrl-q", QuitApp, None),
+        KeyBinding::new("ctrl-r", ReloadUi, None),
+        KeyBinding::new("ctrl-f", FocusSearch, None),
+        KeyBinding::new("ctrl-a", SelectAllTasks, None),
+    ];
+    cx.bind_keys(bindings);
 
     cx.on_action(|_: &NewTask, cx| emit(cx, ShellCommand::OpenNewTask(None)));
     cx.on_action(|_: &NewBtTask, cx| emit(cx, ShellCommand::OpenNewBtTask));

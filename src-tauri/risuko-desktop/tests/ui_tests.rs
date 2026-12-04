@@ -31,6 +31,7 @@ fn legal_gate_accept_dismisses_overlay(cx: &mut TestAppContext) {
     let (handle, _) = cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_global(ShellBus::new());
+        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
         })
@@ -55,6 +56,7 @@ fn sidebar_navigation_and_add_task_dialog(cx: &mut TestAppContext) {
     let (handle, _) = cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_global(ShellBus::new());
+        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
         })
@@ -99,6 +101,7 @@ fn preferences_rtl_language_switches_layout_direction(cx: &mut TestAppContext) {
     let (handle, _) = cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_global(ShellBus::new());
+        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
         })

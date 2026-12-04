@@ -380,7 +380,7 @@
 	"last-check-update-time": "Τελευταία φορά που έγινε έλεγχος για Ενημερώσεις",
 	"completion-script": "Σενάριο ολοκλήρωσης",
 	"completion-script-enabled": "Εκτέλεση σεναρίου όταν ολοκληρώνεται η λήψη",
-	"completion-script-tips": "Εκτελείται σε sandbox μέσω tauri-plugin-shell. Εκτελείται μία φορά στο τέλος κάθε εργασίας (επιτυχία ή σφάλμα).",
+	"completion-script-tips": "Εκτελείται σε sandbox μέσω risuko-core. Εκτελείται μία φορά στο τέλος κάθε εργασίας (επιτυχία ή σφάλμα).",
 	"completion-script-command": "Εντολή",
 	"completion-script-command-placeholder": "π.χ. /usr/local/bin/notify.sh ή C:\\Tools\\notify.exe",
 	"completion-script-args": "Ορίσματα",
