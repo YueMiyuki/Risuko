@@ -11,6 +11,21 @@ use super::segment;
 use crate::engine::http;
 use crate::engine::speed_limiter::{SpeedEma, SpeedLimiter, MIN_EMA_SAMPLE_SECS};
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct M3u8StagingResume {
+    pub source_gid: Option<String>,
+    pub blocked_dirs: Vec<String>,
+    pub can_adopt_source: bool,
+    pub resolved_dir: Option<Arc<parking_lot::Mutex<Option<ResolvedM3u8TempDir>>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedM3u8TempDir {
+    pub dir_name: String,
+    pub adopted_from_source: bool,
+    pub used_own_gid: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_m3u8_download(
     gid: &str,
@@ -25,6 +40,40 @@ pub async fn run_m3u8_download(
     cancel_token: CancellationToken,
     global_limiter: Arc<SpeedLimiter>,
     task_limiter: Arc<SpeedLimiter>,
+) -> Result<PathBuf, String> {
+    run_m3u8_download_with_resume(
+        gid,
+        uri,
+        dir,
+        out,
+        options,
+        total,
+        completed,
+        speed,
+        connections,
+        cancel_token,
+        global_limiter,
+        task_limiter,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_m3u8_download_with_resume(
+    gid: &str,
+    uri: &str,
+    dir: &str,
+    out: &str,
+    options: &Map<String, Value>,
+    total: Arc<AtomicU64>,
+    completed: Arc<AtomicU64>,
+    speed: Arc<AtomicU64>,
+    connections: Arc<AtomicU32>,
+    cancel_token: CancellationToken,
+    global_limiter: Arc<SpeedLimiter>,
+    task_limiter: Arc<SpeedLimiter>,
+    staging_resume: Option<M3u8StagingResume>,
 ) -> Result<PathBuf, String> {
     tracing::info!(
         "[m3u8] Starting download: uri={}, dir={dir}, out={out}",
@@ -100,17 +149,22 @@ pub async fn run_m3u8_download(
     } else {
         out.to_string()
     };
-    let temp_dir_name = temp_dir_name_for(
+    let (temp_dir, resolved) = resolve_m3u8_temp_dir(
+        dir_path,
         gid,
         &filename,
         &media_playlist_url,
         &segments,
         media_sequence,
-    );
-    let temp_dir = dir_path.join(&temp_dir_name);
-    let legacy_name =
-        legacy_temp_dir_name_for(&filename, &media_playlist_url, &segments, media_sequence);
-    adopt_legacy_temp_dir(dir_path, &legacy_name, &temp_dir_name).await;
+        staging_resume.as_ref(),
+    )
+    .await;
+    if let Some(slot) = staging_resume
+        .as_ref()
+        .and_then(|r| r.resolved_dir.as_ref())
+    {
+        *slot.lock() = Some(resolved);
+    }
 
     let speed_completed = completed.clone();
     let speed_val = speed.clone();
@@ -413,16 +467,92 @@ fn legacy_temp_dir_name_for(
     )
 }
 
-async fn adopt_legacy_temp_dir(dir: &Path, legacy_name: &str, new_name: &str) {
-    let legacy = dir.join(legacy_name);
+async fn adopt_temp_dir(dir: &Path, old_name: &str, new_name: &str) -> bool {
+    let old = dir.join(old_name);
     let new = dir.join(new_name);
-    if !legacy.is_dir() || new.exists() {
-        return;
+    if !old.is_dir() || new.exists() {
+        return false;
     }
-    match tokio::fs::rename(&legacy, &new).await {
-        Ok(()) => tracing::info!("[m3u8] Adopted legacy temp dir {legacy_name} as {new_name}"),
-        Err(e) => tracing::warn!("[m3u8] Failed to adopt legacy temp dir {legacy_name}: {e}"),
+    match tokio::fs::rename(&old, &new).await {
+        Ok(()) => {
+            tracing::info!("[m3u8] Adopted temp dir {old_name} as {new_name}");
+            true
+        }
+        Err(e) => {
+            tracing::warn!("[m3u8] Failed to adopt temp dir {old_name}: {e}");
+            false
+        }
     }
+}
+
+async fn adopt_legacy_temp_dir(dir: &Path, legacy_name: &str, new_name: &str) {
+    let _ = adopt_temp_dir(dir, legacy_name, new_name).await;
+}
+
+async fn resolve_m3u8_temp_dir(
+    dir_path: &Path,
+    gid: &str,
+    filename: &str,
+    media_playlist_url: &str,
+    segments: &[parser::Segment],
+    media_sequence: u64,
+    resume: Option<&M3u8StagingResume>,
+) -> (PathBuf, ResolvedM3u8TempDir) {
+    let new_name = temp_dir_name_for(gid, filename, media_playlist_url, segments, media_sequence);
+    let legacy_name =
+        legacy_temp_dir_name_for(filename, media_playlist_url, segments, media_sequence);
+    let source_name = resume
+        .and_then(|r| r.source_gid.as_deref())
+        .map(|old| temp_dir_name_for(old, filename, media_playlist_url, segments, media_sequence))
+        .filter(|src| src != &new_name);
+    let new_is_blocked =
+        resume.is_some_and(|r| r.blocked_dirs.iter().any(|blocked| blocked == &new_name));
+
+    let new_path = dir_path.join(&new_name);
+    if new_is_blocked && new_path.exists() {
+        if let Some(src_name) = source_name {
+            return (
+                dir_path.join(&src_name),
+                ResolvedM3u8TempDir {
+                    dir_name: src_name,
+                    adopted_from_source: false,
+                    used_own_gid: false,
+                },
+            );
+        }
+    }
+
+    let mut adopted_from_source = false;
+    if !new_path.exists() {
+        if let Some(src_name) = source_name.as_deref() {
+            if resume.is_none_or(|r| r.can_adopt_source) {
+                if adopt_temp_dir(dir_path, src_name, &new_name).await {
+                    adopted_from_source = true;
+                } else if dir_path.join(src_name).is_dir() && !new_path.exists() {
+                    return (
+                        dir_path.join(src_name),
+                        ResolvedM3u8TempDir {
+                            dir_name: src_name.to_string(),
+                            adopted_from_source: false,
+                            used_own_gid: false,
+                        },
+                    );
+                }
+            }
+        }
+        if !new_path.exists() {
+            adopt_legacy_temp_dir(dir_path, &legacy_name, &new_name).await;
+        }
+    }
+
+    (
+        new_path,
+        ResolvedM3u8TempDir {
+            dir_name: new_name,
+            adopted_from_source,
+            used_own_gid: true,
+        },
+    )
 }
 
 fn is_hash16(s: &str) -> bool {
@@ -450,11 +580,21 @@ pub(crate) fn temp_dir_prefix(gid: &str, uri: &str, out: &str) -> String {
     temp_dir_prefix_for_filename(gid, &filename)
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) fn legacy_temp_dir_prefix(uri: &str, out: &str) -> String {
+    let filename = resolved_filename(uri, out);
+    format!(
+        ".m3u8_{}_",
+        crate::engine::util::safe_filename(&filename, "download")
+    )
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TempDirMigrationOutcome {
     pub migrated: usize,
     pub failed: usize,
     pub read_failed: bool,
+    pub migrated_dirs: Vec<String>,
+    pub blocked_dirs: Vec<String>,
 }
 
 impl TempDirMigrationOutcome {
@@ -515,7 +655,8 @@ pub fn migrate_temp_dirs(
                 continue;
             }
         }
-        let target = Path::new(dir).join(format!("{new_prefix}{hash}"));
+        let target_name = format!("{new_prefix}{hash}");
+        let target = Path::new(dir).join(&target_name);
         match std::fs::symlink_metadata(&target) {
             Ok(_) => {
                 tracing::warn!(
@@ -524,6 +665,7 @@ pub fn migrate_temp_dirs(
                     target.display()
                 );
                 outcome.failed += 1;
+                outcome.blocked_dirs.push(target_name);
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -537,7 +679,10 @@ pub fn migrate_temp_dirs(
             }
         }
         match std::fs::rename(entry.path(), &target) {
-            Ok(()) => outcome.migrated += 1,
+            Ok(()) => {
+                outcome.migrated += 1;
+                outcome.migrated_dirs.push(target_name);
+            }
             Err(e) => {
                 tracing::warn!(
                     "[m3u8] Failed to migrate temp dir {} -> {}: {e}",
@@ -548,25 +693,54 @@ pub fn migrate_temp_dirs(
             }
         }
     }
+    outcome.migrated_dirs.sort();
+    outcome.blocked_dirs.sort();
     outcome
 }
 
-pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
+pub(crate) fn remove_temp_dirs_for(
+    dir: &str,
+    uri: &str,
+    out: &str,
+    gid_prefixes: &[String],
+    exact_owner: Option<(&str, &[String])>,
+    include_legacy: bool,
+) {
     let filename = resolved_filename(uri, out);
-    let legacy_prefix = format!(
-        ".m3u8_{}_",
-        crate::engine::util::safe_filename(&filename, "download")
-    );
-    let own_prefix = temp_dir_prefix_for_filename(gid, &filename);
+    let legacy_prefix = include_legacy.then(|| {
+        format!(
+            ".m3u8_{}_",
+            crate::engine::util::safe_filename(&filename, "download")
+        )
+    });
+    let prefixes: Vec<String> = gid_prefixes
+        .iter()
+        .map(|gid| temp_dir_prefix_for_filename(gid, &filename))
+        .collect();
+    let exact = exact_owner.map(|(gid, dirs)| {
+        (
+            temp_dir_prefix_for_filename(gid, &filename),
+            dirs.iter()
+                .map(String::as_str)
+                .collect::<std::collections::HashSet<&str>>(),
+        )
+    });
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let own = name.strip_prefix(&own_prefix).is_some_and(is_hash16);
-        let legacy = name.strip_prefix(&legacy_prefix).is_some_and(is_hash16);
-        if !(own || legacy) {
+        let by_prefix = prefixes
+            .iter()
+            .any(|prefix| name.strip_prefix(prefix).is_some_and(is_hash16));
+        let by_exact = exact.as_ref().is_some_and(|(prefix, dirs)| {
+            dirs.contains(name) && name.strip_prefix(prefix).is_some_and(is_hash16)
+        });
+        let by_legacy = legacy_prefix
+            .as_deref()
+            .is_some_and(|prefix| name.strip_prefix(prefix).is_some_and(is_hash16));
+        if !(by_prefix || by_exact || by_legacy) {
             continue;
         }
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -575,6 +749,10 @@ pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
             }
         }
     }
+}
+
+pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
+    remove_temp_dirs_for(dir, uri, out, &[gid.to_string()], None, true);
 }
 
 fn final_path_candidate(dir: &Path, filename: &str, n: u32) -> PathBuf {
@@ -1008,12 +1186,15 @@ mod tests {
             url,
             "video.ts",
         );
+        let expected_new_name = temp_dir_name_for("0123456789abcdef", "video.ts", url, &one, 0);
         assert_eq!(
             outcome,
             TempDirMigrationOutcome {
                 migrated: 1,
                 failed: 0,
                 read_failed: false,
+                migrated_dirs: vec![expected_new_name],
+                blocked_dirs: Vec::new(),
             }
         );
         assert!(outcome.is_complete());
@@ -1027,18 +1208,13 @@ mod tests {
         assert!(sibling.exists());
         assert!(different_file.exists());
 
-        // Also handles long filenames whose truncation width changes with GID length.
+        // Also handles long filenames whose truncation width changes with GID length
         let long_name = format!("{}.ts", "a".repeat(240));
         let long_old = root
             .path()
             .join(temp_dir_name_for("dup", &long_name, url, &one, 0));
-        let long_new = root.path().join(temp_dir_name_for(
-            "0123456789abcdef",
-            &long_name,
-            url,
-            &one,
-            0,
-        ));
+        let long_new_name = temp_dir_name_for("0123456789abcdef", &long_name, url, &one, 0);
+        let long_new = root.path().join(&long_new_name);
         std::fs::create_dir_all(&long_old).unwrap();
         std::fs::write(long_old.join("seg1.ts"), b"long-seg").unwrap();
 
@@ -1055,6 +1231,8 @@ mod tests {
                 migrated: 1,
                 failed: 0,
                 read_failed: false,
+                migrated_dirs: vec![long_new_name],
+                blocked_dirs: Vec::new(),
             }
         );
 
@@ -1092,6 +1270,8 @@ mod tests {
         std::fs::write(old_first.join("seg0.ts"), b"first").unwrap();
         std::fs::write(old_second.join("seg1.ts"), b"second").unwrap();
 
+        let new_first_name = temp_dir_name_for(new_gid, "video.ts", url, &one, 0);
+        let new_second_name = temp_dir_name_for(new_gid, "video.ts", url, &two, 0);
         let partial = migrate_temp_dirs(
             "old",
             new_gid,
@@ -1105,6 +1285,8 @@ mod tests {
                 migrated: 1,
                 failed: 1,
                 read_failed: false,
+                migrated_dirs: vec![new_first_name],
+                blocked_dirs: vec![new_second_name.clone()],
             }
         );
         assert!(!partial.is_complete());
@@ -1126,6 +1308,8 @@ mod tests {
                 migrated: 1,
                 failed: 0,
                 read_failed: false,
+                migrated_dirs: vec![new_second_name],
+                blocked_dirs: Vec::new(),
             }
         );
         assert!(finished.is_complete());
@@ -1167,6 +1351,8 @@ mod tests {
                 migrated: 0,
                 failed: 0,
                 read_failed: true,
+                migrated_dirs: Vec::new(),
+                blocked_dirs: Vec::new(),
             }
         );
         assert!(!read_err.is_complete());
@@ -1213,6 +1399,8 @@ mod tests {
                 migrated: 0,
                 failed: 1,
                 read_failed: false,
+                migrated_dirs: Vec::new(),
+                blocked_dirs: Vec::new(),
             }
         );
         assert!(!failed.is_complete());
@@ -1232,6 +1420,14 @@ mod tests {
                 migrated: 1,
                 failed: 0,
                 read_failed: false,
+                migrated_dirs: vec![temp_dir_name_for(
+                    "0123456789abcdef",
+                    "video.ts",
+                    url,
+                    &one,
+                    0
+                )],
+                blocked_dirs: Vec::new(),
             }
         );
         assert!(recovered.is_complete());
@@ -1291,5 +1487,98 @@ mod tests {
             dir.join("video.1.ts")
         );
         assert_eq!(final_path_candidate(dir, "video", 2), dir.join("video.2"));
+    }
+
+    #[tokio::test]
+    async fn resolve_m3u8_temp_dir_adopts_exact_playlist_hash_without_touching_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let url1 = "https://e.com/ep1.m3u8";
+        let url2 = "https://e.com/ep2.m3u8";
+        let seg1 = [seg("https://e.com/ep1/0.ts")];
+        let seg2 = [seg("https://e.com/ep2/0.ts")];
+
+        let owner_dir_name = temp_dir_name_for("dup", "shared.ts", url1, &seg1, 0);
+        let dup_old_name = temp_dir_name_for("dup", "shared.ts", url2, &seg2, 0);
+        let dup_new_name = temp_dir_name_for("fresh01", "shared.ts", url2, &seg2, 0);
+        std::fs::create_dir_all(root.path().join(&owner_dir_name)).unwrap();
+        std::fs::write(root.path().join(&owner_dir_name).join("seg0"), b"owner").unwrap();
+        std::fs::create_dir_all(root.path().join(&dup_old_name)).unwrap();
+        std::fs::write(root.path().join(&dup_old_name).join("seg0"), b"dup").unwrap();
+
+        let resume = M3u8StagingResume {
+            source_gid: Some("dup".to_string()),
+            blocked_dirs: Vec::new(),
+            can_adopt_source: true,
+            resolved_dir: None,
+        };
+        let (path, resolved) = resolve_m3u8_temp_dir(
+            root.path(),
+            "fresh01",
+            "shared.ts",
+            url2,
+            &seg2,
+            0,
+            Some(&resume),
+        )
+        .await;
+
+        assert_eq!(path, root.path().join(&dup_new_name));
+        assert_eq!(
+            resolved,
+            ResolvedM3u8TempDir {
+                dir_name: dup_new_name.clone(),
+                adopted_from_source: true,
+                used_own_gid: true,
+            }
+        );
+        assert!(!root.path().join(&dup_old_name).exists());
+        assert_eq!(std::fs::read(path.join("seg0")).unwrap(), b"dup");
+        assert_eq!(
+            std::fs::read(root.path().join(&owner_dir_name).join("seg0")).unwrap(),
+            b"owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_m3u8_temp_dir_avoids_blocked_target_and_uses_source_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let two = [seg("https://e.com/2.ts")];
+
+        let moved_one = temp_dir_name_for("fresh01", "a.ts", url, &one, 0);
+        let old_two = temp_dir_name_for("dup", "a.ts", url, &two, 0);
+        let blocked_two = temp_dir_name_for("fresh01", "a.ts", url, &two, 0);
+        std::fs::create_dir_all(root.path().join(&moved_one)).unwrap();
+        std::fs::write(root.path().join(&moved_one).join("seg0"), b"moved-one").unwrap();
+        std::fs::create_dir_all(root.path().join(&old_two)).unwrap();
+        std::fs::write(root.path().join(&old_two).join("seg1"), b"still-old").unwrap();
+        std::fs::create_dir_all(root.path().join(&blocked_two)).unwrap();
+        std::fs::write(root.path().join(&blocked_two).join("keep"), b"foreign").unwrap();
+
+        let resume = M3u8StagingResume {
+            source_gid: Some("dup".to_string()),
+            blocked_dirs: vec![blocked_two.clone()],
+            can_adopt_source: true,
+            resolved_dir: None,
+        };
+
+        let (path_one, resolved_one) =
+            resolve_m3u8_temp_dir(root.path(), "fresh01", "a.ts", url, &one, 0, Some(&resume))
+                .await;
+        assert_eq!(path_one, root.path().join(&moved_one));
+        assert!(resolved_one.used_own_gid);
+        assert_eq!(std::fs::read(path_one.join("seg0")).unwrap(), b"moved-one");
+
+        let (path_two, resolved_two) =
+            resolve_m3u8_temp_dir(root.path(), "fresh01", "a.ts", url, &two, 0, Some(&resume))
+                .await;
+        assert_eq!(path_two, root.path().join(&old_two));
+        assert!(!resolved_two.used_own_gid);
+        assert_eq!(std::fs::read(path_two.join("seg1")).unwrap(), b"still-old");
+        assert_eq!(
+            std::fs::read(root.path().join(&blocked_two).join("keep")).unwrap(),
+            b"foreign"
+        );
     }
 }
