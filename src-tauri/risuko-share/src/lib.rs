@@ -581,13 +581,19 @@ impl ShareManager {
         let events = self.events.clone();
         let receives = self.receives.clone();
 
-        self.receives.lock().unwrap().insert(
-            id.clone(),
-            ReceiveHandle {
-                cancel: cancel.clone(),
-                done: done_rx,
-            },
-        );
+        {
+            let mut guard = self.receives.lock().unwrap();
+            if guard.contains_key(&id) {
+                anyhow::bail!("transfer id already active");
+            }
+            guard.insert(
+                id.clone(),
+                ReceiveHandle {
+                    cancel: cancel.clone(),
+                    done: done_rx,
+                },
+            );
+        }
 
         let cancel_for_task = cancel.clone();
         let cancel_for_check = cancel;
@@ -1441,18 +1447,20 @@ fn reclaim_abandoned_staging_record(record_path: &Path) {
         let _ = std::fs::remove_file(record_path);
         return;
     }
+    let discard_if_online = |file: std::fs::File| {
+        if is_destination_volume_online(&staged_path, recorded_vol.as_ref()) {
+            drop(file);
+            let _ = std::fs::remove_file(record_path);
+        }
+    };
     match std::fs::symlink_metadata(&staged_path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if is_destination_volume_online(&staged_path, recorded_vol.as_ref()) {
-                drop(file);
-                let _ = std::fs::remove_file(record_path);
-            }
+            discard_if_online(file);
             return;
         }
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
         Ok(_) => {
-            drop(file);
-            let _ = std::fs::remove_file(record_path);
+            discard_if_online(file);
             return;
         }
         Err(_) => return,
@@ -1464,19 +1472,16 @@ fn reclaim_abandoned_staging_record(record_path: &Path) {
                 return;
             };
             if owner != token {
-                drop(file);
-                let _ = std::fs::remove_file(record_path);
+                discard_if_online(file);
                 return;
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            drop(file);
-            let _ = std::fs::remove_file(record_path);
+            discard_if_online(file);
             return;
         }
         Ok(_) => {
-            drop(file);
-            let _ = std::fs::remove_file(record_path);
+            discard_if_online(file);
             return;
         }
         Err(_) => return,
@@ -1614,8 +1619,40 @@ fn path_bytes_has_prefix(path: &[u8], mount_point: &[u8]) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MountInfoEntry {
     mount_id: u64,
+    parent_id: u64,
     mount_root: Vec<u8>,
     mount_point: Vec<u8>,
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn parse_mountinfo_entries(content: &[u8]) -> Vec<MountInfoEntry> {
+    let mut entries = Vec::new();
+    for line in content.split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b' ');
+        let (Some(id_bytes), Some(parent_bytes)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Some(Ok(mount_id)), Some(Ok(parent_id))) = (
+            std::str::from_utf8(id_bytes).ok().map(str::parse::<u64>),
+            std::str::from_utf8(parent_bytes)
+                .ok()
+                .map(str::parse::<u64>),
+        ) else {
+            continue;
+        };
+        let (Some(_), Some(raw_mount_root), Some(raw_mount_point)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        entries.push(MountInfoEntry {
+            mount_id,
+            parent_id,
+            mount_root: unescape_mountinfo_bytes(raw_mount_root),
+            mount_point: unescape_mountinfo_bytes(raw_mount_point),
+        });
+    }
+    entries
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
@@ -1623,61 +1660,44 @@ fn mount_info_from_mountinfo_bytes(
     content: &[u8],
     canonical_path: &[u8],
 ) -> Option<MountInfoEntry> {
-    let mut best: Option<MountInfoEntry> = None;
-    for line in content.split(|&b| b == b'\n') {
-        let mut fields = line.split(|&b| b == b' ');
-        let Some(id_bytes) = fields.next() else {
-            continue;
-        };
-        let Some(Ok(mount_id)) = std::str::from_utf8(id_bytes).ok().map(str::parse::<u64>) else {
-            continue;
-        };
-        let (Some(_), Some(_), Some(raw_mount_root), Some(raw_mount_point)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        let mount_point = unescape_mountinfo_bytes(raw_mount_point);
-        if path_bytes_has_prefix(canonical_path, &mount_point)
-            && best
-                .as_ref()
-                .is_none_or(|b| mount_point.len() >= b.mount_point.len())
-        {
-            best = Some(MountInfoEntry {
-                mount_id,
-                mount_root: unescape_mountinfo_bytes(raw_mount_root),
-                mount_point,
-            });
+    let entries = parse_mountinfo_entries(content);
+    let ids: HashSet<u64> = entries.iter().map(|e| e.mount_id).collect();
+    let mut current = entries
+        .iter()
+        .rev()
+        .find(|e| {
+            (e.parent_id == e.mount_id || !ids.contains(&e.parent_id))
+                && path_bytes_has_prefix(canonical_path, &e.mount_point)
+        })?
+        .clone();
+    let mut visited = HashSet::from([current.mount_id]);
+    loop {
+        let mut next: Option<&MountInfoEntry> = None;
+        for candidate in &entries {
+            if candidate.parent_id != current.mount_id
+                || visited.contains(&candidate.mount_id)
+                || candidate.mount_point.len() < current.mount_point.len()
+                || !path_bytes_has_prefix(canonical_path, &candidate.mount_point)
+            {
+                continue;
+            }
+            if next.is_none_or(|best| candidate.mount_point.len() <= best.mount_point.len()) {
+                next = Some(candidate);
+            }
         }
+        let Some(child) = next else {
+            return Some(current);
+        };
+        visited.insert(child.mount_id);
+        current = child.clone();
     }
-    best
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
 fn mount_info_by_id(content: &[u8], wanted_id: u64) -> Option<MountInfoEntry> {
-    for line in content.split(|&b| b == b'\n') {
-        let mut fields = line.split(|&b| b == b' ');
-        let Some(id_bytes) = fields.next() else {
-            continue;
-        };
-        let Some(Ok(mount_id)) = std::str::from_utf8(id_bytes).ok().map(str::parse::<u64>) else {
-            continue;
-        };
-        if mount_id != wanted_id {
-            continue;
-        }
-        let (Some(_), Some(_), Some(raw_mount_root), Some(raw_mount_point)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        return Some(MountInfoEntry {
-            mount_id,
-            mount_root: unescape_mountinfo_bytes(raw_mount_root),
-            mount_point: unescape_mountinfo_bytes(raw_mount_point),
-        });
-    }
-    None
+    parse_mountinfo_entries(content)
+        .into_iter()
+        .find(|entry| entry.mount_id == wanted_id)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -4283,6 +4303,24 @@ mod tests {
         let raw_entry = mount_info_from_mountinfo_bytes(&mountinfo, &non_utf8_target).unwrap();
         assert_eq!(raw_entry.mount_id, 108);
         assert_eq!(raw_entry.mount_root, b"/var/raw");
+
+        let overmounted = b"\
+25 1 259:2 / / rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
+50 25 259:2 /var/hidden /mnt/a/b rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
+60 25 259:2 /var/over /mnt/a rw,relatime - ext4 /dev/nvme0n1p2 rw\n";
+        let visible = mount_info_from_mountinfo_bytes(overmounted, b"/mnt/a/b/file.bin").unwrap();
+        assert_eq!(visible.mount_id, 60);
+        assert_eq!(visible.mount_root, b"/var/over");
+        assert_eq!(visible.mount_point, b"/mnt/a");
+
+        let stacked_overmount = b"\
+1 1 259:2 / / rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
+40 1 259:2 /var/a /mnt/a rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
+50 40 259:2 /var/b /mnt/a/b rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
+60 40 259:2 /var/top /mnt/a rw,relatime - ext4 /dev/nvme0n1p2 rw\n";
+        let top = mount_info_from_mountinfo_bytes(stacked_overmount, b"/mnt/a/b/file.bin").unwrap();
+        assert_eq!(top.mount_id, 60);
+        assert_eq!(top.mount_root, b"/var/top");
     }
 
     #[tokio::test]
@@ -4396,6 +4434,24 @@ mod tests {
         if current_vol.as_ref() != Some(&offline_vol) {
             reclaim_abandoned_staging_record(&record_path);
             assert!(record_path.exists());
+
+            std::fs::create_dir_all(&staged).unwrap();
+            std::fs::write(staged.join("replacement-file"), b"keep").unwrap();
+            reclaim_abandoned_staging_record(&record_path);
+            assert!(record_path.exists());
+            assert_eq!(
+                std::fs::read(staged.join("replacement-file")).unwrap(),
+                b"keep"
+            );
+
+            std::fs::write(staged.join(STAGING_OWNER_FILE), b"other-token").unwrap();
+            reclaim_abandoned_staging_record(&record_path);
+            assert!(record_path.exists());
+            assert_eq!(
+                std::fs::read(staged.join("replacement-file")).unwrap(),
+                b"keep"
+            );
+            std::fs::remove_dir_all(&staged).unwrap();
         }
 
         let unverified_record = data.join(format!(
@@ -4417,5 +4473,37 @@ mod tests {
         reclaim_abandoned_staging_record(&record_path);
         assert!(!staged.exists());
         assert!(!record_path.exists());
+    }
+
+    #[tokio::test]
+    async fn start_receive_rejects_duplicate_active_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let dest = dir.path().join("dest");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = ShareManager::new(data, tx);
+        let cancel = Arc::new(CancelSignal::new());
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        mgr.receives.lock().unwrap().insert(
+            "dup-id".to_string(),
+            ReceiveHandle {
+                cancel,
+                done: done_rx,
+            },
+        );
+
+        let err = mgr
+            .start_receive(
+                "dup-id".to_string(),
+                "invalid-ticket".to_string(),
+                dest,
+                Vec::new(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("already active"));
+        drop(done_tx);
     }
 }

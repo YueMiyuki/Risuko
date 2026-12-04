@@ -918,8 +918,11 @@ async fn resolve_m3u8_temp_dir(
     let case_insensitive = dir_case_insensitivity(dir_path) != Some(false);
     let new_name_lower = case_insensitive.then(|| new_name.to_lowercase());
     let new_path = dir_path.join(&new_name);
-    let new_owned_by_marker = source_gid
-        .is_some_and(|old| has_migration_marker(&new_path, &migration_marker_value(old, gid)));
+    let new_owned_by_marker = source_gid.is_some_and(|old| {
+        std::fs::symlink_metadata(&new_path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+            && has_migration_marker(&new_path, &migration_marker_value(old, gid))
+    });
     let new_is_blocked = !new_owned_by_marker
         && resume.is_some_and(|r| {
             r.blocked_dirs.iter().any(|blocked| {
@@ -2476,5 +2479,36 @@ mod tests {
         assert_eq!(resumed_path, new_path);
         assert!(resumed_meta.used_own_gid);
         assert_eq!(std::fs::read(resumed_path.join("seg0")).unwrap(), b"saved");
+
+        #[cfg(unix)]
+        {
+            let external = root.path().join("external-marked");
+            std::fs::create_dir_all(&external).unwrap();
+            write_migration_marker(&external, &migration_marker_value("dup", "fresh01")).unwrap();
+            let symlink_blocker = temp_dir_name_for("fresh01", "b.ts", url, &one, 0);
+            let src_b = temp_dir_name_for("dup", "b.ts", url, &one, 0);
+            std::fs::create_dir_all(root.path().join(&src_b)).unwrap();
+            std::os::unix::fs::symlink(&external, root.path().join(&symlink_blocker)).unwrap();
+            let symlink_resume = M3u8StagingResume {
+                source_gid: Some("dup".to_string()),
+                blocked_dirs: vec![symlink_blocker],
+                can_adopt_source: true,
+                leases: Some(Arc::new(M3u8StagingLeases::default())),
+                resolved_dir: None,
+            };
+            let (chosen, meta, _guard3) = resolve_m3u8_temp_dir(
+                root.path(),
+                "fresh01",
+                "b.ts",
+                url,
+                &one,
+                0,
+                Some(&symlink_resume),
+            )
+            .await
+            .unwrap();
+            assert_eq!(chosen, root.path().join(&src_b));
+            assert!(!meta.used_own_gid);
+        }
     }
 }
