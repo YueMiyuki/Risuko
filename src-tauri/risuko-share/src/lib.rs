@@ -678,6 +678,21 @@ async fn run_receive(
     let total: u64 = files.iter().map(|f| f.size).sum();
     let limit = announced_limit(files);
 
+    let announced_targets: Vec<PathBuf> = if files.is_empty() {
+        vec![dest_dir.join("risuko-received")]
+    } else {
+        files
+            .iter()
+            .map(|f| dest_dir.join(sanitize_rel_path(&f.name)))
+            .collect()
+    };
+    let (preflight_stage, _) =
+        StagingPool::create_for_targets(dest_dir, id, &announced_targets, Some(data_dir)).await?;
+    preflight_stage.cleanup().await;
+    if cancel.is_cancelled() {
+        anyhow::bail!("cancelled");
+    }
+
     let store: Store = tokio::select! {
         biased;
         _ = cancel.cancelled() => anyhow::bail!("cancelled"),
@@ -999,41 +1014,118 @@ fn decode_path_bytes(bytes: &[u8]) -> Option<PathBuf> {
     }
 }
 
-fn encode_volume_key(volume: Option<&VolumeKey>) -> Vec<u8> {
-    let Some(volume) = volume else {
-        return Vec::new();
-    };
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecoveryVolumeId {
+    #[cfg(unix)]
+    Fsid(u64, Vec<u8>),
+    #[cfg(unix)]
+    Dev(u64),
+    #[cfg(windows)]
+    WindowsGuid(String),
+    #[cfg(all(not(unix), not(windows)))]
+    Unknown,
+}
+
+fn recovery_volume_id(dir: &Path) -> Option<RecoveryVolumeId> {
+    #[cfg(unix)]
     {
-        let (dev, mnt) = volume.0;
-        let mut out = Vec::with_capacity(18);
-        out.push(1);
-        out.extend_from_slice(&dev.to_le_bytes());
-        match mnt {
-            Some(id) => {
-                out.push(1);
-                out.extend_from_slice(&id.to_le_bytes());
-            }
-            None => {
-                out.push(0);
-                out.extend_from_slice(&0u64.to_le_bytes());
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        if let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) {
+            // SAFETY: libc::statfs is a plain C struct valid when zero-initialized
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: c_dir is NUL-terminated and st points to writable statfs storage
+            if unsafe { libc::statfs(c_dir.as_ptr(), &mut st) } == 0 {
+                // SAFETY: st.f_fsid is initialized POD storage from statfs
+                let fsid = unsafe {
+                    std::slice::from_raw_parts(
+                        std::ptr::from_ref(&st.f_fsid).cast::<u8>(),
+                        std::mem::size_of_val(&st.f_fsid),
+                    )
+                };
+                if fsid.iter().any(|&b| b != 0) {
+                    #[allow(clippy::unnecessary_cast)]
+                    let fs_type = (st.f_type as u64) & 0xFFFF_FFFF;
+                    return Some(RecoveryVolumeId::Fsid(fs_type, fsid.to_vec()));
+                }
             }
         }
-        out
-    }
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    {
-        let mut out = Vec::with_capacity(9);
-        out.push(2);
-        out.extend_from_slice(&volume.0.to_le_bytes());
-        out
+        std::fs::metadata(dir)
+            .ok()
+            .map(|meta| RecoveryVolumeId::Dev(meta.dev()))
     }
     #[cfg(windows)]
     {
-        let mut out = Vec::with_capacity(1 + volume.0.len());
-        out.push(3);
-        out.extend_from_slice(volume.0.as_bytes());
-        out
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
+
+        let mount = windows_volume_mount_point(dir)?;
+        let mount_w: Vec<u16> = mount.encode_utf16().chain(Some(0)).collect();
+        let mut guid = vec![0u16; 64];
+        loop {
+            // SAFETY: mount_w is NUL-terminated and guid has capacity guid.len() u16 elements
+            let ok = unsafe {
+                GetVolumeNameForVolumeMountPointW(
+                    mount_w.as_ptr(),
+                    guid.as_mut_ptr(),
+                    guid.len() as u32,
+                )
+            };
+            if ok != 0 {
+                let len = guid.iter().position(|&c| c == 0).unwrap_or(guid.len());
+                if len == 0 {
+                    return None;
+                }
+                return Some(RecoveryVolumeId::WindowsGuid(
+                    String::from_utf16_lossy(&guid[..len]).to_ascii_lowercase(),
+                ));
+            }
+            if !matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(122 | 206 | 234)
+            ) || guid.len() >= 1024
+            {
+                return None;
+            }
+            guid.resize(guid.len() * 2, 0);
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = dir;
+        Some(RecoveryVolumeId::Unknown)
+    }
+}
+
+fn encode_recovery_volume_id(volume: Option<&RecoveryVolumeId>) -> Vec<u8> {
+    let Some(volume) = volume else {
+        return Vec::new();
+    };
+    #[cfg(unix)]
+    match volume {
+        RecoveryVolumeId::Fsid(fs_type, fsid) => {
+            let mut out = Vec::with_capacity(9 + fsid.len());
+            out.push(10);
+            out.extend_from_slice(&fs_type.to_le_bytes());
+            out.extend_from_slice(fsid);
+            out
+        }
+        RecoveryVolumeId::Dev(dev) => {
+            let mut out = Vec::with_capacity(9);
+            out.push(11);
+            out.extend_from_slice(&dev.to_le_bytes());
+            out
+        }
+    }
+    #[cfg(windows)]
+    match volume {
+        RecoveryVolumeId::WindowsGuid(guid) => {
+            let mut out = Vec::with_capacity(1 + guid.len());
+            out.push(12);
+            out.extend_from_slice(guid.as_bytes());
+            out
+        }
     }
     #[cfg(all(not(unix), not(windows)))]
     {
@@ -1042,50 +1134,43 @@ fn encode_volume_key(volume: Option<&VolumeKey>) -> Vec<u8> {
     }
 }
 
-fn decode_volume_key(bytes: &[u8]) -> Option<VolumeKey> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+fn decode_recovery_volume_id(bytes: &[u8]) -> Option<RecoveryVolumeId> {
+    #[cfg(unix)]
     {
-        if bytes.len() != 18 || bytes[0] != 1 {
-            return None;
+        match bytes.first().copied()? {
+            10 if bytes.len() > 9 => {
+                let fs_type = u64::from_le_bytes(bytes[1..9].try_into().ok()?);
+                Some(RecoveryVolumeId::Fsid(fs_type, bytes[9..].to_vec()))
+            }
+            11 if bytes.len() == 9 => {
+                let dev = u64::from_le_bytes(bytes[1..9].try_into().ok()?);
+                Some(RecoveryVolumeId::Dev(dev))
+            }
+            _ => None,
         }
-        let dev = u64::from_le_bytes(bytes[1..9].try_into().ok()?);
-        let mnt = match bytes[9] {
-            0 => None,
-            1 => Some(u64::from_le_bytes(bytes[10..18].try_into().ok()?)),
-            _ => return None,
-        };
-        Some(VolumeKey((dev, mnt)))
-    }
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    {
-        if bytes.len() != 9 || bytes[0] != 2 {
-            return None;
-        }
-        let dev = u64::from_le_bytes(bytes[1..9].try_into().ok()?);
-        Some(VolumeKey(dev))
     }
     #[cfg(windows)]
     {
-        if bytes.first() != Some(&3) {
+        if bytes.first() != Some(&12) || bytes.len() <= 1 {
             return None;
         }
         let text = std::str::from_utf8(&bytes[1..]).ok()?;
-        Some(VolumeKey(text.to_string()))
+        Some(RecoveryVolumeId::WindowsGuid(text.to_string()))
     }
     #[cfg(all(not(unix), not(windows)))]
     {
-        (bytes == [0]).then_some(VolumeKey(()))
+        (bytes == [0]).then_some(RecoveryVolumeId::Unknown)
     }
 }
 
 fn encode_staging_record(
     token: &str,
     staged_path: &Path,
-    volume: Option<&VolumeKey>,
+    volume: Option<&RecoveryVolumeId>,
 ) -> io::Result<Vec<u8>> {
     let token_bytes = token.as_bytes();
     let path_bytes = encode_path_bytes(staged_path);
-    let vol_bytes = encode_volume_key(volume);
+    let vol_bytes = encode_recovery_volume_id(volume);
     let token_len = u32::try_from(token_bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "staging token too long"))?;
     let path_len = u32::try_from(path_bytes.len())
@@ -1105,7 +1190,7 @@ fn encode_staging_record(
     Ok(out)
 }
 
-fn decode_staging_record(bytes: &[u8]) -> Option<(String, PathBuf, Option<VolumeKey>)> {
+fn decode_staging_record(bytes: &[u8]) -> Option<(String, PathBuf, Option<RecoveryVolumeId>)> {
     let (is_v2, rest) = if let Some(rest) = bytes.strip_prefix(STAGING_RECORD_MAGIC_V2) {
         (true, rest)
     } else {
@@ -1147,21 +1232,24 @@ fn decode_staging_record(bytes: &[u8]) -> Option<(String, PathBuf, Option<Volume
     let volume = if vol_len == 0 {
         None
     } else {
-        Some(decode_volume_key(vol_bytes)?)
+        decode_recovery_volume_id(vol_bytes)
     };
     Some((token.to_string(), staged_path, volume))
 }
 
-fn is_destination_volume_online(staged_path: &Path, recorded_vol: Option<&VolumeKey>) -> bool {
+fn is_destination_volume_online(
+    staged_path: &Path,
+    recorded_vol: Option<&RecoveryVolumeId>,
+) -> bool {
+    let Some(expected) = recorded_vol else {
+        return false;
+    };
     let Some(parent) = staged_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return false;
     };
-    match recorded_vol {
-        Some(expected) => deepest_existing_dir(parent)
-            .and_then(|dir| volume_key(&dir))
-            .is_some_and(|current| &current == expected),
-        None => parent.is_dir(),
-    }
+    deepest_existing_dir(parent)
+        .and_then(|dir| recovery_volume_id(&dir))
+        .is_some_and(|current| &current == expected)
 }
 
 fn staging_record_files(data_dir: &Path) -> Vec<PathBuf> {
@@ -1349,15 +1437,14 @@ struct VolumeKey(
 );
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
-fn unescape_mountinfo_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+fn unescape_mountinfo_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let d0 = bytes[i + 1];
-            let d1 = bytes[i + 2];
-            let d2 = bytes[i + 3];
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 3 < raw.len() {
+            let d0 = raw[i + 1];
+            let d1 = raw[i + 2];
+            let d2 = raw[i + 3];
             if (b'0'..=b'7').contains(&d0)
                 && (b'0'..=b'7').contains(&d1)
                 && (b'0'..=b'7').contains(&d2)
@@ -1368,18 +1455,34 @@ fn unescape_mountinfo_path(raw: &str) -> String {
                 continue;
             }
         }
-        out.push(bytes[i]);
+        out.push(raw[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
-fn mount_id_from_mountinfo(content: &str, canonical_path: &Path) -> Option<u64> {
+fn path_bytes_has_prefix(path: &[u8], mount_point: &[u8]) -> bool {
+    if mount_point.is_empty() {
+        return false;
+    }
+    if mount_point == b"/" {
+        return path.starts_with(b"/");
+    }
+    path == mount_point
+        || (path.starts_with(mount_point)
+            && (mount_point.ends_with(b"/") || path.get(mount_point.len()) == Some(&b'/')))
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn mount_id_from_mountinfo_bytes(content: &[u8], canonical_path: &[u8]) -> Option<u64> {
     let mut best: Option<(usize, u64)> = None;
-    for line in content.lines() {
-        let mut fields = line.split(' ');
-        let Some(Ok(mount_id)) = fields.next().map(str::parse::<u64>) else {
+    for line in content.split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b' ');
+        let Some(id_bytes) = fields.next() else {
+            continue;
+        };
+        let Some(Ok(mount_id)) = std::str::from_utf8(id_bytes).ok().map(str::parse::<u64>) else {
             continue;
         };
         let (Some(_), Some(_), Some(_), Some(raw_mount_point)) =
@@ -1387,9 +1490,9 @@ fn mount_id_from_mountinfo(content: &str, canonical_path: &Path) -> Option<u64> 
         else {
             continue;
         };
-        let mount_point = PathBuf::from(unescape_mountinfo_path(raw_mount_point));
-        if canonical_path == mount_point || canonical_path.starts_with(&mount_point) {
-            let len = mount_point.as_os_str().len();
+        let mount_point = unescape_mountinfo_bytes(raw_mount_point);
+        if path_bytes_has_prefix(canonical_path, &mount_point) {
+            let len = mount_point.len();
             if best.is_none_or(|(best_len, _)| len >= best_len) {
                 best = Some((len, mount_id));
             }
@@ -1422,8 +1525,34 @@ fn linux_mount_id(dir: &Path) -> Option<u64> {
         }
     }
     let canonical = std::fs::canonicalize(dir).ok()?;
-    let content = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    mount_id_from_mountinfo(&content, &canonical)
+    let content = std::fs::read("/proc/self/mountinfo").ok()?;
+    mount_id_from_mountinfo_bytes(&content, canonical.as_os_str().as_bytes())
+}
+
+#[cfg(windows)]
+fn windows_volume_mount_point(dir: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let wide: Vec<u16> = resolved.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut buf = vec![0u16; wide.len().saturating_add(2).max(260)];
+    loop {
+        // SAFETY: wide is NUL-terminated and buf has capacity buf.len() u16 elements
+        let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if ok != 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            return Some(String::from_utf16_lossy(&buf[..len]));
+        }
+        if !matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(122 | 206 | 234)
+        ) || buf.len() >= 32768
+        {
+            return None;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
 }
 
 fn volume_key(dir: &Path) -> Option<VolumeKey> {
@@ -1442,31 +1571,7 @@ fn volume_key(dir: &Path) -> Option<VolumeKey> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
-
-        let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let wide: Vec<u16> = resolved.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut buf = vec![0u16; wide.len().saturating_add(2).max(260)];
-        loop {
-            // SAFETY: wide is NUL-terminated and buf has capacity buf.len() u16 elements
-            let ok =
-                unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-            if ok != 0 {
-                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                return Some(VolumeKey(
-                    String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase(),
-                ));
-            }
-            if !matches!(
-                io::Error::last_os_error().raw_os_error(),
-                Some(122 | 206 | 234)
-            ) || buf.len() >= 32768
-            {
-                return None;
-            }
-            buf.resize(buf.len() * 2, 0);
-        }
+        windows_volume_mount_point(dir).map(|mount| VolumeKey(mount.to_ascii_lowercase()))
     }
     #[cfg(all(not(unix), not(windows)))]
     {
@@ -1651,7 +1756,9 @@ fn has_staging_owner_file(dir: &Path) -> bool {
 }
 
 fn validate_publish_target(target: &Path) -> io::Result<()> {
-    let mut cur = target;
+    let Some(mut cur) = target.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
     let existing = loop {
         if std::fs::symlink_metadata(cur).is_ok() {
             break Some(cur);
@@ -1713,7 +1820,7 @@ fn register_staging_record(
 ) -> io::Result<(PathBuf, std::fs::File)> {
     std::fs::create_dir_all(records_dir)?;
     let abs_staged = std::path::absolute(staged_path).unwrap_or_else(|_| staged_path.to_path_buf());
-    let parent_vol = abs_staged.parent().and_then(volume_key);
+    let parent_vol = abs_staged.parent().and_then(recovery_volume_id);
     let encoded = encode_staging_record(token, &abs_staged, parent_vol.as_ref())?;
     for attempt in 0u64..1024 {
         let file_name = if attempt == 0 {
@@ -1936,6 +2043,10 @@ impl StagingDir {
                 .open(candidate.join(STAGING_OWNER_FILE))
                 .and_then(|mut f| f.write_all(token.as_bytes()))
             {
+                let _ = std::fs::remove_dir_all(&candidate);
+                return Err(err);
+            }
+            if let Err(err) = probe_atomic_noreplace_in_dir(&candidate) {
                 let _ = std::fs::remove_dir_all(&candidate);
                 return Err(err);
             }
@@ -2276,6 +2387,34 @@ fn copy_reader_with_cancel(
     dst.flush()
 }
 
+fn probe_atomic_noreplace_in_dir(stage_dir: &Path) -> io::Result<()> {
+    let probe_src = stage_dir.join(".probe-src");
+    let probe_dst = stage_dir.join(".probe-dst");
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_src)?,
+    );
+    let result = match std::fs::hard_link(&probe_src, &probe_dst) {
+        Ok(()) => Ok(()),
+        Err(_) => match try_rename_noreplace(&probe_src, &probe_dst) {
+            Ok(RenameNoReplace::Renamed | RenameNoReplace::Exists) => Ok(()),
+            Ok(RenameNoReplace::Unsupported) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "destination filesystem does not support atomic no-replace publication in {}",
+                    stage_dir.display()
+                ),
+            )),
+            Err(err) => Err(err),
+        },
+    };
+    let _ = std::fs::remove_file(&probe_src);
+    let _ = std::fs::remove_file(&probe_dst);
+    result
+}
+
 fn copy_file_with_cancel(
     src_path: &Path,
     dst: &mut std::fs::File,
@@ -2283,61 +2422,6 @@ fn copy_file_with_cancel(
 ) -> io::Result<()> {
     let mut src = std::fs::File::open(src_path)?;
     copy_reader_with_cancel(&mut src, dst, cancel)
-}
-
-fn remove_created_file_if_same(file: std::fs::File, path: &Path) {
-    let same = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            match (file.metadata(), std::fs::symlink_metadata(path)) {
-                (Ok(f_meta), Ok(p_meta)) => {
-                    !p_meta.file_type().is_symlink()
-                        && p_meta.is_file()
-                        && f_meta.dev() == p_meta.dev()
-                        && f_meta.ino() == p_meta.ino()
-                }
-                _ => false,
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (&file, path);
-            false
-        }
-    };
-    if same {
-        let _ = std::fs::remove_file(path);
-    }
-    drop(file);
-}
-
-fn publish_via_create_new_copy(
-    staged_path: &Path,
-    candidate: &Path,
-    cancel: Option<&CancelSignal>,
-) -> io::Result<bool> {
-    if cancel.is_some_and(CancelSignal::is_cancelled) {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-    }
-    let mut src = std::fs::File::open(staged_path)?;
-    let mut dst = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(candidate)
-    {
-        Ok(file) => file,
-        Err(err) if is_existing_entry_error(&err, candidate) => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    if let Err(err) = copy_reader_with_cancel(&mut src, &mut dst, cancel) {
-        remove_created_file_if_same(dst, candidate);
-        return Err(err);
-    }
-    drop(dst);
-    drop(src);
-    let _ = std::fs::remove_file(staged_path);
-    Ok(true)
 }
 
 fn stage_payload_on_target_fs(
@@ -2372,9 +2456,13 @@ fn try_publish_file_fallback_inner(
         Ok(RenameNoReplace::Renamed) => Ok(true),
         Ok(RenameNoReplace::Exists) => Ok(false),
         Err(err) => Err(err),
-        Ok(RenameNoReplace::Unsupported) => {
-            publish_via_create_new_copy(staged_path, candidate, cancel)
-        }
+        Ok(RenameNoReplace::Unsupported) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "destination filesystem does not support atomic no-replace publication for {}",
+                candidate.display()
+            ),
+        )),
     }
 }
 
@@ -3579,8 +3667,12 @@ mod tests {
         ));
         std::fs::write(
             &abandoned_record,
-            encode_staging_record("tok-abandoned", &abandoned_dir, volume_key(&dest).as_ref())
-                .unwrap(),
+            encode_staging_record(
+                "tok-abandoned",
+                &abandoned_dir,
+                recovery_volume_id(&dest).as_ref(),
+            )
+            .unwrap(),
         )
         .unwrap();
 
@@ -3592,7 +3684,8 @@ mod tests {
         ));
         std::fs::write(
             &bad_record,
-            encode_staging_record("tok-user", &user_dir, volume_key(&dest).as_ref()).unwrap(),
+            encode_staging_record("tok-user", &user_dir, recovery_volume_id(&dest).as_ref())
+                .unwrap(),
         )
         .unwrap();
 
@@ -3604,8 +3697,12 @@ mod tests {
         ));
         std::fs::write(
             &mismatch_record,
-            encode_staging_record("tok-mismatch", &mismatched_dir, volume_key(&dest).as_ref())
-                .unwrap(),
+            encode_staging_record(
+                "tok-mismatch",
+                &mismatched_dir,
+                recovery_volume_id(&dest).as_ref(),
+            )
+            .unwrap(),
         )
         .unwrap();
 
@@ -3882,58 +3979,10 @@ mod tests {
     }
 
     #[test]
-    fn create_new_copy_fallback_publishes_respects_collisions_and_cleans_up_on_cancel() {
+    fn probe_atomic_noreplace_succeeds_and_leaves_no_probe_files() {
         let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path();
-        let staged = dest.join("staged.bin");
-        let existing = dest.join("existing.bin");
-        std::fs::write(&staged, b"complete-payload").unwrap();
-        std::fs::write(&existing, b"keep-me").unwrap();
-
-        assert!(!publish_via_create_new_copy(&staged, &existing, None).unwrap());
-        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
-        assert!(staged.exists());
-
-        let cancelled = CancelSignal::new();
-        cancelled.cancel();
-        let cancelled_target = dest.join("cancelled.bin");
-        let err =
-            publish_via_create_new_copy(&staged, &cancelled_target, Some(&cancelled)).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-        assert!(!cancelled_target.exists());
-        assert!(staged.exists());
-
-        let final_target = dest.join("published.bin");
-        assert!(publish_via_create_new_copy(&staged, &final_target, None).unwrap());
-        assert_eq!(std::fs::read(&final_target).unwrap(), b"complete-payload");
-        assert!(!staged.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn remove_created_file_if_same_removes_own_file_and_preserves_replaced_entry() {
-        let dir = tempfile::tempdir().unwrap();
-        let own = dir.path().join("own.bin");
-        let own_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&own)
-            .unwrap();
-        remove_created_file_if_same(own_file, &own);
-        assert!(!own.exists());
-
-        let target = dir.path().join("replaced.bin");
-        let original = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .unwrap();
-        let replacement = dir.path().join("replacement.bin");
-        std::fs::write(&replacement, b"someone-elses-file").unwrap();
-        std::fs::rename(&replacement, &target).unwrap();
-
-        remove_created_file_if_same(original, &target);
-        assert_eq!(std::fs::read(&target).unwrap(), b"someone-elses-file");
+        probe_atomic_noreplace_in_dir(dir.path()).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
@@ -3989,22 +4038,35 @@ mod tests {
     }
 
     #[test]
-    fn mount_id_from_mountinfo_distinguishes_bind_mounts_and_unescapes_paths() {
-        let mountinfo = "\
-25 1 259:2 / / rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
+    fn mount_id_from_mountinfo_distinguishes_bind_mounts_and_handles_non_utf8_bytes() {
+        let mut mountinfo = Vec::new();
+        mountinfo.extend_from_slice(
+            b"25 1 259:2 / / rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
 81 25 259:2 /var/data /mnt/dest/bind\\040dir rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
-95 25 259:2 /var/other /mnt/dest/bind\\040dir rw,relatime - ext4 /dev/nvme0n1p2 rw\n";
+95 25 259:2 /var/other /mnt/dest/bind\\040dir rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
+108 25 259:2 /var/raw /mnt/dest/raw-",
+        );
+        mountinfo.push(0xFF);
+        mountinfo.extend_from_slice(b"-mount rw,relatime - ext4 /dev/nvme0n1p2 rw\n");
+
         assert_eq!(
-            mount_id_from_mountinfo(mountinfo, Path::new("/mnt/dest/file.bin")),
+            mount_id_from_mountinfo_bytes(&mountinfo, b"/mnt/dest/file.bin"),
             Some(25)
         );
         assert_eq!(
-            mount_id_from_mountinfo(mountinfo, Path::new("/mnt/dest/bind dir/sub/file.bin")),
+            mount_id_from_mountinfo_bytes(&mountinfo, b"/mnt/dest/bind dir/sub/file.bin"),
             Some(95)
         );
         assert_eq!(
-            mount_id_from_mountinfo(mountinfo, Path::new("/mnt/dest/bind dir2/file.bin")),
+            mount_id_from_mountinfo_bytes(&mountinfo, b"/mnt/dest/bind dir2/file.bin"),
             Some(25)
+        );
+        let mut non_utf8_target = b"/mnt/dest/raw-".to_vec();
+        non_utf8_target.push(0xFF);
+        non_utf8_target.extend_from_slice(b"-mount/file.bin");
+        assert_eq!(
+            mount_id_from_mountinfo_bytes(&mountinfo, &non_utf8_target),
+            Some(108)
         );
     }
 
@@ -4048,6 +4110,18 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+            let leaf_symlink = dest.join("report.txt");
+            std::os::unix::fs::symlink(other_stage.path(), &leaf_symlink).unwrap();
+            let published =
+                publish_staged_file_sync(&my_payload, leaf_symlink.clone(), "mine", None, None)
+                    .unwrap();
+            assert_eq!(published, dest.join("report (1).txt"));
+            assert_eq!(std::fs::read(&published).unwrap(), b"data");
+            assert!(std::fs::symlink_metadata(&leaf_symlink)
+                .unwrap()
+                .file_type()
+                .is_symlink());
         }
 
         my_stage.cleanup().await;
@@ -4063,15 +4137,15 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
 
         let staged = dest.join(format!("{STAGING_PREFIX}usb-9"));
-        let current_vol = volume_key(&dest);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let offline_vol = VolumeKey((u64::MAX, Some(u64::MAX)));
-        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-        let offline_vol = VolumeKey(u64::MAX);
+        let current_vol = recovery_volume_id(&dest);
+        #[cfg(unix)]
+        let offline_vol = RecoveryVolumeId::Fsid(u64::MAX, vec![0xDE, 0xAD, 0xBE, 0xEF]);
         #[cfg(windows)]
-        let offline_vol = VolumeKey("z:\\offline-volume\\".to_string());
+        let offline_vol = RecoveryVolumeId::WindowsGuid(
+            "\\\\?\\volume{00000000-0000-0000-0000-000000000000}\\".to_string(),
+        );
         #[cfg(all(not(unix), not(windows)))]
-        let offline_vol = VolumeKey(());
+        let offline_vol = RecoveryVolumeId::Unknown;
 
         let record_path = data.join(format!(
             "{STAGING_RECORD_PREFIX}usb-9{STAGING_RECORD_SUFFIX}"
@@ -4086,6 +4160,18 @@ mod tests {
             reclaim_abandoned_staging_record(&record_path);
             assert!(record_path.exists());
         }
+
+        let unverified_record = data.join(format!(
+            "{STAGING_RECORD_PREFIX}unverified-10{STAGING_RECORD_SUFFIX}"
+        ));
+        std::fs::write(
+            &unverified_record,
+            encode_staging_record("tok-unverified", &staged, None).unwrap(),
+        )
+        .unwrap();
+        reclaim_abandoned_staging_record(&unverified_record);
+        assert!(unverified_record.exists());
+        let _ = std::fs::remove_file(&unverified_record);
 
         std::fs::create_dir_all(&staged).unwrap();
         std::fs::write(staged.join(STAGING_OWNER_FILE), b"tok-usb").unwrap();

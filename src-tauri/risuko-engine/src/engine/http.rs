@@ -1041,63 +1041,52 @@ pub(crate) fn build_headers(options: &Map<String, Value>) -> HeaderMap {
 }
 
 pub(crate) fn apply_netrc_auth(headers: &mut HeaderMap, uri: &str, options: &Map<String, Value>) {
-    let _ = apply_netrc_auth_checked(headers, uri, options);
-}
-
-fn apply_netrc_auth_checked(
-    headers: &mut HeaderMap,
-    uri: &str,
-    options: &Map<String, Value>,
-) -> bool {
     if headers.contains_key(risuko_http::header::AUTHORIZATION) {
-        return true;
+        return;
     }
     if options.get("no-netrc").and_then(json_bool).unwrap_or(false) {
-        return true;
+        return;
     }
     let parsed = match url::Url::parse(uri) {
         Ok(u) => u,
-        Err(_) => return true,
+        Err(_) => return,
     };
     if !parsed.username().is_empty() || parsed.password().is_some() {
         let user = percent_encoding::percent_decode_str(parsed.username()).decode_utf8_lossy();
         let pass = percent_encoding::percent_decode_str(parsed.password().unwrap_or_default())
             .decode_utf8_lossy();
         insert_basic_auth(headers, &user, &pass);
-        return true;
+        return;
     }
     let host = match parsed.host_str() {
         Some(h) => h.to_ascii_lowercase(),
-        None => return true,
+        None => return,
     };
-    let explicit_path = options
+    let path = options
         .get("netrc-path")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from);
-    let is_explicit = explicit_path.is_some();
-    let Some(path) = explicit_path.or_else(super::netrc::default_netrc_path) else {
-        return true;
-    };
+        .map(std::path::PathBuf::from)
+        .or_else(super::netrc::default_netrc_path);
+    let Some(path) = path else { return };
     let netrc = match super::netrc::Netrc::from_path(&path) {
         Ok(n) => n,
         Err(e) => {
             tracing::debug!("netrc {} unreadable: {e}", path.display());
-            return !is_explicit && e.kind() == std::io::ErrorKind::NotFound;
+            return;
         }
     };
     let Some(entry) = netrc.lookup(&host) else {
-        return true;
+        return;
     };
     let user = entry.login.as_deref().unwrap_or("");
     let pass = entry.password.as_deref().unwrap_or("");
     if user.is_empty() && pass.is_empty() {
-        return true;
+        return;
     }
     if insert_basic_auth(headers, user, pass) {
         tracing::debug!("Applied netrc credentials for {host}");
     }
-    true
 }
 
 fn insert_basic_auth(headers: &mut HeaderMap, user: &str, pass: &str) -> bool {
@@ -1135,21 +1124,12 @@ fn is_https_uri(uri: &str) -> bool {
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
 }
 
-pub(super) fn headers_for_uri(
+pub(super) fn static_headers_for_uri(
     base_headers: &HeaderMap,
     uri: &str,
     primary: &str,
     options: &Map<String, Value>,
 ) -> HeaderMap {
-    headers_for_uri_checked(base_headers, uri, primary, options).0
-}
-
-pub(super) fn headers_for_uri_checked(
-    base_headers: &HeaderMap,
-    uri: &str,
-    primary: &str,
-    options: &Map<String, Value>,
-) -> (HeaderMap, bool) {
     let mut headers = base_headers.clone();
     let shared_auth = options
         .get("send-auth-to-all-mirrors")
@@ -1176,8 +1156,18 @@ pub(super) fn headers_for_uri_checked(
             }
         }
     }
-    let cacheable = apply_netrc_auth_checked(&mut headers, uri, options);
-    (headers, cacheable)
+    headers
+}
+
+pub(super) fn headers_for_uri(
+    base_headers: &HeaderMap,
+    uri: &str,
+    primary: &str,
+    options: &Map<String, Value>,
+) -> HeaderMap {
+    let mut headers = static_headers_for_uri(base_headers, uri, primary, options);
+    apply_netrc_auth(&mut headers, uri, options);
+    headers
 }
 
 #[allow(clippy::too_many_arguments)]
