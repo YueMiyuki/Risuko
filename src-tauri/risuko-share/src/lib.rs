@@ -203,6 +203,24 @@ struct ActiveTransfer {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+async fn shutdown_store(store: Store) {
+    let _ = store.wait_idle().await;
+    let _ = store.shutdown().await;
+}
+
+async fn remove_dir_all_retrying(path: &Path) {
+    for attempt in 0..40 {
+        match tokio::fs::remove_dir_all(path).await {
+            Ok(()) => return,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+            Err(_) if attempt + 1 < 40 => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 impl ActiveTransfer {
     async fn shutdown(self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -210,8 +228,8 @@ impl ActiveTransfer {
             task.abort();
         }
         self._router.shutdown().await.ok();
-        let _ = self.store.shutdown().await;
-        let _ = tokio::fs::remove_dir_all(&self.blobs_dir).await;
+        shutdown_store(self.store).await;
+        remove_dir_all_retrying(&self.blobs_dir).await;
     }
 }
 
@@ -619,6 +637,8 @@ impl ShareManager {
             )
             .await;
 
+            remove_dir_all_retrying(&dir_for_task).await;
+
             match result {
                 Ok(()) => {
                     let _ = events.send(ShareEnvelope {
@@ -636,8 +656,6 @@ impl ShareManager {
                     }
                 }
             }
-
-            let _ = tokio::fs::remove_dir_all(&dir_for_task).await;
         });
         Ok(())
     }
@@ -710,13 +728,13 @@ async fn run_receive(
     let endpoint = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
-            let _ = store.shutdown().await;
+            shutdown_store(store).await;
             anyhow::bail!("cancelled");
         }
         res = endpoint_builder().address_lookup(lookup).bind() => match res {
             Ok(endpoint) => endpoint,
             Err(err) => {
-                let _ = store.shutdown().await;
+                shutdown_store(store).await;
                 return Err(err).context("failed to bind endpoint");
             }
         }
@@ -741,8 +759,8 @@ async fn run_receive(
         _ => HashAndFormat::hash_seq(hash),
     };
 
+    let downloader = store.downloader(&endpoint);
     let download_result: Result<()> = async {
-        let downloader = store.downloader(&endpoint);
         let mut stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => anyhow::bail!("cancelled"),
@@ -783,13 +801,17 @@ async fn run_receive(
     }
     .await;
     path_handle.abort();
+    drop(_warmup);
+    endpoint.close().await;
+    let _ = downloader.wait_idle().await;
+    drop(downloader);
     if let Err(err) = download_result {
-        let _ = store.shutdown().await;
+        shutdown_store(store).await;
         return Err(err);
     }
 
     if cancel.is_cancelled() {
-        let _ = store.shutdown().await;
+        shutdown_store(store).await;
         anyhow::bail!("cancelled");
     }
 
@@ -802,13 +824,13 @@ async fn run_receive(
             let collection = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    let _ = store.shutdown().await;
+                    shutdown_store(store).await;
                     anyhow::bail!("cancelled");
                 }
                 res = Collection::load(hash, &store) => match res {
                     Ok(collection) => collection,
                     Err(err) => {
-                        let _ = store.shutdown().await;
+                        shutdown_store(store).await;
                         return Err(err.into());
                     }
                 }
@@ -826,13 +848,13 @@ async fn run_receive(
         {
             Ok(result) => result,
             Err(err) => {
-                let _ = store.shutdown().await;
+                shutdown_store(store).await;
                 return Err(err);
             }
         };
 
     if cancel.is_cancelled() {
-        let _ = store.shutdown().await;
+        shutdown_store(store).await;
         staging.cleanup().await;
         anyhow::bail!("cancelled");
     }
@@ -849,7 +871,7 @@ async fn run_receive(
         .clamp(1, 8);
     let export_result =
         export_staged_groups(&store, planned_exports, concurrency, Some(cancel.clone())).await;
-    let _ = store.shutdown().await;
+    shutdown_store(store).await;
     if let Err(err) = export_result {
         staging.cleanup().await;
         return Err(err);
