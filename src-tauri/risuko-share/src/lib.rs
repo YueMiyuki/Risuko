@@ -195,7 +195,22 @@ pub struct SendInfo {
     pub files: Vec<FileMeta>,
 }
 
+static SEND_STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_send_blobs_dir(data_dir: &Path, id: &str) -> (u64, PathBuf) {
+    let generation = SEND_STORE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    (
+        generation,
+        data_dir.join(format!("send-{id}-{pid}-{nonce:x}-{generation}")),
+    )
+}
+
 struct ActiveTransfer {
+    generation: u64,
     _router: Router,
     store: Store,
     blobs_dir: PathBuf,
@@ -349,10 +364,12 @@ impl ShareManager {
     pub async fn start_send(&self, id: String, paths: Vec<PathBuf>) -> Result<SendInfo> {
         anyhow::ensure!(is_valid_transfer_id(&id), "invalid transfer id");
         anyhow::ensure!(!paths.is_empty(), "no files selected");
-        let blobs_dir = self.data_dir.join(format!("send-{id}"));
-        let result = self.start_send_inner(id, paths, blobs_dir.clone()).await;
+        let (generation, blobs_dir) = unique_send_blobs_dir(&self.data_dir, &id);
+        let result = self
+            .start_send_inner(id, paths, generation, blobs_dir.clone())
+            .await;
         if result.is_err() {
-            let _ = tokio::fs::remove_dir_all(&blobs_dir).await;
+            remove_dir_all_retrying(&blobs_dir).await;
         }
         result
     }
@@ -361,6 +378,7 @@ impl ShareManager {
         &self,
         id: String,
         paths: Vec<PathBuf>,
+        generation: u64,
         blobs_dir: PathBuf,
     ) -> Result<SendInfo> {
         let endpoint_task = tokio::spawn(async {
@@ -566,7 +584,17 @@ impl ShareManager {
                 t.abort();
             }
             if finished {
-                let transfer = active.lock().unwrap().remove(&id_for_events);
+                let transfer = {
+                    let mut guard = active.lock().unwrap();
+                    if guard
+                        .get(&id_for_events)
+                        .is_some_and(|t| t.generation == generation)
+                    {
+                        guard.remove(&id_for_events)
+                    } else {
+                        None
+                    }
+                };
                 if let Some(transfer) = transfer {
                     tokio::spawn(transfer.shutdown());
                 }
@@ -574,13 +602,17 @@ impl ShareManager {
         });
 
         let transfer = ActiveTransfer {
+            generation,
             _router: router,
             store,
             blobs_dir,
             stop,
             tasks: vec![event_task],
         };
-        self.active.lock().unwrap().insert(id, transfer);
+        let prev = self.active.lock().unwrap().insert(id, transfer);
+        if let Some(prev) = prev {
+            tokio::spawn(prev.shutdown());
+        }
 
         Ok(SendInfo { ticket, files })
     }
@@ -2066,7 +2098,9 @@ fn register_staging_record(
     staged_path: &Path,
 ) -> io::Result<(PathBuf, std::fs::File)> {
     std::fs::create_dir_all(records_dir)?;
-    let abs_staged = std::path::absolute(staged_path).unwrap_or_else(|_| staged_path.to_path_buf());
+    let abs_staged = std::fs::canonicalize(staged_path)
+        .or_else(|_| std::path::absolute(staged_path))
+        .unwrap_or_else(|_| staged_path.to_path_buf());
     let parent_vol = abs_staged.parent().and_then(recovery_volume_id);
     let encoded = encode_staging_record(token, &abs_staged, parent_vol.as_ref())?;
     for attempt in 0u64..1024 {
@@ -4527,5 +4561,93 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("already active"));
         drop(done_tx);
+    }
+
+    #[tokio::test]
+    async fn start_send_reusing_id_isolates_store_dirs_and_teardown() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let file = dir.path().join("payload.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mgr = ShareManager::new(data.clone(), tx);
+
+        let _ = mgr
+            .start_send("reused".to_string(), vec![file.clone()])
+            .await
+            .unwrap();
+        let first_dir = mgr
+            .active
+            .lock()
+            .unwrap()
+            .get("reused")
+            .unwrap()
+            .blobs_dir
+            .clone();
+        let first_gen = mgr.active.lock().unwrap().get("reused").unwrap().generation;
+        assert!(first_dir.is_dir());
+
+        let old_transfer = mgr.active.lock().unwrap().remove("reused").unwrap();
+
+        let _ = mgr
+            .start_send("reused".to_string(), vec![file])
+            .await
+            .unwrap();
+        let second_dir = mgr
+            .active
+            .lock()
+            .unwrap()
+            .get("reused")
+            .unwrap()
+            .blobs_dir
+            .clone();
+        let second_gen = mgr.active.lock().unwrap().get("reused").unwrap().generation;
+        assert_ne!(first_dir, second_dir);
+        assert_ne!(first_gen, second_gen);
+        assert!(second_dir.is_dir());
+
+        old_transfer.shutdown().await;
+        assert!(!first_dir.exists());
+        assert!(second_dir.is_dir());
+        assert!(mgr.active.lock().unwrap().contains_key("reused"));
+
+        mgr.cancel("reused").await;
+        assert!(!second_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recovery_reclaims_canonical_stage_after_destination_symlink_retargets() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let real_a = root.path().join("real-a");
+        let real_b = root.path().join("real-b");
+        let inbox = root.path().join("inbox");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&real_a).unwrap();
+        std::fs::create_dir_all(&real_b).unwrap();
+        std::os::unix::fs::symlink(&real_a, &inbox).unwrap();
+
+        let mut staging = StagingDir::create_for_targets(&inbox, "sym-rec", &[], Some(&data))
+            .await
+            .unwrap();
+        let canonical_stage = std::fs::canonicalize(staging.path()).unwrap();
+        assert!(canonical_stage.starts_with(std::fs::canonicalize(&real_a).unwrap()));
+        std::fs::write(staging.file_path(0), b"orphaned").unwrap();
+        let (_, canonical_path, record_path, record_file) = staging.take_cleanup_parts();
+        if let Some(canonical) = canonical_path {
+            ACTIVE_STAGING_DIRS.lock().unwrap().remove(&canonical);
+        }
+        let record_path = record_path.unwrap();
+        drop(record_file);
+        ACTIVE_STAGING_RECORDS.lock().unwrap().remove(&record_path);
+
+        std::fs::remove_file(&inbox).unwrap();
+        std::os::unix::fs::symlink(&real_b, &inbox).unwrap();
+
+        reclaim_abandoned_staging_record(&record_path);
+        assert!(!canonical_stage.exists());
+        assert!(!record_path.exists());
     }
 }
