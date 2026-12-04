@@ -543,6 +543,15 @@ fn verify_slots() -> &'static Semaphore {
     SLOTS.get_or_init(|| Semaphore::new(max_hash_workers()))
 }
 
+fn max_precheck_workers() -> usize {
+    max_hash_workers().max(4)
+}
+
+fn precheck_slots() -> &'static Semaphore {
+    static SLOTS: OnceLock<Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| Semaphore::new(max_precheck_workers()))
+}
+
 struct HashJobState {
     file: Option<Arc<std::fs::File>>,
     next_part: usize,
@@ -902,7 +911,11 @@ fn check_known_file(
     path: &Path,
     file_hash: &[u8; 16],
     file_size: u64,
+    cancel: &CancellationToken,
 ) -> Result<KnownCheck, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
     let stamp = stamp_of(path)?;
     if stamp.len != file_size {
         return Err(format!(
@@ -912,8 +925,17 @@ fn check_known_file(
             file_size
         ));
     }
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
     if let Some(hashset) = load_known(config_dir, file_hash, path, stamp) {
+        if cancel.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
         return Ok(KnownCheck::Hit(VerifiedFile { hashset, stamp }));
+    }
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
     }
     Ok(KnownCheck::Miss(stamp))
 }
@@ -925,17 +947,58 @@ pub async fn verify_complete_file(
     file_size: u64,
     cancel: CancellationToken,
 ) -> Result<VerifiedFile, String> {
+    verify_complete_file_with(
+        config_dir,
+        path,
+        file_hash,
+        file_size,
+        cancel,
+        check_known_file,
+    )
+    .await
+}
+
+async fn verify_complete_file_with<F>(
+    config_dir: PathBuf,
+    path: PathBuf,
+    file_hash: [u8; 16],
+    file_size: u64,
+    cancel: CancellationToken,
+    check_known: F,
+) -> Result<VerifiedFile, String>
+where
+    F: Fn(&Path, &Path, &[u8; 16], u64, &CancellationToken) -> Result<KnownCheck, String>
+        + Send
+        + Clone
+        + 'static,
+{
     if cancel.is_cancelled() {
         return Err("cancelled".to_string());
     }
-    let precheck = {
+    let precheck_permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("cancelled".to_string()),
+        permit = precheck_slots().acquire() => {
+            permit.map_err(|_| "Precheck semaphore closed".to_string())?
+        }
+    };
+    let precheck_handle = {
         let config_dir = config_dir.clone();
         let path = path.clone();
+        let cancel = cancel.clone();
+        let check_known = check_known.clone();
         tokio::task::spawn_blocking(move || {
-            check_known_file(&config_dir, &path, &file_hash, file_size)
+            let _permit = precheck_permit;
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_string());
+            }
+            check_known(&config_dir, &path, &file_hash, file_size, &cancel)
         })
-        .await
-        .map_err(|e| format!("Hash task failed: {e}"))??
+    };
+    let precheck = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("cancelled".to_string()),
+        res = precheck_handle => res.map_err(|e| format!("Hash task failed: {e}"))??,
     };
     if let KnownCheck::Hit(verified) = precheck {
         if cancel.is_cancelled() {
@@ -944,38 +1007,58 @@ pub async fn verify_complete_file(
         return Ok(verified);
     }
 
-    let _permit = tokio::select! {
+    let hash_permit = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err("cancelled".to_string()),
         permit = verify_slots().acquire() => {
             permit.map_err(|_| "Hash semaphore closed".to_string())?
         }
     };
-    tokio::task::spawn_blocking(move || {
-        let stamp = match check_known_file(&config_dir, &path, &file_hash, file_size)? {
-            KnownCheck::Hit(verified) => return Ok(verified),
-            KnownCheck::Miss(stamp) => stamp,
-        };
-        let (hash, hashset) = hash_file(&path, &cancel).map_err(|e| {
-            if e.kind() == io::ErrorKind::Interrupted {
-                "cancelled".to_string()
-            } else {
-                format!("Cannot hash {}: {e}", path.display())
+    let hash_handle = {
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = hash_permit;
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_string());
             }
-        })?;
-        if hash != file_hash {
-            return Err(format!(
-                "{} no longer matches its eD2K hash",
-                path.display()
-            ));
-        }
-        if stamp_of(&path)? != stamp {
-            return Err(format!("{} changed while it was hashed", path.display()));
-        }
-        Ok(remember(&config_dir, &path, &file_hash, stamp, hashset))
-    })
-    .await
-    .map_err(|e| format!("Hash task failed: {e}"))?
+            let stamp = match check_known(&config_dir, &path, &file_hash, file_size, &cancel)? {
+                KnownCheck::Hit(verified) => return Ok(verified),
+                KnownCheck::Miss(stamp) => stamp,
+            };
+            let (hash, hashset) = hash_file(&path, &cancel).map_err(|e| {
+                if e.kind() == io::ErrorKind::Interrupted {
+                    "cancelled".to_string()
+                } else {
+                    format!("Cannot hash {}: {e}", path.display())
+                }
+            })?;
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_string());
+            }
+            if hash != file_hash {
+                return Err(format!(
+                    "{} no longer matches its eD2K hash",
+                    path.display()
+                ));
+            }
+            if stamp_of(&path)? != stamp {
+                return Err(format!("{} changed while it was hashed", path.display()));
+            }
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_string());
+            }
+            Ok(remember(&config_dir, &path, &file_hash, stamp, hashset))
+        })
+    };
+    let verified = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("cancelled".to_string()),
+        res = hash_handle => res.map_err(|e| format!("Hash task failed: {e}"))??,
+    };
+    if cancel.is_cancelled() {
+        return Err("cancelled".to_string());
+    }
+    Ok(verified)
 }
 
 pub fn load_or_create_user_hash(config_dir: &Path) -> io::Result<[u8; 16]> {
@@ -1304,5 +1387,188 @@ mod tests {
         .unwrap();
         assert_eq!(verified.hashset, set);
         assert_eq!(verified.stamp, FileStamp::of(&path).unwrap());
+    }
+
+    #[test]
+    fn check_known_file_respects_cancellation_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.bin");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let err = check_known_file(&dir.path().join("cfg"), &missing, &[0; 16], 123, &cancel)
+            .err()
+            .unwrap();
+        assert_eq!(err, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn verify_complete_file_cancels_promptly_while_precheck_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(64);
+        let path = write(dir.path(), "slow-precheck.bin", &bytes);
+        let hash = md4(&bytes);
+        let stamp = FileStamp::of(&path).unwrap();
+        let config = dir.path().join("cfg");
+
+        let _hash_permits = verify_slots()
+            .acquire_many(max_hash_workers() as u32)
+            .await
+            .unwrap();
+        assert_eq!(verify_slots().available_permits(), 0);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+
+        let cancel = CancellationToken::new();
+        let mut task = tokio::spawn(verify_complete_file_with(
+            config,
+            path,
+            hash,
+            bytes.len() as u64,
+            cancel.clone(),
+            move |_, _, _, _, _| {
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().take() {
+                    let _ = rx.recv();
+                }
+                if let Some(tx) = finished_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                Ok(KnownCheck::Miss(stamp))
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("precheck blocking task should start")
+            .unwrap();
+        assert!(precheck_slots().available_permits() < max_precheck_workers());
+
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .expect("cancellation must win without waiting for blocked precheck I/O")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(precheck_slots().available_permits() < max_precheck_workers());
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("blocked precheck task should exit once released")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn verify_complete_file_cancels_promptly_when_precheck_slots_are_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(64);
+        let path = write(dir.path(), "queued-precheck.bin", &bytes);
+        let hash = md4(&bytes);
+        let stamp = FileStamp::of(&path).unwrap();
+        let config = dir.path().join("cfg");
+
+        let _precheck_permits = precheck_slots()
+            .acquire_many(max_precheck_workers() as u32)
+            .await
+            .unwrap();
+        assert_eq!(precheck_slots().available_permits(), 0);
+
+        let called = Arc::new(AtomicU32::new(0));
+        let called_in_check = Arc::clone(&called);
+        let cancel = CancellationToken::new();
+        let mut task = tokio::spawn(verify_complete_file_with(
+            config,
+            path,
+            hash,
+            bytes.len() as u64,
+            cancel.clone(),
+            move |_, _, _, _, _| {
+                called_in_check.fetch_add(1, Ordering::SeqCst);
+                Ok(KnownCheck::Miss(stamp))
+            },
+        ));
+
+        tokio::task::yield_now().await;
+        cancel.cancel();
+
+        let err = tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .expect("cancellation must win while waiting on precheck_slots")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn verify_complete_file_cancels_post_slot_check_while_holding_hash_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = data(64);
+        let path = write(dir.path(), "slow-hash-check.bin", &bytes);
+        let hash = md4(&bytes);
+        let stamp = FileStamp::of(&path).unwrap();
+        let config = dir.path().join("cfg");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+        let calls = Arc::new(AtomicU32::new(0));
+
+        let cancel = CancellationToken::new();
+        let mut task = tokio::spawn(verify_complete_file_with(
+            config,
+            path,
+            hash,
+            bytes.len() as u64,
+            cancel.clone(),
+            move |_, _, _, _, _| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Ok(KnownCheck::Miss(stamp));
+                }
+                if let Some(tx) = entered_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().take() {
+                    let _ = rx.recv();
+                }
+                if let Some(tx) = finished_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                Ok(KnownCheck::Miss(stamp))
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("post-slot check should start")
+            .unwrap();
+        assert!(verify_slots().available_permits() < max_hash_workers());
+
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .expect("cancellation must win without waiting for blocked post-slot check")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(verify_slots().available_permits() < max_hash_workers());
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("blocked post-slot check should exit once released")
+            .unwrap();
     }
 }

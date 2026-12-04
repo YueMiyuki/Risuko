@@ -427,6 +427,8 @@ pub struct DownloadTask {
     pub bt_file_stamps: Vec<TaskFileStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m3u8_migration_target: Option<String>,
     pub created_at: u64,
     #[serde(default)]
     pub seeding_since: u64,

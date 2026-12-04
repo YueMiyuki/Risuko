@@ -58,27 +58,7 @@ const ACTIVE_POLL_KEYS = [
 	"kind",
 ];
 
-let listRefreshInFlight = false;
-let listRefreshQueued = false;
 let sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
-
-const requestListRefresh = () => {
-	if (listRefreshInFlight) {
-		listRefreshQueued = true;
-		return;
-	}
-	listRefreshInFlight = true;
-	useTaskStore()
-		.fetchList()
-		.catch(() => {})
-		.finally(() => {
-			listRefreshInFlight = false;
-			if (listRefreshQueued) {
-				listRefreshQueued = false;
-				requestListRefresh();
-			}
-		});
-};
 
 const requestSessionSave = () => {
 	if (sessionSaveTimer !== null) {
@@ -134,6 +114,10 @@ export default {
 			shutdownCountdownSecondsLeft: 0,
 			shutdownToastId: null as string | number | null,
 			listDirty: true,
+			listDirtyGen: 0,
+			listCleanSeq: 0,
+			listRefreshInFlight: false,
+			listRefreshQueued: false,
 			activePatchTicks: 0,
 			lastStatCountsSig: "",
 			lastTraySpeedSig: "",
@@ -624,8 +608,54 @@ export default {
 				logger.warn(`fetchTaskItem fail: ${e.message}`);
 			});
 		},
-		onDownloadStart(payload: { gid: string }) {
+		markListDirty() {
 			this.listDirty = true;
+			this.listDirtyGen += 1;
+		},
+		async runListRefresh(options: { light?: boolean } = {}) {
+			const taskStore = useTaskStore();
+			const startGen = this.listDirtyGen;
+			this.listRefreshInFlight = true;
+			let loaded = false;
+			try {
+				await taskStore.fetchList(options);
+				loaded = taskStore.hasLoadedCurrentList();
+			} catch {
+				loaded = false;
+			} finally {
+				this.listRefreshInFlight = false;
+			}
+
+			if (this.isDestroyed) {
+				this.listRefreshQueued = false;
+				return false;
+			}
+
+			if (loaded && this.listDirtyGen === startGen && !this.listRefreshQueued) {
+				this.listDirty = false;
+				this.listCleanSeq += 1;
+				this.activePatchTicks = 0;
+			}
+
+			if (this.listRefreshQueued) {
+				this.listRefreshQueued = false;
+				this.requestListRefresh();
+			}
+
+			return loaded;
+		},
+		requestListRefresh() {
+			if (this.isDestroyed) {
+				return;
+			}
+			if (this.listRefreshInFlight) {
+				this.listRefreshQueued = true;
+				return;
+			}
+			void this.runListRefresh();
+		},
+		onDownloadStart(payload: { gid: string }) {
+			this.markListDirty();
 			const { gid } = payload;
 			if (this.autoRetryResumingMap[gid]) {
 				delete this.autoRetryResumingMap[gid];
@@ -633,7 +663,7 @@ export default {
 				this.clearAutoRetryState(gid);
 			}
 			const taskStore = useTaskStore();
-			requestListRefresh();
+			this.requestListRefresh();
 			useAppStore().resetInterval();
 			this.ensurePolling();
 			requestSessionSave();
@@ -663,10 +693,10 @@ export default {
 			});
 		},
 		onDownloadPause(payload: { gid: string }) {
-			this.listDirty = true;
+			this.markListDirty();
 			const { gid } = payload;
 			const taskStore = useTaskStore();
-			requestListRefresh();
+			this.requestListRefresh();
 			requestSessionSave();
 			if (taskStore.currentTaskItem?.gid === gid) {
 				taskStore.updateCurrentTaskDetail();
@@ -707,7 +737,7 @@ export default {
 			}, 400);
 		},
 		onDownloadStop(payload: { gid: string }) {
-			this.listDirty = true;
+			this.markListDirty();
 			const { gid } = payload;
 			this.clearAutoRetryState(gid);
 			this.fetchTaskItem({ gid }).then((task) => {
@@ -720,7 +750,7 @@ export default {
 			});
 		},
 		onDownloadError(payload: { gid: string }) {
-			this.listDirty = true;
+			this.markListDirty();
 			const { gid } = payload;
 			this.fetchTaskItem({ gid }).then((task) => {
 				if (!task) {
@@ -807,9 +837,9 @@ export default {
 			});
 		},
 		onDownloadComplete(payload: { gid: string; seeded?: boolean }) {
-			this.listDirty = true;
+			this.markListDirty();
 			const taskStore = useTaskStore();
-			requestListRefresh();
+			this.requestListRefresh();
 			this.ensurePolling();
 			const { gid, seeded } = payload;
 			this.clearAutoRetryState(gid);
@@ -827,9 +857,9 @@ export default {
 			});
 		},
 		onBtDownloadComplete(payload: { gid: string; seeding?: boolean }) {
-			this.listDirty = true;
+			this.markListDirty();
 			const taskStore = useTaskStore();
-			requestListRefresh();
+			this.requestListRefresh();
 			this.ensurePolling();
 			const { gid, seeding } = payload;
 			this.clearAutoRetryState(gid);
@@ -848,8 +878,8 @@ export default {
 			});
 		},
 		onTaskListChanged() {
-			this.listDirty = true;
-			requestListRefresh();
+			this.markListDirty();
+			this.requestListRefresh();
 			void useAppStore().fetchGlobalStat();
 		},
 		async isSeedingInPlace(gid: string) {
@@ -1109,11 +1139,13 @@ export default {
 				const appStore = useAppStore();
 				const taskStore = useTaskStore();
 				const hidden = document.hidden;
+				const pollCleanSeq = this.listCleanSeq;
 				let activeTasksForLowSpeedCheck: DownloadTask[] = [];
 				let activeTasksFetched = false;
 				const wantsActiveRows =
 					!hidden &&
 					!this.listDirty &&
+					!this.listRefreshInFlight &&
 					(taskStore.currentList === "active" ||
 						(taskStore.currentList === "all" &&
 							this.activePatchTicks < 20 &&
@@ -1146,43 +1178,55 @@ export default {
 
 				await Promise.allSettled(jobs);
 
-				if (!hidden) {
+				if (!hidden && !this.isDestroyed) {
 					const stat = appStore.stat as Record<string, number>;
 					const countsSig = `${stat.numActive || 0}|${stat.numWaiting || 0}|${stat.numScheduled || 0}|${stat.numCompleted || 0}|${stat.numStoppedError || 0}`;
 					const countsChanged = countsSig !== this.lastStatCountsSig;
 					this.lastStatCountsSig = countsSig;
 
-					const dirty = this.listDirty || countsChanged;
+					if (countsChanged) {
+						this.markListDirty();
+					}
+
+					const dirty = this.listDirty;
 					const list = taskStore.currentList;
-					const hasFullActiveRows = wantsActiveRows && activeTasksFetched;
+					const refreshedDuringPoll = this.listCleanSeq !== pollCleanSeq;
+					const hasFullActiveRows =
+						wantsActiveRows && activeTasksFetched && !refreshedDuringPoll;
 					let handled = false;
-					if (hasFullActiveRows && list === "active" && !dirty) {
-						handled = taskStore.applyActiveList(activeTasksForLowSpeedCheck);
-					} else if (
-						hasFullActiveRows &&
-						list === "all" &&
-						!dirty &&
-						this.activePatchTicks < 20
-					) {
-						handled = taskStore.patchActiveTasksInAll(
-							activeTasksForLowSpeedCheck,
-						);
-						if (handled) {
-							this.activePatchTicks += 1;
+					if (!this.listRefreshInFlight && !dirty) {
+						if (refreshedDuringPoll && taskStore.hasLoadedCurrentList()) {
+							handled = true;
+						} else if (hasFullActiveRows && list === "active") {
+							handled = taskStore.applyActiveList(activeTasksForLowSpeedCheck);
+						} else if (
+							hasFullActiveRows &&
+							list === "all" &&
+							this.activePatchTicks < 20
+						) {
+							handled = taskStore.patchActiveTasksInAll(
+								activeTasksForLowSpeedCheck,
+							);
+							if (handled) {
+								this.activePatchTicks += 1;
+							}
+						} else if (
+							list !== "all" &&
+							list !== "active" &&
+							taskStore.hasLoadedCurrentList()
+						) {
+							handled = true;
 						}
-					} else if (
-						!dirty &&
-						list !== "all" &&
-						list !== "active" &&
-						taskStore.hasLoadedCurrentList()
-					) {
-						handled = true;
 					}
 
 					if (!handled) {
-						this.listDirty = false;
-						this.activePatchTicks = 0;
-						await taskStore.fetchList({ light: !dirty }).catch(() => {});
+						if (this.listRefreshInFlight) {
+							if (countsChanged) {
+								this.requestListRefresh();
+							}
+						} else {
+							await this.runListRefresh({ light: !dirty });
+						}
 					}
 				}
 
@@ -1217,7 +1261,7 @@ export default {
 				flushDownloadStatsMinute();
 				return;
 			}
-			this.listDirty = true;
+			this.markListDirty();
 			if (this.timer !== null) {
 				this.startPolling();
 				this.polling().catch(() => {});
@@ -1296,6 +1340,7 @@ export default {
 	},
 	beforeUnmount() {
 		this.isDestroyed = true;
+		this.listRefreshQueued = false;
 		document.removeEventListener("visibilitychange", this.onVisibilityChange);
 		if (sessionSaveTimer !== null) {
 			clearTimeout(sessionSaveTimer);

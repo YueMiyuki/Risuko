@@ -3,7 +3,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -18,7 +18,7 @@ use iroh::{
 };
 use iroh_blobs::{
     api::{
-        blobs::{AddPathOptions, ExportMode, ExportOptions, ImportMode},
+        blobs::{AddPathOptions, Blobs, ExportMode, ExportOptions, ImportMode},
         downloader::{DownloadProgressItem, Shuffled},
         Store,
     },
@@ -672,96 +672,51 @@ async fn run_receive(
     emit_receive_progress(events, id, &mut last_emit, total, total, true);
     path_handle.abort();
 
-    match format {
+    let planned: Vec<(Hash, PathBuf)> = match format {
         BlobFormat::Raw => {
             let name = files.first().map(|f| f.name.as_str()).unwrap_or("");
-            let target = dest_dir.join(sanitize_rel_path(name));
-            if let Some(parent) = target.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            let mut reserved = reserve_target_path(target).await?;
-            store
-                .blobs()
-                .export_with_opts(ExportOptions {
-                    hash,
-                    mode: ExportMode::TryReference,
-                    target: reserved.path().to_path_buf(),
-                })
-                .await?;
-            reserved.disarm();
+            vec![(hash, dest_dir.join(sanitize_rel_path(name)))]
         }
         _ => {
-            let collection = Collection::load(hash, &store).await?;
-            let mut created_dirs: HashSet<PathBuf> = HashSet::new();
-            let mut planned: Vec<(Hash, PathBuf)> = Vec::with_capacity(collection.len());
-            for (name, child) in collection.iter() {
-                let target = dest_dir.join(sanitize_rel_path(name));
-                if let Some(parent) = target.parent() {
-                    if !created_dirs.contains(parent) {
-                        tokio::fs::create_dir_all(parent).await?;
-                        created_dirs.insert(parent.to_path_buf());
-                    }
+            let collection = match Collection::load(hash, &store).await {
+                Ok(collection) => collection,
+                Err(err) => {
+                    let _ = store.shutdown().await;
+                    return Err(err.into());
                 }
-                planned.push((*child, target));
-            }
-            let reserved = reserve_collection_targets(planned).await?;
-            let groups = group_targets_by_hash(reserved);
-            if groups.len() <= 1 {
-                if let Some((child, group_targets)) = groups.into_iter().next() {
-                    for mut reserved in group_targets {
-                        store
-                            .blobs()
-                            .export_with_opts(ExportOptions {
-                                hash: child,
-                                mode: ExportMode::TryReference,
-                                target: reserved.path().to_path_buf(),
-                            })
-                            .await?;
-                        reserved.disarm();
-                    }
-                }
-            } else {
-                let concurrency = std::thread::available_parallelism()
-                    .map_or(4, |n| n.get())
-                    .clamp(1, 8);
-                let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
-                let mut set = tokio::task::JoinSet::new();
-                for (child, group_targets) in groups {
-                    let permit = sem.clone().acquire_owned().await?;
-                    let blobs = store.blobs().clone();
-                    set.spawn(async move {
-                        let _permit = permit;
-                        for mut reserved in group_targets {
-                            blobs
-                                .export_with_opts(ExportOptions {
-                                    hash: child,
-                                    mode: ExportMode::TryReference,
-                                    target: reserved.path().to_path_buf(),
-                                })
-                                .await?;
-                            reserved.disarm();
-                        }
-                        Ok::<(), anyhow::Error>(())
-                    });
-                }
-                while let Some(res) = set.join_next().await {
-                    match res {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            set.shutdown().await;
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            set.shutdown().await;
-                            return Err(err.into());
-                        }
-                    }
-                }
-            }
+            };
+            collection
+                .iter()
+                .map(|(name, child)| (*child, dest_dir.join(sanitize_rel_path(name))))
+                .collect()
         }
+    };
+
+    let staging = match StagingDir::create_in(dest_dir, id).await {
+        Ok(staging) => staging,
+        Err(err) => {
+            let _ = store.shutdown().await;
+            return Err(err);
+        }
+    };
+
+    let mut planned_exports: Vec<(Hash, PathBuf)> = Vec::with_capacity(planned.len());
+    let mut staged_entries: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(planned.len());
+    for (idx, (child, target)) in planned.into_iter().enumerate() {
+        let staged_path = staging.file_path(idx);
+        planned_exports.push((child, staged_path.clone()));
+        staged_entries.push((staged_path, target));
     }
 
+    let concurrency = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8);
+    let export_result = export_staged_groups(&store, planned_exports, concurrency).await;
     let _ = store.shutdown().await;
+    export_result?;
+
+    publish_staged_files(staged_entries).await?;
+    drop(staging);
     Ok(())
 }
 
@@ -854,18 +809,81 @@ fn collect_dir(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>) 
     Ok(())
 }
 
-struct ReservedTarget {
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct StagingDir {
     path: PathBuf,
+}
+
+impl StagingDir {
+    async fn create_in(dest_dir: &Path, id: &str) -> Result<Self> {
+        tokio::fs::create_dir_all(dest_dir).await.with_context(|| {
+            format!(
+                "failed to create destination directory {}",
+                dest_dir.display()
+            )
+        })?;
+        let dest_dir = dest_dir.to_path_buf();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || Self::create_in_sync(&dest_dir, &id))
+            .await
+            .context("staging directory creation task failed")?
+            .context("failed to create staging directory")
+    }
+
+    fn create_in_sync(dest_dir: &Path, id: &str) -> io::Result<Self> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for _ in 0..1024 {
+            let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = dest_dir.join(format!(".risuko-share-stage-{id}-{seq}"));
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "too many colliding staging directories in {}",
+                dest_dir.display()
+            ),
+        ))
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn file_path(&self, idx: usize) -> PathBuf {
+        self.path.join(idx.to_string())
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct RemoveOnDrop<'a> {
+    path: &'a Path,
     armed: bool,
 }
 
-impl ReservedTarget {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+impl<'a> RemoveOnDrop<'a> {
+    fn disarmed(path: &'a Path) -> Self {
+        Self { path, armed: false }
     }
 
-    fn path(&self) -> &Path {
-        &self.path
+    fn arm(&mut self) {
+        self.armed = true;
     }
 
     fn disarm(&mut self) {
@@ -873,10 +891,10 @@ impl ReservedTarget {
     }
 }
 
-impl Drop for ReservedTarget {
+impl Drop for RemoveOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(self.path);
         }
     }
 }
@@ -888,21 +906,66 @@ fn is_existing_entry_error(err: &io::Error, path: &Path) -> bool {
     ) || (err.kind() == io::ErrorKind::PermissionDenied && std::fs::symlink_metadata(path).is_ok())
 }
 
-fn try_reserve_file_sync(path: &Path) -> io::Result<bool> {
-    match std::fs::OpenOptions::new()
+fn try_publish_file_fallback_sync(staged_path: &Path, candidate: &Path) -> io::Result<bool> {
+    // Declare cleanup before opening `dst` so any open handle drops before removal on Windows.
+    let mut cleanup = RemoveOnDrop::disarmed(candidate);
+    let dst = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)
+        .open(candidate)
     {
-        Ok(_file) => Ok(true),
-        Err(err) if is_existing_entry_error(&err, path) => Ok(false),
-        Err(err) => Err(err),
+        Ok(file) => file,
+        Err(err) if is_existing_entry_error(&err, candidate) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    cleanup.arm();
+
+    #[cfg(unix)]
+    {
+        drop(dst);
+        match std::fs::rename(staged_path, candidate) {
+            Ok(()) => {
+                cleanup.disarm();
+                Ok(true)
+            }
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                std::fs::copy(staged_path, candidate)?;
+                cleanup.disarm();
+                let _ = std::fs::remove_file(staged_path);
+                Ok(true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut dst = dst;
+        let mut src = std::fs::File::open(staged_path)?;
+        std::io::copy(&mut src, &mut dst)?;
+        drop(dst);
+        drop(src);
+        cleanup.disarm();
+        let _ = std::fs::remove_file(staged_path);
+        Ok(true)
     }
 }
 
-fn reserve_target_path_sync(target: PathBuf) -> io::Result<ReservedTarget> {
-    if try_reserve_file_sync(&target)? {
-        return Ok(ReservedTarget::new(target));
+fn try_publish_file_sync(staged_path: &Path, candidate: &Path) -> io::Result<bool> {
+    match std::fs::hard_link(staged_path, candidate) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(staged_path);
+            Ok(true)
+        }
+        Err(err) if is_existing_entry_error(&err, candidate) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(err),
+        Err(_) => try_publish_file_fallback_sync(staged_path, candidate),
+    }
+}
+
+fn publish_staged_file_sync(staged_path: &Path, target: PathBuf) -> io::Result<PathBuf> {
+    if try_publish_file_sync(staged_path, &target)? {
+        return Ok(target);
     }
     let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = target
@@ -919,8 +982,8 @@ fn reserve_target_path_sync(target: PathBuf) -> io::Result<ReservedTarget> {
             None => format!("{stem} ({n})"),
         };
         let candidate = parent.join(name);
-        if try_reserve_file_sync(&candidate)? {
-            return Ok(ReservedTarget::new(candidate));
+        if try_publish_file_sync(staged_path, &candidate)? {
+            return Ok(candidate);
         }
     }
     Err(io::Error::new(
@@ -929,26 +992,99 @@ fn reserve_target_path_sync(target: PathBuf) -> io::Result<ReservedTarget> {
     ))
 }
 
-async fn reserve_target_path(target: PathBuf) -> Result<ReservedTarget> {
-    tokio::task::spawn_blocking(move || reserve_target_path_sync(target))
-        .await
-        .context("target path reservation task failed")?
-        .context("failed to reserve destination path")
-}
-
-async fn reserve_collection_targets(
-    planned: Vec<(Hash, PathBuf)>,
-) -> Result<Vec<(Hash, ReservedTarget)>> {
-    tokio::task::spawn_blocking(move || -> io::Result<Vec<(Hash, ReservedTarget)>> {
-        let mut reserved = Vec::with_capacity(planned.len());
-        for (child, target) in planned {
-            reserved.push((child, reserve_target_path_sync(target)?));
+async fn publish_staged_files(staged_entries: Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+        for (_, target) in &staged_entries {
+            if let Some(parent) = target.parent() {
+                if !parent.as_os_str().is_empty() && !created_dirs.contains(parent) {
+                    std::fs::create_dir_all(parent)?;
+                    created_dirs.insert(parent.to_path_buf());
+                }
+            }
         }
-        Ok(reserved)
+        for (staged_path, target) in staged_entries {
+            publish_staged_file_sync(&staged_path, target)?;
+        }
+        Ok(())
     })
     .await
-    .context("collection target reservation task failed")?
-    .context("failed to reserve collection destination path")
+    .context("staged file publication task failed")?
+    .context("failed to publish received file")
+}
+
+async fn export_hash_group(blobs: &Blobs, hash: Hash, staged_paths: Vec<PathBuf>) -> Result<()> {
+    for staged_path in staged_paths {
+        blobs
+            .export_with_opts(ExportOptions {
+                hash,
+                mode: ExportMode::TryReference,
+                target: staged_path,
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+async fn run_bounded_groups<T, F, Fut>(
+    groups: impl IntoIterator<Item = T>,
+    concurrency: usize,
+    mut run_group: F,
+) -> Result<()>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let concurrency = concurrency.max(1);
+    let mut iter = groups.into_iter();
+    let mut set = tokio::task::JoinSet::new();
+
+    for _ in 0..concurrency {
+        let Some(group) = iter.next() else {
+            break;
+        };
+        set.spawn(run_group(group));
+    }
+
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(())) => {
+                if let Some(group) = iter.next() {
+                    set.spawn(run_group(group));
+                }
+            }
+            Ok(Err(err)) => {
+                set.shutdown().await;
+                return Err(err);
+            }
+            Err(err) => {
+                set.shutdown().await;
+                return Err(err.into());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn export_staged_groups(
+    store: &Store,
+    planned_exports: Vec<(Hash, PathBuf)>,
+    concurrency: usize,
+) -> Result<()> {
+    let groups = group_targets_by_hash(planned_exports);
+    if groups.len() <= 1 {
+        if let Some((child, staged_paths)) = groups.into_iter().next() {
+            export_hash_group(store.blobs(), child, staged_paths).await?;
+        }
+        return Ok(());
+    }
+
+    run_bounded_groups(groups, concurrency, |(child, staged_paths)| {
+        let blobs = store.blobs().clone();
+        async move { export_hash_group(&blobs, child, staged_paths).await }
+    })
+    .await
 }
 
 fn group_targets_by_hash<T>(items: Vec<(Hash, T)>) -> Vec<(Hash, Vec<T>)> {
@@ -1377,73 +1513,217 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reserve_target_path_tracks_collisions_matches_filesystem_identity_and_cleans_up() {
+    async fn publish_staged_file_tracks_collisions_matches_filesystem_identity_and_cleans_up() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path();
         std::fs::write(dest.join("plain.txt"), b"existing").unwrap();
         std::fs::create_dir(dest.join("subdir")).unwrap();
 
-        let first = reserve_target_path(dest.join("plain.txt")).await.unwrap();
-        let second = reserve_target_path(dest.join("plain.txt")).await.unwrap();
-        let colliding_suffix = reserve_target_path(dest.join("plain (1).txt"))
-            .await
-            .unwrap();
-        let untouched = reserve_target_path(dest.join("unique.txt")).await.unwrap();
-        let dir_collision = reserve_target_path(dest.join("subdir")).await.unwrap();
+        let staging = StagingDir::create_in(dest, "pub-test").await.unwrap();
+        let staging_path = staging.path().to_path_buf();
+        assert!(staging_path.is_dir());
+        assert!(staging_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".risuko-share-stage-pub-test-"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&staging_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
 
-        assert_eq!(first.path(), dest.join("plain (1).txt"));
-        assert_eq!(second.path(), dest.join("plain (2).txt"));
-        assert_eq!(colliding_suffix.path(), dest.join("plain (1) (1).txt"));
-        assert_eq!(untouched.path(), dest.join("unique.txt"));
-        assert_eq!(dir_collision.path(), dest.join("subdir (1)"));
+        let mut next_idx = 0usize;
+        let mut publish = |target: PathBuf, content: &[u8]| -> PathBuf {
+            let staged = staging.file_path(next_idx);
+            next_idx += 1;
+            std::fs::write(&staged, content).unwrap();
+            let published = publish_staged_file_sync(&staged, target).unwrap();
+            assert!(
+                !staged.exists(),
+                "staged file should be removed after publish"
+            );
+            assert_eq!(std::fs::read(&published).unwrap(), content);
+            published
+        };
+
+        let first = publish(dest.join("plain.txt"), b"first");
+        let second = publish(dest.join("plain.txt"), b"second");
+        let colliding_suffix = publish(dest.join("plain (1).txt"), b"suffix");
+        let untouched = publish(dest.join("unique.txt"), b"unique");
+        let dir_collision = publish(dest.join("subdir"), b"dir-file");
+
+        assert_eq!(first, dest.join("plain (1).txt"));
+        assert_eq!(second, dest.join("plain (2).txt"));
+        assert_eq!(colliding_suffix, dest.join("plain (1) (1).txt"));
+        assert_eq!(untouched, dest.join("unique.txt"));
+        assert_eq!(dir_collision, dest.join("subdir (1)"));
 
         let case_collides = std::fs::symlink_metadata(dest.join("UNIQUE.TXT")).is_ok();
-        let upper = reserve_target_path(dest.join("UNIQUE.TXT")).await.unwrap();
+        let upper = publish(dest.join("UNIQUE.TXT"), b"upper");
         if case_collides {
-            assert_eq!(upper.path(), dest.join("UNIQUE (1).TXT"));
+            assert_eq!(upper, dest.join("UNIQUE (1).TXT"));
         } else {
-            assert_eq!(upper.path(), dest.join("UNIQUE.TXT"));
+            assert_eq!(upper, dest.join("UNIQUE.TXT"));
         }
+        assert_eq!(std::fs::read(dest.join("unique.txt")).unwrap(), b"unique");
 
-        let nfc = reserve_target_path(dest.join("\u{00E9}.txt"))
-            .await
-            .unwrap();
-        assert_eq!(nfc.path(), dest.join("\u{00E9}.txt"));
+        let nfc = publish(dest.join("\u{00E9}.txt"), b"nfc");
+        assert_eq!(nfc, dest.join("\u{00E9}.txt"));
         let unicode_collides = std::fs::symlink_metadata(dest.join("e\u{0301}.txt")).is_ok();
-        let nfd = reserve_target_path(dest.join("e\u{0301}.txt"))
-            .await
-            .unwrap();
+        let nfd = publish(dest.join("e\u{0301}.txt"), b"nfd");
         if unicode_collides {
-            assert_eq!(nfd.path(), dest.join("e\u{0301} (1).txt"));
+            assert_eq!(nfd, dest.join("e\u{0301} (1).txt"));
         } else {
-            assert_eq!(nfd.path(), dest.join("e\u{0301}.txt"));
+            assert_eq!(nfd, dest.join("e\u{0301}.txt"));
         }
 
-        let bare = reserve_target_path(dest.join("trailing")).await.unwrap();
-        assert_eq!(bare.path(), dest.join("trailing"));
+        let bare = publish(dest.join("trailing"), b"bare");
+        assert_eq!(bare, dest.join("trailing"));
         let dot_collides = std::fs::symlink_metadata(dest.join("trailing.")).is_ok();
-        let dotted = reserve_target_path(dest.join("trailing.")).await.unwrap();
+        let dotted = publish(dest.join("trailing."), b"dotted");
         if dot_collides {
-            assert_eq!(dotted.path(), dest.join("trailing (1)"));
+            assert_eq!(dotted, dest.join("trailing (1)"));
         } else {
-            assert_eq!(dotted.path(), dest.join("trailing."));
+            assert_eq!(dotted, dest.join("trailing."));
         }
 
-        let temp_reserved = reserve_target_path(dest.join("ephemeral.txt"))
-            .await
-            .unwrap();
-        let temp_path = temp_reserved.path().to_path_buf();
-        assert!(temp_path.exists());
-        drop(temp_reserved);
-        assert!(!temp_path.exists());
+        // Verify the fallback publisher used when hard_link is unsupported never replaces existing entries.
+        let fallback_staged = staging.file_path(next_idx);
+        next_idx += 1;
+        std::fs::write(&fallback_staged, b"fallback-payload").unwrap();
+        assert!(
+            !try_publish_file_fallback_sync(&fallback_staged, &dest.join("plain.txt")).unwrap()
+        );
+        assert!(!try_publish_file_fallback_sync(&fallback_staged, &dest.join("subdir")).unwrap());
+        assert!(fallback_staged.exists());
+        assert!(
+            try_publish_file_fallback_sync(&fallback_staged, &dest.join("fallback.txt")).unwrap()
+        );
+        assert!(!fallback_staged.exists());
+        assert_eq!(
+            std::fs::read(dest.join("fallback.txt")).unwrap(),
+            b"fallback-payload"
+        );
 
-        let mut kept = reserve_target_path(dest.join("kept.txt")).await.unwrap();
-        let kept_path = kept.path().to_path_buf();
-        kept.disarm();
-        drop(kept);
-        assert!(kept_path.exists());
+        // Dropping StagingDir cleans up the staging directory and any unpublished files.
+        let leftover = staging.file_path(next_idx);
+        std::fs::write(&leftover, b"leftover").unwrap();
+        assert!(leftover.exists());
+        drop(staging);
+        assert!(!staging_path.exists());
 
         assert_eq!(std::fs::read(dest.join("plain.txt")).unwrap(), b"existing");
+    }
+
+    #[tokio::test]
+    async fn run_bounded_groups_stops_before_starting_next_group_after_failure_at_concurrency_one()
+    {
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let err = run_bounded_groups(0..3usize, 1, |idx| {
+            let started = started.clone();
+            async move {
+                started.lock().unwrap().push(idx);
+                if idx == 0 {
+                    anyhow::bail!("group 0 failed");
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "group 0 failed");
+        assert_eq!(*started.lock().unwrap(), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn run_bounded_groups_bounds_concurrency_and_skips_queued_groups_on_error() {
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_started = Arc::new(tokio::sync::Notify::new());
+
+        let err = run_bounded_groups(0..4usize, 2, |idx| {
+            let started = started.clone();
+            let active = active.clone();
+            let max_active = max_active.clone();
+            let first_started = first_started.clone();
+            async move {
+                started.lock().unwrap().push(idx);
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active.fetch_max(current, Ordering::SeqCst);
+                if idx == 0 {
+                    first_started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                if idx == 1 {
+                    first_started.notified().await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    anyhow::bail!("group 1 failed");
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "group 1 failed");
+        assert!(max_active.load(Ordering::SeqCst) <= 2);
+        let mut started = started.lock().unwrap().clone();
+        started.sort();
+        assert_eq!(started, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn export_staged_groups_at_concurrency_one_does_not_export_second_group_after_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs_dir = dir.path().join("store");
+        let dest = dir.path().join("dest");
+        std::fs::create_dir_all(&blobs_dir).unwrap();
+        let store: Store = FsStore::load(&blobs_dir).await.unwrap().into();
+
+        let src_file = dir.path().join("ok.bin");
+        std::fs::write(&src_file, vec![0xABu8; 32 * 1024]).unwrap();
+        let added = store
+            .blobs()
+            .add_path_with_opts(AddPathOptions {
+                path: src_file,
+                mode: ImportMode::Copy,
+                format: BlobFormat::Raw,
+            })
+            .await
+            .unwrap();
+        let missing_hash = Hash::new(b"definitely-missing-from-store");
+
+        let staging = StagingDir::create_in(&dest, "fail-fast").await.unwrap();
+        let staging_path = staging.path().to_path_buf();
+        let second_staged = staging.file_path(1);
+
+        let result = export_staged_groups(
+            &store,
+            vec![
+                (missing_hash, staging.file_path(0)),
+                (added.hash, second_staged.clone()),
+            ],
+            1,
+        )
+        .await;
+        let _ = store.shutdown().await;
+
+        assert!(result.is_err());
+        assert!(
+            !second_staged.exists(),
+            "second group must never be started after first group fails"
+        );
+        drop(staging);
+        assert!(!staging_path.exists());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
     }
 
     #[test]
@@ -1499,7 +1779,76 @@ mod tests {
         assert_eq!(std::fs::read(dest.join("copy2.bin")).unwrap(), identical);
         assert_eq!(std::fs::read(dest.join("copy3.bin")).unwrap(), identical);
         assert_eq!(std::fs::read(dest.join("other.bin")).unwrap(), distinct);
+        assert_eq!(
+            std::fs::read_dir(&dest).unwrap().count(),
+            4,
+            "staging directory should be removed after publication"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m1 = std::fs::metadata(dest.join("copy1.bin")).unwrap();
+            let m2 = std::fs::metadata(dest.join("copy2.bin")).unwrap();
+            let m3 = std::fs::metadata(dest.join("copy3.bin")).unwrap();
+            assert_ne!(m1.ino(), m2.ino());
+            assert_ne!(m2.ino(), m3.ino());
+            assert_ne!(m1.ino(), m3.ino());
+            assert_eq!(m1.nlink(), 1);
+            assert_eq!(m2.nlink(), 1);
+            assert_eq!(m3.nlink(), 1);
+        }
+
+        // Mutating one copy in place must not mutate sibling copies (not hard-linked together).
+        {
+            use std::io::Write;
+            let mut copy1 = std::fs::OpenOptions::new()
+                .write(true)
+                .open(dest.join("copy1.bin"))
+                .unwrap();
+            copy1.write_all(b"MUTATED!").unwrap();
+        }
+        assert_eq!(std::fs::read(dest.join("copy2.bin")).unwrap(), identical);
+        assert_eq!(std::fs::read(dest.join("copy3.bin")).unwrap(), identical);
         sender.cancel("t4").await;
+    }
+
+    #[tokio::test]
+    async fn a_received_single_file_publishes_without_clobbering_existing_file() {
+        let sending = tempfile::tempdir().unwrap();
+        let receiving = tempfile::tempdir().unwrap();
+        let src = sending.path().join("single.bin");
+        let payload = vec![0x5Au8; 64 * 1024];
+        std::fs::write(&src, &payload).unwrap();
+        let dest = receiving.path().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("single.bin"), b"existing single").unwrap();
+        let data = receiving.path().join("data");
+
+        let (send_tx, _send_rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = ShareManager::new(sending.path().join("data"), send_tx);
+        let info = sender
+            .start_send("t5".to_string(), vec![src])
+            .await
+            .unwrap();
+
+        let (recv_tx, mut recv_rx) = tokio::sync::mpsc::unbounded_channel();
+        let receiver = ShareManager::new(data.clone(), recv_tx);
+        receiver
+            .start_receive("t5".to_string(), info.ticket, dest.clone(), info.files)
+            .unwrap();
+
+        let outcome = wait_for_outcome(&mut recv_rx, "t5").await;
+        assert!(matches!(outcome, ShareEvent::Completed), "{outcome:?}");
+        wait_until_gone(&data.join("recv-t5")).await;
+
+        assert_eq!(
+            std::fs::read(dest.join("single.bin")).unwrap(),
+            b"existing single"
+        );
+        assert_eq!(std::fs::read(dest.join("single (1).bin")).unwrap(), payload);
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
+        sender.cancel("t5").await;
     }
 
     #[tokio::test]

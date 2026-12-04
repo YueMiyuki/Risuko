@@ -163,17 +163,17 @@ impl CookieStore {
     pub fn remove(&self, host: &str) -> Result<bool, String> {
         let host = host.to_ascii_lowercase();
         let persist = self.persist_lock.lock();
-        let mut next = {
-            let s = self.state.read();
-            if !s.entries.contains_key(&host) {
+        // Revoke in memory before persisting so a disk write failure cannot
+        // keep serving deleted or invalidated credentials to new downloads.
+        let snapshot = {
+            let mut s = self.state.write();
+            if s.entries.remove(&host).is_none() {
                 return Ok(false);
             }
             s.clone()
         };
-        next.entries.remove(&host);
-        let json = serialize_store(&next)?;
+        let json = serialize_store(&snapshot)?;
         self.write_serialized(&persist, &json)?;
-        *self.state.write() = next;
         Ok(true)
     }
 
@@ -186,10 +186,13 @@ impl CookieStore {
 
     pub fn clear(&self) -> Result<(), String> {
         let persist = self.persist_lock.lock();
-        let next = StoreFile::default();
-        let json = serialize_store(&next)?;
+        // Revoke all in-memory entries before persisting so a disk write
+        // failure cannot keep serving cleared credentials to new downloads.
+        {
+            self.state.write().entries.clear();
+        }
+        let json = serialize_store(&StoreFile::default())?;
         self.write_serialized(&persist, &json)?;
-        *self.state.write() = next;
         Ok(())
     }
 
@@ -518,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_persist_leaves_in_memory_state_unchanged() {
+    fn failed_upsert_leaves_in_memory_state_unchanged() {
         let dir = TempDir::new().unwrap();
         let store = CookieStore::new(dir.path());
         store.upsert(dummy_entry("kept.example")).unwrap();
@@ -536,11 +539,48 @@ mod tests {
             .find_for_url("https://uncommitted.example/a")
             .is_none());
         assert!(failing.find_for_url("https://kept.example/a").is_some());
+    }
 
-        assert!(failing.remove("kept.example").is_err());
-        assert!(failing.find_for_url("https://kept.example/a").is_some());
+    #[test]
+    fn failed_remove_immediately_revokes_entry_in_memory() {
+        let dir = TempDir::new().unwrap();
+        let store = CookieStore::new(dir.path());
+        store.upsert(dummy_entry("evicted.example")).unwrap();
+        store.upsert(dummy_entry("other.example")).unwrap();
+
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let failing = CookieStore {
+            path: blocker.join(STORE_FILE),
+            state: RwLock::new(store.state.read().clone()),
+            persist_lock: Mutex::new(()),
+        };
+
+        assert!(failing.remove("evicted.example").is_err());
+        assert!(failing.find_for_url("https://evicted.example/a").is_none());
+        let remaining: Vec<String> = failing.list().into_iter().map(|e| e.host).collect();
+        assert_eq!(remaining, vec!["other.example"]);
+        assert_eq!(failing.remove("evicted.example"), Ok(false));
+    }
+
+    #[test]
+    fn failed_clear_immediately_revokes_all_entries_in_memory() {
+        let dir = TempDir::new().unwrap();
+        let store = CookieStore::new(dir.path());
+        store.upsert(dummy_entry("first.example")).unwrap();
+        store.upsert(dummy_entry("second.example")).unwrap();
+
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let failing = CookieStore {
+            path: blocker.join(STORE_FILE),
+            state: RwLock::new(store.state.read().clone()),
+            persist_lock: Mutex::new(()),
+        };
 
         assert!(failing.clear().is_err());
-        assert!(failing.find_for_url("https://kept.example/a").is_some());
+        assert!(failing.find_for_url("https://first.example/a").is_none());
+        assert!(failing.find_for_url("https://second.example/a").is_none());
+        assert!(failing.list().is_empty());
     }
 }

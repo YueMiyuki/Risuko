@@ -450,17 +450,51 @@ pub(crate) fn temp_dir_prefix(gid: &str, uri: &str, out: &str) -> String {
     temp_dir_prefix_for_filename(gid, &filename)
 }
 
-pub fn migrate_temp_dirs(old_gid: &str, new_gid: &str, dir: &str, uri: &str, out: &str) {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TempDirMigrationOutcome {
+    pub migrated: usize,
+    pub failed: usize,
+    pub read_failed: bool,
+}
+
+impl TempDirMigrationOutcome {
+    pub fn is_complete(&self) -> bool {
+        !self.read_failed && self.failed == 0
+    }
+}
+
+pub fn migrate_temp_dirs(
+    old_gid: &str,
+    new_gid: &str,
+    dir: &str,
+    uri: &str,
+    out: &str,
+) -> TempDirMigrationOutcome {
+    let mut outcome = TempDirMigrationOutcome::default();
     let filename = resolved_filename(uri, out);
     let old_prefix = temp_dir_prefix_for_filename(old_gid, &filename);
     let new_prefix = temp_dir_prefix_for_filename(new_gid, &filename);
     if old_prefix == new_prefix {
-        return;
+        return outcome;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return outcome,
+        Err(e) => {
+            tracing::warn!("[m3u8] Failed to read temp dir container {dir}: {e}");
+            outcome.read_failed = true;
+            return outcome;
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                tracing::warn!("[m3u8] Failed to read directory entry in {dir}: {e}");
+                outcome.read_failed = true;
+                continue;
+            }
+        };
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let Some(hash) = name.strip_prefix(&old_prefix) else {
@@ -469,21 +503,52 @@ pub fn migrate_temp_dirs(old_gid: &str, new_gid: &str, dir: &str, uri: &str, out
         if !is_hash16(hash) {
             continue;
         }
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    "[m3u8] Failed to inspect temp dir {}: {e}",
+                    entry.path().display()
+                );
+                outcome.failed += 1;
+                continue;
+            }
         }
         let target = Path::new(dir).join(format!("{new_prefix}{hash}"));
-        if target.exists() {
-            continue;
+        match std::fs::symlink_metadata(&target) {
+            Ok(_) => {
+                tracing::warn!(
+                    "[m3u8] Cannot migrate temp dir {} -> {}: target already exists",
+                    entry.path().display(),
+                    target.display()
+                );
+                outcome.failed += 1;
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    "[m3u8] Failed to check migration target {}: {e}",
+                    target.display()
+                );
+                outcome.failed += 1;
+                continue;
+            }
         }
-        if let Err(e) = std::fs::rename(entry.path(), &target) {
-            tracing::warn!(
-                "[m3u8] Failed to migrate temp dir {} -> {}: {e}",
-                entry.path().display(),
-                target.display()
-            );
+        match std::fs::rename(entry.path(), &target) {
+            Ok(()) => outcome.migrated += 1,
+            Err(e) => {
+                tracing::warn!(
+                    "[m3u8] Failed to migrate temp dir {} -> {}: {e}",
+                    entry.path().display(),
+                    target.display()
+                );
+                outcome.failed += 1;
+            }
         }
     }
+    outcome
 }
 
 pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
@@ -936,13 +1001,22 @@ mod tests {
         }
         std::fs::write(old_dir.join("seg0.ts"), b"segment-data").unwrap();
 
-        migrate_temp_dirs(
+        let outcome = migrate_temp_dirs(
             "old",
             "0123456789abcdef",
             root.path().to_str().unwrap(),
             url,
             "video.ts",
         );
+        assert_eq!(
+            outcome,
+            TempDirMigrationOutcome {
+                migrated: 1,
+                failed: 0,
+                read_failed: false,
+            }
+        );
+        assert!(outcome.is_complete());
 
         assert!(!old_dir.exists());
         assert_eq!(
@@ -968,12 +1042,20 @@ mod tests {
         std::fs::create_dir_all(&long_old).unwrap();
         std::fs::write(long_old.join("seg1.ts"), b"long-seg").unwrap();
 
-        migrate_temp_dirs(
+        let long_outcome = migrate_temp_dirs(
             "dup",
             "0123456789abcdef",
             root.path().to_str().unwrap(),
             url,
             &long_name,
+        );
+        assert_eq!(
+            long_outcome,
+            TempDirMigrationOutcome {
+                migrated: 1,
+                failed: 0,
+                read_failed: false,
+            }
         );
 
         assert!(!long_old.exists());
@@ -981,6 +1063,180 @@ mod tests {
             std::fs::read(long_new.join("seg1.ts")).unwrap(),
             b"long-seg"
         );
+    }
+
+    #[test]
+    fn migrate_temp_dirs_reports_conflict_and_completes_once_resolved() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let two = [seg("https://e.com/2.ts")];
+        let new_gid = "0123456789abcdef";
+
+        let old_first = root
+            .path()
+            .join(temp_dir_name_for("old", "video.ts", url, &one, 0));
+        let new_first = root
+            .path()
+            .join(temp_dir_name_for(new_gid, "video.ts", url, &one, 0));
+        let old_second = root
+            .path()
+            .join(temp_dir_name_for("old", "video.ts", url, &two, 0));
+        let new_second = root
+            .path()
+            .join(temp_dir_name_for(new_gid, "video.ts", url, &two, 0));
+
+        std::fs::create_dir_all(&old_first).unwrap();
+        std::fs::create_dir_all(&old_second).unwrap();
+        std::fs::create_dir_all(&new_second).unwrap();
+        std::fs::write(old_first.join("seg0.ts"), b"first").unwrap();
+        std::fs::write(old_second.join("seg1.ts"), b"second").unwrap();
+
+        let partial = migrate_temp_dirs(
+            "old",
+            new_gid,
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(
+            partial,
+            TempDirMigrationOutcome {
+                migrated: 1,
+                failed: 1,
+                read_failed: false,
+            }
+        );
+        assert!(!partial.is_complete());
+        assert!(!old_first.exists());
+        assert_eq!(std::fs::read(new_first.join("seg0.ts")).unwrap(), b"first");
+        assert!(old_second.exists());
+
+        std::fs::remove_dir_all(&new_second).unwrap();
+        let finished = migrate_temp_dirs(
+            "old",
+            new_gid,
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(
+            finished,
+            TempDirMigrationOutcome {
+                migrated: 1,
+                failed: 0,
+                read_failed: false,
+            }
+        );
+        assert!(finished.is_complete());
+        assert!(!old_second.exists());
+        assert_eq!(std::fs::read(new_first.join("seg0.ts")).unwrap(), b"first");
+        assert_eq!(
+            std::fs::read(new_second.join("seg1.ts")).unwrap(),
+            b"second"
+        );
+    }
+
+    #[test]
+    fn migrate_temp_dirs_distinguishes_missing_dir_from_read_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let missing = root.path().join("does-not-exist");
+        let missing_outcome = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            missing.to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(missing_outcome, TempDirMigrationOutcome::default());
+        assert!(missing_outcome.is_complete());
+
+        let not_a_dir = root.path().join("file-not-dir");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let read_err = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            not_a_dir.to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(
+            read_err,
+            TempDirMigrationOutcome {
+                migrated: 0,
+                failed: 0,
+                read_failed: true,
+            }
+        );
+        assert!(!read_err.is_complete());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_temp_dirs_reports_failed_rename_in_read_only_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses directory write permission bits on Unix.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let old_dir = root
+            .path()
+            .join(temp_dir_name_for("old", "video.ts", url, &one, 0));
+        let new_dir = root.path().join(temp_dir_name_for(
+            "0123456789abcdef",
+            "video.ts",
+            url,
+            &one,
+            0,
+        ));
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("seg0.ts"), b"segment").unwrap();
+
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            failed,
+            TempDirMigrationOutcome {
+                migrated: 0,
+                failed: 1,
+                read_failed: false,
+            }
+        );
+        assert!(!failed.is_complete());
+        assert!(old_dir.exists());
+        assert!(!new_dir.exists());
+
+        let recovered = migrate_temp_dirs(
+            "old",
+            "0123456789abcdef",
+            root.path().to_str().unwrap(),
+            url,
+            "video.ts",
+        );
+        assert_eq!(
+            recovered,
+            TempDirMigrationOutcome {
+                migrated: 1,
+                failed: 0,
+                read_failed: false,
+            }
+        );
+        assert!(recovered.is_complete());
+        assert!(!old_dir.exists());
+        assert_eq!(std::fs::read(new_dir.join("seg0.ts")).unwrap(), b"segment");
     }
 
     #[tokio::test]
