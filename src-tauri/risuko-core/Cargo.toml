@@ -6,6 +6,7 @@ authors.workspace = true
 edition.workspace = true
 
 [build-dependencies]
+flate2 = "1"
 serde_json = { workspace = true }
 
 [dependencies]
@@ -35,7 +36,8 @@ async-trait = "0.1"
 futures-util = "0.3"
 futures-channel = "0.3"
 directories = "6"
-qrcode = "0.15"
+flate2 = "1"
+qrcode = { version = "0.15", default-features = false }
 sys-locale = "0.3"
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"

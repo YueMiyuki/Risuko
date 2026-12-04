@@ -4,6 +4,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use serde_json::Value;
 
 fn flatten_value(area: &str, prefix: &str, value: &Value, out: &mut BTreeMap<String, String>) {
@@ -68,20 +70,22 @@ fn main() {
     let dest = out_dir.join("locales_gen.rs");
     let mut out = fs::File::create(&dest).expect("create locales_gen.rs");
 
-    writeln!(
-        out,
-        "pub const LOCALE_TABLES: &[(&str, &[(&str, &str)])] = &["
-    )
-    .unwrap();
-    for tag in &tags {
+    writeln!(out, "pub const LOCALE_BLOBS: &[(&str, &[u8])] = &[").unwrap();
+    for (idx, tag) in tags.iter().enumerate() {
         let dir = locales_root.join(tag);
         println!("cargo:rerun-if-changed={}", dir.display());
         let map = read_locale_dir(&dir);
-        writeln!(out, "    ({tag:?}, &[").unwrap();
-        for (k, v) in map {
-            writeln!(out, "        ({k:?}, {v:?}),").unwrap();
-        }
-        writeln!(out, "    ]),").unwrap();
+        let raw_json = serde_json::to_vec(&map).expect("serialize locale json");
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&raw_json).expect("compress locale");
+        let compressed = encoder.finish().expect("finish locale compression");
+        let bin_name = format!("locale_{idx}.bin");
+        fs::write(out_dir.join(&bin_name), compressed).expect("write compressed locale");
+        writeln!(
+            out,
+            "    ({tag:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{bin_name}\"))),"
+        )
+        .unwrap();
     }
     writeln!(out, "];").unwrap();
 }

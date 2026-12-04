@@ -49,11 +49,56 @@ rust-version.workspace = true
 linker_messages = "allow"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 strip = "symbols"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+[profile.release.package.risuko-util]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.blake3]
+opt-level = 3
+
+[profile.release.package.cbc]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.md-5]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.num-bigint]
+opt-level = 3
+
+[profile.release.package.rcgen]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.rust-par2]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
 
 [profile.dev]
 debug = "line-tables-only"

@@ -1,6 +1,9 @@
 pub mod shell;
 pub mod ui;
 
+use std::borrow::Cow;
+
+use gpui_kit::{AssetSource, Result, SharedString};
 use risuko_core::RisukoCore;
 use serde_json::Value;
 
@@ -8,6 +11,35 @@ use crate::shell::{
     app_menu, clipboard_watcher, os_services, single_instance, tray, windows, ShellBus,
 };
 use crate::ui::theme::apply_risuko_theme;
+
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        Activity, ChartBar, Clock, FilePlus, FileUp, FolderUp, LayoutGrid, LayoutList, Pencil,
+        Rows3, Share2, Trash, X,
+    ]
+);
+
+struct RisukoAssets;
+
+impl AssetSource for RisukoAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = ExtraIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut items = gpui_kit::assets::Assets.list(path)?;
+        for extra in ExtraIcons.list(path)? {
+            if !items.contains(&extra) {
+                items.push(extra);
+            }
+        }
+        Ok(items)
+    }
+}
 
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
@@ -45,7 +77,7 @@ pub fn run() {
     let initial_args = args;
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(RisukoAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_global(bus.clone());
@@ -63,4 +95,59 @@ pub fn run() {
                 single_instance::dispatch_forwarded_args(&bus, &initial_args);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::assets::IconName;
+    use gpui_kit::AssetSource as _;
+
+    use super::RisukoAssets;
+
+    #[test]
+    fn all_desktop_icons_resolve_from_risuko_assets() {
+        let icons = [
+            IconName::Activity,
+            IconName::ArrowDown,
+            IconName::ArrowUp,
+            IconName::Calendar,
+            IconName::ChartBar,
+            IconName::ChevronDown,
+            IconName::ChevronRight,
+            IconName::CircleAlert,
+            IconName::CircleCheck,
+            IconName::Clock,
+            IconName::Copy,
+            IconName::ExternalLink,
+            IconName::FilePlus,
+            IconName::FileText,
+            IconName::FileUp,
+            IconName::FolderOpen,
+            IconName::FolderUp,
+            IconName::Info,
+            IconName::LayoutGrid,
+            IconName::LayoutList,
+            IconName::PanelLeftClose,
+            IconName::PanelLeftOpen,
+            IconName::Pause,
+            IconName::Pencil,
+            IconName::Play,
+            IconName::Plus,
+            IconName::RefreshCw,
+            IconName::RotateCw,
+            IconName::Rows3,
+            IconName::Settings,
+            IconName::Share2,
+            IconName::Trash,
+            IconName::X,
+        ];
+        for icon in icons {
+            let path = icon.path();
+            let data = RisukoAssets
+                .load(&path)
+                .expect("asset load")
+                .expect("asset present");
+            assert!(!data.is_empty(), "empty icon svg: {path}");
+        }
+    }
 }

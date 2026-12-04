@@ -1,8 +1,15 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use flate2::read::ZlibDecoder;
 
 include!(concat!(env!("OUT_DIR"), "/locales_gen.rs"));
 
 pub const REFERENCE_LOCALE: &str = "en-US";
+
+type LocaleMap = Arc<HashMap<String, String>>;
+
+static LOCALE_CACHE: OnceLock<Mutex<HashMap<&'static str, LocaleMap>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocaleOption {
@@ -173,25 +180,28 @@ fn match_tag(raw: &str) -> &'static str {
     REFERENCE_LOCALE
 }
 
-fn table_for(tag: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    LOCALE_TABLES
-        .binary_search_by_key(&tag, |(t, _)| *t)
-        .ok()
-        .map(|idx| LOCALE_TABLES[idx].1)
-}
-
-fn lookup_in(table: &'static [(&'static str, &'static str)], key: &str) -> Option<&'static str> {
-    table
-        .binary_search_by_key(&key, |(k, _)| *k)
-        .ok()
-        .map(|idx| table[idx].1)
+fn load_locale_map(tag: &'static str) -> Option<LocaleMap> {
+    let cache = LOCALE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(found) = guard.get(tag) {
+            return Some(Arc::clone(found));
+        }
+    }
+    let idx = LOCALE_BLOBS.binary_search_by_key(&tag, |(t, _)| *t).ok()?;
+    let decoder = ZlibDecoder::new(LOCALE_BLOBS[idx].1);
+    let parsed: HashMap<String, String> = serde_json::from_reader(decoder).ok()?;
+    let arc = Arc::new(parsed);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(tag, Arc::clone(&arc));
+    }
+    Some(arc)
 }
 
 #[derive(Debug, Clone)]
 pub struct I18n {
     locale: &'static str,
-    primary: &'static [(&'static str, &'static str)],
-    fallback: &'static [(&'static str, &'static str)],
+    primary: LocaleMap,
+    fallback: LocaleMap,
 }
 
 impl Default for I18n {
@@ -203,8 +213,13 @@ impl Default for I18n {
 impl I18n {
     pub fn new(requested: &str) -> Self {
         let locale = match_supported_locale(requested);
-        let fallback = table_for(REFERENCE_LOCALE).unwrap_or(&[]);
-        let primary = table_for(locale).unwrap_or(fallback);
+        let fallback =
+            load_locale_map(REFERENCE_LOCALE).unwrap_or_else(|| Arc::new(HashMap::new()));
+        let primary = if locale == REFERENCE_LOCALE {
+            Arc::clone(&fallback)
+        } else {
+            load_locale_map(locale).unwrap_or_else(|| Arc::clone(&fallback))
+        };
         Self {
             locale,
             primary,
@@ -220,8 +235,11 @@ impl I18n {
         is_rtl(self.locale)
     }
 
-    pub fn raw(&self, key: &str) -> Option<&'static str> {
-        lookup_in(self.primary, key).or_else(|| lookup_in(self.fallback, key))
+    pub fn raw(&self, key: &str) -> Option<&str> {
+        self.primary
+            .get(key)
+            .or_else(|| self.fallback.get(key))
+            .map(String::as_str)
     }
 
     pub fn t(&self, key: &str) -> String {
@@ -245,11 +263,11 @@ impl I18n {
 
     pub fn export_bundle(&self) -> HashMap<String, String> {
         let mut out = HashMap::with_capacity(self.fallback.len());
-        for (k, v) in self.fallback {
-            out.insert((*k).to_string(), (*v).to_string());
+        for (k, v) in self.fallback.iter() {
+            out.insert(k.clone(), v.clone());
         }
-        for (k, v) in self.primary {
-            out.insert((*k).to_string(), (*v).to_string());
+        for (k, v) in self.primary.iter() {
+            out.insert(k.clone(), v.clone());
         }
         out
     }
@@ -261,10 +279,11 @@ mod tests {
 
     #[test]
     fn loads_all_26_locales() {
-        assert_eq!(LOCALE_TABLES.len(), 26);
+        assert_eq!(LOCALE_BLOBS.len(), 26);
         assert_eq!(AVAILABLE_LOCALES.len(), 26);
         for opt in AVAILABLE_LOCALES {
-            assert!(table_for(opt.tag).is_some(), "missing locale {}", opt.tag);
+            let map = load_locale_map(opt.tag).expect("decompress locale");
+            assert!(!map.is_empty(), "empty locale {}", opt.tag);
         }
     }
 
