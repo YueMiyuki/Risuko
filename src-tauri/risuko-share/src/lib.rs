@@ -254,7 +254,20 @@ impl CancelSignal {
 
 struct ReceiveHandle {
     cancel: Arc<CancelSignal>,
-    task: tokio::task::JoinHandle<()>,
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+struct ReceiveFinishGuard {
+    receives: Arc<Mutex<HashMap<String, ReceiveHandle>>>,
+    id: String,
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for ReceiveFinishGuard {
+    fn drop(&mut self) {
+        self.receives.lock().unwrap().remove(&self.id);
+        let _ = self.done.send(true);
+    }
 }
 
 fn stale_dirs(data_dir: &Path) -> Vec<PathBuf> {
@@ -564,16 +577,30 @@ impl ShareManager {
         anyhow::ensure!(is_valid_transfer_id(&id), "invalid transfer id");
         let blobs_dir = self.data_dir.join(format!("recv-{id}"));
         let cancel = Arc::new(CancelSignal::new());
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let events = self.events.clone();
         let receives = self.receives.clone();
 
+        self.receives.lock().unwrap().insert(
+            id.clone(),
+            ReceiveHandle {
+                cancel: cancel.clone(),
+                done: done_rx,
+            },
+        );
+
         let cancel_for_task = cancel.clone();
-        let cancel_for_check = cancel.clone();
-        let id_for_task = id.clone();
-        let dir_for_task = blobs_dir.clone();
+        let cancel_for_check = cancel;
+        let id_for_task = id;
+        let dir_for_task = blobs_dir;
         let data_dir_for_task = self.data_dir.clone();
 
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
+            let _finish = ReceiveFinishGuard {
+                receives,
+                id: id_for_task.clone(),
+                done: done_tx,
+            };
             let result = run_receive(
                 &data_dir_for_task,
                 &dir_for_task,
@@ -587,36 +614,26 @@ impl ShareManager {
             .await;
 
             match result {
-                Ok(()) => {
+                Ok(()) if !cancel_for_check.is_cancelled() => {
                     let _ = events.send(ShareEnvelope {
                         id: id_for_task.clone(),
                         event: ShareEvent::Completed,
                     });
                 }
+                Ok(()) => {}
                 Err(err) => {
                     let message = err.to_string();
-                    if cancel_for_check.is_cancelled() || message == "cancelled" {
-                        receives.lock().unwrap().remove(&id_for_task);
-                        let _ = tokio::fs::remove_dir_all(&dir_for_task).await;
-                        return;
+                    if !cancel_for_check.is_cancelled() && message != "cancelled" {
+                        let _ = events.send(ShareEnvelope {
+                            id: id_for_task.clone(),
+                            event: ShareEvent::Error { message },
+                        });
                     }
-                    let _ = events.send(ShareEnvelope {
-                        id: id_for_task.clone(),
-                        event: ShareEvent::Error { message },
-                    });
                 }
             }
 
-            receives.lock().unwrap().remove(&id_for_task);
             let _ = tokio::fs::remove_dir_all(&dir_for_task).await;
         });
-        self.receives.lock().unwrap().insert(
-            id,
-            ReceiveHandle {
-                cancel,
-                task: handle,
-            },
-        );
         Ok(())
     }
 
@@ -625,11 +642,15 @@ impl ShareManager {
         if let Some(transfer) = transfer {
             transfer.shutdown().await;
         }
-        let recv = self.receives.lock().unwrap().remove(id);
-        if let Some(recv) = recv {
-            recv.cancel.cancel();
-            let _ = recv.task.await;
-            let _ = tokio::fs::remove_dir_all(self.data_dir.join(format!("recv-{id}"))).await;
+        let recv = {
+            let guard = self.receives.lock().unwrap();
+            guard
+                .get(id)
+                .map(|handle| (handle.cancel.clone(), handle.done.clone()))
+        };
+        if let Some((cancel, mut done)) = recv {
+            cancel.cancel();
+            let _ = done.wait_for(|&finished| finished).await;
         }
     }
 }
@@ -780,20 +801,15 @@ async fn run_receive(
     };
 
     let planned_targets: Vec<PathBuf> = planned.iter().map(|(_, target)| target.clone()).collect();
-    let staging = match StagingDir::create_for_targets(
-        dest_dir,
-        id,
-        &planned_targets,
-        Some(data_dir),
-    )
-    .await
-    {
-        Ok(staging) => staging,
-        Err(err) => {
-            let _ = store.shutdown().await;
-            return Err(err);
-        }
-    };
+    let (staging, staged_paths) =
+        match StagingPool::create_for_targets(dest_dir, id, &planned_targets, Some(data_dir)).await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                let _ = store.shutdown().await;
+                return Err(err);
+            }
+        };
 
     if cancel.is_cancelled() {
         let _ = store.shutdown().await;
@@ -803,8 +819,7 @@ async fn run_receive(
 
     let mut planned_exports: Vec<(Hash, PathBuf)> = Vec::with_capacity(planned.len());
     let mut staged_entries: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(planned.len());
-    for (idx, (child, target)) in planned.into_iter().enumerate() {
-        let staged_path = staging.file_path(idx);
+    for ((child, target), staged_path) in planned.into_iter().zip(staged_paths) {
         planned_exports.push((child, staged_path.clone()));
         staged_entries.push((staged_path, target));
     }
@@ -824,11 +839,17 @@ async fn run_receive(
         anyhow::bail!("cancelled");
     }
 
-    let publish_result = publish_staged_files(staged_entries, cancel.clone()).await;
+    let publish_result = publish_staged_files(
+        staged_entries,
+        id.to_string(),
+        Some(data_dir.to_path_buf()),
+        cancel.clone(),
+    )
+    .await;
     staging.cleanup().await;
     match publish_result {
-        Ok(true) => Ok(()),
-        Ok(false) => anyhow::bail!("cancelled"),
+        Ok(true) if !cancel.is_cancelled() => Ok(()),
+        Ok(_) => anyhow::bail!("cancelled"),
         Err(err) => Err(err),
     }
 }
@@ -1191,19 +1212,152 @@ fn staging_parent_candidates(dest_dir: &Path, planned_targets: &[PathBuf]) -> Ve
     candidates
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VolumeKey(
+    #[cfg(unix)] u64,
+    #[cfg(windows)] String,
+    #[cfg(all(not(unix), not(windows)))] (),
+);
+
+fn volume_key(dir: &Path) -> Option<VolumeKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir)
+            .ok()
+            .map(|meta| VolumeKey(meta.dev()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+        let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let wide: Vec<u16> = resolved.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; wide.len().saturating_add(2).max(260)];
+        loop {
+            // SAFETY: wide is NUL-terminated and buf has capacity buf.len() u16 elements
+            let ok =
+                unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+            if ok != 0 {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                return Some(VolumeKey(
+                    String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase(),
+                ));
+            }
+            if !matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(122 | 206 | 234)
+            ) || buf.len() >= 32768
+            {
+                return None;
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = dir;
+        Some(VolumeKey(()))
+    }
+}
+
+fn deepest_existing_dir(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    loop {
+        if cur.is_dir() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn staging_parent_candidates_for_volume(
+    dest_dir: &Path,
+    group_targets: &[PathBuf],
+    existing_parents: &[PathBuf],
+    target_volume: Option<&VolumeKey>,
+    volume_cache: &mut HashMap<PathBuf, Option<VolumeKey>>,
+) -> Vec<PathBuf> {
+    let mut base = staging_parent_candidates(dest_dir, group_targets);
+    let mut seen: HashSet<PathBuf> = base.iter().cloned().collect();
+    for dir in existing_parents {
+        if dir.is_dir() && seen.insert(dir.clone()) {
+            base.push(dir.clone());
+        }
+    }
+    let Some(wanted) = target_volume else {
+        return base;
+    };
+    let mut same_vol = Vec::new();
+    let mut other_vol = Vec::new();
+    for dir in base {
+        let vol = volume_cache
+            .entry(dir.clone())
+            .or_insert_with(|| volume_key(&dir))
+            .clone();
+        if vol.as_ref() == Some(wanted) {
+            same_vol.push(dir);
+        } else {
+            other_vol.push(dir);
+        }
+    }
+    same_vol.extend(other_vol);
+    same_vol
+}
+
+fn resolve_target_under_parent(
+    target: &Path,
+    canonical_parent: &Path,
+    cache: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> Option<OsString> {
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = target;
+    loop {
+        let resolved = if let Some(cached) = cache.get(cur) {
+            cached.clone()
+        } else {
+            let value = std::fs::canonicalize(cur).ok();
+            cache.insert(cur.to_path_buf(), value.clone());
+            value
+        };
+        if let Some(resolved_base) = resolved {
+            if resolved_base == canonical_parent {
+                return tail.last().cloned();
+            }
+            if let Ok(rel) = resolved_base.strip_prefix(canonical_parent) {
+                if let Some(first) = rel.components().next() {
+                    return Some(first.as_os_str().to_os_string());
+                }
+            }
+            return None;
+        }
+        let name = cur.file_name()?.to_os_string();
+        tail.push(name);
+        cur = cur.parent()?;
+    }
+}
+
 fn planned_first_components(parent_dir: &Path, planned_targets: &[PathBuf]) -> Vec<OsString> {
     let mut seen: HashSet<OsString> = HashSet::new();
     let mut out = Vec::new();
+    let canonical_parent = std::fs::canonicalize(parent_dir).ok();
+    let mut canonical_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     for target in planned_targets {
-        let Ok(rel) = target.strip_prefix(parent_dir) else {
-            continue;
-        };
-        let Some(first) = rel.components().next() else {
-            continue;
-        };
-        let name = first.as_os_str().to_os_string();
-        if seen.insert(name.clone()) {
-            out.push(name);
+        if let Ok(rel) = target.strip_prefix(parent_dir) {
+            if let Some(first) = rel.components().next() {
+                let name = first.as_os_str().to_os_string();
+                if seen.insert(name.clone()) {
+                    out.push(name);
+                }
+            }
+        }
+        if let Some(cp) = canonical_parent.as_deref() {
+            if let Some(name) = resolve_target_under_parent(target, cp, &mut canonical_cache) {
+                if seen.insert(name.clone()) {
+                    out.push(name);
+                }
+            }
         }
     }
     out
@@ -1348,6 +1502,7 @@ impl StagingDir {
         Self::create_for_targets(dest_dir, id, &[], None).await
     }
 
+    #[cfg(test)]
     async fn create_for_targets(
         dest_dir: &Path,
         id: &str,
@@ -1366,6 +1521,7 @@ impl StagingDir {
         .context("failed to create staging directory")
     }
 
+    #[cfg(test)]
     fn create_for_targets_sync(
         dest_dir: &Path,
         id: &str,
@@ -1376,9 +1532,19 @@ impl StagingDir {
             std::fs::create_dir_all(dest_dir)?;
         }
         let candidates = staging_parent_candidates(dest_dir, planned_targets);
+        Self::create_in_candidates_sync(dest_dir, &candidates, id, planned_targets, records_dir)
+    }
+
+    fn create_in_candidates_sync(
+        dest_dir: &Path,
+        candidates: &[PathBuf],
+        id: &str,
+        planned_targets: &[PathBuf],
+        records_dir: Option<&Path>,
+    ) -> io::Result<Self> {
         let mut first_err: Option<io::Error> = None;
         for parent in candidates {
-            match Self::create_in_parent_sync(&parent, id, planned_targets, records_dir) {
+            match Self::create_in_parent_sync(parent, id, planned_targets, records_dir) {
                 Ok(staging) => return Ok(staging),
                 Err(err) => {
                     if first_err.is_none() {
@@ -1492,6 +1658,7 @@ impl StagingDir {
         self.path.join(idx.to_string())
     }
 
+    #[cfg(test)]
     async fn cleanup(mut self) {
         self.cleaned = true;
         let path = std::mem::take(&mut self.path);
@@ -1499,6 +1666,123 @@ impl StagingDir {
         let record_file = self.record_file.take();
         let _ = tokio::task::spawn_blocking(move || {
             cleanup_staging_sync(&path, record_path, record_file);
+        })
+        .await;
+    }
+
+    fn take_cleanup_parts(&mut self) -> (PathBuf, Option<PathBuf>, Option<std::fs::File>) {
+        self.cleaned = true;
+        (
+            std::mem::take(&mut self.path),
+            self.record_path.take(),
+            self.record_file.take(),
+        )
+    }
+}
+
+struct StagingPool {
+    stages: Vec<StagingDir>,
+}
+
+impl StagingPool {
+    async fn create_for_targets(
+        dest_dir: &Path,
+        id: &str,
+        planned_targets: &[PathBuf],
+        records_dir: Option<&Path>,
+    ) -> Result<(Self, Vec<PathBuf>)> {
+        let dest_dir = dest_dir.to_path_buf();
+        let id = id.to_string();
+        let planned_targets = planned_targets.to_vec();
+        let records_dir = records_dir.map(Path::to_path_buf);
+        tokio::task::spawn_blocking(move || {
+            Self::create_for_targets_sync(&dest_dir, &id, &planned_targets, records_dir.as_deref())
+        })
+        .await
+        .context("staging directory creation task failed")?
+        .context("failed to create staging directory")
+    }
+
+    fn create_for_targets_sync(
+        dest_dir: &Path,
+        id: &str,
+        planned_targets: &[PathBuf],
+        records_dir: Option<&Path>,
+    ) -> io::Result<(Self, Vec<PathBuf>)> {
+        if planned_targets.is_empty() {
+            return Ok((Self { stages: Vec::new() }, Vec::new()));
+        }
+        if !dest_dir.exists() {
+            std::fs::create_dir_all(dest_dir)?;
+        }
+
+        let mut volume_cache: HashMap<PathBuf, Option<VolumeKey>> = HashMap::new();
+        let mut group_order: Vec<Option<VolumeKey>> = Vec::new();
+        let mut groups: HashMap<Option<VolumeKey>, Vec<(usize, PathBuf, PathBuf)>> = HashMap::new();
+
+        for (idx, target) in planned_targets.iter().enumerate() {
+            let parent = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(dest_dir);
+            let existing = deepest_existing_dir(parent).unwrap_or_else(|| dest_dir.to_path_buf());
+            let vol = volume_cache
+                .entry(existing.clone())
+                .or_insert_with(|| volume_key(&existing))
+                .clone();
+            if !groups.contains_key(&vol) {
+                group_order.push(vol.clone());
+            }
+            groups
+                .entry(vol)
+                .or_default()
+                .push((idx, target.clone(), existing));
+        }
+
+        let mut stages = Vec::with_capacity(group_order.len());
+        let mut staged_paths = vec![PathBuf::new(); planned_targets.len()];
+        for vol in group_order {
+            let Some(items) = groups.remove(&vol) else {
+                continue;
+            };
+            let group_targets: Vec<PathBuf> = items.iter().map(|(_, t, _)| t.clone()).collect();
+            let existing_parents: Vec<PathBuf> = items.iter().map(|(_, _, e)| e.clone()).collect();
+            let candidates = staging_parent_candidates_for_volume(
+                dest_dir,
+                &group_targets,
+                &existing_parents,
+                vol.as_ref(),
+                &mut volume_cache,
+            );
+            let stage = StagingDir::create_in_candidates_sync(
+                dest_dir,
+                &candidates,
+                id,
+                planned_targets,
+                records_dir,
+            )?;
+            for (idx, _, _) in items {
+                staged_paths[idx] = stage.file_path(idx);
+            }
+            stages.push(stage);
+        }
+
+        Ok((Self { stages }, staged_paths))
+    }
+
+    async fn cleanup(mut self) {
+        let parts: Vec<_> = self
+            .stages
+            .iter_mut()
+            .map(StagingDir::take_cleanup_parts)
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            for (path, record_path, record_file) in parts {
+                cleanup_staging_sync(&path, record_path, record_file);
+            }
         })
         .await;
     }
@@ -1560,10 +1844,12 @@ fn try_rename_noreplace(src: &Path, dst: &Path) -> io::Result<RenameNoReplace> {
         if is_existing_entry_error(&err, dst) {
             return Ok(RenameNoReplace::Exists);
         }
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-        ) {
+        if err.raw_os_error().is_some_and(|code| {
+            code == libc::ENOTSUP
+                || code == libc::EOPNOTSUPP
+                || code == libc::ENOSYS
+                || code == libc::EINVAL
+        }) {
             return Ok(RenameNoReplace::Unsupported);
         }
         Err(err)
@@ -1600,10 +1886,12 @@ fn try_rename_noreplace(src: &Path, dst: &Path) -> io::Result<RenameNoReplace> {
         if is_existing_entry_error(&err, dst) {
             return Ok(RenameNoReplace::Exists);
         }
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP | libc::EOPNOTSUPP)
-        ) {
+        if err.raw_os_error().is_some_and(|code| {
+            code == libc::EINVAL
+                || code == libc::ENOSYS
+                || code == libc::ENOTSUP
+                || code == libc::EOPNOTSUPP
+        }) {
             return Ok(RenameNoReplace::Unsupported);
         }
         Err(err)
@@ -1641,55 +1929,6 @@ fn try_rename_noreplace(src: &Path, dst: &Path) -> io::Result<RenameNoReplace> {
     }
 }
 
-struct LocalStageDir {
-    path: PathBuf,
-}
-
-impl LocalStageDir {
-    fn create_in(parent: &Path, avoid_name: Option<&OsStr>) -> io::Result<Self> {
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        let avoid = avoid_name.map(|n| n.to_string_lossy().into_owned());
-        for _ in 0..1024 {
-            let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-            let name = format!(".risuko-share-xdev-{seq}");
-            if avoid
-                .as_deref()
-                .is_some_and(|a| a.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(&name))
-            {
-                continue;
-            }
-            let candidate = parent.join(&name);
-            match builder.create(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
-                Err(err) if is_existing_entry_error(&err, &candidate) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "too many colliding local staging directories in {}",
-                parent.display()
-            ),
-        ))
-    }
-
-    fn payload_path(&self) -> PathBuf {
-        self.path.join("payload")
-    }
-}
-
-impl Drop for LocalStageDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 fn copy_file_with_cancel(
     src_path: &Path,
     dst: &mut std::fs::File,
@@ -1713,11 +1952,14 @@ fn copy_file_with_cancel(
 fn stage_payload_on_target_fs(
     staged_path: &Path,
     target_parent: &Path,
-    avoid_name: Option<&OsStr>,
+    target: &Path,
+    id: &str,
+    records_dir: Option<&Path>,
     cancel: Option<&CancelSignal>,
-) -> io::Result<(LocalStageDir, PathBuf)> {
-    let local_stage = LocalStageDir::create_in(target_parent, avoid_name)?;
-    let local_payload = local_stage.payload_path();
+) -> io::Result<(StagingDir, PathBuf)> {
+    let local_stage =
+        StagingDir::create_in_parent_sync(target_parent, id, &[target.to_path_buf()], records_dir)?;
+    let local_payload = local_stage.file_path(0);
     let mut dst = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1730,7 +1972,6 @@ fn stage_payload_on_target_fs(
 fn try_publish_file_fallback_inner(
     staged_path: &Path,
     candidate: &Path,
-    allow_cross_device: bool,
     cancel: Option<&CancelSignal>,
 ) -> io::Result<bool> {
     if cancel.is_some_and(CancelSignal::is_cancelled) {
@@ -1739,47 +1980,25 @@ fn try_publish_file_fallback_inner(
     match try_rename_noreplace(staged_path, candidate) {
         Ok(RenameNoReplace::Renamed) => Ok(true),
         Ok(RenameNoReplace::Exists) => Ok(false),
-        Err(err) if allow_cross_device && err.kind() == io::ErrorKind::CrossesDevices => {
-            let parent = candidate
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let (_local_stage, local_payload) =
-                stage_payload_on_target_fs(staged_path, parent, candidate.file_name(), cancel)?;
-            let published = try_publish_file_inner(&local_payload, candidate, false, cancel)?;
-            if published {
-                let _ = std::fs::remove_file(staged_path);
-            }
-            Ok(published)
-        }
         Err(err) => Err(err),
-        Ok(RenameNoReplace::Unsupported) => {
-            let mut dst = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(candidate)
-            {
-                Ok(file) => file,
-                Err(err) if is_existing_entry_error(&err, candidate) => return Ok(false),
-                Err(err) => return Err(err),
-            };
-            copy_file_with_cancel(staged_path, &mut dst, cancel)?;
-            drop(dst);
-            let _ = std::fs::remove_file(staged_path);
-            Ok(true)
-        }
+        Ok(RenameNoReplace::Unsupported) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "destination filesystem does not support atomic no-replace publication for {}",
+                candidate.display()
+            ),
+        )),
     }
 }
 
 #[cfg(test)]
 fn try_publish_file_fallback_sync(staged_path: &Path, candidate: &Path) -> io::Result<bool> {
-    try_publish_file_fallback_inner(staged_path, candidate, true, None)
+    try_publish_file_fallback_inner(staged_path, candidate, None)
 }
 
 fn try_publish_file_inner(
     staged_path: &Path,
     candidate: &Path,
-    allow_cross_device: bool,
     cancel: Option<&CancelSignal>,
 ) -> io::Result<bool> {
     if cancel.is_some_and(CancelSignal::is_cancelled) {
@@ -1791,21 +2010,24 @@ fn try_publish_file_inner(
             Ok(true)
         }
         Err(err) if is_existing_entry_error(&err, candidate) => Ok(false),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(err),
-        Err(err) if !allow_cross_device && err.kind() == io::ErrorKind::CrossesDevices => Err(err),
-        Err(_) => {
-            try_publish_file_fallback_inner(staged_path, candidate, allow_cross_device, cancel)
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::CrossesDevices
+            ) =>
+        {
+            Err(err)
         }
+        Err(_) => try_publish_file_fallback_inner(staged_path, candidate, cancel),
     }
 }
 
 fn publish_staged_file_with_candidates(
     staged_path: &Path,
     target: &Path,
-    allow_cross_device: bool,
     cancel: Option<&CancelSignal>,
 ) -> io::Result<PathBuf> {
-    if try_publish_file_inner(staged_path, target, allow_cross_device, cancel)? {
+    if try_publish_file_inner(staged_path, target, cancel)? {
         return Ok(target.to_path_buf());
     }
     let parent = target.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -1823,7 +2045,7 @@ fn publish_staged_file_with_candidates(
             None => format!("{stem} ({n})"),
         };
         let candidate = parent.join(name);
-        if try_publish_file_inner(staged_path, &candidate, allow_cross_device, cancel)? {
+        if try_publish_file_inner(staged_path, &candidate, cancel)? {
             return Ok(candidate);
         }
     }
@@ -1836,9 +2058,11 @@ fn publish_staged_file_with_candidates(
 fn publish_staged_file_sync(
     staged_path: &Path,
     target: PathBuf,
+    id: &str,
+    records_dir: Option<&Path>,
     cancel: Option<&CancelSignal>,
 ) -> io::Result<PathBuf> {
-    match publish_staged_file_with_candidates(staged_path, &target, false, cancel) {
+    match publish_staged_file_with_candidates(staged_path, &target, cancel) {
         Ok(published) => Ok(published),
         Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
             let parent = target
@@ -1846,9 +2070,8 @@ fn publish_staged_file_sync(
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             let (_local_stage, local_payload) =
-                stage_payload_on_target_fs(staged_path, parent, target.file_name(), cancel)?;
-            let published =
-                publish_staged_file_with_candidates(&local_payload, &target, false, cancel)?;
+                stage_payload_on_target_fs(staged_path, parent, &target, id, records_dir, cancel)?;
+            let published = publish_staged_file_with_candidates(&local_payload, &target, cancel)?;
             let _ = std::fs::remove_file(staged_path);
             Ok(published)
         }
@@ -1858,6 +2081,8 @@ fn publish_staged_file_sync(
 
 async fn publish_staged_files(
     staged_entries: Vec<(PathBuf, PathBuf)>,
+    id: String,
+    records_dir: Option<PathBuf>,
     cancel: Arc<CancelSignal>,
 ) -> Result<bool> {
     tokio::task::spawn_blocking(move || -> io::Result<bool> {
@@ -1877,7 +2102,13 @@ async fn publish_staged_files(
             if cancel.is_cancelled() {
                 return Ok(false);
             }
-            match publish_staged_file_sync(&staged_path, target, Some(&cancel)) {
+            match publish_staged_file_sync(
+                &staged_path,
+                target,
+                &id,
+                records_dir.as_deref(),
+                Some(&cancel),
+            ) {
                 Ok(_) => {}
                 Err(err) if err.kind() == io::ErrorKind::Interrupted && cancel.is_cancelled() => {
                     return Ok(false);
@@ -1885,7 +2116,7 @@ async fn publish_staged_files(
                 Err(err) => return Err(err),
             }
         }
-        Ok(true)
+        Ok(!cancel.is_cancelled())
     })
     .await
     .context("staged file publication task failed")?
@@ -2469,7 +2700,8 @@ mod tests {
             let staged = staging.file_path(next_idx);
             next_idx += 1;
             std::fs::write(&staged, content).unwrap();
-            let published = publish_staged_file_sync(&staged, target, None).unwrap();
+            let published =
+                publish_staged_file_sync(&staged, target, "pub-test", None, None).unwrap();
             assert!(
                 !staged.exists(),
                 "staged file should be removed after publish"
@@ -2864,9 +3096,14 @@ mod tests {
             (staging.file_path(0), planned[0].clone()),
             (staging.file_path(1), planned[1].clone()),
         ];
-        let published = publish_staged_files(entries, Arc::new(CancelSignal::new()))
-            .await
-            .unwrap();
+        let published = publish_staged_files(
+            entries,
+            "nested".to_string(),
+            Some(data.clone()),
+            Arc::new(CancelSignal::new()),
+        )
+        .await
+        .unwrap();
         assert!(published);
         staging.cleanup().await;
 
@@ -2920,6 +3157,8 @@ mod tests {
         std::fs::write(staging.file_path(0), b"safe-payload").unwrap();
         let published = publish_staged_files(
             vec![(staging.file_path(0), first_target.clone())],
+            id.to_string(),
+            None,
             Arc::new(CancelSignal::new()),
         )
         .await
@@ -3022,7 +3261,9 @@ mod tests {
         let cancel = Arc::new(CancelSignal::new());
         cancel.cancel();
 
-        let published = publish_staged_files(entries, cancel).await.unwrap();
+        let published = publish_staged_files(entries, "cancel-pub".to_string(), None, cancel)
+            .await
+            .unwrap();
         assert!(!published);
         staging.cleanup().await;
 
@@ -3031,7 +3272,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn share_manager_cancel_waits_for_blocking_publisher_before_returning() {
+    async fn share_manager_cancel_waits_for_blocking_publisher_even_with_overlapping_cancels() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("dest");
         let data = dir.path().join("data");
@@ -3050,18 +3291,33 @@ mod tests {
         }
 
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let manager = ShareManager::new(data.clone(), tx);
+        let manager = Arc::new(ShareManager::new(data.clone(), tx));
         let cancel = Arc::new(CancelSignal::new());
-        let cancel_for_task = cancel.clone();
-        let task = tokio::spawn(async move {
-            let _ = publish_staged_files(entries, cancel_for_task).await;
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        manager.receives.lock().unwrap().insert(
+            "cancel-mid".to_string(),
+            ReceiveHandle {
+                cancel: cancel.clone(),
+                done: done_rx,
+            },
+        );
+        let receives = manager.receives.clone();
+        let data_for_task = data.clone();
+        tokio::spawn(async move {
+            let _finish = ReceiveFinishGuard {
+                receives,
+                id: "cancel-mid".to_string(),
+                done: done_tx,
+            };
+            let _ = publish_staged_files(
+                entries,
+                "cancel-mid".to_string(),
+                Some(data_for_task),
+                cancel,
+            )
+            .await;
             staging.cleanup().await;
         });
-        manager
-            .receives
-            .lock()
-            .unwrap()
-            .insert("cancel-mid".to_string(), ReceiveHandle { cancel, task });
 
         tokio::time::timeout(Duration::from_secs(5), async {
             while !dest.join("dir-0").join("item.txt").exists() {
@@ -3071,13 +3327,136 @@ mod tests {
         .await
         .expect("publisher never began writing");
 
-        manager.cancel("cancel-mid").await;
+        let m1 = manager.clone();
+        let m2 = manager.clone();
+        let ((), ()) = tokio::join!(m1.cancel("cancel-mid"), m2.cancel("cancel-mid"));
 
         assert!(!staging_path.exists());
         assert!(staging_record_files(&data).is_empty());
+        assert!(!manager.receives.lock().unwrap().contains_key("cancel-mid"));
         let snapshot_after_cancel = files_under(&dest);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(files_under(&dest), snapshot_after_cancel);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staging_allocator_checks_resolved_symlink_ancestors_without_breaking_ordinary_aliases()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let external = dir.path().join("external");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::os::unix::fs::symlink(&dest, dest.join("self-alias")).unwrap();
+        std::os::unix::fs::symlink(&external, dest.join("ext-alias")).unwrap();
+
+        let id = "alias";
+        let base = STAGING_SEQ.load(Ordering::Relaxed);
+        let mut planned = Vec::new();
+        for offset in 0..64u64 {
+            let seq = base + offset;
+            let stage_name = format!("{STAGING_PREFIX}{id}-{seq}");
+            planned.push(dest.join("self-alias").join(stage_name).join("photo.png"));
+        }
+        planned.push(dest.join("ext-alias").join("keep.txt"));
+
+        let (pool, staged_paths) = StagingPool::create_for_targets(&dest, id, &planned, None)
+            .await
+            .unwrap();
+        let stage_name = pool.stages[0]
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(!planned.iter().any(|target| {
+            target.components().any(|c| {
+                c.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&stage_name)
+            })
+        }));
+
+        std::fs::write(&staged_paths[0], b"through-self-alias").unwrap();
+        std::fs::write(staged_paths.last().unwrap(), b"through-ext-alias").unwrap();
+        let published = publish_staged_files(
+            vec![
+                (staged_paths[0].clone(), planned[0].clone()),
+                (
+                    staged_paths.last().unwrap().clone(),
+                    planned.last().unwrap().clone(),
+                ),
+            ],
+            id.to_string(),
+            None,
+            Arc::new(CancelSignal::new()),
+        )
+        .await
+        .unwrap();
+        assert!(published);
+        pool.cleanup().await;
+
+        assert_eq!(std::fs::read(&planned[0]).unwrap(), b"through-self-alias");
+        assert_eq!(
+            std::fs::read(external.join("keep.txt")).unwrap(),
+            b"through-ext-alias"
+        );
+    }
+
+    #[test]
+    fn target_local_cross_volume_staging_registers_and_retires_recovery_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        let dst_dir = dir.path().join("dst");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("payload.bin");
+        std::fs::write(&src_file, b"cross-vol-data").unwrap();
+        let target = dst_dir.join("final.bin");
+
+        let (local_stage, local_payload) =
+            stage_payload_on_target_fs(&src_file, &dst_dir, &target, "xdev", Some(&data), None)
+                .unwrap();
+        assert_eq!(staging_record_files(&data).len(), 1);
+        assert_eq!(std::fs::read(&local_payload).unwrap(), b"cross-vol-data");
+
+        drop(local_stage);
+        assert!(staging_record_files(&data).is_empty());
+        assert_eq!(std::fs::read_dir(&dst_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn staging_parent_candidates_for_volume_prefers_target_volume_over_ancestor_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let mounted = dest.join("mounted");
+        std::fs::create_dir_all(&mounted).unwrap();
+
+        #[cfg(unix)]
+        let (vol_a, vol_b) = (VolumeKey(101u64), VolumeKey(202u64));
+        #[cfg(windows)]
+        let (vol_a, vol_b) = (VolumeKey("c:\\".to_string()), VolumeKey("d:\\".to_string()));
+        #[cfg(all(not(unix), not(windows)))]
+        let (vol_a, vol_b) = (VolumeKey(()), VolumeKey(()));
+
+        let mut cache = HashMap::from([
+            (dest.clone(), Some(vol_a)),
+            (mounted.clone(), Some(vol_b.clone())),
+        ]);
+        let candidates = staging_parent_candidates_for_volume(
+            &dest,
+            &[mounted.join("photo.bin")],
+            std::slice::from_ref(&mounted),
+            Some(&vol_b),
+            &mut cache,
+        );
+        #[cfg(any(unix, windows))]
+        assert_eq!(candidates.first(), Some(&mounted));
+        #[cfg(all(not(unix), not(windows)))]
+        assert!(!candidates.is_empty());
     }
 
     #[cfg(unix)]
@@ -3096,7 +3475,8 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).is_ok());
         assert!(staged.exists());
 
-        let published = publish_staged_file_sync(&staged, link.clone(), None).unwrap();
+        let published =
+            publish_staged_file_sync(&staged, link.clone(), "symlink-test", None, None).unwrap();
         assert_eq!(published, dest.join("dangling (1).txt"));
         assert!(std::fs::symlink_metadata(&link).is_ok());
         assert_eq!(std::fs::read(&published).unwrap(), b"payload");
