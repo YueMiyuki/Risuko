@@ -1316,7 +1316,7 @@ fn prefixes_match_in_dir(dir: &str, a: &str, b: &str) -> bool {
     if a.to_lowercase() != b.to_lowercase() {
         return false;
     }
-    super::m3u8::is_case_insensitive_dir(Path::new(dir))
+    super::m3u8::dir_case_insensitivity(Path::new(dir)) != Some(false)
 }
 
 fn same_m3u8_temp_dir_namespace(a: &DownloadTask, b: &DownloadTask, gid: &str) -> bool {
@@ -1625,9 +1625,24 @@ fn deduplicate_session_gids_with_markers(
                             && task_uses_m3u8_gid(other, &tasks[idx], &prev.source_gid)
                     });
                     if shared {
-                        if !prev.shared_with_owner {
-                            let mut next = prev;
-                            next.shared_with_owner = true;
+                        let mut next = prev;
+                        next.shared_with_owner = true;
+                        let mut promoted = Vec::new();
+                        next.blocked_dirs.retain(|d| {
+                            if super::m3u8::has_migration_marker_for(
+                                &tasks[idx].dir,
+                                d,
+                                &next.source_gid,
+                                &old_gid,
+                            ) {
+                                promoted.push(d.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        merge_unique_sorted(&mut next.migrated_dirs, promoted);
+                        if tasks[idx].m3u8_staging_migration.as_ref() != Some(&next) {
                             tasks[idx].m3u8_staging_migration = Some(next);
                             changed = true;
                         }
@@ -1648,7 +1663,8 @@ fn deduplicate_session_gids_with_markers(
                         next.shared_with_owner = false;
                         merge_unique_sorted(&mut next.migrated_dirs, outcome.migrated_dirs);
                         let case_insensitive =
-                            super::m3u8::is_case_insensitive_dir(Path::new(&tasks[idx].dir));
+                            super::m3u8::dir_case_insensitivity(Path::new(&tasks[idx].dir))
+                                == Some(true);
                         next.blocked_dirs.retain(|d| {
                             let owned = next.migrated_dirs.iter().any(|m| {
                                 m == d || (case_insensitive && m.to_lowercase() == d.to_lowercase())
@@ -12873,7 +12889,7 @@ mod tests {
         );
         lower.status = TaskStatus::Paused;
 
-        let expected = crate::engine::m3u8::is_case_insensitive_dir(dir.path());
+        let expected = crate::engine::m3u8::dir_case_insensitivity(dir.path()) != Some(false);
         assert_eq!(
             same_m3u8_temp_dir_namespace(&upper, &lower, "dup"),
             expected

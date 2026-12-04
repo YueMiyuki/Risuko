@@ -11,21 +11,59 @@ use super::segment;
 use crate::engine::http;
 use crate::engine::speed_limiter::{SpeedEma, SpeedLimiter, MIN_EMA_SAMPLE_SECS};
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct StagingLeaseKey {
+    dir: PathBuf,
+    name: String,
+    name_lower: String,
+    case_sensitive: bool,
+}
+
+impl StagingLeaseKey {
+    fn new(dir_path: &Path, dir_name: &str) -> Self {
+        let dir = std::fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
+        let case_sensitive = dir_case_insensitivity(&dir) == Some(false);
+        Self {
+            dir,
+            name: dir_name.to_string(),
+            name_lower: dir_name.to_lowercase(),
+            case_sensitive,
+        }
+    }
+
+    fn conflicts_with(&self, other: &Self) -> bool {
+        if self.dir != other.dir {
+            return false;
+        }
+        if self.case_sensitive && other.case_sensitive {
+            self.name == other.name
+        } else {
+            self.name_lower == other.name_lower
+        }
+    }
+}
+
+struct ActiveStagingLease {
+    id: u64,
+    key: StagingLeaseKey,
+}
+
 #[derive(Default)]
 pub(crate) struct M3u8StagingLeases {
-    active: parking_lot::Mutex<std::collections::HashMap<PathBuf, String>>,
+    next_id: AtomicU64,
+    active: parking_lot::Mutex<Vec<ActiveStagingLease>>,
 }
 
 pub(crate) struct M3u8StagingLeaseGuard {
     leases: Arc<M3u8StagingLeases>,
-    paths: Vec<PathBuf>,
+    entries: Vec<(u64, StagingLeaseKey)>,
 }
 
 impl M3u8StagingLeaseGuard {
-    fn release_path(&mut self, path: &Path) {
-        if let Some(pos) = self.paths.iter().position(|p| p == path) {
-            let removed = self.paths.remove(pos);
-            self.leases.active.lock().remove(&removed);
+    fn release_key(&mut self, key: &StagingLeaseKey) {
+        if let Some(pos) = self.entries.iter().position(|(_, k)| k == key) {
+            let (id, _) = self.entries.remove(pos);
+            self.leases.active.lock().retain(|entry| entry.id != id);
         }
     }
 }
@@ -33,8 +71,8 @@ impl M3u8StagingLeaseGuard {
 impl Drop for M3u8StagingLeaseGuard {
     fn drop(&mut self) {
         let mut active = self.leases.active.lock();
-        for path in &self.paths {
-            active.remove(path);
+        for (id, _) in &self.entries {
+            active.retain(|entry| entry.id != *id);
         }
     }
 }
@@ -42,41 +80,54 @@ impl Drop for M3u8StagingLeaseGuard {
 impl M3u8StagingLeases {
     pub(crate) fn try_acquire_single(
         self: &Arc<Self>,
-        path: PathBuf,
-        gid: &str,
+        key: StagingLeaseKey,
     ) -> Option<M3u8StagingLeaseGuard> {
         let mut active = self.active.lock();
-        if active.contains_key(&path) {
+        if active.iter().any(|entry| entry.key.conflicts_with(&key)) {
             return None;
         }
-        active.insert(path.clone(), gid.to_string());
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        active.push(ActiveStagingLease {
+            id,
+            key: key.clone(),
+        });
         Some(M3u8StagingLeaseGuard {
             leases: Arc::clone(self),
-            paths: vec![path],
+            entries: vec![(id, key)],
         })
     }
 
     pub(crate) fn try_acquire_pair(
         self: &Arc<Self>,
-        first: PathBuf,
-        second: PathBuf,
-        gid: &str,
+        first: StagingLeaseKey,
+        second: StagingLeaseKey,
     ) -> Option<M3u8StagingLeaseGuard> {
         let mut active = self.active.lock();
-        if active.contains_key(&first) || active.contains_key(&second) {
+        if active
+            .iter()
+            .any(|entry| entry.key.conflicts_with(&first) || entry.key.conflicts_with(&second))
+        {
             return None;
         }
-        active.insert(first.clone(), gid.to_string());
+        let first_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        active.push(ActiveStagingLease {
+            id: first_id,
+            key: first.clone(),
+        });
         if second != first {
-            active.insert(second.clone(), gid.to_string());
+            let second_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            active.push(ActiveStagingLease {
+                id: second_id,
+                key: second.clone(),
+            });
             Some(M3u8StagingLeaseGuard {
                 leases: Arc::clone(self),
-                paths: vec![first, second],
+                entries: vec![(first_id, first), (second_id, second)],
             })
         } else {
             Some(M3u8StagingLeaseGuard {
                 leases: Arc::clone(self),
-                paths: vec![first],
+                entries: vec![(first_id, first)],
             })
         }
     }
@@ -384,18 +435,21 @@ impl RequestHeaders {
 
     pub(super) fn for_url(&self, url: &str) -> risuko_http::header::HeaderMap {
         let key = header_cache_key(url);
-        if let Some(cached) = self.cache.lock().get(&key) {
-            return cached.clone();
-        }
-        let (computed, cacheable) =
-            http::headers_for_uri_checked(&self.base, url, &self.primary, &self.options);
-        if cacheable {
-            let mut cache = self.cache.lock();
-            if cache.len() < 64 {
-                cache.insert(key, computed.clone());
+        let cached = self.cache.lock().get(&key).cloned();
+        let mut headers = match cached {
+            Some(cached) => cached,
+            None => {
+                let computed =
+                    http::static_headers_for_uri(&self.base, url, &self.primary, &self.options);
+                let mut cache = self.cache.lock();
+                if cache.len() < 64 {
+                    cache.insert(key, computed.clone());
+                }
+                computed
             }
-        }
-        computed
+        };
+        http::apply_netrc_auth(&mut headers, url, &self.options);
+        headers
     }
 }
 
@@ -643,10 +697,47 @@ fn remove_migration_marker_if_regular(dir: &Path) {
     }
 }
 
+fn is_valid_migration_dir_name(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    let Some(std::path::Component::Normal(seg)) = comps.next() else {
+        return false;
+    };
+    if comps.next().is_some() || seg.to_str() != Some(name) {
+        return false;
+    }
+    name.starts_with(".m3u8_")
+        && name
+            .rsplit_once('_')
+            .is_some_and(|(_, hash)| is_hash16(hash))
+}
+
+pub(crate) fn has_migration_marker_for(
+    dir: &str,
+    name: &str,
+    old_gid: &str,
+    new_gid: &str,
+) -> bool {
+    if !is_valid_migration_dir_name(name) {
+        return false;
+    }
+    let target = Path::new(dir).join(name);
+    std::fs::symlink_metadata(&target)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        && has_migration_marker(&target, &migration_marker_value(old_gid, new_gid))
+}
+
 pub(crate) fn clear_migration_markers(dir: &str, dirs: &[String]) {
     let root = Path::new(dir);
     for name in dirs {
-        remove_migration_marker_if_regular(&root.join(name));
+        if !is_valid_migration_dir_name(name) {
+            continue;
+        }
+        let target = root.join(name);
+        if std::fs::symlink_metadata(&target)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        {
+            remove_migration_marker_if_regular(&target);
+        }
     }
 }
 
@@ -690,7 +781,7 @@ fn same_fs_entry(a: &Path, b: &Path) -> Option<bool> {
     }
 }
 
-pub(crate) fn is_case_insensitive_dir(dir: &Path) -> bool {
+pub(crate) fn dir_case_insensitivity(dir: &Path) -> Option<bool> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         use std::ffi::CString;
@@ -699,10 +790,72 @@ pub(crate) fn is_case_insensitive_dir(dir: &Path) -> bool {
             // SAFETY: c_dir is a valid NUL-terminated path for the duration of pathconf
             let res = unsafe { libc::pathconf(c_dir.as_ptr(), libc::_PC_CASE_SENSITIVE) };
             if res == 0 {
-                return true;
+                return Some(true);
             }
             if res > 0 {
-                return false;
+                return Some(false);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
+        if let Ok(file) = std::fs::File::open(dir) {
+            let mut flags: libc::c_int = 0;
+            // SAFETY: file descriptor is open and flags points to writable c_int storage
+            let ioctl_rc =
+                unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+            if ioctl_rc == 0 && (flags & FS_CASEFOLD_FL) != 0 {
+                return Some(true);
+            }
+            // SAFETY: libc::statfs is a plain C struct valid when zero-initialized
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: file descriptor is open and st points to writable statfs storage
+            if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } == 0 {
+                #[allow(clippy::unnecessary_cast)]
+                let fs_type = (st.f_type as u64) & 0xFFFF_FFFF;
+                match fs_type {
+                    0x0000_4D44 | 0x2011_BAB0 | 0xFF53_4D42 | 0xFE53_4D42 | 0x0000_517B
+                    | 0x5346_544E | 0x7366_746E => return Some(true),
+                    0x0000_EF53 | 0xF2F5_2010 | 0x0102_1994 if ioctl_rc == 0 => {
+                        return Some(false);
+                    }
+                    0x5846_5342 | 0x9123_683E => return Some(false),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileCaseSensitiveInfo, GetFileInformationByHandleEx, FILE_CASE_SENSITIVE_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        };
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 1;
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+        {
+            let mut info = FILE_CASE_SENSITIVE_INFO { Flags: 0 };
+            // SAFETY: file handle is open and info points to writable FILE_CASE_SENSITIVE_INFO storage
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileCaseSensitiveInfo,
+                    std::ptr::from_mut(&mut info).cast(),
+                    std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+                )
+            };
+            if ok != 0 {
+                return Some((info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) == 0);
             }
         }
     }
@@ -715,40 +868,12 @@ pub(crate) fn is_case_insensitive_dir(dir: &Path) -> bool {
                 continue;
             };
             if let Some(same) = same_fs_entry(&entry.path(), &dir.join(flipped)) {
-                return same;
+                return Some(same);
             }
         }
     }
 
-    if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str())) {
-        let same_dev = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                std::fs::metadata(dir)
-                    .ok()
-                    .zip(std::fs::metadata(parent).ok())
-                    .is_some_and(|(a, b)| a.dev() == b.dev())
-            }
-            #[cfg(not(unix))]
-            {
-                true
-            }
-        };
-        if same_dev {
-            if let Some(flipped) = flip_first_ascii_alpha(name) {
-                if let Some(same) = same_fs_entry(dir, &parent.join(flipped)) {
-                    return same;
-                }
-            }
-        }
-    }
-
-    cfg!(any(
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "ios"
-    ))
+    None
 }
 
 fn strip_prefix_case<'a>(name: &'a str, prefix: &str, case_insensitive: bool) -> Option<&'a str> {
@@ -766,13 +891,8 @@ fn strip_prefix_case<'a>(name: &'a str, prefix: &str, case_insensitive: bool) ->
     Some(&name[rest_start..])
 }
 
-fn canonical_lease_key(dir_path: &Path, dir_name: &str) -> PathBuf {
-    let base = std::fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
-    if is_case_insensitive_dir(&base) {
-        base.join(dir_name.to_lowercase())
-    } else {
-        base.join(dir_name)
-    }
+fn canonical_lease_key(dir_path: &Path, dir_name: &str) -> StagingLeaseKey {
+    StagingLeaseKey::new(dir_path, dir_name)
 }
 
 fn dir_is_empty(path: &Path) -> bool {
@@ -791,24 +911,30 @@ async fn resolve_m3u8_temp_dir(
     let new_name = temp_dir_name_for(gid, filename, media_playlist_url, segments, media_sequence);
     let legacy_name =
         legacy_temp_dir_name_for(filename, media_playlist_url, segments, media_sequence);
-    let source_name = resume
-        .and_then(|r| r.source_gid.as_deref())
+    let source_gid = resume.and_then(|r| r.source_gid.as_deref());
+    let source_name = source_gid
         .map(|old| temp_dir_name_for(old, filename, media_playlist_url, segments, media_sequence))
         .filter(|src| src != &new_name);
-    let case_insensitive = is_case_insensitive_dir(dir_path);
+    let case_insensitive = dir_case_insensitivity(dir_path) != Some(false);
     let new_name_lower = case_insensitive.then(|| new_name.to_lowercase());
-    let new_is_blocked = resume.is_some_and(|r| {
-        r.blocked_dirs.iter().any(|blocked| {
-            blocked == &new_name
-                || new_name_lower
-                    .as_deref()
-                    .is_some_and(|lower| blocked.to_lowercase() == lower)
-        })
+    let new_path = dir_path.join(&new_name);
+    let new_owned_by_marker = source_gid.is_some_and(|old| {
+        std::fs::symlink_metadata(&new_path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+            && has_migration_marker(&new_path, &migration_marker_value(old, gid))
     });
+    let new_is_blocked = !new_owned_by_marker
+        && resume.is_some_and(|r| {
+            r.blocked_dirs.iter().any(|blocked| {
+                blocked == &new_name
+                    || new_name_lower
+                        .as_deref()
+                        .is_some_and(|lower| blocked.to_lowercase() == lower)
+            })
+        });
     let can_adopt = resume.is_none_or(|r| r.can_adopt_source);
     let leases = resume.and_then(|r| r.leases.as_ref());
 
-    let new_path = dir_path.join(&new_name);
     let new_key = canonical_lease_key(dir_path, &new_name);
 
     if new_is_blocked && new_path.exists() {
@@ -824,7 +950,7 @@ async fn resolve_m3u8_temp_dir(
         };
         let src_key = canonical_lease_key(dir_path, &src_name);
         let guard = match leases {
-            Some(leases) => Some(leases.try_acquire_single(src_key, gid).ok_or_else(|| {
+            Some(leases) => Some(leases.try_acquire_single(src_key).ok_or_else(|| {
                 format!(
                     "M3U8 staging directory conflict for {gid}: target {new_name} is occupied and source directory {src_name} is in use"
                 )
@@ -849,7 +975,7 @@ async fn resolve_m3u8_temp_dir(
         {
             let src_key = canonical_lease_key(dir_path, src_name);
             let pair_guard = match leases {
-                Some(leases) => leases.try_acquire_pair(new_key.clone(), src_key.clone(), gid),
+                Some(leases) => leases.try_acquire_pair(new_key.clone(), src_key.clone()),
                 None => None,
             };
             if leases.is_none() || pair_guard.is_some() {
@@ -860,9 +986,24 @@ async fn resolve_m3u8_temp_dir(
                     true
                 };
                 if can_try_adopt {
-                    if adopt_temp_dir(dir_path, src_name, &new_name).await {
+                    let src_path = dir_path.join(src_name);
+                    let marker_state = source_gid.map(|old| {
+                        let expected = migration_marker_value(old, gid);
+                        write_migration_marker(&src_path, &expected)
+                    });
+                    let marker_ok = match &marker_state {
+                        Some(Ok(_)) | None => true,
+                        Some(Err(e)) => {
+                            tracing::warn!(
+                                "[m3u8] Failed to write migration marker before adopting {}: {e}",
+                                src_path.display()
+                            );
+                            false
+                        }
+                    };
+                    if marker_ok && adopt_temp_dir(dir_path, src_name, &new_name).await {
                         if let Some(g) = guard.as_mut() {
-                            g.release_path(&src_key);
+                            g.release_key(&src_key);
                         }
                         return Ok((
                             new_path,
@@ -874,9 +1015,12 @@ async fn resolve_m3u8_temp_dir(
                             guard,
                         ));
                     }
+                    if matches!(marker_state, Some(Ok(true))) {
+                        remove_migration_marker_if_regular(&src_path);
+                    }
                     if dir_path.join(src_name).is_dir() && !new_path.exists() {
                         if let Some(g) = guard.as_mut() {
-                            g.release_path(&new_key);
+                            g.release_key(&new_key);
                         }
                         return Ok((
                             dir_path.join(src_name),
@@ -890,7 +1034,7 @@ async fn resolve_m3u8_temp_dir(
                     }
                 }
                 if let Some(g) = guard.as_mut() {
-                    g.release_path(&src_key);
+                    g.release_key(&src_key);
                 }
                 if !new_path.exists() {
                     adopt_legacy_temp_dir(dir_path, &legacy_name, &new_name).await;
@@ -909,7 +1053,7 @@ async fn resolve_m3u8_temp_dir(
     }
 
     let guard = match leases {
-        Some(leases) => Some(leases.try_acquire_single(new_key, gid).ok_or_else(|| {
+        Some(leases) => Some(leases.try_acquire_single(new_key).ok_or_else(|| {
             format!("M3U8 staging directory {new_name} is already in use by another worker")
         })?),
         None => None,
@@ -988,7 +1132,7 @@ pub fn migrate_temp_dirs(
     let filename = resolved_filename(uri, out);
     let old_prefix = temp_dir_prefix_for_filename(old_gid, &filename);
     let new_prefix = temp_dir_prefix_for_filename(new_gid, &filename);
-    let case_insensitive = is_case_insensitive_dir(Path::new(dir));
+    let case_insensitive = dir_case_insensitivity(Path::new(dir)) == Some(true);
     if old_prefix == new_prefix
         || (case_insensitive && old_prefix.to_lowercase() == new_prefix.to_lowercase())
     {
@@ -1113,7 +1257,7 @@ pub(crate) fn remove_temp_dirs_for(
     include_legacy: bool,
 ) {
     let filename = resolved_filename(uri, out);
-    let case_insensitive = is_case_insensitive_dir(Path::new(dir));
+    let case_insensitive = dir_case_insensitivity(Path::new(dir)) == Some(true);
     let legacy_prefix = include_legacy.then(|| {
         format!(
             ".m3u8_{}_",
@@ -2075,7 +2219,7 @@ mod tests {
         );
 
         let owner_lease = leases
-            .try_acquire_single(canonical_lease_key(root.path(), &old_two), "dup")
+            .try_acquire_single(canonical_lease_key(root.path(), &old_two))
             .unwrap();
         assert!(
             resolve_m3u8_temp_dir(root.path(), "fresh01", "a.ts", url, &two, 0, Some(&resume),)
@@ -2106,7 +2250,7 @@ mod tests {
         };
 
         let owner_lease = leases
-            .try_acquire_single(canonical_lease_key(root.path(), &src_name), "dup")
+            .try_acquire_single(canonical_lease_key(root.path(), &src_name))
             .unwrap();
         let (path_while_leased, resolved_while_leased, guard_while_leased) = resolve_m3u8_temp_dir(
             root.path(),
@@ -2180,7 +2324,7 @@ mod tests {
     }
 
     #[test]
-    fn request_headers_do_not_cache_failed_netrc_lookup() {
+    fn request_headers_do_not_cache_netrc_and_reflect_recovery_rotation_and_removal() {
         let root = tempfile::tempdir().unwrap();
         let netrc_path = root.path().join("creds.netrc");
         let mut options = Map::new();
@@ -2199,8 +2343,172 @@ mod tests {
             "machine cdn.example login alice password secret\n",
         )
         .unwrap();
+        let first = headers.for_url(seg_url);
+        let first_auth = first
+            .get(risuko_http::header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
 
-        let after = headers.for_url(seg_url);
-        assert!(after.contains_key(risuko_http::header::AUTHORIZATION));
+        std::fs::write(
+            &netrc_path,
+            "machine cdn.example login alice password rotated\n",
+        )
+        .unwrap();
+        let rotated = headers.for_url(seg_url);
+        let rotated_auth = rotated
+            .get(risuko_http::header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(first_auth, rotated_auth);
+
+        std::fs::remove_file(&netrc_path).unwrap();
+        let removed = headers.for_url(seg_url);
+        assert!(!removed.contains_key(risuko_http::header::AUTHORIZATION));
+    }
+
+    #[test]
+    fn clear_migration_markers_ignores_traversal_absolute_and_symlink_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let download_dir = root.path().join("downloads");
+        let outside_dir = root.path().join("outside");
+        let valid_name = ".m3u8_a.ts_0123456789abcdef_fedcba9876543210";
+        let valid_dir = download_dir.join(valid_name);
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_marker = outside_dir.join(MIGRATED_FROM_MARKER);
+        let valid_marker = valid_dir.join(MIGRATED_FROM_MARKER);
+        std::fs::write(&outside_marker, b"keep-outside").unwrap();
+        std::fs::write(&valid_marker, b"clear-me").unwrap();
+
+        let mut names = vec![
+            "../outside".to_string(),
+            outside_dir.to_string_lossy().into_owned(),
+            valid_name.to_string(),
+        ];
+        #[cfg(unix)]
+        {
+            let link_name = ".m3u8_a.ts_1111111111111111_2222222222222222";
+            std::os::unix::fs::symlink(&outside_dir, download_dir.join(link_name)).unwrap();
+            names.push(link_name.to_string());
+        }
+
+        clear_migration_markers(download_dir.to_str().unwrap(), &names);
+        assert!(outside_marker.exists());
+        assert!(!valid_marker.exists());
+    }
+
+    #[test]
+    fn staging_leases_block_case_variant_when_acquired_under_unknown_case_mode() {
+        let leases = Arc::new(M3u8StagingLeases::default());
+        let dir = PathBuf::from("/tmp/nonexistent-case-mode-dir");
+        let unknown_key = StagingLeaseKey {
+            dir: dir.clone(),
+            name: ".m3u8_Video.ts_dup_0123456789abcdef".to_string(),
+            name_lower: ".m3u8_video.ts_dup_0123456789abcdef".to_string(),
+            case_sensitive: false,
+        };
+        let later_sensitive_key = StagingLeaseKey {
+            dir,
+            name: ".m3u8_video.ts_dup_0123456789abcdef".to_string(),
+            name_lower: ".m3u8_video.ts_dup_0123456789abcdef".to_string(),
+            case_sensitive: true,
+        };
+        let _guard = leases.try_acquire_single(unknown_key).unwrap();
+        assert!(leases.try_acquire_single(later_sensitive_key).is_none());
+    }
+
+    #[tokio::test]
+    async fn runtime_adoption_of_cleared_blocker_leaves_marker_recognized_after_crash() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/ep.m3u8";
+        let one = [seg("https://e.com/1.ts")];
+        let src_name = temp_dir_name_for("dup", "a.ts", url, &one, 0);
+        let new_name = temp_dir_name_for("fresh01", "a.ts", url, &one, 0);
+        let src_path = root.path().join(&src_name);
+        let new_path = root.path().join(&new_name);
+        std::fs::create_dir_all(&src_path).unwrap();
+        std::fs::write(src_path.join("seg0"), b"saved").unwrap();
+
+        let stale_blocked_resume = M3u8StagingResume {
+            source_gid: Some("dup".to_string()),
+            blocked_dirs: vec![new_name.clone()],
+            can_adopt_source: true,
+            leases: Some(Arc::new(M3u8StagingLeases::default())),
+            resolved_dir: None,
+        };
+
+        let (adopted_path, adopted_meta, guard) = resolve_m3u8_temp_dir(
+            root.path(),
+            "fresh01",
+            "a.ts",
+            url,
+            &one,
+            0,
+            Some(&stale_blocked_resume),
+        )
+        .await
+        .unwrap();
+        assert_eq!(adopted_path, new_path);
+        assert!(adopted_meta.adopted_from_source);
+        assert!(!src_path.exists());
+        assert!(new_path.join(MIGRATED_FROM_MARKER).exists());
+        drop(guard);
+
+        let after_crash_scan =
+            migrate_temp_dirs("dup", "fresh01", root.path().to_str().unwrap(), url, "a.ts");
+        assert!(after_crash_scan.is_complete());
+        assert_eq!(after_crash_scan.migrated_dirs, vec![new_name.clone()]);
+        assert!(after_crash_scan.blocked_dirs.is_empty());
+
+        let (resumed_path, resumed_meta, _guard2) = resolve_m3u8_temp_dir(
+            root.path(),
+            "fresh01",
+            "a.ts",
+            url,
+            &one,
+            0,
+            Some(&stale_blocked_resume),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resumed_path, new_path);
+        assert!(resumed_meta.used_own_gid);
+        assert_eq!(std::fs::read(resumed_path.join("seg0")).unwrap(), b"saved");
+
+        #[cfg(unix)]
+        {
+            let external = root.path().join("external-marked");
+            std::fs::create_dir_all(&external).unwrap();
+            write_migration_marker(&external, &migration_marker_value("dup", "fresh01")).unwrap();
+            let symlink_blocker = temp_dir_name_for("fresh01", "b.ts", url, &one, 0);
+            let src_b = temp_dir_name_for("dup", "b.ts", url, &one, 0);
+            std::fs::create_dir_all(root.path().join(&src_b)).unwrap();
+            std::os::unix::fs::symlink(&external, root.path().join(&symlink_blocker)).unwrap();
+            let symlink_resume = M3u8StagingResume {
+                source_gid: Some("dup".to_string()),
+                blocked_dirs: vec![symlink_blocker],
+                can_adopt_source: true,
+                leases: Some(Arc::new(M3u8StagingLeases::default())),
+                resolved_dir: None,
+            };
+            let (chosen, meta, _guard3) = resolve_m3u8_temp_dir(
+                root.path(),
+                "fresh01",
+                "b.ts",
+                url,
+                &one,
+                0,
+                Some(&symlink_resume),
+            )
+            .await
+            .unwrap();
+            assert_eq!(chosen, root.path().join(&src_b));
+            assert!(!meta.used_own_gid);
+        }
     }
 }
