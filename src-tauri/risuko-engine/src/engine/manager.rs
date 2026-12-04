@@ -1625,9 +1625,24 @@ fn deduplicate_session_gids_with_markers(
                             && task_uses_m3u8_gid(other, &tasks[idx], &prev.source_gid)
                     });
                     if shared {
-                        if !prev.shared_with_owner {
-                            let mut next = prev;
-                            next.shared_with_owner = true;
+                        let mut next = prev;
+                        next.shared_with_owner = true;
+                        let mut promoted = Vec::new();
+                        next.blocked_dirs.retain(|d| {
+                            if super::m3u8::has_migration_marker_for(
+                                &tasks[idx].dir,
+                                d,
+                                &next.source_gid,
+                                &old_gid,
+                            ) {
+                                promoted.push(d.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        merge_unique_sorted(&mut next.migrated_dirs, promoted);
+                        if tasks[idx].m3u8_staging_migration.as_ref() != Some(&next) {
                             tasks[idx].m3u8_staging_migration = Some(next);
                             changed = true;
                         }

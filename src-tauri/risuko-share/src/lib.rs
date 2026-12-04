@@ -1016,9 +1016,22 @@ fn decode_path_bytes(bytes: &[u8]) -> Option<PathBuf> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RecoveryVolumeId {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    LinuxFsid {
+        fs_type: u64,
+        fsid: Vec<u8>,
+        mount_root: Vec<u8>,
+        mount_point: Vec<u8>,
+    },
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    LinuxDev {
+        dev: u64,
+        mount_root: Vec<u8>,
+        mount_point: Vec<u8>,
+    },
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     Fsid(u64, Vec<u8>),
-    #[cfg(unix)]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     Dev(u64),
     #[cfg(windows)]
     WindowsGuid(String),
@@ -1026,8 +1039,67 @@ enum RecoveryVolumeId {
     Unknown,
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn encode_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&bytes[..len as usize]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn decode_len_prefixed(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[..4].try_into().ok()?) as usize;
+    let rest = &bytes[4..];
+    if rest.len() < len {
+        return None;
+    }
+    Some((&rest[..len], &rest[len..]))
+}
+
 fn recovery_volume_id(dir: &Path) -> Option<RecoveryVolumeId> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        let (mount_root, mount_point) = linux_mount_scope(dir)?;
+        if let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) {
+            // SAFETY: libc::statfs is a plain C struct valid when zero-initialized
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: c_dir is NUL-terminated and st points to writable statfs storage
+            if unsafe { libc::statfs(c_dir.as_ptr(), &mut st) } == 0 {
+                // SAFETY: st.f_fsid is initialized POD storage from statfs
+                let fsid = unsafe {
+                    std::slice::from_raw_parts(
+                        std::ptr::from_ref(&st.f_fsid).cast::<u8>(),
+                        std::mem::size_of_val(&st.f_fsid),
+                    )
+                };
+                if fsid.iter().any(|&b| b != 0) {
+                    #[allow(clippy::unnecessary_cast)]
+                    let fs_type = (st.f_type as u64) & 0xFFFF_FFFF;
+                    return Some(RecoveryVolumeId::LinuxFsid {
+                        fs_type,
+                        fsid: fsid.to_vec(),
+                        mount_root,
+                        mount_point,
+                    });
+                }
+            }
+        }
+        std::fs::metadata(dir)
+            .ok()
+            .map(|meta| RecoveryVolumeId::LinuxDev {
+                dev: meta.dev(),
+                mount_root,
+                mount_point,
+            })
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
@@ -1102,7 +1174,37 @@ fn encode_recovery_volume_id(volume: Option<&RecoveryVolumeId>) -> Vec<u8> {
     let Some(volume) = volume else {
         return Vec::new();
     };
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    match volume {
+        RecoveryVolumeId::LinuxFsid {
+            fs_type,
+            fsid,
+            mount_root,
+            mount_point,
+        } => {
+            let mut out =
+                Vec::with_capacity(21 + fsid.len() + mount_root.len() + mount_point.len());
+            out.push(13);
+            out.extend_from_slice(&fs_type.to_le_bytes());
+            encode_len_prefixed(&mut out, fsid);
+            encode_len_prefixed(&mut out, mount_root);
+            encode_len_prefixed(&mut out, mount_point);
+            out
+        }
+        RecoveryVolumeId::LinuxDev {
+            dev,
+            mount_root,
+            mount_point,
+        } => {
+            let mut out = Vec::with_capacity(17 + mount_root.len() + mount_point.len());
+            out.push(14);
+            out.extend_from_slice(&dev.to_le_bytes());
+            encode_len_prefixed(&mut out, mount_root);
+            encode_len_prefixed(&mut out, mount_point);
+            out
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     match volume {
         RecoveryVolumeId::Fsid(fs_type, fsid) => {
             let mut out = Vec::with_capacity(9 + fsid.len());
@@ -1135,7 +1237,41 @@ fn encode_recovery_volume_id(volume: Option<&RecoveryVolumeId>) -> Vec<u8> {
 }
 
 fn decode_recovery_volume_id(bytes: &[u8]) -> Option<RecoveryVolumeId> {
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        match bytes.first().copied()? {
+            13 if bytes.len() > 9 => {
+                let fs_type = u64::from_le_bytes(bytes[1..9].try_into().ok()?);
+                let (fsid, rest) = decode_len_prefixed(&bytes[9..])?;
+                let (mount_root, rest) = decode_len_prefixed(rest)?;
+                let (mount_point, rest) = decode_len_prefixed(rest)?;
+                if fsid.is_empty() || !rest.is_empty() {
+                    return None;
+                }
+                Some(RecoveryVolumeId::LinuxFsid {
+                    fs_type,
+                    fsid: fsid.to_vec(),
+                    mount_root: mount_root.to_vec(),
+                    mount_point: mount_point.to_vec(),
+                })
+            }
+            14 if bytes.len() > 9 => {
+                let dev = u64::from_le_bytes(bytes[1..9].try_into().ok()?);
+                let (mount_root, rest) = decode_len_prefixed(&bytes[9..])?;
+                let (mount_point, rest) = decode_len_prefixed(rest)?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                Some(RecoveryVolumeId::LinuxDev {
+                    dev,
+                    mount_root: mount_root.to_vec(),
+                    mount_point: mount_point.to_vec(),
+                })
+            }
+            _ => None,
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
         match bytes.first().copied()? {
             10 if bytes.len() > 9 => {
@@ -1475,8 +1611,19 @@ fn path_bytes_has_prefix(path: &[u8], mount_point: &[u8]) -> bool {
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
-fn mount_id_from_mountinfo_bytes(content: &[u8], canonical_path: &[u8]) -> Option<u64> {
-    let mut best: Option<(usize, u64)> = None;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MountInfoEntry {
+    mount_id: u64,
+    mount_root: Vec<u8>,
+    mount_point: Vec<u8>,
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn mount_info_from_mountinfo_bytes(
+    content: &[u8],
+    canonical_path: &[u8],
+) -> Option<MountInfoEntry> {
+    let mut best: Option<MountInfoEntry> = None;
     for line in content.split(|&b| b == b'\n') {
         let mut fields = line.split(|&b| b == b' ');
         let Some(id_bytes) = fields.next() else {
@@ -1485,48 +1632,106 @@ fn mount_id_from_mountinfo_bytes(content: &[u8], canonical_path: &[u8]) -> Optio
         let Some(Ok(mount_id)) = std::str::from_utf8(id_bytes).ok().map(str::parse::<u64>) else {
             continue;
         };
-        let (Some(_), Some(_), Some(_), Some(raw_mount_point)) =
+        let (Some(_), Some(_), Some(raw_mount_root), Some(raw_mount_point)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
         let mount_point = unescape_mountinfo_bytes(raw_mount_point);
-        if path_bytes_has_prefix(canonical_path, &mount_point) {
-            let len = mount_point.len();
-            if best.is_none_or(|(best_len, _)| len >= best_len) {
-                best = Some((len, mount_id));
-            }
+        if path_bytes_has_prefix(canonical_path, &mount_point)
+            && best
+                .as_ref()
+                .is_none_or(|b| mount_point.len() >= b.mount_point.len())
+        {
+            best = Some(MountInfoEntry {
+                mount_id,
+                mount_root: unescape_mountinfo_bytes(raw_mount_root),
+                mount_point,
+            });
         }
     }
-    best.map(|(_, id)| id)
+    best
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn mount_info_by_id(content: &[u8], wanted_id: u64) -> Option<MountInfoEntry> {
+    for line in content.split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b' ');
+        let Some(id_bytes) = fields.next() else {
+            continue;
+        };
+        let Some(Ok(mount_id)) = std::str::from_utf8(id_bytes).ok().map(str::parse::<u64>) else {
+            continue;
+        };
+        if mount_id != wanted_id {
+            continue;
+        }
+        let (Some(_), Some(_), Some(raw_mount_root), Some(raw_mount_point)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        return Some(MountInfoEntry {
+            mount_id,
+            mount_root: unescape_mountinfo_bytes(raw_mount_root),
+            mount_point: unescape_mountinfo_bytes(raw_mount_point),
+        });
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn linux_statx_mount_id(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: libc::statx is a plain C struct valid when zero-initialized
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: c_dir is NUL-terminated and stx points to writable statx storage
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            c_dir.as_ptr(),
+            0 as libc::c_int,
+            libc::STATX_MNT_ID,
+            std::ptr::from_mut(&mut stx),
+        )
+    };
+    if rc == 0 && (stx.stx_mask & libc::STATX_MNT_ID) != 0 {
+        Some(stx.stx_mnt_id)
+    } else {
+        None
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_mount_id(dir: &Path) -> Option<u64> {
-    use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    if let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) {
-        // SAFETY: libc::statx is a plain C struct valid when zero-initialized
-        let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-        // SAFETY: c_dir is NUL-terminated and stx points to writable statx storage
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_statx,
-                libc::AT_FDCWD,
-                c_dir.as_ptr(),
-                0 as libc::c_int,
-                libc::STATX_MNT_ID,
-                std::ptr::from_mut(&mut stx),
-            )
-        };
-        if rc == 0 && (stx.stx_mask & libc::STATX_MNT_ID) != 0 {
-            return Some(stx.stx_mnt_id);
-        }
+    if let Some(id) = linux_statx_mount_id(dir) {
+        return Some(id);
     }
     let canonical = std::fs::canonicalize(dir).ok()?;
     let content = std::fs::read("/proc/self/mountinfo").ok()?;
-    mount_id_from_mountinfo_bytes(&content, canonical.as_os_str().as_bytes())
+    mount_info_from_mountinfo_bytes(&content, canonical.as_os_str().as_bytes())
+        .map(|entry| entry.mount_id)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn linux_mount_scope(dir: &Path) -> Option<(Vec<u8>, Vec<u8>)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let content = std::fs::read("/proc/self/mountinfo").ok()?;
+    if let Some(id) = linux_statx_mount_id(dir) {
+        if let Some(entry) = mount_info_by_id(&content, id) {
+            return Some((entry.mount_root, entry.mount_point));
+        }
+    }
+    let canonical = std::fs::canonicalize(dir).ok()?;
+    let entry = mount_info_from_mountinfo_bytes(&content, canonical.as_os_str().as_bytes())?;
+    Some((entry.mount_root, entry.mount_point))
 }
 
 #[cfg(windows)]
@@ -4049,25 +4254,35 @@ mod tests {
         mountinfo.push(0xFF);
         mountinfo.extend_from_slice(b"-mount rw,relatime - ext4 /dev/nvme0n1p2 rw\n");
 
+        let root_entry =
+            mount_info_from_mountinfo_bytes(&mountinfo, b"/mnt/dest/file.bin").unwrap();
+        assert_eq!(root_entry.mount_id, 25);
+        assert_eq!(root_entry.mount_root, b"/");
+        assert_eq!(root_entry.mount_point, b"/");
+
+        let bind_entry =
+            mount_info_from_mountinfo_bytes(&mountinfo, b"/mnt/dest/bind dir/sub/file.bin")
+                .unwrap();
+        assert_eq!(bind_entry.mount_id, 95);
+        assert_eq!(bind_entry.mount_root, b"/var/other");
+        assert_eq!(bind_entry.mount_point, b"/mnt/dest/bind dir");
         assert_eq!(
-            mount_id_from_mountinfo_bytes(&mountinfo, b"/mnt/dest/file.bin"),
-            Some(25)
+            mount_info_by_id(&mountinfo, 81).unwrap().mount_root,
+            b"/var/data"
         );
+
         assert_eq!(
-            mount_id_from_mountinfo_bytes(&mountinfo, b"/mnt/dest/bind dir/sub/file.bin"),
-            Some(95)
-        );
-        assert_eq!(
-            mount_id_from_mountinfo_bytes(&mountinfo, b"/mnt/dest/bind dir2/file.bin"),
-            Some(25)
+            mount_info_from_mountinfo_bytes(&mountinfo, b"/mnt/dest/bind dir2/file.bin")
+                .unwrap()
+                .mount_id,
+            25
         );
         let mut non_utf8_target = b"/mnt/dest/raw-".to_vec();
         non_utf8_target.push(0xFF);
         non_utf8_target.extend_from_slice(b"-mount/file.bin");
-        assert_eq!(
-            mount_id_from_mountinfo_bytes(&mountinfo, &non_utf8_target),
-            Some(108)
-        );
+        let raw_entry = mount_info_from_mountinfo_bytes(&mountinfo, &non_utf8_target).unwrap();
+        assert_eq!(raw_entry.mount_id, 108);
+        assert_eq!(raw_entry.mount_root, b"/var/raw");
     }
 
     #[tokio::test]
@@ -4138,7 +4353,29 @@ mod tests {
 
         let staged = dest.join(format!("{STAGING_PREFIX}usb-9"));
         let current_vol = recovery_volume_id(&dest);
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let offline_vol = match current_vol.clone() {
+            Some(RecoveryVolumeId::LinuxFsid { fs_type, fsid, .. }) => {
+                RecoveryVolumeId::LinuxFsid {
+                    fs_type,
+                    fsid,
+                    mount_root: b"/bind-source".to_vec(),
+                    mount_point: b"/unmounted-bind-target".to_vec(),
+                }
+            }
+            Some(RecoveryVolumeId::LinuxDev { dev, .. }) => RecoveryVolumeId::LinuxDev {
+                dev,
+                mount_root: b"/bind-source".to_vec(),
+                mount_point: b"/unmounted-bind-target".to_vec(),
+            },
+            None => RecoveryVolumeId::LinuxFsid {
+                fs_type: u64::MAX,
+                fsid: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                mount_root: b"/bind-source".to_vec(),
+                mount_point: b"/unmounted-bind-target".to_vec(),
+            },
+        };
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         let offline_vol = RecoveryVolumeId::Fsid(u64::MAX, vec![0xDE, 0xAD, 0xBE, 0xEF]);
         #[cfg(windows)]
         let offline_vol = RecoveryVolumeId::WindowsGuid(
