@@ -9,9 +9,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 use super::os_services::updates_via_package_manager;
 #[cfg(target_os = "macos")]
-use super::speedometer::{
-    render_speedometer_rgba, render_tray_template_rgba, BADGE_HEIGHT, BADGE_WIDTH,
-};
+use super::speedometer::{render_speedometer_rgba, render_tray_template_rgba};
 use super::{ShellBus, ShellCommand};
 
 #[cfg(not(target_os = "macos"))]
@@ -233,16 +231,17 @@ pub fn update_tray_speed(
         show_speedometer.hash(&mut hasher);
         active.hash(&mut hasher);
         if show_speedometer {
-            (download_speed / 1024).hash(&mut hasher);
-            (upload_speed / 1024).hash(&mut hasher);
+            bytes_to_size(download_speed).hash(&mut hasher);
+            bytes_to_size(upload_speed).hash(&mut hasher);
         }
         let hash = hasher.finish();
         if let Ok(mut last_hash) = global.last_icon_hash.lock() {
             if *last_hash != hash {
                 *last_hash = hash;
                 if show_speedometer {
-                    let rgba = render_speedometer_rgba(download_speed, upload_speed, active);
-                    if let Ok(icon) = Icon::from_rgba(rgba, BADGE_WIDTH, BADGE_HEIGHT) {
+                    let (rgba, w, h) =
+                        render_speedometer_rgba(download_speed, upload_speed, active);
+                    if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
                         let _ = global.tray.set_icon_with_as_template(Some(icon), true);
                     }
                 } else {

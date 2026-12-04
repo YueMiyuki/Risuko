@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState, SelectAll as InputSelectAll};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex};
@@ -550,13 +550,18 @@ impl WorkspaceView {
             ShellCommand::QuitNow => self.perform_quit(window, cx),
             ShellCommand::ReloadUi => self.refresh_tasks(window, cx),
             ShellCommand::FocusSearch => {
-                self.section = NavSection::Tasks;
-                self.search_input.focus_handle(cx).focus(window, cx);
-                cx.notify();
+                if !self.modal_open {
+                    self.section = NavSection::Tasks;
+                    self.search_input.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                }
             }
             ShellCommand::SelectAllTasks => {
-                self.selected_gids = self.tasks.iter().map(|t| task_gid(t).to_string()).collect();
-                cx.notify();
+                if !self.modal_open && !self.detail_open && self.section == NavSection::Tasks {
+                    self.selected_gids =
+                        self.tasks.iter().map(|t| task_gid(t).to_string()).collect();
+                    cx.notify();
+                }
             }
             ShellCommand::DeleteSelectedTasks => {
                 if !self.selected_gids.is_empty() {
@@ -727,10 +732,15 @@ impl WorkspaceView {
                 initial_uri,
                 window,
                 cx,
-                move |window, cx| {
+                move |jump_to_downloading, window, cx| {
                     let _ = weak1.update(cx, |ws, cx| {
                         ws.close_modal(cx);
                         ws.focus_handle.focus(window, cx);
+                        if jump_to_downloading {
+                            ws.section = NavSection::Tasks;
+                            ws.filter = TaskViewFilter::Active;
+                            ws.page = 1;
+                        }
                         ws.refresh_tasks(window, cx);
                     });
                 },
@@ -1793,6 +1803,13 @@ impl Render for WorkspaceView {
         div()
             .id("workspace-root")
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &InputSelectAll, _, cx| {
+                if !this.modal_open && !this.detail_open && this.section == NavSection::Tasks {
+                    this.selected_gids =
+                        this.tasks.iter().map(|t| task_gid(t).to_string()).collect();
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     if this.modal_open {

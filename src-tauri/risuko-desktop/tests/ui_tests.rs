@@ -7,7 +7,8 @@ use gpui_kit::base::LayoutDirection;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    point, px, size, AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions,
+    point, px, size, AppContext as _, Bounds, ClipboardItem, TestAppContext, WindowBounds,
+    WindowOptions,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::paths::AppPaths;
@@ -545,19 +546,45 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         window.click("sidebar-add-task", cx);
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_some());
+        assert!(
+            window.try_find("add-queue-empty").is_some(),
+            "empty queue placeholder must show when queue has no items"
+        );
         assert!(window.try_find("add-queued-item-0").is_none());
 
-        window.input("https://example.com/archive.zip", cx);
+        window.input("https://example.com/discard.zip", cx);
+        window.render_frame(cx);
+        #[cfg(target_os = "macos")]
+        window.press("cmd-a", cx);
+        #[cfg(not(target_os = "macos"))]
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
         assert!(
-            window.try_find("add-queued-item-0").is_some(),
-            "hitting Enter in Add Task must stage link into queued list"
+            window.try_find("add-queued-item-0").is_none(),
+            "Cmd+A + Backspace must clear input inside Add Task so Enter queues nothing"
         );
+        assert!(window.try_find("add-queue-empty").is_some());
+
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "https://example.com/archive.zip".to_string(),
+        ));
+        #[cfg(target_os = "macos")]
+        window.press("cmd-v", cx);
+        #[cfg(not(target_os = "macos"))]
+        window.press("ctrl-v", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("add-queued-item-0").is_some(),
+            "pasting a link in Add Task must auto-stage it into the queue"
+        );
+        assert!(window.try_find("add-queue-empty").is_none());
         assert!(
             window.try_find("add-task-dialog").is_some(),
-            "hitting Enter must keep Add Task dialog open"
+            "pasting a link must keep Add Task dialog open"
         );
 
         window.input("https://example.com/second.tar.gz", cx);
@@ -566,7 +593,11 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         window.render_frame(cx);
         assert!(
             window.try_find("add-queued-item-1").is_some(),
-            "second Enter must append second staged task"
+            "hitting Enter in Add Task must append second staged task"
+        );
+        assert!(
+            window.try_find("add-task-dialog").is_some(),
+            "hitting Enter must keep Add Task dialog open"
         );
 
         window.click("add-rm-item-0", cx);

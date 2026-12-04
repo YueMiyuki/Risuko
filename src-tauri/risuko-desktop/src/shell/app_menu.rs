@@ -34,8 +34,8 @@ pub fn install_app_menus_and_keys(cx: &mut App, t: &I18n) {
         KeyBinding::new("cmd-,", OpenPreferences, None),
         KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-r", ReloadUi, None),
-        KeyBinding::new("cmd-f", FocusSearch, None),
-        KeyBinding::new("cmd-a", SelectAllTasks, None),
+        KeyBinding::new("cmd-f", FocusSearch, Some("!Input")),
+        KeyBinding::new("cmd-a", SelectAllTasks, Some("!Input")),
     ];
     #[cfg(not(target_os = "macos"))]
     let bindings = [
@@ -45,8 +45,8 @@ pub fn install_app_menus_and_keys(cx: &mut App, t: &I18n) {
         KeyBinding::new("ctrl-,", OpenPreferences, None),
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("ctrl-r", ReloadUi, None),
-        KeyBinding::new("ctrl-f", FocusSearch, None),
-        KeyBinding::new("ctrl-a", SelectAllTasks, None),
+        KeyBinding::new("ctrl-f", FocusSearch, Some("!Input")),
+        KeyBinding::new("ctrl-a", SelectAllTasks, Some("!Input")),
     ];
     cx.bind_keys(bindings);
 
