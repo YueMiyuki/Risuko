@@ -32,10 +32,10 @@ object RisukoBridge {
         filesDir: String,
         cacheDir: String,
         defaultDownloadDir: String,
-    ): String
+    ): String?
 
     @JvmStatic
-    external fun nativeCall(method: String, paramsJson: String): String
+    external fun nativeCall(method: String, paramsJson: String): String?
 
     @JvmStatic
     fun onCoreEvent(eventJson: String) {
@@ -63,7 +63,10 @@ object RisukoBridge {
             parseCallEnvelope(raw)
         }
 
-    internal fun parseEnvelope(raw: String): Result<JSONObject> {
+    internal fun parseEnvelope(raw: String?): Result<JSONObject> {
+        if (raw == null) {
+            return Result.failure(IllegalStateException("JNI returned null response"))
+        }
         return try {
             val obj = JSONObject(raw)
             if (obj.has("err")) {
@@ -76,7 +79,10 @@ object RisukoBridge {
         }
     }
 
-    internal fun parseCallEnvelope(raw: String): Result<Any?> {
+    internal fun parseCallEnvelope(raw: String?): Result<Any?> {
+        if (raw == null) {
+            return Result.failure(IllegalStateException("JNI returned null response"))
+        }
         return try {
             val obj = JSONObject(raw)
             if (obj.has("err")) {

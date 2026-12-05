@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use risuko_core::cookie_ops::RetryWithCookiesPayload;
 use risuko_core::engine::stats::DownloadStatsQuery;
-use risuko_core::engine::usenet::UsenetProviderProfile;
+use risuko_core::engine::usenet::{UsenetCredentials, UsenetProviderProfile};
 use risuko_core::health::HealthPlatformContext;
 use risuko_core::i18n::{is_rtl, AVAILABLE_LOCALES};
 use risuko_core::parsers::batch_links::split_task_links_with_renames;
@@ -371,18 +371,19 @@ pub async fn dispatch_call(
                     .ok_or_else(|| "missing profile".to_string())?,
             )
             .map_err(|e| e.to_string())?;
-            let user = params
+            let username = params
                 .get("username")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let pass = params
+            let password = params
                 .get("password")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let id = profile.id.clone();
-            let _ = core.usenet_save_credentials(&id, user, pass);
-            let res = core.usenet_test_profile(profile).await;
-            let _ = core.usenet_remove_credentials(&id);
+            let inline = (username.is_some() || password.is_some())
+                .then_some(UsenetCredentials { username, password });
+            let res = core.usenet_test_profile(profile, inline).await;
             Ok(json!({ "message": res? }))
         }
         "list_upload_sinks" => to_val(core.list_upload_sinks().await),

@@ -9,6 +9,7 @@ node_modules/
 thumbs.db
 .omc
 .venv
+*/.kotlin
 
 .npmrc
 npm-debug.log.*

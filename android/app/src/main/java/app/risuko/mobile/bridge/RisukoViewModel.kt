@@ -5,6 +5,7 @@ import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.risuko.mobile.MainActivity
+import app.risuko.mobile.RisukoForegroundService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -178,10 +179,12 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 val active = ev.optInt("num_active", 0)
                 val prog = (ev.optDouble("progress", 0.0) * 100.0).toInt().coerceIn(0, 100)
                 _state.update { it.copy(downloadSpeed = dl, uploadSpeed = ul, overallProgress = ev.optDouble("progress", 0.0)) }
+                val app = getApplication<Application>()
                 if (active > 0) {
-                    MainActivity.showDownloadNotification(prog, active, "↓ ${formatBytes(dl)}/s  ↑ ${formatBytes(ul)}/s")
+                    MainActivity.requestNotificationPermissionIfActive()
+                    RisukoForegroundService.show(app, prog, active, "↓ ${formatBytes(dl)}/s  ↑ ${formatBytes(ul)}/s")
                 } else {
-                    MainActivity.hideDownloadNotification()
+                    RisukoForegroundService.hide(app)
                 }
             }
             "task-list-changed", "download-complete", "download-paused", "download-error" -> {

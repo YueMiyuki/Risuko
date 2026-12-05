@@ -12,6 +12,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.system.Os
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -26,10 +27,15 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.lifecycleScope
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.ui.RisukoApp
 import app.risuko.mobile.ui.theme.RisukoTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -63,9 +69,15 @@ class MainActivity : ComponentActivity() {
 
     private val filePicker =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
-            val staged = uris.mapNotNull { stageContentUri(it.toString()) }
-            fileCallback?.invoke(staged)
+            val callback = fileCallback
             fileCallback = null
+            if (callback == null) return@registerForActivityResult
+            lifecycleScope.launch(Dispatchers.IO) {
+                val staged = uris.mapNotNull { stageContentUri(it.toString()) }
+                withContext(Dispatchers.Main) {
+                    callback.invoke(staged)
+                }
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -73,6 +85,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         setSystemBarsForTheme(false)
+        lifecycleScope.launch(Dispatchers.IO) {
+            pruneOldStagingFiles(cacheDir)
+        }
         handleIntent(intent)
 
         setContent {
@@ -258,6 +273,13 @@ class MainActivity : ComponentActivity() {
         }
 
         @JvmStatic
+        fun requestNotificationPermissionIfActive() {
+            current?.runOnUiThread {
+                current?.ensureNotificationPermission()
+            }
+        }
+
+        @JvmStatic
         fun showDownloadNotification(progress: Int, activeCount: Int, detail: String) {
             current?.runOnUiThread {
                 val activity = current ?: return@runOnUiThread
@@ -274,6 +296,33 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        private fun pruneOldStagingFiles(cacheDir: File) {
+            val stagingDir = File(cacheDir, "share-staging")
+            if (!stagingDir.isDirectory) return
+            val cutoff = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(24)
+            stagingDir.listFiles()?.forEach { child ->
+                if (child.isFile && child.lastModified() < cutoff) {
+                    runCatching { child.delete() }
+                }
+            }
+        }
+
+        private fun isInsidePrivateAppData(activity: MainActivity, fd: Int): Boolean {
+            val resolved = runCatching {
+                File(Os.readlink("/proc/self/fd/$fd")).canonicalFile
+            }.getOrNull() ?: return false
+            val dataDir = runCatching {
+                File(activity.applicationInfo.dataDir).canonicalFile
+            }.getOrNull() ?: return false
+            val stagingDir = runCatching {
+                File(activity.cacheDir, "share-staging").canonicalFile
+            }.getOrNull()
+            if (stagingDir != null && resolved.startsWith(stagingDir)) {
+                return false
+            }
+            return resolved == dataDir || resolved.startsWith(dataDir)
+        }
+
         @JvmStatic
         fun stageContentUri(uriString: String): String? {
             val activity = current ?: return null
@@ -287,8 +336,13 @@ class MainActivity : ComponentActivity() {
                 val safeName = displayName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
                 val outDir = File(activity.cacheDir, "share-staging").apply { mkdirs() }
                 val outFile = File(outDir, "${System.currentTimeMillis()}-$safeName")
-                activity.contentResolver.openInputStream(uri)?.use { input ->
-                    outFile.outputStream().use { output -> input.copyTo(output) }
+                activity.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    if (isInsidePrivateAppData(activity, pfd.fd)) {
+                        throw SecurityException("Refusing to stage private app data file")
+                    }
+                    FileInputStream(pfd.fileDescriptor).use { input ->
+                        outFile.outputStream().use { output -> input.copyTo(output) }
+                    }
                 } ?: return null
                 outFile.absolutePath
             } catch (e: Throwable) {

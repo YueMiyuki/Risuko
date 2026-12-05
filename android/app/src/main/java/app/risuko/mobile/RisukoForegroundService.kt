@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -22,14 +23,31 @@ class RisukoForegroundService : Service() {
     val detail = intent?.getStringExtra(EXTRA_DETAIL).orEmpty()
 
     if (activeCount <= 0) {
+      isRunningInForeground = false
       stopForeground(STOP_FOREGROUND_REMOVE)
       stopSelf()
       return START_NOT_STICKY
     }
 
+    val notification = buildNotification(this, progress, activeCount, detail)
+    if (isRunningInForeground) {
+      getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
+      return START_STICKY
+    }
+
     try {
-      startForeground(NOTIFICATION_ID, buildNotification(this, progress, activeCount, detail))
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(
+          NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+      } else {
+        startForeground(NOTIFICATION_ID, notification)
+      }
+      isRunningInForeground = true
     } catch (e: IllegalStateException) {
+      isRunningInForeground = false
       Log.w(TAG, "foreground service could not start", e)
       stopSelf()
       return START_NOT_STICKY
@@ -37,8 +55,14 @@ class RisukoForegroundService : Service() {
     return START_STICKY
   }
 
+  override fun onDestroy() {
+    isRunningInForeground = false
+    super.onDestroy()
+  }
+
   override fun onTimeout(startId: Int, fgsType: Int) {
     Log.w(TAG, "foreground service time limit reached")
+    isRunningInForeground = false
     stopForeground(STOP_FOREGROUND_REMOVE)
     stopSelf()
   }
@@ -52,17 +76,33 @@ class RisukoForegroundService : Service() {
     private const val EXTRA_ACTIVE_COUNT = "activeCount"
     private const val EXTRA_DETAIL = "detail"
 
+    @Volatile
+    private var isRunningInForeground = false
+
     fun show(context: Context, progress: Int, activeCount: Int, detail: String) {
-      val intent = Intent(context, RisukoForegroundService::class.java).apply {
+      val appCtx = context.applicationContext
+      ensureChannel(appCtx)
+      if (isRunningInForeground) {
+        val notification = buildNotification(
+          appCtx,
+          progress.coerceIn(0, 100),
+          activeCount.coerceAtLeast(0),
+          detail,
+        )
+        appCtx.getSystemService(NotificationManager::class.java)
+          ?.notify(NOTIFICATION_ID, notification)
+        return
+      }
+      val intent = Intent(appCtx, RisukoForegroundService::class.java).apply {
         putExtra(EXTRA_PROGRESS, progress.coerceIn(0, 100))
         putExtra(EXTRA_ACTIVE_COUNT, activeCount.coerceAtLeast(0))
         putExtra(EXTRA_DETAIL, detail)
       }
       try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-          context.startForegroundService(intent)
+          appCtx.startForegroundService(intent)
         } else {
-          context.startService(intent)
+          appCtx.startService(intent)
         }
       } catch (e: IllegalStateException) {
         Log.w(TAG, "foreground service could not start", e)
@@ -70,7 +110,10 @@ class RisukoForegroundService : Service() {
     }
 
     fun hide(context: Context) {
-      context.stopService(Intent(context, RisukoForegroundService::class.java))
+      val appCtx = context.applicationContext
+      isRunningInForeground = false
+      appCtx.stopService(Intent(appCtx, RisukoForegroundService::class.java))
+      appCtx.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
     }
 
     private fun ensureChannel(context: Context) {

@@ -54,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoBridge
 import app.risuko.mobile.bridge.RisukoUiState
@@ -104,8 +105,19 @@ fun SettingsScreen(
     var rpcSecret by remember(cfg) { mutableStateOf(cfg.optCleanString("rpc-secret", "")) }
     var userAgent by remember(cfg) { mutableStateOf(cfg.optCleanString("user-agent", "")) }
     var logLevel by remember(cfg) { mutableStateOf(cfg.optCleanString("log-level", "warn")) }
-    var archiveMaxFiles by remember(cfg) { mutableStateOf(cfg.optCleanString("usenet-archive-max-files", "100000")) }
-    var archiveMaxBytes by remember(cfg) { mutableStateOf(cfg.optCleanString("usenet-archive-max-bytes", (256L * 1024L * 1024L * 1024L).toString())) }
+    var archiveMaxFiles by remember(cfg) {
+        mutableStateOf(
+            cfg.optJSONObject("usenet-archive-limits")?.optCleanString("maxEntries", "100000")
+                ?: "100000",
+        )
+    }
+    var archiveMaxBytes by remember(cfg) {
+        mutableStateOf(
+            cfg.optJSONObject("usenet-archive-limits")
+                ?.optCleanString("maxTotalBytes", (256L * 1024L * 1024L * 1024L).toString())
+                ?: (256L * 1024L * 1024L * 1024L).toString(),
+        )
+    }
 
     var usenetHost by remember { mutableStateOf("") }
     var usenetPort by remember { mutableStateOf("563") }
@@ -462,6 +474,7 @@ fun SettingsScreen(
                                 onValueChange = { rpcSecret = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
                                 label = { Text(state.t("preferences.rpc-secret", "RPC Secret")) },
                             )
                             Button(onClick = {
@@ -571,10 +584,17 @@ fun SettingsScreen(
                                 label = { Text(state.t("preferences.usenet-max-expanded", "Total expanded size")) },
                             )
                             Button(onClick = {
-                                viewModel.savePreference(
+                                val existingLimits = cfg.optJSONObject("usenet-archive-limits")
+                                val limits = if (existingLimits != null) {
+                                    JSONObject(existingLimits.toString())
+                                } else {
                                     JSONObject()
-                                        .put("usenet-archive-max-files", archiveMaxFiles.toLongOrNull() ?: 100000L)
-                                        .put("usenet-archive-max-bytes", archiveMaxBytes.toLongOrNull() ?: (256L * 1024L * 1024L * 1024L)),
+                                }
+                                limits
+                                    .put("maxEntries", archiveMaxFiles.toLongOrNull() ?: 100000L)
+                                    .put("maxTotalBytes", archiveMaxBytes.toLongOrNull() ?: (256L * 1024L * 1024L * 1024L))
+                                viewModel.savePreference(
+                                    JSONObject().put("usenet-archive-limits", limits),
                                 )
                                 viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
                             }) {
@@ -616,6 +636,7 @@ fun SettingsScreen(
                                 onValueChange = { usenetPass = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
                                 label = { Text(state.t("preferences.usenet-password", "Password")) },
                             )
                             Button(
@@ -628,10 +649,11 @@ fun SettingsScreen(
                                             .put("name", usenetHost)
                                             .put("host", usenetHost.trim())
                                             .put("port", usenetPort.toIntOrNull() ?: 563)
-                                            .put("tls", usenetTls)
-                                            .put("connections", 4)
-                                            .put("priority", 0)
+                                            .put("securityMode", if (usenetTls) "implicit-tls" else "plain")
                                             .put("enabled", true)
+                                            .put("priority", 0)
+                                            .put("maxConnections", 4)
+                                            .put("allowPlain", !usenetTls)
                                         val res = RisukoBridge.call(
                                             "usenet_test_profile",
                                             JSONObject()
@@ -719,8 +741,8 @@ fun SettingsScreen(
                             }
                             ToggleRow(
                                 label = state.t("sync.cloud-sync-auto", "Auto-sync"),
-                                checked = cfg.optBoolean("cloud-sync-enabled", false),
-                                onCheckedChange = { viewModel.savePreference(JSONObject().put("cloud-sync-enabled", it)) },
+                                checked = cfg.optBoolean("cloud-sync-auto", false),
+                                onCheckedChange = { viewModel.savePreference(JSONObject().put("cloud-sync-auto", it)) },
                             )
                         }
                     }
