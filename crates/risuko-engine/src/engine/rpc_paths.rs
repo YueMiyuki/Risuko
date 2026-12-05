@@ -61,7 +61,8 @@ fn check_out_name_for_platform(out: &str, windows: bool) -> Result<(), String> {
         || starts_at_home(trimmed)
         || [out, trimmed].into_iter().any(|name| {
             let path = Path::new(name);
-            path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_)))
+            path.has_root()
+                || (windows && matches!(path.components().next(), Some(Component::Prefix(_))))
         });
     if escapes {
         return Err(out_refusal(out));
@@ -498,7 +499,7 @@ mod tests {
             assert!(error.contains("not a valid file name"), "{out:?}: {error}");
             assert!(!error.contains("leads outside the save folder"), "{error}");
         }
-        for out in ["CON.txt", "NUL", "a:b.bin", "file.bin.", "file.bin "] {
+        for out in ["CON.txt", "NUL", "foo:bar.bin", "file.bin.", "file.bin "] {
             assert!(check_out_name_for_platform(out, false).is_ok(), "{out:?}");
             let error = check_out_name_for_platform(out, true).unwrap_err();
             assert!(error.contains("not a valid file name"), "{out:?}: {error}");
