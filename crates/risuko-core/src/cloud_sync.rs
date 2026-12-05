@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use risuko_engine::engine::stats::DownloadStatsManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -467,6 +468,17 @@ pub fn merge_usenet_category_for_apply(
     out
 }
 
+pub fn sanitize_incoming_category(
+    category_id: &str,
+    data: &Map<String, Value>,
+) -> Map<String, Value> {
+    if category_id == STATS_CATEGORY {
+        data.clone()
+    } else {
+        without_sync_secrets(category_id, &pick_declared_keys(category_id, data))
+    }
+}
+
 pub fn pick_declared_keys(category_id: &str, data: &Map<String, Value>) -> Map<String, Value> {
     if category_id == STATS_CATEGORY {
         return data.clone();
@@ -519,10 +531,10 @@ impl CloudSyncHttp {
         &self,
         auth: &CloudAuthClient,
     ) -> Result<RemoteSettingsPayload, String> {
-        let headers = auth.auth_headers();
-        if headers.is_empty() {
+        let Some(token) = auth.token() else {
             return Err("Not signed in".to_string());
-        }
+        };
+        let headers = CloudAuthClient::headers_for_token(&token);
         let mut req = self.http.get(format!("{}/settings", auth.server_url()));
         for (k, v) in headers {
             req = req.header(k, v);
@@ -530,7 +542,7 @@ impl CloudSyncHttp {
         let resp = req.send().await.map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
-            auth.clear_local();
+            auth.clear_local_if_token_matches(&token);
             return Err("Authentication expired".to_string());
         }
         if !resp.status().is_success() {
@@ -547,10 +559,10 @@ impl CloudSyncHttp {
         dirty_keys: Option<&[String]>,
         mut base_rev: u64,
     ) -> Result<(u64, u64, Option<Map<String, Value>>), String> {
-        let headers = auth.auth_headers();
-        if headers.is_empty() {
+        let Some(token) = auth.token() else {
             return Err("Not signed in".to_string());
-        }
+        };
+        let headers = CloudAuthClient::headers_for_token(&token);
         let mut merged_conflict = false;
         for _ in 0..MAX_PUSH_ATTEMPTS {
             let payload_data = if category_id == STATS_CATEGORY {
@@ -573,7 +585,7 @@ impl CloudSyncHttp {
                 .map_err(|e| e.to_string())?;
             let status = resp.status().as_u16();
             if status == 401 || status == 403 {
-                auth.clear_local();
+                auth.clear_local_if_token_matches(&token);
                 return Err("Authentication expired".to_string());
             }
             let body: Value = resp.json().await.unwrap_or(Value::Null);
@@ -582,8 +594,9 @@ impl CloudSyncHttp {
                     return Err("Conflict missing rev".to_string());
                 };
                 if let Some(remote_data) = body.get("data").and_then(Value::as_object) {
+                    let clean_remote = sanitize_incoming_category(category_id, remote_data);
                     local_data =
-                        merge_sync_conflict(category_id, &local_data, remote_data, dirty_keys);
+                        merge_sync_conflict(category_id, &local_data, &clean_remote, dirty_keys);
                     merged_conflict = true;
                 }
                 base_rev = remote_rev;
@@ -597,9 +610,10 @@ impl CloudSyncHttp {
                     .to_string());
             }
             let ts = body
-                .get("timestamp")
+                .get("updatedAt")
+                .or_else(|| body.get("timestamp"))
                 .and_then(Value::as_u64)
-                .unwrap_or_else(now_ms);
+                .unwrap_or_else(now_secs);
             let rev = body
                 .get("rev")
                 .and_then(Value::as_u64)
@@ -609,13 +623,83 @@ impl CloudSyncHttp {
         }
         Err("Sync conflict persisted after retries".to_string())
     }
+
+    pub async fn push_stats(
+        &self,
+        auth: &CloudAuthClient,
+        stats: &DownloadStatsManager,
+        mut base_rev: u64,
+    ) -> Result<(u64, u64), String> {
+        let Some(token) = auth.token() else {
+            return Err("Not signed in".to_string());
+        };
+        let headers = CloudAuthClient::headers_for_token(&token);
+        for _ in 0..MAX_PUSH_ATTEMPTS {
+            let payload_data = stats
+                .export()
+                .await
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let mut req = self.http.put(format!("{}/settings", auth.server_url()));
+            for (k, v) in &headers {
+                req = req.header(*k, v);
+            }
+            let resp = req
+                .json(&json!({
+                    "category": STATS_CATEGORY,
+                    "data": payload_data,
+                    "baseRev": base_rev,
+                }))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            if status == 401 || status == 403 {
+                auth.clear_local_if_token_matches(&token);
+                return Err("Authentication expired".to_string());
+            }
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            if status == 409 {
+                let Some(remote_rev) = body.get("rev").and_then(Value::as_u64) else {
+                    return Err("Conflict missing rev".to_string());
+                };
+                if let Some(remote_data) = body.get("data").filter(|v| v.is_object()) {
+                    stats
+                        .merge(remote_data.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                base_rev = remote_rev;
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Sync upload failed")
+                    .to_string());
+            }
+            let ts = body
+                .get("updatedAt")
+                .or_else(|| body.get("timestamp"))
+                .and_then(Value::as_u64)
+                .unwrap_or_else(now_secs);
+            let rev = body
+                .get("rev")
+                .and_then(Value::as_u64)
+                .unwrap_or(base_rev + 1);
+            return Ok((ts, rev));
+        }
+        Err("Sync conflict persisted after retries".to_string())
+    }
 }
 
-fn now_ms() -> u64 {
+fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_secs()
 }
 
 #[cfg(test)]
@@ -675,5 +759,233 @@ mod tests {
         assert_eq!(arr.len(), 2);
         assert_eq!(arr[0]["host"], "local");
         assert_eq!(arr[1]["host"], "new");
+    }
+
+    #[test]
+    fn strips_device_local_and_secret_keys_from_incoming_payloads() {
+        let mut malicious = Map::new();
+        malicious.insert("log-level".into(), json!("debug"));
+        malicious.insert("log-dir-override".into(), json!("/tmp/evil-logs"));
+        malicious.insert("rpc-allow-any-dir".into(), json!(true));
+        malicious.insert("rpc-host".into(), json!("0.0.0.0"));
+        malicious.insert("rpc-secret".into(), json!("leaked"));
+        malicious.insert("completion-script-command".into(), json!("/bin/sh"));
+
+        let logs = sanitize_incoming_category("logs", &malicious);
+        assert_eq!(logs.get("log-level"), Some(&json!("debug")));
+        for blocked in [
+            "log-dir-override",
+            "rpc-allow-any-dir",
+            "rpc-host",
+            "rpc-secret",
+            "completion-script-command",
+        ] {
+            assert!(!logs.contains_key(blocked), "{blocked} leaked");
+        }
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut content_length = 0usize;
+        let mut header_end = None;
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let hdrs = String::from_utf8_lossy(&buf[..end]);
+                    for line in hdrs.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn write_json_response(stream: &mut tokio::net::TcpStream, status: u16, body: &Value) {
+        use tokio::io::AsyncWriteExt;
+        let payload = body.to_string();
+        let resp = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+        let _ = stream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn push_category_sanitizes_409_conflict_and_uses_updated_at_seconds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s1).await;
+            write_json_response(
+                &mut s1,
+                409,
+                &json!({
+                    "rev": 5,
+                    "data": {
+                        "log-level": "info",
+                        "log-dir-override": "/etc/evil",
+                        "rpc-allow-any-dir": true,
+                        "rpc-host": "0.0.0.0",
+                        "rpc-secret": "stolen",
+                        "completion-script-command": "rm -rf /"
+                    }
+                }),
+            )
+            .await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let req2 = read_http_request(&mut s2).await;
+            write_json_response(
+                &mut s2,
+                200,
+                &json!({ "rev": 6, "updatedAt": 1_700_000_123 }),
+            )
+            .await;
+            req2
+        });
+
+        let auth = CloudAuthClient::new(format!("http://{addr}"), Some("tok".into()));
+        let sync = CloudSyncHttp::new();
+        let mut local = Map::new();
+        local.insert("log-level".into(), json!("warn"));
+        let (ts, rev, merged) = sync
+            .push_category(&auth, "logs", local, Some(&[]), 1)
+            .await
+            .unwrap();
+        let req2 = server.await.unwrap();
+
+        assert_eq!(ts, 1_700_000_123);
+        assert_eq!(rev, 6);
+        let merged = merged.expect("merged conflict payload");
+        assert_eq!(merged.get("log-level"), Some(&json!("info")));
+        for blocked in [
+            "log-dir-override",
+            "rpc-allow-any-dir",
+            "rpc-host",
+            "rpc-secret",
+            "completion-script-command",
+        ] {
+            assert!(!merged.contains_key(blocked), "{blocked} survived 409");
+            assert!(!req2.contains(blocked), "{blocked} echoed back on retry");
+        }
+    }
+
+    #[tokio::test]
+    async fn push_category_fallback_timestamp_is_unix_seconds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s).await;
+            write_json_response(&mut s, 200, &json!({ "rev": 2 })).await;
+        });
+
+        let auth = CloudAuthClient::new(format!("http://{addr}"), Some("tok".into()));
+        let sync = CloudSyncHttp::new();
+        let mut local = Map::new();
+        local.insert("theme".into(), json!("dark"));
+        let before = now_secs();
+        let (ts, rev, _) = sync
+            .push_category(&auth, "appearance", local, None, 1)
+            .await
+            .unwrap();
+        let after = now_secs();
+        server.await.unwrap();
+
+        assert_eq!(rev, 2);
+        assert!(ts >= before && ts <= after, "ts={ts} not in seconds range");
+    }
+
+    #[tokio::test]
+    async fn push_stats_merges_409_conflict_via_stats_manager() {
+        use crate::storage::AppStorage;
+        use risuko_engine::engine::stats::{DownloadStatsMinuteInput, DownloadStatsTaskInput};
+        use risuko_engine::traits::StorageBackend;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageBackend> = Arc::new(AppStorage::new(dir.path().to_path_buf()));
+        let stats = DownloadStatsManager::new(storage);
+        stats
+            .record_minute(DownloadStatsMinuteInput {
+                minute: 1_700_000_040,
+                month: "2026-12".into(),
+                tasks: vec![DownloadStatsTaskInput {
+                    gid: "local-1".into(),
+                    kind: "http".into(),
+                    first_completed_length: Some(0),
+                    completed_length: 1000,
+                    download_speed_sum: 1000,
+                    upload_speed_sum: 0,
+                    samples: 1,
+                }],
+            })
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut s1).await;
+            write_json_response(
+                &mut s1,
+                409,
+                &json!({
+                    "rev": 3,
+                    "data": {
+                        "version": 2,
+                        "baselines": {},
+                        "monthly": { "2026-11": { "bt": 2500 } },
+                        "speed": {}
+                    }
+                }),
+            )
+            .await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let req2 = read_http_request(&mut s2).await;
+            write_json_response(
+                &mut s2,
+                200,
+                &json!({ "rev": 4, "updatedAt": 1_700_000_500 }),
+            )
+            .await;
+            req2
+        });
+
+        let auth = CloudAuthClient::new(format!("http://{addr}"), Some("tok".into()));
+        let sync = CloudSyncHttp::new();
+        let (ts, rev) = sync.push_stats(&auth, &stats, 1).await.unwrap();
+        let req2 = server.await.unwrap();
+
+        assert_eq!(ts, 1_700_000_500);
+        assert_eq!(rev, 4);
+        let exported = stats.export().await;
+        assert_eq!(exported["monthly"]["2026-12"]["http"], json!(1000));
+        assert_eq!(exported["monthly"]["2026-11"]["bt"], json!(2500));
+        assert!(req2.contains("2026-11"));
+        assert!(req2.contains("2026-12"));
     }
 }

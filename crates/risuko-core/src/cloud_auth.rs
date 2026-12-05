@@ -68,7 +68,8 @@ pub fn normalize_sync_server_url(raw: Option<&str>) -> String {
     if trimmed.is_empty() {
         return DEFAULT_SYNC_SERVER_URL.to_string();
     }
-    let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = if lower.starts_with("http://") || lower.starts_with("https://") {
         trimmed.to_string()
     } else {
         format!("https://{trimmed}")
@@ -204,14 +205,18 @@ impl CloudAuthClient {
         }
     }
 
-    pub fn auth_headers(&self) -> Vec<(&'static str, String)> {
-        let Some(token) = self.token() else {
-            return Vec::new();
-        };
+    pub fn headers_for_token(token: &str) -> Vec<(&'static str, String)> {
         vec![
             ("Authorization", format!("Bearer {token}")),
             ("X-Risuko-Client", SYNC_CLIENT_VERSION.to_string()),
         ]
+    }
+
+    pub fn auth_headers(&self) -> Vec<(&'static str, String)> {
+        let Some(token) = self.token() else {
+            return Vec::new();
+        };
+        Self::headers_for_token(&token)
     }
 
     pub fn begin_login_challenge(&self) -> String {
@@ -427,7 +432,7 @@ impl CloudAuthClient {
             .map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
         if status == 401 || status == 403 {
-            self.clear_local();
+            self.clear_local_if_token_matches(&token);
             return Ok(None);
         }
         if !resp.status().is_success() {
@@ -475,6 +480,25 @@ impl CloudAuthClient {
             guard.pending_login = None;
         }
         self.clear_pending_login();
+    }
+
+    pub fn clear_local_if_token_matches(&self, token: &str) -> bool {
+        let cleared = if let Ok(mut guard) = self.inner.lock() {
+            if guard.token.as_deref() == Some(token) {
+                guard.token = None;
+                guard.user = None;
+                guard.pending_login = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if cleared {
+            self.clear_pending_login();
+        }
+        cleared
     }
 }
 
@@ -546,5 +570,27 @@ mod tests {
 
         second.clear_local();
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn normalizes_uppercase_scheme_and_matches_token_on_clear() {
+        assert_eq!(
+            normalize_sync_server_url(Some("HTTPS://Sync.Example.com/")),
+            "https://sync.example.com"
+        );
+        assert_eq!(
+            normalize_sync_server_url(Some("HTTP://127.0.0.1:8787/")),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            normalize_sync_server_url(Some("HTTP://Sync.Example.com/")),
+            "https://sync.example.com"
+        );
+
+        let client = CloudAuthClient::new("https://sync.example.com".into(), Some("tok-1".into()));
+        assert!(!client.clear_local_if_token_matches("tok-other"));
+        assert_eq!(client.token().as_deref(), Some("tok-1"));
+        assert!(client.clear_local_if_token_matches("tok-1"));
+        assert_eq!(client.token(), None);
     }
 }

@@ -12,7 +12,6 @@ serde_json = { workspace = true }
 [dependencies]
 risuko-engine = { workspace = true }
 risuko-bt = { workspace = true }
-risuko-ed2k = { workspace = true }
 risuko-http = { workspace = true }
 risuko-util = { workspace = true }
 risuko-share = { workspace = true }
@@ -25,7 +24,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 tracing-appender = "0.2"
 base64 = "0.23"
 percent-encoding = "2"
-sha1 = "0.11"
 sha2 = "0.11"
 rand = "0.10"
 keyring-core = "1"

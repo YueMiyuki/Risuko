@@ -20,7 +20,8 @@
 		"task-routing-rules",
 		"completion-script-enabled",
 		"completion-script-command",
-		"completion-script-args"
+		"completion-script-args",
+		"log-dir-override"
 	],
 	"secretSyncKeys": [
 		"rpc-secret",
@@ -171,7 +172,7 @@
 		},
 		{
 			"id": "logs",
-			"keys": ["log-dir-override", "log-level"]
+			"keys": ["log-level"]
 		},
 		{
 			"id": "bittorrent",
