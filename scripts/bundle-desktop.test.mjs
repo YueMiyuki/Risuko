@@ -19,6 +19,7 @@ import {
 	FILE_ASSOCIATIONS,
 	isSameFile,
 	renderMacInfoPlist,
+	renderNfpmConfig,
 	renderNsisScript,
 	signArtifactWithMinisign,
 	URL_SCHEMES,
@@ -327,4 +328,20 @@ test("signArtifactWithMinisign throws when keyPath is set but missing", () => {
 			/Minisign secret key not found/,
 		);
 	});
+});
+
+test("renderNfpmConfig resolves STAGE_DIR, ROOT_DIR, VERSION, and NFPM_ARCH placeholders", () => {
+	const resolved = renderNfpmConfig(
+		`arch: \${NFPM_ARCH}\nversion: \${VERSION}\nsrc: \${STAGE_DIR}/usr/bin/risuko\nlic: \${ROOT_DIR}/LICENSE\nkeep: \${OTHER}\n`,
+		{
+			NFPM_ARCH: "amd64",
+			VERSION: "2.0.0",
+			STAGE_DIR: "/tmp/stage/Risuko",
+			ROOT_DIR: "/repo/Risuko",
+		},
+	);
+	assert.equal(
+		resolved,
+		`arch: amd64\nversion: 2.0.0\nsrc: /tmp/stage/Risuko/usr/bin/risuko\nlic: /repo/Risuko/LICENSE\nkeep: \${OTHER}\n`,
+	);
 });

@@ -308,6 +308,12 @@ function findMakensis() {
 	return "";
 }
 
+export function renderNfpmConfig(template, vars) {
+	return String(template).replace(/\$\{([A-Z0-9_]+)\}/g, (match, key) =>
+		Object.hasOwn(vars, key) ? String(vars[key]) : match,
+	);
+}
+
 export function renderNsisScript({
 	version,
 	arch,
@@ -626,12 +632,20 @@ export function bundleDesktop(options = {}) {
 
 		const nfpmConfig = join(root, "crates", "linux", "nfpm.yaml");
 		if (!skipSystemTools && hasCommand("nfpm") && existsSync(nfpmConfig)) {
-			const nfpmEnv = {
-				...process.env,
+			const nfpmVars = {
 				VERSION: version,
 				NFPM_ARCH: arch === "arm64" ? "arm64" : "amd64",
 				STAGE_DIR: stageDir,
 				ROOT_DIR: root,
+			};
+			const resolvedNfpmConfig = join(linuxDir, "nfpm.resolved.yaml");
+			writeFileSync(
+				resolvedNfpmConfig,
+				renderNfpmConfig(readFileSync(nfpmConfig, "utf8"), nfpmVars),
+			);
+			const nfpmEnv = {
+				...process.env,
+				...nfpmVars,
 			};
 			for (const packager of ["deb", "rpm"]) {
 				const outDir = join(bundleDir, packager);
@@ -642,7 +656,7 @@ export function bundleDesktop(options = {}) {
 					[
 						"package",
 						"--config",
-						nfpmConfig,
+						resolvedNfpmConfig,
 						"--packager",
 						packager,
 						"--target",
