@@ -1,7 +1,6 @@
-use std::collections::HashMap;
 use std::os::raw::c_void;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 
 use jni::errors::LogErrorAndDefault;
 use jni::objects::{Global, JClass, JObject, JString};
@@ -9,6 +8,7 @@ use jni::sys::{jint, jstring, JNI_VERSION_1_6};
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
 use risuko_core::RisukoCore;
 use serde_json::{json, Value};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::dispatch::dispatch_call;
 
@@ -18,11 +18,10 @@ static APP_CONTEXT: OnceLock<Global<JObject<'static>>> = OnceLock::new();
 static BRIDGE_CLASS: OnceLock<Global<JClass<'static>>> = OnceLock::new();
 static MAIN_ACTIVITY_CLASS: OnceLock<Global<JClass<'static>>> = OnceLock::new();
 static CORE: OnceLock<Arc<RisukoCore>> = OnceLock::new();
-static DIR_PICKERS: OnceLock<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Option<String>>>>> =
-    OnceLock::new();
 
 #[no_mangle]
-pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _: *mut c_void) -> jint {
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _: *mut c_void) -> jint {
     // SAFETY: Android passes a valid process-lifetime JavaVM pointer
     let vm = unsafe { JavaVM::from_raw(vm) };
     let _ = JAVA_VM.set(vm);
@@ -40,9 +39,17 @@ fn init_android_runtime<'local>(
         }
     }
     if MAIN_ACTIVITY_CLASS.get().is_none() {
-        if let Ok(cls) = env.find_class(jni_str!("app/risuko/mobile/MainActivity")) {
-            if let Ok(global_cls) = env.new_global_ref(&cls) {
-                let _ = MAIN_ACTIVITY_CLASS.set(global_cls);
+        match env.find_class(jni_str!("app/risuko/mobile/MainActivity")) {
+            Ok(cls) => {
+                if let Ok(global_cls) = env.new_global_ref(&cls) {
+                    let _ = MAIN_ACTIVITY_CLASS.set(global_cls);
+                }
+            }
+            Err(err) => {
+                tracing::warn!("failed to cache MainActivity class: {err}");
+                if env.exception_check() {
+                    env.exception_clear();
+                }
             }
         }
     }
@@ -62,14 +69,19 @@ fn init_android_runtime<'local>(
             }
         }
     });
-    let _ = rustls_platform_verifier::android::init_with_env(env, app_context);
+    if let Err(err) = rustls_platform_verifier::android::init_with_env(env, app_context) {
+        tracing::warn!("rustls platform verifier init failed: {err}");
+        if env.exception_check() {
+            env.exception_clear();
+        }
+    }
 }
 
 fn emit_core_event_to_kotlin(event_json: &str) {
     let (Some(vm), Some(cls)) = (JAVA_VM.get(), BRIDGE_CLASS.get()) else {
         return;
     };
-    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+    if let Err(err) = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
         let payload = env.new_string(event_json)?;
         env.call_static_method(
             cls,
@@ -78,7 +90,9 @@ fn emit_core_event_to_kotlin(event_json: &str) {
             &[JValue::Object(&payload)],
         )?;
         Ok(())
-    });
+    }) {
+        tracing::warn!("emit_core_event_to_kotlin failed: {err}");
+    }
 }
 
 fn main_activity_class<'local>(env: &mut Env<'local>) -> jni::errors::Result<JClass<'local>> {
@@ -130,42 +144,50 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
     cache_dir: JString<'local>,
     default_download_dir: JString<'local>,
 ) -> jstring {
-    let outcome = env.with_env(|env| -> jni::errors::Result<String> {
+    env.with_env(|env| -> jni::errors::Result<jstring> {
         init_android_runtime(env, &class, app_context);
         let files = files_dir.try_to_string(env)?;
         let cache = cache_dir.try_to_string(env)?;
-        let dl_dir = default_download_dir.try_to_string(env).unwrap_or_default();
-
-        if let Some(existing) = CORE.get() {
-            let _ = existing;
-            return Ok(json!({ "ok": true, "alreadyInitialized": true }).to_string());
-        }
-
-        let core = match RisukoCore::boot_android(PathBuf::from(files), PathBuf::from(cache)) {
-            Ok(c) => c,
-            Err(e) => return Ok(json!({ "err": e }).to_string()),
+        let dl_dir = if default_download_dir.is_null() {
+            String::new()
+        } else {
+            default_download_dir.try_to_string(env)?
         };
 
-        if !dl_dir.is_empty() {
-            let c_dir = core.clone();
-            let dir_val = dl_dir.clone();
-            core.runtime_handle().block_on(async move {
-                let current_dir = c_dir
-                    .get_config()
-                    .ok()
-                    .and_then(|v| v.get("dir").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_default();
-                if current_dir.is_empty() {
-                    let _ = c_dir.save_preference(json!({ "dir": dir_val }), true).await;
-                }
-            });
+        if CORE.get().is_some() {
+            return env
+                .new_string(json!({ "ok": true, "alreadyInitialized": true }).to_string())
+                .map(|js| js.into_raw());
         }
+
+        let default_dir = (!dl_dir.is_empty()).then(|| PathBuf::from(dl_dir));
+        let core = match RisukoCore::boot_android_with_default_dir(
+            PathBuf::from(files),
+            PathBuf::from(cache),
+            default_dir,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                return env
+                    .new_string(json!({ "err": e }).to_string())
+                    .map(|js| js.into_raw());
+            }
+        };
 
         let mut rx = core.subscribe();
         core.runtime_handle().spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                if let Ok(text) = serde_json::to_string(&ev) {
-                    emit_core_event_to_kotlin(&text);
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if let Ok(text) = serde_json::to_string(&ev) {
+                            emit_core_event_to_kotlin(&text);
+                        }
+                    }
+                    Err(RecvError::Lagged(n)) => {
+                        tracing::warn!("Android core event channel lagged by {n} events");
+                        emit_core_event_to_kotlin(r#"{"kind":"task-list-changed"}"#);
+                    }
+                    Err(RecvError::Closed) => break,
                 }
             }
         });
@@ -178,15 +200,10 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
         });
 
         let _ = CORE.set(core);
-        Ok(json!({ "ok": true }).to_string())
-    });
-
-    match outcome.resolve::<LogErrorAndDefault>() {
-        s if !s.is_empty() => env
-            .with_env(|env| env.new_string(&s).map(|js| js.into_raw()))
-            .resolve::<LogErrorAndDefault>(),
-        _ => std::ptr::null_mut(),
-    }
+        env.new_string(json!({ "ok": true }).to_string())
+            .map(|js| js.into_raw())
+    })
+    .resolve::<LogErrorAndDefault>()
 }
 
 #[no_mangle]
@@ -196,73 +213,55 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeCall<'lo
     method: JString<'local>,
     params_json: JString<'local>,
 ) -> jstring {
-    let response_str = env
-        .with_env(|env| -> jni::errors::Result<String> {
-            let method_str = method.try_to_string(env)?;
-            let params_str = params_json.try_to_string(env)?;
-            let Some(core) = CORE.get().cloned() else {
-                return Ok(json!({ "err": "RisukoCore not initialized" }).to_string());
-            };
-            let parsed_params: Value =
-                serde_json::from_str(&params_str).unwrap_or_else(|_| json!({}));
+    env.with_env(|env| -> jni::errors::Result<jstring> {
+        let method_str = method.try_to_string(env)?;
+        let params_str = params_json.try_to_string(env)?;
+        let Some(core) = CORE.get().cloned() else {
+            return env
+                .new_string(json!({ "err": "RisukoCore not initialized" }).to_string())
+                .map(|js| js.into_raw());
+        };
+        let parsed_params: Value = serde_json::from_str(&params_str).unwrap_or_else(|_| json!({}));
 
-            let effective_params = if matches!(
-                method_str.as_str(),
-                "share_start_send" | "add_torrent_files" | "add_nzb_files" | "add_metalink_files"
-            ) {
-                stage_paths_param(parsed_params)
-            } else {
-                parsed_params
-            };
+        let effective_params = if matches!(
+            method_str.as_str(),
+            "share_start_send" | "add_torrent_files" | "add_nzb_files" | "add_metalink_files"
+        ) {
+            match stage_paths_param(parsed_params) {
+                Ok(p) => p,
+                Err(err) => {
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return env
+                        .new_string(json!({ "err": err }).to_string())
+                        .map(|js| js.into_raw());
+                }
+            }
+        } else {
+            parsed_params
+        };
 
-            let result = core
-                .runtime_handle()
-                .block_on(async move { dispatch_call(&core, &method_str, effective_params).await });
-            let out = match result {
-                Ok(val) => json!({ "ok": val }),
-                Err(err) => json!({ "err": err }),
-            };
-            Ok(out.to_string())
-        })
-        .resolve::<LogErrorAndDefault>();
-
-    env.with_env(|env| env.new_string(&response_str).map(|js| js.into_raw()))
-        .resolve::<LogErrorAndDefault>()
+        let result = core
+            .runtime_handle()
+            .block_on(async move { dispatch_call(&core, &method_str, effective_params).await });
+        let out = match result {
+            Ok(val) => json!({ "ok": val }),
+            Err(err) => json!({ "err": err }),
+        };
+        env.new_string(out.to_string()).map(|js| js.into_raw())
+    })
+    .resolve::<LogErrorAndDefault>()
 }
 
-fn stage_paths_param(mut params: Value) -> Value {
+fn stage_paths_param(mut params: Value) -> Result<Value, String> {
     if let Some(arr) = params.get_mut("paths").and_then(Value::as_array_mut) {
         for item in arr.iter_mut() {
             if let Some(s) = item.as_str() {
-                if let Ok(staged) = stage_content_uri(s) {
-                    *item = Value::String(staged);
-                }
+                let staged = stage_content_uri(s)?;
+                *item = Value::String(staged);
             }
         }
     }
-    params
-}
-
-#[no_mangle]
-pub extern "system" fn Java_app_risuko_mobile_MainActivity_nativeOnDirectoryPicked<'local>(
-    mut env: EnvUnowned<'local>,
-    _activity: JObject<'local>,
-    request_id: JString<'local>,
-    uri: JString<'local>,
-) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let req_id = request_id.try_to_string(env).unwrap_or_default();
-        if req_id.is_empty() {
-            return Ok(());
-        }
-        let picked = uri.try_to_string(env).ok();
-        let map = DIR_PICKERS.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut pending) = map.lock() {
-            if let Some(tx) = pending.remove(&req_id) {
-                let _ = tx.send(picked);
-            }
-        }
-        Ok(())
-    })
-    .resolve::<LogErrorAndDefault>();
+    Ok(params)
 }

@@ -113,10 +113,19 @@ pub async fn dispatch_call(
             let outs = params.get("outs").and_then(Value::as_array).map(|a| {
                 a.iter()
                     .map(|v| v.as_str().unwrap_or("").to_string())
-                    .collect()
+                    .collect::<Vec<_>>()
             });
             let options = params.get("options").cloned();
-            to_val(core.add_uri(uris, outs, options).await?)
+            let mirror_mode = opt_bool(&params, "mirrorMode", false);
+            if mirror_mode {
+                let out = outs
+                    .and_then(|mut v| v.pop())
+                    .filter(|s| !s.trim().is_empty());
+                let gid = core.add_mirror_uri(uris, out, options).await?;
+                to_val(vec![gid])
+            } else {
+                to_val(core.add_uri(uris, outs, options).await?)
+            }
         }
         "parse_links" => {
             let raw = opt_str(&params, "raw");
