@@ -104,7 +104,7 @@ git clone https://github.com/YueMiyuki/Risuko
 Requires Node.js >= 22.18, pnpm, and Rust 1.95 or newer (CI and release builds use `nightly-2026-10-22`).
 
 ```bash
-cd risuko
+cd Risuko
 pnpm install
 ```
 
