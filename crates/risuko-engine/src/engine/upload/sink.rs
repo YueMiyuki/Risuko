@@ -1,11 +1,16 @@
-use std::path::{Path, PathBuf};
+#[cfg(any(feature = "upload-sinks", test))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(any(feature = "upload-sinks", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(any(feature = "upload-sinks", test))]
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+#[cfg(any(feature = "upload-sinks", test))]
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -69,9 +74,12 @@ impl std::fmt::Display for UploadError {
     }
 }
 
+#[cfg(any(feature = "upload-sinks", test))]
 pub(super) const UPLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+#[cfg(any(feature = "upload-sinks", test))]
 pub(super) const UPLOAD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
 
+#[cfg(any(feature = "upload-sinks", test))]
 pub(super) fn stalled() -> String {
     format!(
         "upload stalled: no data moved for {}s",
@@ -79,6 +87,7 @@ pub(super) fn stalled() -> String {
     )
 }
 
+#[cfg(any(feature = "upload-sinks", test))]
 pub(super) async fn ensure_local_readable(path: &Path) -> Result<(), UploadError> {
     tokio::fs::File::open(path)
         .await
@@ -86,6 +95,7 @@ pub(super) async fn ensure_local_readable(path: &Path) -> Result<(), UploadError
         .map_err(|e| UploadError::fatal(format!("open {}: {e}", path.display())))
 }
 
+#[cfg(any(feature = "upload-sinks", test))]
 pub(super) async fn write_or_stall<W>(
     writer: &mut W,
     data: &[u8],
@@ -118,12 +128,14 @@ where
     }
 }
 
+#[cfg(any(feature = "upload-sinks", test))]
 #[derive(Debug)]
 pub(super) struct Heartbeat {
     start: Instant,
     last_ms: AtomicU64,
 }
 
+#[cfg(any(feature = "upload-sinks", test))]
 impl Heartbeat {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -143,6 +155,7 @@ impl Heartbeat {
     }
 }
 
+#[cfg(any(feature = "upload-sinks", test))]
 pub(super) async fn run_with_stall<F, T>(
     fut: F,
     hb: &Heartbeat,
@@ -280,6 +293,48 @@ pub trait UploadSink: Send + Sync {
 }
 
 pub type BoxedSink = Arc<dyn UploadSink>;
+
+pub fn validate_remote_relative(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Remote upload path is empty".to_string());
+    }
+    if trimmed.contains(['\0', '\r', '\n', '\\']) {
+        return Err(format!("Unsafe characters in remote path: '{raw}'"));
+    }
+    let rel = trimmed.trim_start_matches('/');
+    if rel.is_empty() {
+        return Err("Remote upload path is empty".to_string());
+    }
+    let mut parts = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(format!(
+                "Path traversal not allowed in remote path: '{raw}'"
+            ));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err("Remote upload path is empty".to_string());
+    }
+    Ok(parts.join("/"))
+}
+
+pub fn validate_remote_base_path(raw: &str) -> Result<(), String> {
+    if raw.contains(['\0', '\r', '\n', '\\']) {
+        return Err(format!("Unsafe characters in remote base path: '{raw}'"));
+    }
+    if raw.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "Path traversal not allowed in remote base path: '{raw}'"
+        ));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

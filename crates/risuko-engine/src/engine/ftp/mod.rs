@@ -1,8 +1,14 @@
+pub(crate) mod client;
 mod ftp_download;
+#[cfg(feature = "sftp")]
 mod sftp_download;
+#[cfg(feature = "sftp")]
+pub(crate) mod sftp_wire;
 pub(crate) mod tls;
 
-pub(crate) use sftp_download::is_pasted_private_key;
+pub(crate) fn is_pasted_private_key(source: &str) -> bool {
+    source.contains("----BEGIN")
+}
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64};
@@ -128,21 +134,41 @@ pub async fn run_ftp_download(
             .await
         }
         FtpProtocol::Sftp => {
-            sftp_download::run_sftp_download(
-                &parsed,
-                dir,
-                out,
-                options,
-                total,
-                completed,
-                speed,
-                connections,
-                cancel_token,
-                global_limiter,
-                task_limiter,
-                adopted_filename,
-            )
-            .await
+            #[cfg(feature = "sftp")]
+            {
+                sftp_download::run_sftp_download(
+                    &parsed,
+                    dir,
+                    out,
+                    options,
+                    total,
+                    completed,
+                    speed,
+                    connections,
+                    cancel_token,
+                    global_limiter,
+                    task_limiter,
+                    adopted_filename,
+                )
+                .await
+            }
+            #[cfg(not(feature = "sftp"))]
+            {
+                let _ = (
+                    dir,
+                    out,
+                    options,
+                    total,
+                    completed,
+                    speed,
+                    connections,
+                    cancel_token,
+                    global_limiter,
+                    task_limiter,
+                    adopted_filename,
+                );
+                Err("SFTP is not enabled in this build".to_string())
+            }
         }
     }
 }

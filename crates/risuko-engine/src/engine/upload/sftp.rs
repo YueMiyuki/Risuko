@@ -2,16 +2,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::engine::ftp::sftp_wire::{
+    FileAttributes, Limits, OpenFlags, RawSftpSession, SftpError, StatusCode, LIMITS_EXT,
+};
 use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use russh::client;
-use russh_sftp::client::{rawsession::Limits, RawSftpSession};
-use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::AsyncReadExt;
 
 use super::sink::{
-    stalled, SftpConfig, UploadControl, UploadError, UploadFile, UploadSink,
-    UPLOAD_CLEANUP_TIMEOUT, UPLOAD_STALL_TIMEOUT,
+    stalled, validate_remote_base_path, validate_remote_relative, SftpConfig, UploadControl,
+    UploadError, UploadFile, UploadSink, UPLOAD_CLEANUP_TIMEOUT, UPLOAD_STALL_TIMEOUT,
 };
 use crate::engine::ssh_auth::authenticate;
 use crate::engine::ssh_known_hosts::TofuHandler;
@@ -51,19 +52,18 @@ fn max_write_len_for_handle(limits: Limits, handle_len: usize) -> Result<usize, 
     Ok(max_write_len)
 }
 
-fn sftp_error(context: &str, error: &russh_sftp::client::error::Error) -> UploadError {
-    use russh_sftp::client::error::Error;
-    use russh_sftp::protocol::StatusCode;
+fn sftp_error(context: &str, error: &SftpError) -> UploadError {
     let message = format!("{context}: {error}");
     let refused = match error {
-        Error::Status(status) => !matches!(
+        SftpError::Status(status) => !matches!(
             status.status_code,
             StatusCode::NoConnection | StatusCode::ConnectionLost
         ),
-        Error::Limited(_) => true,
-        Error::IO(_) | Error::Timeout | Error::UnexpectedPacket | Error::UnexpectedBehavior(_) => {
-            false
-        }
+        SftpError::Limited(_) => true,
+        SftpError::Io(_)
+        | SftpError::Timeout
+        | SftpError::UnexpectedPacket
+        | SftpError::UnexpectedBehavior(_) => false,
     };
     if refused {
         UploadError::fatal(message)
@@ -87,6 +87,7 @@ impl SftpSink {
         if cfg.password.is_empty() && cfg.private_key.is_empty() {
             return Err("SFTP requires a password or a private key".into());
         }
+        validate_remote_base_path(&cfg.base_path)?;
         Ok(Self { cfg })
     }
 
@@ -146,18 +147,14 @@ impl SftpSink {
             .await
             .map_err(|e| UploadError::transient(format!("SFTP subsystem request failed: {e}")))?;
 
-        let mut sftp = RawSftpSession::new(channel.into_stream());
+        let sftp = RawSftpSession::new(channel.into_stream());
         sftp.set_timeout(SFTP_REQUEST_TIMEOUT.as_secs());
         let version = sftp
             .init()
             .await
             .map_err(|e| sftp_error("SFTP session init failed", &e))?;
         let mut limits = Limits::default();
-        if version
-            .extensions
-            .get(russh_sftp::extensions::LIMITS)
-            .is_some_and(|v| v == "1")
-        {
+        if version.extensions.get(LIMITS_EXT).is_some_and(|v| v == "1") {
             match sftp.limits().await {
                 Ok(ext) => {
                     limits = ext.into();
@@ -219,12 +216,14 @@ impl UploadSink for SftpSink {
         if ctl.cancel.is_cancelled() {
             return Err(UploadError::fatal("cancelled"));
         }
+        let safe_rel =
+            validate_remote_relative(&file.remote_relative).map_err(UploadError::fatal)?;
 
         let (_ssh, sftp, limits) = tokio::time::timeout(CONNECT_TIMEOUT, self.connect())
             .await
             .map_err(|_| UploadError::transient("SFTP connect timed out"))?
             .inspect_err(|e| tracing::error!("SFTP connect failed: {e}"))?;
-        let remote = self.full_remote_path(&file.remote_relative);
+        let remote = self.full_remote_path(&safe_rel);
         tracing::debug!("SFTP upload starting: remote={remote}");
         self.ensure_parent_dirs(&sftp, &remote)
             .await
@@ -232,7 +231,7 @@ impl UploadSink for SftpSink {
             .map_err(UploadError::fatal)?;
 
         let remote_tmp = format!("{remote}.part");
-        let handle = sftp
+        let handle: Arc<[u8]> = sftp
             .open(
                 &remote_tmp,
                 OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
@@ -244,9 +243,10 @@ impl UploadSink for SftpSink {
                 tracing::error!("SFTP open failed: {e}");
                 sftp_error("SFTP open failed", &e)
             })?
-            .handle;
+            .handle
+            .into();
 
-        async fn discard_partial(handle: String, sftp: &RawSftpSession, remote_tmp: &str) {
+        async fn discard_partial(handle: &[u8], sftp: &RawSftpSession, remote_tmp: &str) {
             let cleanup = async {
                 let _ = sftp.close(handle).await;
                 if let Err(e) = sftp.remove(remote_tmp).await {
@@ -259,7 +259,7 @@ impl UploadSink for SftpSink {
         let max_write_len = match max_write_len_for_handle(limits, handle.len()) {
             Ok(len) => len,
             Err(e) => {
-                discard_partial(handle, &sftp, &remote_tmp).await;
+                discard_partial(&handle, &sftp, &remote_tmp).await;
                 return Err(e);
             }
         };
@@ -268,7 +268,7 @@ impl UploadSink for SftpSink {
         let mut local_file = match tokio::fs::File::open(&local).await {
             Ok(file) => file,
             Err(e) => {
-                discard_partial(handle, &sftp, &remote_tmp).await;
+                discard_partial(&handle, &sftp, &remote_tmp).await;
                 return Err(UploadError::fatal(format!("open {}: {e}", local.display())));
             }
         };
@@ -283,7 +283,7 @@ impl UploadSink for SftpSink {
             while !eof && in_flight.len() < write_ahead {
                 if ctl.cancel.is_cancelled() {
                     drop(in_flight);
-                    discard_partial(handle, &sftp, &remote_tmp).await;
+                    discard_partial(&handle, &sftp, &remote_tmp).await;
                     return Err(UploadError::fatal("cancelled"));
                 }
                 let mut chunk = vec![0u8; max_write_len];
@@ -297,7 +297,7 @@ impl UploadSink for SftpSink {
                         Ok(n) => filled += n,
                         Err(e) => {
                             drop(in_flight);
-                            discard_partial(handle, &sftp, &remote_tmp).await;
+                            discard_partial(&handle, &sftp, &remote_tmp).await;
                             return Err(UploadError::fatal(format!("local read: {e}")));
                         }
                     }
@@ -310,10 +310,10 @@ impl UploadSink for SftpSink {
                 let chunk_len = filled as u64;
                 offset += chunk_len;
                 let sftp_ref = Arc::clone(&sftp);
-                let handle_ref = handle.clone();
+                let handle_ref = Arc::clone(&handle);
                 in_flight.push(async move {
                     sftp_ref
-                        .write(handle_ref, chunk_offset, chunk)
+                        .write(&handle_ref, chunk_offset, &chunk)
                         .await
                         .map(|_| chunk_len)
                 });
@@ -326,7 +326,7 @@ impl UploadSink for SftpSink {
             let step = tokio::select! {
                 _ = ctl.cancel.cancelled() => {
                     drop(in_flight);
-                    discard_partial(handle, &sftp, &remote_tmp).await;
+                    discard_partial(&handle, &sftp, &remote_tmp).await;
                     return Err(UploadError::fatal("cancelled"));
                 }
                 res = tokio::time::timeout(UPLOAD_STALL_TIMEOUT, in_flight.next()) => res,
@@ -338,19 +338,19 @@ impl UploadSink for SftpSink {
                 }
                 Ok(Some(Err(e))) => {
                     drop(in_flight);
-                    discard_partial(handle, &sftp, &remote_tmp).await;
+                    discard_partial(&handle, &sftp, &remote_tmp).await;
                     return Err(sftp_error("SFTP write", &e));
                 }
                 Ok(None) => break,
                 Err(_) => {
                     drop(in_flight);
-                    discard_partial(handle, &sftp, &remote_tmp).await;
+                    discard_partial(&handle, &sftp, &remote_tmp).await;
                     return Err(UploadError::transient(stalled()));
                 }
             }
         }
 
-        if let Err(e) = sftp.close(handle).await {
+        if let Err(e) = sftp.close(&handle).await {
             if let Err(re) = sftp.remove(&remote_tmp).await {
                 tracing::debug!("SFTP cleanup after close failure ignored: {re}");
             }
@@ -390,9 +390,7 @@ impl UploadSink for SftpSink {
             };
             match sftp.stat(&probe).await {
                 Ok(_) => Ok::<_, String>(()),
-                Err(russh_sftp::client::error::Error::Status(status))
-                    if status.status_code == StatusCode::NoSuchFile =>
-                {
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
                     Ok(())
                 }
                 Err(e) => Err(format!("stat {probe}: {e}")),
@@ -418,8 +416,8 @@ mod tests {
         }
     }
 
-    fn status(code: russh_sftp::protocol::StatusCode) -> russh_sftp::client::error::Error {
-        russh_sftp::client::error::Error::Status(russh_sftp::protocol::Status {
+    fn status(code: StatusCode) -> SftpError {
+        SftpError::Status(crate::engine::ftp::sftp_wire::Status {
             id: 1,
             status_code: code,
             error_message: "server said".into(),
@@ -429,7 +427,6 @@ mod tests {
 
     #[test]
     fn server_refusals_are_fatal_and_dropped_connections_retry() {
-        use russh_sftp::protocol::StatusCode;
         for code in [
             StatusCode::PermissionDenied,
             StatusCode::NoSuchFile,
@@ -441,17 +438,16 @@ mod tests {
         for code in [StatusCode::ConnectionLost, StatusCode::NoConnection] {
             assert!(sftp_error("x", &status(code)).retryable, "{code:?}");
         }
-        use russh_sftp::client::error::Error;
         for dropped in [
-            Error::Timeout,
-            Error::IO("reset".into()),
-            Error::UnexpectedBehavior("session closed".into()),
-            Error::UnexpectedBehavior("sender dropped".into()),
-            Error::UnexpectedPacket,
+            SftpError::Timeout,
+            SftpError::Io("reset".into()),
+            SftpError::UnexpectedBehavior("session closed".into()),
+            SftpError::UnexpectedBehavior("sender dropped".into()),
+            SftpError::UnexpectedPacket,
         ] {
             assert!(sftp_error("x", &dropped).retryable, "{dropped:?}");
         }
-        assert!(!sftp_error("x", &Error::Limited("too big".into())).retryable);
+        assert!(!sftp_error("x", &SftpError::Limited("too big".into())).retryable);
     }
 
     #[test]
@@ -561,15 +557,12 @@ mod tests {
         let chunk_len = max_write_len_for_handle(limits, handle.len()).unwrap();
         assert_eq!(chunk_len, packet_len - WRITE_PACKET_OVERHEAD - handle.len());
 
-        let encoded = bytes::Bytes::try_from(russh_sftp::protocol::Packet::Write(
-            russh_sftp::protocol::Write {
-                id: 1,
-                handle,
-                offset: 0,
-                data: vec![0u8; chunk_len],
-            },
-        ))
-        .unwrap();
+        let encoded = crate::engine::ftp::sftp_wire::encode_write_packet(
+            1,
+            handle.as_bytes(),
+            0,
+            &vec![0u8; chunk_len],
+        );
         assert_eq!(encoded.len(), packet_len);
 
         // Constrained packet limits <= 256 bytes are still bounded accurately.

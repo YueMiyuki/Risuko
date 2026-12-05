@@ -120,138 +120,217 @@ async fn fetch_playlist_bytes(
 }
 
 fn parse_playlist_bytes(bytes: &[u8], base_url: &str) -> Result<ParsedPlaylist, String> {
-    let (_, playlist) = m3u8_rs::parse_playlist(bytes)
-        .map_err(|e| format!("Failed to parse M3U8 playlist: {e:?}"))?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| format!("Failed to parse M3U8 playlist: invalid UTF-8: {e}"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    if !lines.iter().any(|l| !l.is_empty() && *l == "#EXTM3U") {
+        return Err("Failed to parse M3U8 playlist: missing #EXTM3U header".to_string());
+    }
 
-    match playlist {
-        m3u8_rs::Playlist::MasterPlaylist(master) => {
-            let alternatives = master.alternatives;
-            let variants = master
-                .variants
-                .into_iter()
-                .filter(|v| !v.is_i_frame)
-                .map(|v| {
-                    let separate_audio = v.audio.as_ref().is_some_and(|group| {
-                        alternatives.iter().any(|alt| {
-                            alt.media_type == m3u8_rs::AlternativeMediaType::Audio
-                                && &alt.group_id == group
-                                && alt.uri.is_some()
-                        })
-                    });
-                    let url = resolve_segment_url(base_url, &v.uri).unwrap_or(v.uri);
-                    Variant {
-                        bandwidth: v.bandwidth,
-                        url,
-                        separate_audio,
+    let is_master = lines.iter().any(|l| {
+        l.starts_with("#EXT-X-STREAM-INF:") || l.starts_with("#EXT-X-I-FRAME-STREAM-INF:")
+    });
+
+    if is_master {
+        let mut audio_groups: Vec<String> = Vec::new();
+        for line in &lines {
+            if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
+                let attrs = parse_attr_list(rest);
+                let is_audio =
+                    attr_value(&attrs, "TYPE").is_some_and(|v| v.eq_ignore_ascii_case("AUDIO"));
+                if is_audio && attr_value(&attrs, "URI").is_some_and(|u| !u.is_empty()) {
+                    if let Some(group) = attr_value(&attrs, "GROUP-ID") {
+                        audio_groups.push(group.to_string());
                     }
-                })
-                .collect();
-            Ok(ParsedPlaylist::Master { variants })
-        }
-        m3u8_rs::Playlist::MediaPlaylist(media) => {
-            if media.segments.iter().any(|seg| seg.map.is_some()) {
-                return Err("fMP4/CMAF HLS playlists (EXT-X-MAP) are not supported".to_string());
+                }
             }
-            check_supported_keys(&media.segments)?;
-            let media_sequence = media.media_sequence;
-            let end_list = media.end_list;
-            let mut current_encryption: Option<EncryptionInfo> = None;
-            let mut byte_range_offset: u64 = 0;
-            let mut byte_range_url = String::new();
-
-            let segments = media
-                .segments
-                .into_iter()
-                .map(|seg| {
-                    if let Some(ref key) = seg.key {
-                        current_encryption = parse_key_tag(key, base_url);
-                    }
-
-                    let url = resolve_segment_url(base_url, &seg.uri).unwrap_or(seg.uri);
-
-                    if byte_range_url != url {
-                        byte_range_offset = 0;
-                        byte_range_url = url.clone();
-                    }
-                    let byte_range = seg.byte_range.map(|br| {
-                        let length = br.length;
-                        let offset = br.offset.unwrap_or(byte_range_offset);
-                        byte_range_offset = offset + length;
-                        ByteRange { length, offset }
-                    });
-
-                    Segment {
-                        url,
-                        byte_range,
-                        encryption: current_encryption.clone(),
-                    }
-                })
-                .collect();
-
-            Ok(ParsedPlaylist::Media {
-                segments,
-                media_sequence,
-                end_list,
-            })
         }
+
+        let mut variants = Vec::new();
+        let mut pending: Option<(u64, Option<String>)> = None;
+        for line in &lines {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+                let attrs = parse_attr_list(rest);
+                let bandwidth = attr_value(&attrs, "BANDWIDTH")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let audio = attr_value(&attrs, "AUDIO").map(str::to_string);
+                pending = Some((bandwidth, audio));
+            } else if line.starts_with('#') {
+                continue;
+            } else if let Some((bandwidth, audio)) = pending.take() {
+                let separate_audio = audio
+                    .as_deref()
+                    .is_some_and(|group| audio_groups.iter().any(|g| g == group));
+                let url = resolve_segment_url(base_url, line).unwrap_or_else(|_| line.to_string());
+                variants.push(Variant {
+                    bandwidth,
+                    url,
+                    separate_audio,
+                });
+            }
+        }
+
+        return Ok(ParsedPlaylist::Master { variants });
+    }
+
+    let mut media_sequence: u64 = 0;
+    let mut end_list = false;
+    let mut current_encryption: Option<EncryptionInfo> = None;
+    let mut pending_byte_range: Option<(u64, Option<u64>)> = None;
+    let mut byte_range_offset: u64 = 0;
+    let mut byte_range_url = String::new();
+    let mut segments = Vec::new();
+
+    for line in &lines {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXT-X-MAP:") {
+            return Err("fMP4/CMAF HLS playlists (EXT-X-MAP) are not supported".to_string());
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if let Ok(seq) = rest.trim().parse::<u64>() {
+                media_sequence = seq;
+            }
+            continue;
+        }
+        if *line == "#EXT-X-ENDLIST" {
+            end_list = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-KEY:") {
+            current_encryption = parse_key_attrs(rest, base_url)?;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            pending_byte_range = parse_byte_range(rest.trim());
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+
+        let url = resolve_segment_url(base_url, line).unwrap_or_else(|_| line.to_string());
+        if byte_range_url != url {
+            byte_range_offset = 0;
+            byte_range_url = url.clone();
+        }
+        let byte_range = pending_byte_range.take().map(|(length, explicit_offset)| {
+            let offset = explicit_offset.unwrap_or(byte_range_offset);
+            byte_range_offset = offset.saturating_add(length);
+            ByteRange { length, offset }
+        });
+        segments.push(Segment {
+            url,
+            byte_range,
+            encryption: current_encryption.clone(),
+        });
+    }
+
+    Ok(ParsedPlaylist::Media {
+        segments,
+        media_sequence,
+        end_list,
+    })
+}
+
+fn parse_attr_list(input: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                if let Some((k, v)) = split_attr(&input[start..i]) {
+                    out.push((k, v));
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < input.len() {
+        if let Some((k, v)) = split_attr(&input[start..]) {
+            out.push((k, v));
+        }
+    }
+    out
+}
+
+fn split_attr(pair: &str) -> Option<(&str, &str)> {
+    let (k, v) = pair.split_once('=')?;
+    let key = k.trim();
+    let mut val = v.trim();
+    if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+        val = &val[1..val.len() - 1];
+    }
+    Some((key, val))
+}
+
+fn attr_value<'a>(attrs: &[(&'a str, &'a str)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| *v)
+}
+
+fn parse_byte_range(raw: &str) -> Option<(u64, Option<u64>)> {
+    match raw.split_once('@') {
+        Some((len, off)) => Some((len.trim().parse().ok()?, Some(off.trim().parse().ok()?))),
+        None => Some((raw.trim().parse().ok()?, None)),
     }
 }
 
-fn check_supported_keys(segments: &[m3u8_rs::MediaSegment]) -> Result<(), String> {
-    for key in segments.iter().filter_map(|seg| seg.key.as_ref()) {
-        let format = key.keyformat.as_deref().unwrap_or("identity");
-        match &key.method {
-            m3u8_rs::KeyMethod::None => {}
-            m3u8_rs::KeyMethod::AES128 => {
-                if !format.eq_ignore_ascii_case("identity") {
-                    return Err(format!(
-                        "Unsupported HLS encryption AES-128 with KEYFORMAT {format}"
-                    ));
-                }
-                if key.uri.is_none() {
-                    return Err("Unsupported HLS encryption: AES-128 key has no URI".to_string());
-                }
-                if key
-                    .iv
-                    .as_deref()
-                    .is_some_and(|iv| parse_hex_iv(iv).is_none())
-                {
+fn parse_key_attrs(input: &str, base_url: &str) -> Result<Option<EncryptionInfo>, String> {
+    let attrs = parse_attr_list(input);
+    let method = attr_value(&attrs, "METHOD").unwrap_or("NONE");
+    let format = attr_value(&attrs, "KEYFORMAT").unwrap_or("identity");
+    if method.eq_ignore_ascii_case("NONE") {
+        return Ok(None);
+    }
+    if method.eq_ignore_ascii_case("AES-128") {
+        if !format.eq_ignore_ascii_case("identity") {
+            return Err(format!(
+                "Unsupported HLS encryption AES-128 with KEYFORMAT {format}"
+            ));
+        }
+        let Some(key_uri) = attr_value(&attrs, "URI").filter(|u| !u.is_empty()) else {
+            return Err("Unsupported HLS encryption: AES-128 key has no URI".to_string());
+        };
+        let iv = match attr_value(&attrs, "IV") {
+            Some(iv_str) => match parse_hex_iv(iv_str) {
+                Some(bytes) => Some(bytes),
+                None => {
                     return Err(
                         "Unsupported HLS encryption: AES-128 key has an invalid IV".to_string()
                     );
                 }
-            }
-            m3u8_rs::KeyMethod::SampleAES => {
-                return Err(format!(
-                    "Unsupported HLS encryption SAMPLE-AES with KEYFORMAT {format}"
-                ));
-            }
-            m3u8_rs::KeyMethod::Other(method) => {
-                return Err(format!("Unsupported HLS encryption {method}"));
-            }
-        }
+            },
+            None => None,
+        };
+        let resolved_uri =
+            resolve_segment_url(base_url, key_uri).unwrap_or_else(|_| key_uri.to_string());
+        return Ok(Some(EncryptionInfo {
+            method: "AES-128".to_string(),
+            key_uri: resolved_uri,
+            iv,
+        }));
     }
-    Ok(())
-}
-
-fn parse_key_tag(key: &m3u8_rs::Key, base_url: &str) -> Option<EncryptionInfo> {
-    let method = match key.method {
-        m3u8_rs::KeyMethod::None => return None,
-        m3u8_rs::KeyMethod::AES128 => "AES-128".to_string(),
-        m3u8_rs::KeyMethod::SampleAES => "SAMPLE-AES".to_string(),
-        _ => return None,
-    };
-
-    let key_uri = key.uri.as_ref()?;
-    let resolved_uri = resolve_segment_url(base_url, key_uri).unwrap_or_else(|_| key_uri.clone());
-
-    let iv = key.iv.as_ref().and_then(|iv_str| parse_hex_iv(iv_str));
-
-    Some(EncryptionInfo {
-        method,
-        key_uri: resolved_uri,
-        iv,
-    })
+    if method.eq_ignore_ascii_case("SAMPLE-AES") {
+        return Err(format!(
+            "Unsupported HLS encryption SAMPLE-AES with KEYFORMAT {format}"
+        ));
+    }
+    Err(format!("Unsupported HLS encryption {method}"))
 }
 
 fn parse_hex_iv(iv_str: &str) -> Option<Vec<u8>> {

@@ -78,6 +78,14 @@ impl KnownHosts {
 
 static KNOWN_HOSTS: LazyLock<Mutex<KnownHosts>> = LazyLock::new(|| Mutex::new(KnownHosts::load()));
 
+pub fn init_known_hosts_dir(config_dir: &std::path::Path) {
+    let path = config_dir.join("sftp_known_hosts.json");
+    let mut store = KNOWN_HOSTS.lock();
+    if store.path != path {
+        *store = KnownHosts::load_from(path);
+    }
+}
+
 pub fn fingerprint(key: &russh::keys::PublicKey) -> Result<String, russh::Error> {
     let mut h = Sha256::new();
     h.update(key.to_bytes()?);
@@ -112,42 +120,58 @@ impl client::Handler for TofuHandler {
                 return Ok(false);
             }
         };
-        let mut store = KNOWN_HOSTS.lock();
-        match decide(&store, &self.host_key, &fp) {
-            KeyDecision::Accept => Ok(true),
-            KeyDecision::Mismatch => {
-                tracing::warn!(
-                    "SFTP host key mismatch for {}: stored {} got {}",
-                    self.host_key,
-                    store
-                        .map
-                        .get(&self.host_key)
-                        .map(String::as_str)
-                        .unwrap_or_default(),
-                    fp
-                );
-                Ok(false)
-            }
-            KeyDecision::StoreUnreadable => {
-                tracing::error!(
-                    "SFTP host-key store at {} could not be read, refusing connection to {}; repair or remove the file",
-                    store.path.display(),
-                    self.host_key
-                );
-                Ok(false)
-            }
-            KeyDecision::Pin => {
-                let path = store.path.clone();
-                let mut next = store.map.clone();
-                next.insert(self.host_key.clone(), fp.clone());
-                if let Err(e) = KnownHosts::write_to_disk(&path, &next) {
-                    tracing::error!(
-                        "SFTP TOFU: refusing to trust {} because known_hosts persist failed: {}",
+        let pin_snapshot = {
+            let store = KNOWN_HOSTS.lock();
+            match decide(&store, &self.host_key, &fp) {
+                KeyDecision::Accept => return Ok(true),
+                KeyDecision::Mismatch => {
+                    tracing::warn!(
+                        "SFTP host key mismatch for {}: stored {} got {}",
                         self.host_key,
-                        e
+                        store
+                            .map
+                            .get(&self.host_key)
+                            .map(String::as_str)
+                            .unwrap_or_default(),
+                        fp
                     );
                     return Ok(false);
                 }
+                KeyDecision::StoreUnreadable => {
+                    tracing::error!(
+                        "SFTP host-key store at {} could not be read, refusing connection to {}; repair or remove the file",
+                        store.path.display(),
+                        self.host_key
+                    );
+                    return Ok(false);
+                }
+                KeyDecision::Pin => {
+                    let path = store.path.clone();
+                    let mut next = store.map.clone();
+                    next.insert(self.host_key.clone(), fp.clone());
+                    (path, next)
+                }
+            }
+        };
+        let (path, next) = pin_snapshot;
+        let write_result =
+            tokio::task::spawn_blocking(move || KnownHosts::write_to_disk(&path, &next))
+                .await
+                .map_err(|e| format!("known_hosts task failed: {e}"))
+                .and_then(|res| res);
+        if let Err(e) = write_result {
+            tracing::error!(
+                "SFTP TOFU: refusing to trust {} because known_hosts persist failed: {}",
+                self.host_key,
+                e
+            );
+            return Ok(false);
+        }
+        let mut store = KNOWN_HOSTS.lock();
+        match decide(&store, &self.host_key, &fp) {
+            KeyDecision::Accept => Ok(true),
+            KeyDecision::Mismatch | KeyDecision::StoreUnreadable => Ok(false),
+            KeyDecision::Pin => {
                 tracing::info!("SFTP TOFU: pinning {} -> {}", self.host_key, fp);
                 store.map.insert(self.host_key.clone(), fp);
                 Ok(true)

@@ -85,20 +85,27 @@ impl CookieStore {
 
     pub fn find_for_url(&self, target_url: &str) -> Option<CookieEntry> {
         let host = host_of(target_url)?;
+        let req_path = path_of(target_url);
         let s = self.state.read();
-        if let Some(entry) = s.entries.get(&host) {
-            return Some(entry.clone());
-        }
-        let mut best: Option<&CookieEntry> = None;
-        for entry in s.entries.values() {
-            if host_matches(&host, &entry.host) {
-                best = match best {
-                    Some(prev) if prev.host.len() >= entry.host.len() => Some(prev),
-                    _ => Some(entry),
-                };
+        let entry = if let Some(entry) = s.entries.get(&host) {
+            Some(entry)
+        } else {
+            let mut best: Option<&CookieEntry> = None;
+            for entry in s.entries.values() {
+                if host_matches(&host, &entry.host) {
+                    best = match best {
+                        Some(prev) if prev.host.len() >= entry.host.len() => Some(prev),
+                        _ => Some(entry),
+                    };
+                }
             }
-        }
-        best.cloned()
+            best
+        }?;
+        let mut scoped = entry.clone();
+        scoped
+            .cookies
+            .retain(|c| cookie_matches_url(c, &host, &req_path));
+        Some(scoped)
     }
 
     pub fn upsert(&self, mut entry: CookieEntry) -> Result<(), String> {
@@ -238,6 +245,55 @@ pub(crate) fn host_of(target_url: &str) -> Option<String> {
     } else {
         Some(host.to_ascii_lowercase())
     }
+}
+
+pub(crate) fn path_of(target_url: &str) -> String {
+    if let Ok(url) = url::Url::parse(target_url) {
+        return url.path().to_string();
+    }
+    let trimmed = target_url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    match trimmed.find('/') {
+        Some(idx) => trimmed[idx..]
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("/")
+            .to_string(),
+        None => "/".to_string(),
+    }
+}
+
+fn cookie_domain_matches(request_host: &str, cookie_domain: &str) -> bool {
+    let trimmed = cookie_domain.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Some(domain) = trimmed.strip_prefix('.') {
+        !domain.is_empty() && host_matches(request_host, domain)
+    } else {
+        request_host.eq_ignore_ascii_case(trimmed)
+    }
+}
+
+fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
+    let cp = cookie_path.trim();
+    if cp.is_empty() || cp == "/" {
+        return true;
+    }
+    if request_path == cp {
+        return true;
+    }
+    if let Some(rest) = request_path.strip_prefix(cp) {
+        cp.ends_with('/') || rest.starts_with('/')
+    } else {
+        false
+    }
+}
+
+fn cookie_matches_url(cookie: &StoredCookie, request_host: &str, request_path: &str) -> bool {
+    cookie_domain_matches(request_host, &cookie.domain)
+        && cookie_path_matches(request_path, &cookie.path)
 }
 
 pub(crate) fn host_matches(request_host: &str, entry_host: &str) -> bool {

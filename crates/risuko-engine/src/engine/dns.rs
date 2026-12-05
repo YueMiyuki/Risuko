@@ -58,6 +58,17 @@ fn redacted_url_host(url: &str) -> String {
         .unwrap_or_else(|| "<invalid-url>".to_string())
 }
 
+struct FailClosedResolver {
+    reason: &'static str,
+}
+
+impl risuko_http::Resolve for FailClosedResolver {
+    fn resolve(&self, _host: &str) -> risuko_http::Resolving {
+        let reason = self.reason;
+        Box::pin(async move { Err(risuko_http::Error::Connect(reason.into())) })
+    }
+}
+
 pub fn apply_settings(settings: &DohSettings) {
     let mut guard = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -82,10 +93,29 @@ pub fn apply_settings(settings: &DohSettings) {
                 );
             }
             Err(e) => {
-                tracing::warn!("DoH config invalid ({}); leaving DNS resolver unchanged", e);
-                return;
+                if !settings.fallback {
+                    risuko_http::set_global_resolver(Some(std::sync::Arc::new(
+                        FailClosedResolver {
+                            reason: "DoH is enabled without fallback, but endpoint URL is invalid",
+                        },
+                    )));
+                    tracing::error!(
+                        "DoH config invalid ({}) with fallback disabled; blocking plaintext DNS",
+                        e
+                    );
+                } else {
+                    tracing::warn!("DoH config invalid ({}); leaving DNS resolver unchanged", e);
+                    return;
+                }
             }
         }
+    } else if settings.enabled && !settings.fallback {
+        risuko_http::set_global_resolver(Some(std::sync::Arc::new(FailClosedResolver {
+            reason: "DoH is enabled without fallback, but no endpoint URL is configured",
+        })));
+        tracing::error!(
+            "DoH enabled without endpoint URL and fallback disabled; blocking plaintext DNS"
+        );
     } else {
         risuko_http::set_global_resolver(None);
         if settings.enabled {

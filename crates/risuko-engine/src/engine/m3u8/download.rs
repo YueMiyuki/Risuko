@@ -414,6 +414,40 @@ fn select_variant<'a>(variants: &'a [Variant], options: &Map<String, Value>) -> 
         .unwrap_or(&variants[0])
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct NetrcStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn netrc_stamp(path: &Path) -> Option<NetrcStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(NetrcStamp {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ino: meta.ino(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(NetrcStamp {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct RequestHeaders {
     base: risuko_http::header::HeaderMap,
@@ -421,6 +455,7 @@ pub(super) struct RequestHeaders {
     options: Map<String, Value>,
     cache:
         Arc<parking_lot::Mutex<std::collections::HashMap<String, risuko_http::header::HeaderMap>>>,
+    netrc_cache: Arc<parking_lot::Mutex<Option<(NetrcStamp, Arc<crate::engine::netrc::Netrc>)>>>,
 }
 
 impl RequestHeaders {
@@ -430,7 +465,26 @@ impl RequestHeaders {
             primary: primary.to_string(),
             options: options.clone(),
             cache: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            netrc_cache: Arc::new(parking_lot::Mutex::new(None)),
         }
+    }
+
+    fn load_netrc_cached(&self, path: &Path) -> Option<Arc<crate::engine::netrc::Netrc>> {
+        let Some(stamp) = netrc_stamp(path) else {
+            *self.netrc_cache.lock() = None;
+            return None;
+        };
+        if let Some((cached_stamp, cached_netrc)) = self.netrc_cache.lock().as_ref() {
+            if *cached_stamp == stamp {
+                return Some(Arc::clone(cached_netrc));
+            }
+        }
+        let parsed = crate::engine::netrc::Netrc::from_path(path)
+            .ok()
+            .map(Arc::new);
+        let mut guard = self.netrc_cache.lock();
+        *guard = parsed.as_ref().map(|n| (stamp, Arc::clone(n)));
+        parsed
     }
 
     pub(super) fn for_url(&self, url: &str) -> risuko_http::header::HeaderMap {
@@ -448,7 +502,9 @@ impl RequestHeaders {
                 computed
             }
         };
-        http::apply_netrc_auth(&mut headers, url, &self.options);
+        http::apply_netrc_auth_with(&mut headers, url, &self.options, |path| {
+            self.load_netrc_cached(path)
+        });
         headers
     }
 }

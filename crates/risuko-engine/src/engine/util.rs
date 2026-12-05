@@ -3,8 +3,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use risuko_util::is_windows_device_name;
 pub(crate) use risuko_util::safe_filename;
 
+#[cfg(any(feature = "upload-sinks", test))]
 pub(crate) const ERROR_SNIPPET_BYTES: usize = 512;
 
+#[cfg(any(feature = "upload-sinks", test))]
 pub(crate) const RESPONSE_BODY_LIMIT: usize = 64 * 1024;
 
 pub(crate) fn now_secs() -> u64 {

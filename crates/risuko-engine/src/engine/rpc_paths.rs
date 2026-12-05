@@ -45,13 +45,23 @@ pub(crate) fn check_save_dir(dir: &str, roots: &[PathBuf]) -> Result<(), String>
 }
 
 pub(crate) fn check_out_name(out: &str) -> Result<(), String> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let trimmed = out.trim();
     let escapes = has_parent_step(out)
-        || [out, out.trim()].into_iter().any(|name| {
+        || out.contains(['/', '\\', ':', '\0', '\r', '\n'])
+        || trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with('.')
+        || out.ends_with(['.', ' '])
+        || starts_at_home(out)
+        || starts_at_home(trimmed)
+        || risuko_util::is_windows_device_name(trimmed)
+        || [out, trimmed].into_iter().any(|name| {
             let path = Path::new(name);
-            name.starts_with(['/', '\\'])
-                || starts_at_home(name)
-                || path.has_root()
-                || matches!(path.components().next(), Some(Component::Prefix(_)))
+            path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_)))
         });
     if escapes {
         Err(out_refusal(out))
@@ -443,21 +453,15 @@ mod tests {
 
     #[test]
     fn out_names_stay_inside_the_save_folder() {
-        for out in [
-            "file.bin",
-            "sub/name.bin",
-            "a..b.bin",
-            ".hidden",
-            "",
-            "~x.bin",
-            "sub/~/x.bin",
-            "~user/x.bin",
-        ] {
+        for out in ["file.bin", "a..b.bin", ".hidden", "", "~x.bin"] {
             assert!(check_out_name(out).is_ok(), "{out:?}");
         }
         for out in [
             "/etc/passwd",
             " /etc/passwd",
+            "sub/name.bin",
+            "sub/~/x.bin",
+            "~user/x.bin",
             "../x.bin",
             "..",
             "sub/../../x.bin",
@@ -469,6 +473,11 @@ mod tests {
             " ~/x.mp4",
             "~\\x.mp4",
             "~/.config/autostart/x.desktop",
+            "CON.txt",
+            "NUL",
+            "a:b.bin",
+            "file.bin.",
+            "file.bin ",
         ] {
             let error = check_out_name(out).unwrap_err();
             assert!(error.contains("not allowed for RPC clients"), "{error}");

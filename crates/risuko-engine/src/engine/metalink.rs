@@ -1,82 +1,27 @@
 use super::hasher::{Algo, WholeChecksum};
-use quick_xml::de::from_str;
-use serde::Deserialize;
 use std::path::Path;
 
 const LOWEST_PRIORITY: u32 = 999_999;
 
-#[derive(Debug, Deserialize)]
-struct Metalink {
-    #[serde(rename = "file", default)]
-    files: Vec<RawFile>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawFile {
-    #[serde(rename = "@name")]
-    name: String,
-    #[serde(rename = "url", default)]
-    urls: Vec<RawUrl>,
-    #[serde(rename = "hash", default)]
-    hashes: Vec<RawHash>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawUrl {
-    #[serde(rename = "@priority")]
-    priority: Option<u32>,
-    #[serde(rename = "$text")]
-    value: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct RawHash {
-    #[serde(rename = "@type")]
     kind: String,
-    #[serde(rename = "$text")]
     value: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct MetalinkV3 {
-    #[serde(rename = "files")]
-    files: Option<FilesV3>,
-}
-
-#[derive(Debug, Deserialize)]
-struct FilesV3 {
-    #[serde(rename = "file", default)]
-    file: Vec<RawFileV3>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawFileV3 {
-    #[serde(rename = "@name")]
-    name: Option<String>,
-    resources: Option<ResourcesV3>,
-    verification: Option<VerificationV3>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ResourcesV3 {
-    #[serde(rename = "url", default)]
-    url: Vec<UrlV3>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UrlV3 {
-    #[serde(rename = "@type")]
-    kind: Option<String>,
-    #[serde(rename = "@preference")]
+#[derive(Debug)]
+struct RawUrl {
+    priority: Option<u32>,
     preference: Option<u32>,
-    #[serde(rename = "$text")]
-    value: Option<String>,
+    kind: Option<String>,
+    value: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct VerificationV3 {
-    #[serde(rename = "hash", default)]
-    hash: Vec<RawHash>,
+#[derive(Debug)]
+struct RawFile {
+    name: String,
+    urls: Vec<RawUrl>,
+    hashes: Vec<RawHash>,
 }
 
 #[derive(Debug, Clone)]
@@ -110,24 +55,181 @@ fn keep_fetchable(uris: Vec<String>) -> Vec<String> {
     }
 }
 
-pub fn parse(xml: &str) -> Result<Vec<MetalinkFile>, String> {
-    parse_v4(xml).or_else(|_| parse_v3(xml))
+fn xml_unescape(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
-fn parse_v4(xml: &str) -> Result<Vec<MetalinkFile>, String> {
-    let doc: Metalink = from_str(xml).map_err(|e| format!("metalink parse error: {e}"))?;
+fn xml_local_name(tag: &str) -> &str {
+    tag.rsplit_once(':').map_or(tag, |(_, name)| name)
+}
 
-    let files: Vec<MetalinkFile> = doc
-        .files
+fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let key = &attrs[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        let val = &attrs[val_start..i];
+        if i < bytes.len() {
+            i += 1;
+        }
+        if xml_local_name(key) == name {
+            return Some(xml_unescape(val));
+        }
+    }
+    None
+}
+
+fn extract_elements<'a>(xml: &'a str, target: &str) -> Vec<(&'a str, &'a str)> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        if rest.starts_with("!--") {
+            if let Some(end) = rest.find("-->") {
+                rest = &rest[end + 3..];
+                continue;
+            }
+            break;
+        }
+        let Some(close) = rest.find('>') else {
+            break;
+        };
+        let header = rest[..close].trim();
+        rest = &rest[close + 1..];
+        if header.starts_with('/') || header.starts_with('!') || header.starts_with('?') {
+            continue;
+        }
+        let self_closing = header.ends_with('/');
+        let clean = header.trim_end_matches('/').trim();
+        let (name, attrs) = match clean.find(char::is_whitespace) {
+            Some(idx) => (&clean[..idx], clean[idx..].trim()),
+            None => (clean, ""),
+        };
+        if xml_local_name(name) != target {
+            continue;
+        }
+        if self_closing {
+            out.push((attrs, ""));
+            continue;
+        }
+        let mut scan = rest;
+        while let Some(end_open) = scan.find("</") {
+            let after = &scan[end_open + 2..];
+            let Some(end_close) = after.find('>') else {
+                break;
+            };
+            let end_name = after[..end_close].trim();
+            if xml_local_name(end_name) == target {
+                let len = scan.as_ptr() as usize - rest.as_ptr() as usize + end_open;
+                out.push((attrs, &rest[..len]));
+                rest = &after[end_close + 1..];
+                break;
+            }
+            scan = &after[end_close + 1..];
+        }
+    }
+    out
+}
+
+fn extract_raw_files(section: &str) -> Vec<RawFile> {
+    extract_elements(section, "file")
+        .into_iter()
+        .map(|(attrs, body)| {
+            let name = parse_xml_attr(attrs, "name").unwrap_or_default();
+            let hashes = extract_elements(body, "hash")
+                .into_iter()
+                .filter_map(|(h_attrs, h_body)| {
+                    let kind = parse_xml_attr(h_attrs, "type")?;
+                    Some(RawHash {
+                        kind,
+                        value: Some(xml_unescape(h_body)),
+                    })
+                })
+                .collect();
+            let urls = extract_elements(body, "url")
+                .into_iter()
+                .filter_map(|(u_attrs, u_body)| {
+                    let val = xml_unescape(u_body).trim().to_string();
+                    if val.is_empty() {
+                        return None;
+                    }
+                    Some(RawUrl {
+                        priority: parse_xml_attr(u_attrs, "priority")
+                            .and_then(|s| s.trim().parse().ok()),
+                        preference: parse_xml_attr(u_attrs, "preference")
+                            .and_then(|s| s.trim().parse().ok()),
+                        kind: parse_xml_attr(u_attrs, "type"),
+                        value: val,
+                    })
+                })
+                .collect();
+            RawFile { name, urls, hashes }
+        })
+        .collect()
+}
+
+pub fn parse(xml: &str) -> Result<Vec<MetalinkFile>, String> {
+    let metalinks = extract_elements(xml, "metalink");
+    let Some((root_attrs, root_body)) = metalinks.first() else {
+        return Err("metalink parse error: missing <metalink> root".into());
+    };
+    let is_v3 = parse_xml_attr(root_attrs, "version").is_some_and(|v| v.trim().starts_with('3'))
+        || !extract_elements(root_body, "files").is_empty();
+    if is_v3 {
+        parse_v3(root_body)
+    } else {
+        parse_v4(root_body)
+    }
+}
+
+fn parse_v4(body: &str) -> Result<Vec<MetalinkFile>, String> {
+    let files: Vec<MetalinkFile> = extract_raw_files(body)
         .into_iter()
         .map(|f| {
             let mut urls: Vec<(u32, String)> = f
                 .urls
                 .into_iter()
-                .filter_map(|u| {
-                    let v = u.value?.trim().to_string();
-                    (!v.is_empty()).then_some((u.priority.unwrap_or(LOWEST_PRIORITY), v))
-                })
+                .map(|u| (u.priority.unwrap_or(LOWEST_PRIORITY), u.value))
                 .collect();
             urls.sort_by_key(|(p, _)| *p);
             MetalinkFile {
@@ -145,37 +247,33 @@ fn parse_v4(xml: &str) -> Result<Vec<MetalinkFile>, String> {
     Ok(files)
 }
 
-fn parse_v3(xml: &str) -> Result<Vec<MetalinkFile>, String> {
-    let doc: MetalinkV3 = from_str(xml).map_err(|e| format!("metalink v3 parse error: {e}"))?;
-
-    let files: Vec<MetalinkFile> = doc
-        .files
-        .map(|f| f.file)
-        .unwrap_or_default()
+fn parse_v3(body: &str) -> Result<Vec<MetalinkFile>, String> {
+    let files_section = extract_elements(body, "files")
+        .into_iter()
+        .next()
+        .map_or(body, |(_, inner)| inner);
+    let files: Vec<MetalinkFile> = extract_raw_files(files_section)
         .into_iter()
         .map(|f| {
             let mut urls: Vec<(i64, String)> = f
-                .resources
-                .map(|r| r.url)
-                .unwrap_or_default()
+                .urls
                 .into_iter()
                 .filter_map(|u| {
-                    let v = u.value?.trim().to_string();
                     let typed_http = u.kind.as_deref().is_none_or(|k| {
                         matches!(
                             k.trim().to_ascii_lowercase().as_str(),
                             "http" | "https" | ""
                         )
                     });
-                    (typed_http && is_http_url(&v))
-                        .then_some((-(u.preference.unwrap_or(0) as i64), v))
+                    (typed_http && is_http_url(&u.value))
+                        .then_some((-(u.preference.unwrap_or(0) as i64), u.value))
                 })
                 .collect();
             urls.sort_by_key(|(k, _)| *k);
             MetalinkFile {
-                name: sanitize_name(f.name.as_deref().unwrap_or("")),
+                name: sanitize_name(&f.name),
                 uris: keep_fetchable(urls.into_iter().map(|(_, v)| v).collect()),
-                checksum: pick_strongest(&f.verification.map(|v| v.hash).unwrap_or_default()),
+                checksum: pick_strongest(&f.hashes),
             }
         })
         .filter(|f| !f.uris.is_empty())

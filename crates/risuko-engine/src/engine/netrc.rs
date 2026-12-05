@@ -16,9 +16,13 @@ pub struct Netrc {
 
 impl Netrc {
     pub fn lookup(&self, host: &str) -> Option<&NetrcEntry> {
+        self.lookup_for_scheme(host, true)
+    }
+
+    pub fn lookup_for_scheme(&self, host: &str, allow_default: bool) -> Option<&NetrcEntry> {
         self.machines
             .get(&host.to_ascii_lowercase())
-            .or(self.default.as_ref())
+            .or_else(|| allow_default.then_some(self.default.as_ref()).flatten())
     }
 
     pub fn parse(input: &str) -> Self {

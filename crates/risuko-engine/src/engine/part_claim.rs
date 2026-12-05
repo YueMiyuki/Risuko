@@ -16,6 +16,14 @@ pub(crate) struct PartClaim(PathBuf);
 
 static ACTIVE_PARTS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
+pub fn is_part_claimed(path: &Path) -> bool {
+    let key = claim_key(path);
+    ACTIVE_PARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&key)
+}
+
 #[cfg(any(target_os = "macos", windows))]
 fn fold_file_name(path: &Path) -> PathBuf {
     match path.file_name() {

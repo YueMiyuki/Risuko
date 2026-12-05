@@ -10,8 +10,8 @@ use risuko_http::{Client, ClientBuilder, Url};
 use sha2::{Digest, Sha256};
 
 use super::sink::{
-    ensure_local_readable, run_with_stall, Heartbeat, S3Config, UploadControl, UploadError,
-    UploadFile, UploadSink, UPLOAD_STALL_TIMEOUT,
+    ensure_local_readable, run_with_stall, validate_remote_base_path, validate_remote_relative,
+    Heartbeat, S3Config, UploadControl, UploadError, UploadFile, UploadSink, UPLOAD_STALL_TIMEOUT,
 };
 use crate::engine::util::{ERROR_SNIPPET_BYTES, RESPONSE_BODY_LIMIT};
 
@@ -69,8 +69,10 @@ impl S3Sink {
                 .to_string(),
         };
 
+        validate_remote_base_path(&cfg.prefix)?;
         let client = ClientBuilder::new()
             .connect_timeout(Duration::from_secs(30))
+            .redirect(risuko_http::Policy::none())
             .user_agent("risuko/upload")
             .build()
             .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
@@ -510,13 +512,17 @@ impl UploadSink for S3Sink {
         if ctl.cancel.is_cancelled() {
             return Err(UploadError::fatal("cancelled"));
         }
+        let safe_rel =
+            validate_remote_relative(&file.remote_relative).map_err(UploadError::fatal)?;
         ensure_local_readable(&file.local_path).await?;
 
         if file.size > MULTIPART_THRESHOLD {
-            return self.upload_multipart(file, ctl).await;
+            let mut safe_file = file.clone();
+            safe_file.remote_relative = safe_rel;
+            return self.upload_multipart(&safe_file, ctl).await;
         }
 
-        let key = self.object_key(&file.remote_relative);
+        let key = self.object_key(&safe_rel);
         let url = self.object_url(&key).map_err(UploadError::fatal)?;
 
         let now = chrono_now_utc();
@@ -555,10 +561,17 @@ impl UploadSink for S3Sink {
 
         let status = resp.status();
         if !status.is_success() {
+            let location = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(|l| format!(" (Location: {l})"))
+                .unwrap_or_default();
             let body = resp.snippet(ERROR_SNIPPET_BYTES).await;
             return Err(UploadError {
-                message: format!("S3 PUT {url} returned {status}: {body}"),
-                retryable: is_retryable_response(status.as_u16(), &body),
+                message: format!("S3 PUT {url} returned {status}{location}: {body}"),
+                retryable: !status.is_redirection()
+                    && is_retryable_response(status.as_u16(), &body),
             });
         }
 

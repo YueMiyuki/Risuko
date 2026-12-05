@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use suppaftp::tokio::AsyncRustlsConnector;
+use tokio_rustls::TlsConnector;
 
 #[derive(Debug)]
 struct AcceptAnyCert;
@@ -44,7 +44,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
-pub(crate) fn ftps_tls_connector(accept_invalid_certs: bool) -> AsyncRustlsConnector {
+pub(crate) fn ftps_tls_connector(accept_invalid_certs: bool) -> TlsConnector {
     let builder = rustls::ClientConfig::builder();
     let config = if accept_invalid_certs {
         builder
@@ -56,5 +56,5 @@ pub(crate) fn ftps_tls_connector(accept_invalid_certs: bool) -> AsyncRustlsConne
             .with_root_certificates(risuko_http::tls_roots())
             .with_no_client_auth()
     };
-    AsyncRustlsConnector::from(suppaftp::tokio_rustls::TlsConnector::from(Arc::new(config)))
+    TlsConnector::from(Arc::new(config))
 }

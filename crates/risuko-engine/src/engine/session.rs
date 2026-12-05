@@ -37,25 +37,31 @@ impl SessionManager {
     }
 
     pub fn load(&self) -> Vec<DownloadTask> {
+        self.load_with_clean_flag().0
+    }
+
+    pub fn load_with_clean_flag(&self) -> (Vec<DownloadTask>, bool) {
         let data = match fs::read_to_string(&self.path) {
             Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), true),
             Err(e) => {
                 tracing::warn!("Failed to read engine session: {e}");
                 self.set_aside();
-                return Vec::new();
+                return (Vec::new(), false);
             }
         };
 
+        let mut clean = true;
         let tasks: Vec<DownloadTask> = match serde_json::from_str::<SessionData>(&data) {
             Ok(session) => session.tasks,
             Err(_) => {
+                clean = false;
                 let entries = match serde_json::from_str::<RawSessionData>(&data) {
                     Ok(session) => session.tasks,
                     Err(e) => {
                         tracing::warn!("Failed to parse engine session: {e}");
                         self.keep_backup();
-                        return Vec::new();
+                        return (Vec::new(), false);
                     }
                 };
 
@@ -77,20 +83,37 @@ impl SessionManager {
             }
         };
 
-        tasks
-            .into_iter()
-            .filter(|t| !matches!(t.status, TaskStatus::Removed))
-            .map(|mut t| {
-                if t.status == TaskStatus::Active {
-                    t.status = TaskStatus::Paused;
-                }
+        let mut normalized = Vec::with_capacity(tasks.len());
+        for mut t in tasks {
+            if matches!(t.status, TaskStatus::Removed) {
+                clean = false;
+                continue;
+            }
+            if t.status == TaskStatus::Active {
+                t.status = TaskStatus::Paused;
+                clean = false;
+            }
+            if t.download_speed != 0
+                || t.upload_speed != 0
+                || t.connections != 0
+                || t.seeding_since != 0
+            {
                 t.download_speed = 0;
                 t.upload_speed = 0;
                 t.connections = 0;
                 t.seeding_since = 0;
-                t
-            })
-            .collect()
+                clean = false;
+            }
+            normalized.push(t);
+        }
+        if clean {
+            let mut hasher = DefaultHasher::new();
+            data.as_bytes().hash(&mut hasher);
+            if let Ok(mut guard) = self.last_hash.lock() {
+                *guard = Some(hasher.finish());
+            }
+        }
+        (normalized, clean)
     }
 
     fn keep_backup(&self) {

@@ -146,42 +146,77 @@ pub fn write_file_atomically_with(
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
 
-    let mut builder = tempfile::Builder::new();
-    let prefix = format!("{ATOMIC_TEMP_PREFIX}{}-", std::process::id());
-    builder.prefix(&prefix).suffix(ATOMIC_TEMP_SUFFIX);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    struct TempAtomicGuard {
+        path: PathBuf,
+        persisted: bool,
     }
-    let mut temp = builder
-        .tempfile_in(parent)
-        .map_err(|e| format!("Failed to create temp file in {}: {e}", parent.display()))?;
-    temp.as_file_mut()
-        .write_all(data)
+    impl Drop for TempAtomicGuard {
+        fn drop(&mut self) {
+            if !self.persisted {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let mut created = None;
+    for _ in 0..16 {
+        let candidate = parent.join(format!(
+            "{ATOMIC_TEMP_PREFIX}{}-{:016x}{ATOMIC_TEMP_SUFFIX}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((
+                    TempAtomicGuard {
+                        path: candidate,
+                        persisted: false,
+                    },
+                    file,
+                ));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create temp file in {}: {e}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    let (mut guard, mut file) = created.ok_or_else(|| {
+        format!(
+            "Failed to create temp file in {}: too many collisions",
+            parent.display()
+        )
+    })?;
+    file.write_all(data)
         .map_err(|e| format!("Failed to write temporary file for {}: {e}", path.display()))?;
-    temp.as_file()
-        .sync_all()
+    file.sync_all()
         .map_err(|e| format!("Failed to sync temporary file for {}: {e}", path.display()))?;
-    prepare(temp.path())?;
+    drop(file);
+    prepare(&guard.path)?;
     let mut attempt = 0;
     loop {
-        match temp.persist(path) {
-            Ok(_) => break,
-            Err(error)
-                if attempt < PERSIST_RETRY_LIMIT && persist_error_is_transient(&error.error) =>
-            {
-                temp = error.file;
+        match std::fs::rename(&guard.path, path) {
+            Ok(()) => {
+                guard.persisted = true;
+                break;
+            }
+            Err(error) if attempt < PERSIST_RETRY_LIMIT && persist_error_is_transient(&error) => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(u64::from(attempt) * 10));
             }
             Err(error) => {
-                return Err(format!(
-                    "Failed to persist {}: {}",
-                    path.display(),
-                    error.error
-                ))
+                return Err(format!("Failed to persist {}: {error}", path.display()));
             }
         }
     }

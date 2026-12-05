@@ -5,7 +5,7 @@ use std::process::Output;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{watch, OnceCell};
 use tokio_util::sync::CancellationToken;
@@ -107,6 +107,12 @@ pub fn is_media_uri(uri: &str) -> bool {
     MEDIA_HOST_SUFFIXES
         .iter()
         .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+pub fn is_http_media_url(uri: &str) -> bool {
+    url::Url::parse(uri.trim())
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
 }
 
 pub fn is_force_ytdlp(options: &Map<String, Value>) -> bool {
@@ -335,8 +341,21 @@ fn media_download_command(
         cmd.arg("--limit-rate").arg(rate_limit.to_string());
     }
 
-    cmd.arg("-o")
-        .arg(yt_dlp_output_template(dir, out, std::env::current_dir)?);
+    let effective_out = if options
+        .get("risuko-rpc-untrusted")
+        .and_then(crate::engine::options::json_bool)
+        .unwrap_or(false)
+        && !out.trim().is_empty()
+    {
+        std::borrow::Cow::Owned(out.replace('%', "%%"))
+    } else {
+        std::borrow::Cow::Borrowed(out)
+    };
+    cmd.arg("-o").arg(yt_dlp_output_template(
+        dir,
+        &effective_out,
+        std::env::current_dir,
+    )?);
 
     let fragments = options
         .get("split")
@@ -375,6 +394,9 @@ pub async fn run_media_download(
     cancel_token: CancellationToken,
     dest_tx: watch::Sender<String>,
 ) -> Result<PathBuf, String> {
+    if !is_http_media_url(url) {
+        return Err("Media URL must use http or https".to_string());
+    }
     ensure_yt_dlp().await?;
 
     let ffmpeg = find_ffmpeg().await;
@@ -643,28 +665,81 @@ fn media_info_command(
 }
 
 pub async fn get_media_info(url: &str, options: &Map<String, Value>) -> Result<MediaInfo, String> {
+    const INFO_TIMEOUT: Duration = Duration::from_secs(60);
+    const MAX_INFO_STDOUT: usize = 8 * 1024 * 1024;
+    const MAX_INFO_STDERR: usize = 256 * 1024;
+
+    if !is_http_media_url(url) {
+        return Err("Media URL must use http or https".to_string());
+    }
     ensure_yt_dlp().await?;
 
     let (mut cmd, _home) = media_info_command(url, options)?;
     cmd.arg("--").arg(url);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    let output = cmd
-        .output()
-        .await
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("failed to run yt-dlp: {e}"))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture yt-dlp stdout".to_string())?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "failed to capture yt-dlp stderr".to_string())?;
+
+    let read_work = async {
+        let out_fut = async {
+            let mut buf = Vec::new();
+            let mut limited = (&mut stdout_pipe).take((MAX_INFO_STDOUT + 1) as u64);
+            let _ = limited.read_to_end(&mut buf).await;
+            if buf.len() <= MAX_INFO_STDOUT {
+                let _ = tokio::io::copy(&mut stdout_pipe, &mut tokio::io::sink()).await;
+            }
+            buf
+        };
+        let err_fut = async {
+            let mut buf = Vec::new();
+            let mut limited = (&mut stderr_pipe).take((MAX_INFO_STDERR + 1) as u64);
+            let _ = limited.read_to_end(&mut buf).await;
+            let _ = tokio::io::copy(&mut stderr_pipe, &mut tokio::io::sink()).await;
+            buf
+        };
+        tokio::join!(out_fut, err_fut, child.wait())
+    };
+
+    let (stdout_buf, stderr_buf, status_res) =
+        match tokio::time::timeout(INFO_TIMEOUT, read_work).await {
+            Ok(res) => res,
+            Err(_) => {
+                kill_tree(&mut child).await;
+                return Err("yt-dlp metadata lookup timed out".to_string());
+            }
+        };
+
+    if stdout_buf.len() > MAX_INFO_STDOUT {
+        return Err("yt-dlp metadata output exceeded 8 MiB limit".to_string());
+    }
+    let status = status_res.map_err(|e| format!("failed to run yt-dlp: {e}"))?;
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf);
         let lines: Vec<_> = stderr.lines().collect();
         let last = lines[lines.len().saturating_sub(3)..].join("\n");
         return Err(if last.is_empty() {
-            format!("yt-dlp failed with exit code {:?}", output.status.code())
+            format!("yt-dlp failed with exit code {:?}", status.code())
         } else {
             last
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_buf);
     let first_line = stdout
         .lines()
         .find(|l| !l.trim().is_empty())

@@ -6,8 +6,9 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use risuko_http::{Client, ClientBuilder, StatusCode, Url};
 
 use super::sink::{
-    ensure_local_readable, run_with_stall, Heartbeat, UploadControl, UploadError, UploadFile,
-    UploadSink, WebdavConfig, UPLOAD_STALL_TIMEOUT,
+    ensure_local_readable, run_with_stall, validate_remote_base_path, validate_remote_relative,
+    Heartbeat, UploadControl, UploadError, UploadFile, UploadSink, WebdavConfig,
+    UPLOAD_STALL_TIMEOUT,
 };
 use crate::engine::util::ERROR_SNIPPET_BYTES;
 
@@ -27,8 +28,10 @@ impl WebdavSink {
         let base_url = Url::parse(&format!("{endpoint}/"))
             .map_err(|e| format!("Invalid WebDAV endpoint URL: {e}"))?;
 
+        validate_remote_base_path(&cfg.base_path)?;
         let client = ClientBuilder::new()
             .connect_timeout(Duration::from_secs(30))
+            .redirect(risuko_http::Policy::none())
             .danger_accept_invalid_certs(cfg.insecure)
             .user_agent("risuko/upload")
             .build()
@@ -58,24 +61,12 @@ impl WebdavSink {
             .remove(b'~')
             .remove(b'/');
 
+        let safe_rel = validate_remote_relative(remote_relative)?;
         let combined = if self.cfg.base_path.trim_matches('/').is_empty() {
-            remote_relative.trim_start_matches('/').to_string()
+            safe_rel
         } else {
-            format!(
-                "{}/{}",
-                self.cfg.base_path.trim_matches('/'),
-                remote_relative.trim_start_matches('/')
-            )
+            format!("{}/{}", self.cfg.base_path.trim_matches('/'), safe_rel)
         };
-        if remote_relative
-            .trim_start_matches('/')
-            .split('/')
-            .any(|seg| seg == "." || seg == "..")
-        {
-            return Err(format!(
-                "Path traversal not allowed in remote path: '{remote_relative}'"
-            ));
-        }
         let encoded = utf8_percent_encode(&combined, PATH_SAFE).to_string();
         self.base_url
             .join(&encoded)
@@ -199,10 +190,16 @@ impl UploadSink for WebdavSink {
                 continue;
             }
             if !status.is_success() {
+                let location = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|l| format!(" (Location: {l})"))
+                    .unwrap_or_default();
                 let body = resp.snippet(ERROR_SNIPPET_BYTES).await;
                 return Err(UploadError::http(
                     status.as_u16(),
-                    format!("PUT {} returned {}: {}", target, status, body),
+                    format!("PUT {} returned {}{}: {}", target, status, location, body),
                 ));
             }
             break;

@@ -585,6 +585,7 @@ struct StallWatchdog {
 }
 
 impl StallWatchdog {
+    #[cfg_attr(not(feature = "legacy-p2p"), allow(dead_code))]
     fn disabled() -> Self {
         Self {
             lowest_speed: 0,
@@ -1041,10 +1042,28 @@ pub(crate) fn build_headers(options: &Map<String, Value>) -> HeaderMap {
 }
 
 pub(crate) fn apply_netrc_auth(headers: &mut HeaderMap, uri: &str, options: &Map<String, Value>) {
+    apply_netrc_auth_with(headers, uri, options, |path| {
+        super::netrc::Netrc::from_path(path).ok().map(Arc::new)
+    });
+}
+
+pub(crate) fn apply_netrc_auth_with<F>(
+    headers: &mut HeaderMap,
+    uri: &str,
+    options: &Map<String, Value>,
+    load_netrc: F,
+) where
+    F: FnOnce(&std::path::Path) -> Option<Arc<super::netrc::Netrc>>,
+{
     if headers.contains_key(risuko_http::header::AUTHORIZATION) {
         return;
     }
-    if options.get("no-netrc").and_then(json_bool).unwrap_or(false) {
+    if options.get("no-netrc").and_then(json_bool).unwrap_or(false)
+        || options
+            .get("risuko-rpc-untrusted")
+            .and_then(json_bool)
+            .unwrap_or(false)
+    {
         return;
     }
     let parsed = match url::Url::parse(uri) {
@@ -1069,14 +1088,11 @@ pub(crate) fn apply_netrc_auth(headers: &mut HeaderMap, uri: &str, options: &Map
         .map(std::path::PathBuf::from)
         .or_else(super::netrc::default_netrc_path);
     let Some(path) = path else { return };
-    let netrc = match super::netrc::Netrc::from_path(&path) {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::debug!("netrc {} unreadable: {e}", path.display());
-            return;
-        }
+    let Some(netrc) = load_netrc(&path) else {
+        return;
     };
-    let Some(entry) = netrc.lookup(&host) else {
+    let allow_default = parsed.scheme().eq_ignore_ascii_case("https");
+    let Some(entry) = netrc.lookup_for_scheme(&host, allow_default) else {
         return;
     };
     let user = entry.login.as_deref().unwrap_or("");
@@ -4074,7 +4090,9 @@ async fn run_single_download(
         Arc::new(f)
     };
     if write_offset == 0 {
-        resume_meta::save(part_path, &current);
+        let meta_path = part_path.to_path_buf();
+        let meta = current.clone();
+        let _ = tokio::task::spawn_blocking(move || resume_meta::save(&meta_path, &meta)).await;
     }
 
     let speed_cancel = cancel_token.clone();
@@ -4212,6 +4230,7 @@ async fn verify_part(
     verify_output(part_path, len, integrity.0, integrity.1).await
 }
 
+#[cfg_attr(not(feature = "usenet"), allow(dead_code))]
 pub(super) fn spawn_speed_tracker(
     completed: Arc<AtomicU64>,
     speed: Arc<AtomicU64>,

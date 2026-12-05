@@ -23,7 +23,9 @@ pub mod rpc_paths;
 pub mod saved_login;
 pub mod session;
 pub mod speed_limiter;
+#[cfg(feature = "sftp")]
 pub(crate) mod ssh_auth;
+#[cfg(feature = "sftp")]
 pub mod ssh_known_hosts;
 pub mod stats;
 pub mod task;
@@ -31,23 +33,33 @@ pub mod torrent;
 pub mod upload;
 pub mod uri_selector;
 pub mod usenet;
+#[cfg(feature = "usenet")]
 pub mod usenet_par2;
+#[cfg(feature = "usenet")]
 pub mod usenet_pipeline;
+#[cfg(feature = "usenet")]
 pub mod usenet_transport;
+#[cfg(feature = "usenet")]
 pub mod usenet_worker;
 pub(crate) mod util;
 
+#[cfg(feature = "legacy-p2p")]
 pub mod adc;
+#[cfg(feature = "usenet")]
 pub mod archive_pipeline;
 pub mod archive_safety;
+#[cfg(feature = "legacy-p2p")]
 mod blockcheck;
+#[cfg(feature = "legacy-p2p")]
 pub mod g2;
+#[cfg(feature = "legacy-p2p")]
 pub mod gnutella;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-p2p"))]
 mod p2p_tests;
 
 pub use headless_policy::task_path_from_status;
+pub use part_claim::is_part_claimed;
 pub use session::SESSION_FILENAME;
 
 pub const USER_AGENT: &str = concat!("Risuko/", env!("CARGO_PKG_VERSION"));
@@ -59,18 +71,26 @@ pub const RESUME_META_SUFFIX: &str = ".resume";
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(feature = "upload-sinks")]
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 
+#[cfg(feature = "upload-sinks")]
 use crate::config::ConfigManager;
+#[cfg(feature = "upload-sinks")]
 use crate::traits::EventSink;
 
+#[cfg(feature = "upload-sinks")]
 use self::events::EventBroadcaster;
 use self::manager::TaskManager;
+#[cfg(feature = "upload-sinks")]
 use self::options::EngineOptions;
+#[cfg(feature = "upload-sinks")]
 use self::rpc::{RpcCompatMode, RpcServer};
+#[cfg(feature = "upload-sinks")]
 use self::upload::UploadSinkManager;
 
+#[cfg(feature = "upload-sinks")]
 static ENGINE_INSTANCE: std::sync::LazyLock<Mutex<Option<EngineInstance>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 
@@ -146,14 +166,24 @@ impl usenet::UsenetCredentialResolver for FileUsenetCredentialResolver {
     }
 }
 
+struct EmptyUsenetCredentialResolver;
+
+#[async_trait::async_trait]
+impl usenet::UsenetCredentialResolver for EmptyUsenetCredentialResolver {
+    async fn resolve(
+        &self,
+        _profile_id: &str,
+    ) -> Result<Option<usenet::UsenetCredentials>, String> {
+        Ok(None)
+    }
+}
+
 pub async fn usenet_credential_resolver() -> std::sync::Arc<dyn usenet::UsenetCredentialResolver> {
     USENET_CREDENTIAL_RESOLVER
         .read()
         .await
         .clone()
-        .unwrap_or_else(|| {
-            std::sync::Arc::new(crate::engine::usenet_worker::AnonymousCredentialResolver)
-        })
+        .unwrap_or_else(|| std::sync::Arc::new(EmptyUsenetCredentialResolver))
 }
 
 static ENGINE_STARTED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -173,6 +203,7 @@ pub fn startup_snapshot() -> Option<std::collections::HashMap<String, serde_json
     STARTUP_SNAPSHOT.lock().ok().and_then(|g| g.clone())
 }
 
+#[cfg(feature = "upload-sinks")]
 struct EngineInstance {
     manager: Arc<TaskManager>,
     rpc_server: RpcServer,
@@ -188,10 +219,15 @@ pub(crate) fn spawn_maintenance_loops(
 ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
     let mgr_for_progress = manager.clone();
     let progress_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
+            let notified = mgr_for_progress.task_mutation_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !mgr_for_progress.has_progress_work().await {
+                notified.await;
+                continue;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
             let mgr = mgr_for_progress.clone();
             if let Err(e) = tokio::spawn(async move { mgr.update_progress().await }).await {
                 tracing::error!("Progress update panicked: {}", e);
@@ -203,23 +239,48 @@ pub(crate) fn spawn_maintenance_loops(
     let mgr_for_save = manager.clone();
     let mut events = mgr_for_save.subscribe_events();
     let auto_save_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut events_open = true;
         loop {
-            tokio::select! {
-                _ = interval.tick() => {}
-                _ = mgr_for_save.wait_for_save_request() => {
-                    tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
-                }
-                received = events.recv(), if events_open => {
-                    if let Err(tokio::sync::broadcast::error::RecvError::Closed) = received {
-                        events_open = false;
+            let notified = mgr_for_save.task_mutation_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let idle =
+                !mgr_for_save.has_unsaved_session() && !mgr_for_save.has_progress_work().await;
+            if idle {
+                tokio::select! {
+                    _ = mgr_for_save.wait_for_save_request() => {
+                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                    }
+                    _ = notified => {
                         continue;
                     }
-                    tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
-                    while events.try_recv().is_ok() {}
+                    received = events.recv(), if events_open => {
+                        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = received {
+                            events_open = false;
+                            continue;
+                        }
+                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                        while events.try_recv().is_ok() {}
+                    }
                 }
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = mgr_for_save.wait_for_save_request() => {
+                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                    }
+                    received = events.recv(), if events_open => {
+                        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = received {
+                            events_open = false;
+                            continue;
+                        }
+                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                        while events.try_recv().is_ok() {}
+                    }
+                }
+            }
+            if !mgr_for_save.has_unsaved_session() {
+                continue;
             }
             let mgr = mgr_for_save.clone();
             match tokio::spawn(async move { mgr.save_session().await }).await {
@@ -233,6 +294,7 @@ pub(crate) fn spawn_maintenance_loops(
     (progress_task, auto_save_task)
 }
 
+#[cfg(feature = "upload-sinks")]
 pub(crate) fn spawn_task_list_notifier(
     manager: &Arc<TaskManager>,
     sink: Arc<dyn EventSink>,
@@ -248,6 +310,7 @@ pub(crate) fn spawn_task_list_notifier(
     })
 }
 
+#[cfg(any(feature = "upload-sinks", test))]
 fn upload_trigger(event: &events::EngineEvent) -> Option<bool> {
     match event {
         events::EngineEvent::BtDownloadComplete { seeding: true, .. } => Some(true),
@@ -256,6 +319,7 @@ fn upload_trigger(event: &events::EngineEvent) -> Option<bool> {
     }
 }
 
+#[cfg(feature = "upload-sinks")]
 pub async fn start_engine(
     config: &ConfigManager,
     event_sink: Arc<dyn EventSink>,
@@ -448,6 +512,7 @@ pub async fn start_engine(
     Ok(())
 }
 
+#[cfg(feature = "upload-sinks")]
 pub async fn stop_engine() -> Result<(), Box<dyn std::error::Error>> {
     let mut guard = ENGINE_INSTANCE.lock().await;
     if let Some(mut instance) = guard.take() {
@@ -473,6 +538,7 @@ pub async fn stop_engine() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(feature = "upload-sinks")]
 pub async fn restart_engine(
     config: &ConfigManager,
     event_sink: Arc<dyn EventSink>,
@@ -484,6 +550,7 @@ pub async fn restart_engine(
     Ok(())
 }
 
+#[cfg(feature = "upload-sinks")]
 pub async fn reload_p2p_profile(config: &ConfigManager) -> Result<(), Box<dyn std::error::Error>> {
     let Some(manager) = get_manager().await else {
         tracing::info!("Skipping P2P profile reload because the engine manager is unavailable");
@@ -496,6 +563,7 @@ pub async fn reload_p2p_profile(config: &ConfigManager) -> Result<(), Box<dyn st
         .map_err(|error| error.into())
 }
 
+#[cfg(feature = "upload-sinks")]
 pub async fn get_manager() -> Option<Arc<TaskManager>> {
     let guard = ENGINE_INSTANCE.lock().await;
     guard.as_ref().map(|i| i.manager.clone())

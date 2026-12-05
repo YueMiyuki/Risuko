@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use napi::bindgen_prelude::*;
@@ -10,9 +11,13 @@ use risuko_engine::engine::manager::TaskManager;
 use risuko_engine::standalone::{standalone_config_dir, StandaloneConfig, StandaloneEngine};
 
 struct NapiEngine {
+    generation: u64,
     engine: StandaloneEngine,
     event_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    shutdown_task: tokio::task::JoinHandle<()>,
 }
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 static ENGINE: std::sync::LazyLock<Mutex<Option<NapiEngine>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
@@ -50,30 +55,46 @@ pub async fn start_engine(config: Option<EngineConfig>) -> Result<()> {
     .await
     .map_err(Error::from_reason)?;
 
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     let shutdown_signal = engine.shutdown_signal();
-    *guard = Some(NapiEngine {
-        engine,
-        event_task: Arc::new(Mutex::new(None)),
-    });
-    drop(guard);
-
-    tokio::spawn(async move {
+    let shutdown_task = tokio::spawn(async move {
         shutdown_signal.notified().await;
         tracing::info!("Shutdown requested via RPC (napi)");
-        if let Err(e) = stop_engine().await {
-            tracing::error!("Failed to stop engine via RPC shutdown: {}", e);
+        let matching = {
+            let mut guard = ENGINE.lock().await;
+            if guard.as_ref().is_some_and(|e| e.generation == generation) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(engine) = matching {
+            if let Some(handle) = engine.event_task.lock().await.take() {
+                handle.abort();
+            }
+            engine.engine.stop().await;
         }
     });
+    *guard = Some(NapiEngine {
+        generation,
+        engine,
+        event_task: Arc::new(Mutex::new(None)),
+        shutdown_task,
+    });
+    drop(guard);
 
     Ok(())
 }
 
 #[napi]
 pub async fn stop_engine() -> Result<()> {
-    let mut guard = ENGINE.lock().await;
-    let engine = guard
-        .take()
-        .ok_or_else(|| Error::from_reason("Engine not running"))?;
+    let engine = {
+        let mut guard = ENGINE.lock().await;
+        guard
+            .take()
+            .ok_or_else(|| Error::from_reason("Engine not running"))?
+    };
+    engine.shutdown_task.abort();
     if let Some(handle) = engine.event_task.lock().await.take() {
         handle.abort();
     }

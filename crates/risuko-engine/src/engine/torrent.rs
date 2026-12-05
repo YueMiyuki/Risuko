@@ -88,6 +88,7 @@ impl BtTuning {
             download_limiter: self.download_limiter.clone(),
             upload_limiter: self.upload_limiter.clone(),
             disable_local_service_discovery: !self.enable_lsd.unwrap_or(true),
+            lazy_discovery: true,
             encryption: encryption_policy_from_str(self.encryption_policy.as_deref()),
             p2p_proxy: self.p2p_proxy.clone(),
             dht: self.dht_options(),
@@ -539,6 +540,19 @@ impl TorrentEngine {
             .and_then(super::options::json_bool)
             .unwrap_or(true);
 
+        let allow_existing_files = !options
+            .get("risuko-rpc-untrusted")
+            .and_then(super::options::json_bool)
+            .unwrap_or(false)
+            || options
+                .get("risuko-seed-in-place")
+                .and_then(super::options::json_bool)
+                .unwrap_or(false)
+            || options
+                .get("risuko-resumed")
+                .and_then(super::options::json_bool)
+                .unwrap_or(false);
+
         let add_opts = bt::AddTorrentOptions {
             output_folder: Some(dir.to_string()),
             trackers: if trackers.is_empty() {
@@ -555,6 +569,7 @@ impl TorrentEngine {
             download_limit: task_limit(options, "max-download-limit"),
             upload_limit: task_limit(options, "max-upload-limit"),
             verified_files,
+            allow_existing_files,
         };
 
         tracing::info!("Adding torrent bytes ({} bytes) to dir={}", data.len(), dir);
@@ -742,6 +757,7 @@ impl TorrentEngine {
             .map(|m| *m.info_hash().as_bytes());
         let trackers = Self::parse_trackers(options);
         let session = self.get_session()?;
+        session.ensure_discovery().await;
         let enc = session.encryption_policy();
         let listen_port = session.listen_port();
         let conn_budget = session.conn_budget();

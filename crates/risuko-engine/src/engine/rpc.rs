@@ -1,14 +1,19 @@
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequest, State};
-use axum::http::{header, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::Router;
 use base64::Engine as _;
+use bytes::Bytes;
+#[cfg(feature = "ws-rpc")]
+use futures_util::{SinkExt, StreamExt};
+use http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
-use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+#[cfg(feature = "ws-rpc")]
+use tokio_tungstenite::{tungstenite, WebSocketStream};
 
 use super::events::EventBroadcaster;
 use super::manager::{uri_kind, TaskManager, UriKind};
@@ -21,15 +26,58 @@ const ARIA2NEXT_VERSION: &str = "1.37.0";
 
 const RPC_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const RPC_BLOCKED_OPTION_STEM: &str = "risukocompletionscript";
-const RPC_BLOCKED_OPTION_NAMES: [&str; 1] = ["usenetprofiles"];
+const RPC_BLOCKED_OPTION_NAMES: [&str; 5] = [
+    "usenetprofiles",
+    "uploadsinkid",
+    "risukoseedinplace",
+    "risukorpcuntrusted",
+    "risukoresumed",
+];
 const RPC_SECRET_MASK: &str = "********";
-const RPC_SECRET_OPTIONS: [&str; 6] = [
+const RPC_SECRET_OPTIONS: [&str; 7] = [
     "ftp-passwd",
     "sftp-passwd",
     "sftp-private-key",
     "sftp-private-key-passphrase",
     "pbh-rpc-secret",
     "rpc-secret",
+    "cookie",
+];
+const NO_SECRET_BLOCKED_GLOBAL_OPTIONS: [&str; 15] = [
+    "doh-enable",
+    "doh-url",
+    "doh-bootstrap",
+    "doh-fallback",
+    "proxy",
+    "all-proxy",
+    "http-proxy",
+    "https-proxy",
+    "ftp-proxy",
+    "p2p-proxy",
+    "p2p-udp-proxy",
+    "no-proxy",
+    "p2p-no-proxy",
+    "p2p-udp-no-proxy",
+    "ed2k-server",
+];
+const PBH_TASK_STATUS_FIELDS: &[&str] = &[
+    "gid",
+    "status",
+    "totalLength",
+    "completedLength",
+    "uploadLength",
+    "downloadSpeed",
+    "uploadSpeed",
+    "connections",
+    "numSeeders",
+    "seeder",
+    "infoHash",
+    "pieceLength",
+    "numPieces",
+    "bitfield",
+    "errorCode",
+    "errorMessage",
+    "bittorrent",
 ];
 
 const PARSE_ERROR: i64 = -32700;
@@ -76,6 +124,7 @@ pub struct RpcServer {
     secret: String,
     session_id: String,
     manager: Arc<TaskManager>,
+    #[cfg(feature = "ws-rpc")]
     events: EventBroadcaster,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     rpc_shutdown_tx: tokio::sync::mpsc::Sender<()>,
@@ -85,6 +134,7 @@ pub struct RpcServer {
 #[derive(Clone)]
 struct RpcState {
     manager: Arc<TaskManager>,
+    #[cfg(feature = "ws-rpc")]
     events: EventBroadcaster,
     secret: String,
     session_id: String,
@@ -118,7 +168,7 @@ impl RpcServer {
         port: u16,
         secret: String,
         manager: Arc<TaskManager>,
-        events: EventBroadcaster,
+        #[cfg_attr(not(feature = "ws-rpc"), allow(unused_variables))] events: EventBroadcaster,
         rpc_shutdown_tx: tokio::sync::mpsc::Sender<()>,
         compat: RpcCompatMode,
     ) -> Self {
@@ -130,6 +180,7 @@ impl RpcServer {
             secret,
             session_id,
             manager,
+            #[cfg(feature = "ws-rpc")]
             events,
             shutdown_tx: None,
             rpc_shutdown_tx,
@@ -140,6 +191,7 @@ impl RpcServer {
     pub async fn start(&mut self) -> Result<(), String> {
         let state = RpcState {
             manager: self.manager.clone(),
+            #[cfg(feature = "ws-rpc")]
             events: self.events.clone(),
             secret: self.secret.clone(),
             session_id: self.session_id.clone(),
@@ -147,35 +199,6 @@ impl RpcServer {
             rpc_shutdown_tx: self.rpc_shutdown_tx.clone(),
             compat: self.compat,
         };
-
-        let allow_origin = if self.secret.is_empty() {
-            AllowOrigin::predicate(|origin, _| {
-                origin.to_str().is_ok_and(origin_allowed_without_secret)
-            })
-        } else {
-            AllowOrigin::any()
-        };
-        let cors = CorsLayer::new()
-            .allow_origin(allow_origin)
-            .allow_methods(Any)
-            .allow_headers(Any)
-            .max_age(std::time::Duration::from_secs(1728000));
-
-        let mut app = Router::new().route(
-            "/jsonrpc",
-            post(handle_http_post).get(handle_http_get_or_ws),
-        );
-        if matches!(self.compat, RpcCompatMode::Aria2Next) {
-            app = app.route("/", post(handle_http_post));
-        }
-        let app = app
-            .layer(axum::extract::DefaultBodyLimit::max(RPC_MAX_BODY_BYTES))
-            .layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                dns_rebind_guard,
-            ))
-            .layer(cors)
-            .with_state(state);
 
         let listener = tokio::net::TcpListener::bind((self.host.as_str(), self.port))
             .await
@@ -189,18 +212,36 @@ impl RpcServer {
             .local_addr()
             .map_err(|e| format!("Failed to inspect bound RPC address: {e}"))?;
 
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
         self.shutdown_tx = Some(tx);
 
         tracing::info!("RPC server listening on {}", addr);
 
         tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = rx.await;
-                })
-                .await
-                .ok();
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            continue;
+                        };
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req| {
+                                let state = state.clone();
+                                async move { Ok::<_, Infallible>(handle_http_request(state, req).await) }
+                            });
+                            let conn = http1::Builder::new().serve_connection(io, svc);
+                            #[cfg(feature = "ws-rpc")]
+                            let res = conn.with_upgrades().await;
+                            #[cfg(not(feature = "ws-rpc"))]
+                            let res = conn.await;
+                            let _ = res;
+                        });
+                    }
+                }
+            }
         });
 
         Ok(())
@@ -213,33 +254,106 @@ impl RpcServer {
     }
 }
 
-async fn dns_rebind_guard(
-    State(state): State<RpcState>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    if let Some(raw) = req
+type HttpResponse = Response<Full<Bytes>>;
+
+fn text_response(status: StatusCode, body: impl Into<Bytes>) -> HttpResponse {
+    let mut resp = Response::new(Full::new(body.into()));
+    *resp.status_mut() = status;
+    resp
+}
+
+fn apply_cors_headers(resp: &mut HttpResponse, state: &RpcState, origin: Option<&HeaderValue>) {
+    let allow_origin = if state.secret.is_empty() {
+        origin
+            .filter(|v| v.to_str().is_ok_and(origin_allowed_without_secret))
+            .cloned()
+    } else {
+        Some(HeaderValue::from_static("*"))
+    };
+    let headers = resp.headers_mut();
+    if let Some(val) = allow_origin {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+    }
+    if state.secret.is_empty() {
+        headers.insert(header::VARY, HeaderValue::from_static("origin"));
+    }
+}
+
+async fn handle_http_request(state: RpcState, req: Request<Incoming>) -> HttpResponse {
+    let origin = req.headers().get(header::ORIGIN).cloned();
+
+    if req.method() == Method::OPTIONS {
+        let mut resp = text_response(StatusCode::OK, Bytes::new());
+        let req_headers = req
+            .headers()
+            .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("*"));
+        let headers = resp.headers_mut();
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, req_headers);
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("1728000"),
+        );
+        apply_cors_headers(&mut resp, &state, origin.as_ref());
+        return resp;
+    }
+
+    let mut resp = if let Some(raw) = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
     {
         if !host_header_allowed(raw, &state.bind_host) {
             tracing::warn!("Rejected RPC request with disallowed Host header: {raw:?}");
-            return (StatusCode::FORBIDDEN, "Forbidden: invalid Host header").into_response();
+            text_response(StatusCode::FORBIDDEN, "Forbidden: invalid Host header")
+        } else if state.secret.is_empty() && browser_request_blocked(req.headers()) {
+            tracing::warn!(
+                "Rejected cross-origin browser request to the RPC server without a secret"
+            );
+            text_response(
+                StatusCode::FORBIDDEN,
+                "Forbidden: cross-origin requests need an rpc-secret",
+            )
+        } else {
+            route_http_request(state.clone(), req).await
         }
-    }
-    if state.secret.is_empty() && browser_request_blocked(req.headers()) {
+    } else if state.secret.is_empty() && browser_request_blocked(req.headers()) {
         tracing::warn!("Rejected cross-origin browser request to the RPC server without a secret");
-        return (
+        text_response(
             StatusCode::FORBIDDEN,
             "Forbidden: cross-origin requests need an rpc-secret",
         )
-            .into_response();
-    }
-    next.run(req).await
+    } else {
+        route_http_request(state.clone(), req).await
+    };
+
+    apply_cors_headers(&mut resp, &state, origin.as_ref());
+    resp
 }
 
-fn browser_request_blocked(headers: &axum::http::HeaderMap) -> bool {
+async fn route_http_request(state: RpcState, req: Request<Incoming>) -> HttpResponse {
+    let path = req.uri().path();
+    let method = req.method().clone();
+    match (path, method) {
+        ("/jsonrpc", Method::POST) => handle_http_post(state, req).await,
+        ("/jsonrpc", Method::GET) => handle_http_get_or_ws(state, req).await,
+        ("/", Method::POST) if matches!(state.compat, RpcCompatMode::Aria2Next) => {
+            handle_http_post(state, req).await
+        }
+        ("/jsonrpc", _) => text_response(StatusCode::METHOD_NOT_ALLOWED, ""),
+        ("/", _) if matches!(state.compat, RpcCompatMode::Aria2Next) => {
+            text_response(StatusCode::METHOD_NOT_ALLOWED, "")
+        }
+        _ => text_response(StatusCode::NOT_FOUND, ""),
+    }
+}
+
+fn browser_request_blocked(headers: &HeaderMap) -> bool {
     if let Some(origin) = headers.get(header::ORIGIN) {
         return !origin.to_str().is_ok_and(origin_allowed_without_secret);
     }
@@ -258,12 +372,11 @@ fn origin_allowed_without_secret(origin: &str) -> bool {
         return false;
     };
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return !scheme.eq_ignore_ascii_case("file");
+        return scheme.eq_ignore_ascii_case("risuko");
     }
     let authority = rest.split('/').next().unwrap_or("");
     let host = host_hostname(authority);
     host.eq_ignore_ascii_case("localhost")
-        || host.eq_ignore_ascii_case("tauri.localhost")
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
@@ -348,8 +461,20 @@ async fn handle_rpc_value(state: &RpcState, parsed: Value) -> Option<Value> {
     }
 }
 
-async fn handle_http_post(State(state): State<RpcState>, body: String) -> Response {
-    let parsed = match serde_json::from_str::<Value>(&body) {
+async fn handle_http_post(state: RpcState, req: Request<Incoming>) -> HttpResponse {
+    let body_bytes = match Limited::new(req.into_body(), RPC_MAX_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Request body exceeds maximum allowed size",
+            );
+        }
+    };
+    let parsed = match serde_json::from_slice::<Value>(&body_bytes) {
         Ok(v) => v,
         Err(_) => {
             let err = rpc_error(Value::Null, PARSE_ERROR, "Parse error");
@@ -359,14 +484,11 @@ async fn handle_http_post(State(state): State<RpcState>, body: String) -> Respon
 
     match handle_rpc_value(&state, parsed).await {
         Some(resp) => json_rpc_response(resp),
-        None => (StatusCode::NO_CONTENT, "").into_response(),
+        None => text_response(StatusCode::NO_CONTENT, ""),
     }
 }
 
-async fn handle_http_get_or_ws(
-    State(state): State<RpcState>,
-    req: axum::extract::Request,
-) -> Response {
+async fn handle_http_get_or_ws(state: RpcState, req: Request<Incoming>) -> HttpResponse {
     let is_upgrade = req
         .headers()
         .get(header::UPGRADE)
@@ -375,13 +497,51 @@ async fn handle_http_get_or_ws(
         .unwrap_or(false);
 
     if is_upgrade {
-        let ws = match WebSocketUpgrade::from_request(req, &state).await {
-            Ok(ws) => ws,
-            Err(e) => return e.into_response(),
-        };
-        return ws
-            .on_upgrade(move |socket| handle_ws_connection(state, socket))
-            .into_response();
+        #[cfg(feature = "ws-rpc")]
+        {
+            use sha1::{Digest, Sha1};
+            let Some(ws_key) = req
+                .headers()
+                .get(header::SEC_WEBSOCKET_KEY)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            else {
+                return text_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key");
+            };
+            let mut sha = Sha1::new();
+            sha.update(ws_key.as_bytes());
+            sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = base64::engine::general_purpose::STANDARD.encode(sha.finalize());
+            let Ok(accept_val) = HeaderValue::from_str(&accept) else {
+                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "");
+            };
+            let upgrade_fut = hyper::upgrade::on(req);
+            tokio::spawn(async move {
+                if let Ok(upgraded) = upgrade_fut.await {
+                    let ws = WebSocketStream::from_raw_socket(
+                        TokioIo::new(upgraded),
+                        tungstenite::protocol::Role::Server,
+                        None,
+                    )
+                    .await;
+                    handle_ws_connection(state, ws).await;
+                }
+            });
+            let mut resp = text_response(StatusCode::SWITCHING_PROTOCOLS, Bytes::new());
+            let headers = resp.headers_mut();
+            headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+            headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept_val);
+            return resp;
+        }
+        #[cfg(not(feature = "ws-rpc"))]
+        {
+            return text_response(
+                StatusCode::NOT_IMPLEMENTED,
+                "WebSocket RPC is not enabled in this build",
+            );
+        }
     }
 
     let query_str = req.uri().query().unwrap_or("");
@@ -392,7 +552,7 @@ async fn handle_http_get_or_ws(
     handle_get_query(state, params).await
 }
 
-async fn handle_get_query(state: RpcState, params: HashMap<String, String>) -> Response {
+async fn handle_get_query(state: RpcState, params: HashMap<String, String>) -> HttpResponse {
     let method = params.get("method").map(|s| s.as_str()).unwrap_or("");
     let id = params
         .get("id")
@@ -474,17 +634,17 @@ fn decode_get_params(encoded: &str) -> Value {
     }
 }
 
-fn json_rpc_response(body: Value) -> Response {
+fn json_rpc_response(body: Value) -> HttpResponse {
     let json_str = serde_json::to_string(&body).unwrap_or_default();
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json-rpc")],
-        json_str,
-    )
-        .into_response()
+    let mut resp = text_response(StatusCode::OK, json_str);
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json-rpc"),
+    );
+    resp
 }
 
-fn maybe_jsonp(body: Value, callback: Option<String>) -> Response {
+fn maybe_jsonp(body: Value, callback: Option<String>) -> HttpResponse {
     let safe_cb: String = callback
         .unwrap_or_default()
         .chars()
@@ -494,14 +654,15 @@ fn maybe_jsonp(body: Value, callback: Option<String>) -> Response {
         return json_rpc_response(body);
     }
     let json_str = serde_json::to_string(&body).unwrap_or_default();
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/javascript")],
-        format!("{safe_cb}({json_str});"),
-    )
-        .into_response()
+    let mut resp = text_response(StatusCode::OK, format!("{safe_cb}({json_str});"));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript"),
+    );
+    resp
 }
 
+#[cfg(feature = "ws-rpc")]
 fn uses_aria2_namespace(request: &Value) -> bool {
     match request {
         Value::Array(batch) => batch.iter().any(uses_aria2_namespace),
@@ -512,23 +673,70 @@ fn uses_aria2_namespace(request: &Value) -> bool {
     }
 }
 
-async fn ws_send_json(socket: &mut WebSocket, value: &Value) -> bool {
+#[cfg(feature = "ws-rpc")]
+type WsStream = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+
+#[cfg(feature = "ws-rpc")]
+async fn ws_send_json(socket: &mut WsStream, value: &Value) -> bool {
     let text = serde_json::to_string(value).unwrap_or_default();
-    socket.send(Message::Text(text.into())).await.is_ok()
+    socket
+        .send(tungstenite::Message::Text(text.into()))
+        .await
+        .is_ok()
 }
 
-async fn handle_ws_connection(state: RpcState, mut socket: WebSocket) {
+#[cfg(feature = "ws-rpc")]
+fn request_passes_auth(secret: &str, value: &Value) -> bool {
+    if secret.is_empty() {
+        return true;
+    }
+    match value {
+        Value::Array(batch) => batch.iter().any(|item| request_passes_auth(secret, item)),
+        Value::Object(obj) => {
+            let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
+            let params = obj
+                .get("params")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if method == "system.multicall" {
+                multicall_methods_slice(params).iter().any(|call| {
+                    call.get("params")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.strip_prefix("token:"))
+                        .is_some_and(|tok| secret_eq(tok, secret))
+                })
+            } else {
+                params
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.strip_prefix("token:"))
+                    .is_some_and(|tok| secret_eq(tok, secret))
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "ws-rpc")]
+async fn handle_ws_connection(state: RpcState, mut socket: WsStream) {
     let mut event_rx = state.events.subscribe();
     let mut aria2_namespace = matches!(state.compat, RpcCompatMode::Aria2Next);
+    let mut ws_authenticated = state.secret.is_empty();
 
     loop {
         tokio::select! {
-            msg = socket.recv() => {
+            msg = socket.next() => {
                 match msg {
-                    Some(Ok(Message::Text(text))) => {
+                    Some(Ok(tungstenite::Message::Text(text))) => {
                         let response = match serde_json::from_str::<Value>(&text) {
                             Ok(parsed) => {
                                 aria2_namespace = aria2_namespace || uses_aria2_namespace(&parsed);
+                                if !ws_authenticated && request_passes_auth(&state.secret, &parsed) {
+                                    ws_authenticated = true;
+                                }
                                 handle_rpc_value(&state, parsed).await
                             }
                             Err(_) => Some(rpc_error(Value::Null, PARSE_ERROR, "Parse error")),
@@ -539,18 +747,24 @@ async fn handle_ws_connection(state: RpcState, mut socket: WebSocket) {
                             }
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(tungstenite::Message::Ping(payload))) => {
+                        if socket.send(tungstenite::Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(tungstenite::Message::Close(_))) | None => break,
                     _ => {}
                 }
             }
             event = event_rx.recv() => {
                 match event {
-                    Ok(event) => {
+                    Ok(event) if ws_authenticated => {
                         let notification = event.to_notification(aria2_namespace);
                         if !ws_send_json(&mut socket, &notification).await {
                             break;
                         }
                     }
+                    Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!("WebSocket client lagged, dropped {n} event(s)");
                     }
@@ -741,6 +955,83 @@ fn strip_blocked_options(options: &mut Map<String, Value>) {
     options.retain(|key, _| !is_blocked_option(key));
 }
 
+fn redact_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            return parsed.to_string();
+        }
+        return raw.to_string();
+    }
+    let scheme_end = trimmed.find("://").map(|i| i + 3).unwrap_or(0);
+    let rest = &trimmed[scheme_end..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    match authority.rfind('@') {
+        Some(at) => format!("{}{}", &trimmed[..scheme_end], &rest[at + 1..]),
+        None => raw.to_string(),
+    }
+}
+
+fn redact_header_line(line: &str) -> String {
+    let Some((name, _)) = line.split_once(':') else {
+        return line.to_string();
+    };
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie"
+    ) {
+        format!("{}: {}", name.trim(), RPC_SECRET_MASK)
+    } else {
+        line.to_string()
+    }
+}
+
+fn redact_header_value(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            let redacted = s
+                .lines()
+                .map(redact_header_line)
+                .collect::<Vec<_>>()
+                .join("\n");
+            *s = redacted;
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Value::String(s) = item {
+                    *s = redact_header_line(s);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_proxy_value(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                *s = redact_url_credentials(s);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k.eq_ignore_ascii_case("server")
+                    || k.to_ascii_lowercase().contains("proxy")
+                    || v.is_object()
+                {
+                    redact_proxy_value(v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn mask_secret_options(mut options: Value) -> Value {
     if let Value::Object(map) = &mut options {
         for key in RPC_SECRET_OPTIONS {
@@ -758,8 +1049,143 @@ fn mask_secret_options(mut options: Value) -> Value {
                 *value = Value::String(RPC_SECRET_MASK.into());
             }
         }
+        if let Some(header) = map.get_mut("header") {
+            redact_header_value(header);
+        }
+        for (key, value) in map.iter_mut() {
+            let lower = key.to_ascii_lowercase();
+            if lower == "proxy" || lower.ends_with("-proxy") {
+                redact_proxy_value(value);
+            }
+        }
     }
     options
+}
+
+fn redact_uri_entry(entry: &mut Value) {
+    if let Some(cleaned) = entry
+        .get("uri")
+        .and_then(Value::as_str)
+        .map(redact_url_credentials)
+    {
+        if let Some(slot) = entry.get_mut("uri") {
+            *slot = Value::String(cleaned);
+        }
+    }
+}
+
+fn redact_task_value(mut value: Value) -> Value {
+    match &mut value {
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                let taken = std::mem::replace(item, Value::Null);
+                *item = redact_task_value(taken);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(Value::Array(files)) = map.get_mut("files") {
+                for file in files.iter_mut() {
+                    if let Some(Value::Array(uris)) = file.get_mut("uris") {
+                        for u in uris.iter_mut() {
+                            redact_uri_entry(u);
+                        }
+                    }
+                }
+            }
+            if map.contains_key("uri") {
+                redact_uri_entry(&mut value);
+            }
+        }
+        _ => {}
+    }
+    value
+}
+
+fn filter_pbh_tasks(value: Value) -> Value {
+    let Value::Array(items) = value else {
+        return value;
+    };
+    Value::Array(
+        items
+            .into_iter()
+            .map(|item| match item {
+                Value::Object(mut map) => {
+                    map.retain(|k, _| PBH_TASK_STATUS_FIELDS.contains(&k.as_str()));
+                    if let Some(Value::Object(bt)) = map.get_mut("bittorrent") {
+                        bt.retain(|k, _| k == "info");
+                        if let Some(Value::Object(info)) = bt.get_mut("info") {
+                            info.retain(|k, _| k == "name");
+                        }
+                    }
+                    Value::Object(map)
+                }
+                other => other,
+            })
+            .collect(),
+    )
+}
+
+fn validate_rpc_network_options(
+    opts: &Map<String, Value>,
+    secret_empty: bool,
+    allow_any_dir: bool,
+) -> Result<(), RpcError> {
+    if secret_empty {
+        if let Some(key) = opts
+            .keys()
+            .find(|key| NO_SECRET_BLOCKED_GLOBAL_OPTIONS.contains(&key.as_str()))
+        {
+            return Err(invalid_params(format!(
+                "Changing {key} over RPC requires rpc-secret to be configured"
+            )));
+        }
+    }
+    if allow_any_dir {
+        return Ok(());
+    }
+    if let Some(val) = opts.get("doh-url") {
+        let raw = val
+            .as_str()
+            .ok_or_else(|| invalid_params("doh-url must be a string".into()))?
+            .trim();
+        if !raw.is_empty() {
+            let parsed = url::Url::parse(raw)
+                .map_err(|e| invalid_params(format!("Invalid doh-url: {e}")))?;
+            if parsed.scheme() != "https" || !risuko_bt::webseed::is_allowed_webseed_url(&parsed) {
+                return Err(invalid_params(
+                    "doh-url must be a public https:// endpoint".into(),
+                ));
+            }
+        }
+    }
+    if let Some(val) = opts.get("ed2k-server") {
+        let raw = val
+            .as_str()
+            .ok_or_else(|| invalid_params("ed2k-server must be a string".into()))?
+            .trim();
+        for entry in raw
+            .split([',', '\r', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let probe = format!("http://{entry}");
+            let parsed = url::Url::parse(&probe)
+                .map_err(|_| invalid_params(format!("Invalid ed2k-server entry: {entry}")))?;
+            if !risuko_bt::webseed::is_allowed_webseed_url(&parsed) {
+                return Err(invalid_params(format!(
+                    "ed2k-server entry must be a public host: {entry}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn stamp_rpc_untrusted(state: &RpcState, options: &mut Map<String, Value>) {
+    let current = current_options(state).await;
+    if !rpc_paths::allows_any_dir(&current) {
+        options.insert("risuko-rpc-untrusted".into(), Value::Bool(true));
+    }
 }
 
 fn drop_masked_secrets(options: &mut Map<String, Value>) {
@@ -901,8 +1327,9 @@ fn dispatch_method<'a>(
                     return Err("URI required".to_string().into());
                 }
 
-                let options = task_options(&params, 1);
+                let mut options = task_options(&params, 1);
                 check_save_options(state, &options).await?;
+                stamp_rpc_untrusted(state, &mut options).await;
 
                 let manager = &state.manager;
                 let gid = if uris.len() == 1 {
@@ -913,7 +1340,14 @@ fn dispatch_method<'a>(
                         UriKind::M3u8 => manager.add_m3u8_task(&uris[0], options).await?,
                         UriKind::Ed2k => manager.add_ed2k_task(&uris[0], options).await?,
                         UriKind::Ftp => manager.add_ftp_task(&uris[0], options).await?,
-                        UriKind::Media => manager.add_media_task(&uris[0], options).await?,
+                        UriKind::Media => {
+                            if !super::media::is_http_media_url(&uris[0]) {
+                                return Err(invalid_params(
+                                    "Media URL must use http or https".to_string(),
+                                ));
+                            }
+                            manager.add_media_task(&uris[0], options).await?
+                        }
                         UriKind::LegacyP2p(_) => {
                             return Err("This kind of link cannot be added over RPC"
                                 .to_string()
@@ -942,13 +1376,20 @@ fn dispatch_method<'a>(
                     return Err(RpcError::from("Media URL required".to_string()));
                 }
 
-                let options = task_options(&params, 1);
+                let mut options = task_options(&params, 1);
                 check_save_options(state, &options).await?;
+
+                if !super::media::is_http_media_url(uri) {
+                    return Err(invalid_params(
+                        "Media URL must use http or https".to_string(),
+                    ));
+                }
 
                 if !super::media::is_media_uri(uri) && !super::media::is_force_ytdlp(&options) {
                     return Err(RpcError::from("Not a supported media URL".to_string()));
                 }
 
+                stamp_rpc_untrusted(state, &mut options).await;
                 let gid = state.manager.add_media_task(uri, options).await?;
                 Ok(Value::String(gid))
             }
@@ -961,8 +1402,9 @@ fn dispatch_method<'a>(
 
                 let torrent_data = decode_base64(torrent_b64)?;
 
-                let options = task_options(&params, 2);
+                let mut options = task_options(&params, 2);
                 check_save_options(state, &options).await?;
+                stamp_rpc_untrusted(state, &mut options).await;
 
                 let gid = state
                     .manager
@@ -979,8 +1421,9 @@ fn dispatch_method<'a>(
 
                 let metalink_data = decode_base64(metalink_b64)?;
 
-                let options = task_options(&params, 1);
+                let mut options = task_options(&params, 1);
                 check_save_options(state, &options).await?;
+                stamp_rpc_untrusted(state, &mut options).await;
 
                 let gid = state
                     .manager
@@ -995,8 +1438,9 @@ fn dispatch_method<'a>(
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| RpcError::from("NZB data required".to_string()))?;
                 let nzb_data = decode_base64(nzb_b64)?;
-                let options = task_options(&params, 1);
+                let mut options = task_options(&params, 1);
                 check_save_options(state, &options).await?;
+                stamp_rpc_untrusted(state, &mut options).await;
                 let gid = state.manager.add_nzb_task(nzb_data, options).await?;
                 Ok(Value::String(gid))
             }
@@ -1007,8 +1451,9 @@ fn dispatch_method<'a>(
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| RpcError::from("ed2k URI required".to_string()))?;
 
-                let options = task_options(&params, 1);
+                let mut options = task_options(&params, 1);
                 check_save_options(state, &options).await?;
+                stamp_rpc_untrusted(state, &mut options).await;
 
                 let gid = state.manager.add_ed2k_task(uri, options).await?;
                 Ok(Value::String(gid))
@@ -1049,12 +1494,17 @@ fn dispatch_method<'a>(
                     .manager
                     .tell_status(&gid, &keys)
                     .await
+                    .map(redact_task_value)
                     .map_err(RpcError::from)
             }
 
             "risuko.tellActive" => {
                 let keys = get_keys(&params, 0);
-                Ok(state.manager.tell_active(&keys).await)
+                let out = redact_task_value(state.manager.tell_active(&keys).await);
+                Ok(match state.compat {
+                    RpcCompatMode::Aria2Next => filter_pbh_tasks(out),
+                    RpcCompatMode::Standard => out,
+                })
             }
 
             "risuko.tellWaiting" => {
@@ -1065,7 +1515,11 @@ fn dispatch_method<'a>(
                     .unwrap_or(5000)
                     .min(usize::MAX as u64) as usize;
                 let keys = get_keys(&params, 2);
-                Ok(state.manager.tell_waiting(offset, num, &keys).await)
+                let out = redact_task_value(state.manager.tell_waiting(offset, num, &keys).await);
+                Ok(match state.compat {
+                    RpcCompatMode::Aria2Next => filter_pbh_tasks(out),
+                    RpcCompatMode::Standard => out,
+                })
             }
 
             "risuko.tellStopped" => {
@@ -1076,7 +1530,11 @@ fn dispatch_method<'a>(
                     .unwrap_or(5000)
                     .min(usize::MAX as u64) as usize;
                 let keys = get_keys(&params, 2);
-                Ok(state.manager.tell_stopped(offset, num, &keys).await)
+                let out = redact_task_value(state.manager.tell_stopped(offset, num, &keys).await);
+                Ok(match state.compat {
+                    RpcCompatMode::Aria2Next => filter_pbh_tasks(out),
+                    RpcCompatMode::Standard => out,
+                })
             }
 
             "risuko.getGlobalStat" => Ok(state.manager.get_global_stat().await),
@@ -1119,6 +1577,7 @@ fn dispatch_method<'a>(
                 refuse_saved_login(&opts)?;
                 let allow_any_dir = rpc_paths::allows_any_dir(&current_options(state).await);
                 rpc_paths::check_global_options(&opts, allow_any_dir).map_err(invalid_params)?;
+                validate_rpc_network_options(&opts, state.secret.is_empty(), allow_any_dir)?;
                 state.manager.change_global_option(opts).await;
                 Ok(Value::String("OK".into()))
             }
@@ -1190,7 +1649,12 @@ fn dispatch_method<'a>(
 
             "risuko.getUris" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
-                state.manager.get_uris(&gid).await.map_err(RpcError::from)
+                state
+                    .manager
+                    .get_uris(&gid)
+                    .await
+                    .map(redact_task_value)
+                    .map_err(RpcError::from)
             }
 
             "risuko.getFiles" => {
@@ -2081,10 +2545,7 @@ mod tests {
             "http://127.0.0.1:16800",
             "https://127.0.0.1",
             "http://[::1]:3000",
-            "tauri://localhost",
-            "http://tauri.localhost",
-            "https://tauri.localhost",
-            "chrome-extension://abcdef",
+            "risuko://localhost",
         ] {
             assert!(origin_allowed_without_secret(ok), "{ok} should pass");
         }
@@ -2093,6 +2554,8 @@ mod tests {
             "http://evil.example:16800",
             "http://localhost.evil.example",
             "http://192.168.1.5",
+            "chrome-extension://abcdef",
+            "moz-extension://abcdef",
             "null",
             "file:///tmp/x.html",
             "garbage",
@@ -2103,14 +2566,14 @@ mod tests {
 
     #[test]
     fn browser_request_blocked_checks_origin_then_fetch_site() {
-        use axum::http::{HeaderMap, HeaderValue};
+        use http::{HeaderMap, HeaderValue};
         let mut h = HeaderMap::new();
         assert!(!browser_request_blocked(&h));
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
         assert!(browser_request_blocked(&h));
         h.insert(
             header::ORIGIN,
-            HeaderValue::from_static("tauri://localhost"),
+            HeaderValue::from_static("risuko://localhost"),
         );
         assert!(!browser_request_blocked(&h));
         h.insert(
@@ -2249,7 +2712,7 @@ mod tests {
             port,
             "POST",
             "/jsonrpc",
-            &[("Origin", "tauri://localhost")],
+            &[("Origin", "risuko://localhost")],
             VERSION_POST,
         )
         .await;
@@ -2566,7 +3029,12 @@ mod tests {
         );
         assert_eq!(task_count(&state).await, 0);
 
-        for out in ["../escape.bin", "/tmp/escape.bin", "~/escape.bin"] {
+        for out in [
+            "../escape.bin",
+            "/tmp/escape.bin",
+            "~/escape.bin",
+            "sub/name.bin",
+        ] {
             let response = add_paused(&state, json!({"out": out})).await;
             assert!(refused(&response), "{out}: {response}");
         }
@@ -2618,7 +3086,7 @@ mod tests {
         let (state, config_dir) = make_rpc_state("secret").await;
         let inside = text(&config_dir.path().join("downloads").join("sub"));
 
-        let response = add_paused(&state, json!({"dir": inside, "out": "sub/name.bin"})).await;
+        let response = add_paused(&state, json!({"dir": inside, "out": "name.bin"})).await;
         assert!(response["result"].is_string(), "{response}");
         let response = add_paused(&state, json!({})).await;
         assert!(response["result"].is_string(), "{response}");

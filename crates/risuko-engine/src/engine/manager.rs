@@ -26,12 +26,17 @@ use super::speed_limiter::{parse_speed_limit, SpeedLimiter};
 use super::task::{
     generate_gid, ChunkProgress, DownloadFile, DownloadTask, Ed2kKadTaskStatus, FileUri,
     M3u8StagingMigration, MirrorStat, PeerInfo, TaskFileStamp, TaskKind, TaskPatch, TaskStatus,
-    UpdateTaskOutcome, UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions,
-    UsenetTaskSegment,
+    UpdateTaskOutcome,
+};
+#[cfg(any(feature = "usenet", test))]
+use super::task::{
+    UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,
 };
 use super::torrent::{self, TorrentEngine};
 use super::upload::UploadFileSnapshot;
+#[cfg(feature = "usenet")]
 use super::usenet::UsenetProviderProfile;
+#[cfg(feature = "usenet")]
 use super::usenet_transport::{ProviderConnectionCapacityRegistry, ProviderConnectionLease};
 use std::collections::HashSet;
 
@@ -141,13 +146,22 @@ fn is_reserved(reserved: &[Value], path: &Path) -> bool {
 }
 
 fn legacy_partial_path(uri: &str, dir: &str) -> Option<PathBuf> {
-    if super::adc::is_adc_uri(uri) {
-        super::adc::download::partial_path_for_uri(uri, dir)
-    } else {
-        super::gnutella::download::partial_path_for_uri(uri, dir)
+    #[cfg(feature = "legacy-p2p")]
+    {
+        if super::adc::is_adc_uri(uri) {
+            super::adc::download::partial_path_for_uri(uri, dir)
+        } else {
+            super::gnutella::download::partial_path_for_uri(uri, dir)
+        }
+    }
+    #[cfg(not(feature = "legacy-p2p"))]
+    {
+        let _ = (uri, dir);
+        None
     }
 }
 
+#[cfg(feature = "legacy-p2p")]
 async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) -> Option<PathBuf> {
     let path = legacy_partial_path(uri, dir)?;
     let reserved = reserved_part_paths(tasks, gid, None).await;
@@ -301,14 +315,53 @@ pub fn uri_kind(uri: &str, options: &Map<String, Value>) -> UriKind {
         UriKind::Ftp
     } else if media::is_media_uri(uri) || media::is_force_ytdlp(options) {
         UriKind::Media
-    } else if super::adc::is_adc_uri(uri) {
+    } else if is_adc_scheme(uri) {
         UriKind::LegacyP2p(TaskKind::Adc)
-    } else if super::gnutella::is_gnutella_uri(uri) {
+    } else if is_gnutella_scheme(uri) {
         UriKind::LegacyP2p(TaskKind::Gnutella)
-    } else if super::g2::is_g2_uri(uri) {
+    } else if is_g2_scheme(uri) {
         UriKind::LegacyP2p(TaskKind::G2)
     } else {
         UriKind::Http
+    }
+}
+
+fn is_adc_scheme(uri: &str) -> bool {
+    #[cfg(feature = "legacy-p2p")]
+    {
+        super::adc::is_adc_uri(uri)
+    }
+    #[cfg(not(feature = "legacy-p2p"))]
+    {
+        let lower = uri.trim().to_ascii_lowercase();
+        lower.starts_with("adc://")
+            || lower.starts_with("adcs://")
+            || lower.starts_with("dchub://")
+            || lower.starts_with("nmdc://")
+    }
+}
+
+fn is_gnutella_scheme(uri: &str) -> bool {
+    #[cfg(feature = "legacy-p2p")]
+    {
+        super::gnutella::is_gnutella_uri(uri)
+    }
+    #[cfg(not(feature = "legacy-p2p"))]
+    {
+        let lower = uri.trim().to_ascii_lowercase();
+        lower.starts_with("gnutella:") || lower.starts_with("gnet:")
+    }
+}
+
+fn is_g2_scheme(uri: &str) -> bool {
+    #[cfg(feature = "legacy-p2p")]
+    {
+        super::g2::is_g2_uri(uri)
+    }
+    #[cfg(not(feature = "legacy-p2p"))]
+    {
+        let lower = uri.trim().to_ascii_lowercase();
+        lower.starts_with("g2:") || lower.starts_with("g2://")
     }
 }
 
@@ -994,11 +1047,13 @@ async fn begin_ed2k_seeding(
     true
 }
 
+#[cfg(any(feature = "usenet", test))]
 fn finish_usenet_success(task: &mut DownloadTask, warning: Option<&'static str>) {
     task.usenet_repair_failure = None;
     task.usenet_warning = warning.map(str::to_string);
 }
 
+#[cfg(any(feature = "usenet", test))]
 fn complete_usenet_task(
     task: &mut DownloadTask,
     path: &Path,
@@ -1049,6 +1104,7 @@ fn complete_usenet_task(
     }
 }
 
+#[cfg(any(feature = "usenet", test))]
 fn finish_usenet_failure(
     task: &mut DownloadTask,
     error: &str,
@@ -1060,6 +1116,7 @@ fn finish_usenet_failure(
     classify_error(error, "usenet")
 }
 
+#[cfg(any(feature = "usenet", test))]
 fn usenet_stage_rank(stage: &str) -> u8 {
     match stage {
         "connecting" => 0,
@@ -1075,6 +1132,7 @@ fn usenet_stage_rank(stage: &str) -> u8 {
     }
 }
 
+#[cfg(any(feature = "usenet", test))]
 fn should_update_usenet_stage(current: Option<&str>, next: &str) -> bool {
     current
         .map(|current| usenet_stage_rank(next) >= usenet_stage_rank(current))
@@ -1192,6 +1250,31 @@ async fn metalink_finish(
     if active_guard.get(gid).map(|ad| ad.epoch) == Some(worker_epoch) {
         active_guard.remove(gid);
     }
+}
+
+fn safe_metalink_subdir(base_dir: &Path, file_path: &Path) -> Option<PathBuf> {
+    let parent = file_path.parent()?;
+    let rel = parent.strip_prefix(base_dir).ok()?;
+    if rel.as_os_str().is_empty() {
+        return Some(base_dir.to_path_buf());
+    }
+    let mut cur = base_dir.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return None;
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    let _ = std::fs::create_dir_all(&cur);
+    Some(cur)
 }
 
 fn metalink_file_concurrency(options: &Map<String, Value>) -> usize {
@@ -1716,6 +1799,7 @@ struct RevLock {
     inner: RwLock<Vec<DownloadTask>>,
     gid_index: parking_lot::RwLock<GidIndex>,
     rev: AtomicU64,
+    mutated: tokio::sync::Notify,
 }
 
 impl RevLock {
@@ -1730,11 +1814,16 @@ impl RevLock {
             inner: RwLock::new(tasks),
             gid_index: parking_lot::RwLock::new(gid_index),
             rev: AtomicU64::new(0),
+            mutated: tokio::sync::Notify::new(),
         }
     }
 
     fn rev(&self) -> u64 {
         self.rev.load(Ordering::Acquire)
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.mutated.notified()
     }
 
     async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, Vec<DownloadTask>> {
@@ -1745,6 +1834,7 @@ impl RevLock {
         RevWriteGuard {
             guard: self.inner.write().await,
             rev: &self.rev,
+            mutated: &self.mutated,
         }
     }
 
@@ -1807,6 +1897,7 @@ impl RevLock {
 struct RevWriteGuard<'a> {
     guard: tokio::sync::RwLockWriteGuard<'a, Vec<DownloadTask>>,
     rev: &'a AtomicU64,
+    mutated: &'a tokio::sync::Notify,
 }
 
 impl std::ops::Deref for RevWriteGuard<'_> {
@@ -1836,6 +1927,7 @@ impl Drop for UpdatingGuard {
 impl Drop for RevWriteGuard<'_> {
     fn drop(&mut self) {
         self.rev.fetch_add(1, Ordering::Release);
+        self.mutated.notify_waiters();
     }
 }
 
@@ -1866,12 +1958,13 @@ pub struct TaskManager {
     global_upload_limiter: Arc<SpeedLimiter>,
     task_limiters: Arc<parking_lot::Mutex<HashMap<String, Arc<SpeedLimiter>>>>,
     cookie_store: Arc<CookieStore>,
+    #[cfg(feature = "usenet")]
     usenet_connection_capacity: Arc<ProviderConnectionCapacityRegistry>,
     kad_runtime: Arc<parking_lot::RwLock<KadRuntime>>,
     ed2k_shares: Arc<ShareRegistry>,
     ed2k_user_hash: [u8; 16],
     ed2k_upload: parking_lot::RwLock<UploadRuntime>,
-    ed2k_port_mapper: parking_lot::Mutex<Option<risuko_bt::session::PortMapper>>,
+    ed2k_port_mapper: Arc<parking_lot::Mutex<Option<risuko_bt::session::PortMapper>>>,
     task_upload_limiters: Arc<parking_lot::Mutex<HashMap<String, Arc<SpeedLimiter>>>>,
 }
 
@@ -2121,9 +2214,10 @@ impl TaskManager {
         events: EventBroadcaster,
     ) -> Result<Self, String> {
         let session = SessionManager::new(config_dir);
-        let mut saved_tasks = session.load();
+        let (mut saved_tasks, mut clean_session) = session.load_with_clean_flag();
 
         if options.purge_record_on_start() {
+            let before_purge = saved_tasks.len();
             let mut purged_hashes: HashSet<String> = saved_tasks
                 .iter()
                 .filter(|t| t.status.is_stopped() && t.kind == TaskKind::Torrent)
@@ -2143,6 +2237,9 @@ impl TaskManager {
                 .filter_map(ed2k_target)
                 .collect();
             saved_tasks.retain(|t| !t.status.is_stopped());
+            if saved_tasks.len() != before_purge {
+                clean_session = false;
+            }
             for task in saved_tasks.iter().filter(|t| t.kind == TaskKind::Torrent) {
                 if let Some(hash) = task.info_hash.as_deref() {
                     purged_hashes.remove(&hash.to_ascii_lowercase());
@@ -2166,12 +2263,21 @@ impl TaskManager {
                 remove_ed2k_leftovers(config_dir, path, link, users.get(path));
             }
         }
-        forget_failed_flushes_from_earlier_boots(&mut saved_tasks, super::boot_id::current());
+        if forget_failed_flushes_from_earlier_boots(&mut saved_tasks, super::boot_id::current()) {
+            clean_session = false;
+        }
         let (repaired_session, completed_migration_markers) =
             deduplicate_session_gids_with_markers(&mut saved_tasks);
+        if repaired_session {
+            clean_session = false;
+        }
         for task in &mut saved_tasks {
-            if task.kind == TaskKind::Usenet && task.status == TaskStatus::Complete {
+            if task.kind == TaskKind::Usenet
+                && task.status == TaskStatus::Complete
+                && !task.usenet_articles_dropped()
+            {
                 task.drop_usenet_articles();
+                clean_session = false;
             }
         }
 
@@ -2253,11 +2359,14 @@ impl TaskManager {
             global_upload_limiter.clone(),
         )
         .await;
-        let ed2k_port_mapper = ed2k_upload.port_mapper(&options, &kad_runtime, None);
+        let ed2k_port_mapper = None;
+
+        #[cfg(feature = "sftp")]
+        super::ssh_known_hosts::init_known_hosts_dir(config_dir);
 
         let manager = Self {
             tasks: Arc::new(RevLock::new(saved_tasks)),
-            saved_rev: AtomicU64::new(u64::MAX),
+            saved_rev: AtomicU64::new(if clean_session { 0 } else { u64::MAX }),
             active_downloads: Arc::new(RwLock::new(HashMap::new())),
             starting_workers: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             m3u8_staging_leases: Arc::new(crate::engine::m3u8::M3u8StagingLeases::default()),
@@ -2278,6 +2387,7 @@ impl TaskManager {
             global_upload_limiter,
             task_limiters: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             cookie_store: Arc::new(CookieStore::new(config_dir)),
+            #[cfg(feature = "usenet")]
             usenet_connection_capacity: Arc::new(ProviderConnectionCapacityRegistry::default()),
             config_dir: config_dir.to_path_buf(),
             p2p_reload_lock: tokio::sync::Mutex::new(()),
@@ -2287,7 +2397,7 @@ impl TaskManager {
             ed2k_shares,
             ed2k_user_hash,
             ed2k_upload: parking_lot::RwLock::new(ed2k_upload),
-            ed2k_port_mapper: parking_lot::Mutex::new(ed2k_port_mapper),
+            ed2k_port_mapper: Arc::new(parking_lot::Mutex::new(ed2k_port_mapper)),
             task_upload_limiters: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         };
 
@@ -2699,141 +2809,176 @@ impl TaskManager {
         nzb: Vec<u8>,
         options: Map<String, Value>,
     ) -> Result<String, String> {
-        let document = super::usenet::parse(&nzb)?;
-        let filename_hint = document
-            .title
-            .clone()
-            .or_else(|| document.files.first().map(|file| file.name.clone()))
-            .unwrap_or_else(|| "usenet".to_string());
-        let (dir, tag) = self
-            .resolve_routing_for_task(&options, &filename_hint)
-            .await;
-        let files: Vec<DownloadFile> = document
-            .files
-            .iter()
-            .enumerate()
-            .map(|(index, file)| {
-                let length = file
-                    .segments
-                    .iter()
-                    .try_fold(0u64, |total, segment| total.checked_add(segment.bytes))
-                    .ok_or_else(|| format!("NZB file {:?} byte count overflowed", file.name))?;
-                Ok(DownloadFile {
-                    index: (index + 1).to_string(),
-                    path: Path::new(&dir)
-                        .join(super::util::safe_filename(&file.name, "download"))
-                        .to_string_lossy()
-                        .to_string(),
-                    length: length.to_string(),
-                    completed_length: "0".to_string(),
-                    selected: "true".to_string(),
-                    uris: Vec::new(),
-                })
-            })
-            .collect::<Result<_, String>>()?;
-        let gid = generate_gid();
-        let mut options = options;
-        for key in [
-            "username",
-            "password",
-            "usenet-username",
-            "usenet-password",
-            "archive-password",
-            "usenet-archive-password",
-        ] {
-            options.remove(key);
+        #[cfg(not(feature = "usenet"))]
+        {
+            let _ = (nzb, options);
+            Err("Usenet is not enabled in this build".to_string())
         }
-        for key in ["usenet-profiles", "usenetProfiles"] {
-            if let Some(value) = options.get_mut(key) {
-                let profiles: Vec<UsenetProviderProfile> = serde_json::from_value(value.clone())
-                    .map_err(|error| format!("Invalid Usenet provider profiles: {error}"))?;
-                *value = serde_json::to_value(profiles)
-                    .map_err(|error| format!("Invalid Usenet provider profiles: {error}"))?;
-            }
-        }
-        if let Some(value) = options.get("usenet-archive-limits") {
-            let defaults = if cfg!(target_os = "android") {
-                super::archive_safety::ArchiveLimits::android_defaults()
-            } else {
-                super::archive_safety::ArchiveLimits::desktop_defaults()
-            };
-            super::archive_safety::validate_limits_override_value(defaults, value)
-                .map_err(|error| format!("Invalid Usenet archive limits: {error:?}"))?;
-        }
-        options.insert(
-            "usenet-nzb-bytes".to_string(),
-            Value::Number((nzb.len() as u64).into()),
-        );
-        options.insert(
-            "usenet-title".to_string(),
-            document
+        #[cfg(feature = "usenet")]
+        {
+            let document = super::usenet::parse(&nzb)?;
+            let filename_hint = document
                 .title
                 .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
-        );
-        options.insert(
-            "usenet-segment-count".to_string(),
-            Value::Number(
-                document
-                    .files
-                    .iter()
-                    .map(|file| file.segments.len() as u64)
-                    .sum::<u64>()
-                    .into(),
-            ),
-        );
-        let usenet_options = UsenetTaskOptions {
-            profile_id: options
-                .get("usenet-profile-id")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            cleanup_mode: options
-                .get("usenet-cleanup-mode")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            archive_limits: options.get("usenet-archive-limits").cloned(),
-        };
-        let metadata = UsenetTaskData {
-            options: usenet_options,
-            files: document
+                .or_else(|| document.files.first().map(|file| file.name.clone()))
+                .unwrap_or_else(|| "usenet".to_string());
+            let (dir, tag) = self
+                .resolve_routing_for_task(&options, &filename_hint)
+                .await;
+            let files: Vec<DownloadFile> = document
                 .files
                 .iter()
-                .map(|file| UsenetTaskFile {
-                    name: file.name.clone(),
-                    subject: file.subject.clone(),
-                    groups: file.groups.clone(),
-                    segments: file
+                .enumerate()
+                .map(|(index, file)| {
+                    let length = file
                         .segments
                         .iter()
-                        .map(|segment| UsenetTaskSegment {
-                            number: segment.number,
-                            bytes: segment.bytes,
-                            message_id: segment.message_id.clone(),
-                        })
-                        .collect(),
+                        .try_fold(0u64, |total, segment| total.checked_add(segment.bytes))
+                        .ok_or_else(|| format!("NZB file {:?} byte count overflowed", file.name))?;
+                    Ok(DownloadFile {
+                        index: (index + 1).to_string(),
+                        path: Path::new(&dir)
+                            .join(super::util::safe_filename(&file.name, "download"))
+                            .to_string_lossy()
+                            .to_string(),
+                        length: length.to_string(),
+                        completed_length: "0".to_string(),
+                        selected: "true".to_string(),
+                        uris: Vec::new(),
+                    })
                 })
-                .collect(),
-        };
-        let names: Vec<String> = document
-            .files
-            .iter()
-            .map(|file| super::util::safe_filename(&file.name, "download"))
-            .collect();
-        let deferred = super::usenet::deferred_par2_volumes(&names);
-        let initial_bytes = metadata
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !deferred.contains(index))
-            .flat_map(|(_, file)| file.segments.iter())
-            .fold(0u64, |sum, segment| sum.saturating_add(segment.bytes));
-        let mut task = DownloadTask::new_usenet(gid, dir, tag, document.title, options, files)
-            .with_usenet_data(metadata);
-        task.total_length = initial_bytes;
-        self.enqueue(task).await
+                .collect::<Result<_, String>>()?;
+            let gid = generate_gid();
+            let mut options = options;
+            for key in [
+                "username",
+                "password",
+                "usenet-username",
+                "usenet-password",
+                "archive-password",
+                "usenet-archive-password",
+            ] {
+                options.remove(key);
+            }
+            for key in ["usenet-profiles", "usenetProfiles"] {
+                if let Some(value) = options.get_mut(key) {
+                    let profiles: Vec<UsenetProviderProfile> =
+                        serde_json::from_value(value.clone()).map_err(|error| {
+                            format!("Invalid Usenet provider profiles: {error}")
+                        })?;
+                    *value = serde_json::to_value(profiles)
+                        .map_err(|error| format!("Invalid Usenet provider profiles: {error}"))?;
+                }
+            }
+            if let Some(value) = options.get("usenet-archive-limits") {
+                let defaults = if cfg!(target_os = "android") {
+                    super::archive_safety::ArchiveLimits::android_defaults()
+                } else {
+                    super::archive_safety::ArchiveLimits::desktop_defaults()
+                };
+                super::archive_safety::validate_limits_override_value(defaults, value)
+                    .map_err(|error| format!("Invalid Usenet archive limits: {error:?}"))?;
+            }
+            options.insert(
+                "usenet-nzb-bytes".to_string(),
+                Value::Number((nzb.len() as u64).into()),
+            );
+            options.insert(
+                "usenet-title".to_string(),
+                document
+                    .title
+                    .clone()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            );
+            options.insert(
+                "usenet-segment-count".to_string(),
+                Value::Number(
+                    document
+                        .files
+                        .iter()
+                        .map(|file| file.segments.len() as u64)
+                        .sum::<u64>()
+                        .into(),
+                ),
+            );
+            let usenet_options = UsenetTaskOptions {
+                profile_id: options
+                    .get("usenet-profile-id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                cleanup_mode: options
+                    .get("usenet-cleanup-mode")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                archive_limits: options.get("usenet-archive-limits").cloned(),
+            };
+            let metadata = UsenetTaskData {
+                options: usenet_options,
+                files: document
+                    .files
+                    .iter()
+                    .map(|file| UsenetTaskFile {
+                        name: file.name.clone(),
+                        subject: file.subject.clone(),
+                        groups: file.groups.clone(),
+                        segments: file
+                            .segments
+                            .iter()
+                            .map(|segment| UsenetTaskSegment {
+                                number: segment.number,
+                                bytes: segment.bytes,
+                                message_id: segment.message_id.clone(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            };
+            let names: Vec<String> = document
+                .files
+                .iter()
+                .map(|file| super::util::safe_filename(&file.name, "download"))
+                .collect();
+            let deferred = super::usenet::deferred_par2_volumes(&names);
+            let initial_bytes = metadata
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !deferred.contains(index))
+                .flat_map(|(_, file)| file.segments.iter())
+                .fold(0u64, |sum, segment| sum.saturating_add(segment.bytes));
+            let mut task = DownloadTask::new_usenet(gid, dir, tag, document.title, options, files)
+                .with_usenet_data(metadata);
+            task.total_length = initial_bytes;
+            self.enqueue(task).await
+        }
     }
 
+    pub async fn is_path_claimed_by_other_task(&self, exclude_gid: &str, path: &Path) -> bool {
+        let target = path.to_string_lossy();
+        let tasks = self.tasks.read().await;
+        tasks.iter().any(|t| {
+            if t.gid == exclude_gid
+                || matches!(
+                    t.status,
+                    TaskStatus::Complete | TaskStatus::Error | TaskStatus::Removed
+                )
+            {
+                return false;
+            }
+            t.files.iter().any(|f| {
+                let fp = f.path.trim();
+                !fp.is_empty()
+                    && (Path::new(fp) == path
+                        || format!("{fp}.part") == target.as_ref()
+                        || fp
+                            .strip_suffix(".part")
+                            .is_some_and(|c| Path::new(c) == path))
+            })
+        })
+    }
+
+    #[cfg(feature = "usenet")]
     pub fn try_acquire_usenet_profile_connection(
         &self,
         profile: &super::usenet::UsenetProviderProfile,
@@ -3295,33 +3440,41 @@ impl TaskManager {
         uri: &str,
         options: Map<String, Value>,
     ) -> Result<String, String> {
-        let (out_hint, size_hint) = match kind {
-            TaskKind::Adc => super::adc::parse_dchub_file_uri(uri)
-                .map(|p| (p.file_name, p.file_size))
-                .unwrap_or_default(),
-            TaskKind::Gnutella => super::gnutella::parse_gnutella_uri(uri)
-                .map(|p| (p.file_name, p.file_size))
-                .unwrap_or_default(),
-            TaskKind::G2 => super::g2::parse_g2_uri(uri)
-                .map(|p| (p.file_name, p.file_size))
-                .unwrap_or_default(),
-            _ => (String::new(), 0),
-        };
+        #[cfg(not(feature = "legacy-p2p"))]
+        {
+            let _ = (kind, uri, options);
+            Err("Legacy P2P protocols are not enabled in this build".to_string())
+        }
+        #[cfg(feature = "legacy-p2p")]
+        {
+            let (out_hint, size_hint) = match kind {
+                TaskKind::Adc => super::adc::parse_dchub_file_uri(uri)
+                    .map(|p| (p.file_name, p.file_size))
+                    .unwrap_or_default(),
+                TaskKind::Gnutella => super::gnutella::parse_gnutella_uri(uri)
+                    .map(|p| (p.file_name, p.file_size))
+                    .unwrap_or_default(),
+                TaskKind::G2 => super::g2::parse_g2_uri(uri)
+                    .map(|p| (p.file_name, p.file_size))
+                    .unwrap_or_default(),
+                _ => (String::new(), 0),
+            };
 
-        let gid = generate_gid();
-        let (dir, tag) = self.resolve_routing_for_task(&options, &out_hint).await;
+            let gid = generate_gid();
+            let (dir, tag) = self.resolve_routing_for_task(&options, &out_hint).await;
 
-        self.enqueue(DownloadTask::new_simple_protocol(
-            gid,
-            kind,
-            uri.to_string(),
-            out_hint,
-            size_hint,
-            dir,
-            tag,
-            options,
-        ))
-        .await
+            self.enqueue(DownloadTask::new_simple_protocol(
+                gid,
+                kind,
+                uri.to_string(),
+                out_hint,
+                size_hint,
+                dir,
+                tag,
+                options,
+            ))
+            .await
+        }
     }
 
     pub async fn list_routing_rules(&self) -> Vec<TaskRoutingRule> {
@@ -3385,6 +3538,26 @@ impl TaskManager {
         resolve_routing(&rules, filename, &raw_dir, &file_category_dirs)
     }
 
+    #[cfg(not(feature = "legacy-p2p"))]
+    fn spawn_legacy_p2p_download(&self, task: &DownloadTask) {
+        let gid = task.gid.clone();
+        let tasks = self.tasks.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            {
+                let mut tasks = tasks.write().await;
+                if let Some(t) = tasks.iter_mut().find(|t| t.gid == gid) {
+                    t.status = TaskStatus::Error;
+                    t.error_code = Some("1".to_string());
+                    t.error_message =
+                        Some("Legacy P2P protocols are not enabled in this build".to_string());
+                }
+            }
+            events.send(EngineEvent::DownloadError { gid });
+        });
+    }
+
+    #[cfg(feature = "legacy-p2p")]
     fn spawn_legacy_p2p_download(&self, task: &DownloadTask) {
         let gid = task.gid.clone();
         let uri = task.uris.first().cloned().unwrap_or_default();
@@ -3518,6 +3691,25 @@ impl TaskManager {
         });
     }
 
+    #[cfg(not(feature = "usenet"))]
+    fn spawn_usenet_download(&self, task: &DownloadTask, _merged_options: Map<String, Value>) {
+        let gid = task.gid.clone();
+        let tasks = self.tasks.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            {
+                let mut tasks = tasks.write().await;
+                if let Some(t) = tasks.iter_mut().find(|t| t.gid == gid) {
+                    t.status = TaskStatus::Error;
+                    t.error_code = Some("1".to_string());
+                    t.error_message = Some("Usenet is not enabled in this build".to_string());
+                }
+            }
+            events.send(EngineEvent::DownloadError { gid });
+        });
+    }
+
+    #[cfg(feature = "usenet")]
     fn spawn_usenet_download(&self, task: &DownloadTask, merged_options: Map<String, Value>) {
         let gid = task.gid.clone();
         let task_snapshot = DownloadTask {
@@ -3809,6 +4001,13 @@ impl TaskManager {
         uris: &[String],
         merged: &mut Map<String, Value>,
     ) {
+        if merged
+            .get("risuko-rpc-untrusted")
+            .and_then(super::options::json_bool)
+            .unwrap_or(false)
+        {
+            return;
+        }
         let Some(uri) = uris.first() else {
             return;
         };
@@ -3816,6 +4015,9 @@ impl TaskManager {
             tracing::debug!("apply_stored_cookies: no entry for uri={uri}");
             return;
         };
+        if entry.cookies.is_empty() {
+            return;
+        }
 
         tracing::debug!(
             "apply_stored_cookies: matched stored entry (browser={}, {} cookie(s))",
@@ -4067,6 +4269,7 @@ impl TaskManager {
 
         struct Spec {
             idx: usize,
+            dir: String,
             out: String,
             uris: Vec<String>,
             checksum: Option<String>,
@@ -4076,6 +4279,7 @@ impl TaskManager {
         }
         let mut specs: Vec<Spec> = Vec::new();
         let mut file_counters: Vec<(usize, Counters)> = Vec::new();
+        let base_dir_path = Path::new(&dir);
         for (i, f) in task.files.iter().enumerate() {
             if f.selected == "false" {
                 continue;
@@ -4086,10 +4290,14 @@ impl TaskManager {
                 continue;
             }
             let file_uris: Vec<String> = f.uris.iter().map(|u| u.uri.clone()).collect();
-            let out = Path::new(&f.path)
+            let fpath = Path::new(&f.path);
+            let out = fpath
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
+            let spec_dir = safe_metalink_subdir(base_dir_path, fpath)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| dir.clone());
             let mut counters = Counters::new(0, split);
             counters.cancel_token = parent.child_token();
             let chunk: Vec<Arc<AtomicU64>> =
@@ -4097,6 +4305,7 @@ impl TaskManager {
             file_counters.push((i, counters.clone()));
             specs.push(Spec {
                 idx: i,
+                dir: spec_dir,
                 uris: file_uris,
                 out,
                 checksum: checksums.get(i).filter(|cs| !cs.is_empty()).cloned(),
@@ -4133,7 +4342,6 @@ impl TaskManager {
             let futs = specs.into_iter().map(|spec| {
                 let gl = global_limiter.clone();
                 let tl = task_speed_limiter.clone();
-                let dir = dir.clone();
                 let base_options = merged_options.clone();
                 let cookie_store = cookie_store.clone();
                 async move {
@@ -4149,7 +4357,7 @@ impl TaskManager {
                         Some(uri) => {
                             let fetched = super::ftp::run_ftp_download(
                                 uri,
-                                &dir,
+                                &spec.dir,
                                 &spec.out,
                                 &options,
                                 c.total,
@@ -4172,7 +4380,7 @@ impl TaskManager {
                         None => {
                             http::run_http_download_multi(
                                 &spec.uris,
-                                &dir,
+                                &spec.dir,
                                 &spec.out,
                                 &options,
                                 c.total,
@@ -4230,6 +4438,8 @@ impl TaskManager {
         let user_hash = self.ed2k_user_hash;
         let upload_runtime = self.ed2k_upload.read().clone();
         let uploads_enabled = upload_runtime.uploader().is_some();
+        let ed2k_port_mapper = self.ed2k_port_mapper.clone();
+        let kad_runtime = self.kad_runtime.clone();
         let config_dir = self.config_dir.clone();
         let upload_stats = Arc::new(UploadStats::with_uploaded(task.upload_length));
         let kad_status = Arc::new(parking_lot::Mutex::new(Some(
@@ -4245,6 +4455,14 @@ impl TaskManager {
         let (worker_epoch, starting) =
             self.publish_starting_worker(&gid, counters.cancel_token.clone());
         tokio::spawn(async move {
+            if uploads_enabled && ed2k_port_mapper.lock().is_none() {
+                let opts = options.read().await;
+                let kad = kad_runtime.read().clone();
+                let mut guard = ed2k_port_mapper.lock();
+                if guard.is_none() {
+                    *guard = upload_runtime.port_mapper(&opts, &kad, None);
+                }
+            }
             let mut active_download = counters.to_active_plain(worker_epoch);
             active_download.kad_status = kad_status.clone();
             active_download.ed2k_upload = Some(upload_stats.clone());
@@ -5350,8 +5568,10 @@ impl TaskManager {
             } else {
                 Vec::new()
             };
+            let mut resumed_merged = merged.clone();
+            resumed_merged.insert("risuko-resumed".into(), Value::Bool(true));
             match engine
-                .add_verified_torrent_bytes(&data, &merged, verified_files)
+                .add_verified_torrent_bytes(&data, &resumed_merged, verified_files)
                 .await
             {
                 Ok(handle) => {
@@ -6397,21 +6617,52 @@ impl TaskManager {
                 ));
             }
 
-            if task.kind == TaskKind::Http {
-                if let Some(uris) = normalized_uris.as_ref() {
-                    if let Some(bad) = uris.iter().find(|uri| !is_supported_http_task_uri(uri)) {
-                        return Err(format!("Unsupported URI scheme: {bad}"));
+            if let Some(uris) = normalized_uris.as_ref() {
+                if uris != &task.uris {
+                    match task.kind {
+                        TaskKind::Http | TaskKind::M3u8 | TaskKind::Media => {
+                            if let Some(bad) =
+                                uris.iter().find(|uri| !is_supported_http_task_uri(uri))
+                            {
+                                return Err(format!("Unsupported URI scheme: {bad}"));
+                            }
+                        }
+                        TaskKind::Ftp => {
+                            if let Some(bad) = uris.iter().find(|uri| {
+                                let lower = uri.to_ascii_lowercase();
+                                !(lower.starts_with("ftp://")
+                                    || lower.starts_with("ftps://")
+                                    || lower.starts_with("sftp://"))
+                            }) {
+                                return Err(format!("Unsupported URI scheme: {bad}"));
+                            }
+                        }
+                        TaskKind::Ed2k => {
+                            if let Some(bad) = uris
+                                .iter()
+                                .find(|uri| !uri.to_ascii_lowercase().starts_with("ed2k://"))
+                            {
+                                return Err(format!("Unsupported URI scheme: {bad}"));
+                            }
+                        }
+                        TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 => {
+                            if let Some(bad) = uris.iter().find(|uri| {
+                                !matches!(uri_kind(uri, &Map::new()), UriKind::LegacyP2p(_))
+                            }) {
+                                return Err(format!("Unsupported URI scheme: {bad}"));
+                            }
+                        }
+                        TaskKind::Torrent => {
+                            return Err("Cannot change URIs on a torrent task".to_string());
+                        }
+                        TaskKind::Metalink | TaskKind::Usenet => {
+                            return Err("Cannot change URIs on this task type".to_string());
+                        }
                     }
                 }
             }
 
             if task.kind == TaskKind::Torrent {
-                if normalized_uris
-                    .as_ref()
-                    .is_some_and(|uris| uris != &task.uris)
-                {
-                    return Err("Cannot change URIs on a torrent task".to_string());
-                }
                 let option_dir = patch
                     .options
                     .as_ref()
@@ -7124,7 +7375,12 @@ impl TaskManager {
             self.global_upload_limiter.clone(),
         )
         .await;
-        *self.ed2k_port_mapper.lock() = next.port_mapper(options, &kad, previous_mapper);
+        *self.ed2k_port_mapper.lock() = if previous_mapper.is_some() || !self.ed2k_shares.is_empty()
+        {
+            next.port_mapper(options, &kad, previous_mapper)
+        } else {
+            None
+        };
         *self.ed2k_upload.write() = next;
     }
 
@@ -7543,6 +7799,34 @@ impl TaskManager {
         self.save_requested.notify_one();
     }
 
+    pub(crate) fn task_mutation_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.tasks.notified()
+    }
+
+    pub(crate) fn has_unsaved_session(&self) -> bool {
+        self.saved_rev.load(Ordering::Relaxed) != self.tasks.rev()
+    }
+
+    pub(crate) async fn has_progress_work(&self) -> bool {
+        let tasks = self.tasks.read().await;
+        let mut stopped = 0usize;
+        for t in tasks.iter() {
+            if matches!(
+                t.status,
+                TaskStatus::Active | TaskStatus::Waiting | TaskStatus::Scheduled
+            ) {
+                return true;
+            }
+            if t.status.is_stopped() {
+                stopped += 1;
+                if stopped > Self::MAX_STOPPED_RESULTS {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) async fn wait_for_save_request(&self) {
         self.save_requested.notified().await;
     }
@@ -7551,6 +7835,7 @@ impl TaskManager {
         self.task_list_changed.notify_one();
     }
 
+    #[cfg(feature = "upload-sinks")]
     pub(crate) async fn wait_for_task_list_change(&self) {
         self.task_list_changed.notified().await;
     }
@@ -7718,6 +8003,7 @@ impl TaskManager {
                 tracing::warn!("could not delete {}: {e}", path.display());
             }
         }
+        #[cfg(feature = "legacy-p2p")]
         let _ = tokio::fs::remove_file(super::gnutella::swarm::map_path_for(&path)).await;
     }
 
@@ -8178,7 +8464,11 @@ fn mark_flushes_failed_at_shutdown(
     changed
 }
 
-fn forget_failed_flushes_from_earlier_boots(tasks: &mut [DownloadTask], boot: Option<&str>) {
+fn forget_failed_flushes_from_earlier_boots(
+    tasks: &mut [DownloadTask],
+    boot: Option<&str>,
+) -> bool {
+    let mut changed = false;
     for task in tasks.iter_mut().filter(|t| t.kind == TaskKind::Torrent) {
         if task
             .bt_flush_failed_boot
@@ -8186,8 +8476,10 @@ fn forget_failed_flushes_from_earlier_boots(tasks: &mut [DownloadTask], boot: Op
             .is_some_and(|mark| !super::boot_id::same_boot(mark, boot))
         {
             task.bt_flush_failed_boot = None;
+            changed = true;
         }
     }
+    changed
 }
 
 fn start_seeding(task: &mut DownloadTask) {
@@ -8799,7 +9091,7 @@ mod tests {
             ed2k_shares: ShareRegistry::new(),
             ed2k_user_hash: [7; 16],
             ed2k_upload: parking_lot::RwLock::new(UploadRuntime::Disabled),
-            ed2k_port_mapper: parking_lot::Mutex::new(None),
+            ed2k_port_mapper: Arc::new(parking_lot::Mutex::new(None)),
             task_upload_limiters: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
     }

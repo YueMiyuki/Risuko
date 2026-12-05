@@ -9,9 +9,9 @@ use std::sync::Mutex as StdMutex;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use super::client::{FtpClient, FtpError, Mode, PassiveFuture};
 use rand::RngExt;
 use serde_json::{Map, Value};
-use suppaftp::tokio::{AsyncFtpStream, AsyncRustlsFtpStream};
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -38,12 +38,9 @@ macro_rules! ftp_transfer {
     ($ftp:expr, $parsed:expr, $part_path:expr, $file_size:expr,
      $total:expr, $completed:expr, $speed:expr,
      $connections:expr, $cancel_token:expr, $throttle:expr, $read_timeout:expr) => {{
-        control_step(
-            $read_timeout,
-            $ftp.transfer_type(suppaftp::types::FileType::Binary),
-        )
-        .await?
-        .map_err(|e| format!("Failed to set binary mode: {e}"))?;
+        control_step($read_timeout, $ftp.binary_mode())
+            .await?
+            .map_err(|e| format!("Failed to set binary mode: {e}"))?;
 
         let remote_path = &$parsed.path;
         let remote_size = control_step($read_timeout, $ftp.size(remote_path))
@@ -54,8 +51,7 @@ macro_rules! ftp_transfer {
         }
         let remote_mtime = control_step($read_timeout, $ftp.mdtm(remote_path))
             .await?
-            .ok()
-            .map(|t| t.and_utc().timestamp());
+            .ok();
         let current = ResumeMeta {
             size: (remote_size > 0).then_some(remote_size),
             mtime: remote_mtime,
@@ -92,21 +88,10 @@ macro_rules! ftp_transfer {
         } else {
             let mut resume_offset =
                 if existing_size > 0 && (effective_size == 0 || existing_size < effective_size) {
-                    match usize::try_from(existing_size) {
-                        Ok(off) => match control_step($read_timeout, $ftp.resume_transfer(off))
-                            .await?
-                        {
-                            Ok(()) => existing_size,
-                            Err(e) => {
-                                tracing::warn!("FTP resume not supported: {e}");
-                                0
-                            }
-                        },
-                        Err(_) => {
-                            tracing::warn!(
-                                "FTP resume offset {existing_size} exceeds usize; \
-                                 restarting download from scratch"
-                            );
+                    match control_step($read_timeout, $ftp.resume_transfer(existing_size)).await? {
+                        Ok(()) => existing_size,
+                        Err(e) => {
+                            tracing::warn!("FTP resume not supported: {e}");
                             0
                         }
                     }
@@ -114,20 +99,30 @@ macro_rules! ftp_transfer {
                     0
                 };
 
-            let first_retr = control_step($read_timeout, $ftp.retr_as_stream(remote_path)).await?;
-            let mut data_stream = match first_retr {
-                Ok(stream) => stream,
-                Err(e) if resume_offset > 0 && non_transient_refusal(&e) => {
-                    tracing::warn!(
-                        "FTP server refused resuming at byte {resume_offset}, restarting from 0: {e}"
-                    );
-                    resume_offset = 0;
+            let mut restart_from_zero = false;
+            let mut data_stream = {
+                match control_step($read_timeout, $ftp.retr_as_stream(remote_path)).await? {
+                    Ok(stream) => Some(stream),
+                    Err(e) if resume_offset > 0 && non_transient_refusal(&e) => {
+                        tracing::warn!(
+                            "FTP server refused resuming at byte {resume_offset}, restarting from 0: {e}"
+                        );
+                        restart_from_zero = true;
+                        None
+                    }
+                    Err(e) => return Err(format!("FTP RETR failed: {e}")),
+                }
+            };
+            if restart_from_zero {
+                resume_offset = 0;
+                let _ = control_step($read_timeout, $ftp.resume_transfer(0)).await;
+                data_stream = Some(
                     control_step($read_timeout, $ftp.retr_as_stream(remote_path))
                         .await?
-                        .map_err(|e| format!("FTP RETR failed: {e}"))?
-                }
-                Err(e) => return Err(format!("FTP RETR failed: {e}")),
-            };
+                        .map_err(|e| format!("FTP RETR failed: {e}"))?,
+                );
+            }
+            let mut data_stream = data_stream.expect("data stream initialized");
             if resume_offset > 0 {
                 $completed.store(resume_offset, Ordering::Relaxed);
                 tracing::info!("Resuming FTP download from byte {resume_offset}");
@@ -168,7 +163,7 @@ macro_rules! ftp_transfer {
             let bytes_downloaded = transfer?;
 
             // Idle control connection can fail the closing 226 although every byte arrived
-            let finished = control_step($read_timeout, data_stream.finish())
+            let finished = control_step($read_timeout, $ftp.finish_stream(data_stream))
                 .await
                 .and_then(|done| done.map_err(|e| e.to_string()));
             if let Err(e) = finished {
@@ -270,8 +265,8 @@ where
     }
 }
 
-fn non_transient_refusal(error: &suppaftp::FtpError) -> bool {
-    let suppaftp::FtpError::UnexpectedResponse(response) = error else {
+fn non_transient_refusal(error: &FtpError) -> bool {
+    let FtpError::UnexpectedResponse(response) = error else {
         return false;
     };
     response.body.first() != Some(&b'4')
@@ -438,7 +433,7 @@ async fn ftp_attempt(job: &FtpJob<'_>) -> Result<(), String> {
         let mut ftp = if parsed.port == 990 {
             control_step(
                 read_timeout,
-                AsyncRustlsFtpStream::connect_secure_implicit(&addr, connector, &parsed.host),
+                FtpClient::connect_secure_implicit(&addr, connector, &parsed.host),
             )
             .await?
             .map_err(|e| format!("FTPS implicit connect failed: {e}"))?
@@ -451,12 +446,9 @@ async fn ftp_attempt(job: &FtpJob<'_>) -> Result<(), String> {
                     .await?
                     .map_err(|e| format!("FTPS explicit connect failed: {e}"))?,
             };
-            let plain = control_step(
-                read_timeout,
-                AsyncRustlsFtpStream::connect_with_stream(control),
-            )
-            .await?
-            .map_err(|e| format!("FTPS explicit connect failed: {e}"))?;
+            let plain = control_step(read_timeout, FtpClient::connect_with_stream(control))
+                .await?
+                .map_err(|e| format!("FTPS explicit connect failed: {e}"))?;
             control_step(read_timeout, plain.into_secure(connector, &parsed.host))
                 .await?
                 .map_err(|e| format!("FTPS AUTH TLS failed: {e}"))?
@@ -464,7 +456,7 @@ async fn ftp_attempt(job: &FtpJob<'_>) -> Result<(), String> {
 
         ftp.set_passive_nat_workaround(true);
         if ipv6 {
-            ftp.set_mode(suppaftp::Mode::ExtendedPassive);
+            ftp.set_mode(Mode::ExtendedPassive);
         }
         if let Some(proxy) = control_proxy {
             ftp = ftp.passive_stream_builder(passive_proxy_builder(proxy, parsed.host.clone()));
@@ -495,18 +487,18 @@ async fn ftp_attempt(job: &FtpJob<'_>) -> Result<(), String> {
             let control = control_step(read_timeout, bridge.connect())
                 .await?
                 .map_err(|e| format!("FTP connect failed: {e}"))?;
-            control_step(read_timeout, AsyncFtpStream::connect_with_stream(control))
+            control_step(read_timeout, FtpClient::connect_with_stream(control))
                 .await?
                 .map_err(|e| format!("FTP connect failed: {e}"))?
         } else {
-            control_step(read_timeout, AsyncFtpStream::connect(&addr))
+            control_step(read_timeout, FtpClient::connect(&addr))
                 .await?
                 .map_err(|e| format!("FTP connect failed: {e}"))?
         };
 
         ftp.set_passive_nat_workaround(true);
         if ipv6 {
-            ftp.set_mode(suppaftp::Mode::ExtendedPassive);
+            ftp.set_mode(Mode::ExtendedPassive);
         }
         if let Some(proxy) = control_proxy {
             ftp = ftp.passive_stream_builder(passive_proxy_builder(proxy, parsed.host.clone()));
@@ -532,9 +524,6 @@ async fn ftp_attempt(job: &FtpJob<'_>) -> Result<(), String> {
     }
 }
 
-type PassiveFuture =
-    Pin<Box<dyn Future<Output = suppaftp::FtpResult<TcpStream>> + Send + Sync + 'static>>;
-
 fn passive_proxy_builder(
     proxy: risuko_http::ProxyConnector,
     host: String,
@@ -545,10 +534,10 @@ fn passive_proxy_builder(
         sync_boxed(async move {
             proxy_bridge(proxy, host, remote.port())
                 .await
-                .map_err(suppaftp::FtpError::ConnectionError)?
+                .map_err(FtpError::ConnectionError)?
                 .connect()
                 .await
-                .map_err(suppaftp::FtpError::ConnectionError)
+                .map_err(FtpError::ConnectionError)
         })
     }
 }
@@ -998,35 +987,28 @@ mod tests {
 
     #[test]
     fn only_non_transient_refusals_restart_a_resumed_retr() {
-        use suppaftp::types::Response;
-        use suppaftp::{FtpError, Status};
-        let reply = |status: Status, line: &str| {
-            FtpError::UnexpectedResponse(Response::new(status, line.as_bytes().to_vec()))
+        use super::super::client::Response;
+        let reply = |code: u16, line: &str| {
+            FtpError::UnexpectedResponse(Response::new(code, line.as_bytes().to_vec()))
         };
         assert!(non_transient_refusal(&reply(
-            Status::NotImplemented,
+            502,
             "502 REST not implemented\r\n"
         )));
         assert!(non_transient_refusal(&reply(
-            Status::Unknown,
+            554,
             "554 Invalid REST parameter\r\n"
         )));
         assert!(non_transient_refusal(&reply(
-            Status::FileUnavailable,
+            550,
             "550 Restart not allowed\r\n"
         )));
-        assert!(non_transient_refusal(&reply(
-            Status::CommandOk,
-            "200 REST ignored\r\n"
-        )));
+        assert!(non_transient_refusal(&reply(200, "200 REST ignored\r\n")));
         assert!(!non_transient_refusal(&reply(
-            Status::CannotOpenDataConnection,
+            425,
             "425 Can't open data connection\r\n"
         )));
-        assert!(!non_transient_refusal(&reply(
-            Status::NotAvailable,
-            "421 Timeout\r\n"
-        )));
+        assert!(!non_transient_refusal(&reply(421, "421 Timeout\r\n")));
         assert!(!non_transient_refusal(&FtpError::ConnectionError(
             io::Error::from(io::ErrorKind::ConnectionReset)
         )));

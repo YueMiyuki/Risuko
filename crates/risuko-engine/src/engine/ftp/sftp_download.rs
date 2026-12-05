@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::sftp_wire::{
+    FileAttributes, OpenFlags, RawSftpSession, SftpError, StatusCode, LIMITS_EXT,
+};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use risuko_bt::limiter::Throttle;
 use russh::client;
-use russh_sftp::client::{error::Error as SftpError, RawSftpSession};
-use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use serde_json::{Map, Value};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
@@ -18,7 +19,7 @@ use super::ftp_download::{
     claim_output, host_port, http_proxy_from_options, option_str, read_timeout_from_options,
     retry_transient,
 };
-use super::FtpUri;
+use super::{is_pasted_private_key, FtpUri};
 use crate::engine::resume_meta::{self, ResumeMeta};
 use crate::engine::speed_limiter::{SpeedEma, SpeedLimiter};
 use crate::engine::ssh_known_hosts::TofuHandler;
@@ -93,11 +94,11 @@ fn short_read_gap(chunk: &SftpReadChunk, file_size: u64) -> Option<(u64, usize)>
 
 async fn read_sftp_range(
     sftp: Arc<RawSftpSession>,
-    handle: String,
+    handle: Arc<[u8]>,
     offset: u64,
     len: usize,
 ) -> Result<SftpReadChunk, String> {
-    let data = match sftp.read(handle, offset, len as u32).await {
+    let data = match sftp.read(&handle, offset, len as u32).await {
         Ok(data) => data.data,
         Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => Vec::new(),
         Err(e) => return Err(format!("SFTP read error: {e}")),
@@ -422,17 +423,16 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         .await
         .map_err(|e| format!("SFTP subsystem request failed: {e}"))?;
 
-    let mut sftp = RawSftpSession::new(channel.into_stream());
+    let sftp = RawSftpSession::new(channel.into_stream());
+    if let Some(timeout) = read_timeout {
+        sftp.set_timeout(timeout.as_secs().max(1));
+    }
     let version = sftp
         .init()
         .await
         .map_err(|e| format!("SFTP session init failed: {e}"))?;
     let mut max_read_len = BUF_SIZE;
-    if version
-        .extensions
-        .get(russh_sftp::extensions::LIMITS)
-        .is_some_and(|v| v == "1")
-    {
+    if version.extensions.get(LIMITS_EXT).is_some_and(|v| v == "1") {
         match sftp.limits().await {
             Ok(limits) => {
                 if limits.max_read_len > 0 {
@@ -490,11 +490,12 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         tracing::info!("Resuming SFTP download from byte {resume_offset}");
     }
 
-    let handle = sftp
+    let handle: Arc<[u8]> = sftp
         .open(remote_path, OpenFlags::READ, FileAttributes::empty())
         .await
         .map_err(|e| format!("SFTP open failed: {e}"))?
-        .handle;
+        .handle
+        .into();
 
     let raw_file = if resume_offset > 0 {
         tokio::fs::OpenOptions::new()
@@ -532,14 +533,14 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
 
     let bytes_downloaded = match transfer_result {
         Ok(bytes) => {
-            sftp.close(handle)
+            sftp.close(&handle)
                 .await
                 .map_err(|e| format!("SFTP close failed: {e}"))?;
             bytes
         }
         Err(err) => {
             if err == "Download cancelled" {
-                let _ = tokio::time::timeout(SFTP_CANCEL_CLOSE_TIMEOUT, sftp.close(handle)).await;
+                let _ = tokio::time::timeout(SFTP_CANCEL_CLOSE_TIMEOUT, sftp.close(&handle)).await;
             }
             return Err(err);
         }
@@ -558,10 +559,6 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
     speed.store(0, Ordering::Relaxed);
     connections.store(0, Ordering::Relaxed);
     Ok(())
-}
-
-pub(crate) fn is_pasted_private_key(source: &str) -> bool {
-    source.contains("----BEGIN")
 }
 
 async fn load_private_key(

@@ -16,8 +16,8 @@ use super::rules::{select_rule_sink, RuleInput, UploadRule};
 use super::s3::S3Sink;
 use super::sftp::SftpSink;
 use super::sink::{
-    BoxedSink, PostUploadAction, SinkConfig, UploadControl, UploadFile, UploadProgress,
-    UploadSinkRecord,
+    validate_remote_relative, BoxedSink, PostUploadAction, SinkConfig, UploadControl, UploadFile,
+    UploadProgress, UploadSinkRecord,
 };
 use super::webdav::WebdavSink;
 
@@ -182,6 +182,14 @@ impl UploadSinkManager {
         }
         jobs.sort_by_key(|j| std::cmp::Reverse(j.created_at));
         jobs
+    }
+
+    pub async fn has_pending_jobs(&self) -> bool {
+        self.jobs
+            .lock()
+            .await
+            .values()
+            .any(|j| matches!(j.status, JobStatus::Queued | JobStatus::Active))
     }
 
     pub async fn add_sink(&self, mut record: UploadSinkRecord) -> Result<UploadSinkRecord, String> {
@@ -350,6 +358,13 @@ impl UploadSinkManager {
         override_sink_id: Option<String>,
         keep_local: bool,
     ) {
+        let remote_relative = match validate_remote_relative(&remote_relative) {
+            Ok(safe) => safe,
+            Err(e) => {
+                tracing::warn!("upload: skipping {}: {e}", local_path.display());
+                return;
+            }
+        };
         let size = match tokio::fs::metadata(&local_path).await {
             Ok(meta) if meta.is_file() => meta.len(),
             Ok(_) => {
