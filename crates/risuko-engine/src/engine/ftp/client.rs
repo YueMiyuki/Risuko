@@ -299,14 +299,14 @@ impl FtpClient {
         Ok(())
     }
 
-    pub async fn size(&mut self, path: &str) -> FtpResult<usize> {
+    pub async fn size(&mut self, path: &str) -> FtpResult<u64> {
         check_clean_arg(path)?;
         let resp = self.command(&format!("SIZE {path}"), &[213]).await?;
         let text = resp.text();
         let raw = text.strip_prefix("213").unwrap_or(&text).trim();
         raw.split_whitespace()
             .next()
-            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|s| s.parse::<u64>().ok())
             .ok_or(FtpError::BadResponse)
     }
 
@@ -530,14 +530,12 @@ fn parse_pasv_addr(
     }
     let ip = if nat_workaround {
         match peer_ip {
-            Some(IpAddr::V4(peer))
-                if reported.is_private()
-                    || reported.is_unspecified()
-                    || reported.is_loopback() && !peer.is_loopback() =>
-            {
-                IpAddr::V4(peer)
-            }
-            _ => IpAddr::V4(reported),
+            Some(IpAddr::V4(peer)) => IpAddr::V4(peer),
+            Some(IpAddr::V6(peer)) => match peer.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(peer),
+            },
+            None => IpAddr::V4(reported),
         }
     } else {
         IpAddr::V4(reported)
@@ -636,5 +634,61 @@ mod tests {
     #[test]
     fn rejects_crlf_in_arguments() {
         assert!(check_clean_arg("foo\r\nDELE bar").is_err());
+    }
+
+    #[test]
+    fn pasv_nat_workaround_always_uses_peer_ip_and_unwraps_v4_mapped_v6() {
+        let peer_v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        for reply in [
+            "227 Entering Passive Mode (169,254,169,254,19,136).",
+            "227 Entering Passive Mode (100,64,0,1,19,136).",
+            "227 Entering Passive Mode (198,51,100,9,19,136).",
+            "227 Entering Passive Mode (127,0,0,1,19,136).",
+        ] {
+            assert_eq!(
+                parse_pasv_addr(reply, Some(peer_v4), true).unwrap(),
+                SocketAddr::new(peer_v4, 5000),
+                "{reply}"
+            );
+        }
+        let mapped = IpAddr::V6(Ipv4Addr::new(203, 0, 113, 10).to_ipv6_mapped());
+        assert_eq!(
+            parse_pasv_addr(
+                "227 Entering Passive Mode (169,254,169,254,19,136).",
+                Some(mapped),
+                true,
+            )
+            .unwrap(),
+            SocketAddr::new(peer_v4, 5000)
+        );
+        assert_eq!(
+            parse_pasv_addr(
+                "227 Entering Passive Mode (198,51,100,9,19,136).",
+                Some(peer_v4),
+                false,
+            )
+            .unwrap(),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 5000)
+        );
+    }
+
+    #[tokio::test]
+    async fn size_parses_values_above_u32_max() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"220 ready\r\n").await.unwrap();
+            let (r, mut w) = sock.split();
+            let mut lines = tokio::io::BufReader::new(r);
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "SIZE big.iso\r\n");
+            w.write_all(b"213 5368709120\r\n").await.unwrap();
+        });
+        let mut client = FtpClient::connect(&addr.to_string()).await.unwrap();
+        assert_eq!(client.size("big.iso").await.unwrap(), 5_368_709_120u64);
+        server.await.unwrap();
     }
 }

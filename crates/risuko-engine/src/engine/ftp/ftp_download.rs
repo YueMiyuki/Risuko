@@ -45,7 +45,7 @@ macro_rules! ftp_transfer {
         let remote_path = &$parsed.path;
         let remote_size = control_step($read_timeout, $ftp.size(remote_path))
             .await?
-            .unwrap_or(0) as u64;
+            .unwrap_or(0);
         if remote_size > 0 {
             $total.store(remote_size, Ordering::Relaxed);
         }

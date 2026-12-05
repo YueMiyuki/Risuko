@@ -424,8 +424,9 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         .map_err(|e| format!("SFTP subsystem request failed: {e}"))?;
 
     let sftp = RawSftpSession::new(channel.into_stream());
-    if let Some(timeout) = read_timeout {
-        sftp.set_timeout(timeout.as_secs().max(1));
+    match read_timeout {
+        Some(timeout) => sftp.set_timeout(timeout.as_secs().max(1)),
+        None => sftp.set_timeout(0),
     }
     let version = sftp
         .init()

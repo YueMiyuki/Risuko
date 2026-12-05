@@ -1,14 +1,13 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::BitOr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 pub const LIMITS_EXT: &str = "limits@openssh.com";
@@ -209,18 +208,22 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
+const WRITER_QUEUE_CAPACITY: usize = 64;
+
 pub struct RawSftpSession {
-    writer: AsyncMutex<Pin<Box<dyn AsyncWrite + Send>>>,
+    writer_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<PendingState>>,
     next_id: AtomicU32,
     timeout_secs: AtomicU64,
     limits: Mutex<Limits>,
     reader_task: AbortHandle,
+    writer_task: AbortHandle,
 }
 
 impl Drop for RawSftpSession {
     fn drop(&mut self) {
         self.reader_task.abort();
+        self.writer_task.abort();
     }
 }
 
@@ -229,7 +232,14 @@ impl RawSftpSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut reader, writer) = tokio::io::split(stream);
+        Self::with_queue_capacity(stream, WRITER_QUEUE_CAPACITY)
+    }
+
+    fn with_queue_capacity<S>(stream: S, queue_capacity: usize) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut reader, mut writer) = tokio::io::split(stream);
         let pending = Arc::new(Mutex::new(PendingState {
             init: None,
             requests: HashMap::new(),
@@ -275,13 +285,34 @@ impl RawSftpSession {
                 }
             }
         });
+        let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(queue_capacity.max(1));
+        let writer_pending = Arc::clone(&pending);
+        let writer_handle = tokio::spawn(async move {
+            while let Some(frame) = writer_rx.recv().await {
+                if let Err(e) = writer.write_all(&frame).await {
+                    fail_all(&writer_pending, format!("write frame: {e}"));
+                    return;
+                }
+                while let Ok(next_frame) = writer_rx.try_recv() {
+                    if let Err(e) = writer.write_all(&next_frame).await {
+                        fail_all(&writer_pending, format!("write frame: {e}"));
+                        return;
+                    }
+                }
+                if let Err(e) = writer.flush().await {
+                    fail_all(&writer_pending, format!("flush frame: {e}"));
+                    return;
+                }
+            }
+        });
         Self {
-            writer: AsyncMutex::new(Box::pin(writer)),
+            writer_tx,
             pending,
             next_id: AtomicU32::new(1),
             timeout_secs: AtomicU64::new(30),
             limits: Mutex::new(Limits::default()),
             reader_task: task.abort_handle(),
+            writer_task: writer_handle.abort_handle(),
         }
     }
 
@@ -293,12 +324,24 @@ impl RawSftpSession {
         *self.limits.lock() = limits;
     }
 
-    async fn write_frame(&self, packet: &[u8]) -> Result<(), SftpError> {
-        let mut w = self.writer.lock().await;
-        w.write_all(packet)
-            .await
-            .map_err(|e| SftpError::Io(e.to_string()))?;
-        w.flush().await.map_err(|e| SftpError::Io(e.to_string()))
+    async fn write_frame(&self, packet: Vec<u8>) -> Result<(), SftpError> {
+        let secs = self.timeout_secs.load(Ordering::Relaxed);
+        let sent = if secs > 0 {
+            tokio::time::timeout(Duration::from_secs(secs), self.writer_tx.send(packet))
+                .await
+                .map_err(|_| SftpError::Timeout)?
+        } else {
+            self.writer_tx.send(packet).await
+        };
+        sent.map_err(|_| {
+            let reason = self
+                .pending
+                .lock()
+                .closed
+                .clone()
+                .unwrap_or_else(|| "session closed".to_string());
+            SftpError::Io(reason)
+        })
     }
 
     async fn await_reply(
@@ -316,7 +359,7 @@ impl RawSftpSession {
         received.map_err(|_| SftpError::UnexpectedBehavior("session closed".into()))?
     }
 
-    async fn request(&self, id: u32, packet: &[u8]) -> Result<(u8, Vec<u8>), SftpError> {
+    async fn request(&self, id: u32, packet: Vec<u8>) -> Result<(u8, Vec<u8>), SftpError> {
         if let Some(max) = self.limits.lock().packet_len {
             if packet.len() as u64 > max {
                 return Err(SftpError::Limited(format!(
@@ -358,7 +401,7 @@ impl RawSftpSession {
         frame.extend_from_slice(&5u32.to_be_bytes());
         frame.push(SSH_FXP_INIT);
         frame.extend_from_slice(&3u32.to_be_bytes());
-        self.write_frame(&frame).await?;
+        self.write_frame(frame).await?;
         let (kind, body) = self.await_reply(rx).await?;
         if kind != SSH_FXP_VERSION {
             return Err(SftpError::UnexpectedPacket);
@@ -378,7 +421,7 @@ impl RawSftpSession {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut buf = PacketBuilder::new(SSH_FXP_EXTENDED, id);
         buf.put_str(LIMITS_EXT);
-        let (kind, body) = self.request(id, &buf.finish()).await?;
+        let (kind, body) = self.request(id, buf.finish()).await?;
         match kind {
             SSH_FXP_EXTENDED_REPLY => {
                 let mut cur = Cursor::new(&body);
@@ -399,7 +442,7 @@ impl RawSftpSession {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut buf = PacketBuilder::new(SSH_FXP_STAT, id);
         buf.put_str(path);
-        let (kind, body) = self.request(id, &buf.finish()).await?;
+        let (kind, body) = self.request(id, buf.finish()).await?;
         match kind {
             SSH_FXP_ATTRS => {
                 let mut cur = Cursor::new(&body);
@@ -424,7 +467,7 @@ impl RawSftpSession {
         buf.put_str(path);
         buf.put_u32(flags.0);
         buf.put_u32(0);
-        let (kind, body) = self.request(id, &buf.finish()).await?;
+        let (kind, body) = self.request(id, buf.finish()).await?;
         match kind {
             SSH_FXP_HANDLE => {
                 let mut cur = Cursor::new(&body);
@@ -442,7 +485,7 @@ impl RawSftpSession {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut buf = PacketBuilder::new(SSH_FXP_CLOSE, id);
         buf.put_bytes(handle);
-        let (kind, body) = self.request(id, &buf.finish()).await?;
+        let (kind, body) = self.request(id, buf.finish()).await?;
         expect_ok_status(kind, &body)
     }
 
@@ -459,7 +502,7 @@ impl RawSftpSession {
         buf.put_bytes(handle);
         buf.put_u64(offset);
         buf.put_u32(len);
-        let (kind, body) = self.request(id, &buf.finish()).await?;
+        let (kind, body) = self.request(id, buf.finish()).await?;
         match kind {
             SSH_FXP_DATA => {
                 let mut cur = Cursor::new(&body);
@@ -485,7 +528,7 @@ impl RawSftpSession {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let packet = encode_write_packet(id, handle, offset, data);
-        let (kind, body) = self.request(id, &packet).await?;
+        let (kind, body) = self.request(id, packet).await?;
         expect_ok_status(kind, &body)
     }
 
@@ -495,7 +538,7 @@ impl RawSftpSession {
         let mut buf = PacketBuilder::new(SSH_FXP_MKDIR, id);
         buf.put_str(path);
         buf.put_u32(0);
-        let (kind, body) = self.request(id, &buf.finish()).await?;
+        let (kind, body) = self.request(id, buf.finish()).await?;
         expect_ok_status(kind, &body)
     }
 
@@ -504,7 +547,7 @@ impl RawSftpSession {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut buf = PacketBuilder::new(SSH_FXP_REMOVE, id);
         buf.put_str(path);
-        let (kind, body) = self.request(id, &buf.finish()).await?;
+        let (kind, body) = self.request(id, buf.finish()).await?;
         expect_ok_status(kind, &body)
     }
 
@@ -514,7 +557,7 @@ impl RawSftpSession {
         let mut buf = PacketBuilder::new(SSH_FXP_RENAME, id);
         buf.put_str(old);
         buf.put_str(new);
-        let (kind, body) = self.request(id, &buf.finish()).await?;
+        let (kind, body) = self.request(id, buf.finish()).await?;
         expect_ok_status(kind, &body)
     }
 }
@@ -684,5 +727,103 @@ impl<'a> Cursor<'a> {
     fn read_string(&mut self) -> Result<String, SftpError> {
         let bytes = self.read_bytes()?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status_ok_frame(id: u32) -> Vec<u8> {
+        let mut buf = PacketBuilder::new(SSH_FXP_STATUS, id);
+        buf.put_u32(0);
+        buf.put_str("");
+        buf.put_str("");
+        buf.finish()
+    }
+
+    async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> (u8, u32, Vec<u8>) {
+        let mut len_buf = [0u8; 4];
+        reader.read_exact(&mut len_buf).await.unwrap();
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).await.unwrap();
+        let kind = body[0];
+        let id = u32::from_be_bytes([body[1], body[2], body[3], body[4]]);
+        (kind, id, body)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_frame_times_out_when_writer_queue_stalls() {
+        let (client, _server) = tokio::io::duplex(4);
+        let session = RawSftpSession::with_queue_capacity(client, 1);
+        session.set_timeout(2);
+
+        let big = vec![0x42u8; 32];
+        session.write_frame(big.clone()).await.unwrap();
+        tokio::task::yield_now().await;
+        session.write_frame(big.clone()).await.unwrap();
+
+        let err = session.write_frame(big).await.unwrap_err();
+        assert!(matches!(err, SftpError::Timeout), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn cancelling_request_never_splits_frames_on_the_wire() {
+        let (client, mut server) = tokio::io::duplex(8);
+        let session = Arc::new(RawSftpSession::with_queue_capacity(client, 1));
+        session.set_timeout(5);
+
+        let s1 = Arc::clone(&session);
+        let first = tokio::spawn(async move { s1.close(b"handle-one-padding").await });
+        tokio::task::yield_now().await;
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(10),
+            session.close(b"handle-two-padding"),
+        )
+        .await;
+        assert!(cancelled.is_err());
+
+        let s3 = Arc::clone(&session);
+        let third = tokio::spawn(async move { s3.close(b"handle-three").await });
+
+        let mut seen = Vec::new();
+        while seen.len() < 2 {
+            let (kind, id, body) = read_frame(&mut server).await;
+            assert_eq!(kind, SSH_FXP_CLOSE);
+            seen.push((id, body));
+            server.write_all(&status_ok_frame(id)).await.unwrap();
+        }
+        if let Ok(Ok((kind, id, body))) = tokio::time::timeout(Duration::from_millis(50), async {
+            Ok::<_, ()>(read_frame(&mut server).await)
+        })
+        .await
+        {
+            assert_eq!(kind, SSH_FXP_CLOSE);
+            seen.push((id, body));
+            server.write_all(&status_ok_frame(id)).await.unwrap();
+        }
+
+        first.await.unwrap().unwrap();
+        third.await.unwrap().unwrap();
+        assert!(seen.iter().all(|(_, b)| b.len() >= 9));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_timeout_disables_default_reply_deadline() {
+        let (client, mut server) = tokio::io::duplex(256);
+        let session = Arc::new(RawSftpSession::new(client));
+        session.set_timeout(0);
+
+        let responder = tokio::spawn(async move {
+            let (kind, id, _) = read_frame(&mut server).await;
+            assert_eq!(kind, SSH_FXP_CLOSE);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            server.write_all(&status_ok_frame(id)).await.unwrap();
+        });
+
+        session.close(b"h").await.unwrap();
+        responder.await.unwrap();
     }
 }
