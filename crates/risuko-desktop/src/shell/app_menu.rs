@@ -36,6 +36,8 @@ pub fn install_app_menus_and_keys(cx: &mut App, t: &I18n) {
         KeyBinding::new("cmd-r", ReloadUi, None),
         KeyBinding::new("cmd-f", FocusSearch, Some("!Input")),
         KeyBinding::new("cmd-a", SelectAllTasks, Some("!Input")),
+        KeyBinding::new("delete", DeleteSelected, Some("!Input")),
+        KeyBinding::new("backspace", DeleteSelected, Some("!Input")),
     ];
     #[cfg(not(target_os = "macos"))]
     let bindings = [
@@ -47,6 +49,7 @@ pub fn install_app_menus_and_keys(cx: &mut App, t: &I18n) {
         KeyBinding::new("ctrl-r", ReloadUi, None),
         KeyBinding::new("ctrl-f", FocusSearch, Some("!Input")),
         KeyBinding::new("ctrl-a", SelectAllTasks, Some("!Input")),
+        KeyBinding::new("delete", DeleteSelected, Some("!Input")),
     ];
     cx.bind_keys(bindings);
 
@@ -96,6 +99,8 @@ pub fn update_native_menus(cx: &mut App, t: &I18n) {
         MenuItem::separator(),
         MenuItem::action(t.t("task.resume-all-task"), ResumeAll),
         MenuItem::action(t.t("task.pause-all-task"), PauseAll),
+        MenuItem::separator(),
+        MenuItem::action(t.t("task.delete-selected-tasks"), DeleteSelected),
     ];
 
     let edit_items = vec![

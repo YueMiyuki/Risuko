@@ -34,15 +34,18 @@ pub async fn check_for_updates(proxy_url: Option<String>) -> Result<Option<Updat
     } else {
         "linux"
     };
-    let arch = std::env::consts::ARCH;
+    let arch = match std::env::consts::ARCH {
+        "x86" => "i686",
+        other => other,
+    };
     let endpoint = format!("https://risuko.app/api/update/{target}/{arch}/{CURRENT_VERSION}");
     let mut builder = risuko_http::Client::builder()
         .timeout(Duration::from_secs(12))
         .user_agent(format!("Risuko/{CURRENT_VERSION}"));
     if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        if let Ok(proxy) = risuko_http::Proxy::all(&proxy_str) {
-            builder = builder.proxy(proxy);
-        }
+        let proxy = risuko_http::Proxy::all(proxy_str.trim())
+            .map_err(|e| format!("Invalid proxy URL: {e}"))?;
+        builder = builder.proxy(proxy);
     }
     let client = builder.build().map_err(|e| e.to_string())?;
     let resp = client
@@ -178,18 +181,91 @@ fn decode_minisign_signature(signature_text: &str) -> Result<minisign_verify::Si
     minisign_verify::Signature::decode(utf8.trim()).map_err(|e| e.to_string())
 }
 
-pub fn verify_minisign_payload(payload: &[u8], signature_text: &str) -> Result<(), String> {
-    if UPDATER_PUBKEY.trim().is_empty() {
+fn validate_trusted_comment(
+    trusted_comment: &str,
+    expected_file: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<(), String> {
+    let trimmed = trusted_comment.trim();
+    if trimmed.is_empty() {
+        return Err("Missing signature trusted comment".to_string());
+    }
+    let mut file_val: Option<&str> = None;
+    let mut version_val: Option<&str> = None;
+    for field in trimmed.split('\t') {
+        if let Some((k, v)) = field.split_once(':') {
+            match k.trim() {
+                "file" => file_val = Some(v.trim()),
+                "version" => version_val = Some(v.trim()),
+                _ => {}
+            }
+        }
+    }
+    if let Some(expected) = expected_file {
+        if file_val != Some(expected) {
+            return Err(format!(
+                "Signature file metadata mismatch: expected {expected}"
+            ));
+        }
+    }
+    if let Some(expected) = expected_version {
+        let want = expected.trim().trim_start_matches(['v', 'V']);
+        let got = version_val.map(|v| v.trim_start_matches(['v', 'V']));
+        if got != Some(want) {
+            return Err(format!(
+                "Signature version metadata mismatch: expected {want}"
+            ));
+        }
+    }
+    if expected_file.is_none()
+        && expected_version.is_none()
+        && file_val.is_none()
+        && version_val.is_none()
+    {
+        return Err("Signature trusted comment missing metadata".to_string());
+    }
+    Ok(())
+}
+
+pub fn verify_minisign_payload(
+    payload: &[u8],
+    signature_text: &str,
+    expected_file: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<(), String> {
+    let pubkey = UPDATER_PUBKEY.trim();
+    if pubkey.is_empty() {
         return Err("No signing public key configured".to_string());
     }
-    let pk = minisign_verify::PublicKey::from_base64(UPDATER_PUBKEY).map_err(|e| e.to_string())?;
+    let pk = minisign_verify::PublicKey::from_base64(pubkey).map_err(|e| e.to_string())?;
     let sig = decode_minisign_signature(signature_text)?;
-    pk.verify(payload, &sig, false).map_err(|e| e.to_string())
+    pk.verify(payload, &sig, false).map_err(|e| e.to_string())?;
+    validate_trusted_comment(sig.trusted_comment(), expected_file, expected_version)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_base64_standard, is_newer_version, UpdateInfo};
+    use super::{decode_base64_standard, is_newer_version, validate_trusted_comment, UpdateInfo};
+
+    #[test]
+    fn trusted_comment_validation_checks_file_and_version() {
+        let ok = "file:Risuko_1.4.0_darwin_arm64.app.tar.gz\tversion:1.4.0";
+        assert!(validate_trusted_comment(
+            ok,
+            Some("Risuko_1.4.0_darwin_arm64.app.tar.gz"),
+            Some("1.4.0")
+        )
+        .is_ok());
+        assert!(validate_trusted_comment(ok, Some("wrong.tar.gz"), Some("1.4.0")).is_err());
+        assert!(validate_trusted_comment(
+            ok,
+            Some("Risuko_1.4.0_darwin_arm64.app.tar.gz"),
+            Some("1.5.0")
+        )
+        .is_err());
+        assert!(validate_trusted_comment("", None, None).is_err());
+        assert!(validate_trusted_comment("arbitrary text", None, None).is_err());
+    }
 
     #[test]
     fn semver_comparison_rejects_downgrades_and_equal_versions() {

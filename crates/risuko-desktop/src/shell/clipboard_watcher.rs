@@ -22,7 +22,7 @@ impl ClipboardWatcherHandle {
         {
             let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
             let stop_bg = stop.clone();
-            let last_count = objc2_app_kit::NSPasteboard::generalPasteboard().changeCount();
+            let last_count = macos_pasteboard_change_count().unwrap_or(0);
             let _ = std::thread::Builder::new()
                 .name("risuko-clipboard-watch".into())
                 .spawn(move || {
@@ -126,6 +126,23 @@ fn handle_clipboard_text(
 }
 
 #[cfg(target_os = "macos")]
+fn macos_pasteboard_change_count() -> Option<isize> {
+    objc2::rc::autoreleasepool(|_| {
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        // SAFETY: NSPasteboard generalPasteboard and changeCount are safe Objective-C messages
+        unsafe {
+            let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+            if pb.is_null() {
+                return None;
+            }
+            let count: isize = msg_send![pb, changeCount];
+            Some(count)
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn watch_macos(
     core: Arc<RisukoCore>,
     bus: ShellBus,
@@ -133,9 +150,6 @@ fn watch_macos(
     stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
     mut last_count: isize,
 ) {
-    use objc2_app_kit::NSPasteboard;
-
-    let pb = NSPasteboard::generalPasteboard();
     let (lock, cv) = &*stop;
     let Ok(mut stopped) = lock.lock() else {
         return;
@@ -154,7 +168,9 @@ fn watch_macos(
             was_enabled = false;
             continue;
         }
-        let count = objc2::rc::autoreleasepool(|_| pb.changeCount());
+        let Some(count) = macos_pasteboard_change_count() else {
+            continue;
+        };
         if !was_enabled {
             was_enabled = true;
             last_count = count;
@@ -162,7 +178,8 @@ fn watch_macos(
         }
         if count != last_count {
             last_count = count;
-            if let Some(text) = super::os_services::read_clipboard_text() {
+            let text = objc2::rc::autoreleasepool(|_| super::os_services::read_clipboard_text());
+            if let Some(text) = text {
                 handle_clipboard_text(&core, &bus, &last_seen, &text);
             }
         }
@@ -179,6 +196,9 @@ struct NativeClipboardHandler {
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 impl clipboard_rs::ClipboardHandler for NativeClipboardHandler {
     fn on_clipboard_change(&mut self) {
+        if !self.core.clipboard_watch_enabled() {
+            return;
+        }
         if let Some(text) = super::os_services::read_clipboard_text() {
             handle_clipboard_text(&self.core, &self.bus, &self.last_seen, &text);
         }
@@ -192,14 +212,16 @@ mod prev_focus {
     static PREV_APP_PID: AtomicI32 = AtomicI32::new(0);
 
     pub fn remember() {
-        use objc2_app_kit::NSWorkspace;
-        let self_pid = std::process::id() as i32;
-        let pid = NSWorkspace::sharedWorkspace()
-            .frontmostApplication()
-            .map(|a| a.processIdentifier())
-            .filter(|&p| p != self_pid)
-            .unwrap_or(0);
-        PREV_APP_PID.store(pid, Ordering::SeqCst);
+        objc2::rc::autoreleasepool(|_| {
+            use objc2_app_kit::NSWorkspace;
+            let self_pid = std::process::id() as i32;
+            let pid = NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .map(|a| a.processIdentifier())
+                .filter(|&p| p != self_pid)
+                .unwrap_or(0);
+            PREV_APP_PID.store(pid, Ordering::SeqCst);
+        });
     }
 
     pub fn restore() {
@@ -207,11 +229,13 @@ mod prev_focus {
         if pid == 0 {
             return;
         }
-        use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-        if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-            #[allow(deprecated)]
-            app.activateWithOptions(NSApplicationActivationOptions::empty());
-        }
+        objc2::rc::autoreleasepool(|_| {
+            use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+            if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+                #[allow(deprecated)]
+                app.activateWithOptions(NSApplicationActivationOptions::empty());
+            }
+        });
     }
     pub fn clear() {
         PREV_APP_PID.store(0, Ordering::SeqCst);

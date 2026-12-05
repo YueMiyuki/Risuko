@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     point, px, size, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, DisplayId, Global,
@@ -7,6 +8,7 @@ use gpui_kit::{
 use risuko_core::runtime_policies::CoreEvent;
 use risuko_core::RisukoCore;
 use serde_json::Value;
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::shell::{os_services, tray, ShellBus, ShellCommand};
 use crate::ui::clip_prompt_view::ClipPromptView;
@@ -16,6 +18,7 @@ use crate::ui::{run_on_core, spawn_on_core};
 
 const POPUP_MARGIN_X: f64 = 10.0;
 const POPUP_MARGIN_Y: f64 = 6.0;
+const FLYOUT_BLUR_DEBOUNCE: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub struct WindowRegistry {
@@ -23,9 +26,47 @@ pub struct WindowRegistry {
     pub main_view: Option<WeakEntity<WorkspaceView>>,
     pub flyout: Option<AnyWindowHandle>,
     pub clip_prompt: Option<AnyWindowHandle>,
+    pub last_flyout_blur: Option<Instant>,
+    pub last_scale_factor: Option<f64>,
 }
 
 impl Global for WindowRegistry {}
+
+pub fn note_flyout_blur(cx: &mut App) {
+    if !cx.has_global::<WindowRegistry>() {
+        cx.set_global(WindowRegistry::default());
+    }
+    cx.global_mut::<WindowRegistry>().last_flyout_blur = Some(Instant::now());
+}
+
+fn record_scale_factor(window: &gpui_kit::Window, cx: &mut App) {
+    let scale = f64::from(window.scale_factor());
+    if scale > 0.0 {
+        if !cx.has_global::<WindowRegistry>() {
+            cx.set_global(WindowRegistry::default());
+        }
+        cx.global_mut::<WindowRegistry>().last_scale_factor = Some(scale);
+    }
+}
+
+pub fn close_main_to_tray(core: &Arc<RisukoCore>, cx: &mut App) {
+    let run_mode = core
+        .get_config()
+        .ok()
+        .and_then(|c| c.get("run-mode").and_then(Value::as_i64))
+        .unwrap_or(os_services::RUN_MODE_STANDARD);
+    if let Some(handle) = cx.try_global::<WindowRegistry>().and_then(|r| r.main) {
+        if cx.has_global::<WindowRegistry>() {
+            let reg = cx.global_mut::<WindowRegistry>();
+            reg.main = None;
+            reg.main_view = None;
+        }
+        let _ = cx.update_window(handle, |_, window, _| {
+            window.remove_window();
+        });
+    }
+    os_services::set_macos_activation_policy(run_mode, false);
+}
 
 struct ShellRuntimeInstalled;
 impl Global for ShellRuntimeInstalled {}
@@ -69,9 +110,20 @@ pub fn install_shell_runtime(core: Arc<RisukoCore>, cx: &mut App) {
     let mut core_rx = core.subscribe();
     let (ev_tx, ev_rx) = async_channel::unbounded::<CoreEvent>();
     core.runtime_handle().spawn(async move {
-        while let Ok(ev) = core_rx.recv().await {
-            if ev_tx.send(ev).await.is_err() {
-                break;
+        loop {
+            match core_rx.recv().await {
+                Ok(ev) => {
+                    if ev_tx.send(ev).await.is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(n)) => {
+                    tracing::warn!("Core event receiver lagged by {n} events; resyncing tasks");
+                    if ev_tx.send(CoreEvent::TaskListChanged).await.is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Closed) => break,
             }
         }
     });
@@ -116,15 +168,24 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
                 ws.handle_ui_core_event(ev, window, cx);
             });
         }
-        CoreEvent::DownloadComplete { ref name, .. } => {
+        CoreEvent::DownloadComplete {
+            ref name, seeded, ..
+        } => {
             let notify = core
                 .get_config()
                 .ok()
                 .and_then(|c| c.get("task-notification").and_then(Value::as_bool))
                 .unwrap_or(true);
             if notify {
-                let title = core.i18n().t("task.download-complete-notify");
-                let body = name.clone();
+                let t = core.i18n();
+                let (title, body) = if seeded {
+                    (
+                        t.t("task.bt-download-complete-notify"),
+                        format!("{name}\n{}", t.t("task.bt-download-complete-tips")),
+                    )
+                } else {
+                    (t.t("task.download-complete-notify"), name.clone())
+                };
                 spawn_on_core(core, |_| async move {
                     os_services::send_os_notification(title, body).await;
                 });
@@ -133,8 +194,44 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
                 ws.handle_ui_core_event(ev, window, cx);
             });
         }
+        CoreEvent::DownloadError {
+            ref name,
+            ref error_message,
+            will_retry,
+            ..
+        } => {
+            if !will_retry {
+                let notify = core
+                    .get_config()
+                    .ok()
+                    .and_then(|c| c.get("task-notification").and_then(Value::as_bool))
+                    .unwrap_or(true);
+                if notify {
+                    let t = core.i18n();
+                    let title = t
+                        .t("task.download-error-message")
+                        .replace("{{taskName}}", name);
+                    let body = if error_message.is_empty() {
+                        name.clone()
+                    } else {
+                        error_message.clone()
+                    };
+                    spawn_on_core(core, |_| async move {
+                        os_services::send_os_notification(title, body).await;
+                    });
+                }
+            }
+            with_main_workspace(core, false, cx, |ws, window, cx| {
+                ws.handle_ui_core_event(ev, window, cx);
+            });
+        }
         CoreEvent::DownloadActivityChanged { downloading } => {
-            os_services::set_sleep_inhibit(downloading);
+            spawn_on_core(core, |_| async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    os_services::set_sleep_inhibit(downloading);
+                })
+                .await;
+            });
         }
         CoreEvent::ShutdownTriggered => {
             spawn_on_core(core, |core| async move {
@@ -166,16 +263,20 @@ fn handle_app_shell_command(core: &Arc<RisukoCore>, cmd: ShellCommand, cx: &mut 
             open_or_focus_main(core.clone(), cx);
         }
         ShellCommand::HideMain => {
-            let run_mode = core
-                .get_config()
-                .ok()
-                .and_then(|c| c.get("run-mode").and_then(Value::as_i64))
-                .unwrap_or(1);
-            os_services::set_macos_activation_policy(run_mode, false);
+            close_main_to_tray(core, cx);
         }
         ShellCommand::ToggleFlyout => toggle_flyout(core.clone(), cx),
         ShellCommand::HideFlyout => close_flyout(cx),
-        ShellCommand::ShowClipPrompt(uri) => show_clip_prompt(core.clone(), uri, cx),
+        ShellCommand::ShowClipPrompt(uri) => {
+            let accepted = core
+                .get_config()
+                .ok()
+                .and_then(|c| c.get("legal-accepted").and_then(Value::as_bool))
+                .unwrap_or(false);
+            if accepted {
+                show_clip_prompt(core.clone(), uri, cx);
+            }
+        }
         ShellCommand::HideClipPrompt => close_clip_prompt(cx),
         ShellCommand::PauseAll => {
             if main_window_if_alive(cx).is_some() {
@@ -217,9 +318,6 @@ fn handle_app_shell_command(core: &Arc<RisukoCore>, cmd: ShellCommand, cx: &mut 
         | ShellCommand::OpenDeepLink(_)
         | ShellCommand::NavigateTasks
         | ShellCommand::NavigatePreferences
-        | ShellCommand::NavigateShare
-        | ShellCommand::NavigateStats
-        | ShellCommand::NavigateHealth
         | ShellCommand::CheckForUpdates
         | ShellCommand::ShowAbout
         | ShellCommand::ConfirmQuit => {
@@ -321,11 +419,17 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
             .as_ref()
             .map(|d| f64::from(f32::from(d.bounds().size.width)))
             .unwrap_or(work.2);
-        let scale = if disp_w > 0.0 && a.x > disp_w * 1.1 {
-            2.0
-        } else {
-            1.0
-        };
+        let scale = cx
+            .try_global::<WindowRegistry>()
+            .and_then(|r| r.last_scale_factor)
+            .filter(|&s| s > 0.0)
+            .unwrap_or_else(|| {
+                if disp_w > 0.0 && a.x > disp_w * 1.1 {
+                    2.0
+                } else {
+                    1.0
+                }
+            });
         Some((a.x / scale, a.y / scale, a.width / scale, a.height / scale))
     });
     #[cfg(target_os = "macos")]
@@ -379,7 +483,44 @@ pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
         let reg = cx.global_mut::<WindowRegistry>();
         reg.main = Some(handle);
         reg.main_view = Some(view.downgrade());
-        let _ = cx.update_window(handle, |_, window, _| {
+        let close_core = core.clone();
+        let close_view = view.downgrade();
+        let _ = cx.update_window(handle, |_, window, cx| {
+            record_scale_factor(window, cx);
+            window.on_window_should_close(cx, move |window, cx| {
+                let run_mode = close_core
+                    .get_config()
+                    .ok()
+                    .and_then(|c| c.get("run-mode").and_then(Value::as_i64))
+                    .unwrap_or(os_services::RUN_MODE_STANDARD);
+                if run_mode != os_services::RUN_MODE_STANDARD {
+                    if cx.has_global::<WindowRegistry>() {
+                        let reg = cx.global_mut::<WindowRegistry>();
+                        reg.main = None;
+                        reg.main_view = None;
+                    }
+                    os_services::set_macos_activation_policy(run_mode, false);
+                    true
+                } else {
+                    let legal_accepted = close_core
+                        .get_config()
+                        .ok()
+                        .and_then(|c| c.get("legal-accepted").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    if !legal_accepted {
+                        if let Some(bus) = cx.try_global::<ShellBus>() {
+                            bus.send(ShellCommand::QuitNow);
+                        }
+                    } else if let Some(view) = close_view.upgrade() {
+                        view.update(cx, |ws, cx| {
+                            ws.handle_shell_command(ShellCommand::ConfirmQuit, window, cx);
+                        });
+                    } else if let Some(bus) = cx.try_global::<ShellBus>() {
+                        bus.send(ShellCommand::QuitNow);
+                    }
+                    false
+                }
+            });
             window.activate_window();
         });
     }
@@ -393,9 +534,23 @@ pub fn toggle_flyout(core: Arc<RisukoCore>, cx: &mut App) {
             })
             .is_ok();
         if cx.has_global::<WindowRegistry>() {
-            cx.global_mut::<WindowRegistry>().flyout = None;
+            let reg = cx.global_mut::<WindowRegistry>();
+            reg.flyout = None;
+            reg.last_flyout_blur = None;
         }
         if closed {
+            return;
+        }
+    }
+
+    if let Some(last_blur) = cx
+        .try_global::<WindowRegistry>()
+        .and_then(|r| r.last_flyout_blur)
+    {
+        if last_blur.elapsed() < FLYOUT_BLUR_DEBOUNCE {
+            if cx.has_global::<WindowRegistry>() {
+                cx.global_mut::<WindowRegistry>().last_flyout_blur = None;
+            }
             return;
         }
     }
@@ -417,7 +572,12 @@ pub fn toggle_flyout(core: Arc<RisukoCore>, cx: &mut App) {
         if !cx.has_global::<WindowRegistry>() {
             cx.set_global(WindowRegistry::default());
         }
-        cx.global_mut::<WindowRegistry>().flyout = Some(handle);
+        let reg = cx.global_mut::<WindowRegistry>();
+        reg.flyout = Some(handle);
+        reg.last_flyout_blur = None;
+        let _ = cx.update_window(handle, |_, window, cx| {
+            record_scale_factor(window, cx);
+        });
     }
 }
 

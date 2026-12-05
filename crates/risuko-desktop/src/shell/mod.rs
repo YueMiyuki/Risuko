@@ -3,6 +3,7 @@ pub mod clipboard_watcher;
 pub mod os_services;
 pub mod protocol_handlers;
 pub mod single_instance;
+#[cfg(target_os = "macos")]
 pub mod speedometer;
 pub mod tray;
 pub mod updater;
@@ -26,9 +27,6 @@ pub enum ShellCommand {
     OpenDeepLink(String),
     NavigateTasks,
     NavigatePreferences,
-    NavigateShare,
-    NavigateStats,
-    NavigateHealth,
     PauseAll,
     ResumeAll,
     CheckForUpdates,

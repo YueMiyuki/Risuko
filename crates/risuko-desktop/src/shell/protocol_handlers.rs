@@ -27,6 +27,15 @@ pub struct DefaultProtocolClients {
     pub groups: BTreeMap<String, bool>,
 }
 
+pub fn ensure_app_scheme_registered() {
+    #[cfg(target_os = "windows")]
+    {
+        if !platform::is_default("risuko") {
+            let _ = platform::set_default("risuko", true);
+        }
+    }
+}
+
 pub fn query_default_clients() -> DefaultProtocolClients {
     let supported = platform::supported();
     let groups = PROTOCOL_GROUPS
@@ -149,6 +158,9 @@ mod platform {
     pub fn set_default(scheme: &str, enabled: bool) -> Result<(), String> {
         let base = format!("Software\\Classes\\{scheme}");
         if !enabled {
+            if !is_default(scheme) {
+                return Ok(());
+            }
             if CURRENT_USER.open(&base).is_ok() {
                 CURRENT_USER.remove_tree(&base).map_err(|e| e.to_string())?;
             }
@@ -174,6 +186,8 @@ mod platform {
     use std::path::Path;
     use std::process::Command;
 
+    const DESKTOP_ENTRY: &str = "app.risuko.Risuko.desktop";
+
     pub fn supported() -> bool {
         std::env::var_os("FLATPAK_ID").is_none() && !Path::new("/.flatpak-info").exists()
     }
@@ -186,7 +200,7 @@ mod platform {
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .is_some_and(|id| id.to_ascii_lowercase().contains("risuko"))
+            .is_some_and(|id| id.eq_ignore_ascii_case(DESKTOP_ENTRY))
     }
 
     pub fn set_default(scheme: &str, enabled: bool) -> Result<(), String> {
@@ -195,7 +209,7 @@ mod platform {
         }
         let mime = format!("x-scheme-handler/{scheme}");
         let status = Command::new("xdg-mime")
-            .args(["default", "risuko.desktop", &mime])
+            .args(["default", DESKTOP_ENTRY, &mime])
             .status()
             .map_err(|e| e.to_string())?;
         if status.success() {

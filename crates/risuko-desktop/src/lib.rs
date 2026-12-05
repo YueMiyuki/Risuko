@@ -2,14 +2,15 @@ pub mod shell;
 pub mod ui;
 
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::{AssetSource, Result, SharedString};
 use risuko_core::RisukoCore;
 use serde_json::Value;
 
 use crate::shell::{
-    app_menu, clipboard_watcher, os_services, single_instance, tray, windows, ShellBus,
-    ShellCommand,
+    app_menu, clipboard_watcher, os_services, protocol_handlers, single_instance, tray, windows,
+    ShellBus, ShellCommand,
 };
 use crate::ui::theme::apply_risuko_theme;
 
@@ -96,7 +97,14 @@ impl AssetSource for RisukoAssets {
 }
 
 pub fn run() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let paths = risuko_core::paths::AppPaths::resolve_desktop();
+    if single_instance::try_forward_to_existing(&paths.config_dir, &args) {
+        return;
+    }
+
     let core = match RisukoCore::boot_desktop() {
         Ok(core) => core,
         Err(err) => {
@@ -105,12 +113,13 @@ pub fn run() {
         }
     };
 
-    if single_instance::try_forward_to_existing(&core.paths.config_dir, &args) {
-        return;
-    }
+    protocol_handlers::ensure_app_scheme_registered();
 
     let bus = ShellBus::new();
-    let _instance_guard = single_instance::start_listener(&core.paths.config_dir, bus.clone());
+    let instance_guard = Arc::new(Mutex::new(single_instance::start_listener(
+        &core.paths.config_dir,
+        bus.clone(),
+    )));
     let _clipboard_guard =
         clipboard_watcher::ClipboardWatcherHandle::start(core.clone(), bus.clone());
 
@@ -132,7 +141,10 @@ pub fn run() {
 
     let url_bus = bus.clone();
     let reopen_bus = bus.clone();
-    let app = gpui_kit::application().with_assets(RisukoAssets);
+    let quit_guard = instance_guard.clone();
+    let app = gpui_kit::application()
+        .with_quit_mode(gpui_kit::QuitMode::Explicit)
+        .with_assets(RisukoAssets);
     app.on_open_urls(move |urls| {
         url_bus.send(ShellCommand::ShowMain);
         for raw in urls {
@@ -159,6 +171,22 @@ pub fn run() {
     app.run(move |cx| {
         gpui_kit::init(cx);
         cx.set_global(bus.clone());
+        let quit_core = core.clone();
+        cx.on_app_quit(move |_| {
+            if let Ok(mut slot) = quit_guard.lock() {
+                if let Some(guard) = slot.take() {
+                    guard.cleanup();
+                }
+            }
+            let core_ref = quit_core.clone();
+            async move {
+                let rx = crate::ui::run_on_core(&core_ref, |c| async move {
+                    let _ = c.stop_engine().await;
+                });
+                let _ = rx.await;
+            }
+        })
+        .detach();
         let t = core.i18n();
         apply_risuko_theme(&cfg, gpui_kit::WindowAppearance::Light, cx);
         tray::init_tray(cx, bus.clone(), &t);
@@ -171,7 +199,7 @@ pub fn run() {
             windows::open_or_focus_main(core.clone(), cx);
         }
         if initial_args.len() > 1 {
-            single_instance::dispatch_forwarded_args(&bus, &initial_args);
+            single_instance::dispatch_initial_args(&bus, &initial_args);
         }
     });
 }
