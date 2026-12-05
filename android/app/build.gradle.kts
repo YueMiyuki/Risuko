@@ -145,7 +145,7 @@ abstract class CargoAndroidBuildTask @Inject constructor(
                 executable = "cargo"
                 this.args = args
                 for (abi in requestedAbis) {
-                    val (_, envKey, use16k) = specMap[abi]!!
+                    val (rustTarget, envKey, use16k) = specMap[abi]!!
                     var merged = System.getenv("CARGO_TARGET_${envKey}_RUSTFLAGS").orEmpty().trim()
                     fun addFlag(flag: String) {
                         if (!merged.contains(flag)) {
@@ -157,7 +157,9 @@ abstract class CargoAndroidBuildTask @Inject constructor(
                     }
                     if (profile != "debug") {
                         addFlag("-C force-unwind-tables=no")
-                        addFlag("-C llvm-args=-enable-machine-outliner=always")
+                        if (!rustTarget.startsWith("i686-")) {
+                            addFlag("-C llvm-args=-enable-machine-outliner=always")
+                        }
                         addFlag("-C link-arg=-Wl,--gc-sections")
                         addFlag("-C link-arg=-Wl,--icf=all")
                     }

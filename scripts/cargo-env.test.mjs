@@ -269,6 +269,19 @@ test("applies release size flags only on release and release-fast builds", () =>
 		winRel.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS,
 		"-Z threads=0 -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none",
 	);
+
+	const androidX86Rel = buildCargoEnv({
+		baseEnv: {},
+		argv: ["cargo", "build", "--release", "--target", "i686-linux-android"],
+		platform: "linux",
+		host: "x86_64-unknown-linux-gnu",
+		isNightly: true,
+		linkerResolver: () => null,
+	});
+	assert.equal(
+		androidX86Rel.CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS,
+		"-Z threads=0 -C force-unwind-tables=no -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all",
+	);
 });
 
 test("prepareCargoArgs injects build-std and host target only for strict release builds with rust-src", () => {

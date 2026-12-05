@@ -152,11 +152,11 @@ for (const { triple, clangPrefix, pageSize16k } of ANDROID_TARGETS) {
 		extraFlags.push("-Z", "threads=0");
 	}
 	if (!isDebugInvocation && process.env.RISUKO_NO_SIZE_FLAGS !== "1") {
+		extraFlags.push("-C", "force-unwind-tables=no");
+		if (!triple.startsWith("i686-")) {
+			extraFlags.push("-C", "llvm-args=-enable-machine-outliner=always");
+		}
 		extraFlags.push(
-			"-C",
-			"force-unwind-tables=no",
-			"-C",
-			"llvm-args=-enable-machine-outliner=always",
 			"-C",
 			"link-arg=-Wl,--gc-sections",
 			"-C",
