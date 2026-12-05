@@ -1,7 +1,8 @@
 <resources>
-    <style name="Theme.risuko" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.risuko" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FDF8FF</item>
         <item name="android:windowSplashScreenAnimatedIcon">@drawable/empty_splash_icon</item>
-        <item name="android:windowSplashScreenBackground">#141218</item>
+        <item name="android:windowSplashScreenBackground">#FDF8FF</item>
         <item name="android:windowDisablePreview">true</item>
     </style>
 </resources>

@@ -8,9 +8,11 @@ import app.risuko.mobile.ui.screens.selectAxisLabels
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Locale
 
 class RisukoModelsTest {
     @Test
@@ -129,5 +131,78 @@ class RisukoModelsTest {
         val dupWidths = FloatArray(6) { 32f }
         val dupPicked = selectAxisLabels(dupCenters, dupWidths, dupLabels, 300f, 6f)
         assertEquals(listOf("12-03", "12-04", "12-05"), dupPicked.map { dupLabels[it.index] })
+    }
+
+    @Test
+    fun parseTaskListMapsProtocolBadgesFromKindAndUri() {
+        val cases = listOf(
+            Triple("torrent", "https://example.com/a.torrent", "BT"),
+            Triple("torrent", "magnet:?xt=urn:btih:abc", "Magnet"),
+            Triple("ed2k", "ed2k://|file|a|1|h|/", "eD2K"),
+            Triple("usenet", "", "Usenet"),
+            Triple("ftp", "ftp://host/file.bin", "FTP"),
+            Triple("ftp", "sftp://host/file.bin", "SFTP"),
+            Triple("ftp", "ftps://host/file.bin", "FTPS"),
+            Triple("m3u8", "https://example.com/live.m3u8", "HLS"),
+            Triple("metalink", "https://example.com/a.meta4", "Metalink"),
+            Triple("media", "https://example.com/video", "Media"),
+            Triple("adc", "adc://hub", "ADC"),
+            Triple("gnutella", "urn:sha1:abc", "Gnutella"),
+            Triple("g2", "g2://node", "G2"),
+            Triple("http", "https://example.com/file.zip", "HTTP"),
+        )
+        val arr = JSONArray()
+        cases.forEachIndexed { idx, (kind, uri, _) ->
+            val files = if (uri.isNotEmpty()) {
+                JSONArray().put(JSONObject().put("uris", JSONArray().put(JSONObject().put("uri", uri))))
+            } else {
+                JSONArray()
+            }
+            arr.put(
+                JSONObject()
+                    .put("gid", "g$idx")
+                    .put("status", "active")
+                    .put("kind", kind)
+                    .put("files", files),
+            )
+        }
+        val parsed = RisukoViewModel.parseTaskList(arr)
+        assertEquals(cases.size, parsed.size)
+        cases.forEachIndexed { idx, (_, _, expected) ->
+            assertEquals("case $idx", expected, parsed[idx].protocol)
+        }
+    }
+
+    @Test
+    fun formatBytesIsLocaleIndependent() {
+        val prev = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.FRANCE)
+            assertEquals("512 B", RisukoViewModel.formatBytes(512L))
+            assertEquals("2.0 KB", RisukoViewModel.formatBytes(2048L))
+            assertEquals("1.5 MB", RisukoViewModel.formatBytes((1.5 * 1024 * 1024).toLong()))
+            assertEquals("2.00 GB", RisukoViewModel.formatBytes(2L * 1024L * 1024L * 1024L))
+        } finally {
+            Locale.setDefault(prev)
+        }
+    }
+
+    @Test
+    fun sanitizeStageFilenameStripsUnsafeCharsAndPreservesExtension() {
+        assertEquals("shared-file", MainActivity.sanitizeStageFilename("..."))
+        assertEquals("a_b_c.torrent", MainActivity.sanitizeStageFilename("a/b:c\u0000\n.torrent"))
+        val longName = "a".repeat(200) + ".metalink"
+        val sanitized = MainActivity.sanitizeStageFilename(longName)
+        assertTrue(sanitized.length <= 120)
+        assertTrue(sanitized.endsWith(".metalink"))
+    }
+
+    @Test
+    fun eventNotificationIdNeverCollidesWithForegroundNotificationId() {
+        for (gid in listOf("", "abc", "0", "4737", "deadbeef12345678")) {
+            val id = RisukoForegroundService.eventNotificationId(gid)
+            assertNotEquals(4737, id)
+            assertTrue(id >= 10_000)
+        }
     }
 }

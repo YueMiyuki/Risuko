@@ -12,7 +12,7 @@ object RisukoBridge {
     @Volatile
     private var loaded = false
 
-    private val _events = MutableSharedFlow<JSONObject>(extraBufferCapacity = 64)
+    private val _events = MutableSharedFlow<JSONObject>(extraBufferCapacity = 128)
     val events: SharedFlow<JSONObject> = _events.asSharedFlow()
 
     fun ensureLoaded() {
@@ -52,15 +52,23 @@ object RisukoBridge {
         defaultDownloadDir: String,
     ): Result<JSONObject> =
         withContext(Dispatchers.IO) {
-            ensureLoaded()
-            parseEnvelope(nativeInit(context.applicationContext, filesDir, cacheDir, defaultDownloadDir))
+            try {
+                ensureLoaded()
+                parseEnvelope(nativeInit(context.applicationContext, filesDir, cacheDir, defaultDownloadDir))
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
         }
 
     suspend fun call(method: String, params: JSONObject = JSONObject()): Result<Any?> =
         withContext(Dispatchers.IO) {
-            ensureLoaded()
-            val raw = nativeCall(method, params.toString())
-            parseCallEnvelope(raw)
+            try {
+                ensureLoaded()
+                val raw = nativeCall(method, params.toString())
+                parseCallEnvelope(raw)
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
         }
 
     internal fun parseEnvelope(raw: String?): Result<JSONObject> {

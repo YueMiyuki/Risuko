@@ -1,11 +1,13 @@
 package app.risuko.mobile.bridge
 
 import android.app.Application
+import android.content.Context
 import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.risuko.mobile.MainActivity
 import app.risuko.mobile.RisukoForegroundService
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,6 +17,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 data class TaskCountsModel(
     val all: Int = 0,
@@ -104,15 +107,24 @@ data class RisukoUiState(
 }
 
 class RisukoViewModel(application: Application) : AndroidViewModel(application) {
-    private val _state = MutableStateFlow(RisukoUiState())
+    private val uiPrefs = application.getSharedPreferences("risuko_ui_prefs", Context.MODE_PRIVATE)
+    private val _state = MutableStateFlow(
+        RisukoUiState(dynamicColor = uiPrefs.getBoolean("dynamic_color", true)),
+    )
     val state: StateFlow<RisukoUiState> = _state.asStateFlow()
     private val pendingUris = mutableListOf<String>()
+    private val pendingFiles = mutableListOf<String>()
+    private var isBooted = false
+    private var loadLogsJob: Job? = null
 
     init {
         boot()
     }
 
     private fun boot() {
+        viewModelScope.launch {
+            RisukoBridge.events.collect { ev -> handleCoreEvent(ev) }
+        }
         viewModelScope.launch {
             val app = getApplication<Application>()
             val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -130,23 +142,49 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 showToast(initRes.exceptionOrNull()?.message ?: "Engine init failed")
                 return@launch
             }
-            loadConfigAndI18n()
+            loadConfigAndI18nInternal()
             refreshAuth()
-            refreshTasks()
+            refreshTasksInternal()
             refreshShares()
-            _state.update { it.copy(initialized = true) }
 
-            val queued = synchronized(pendingUris) {
-                val copy = pendingUris.toList()
+            val (queuedUris, queuedFiles) = synchronized(pendingUris) {
+                isBooted = true
+                _state.update { it.copy(initialized = true) }
+                val u = pendingUris.toList()
+                val f = pendingFiles.toList()
                 pendingUris.clear()
-                copy
+                pendingFiles.clear()
+                u to f
             }
-            for (uri in queued) {
+            for (uri in queuedUris) {
                 processIncomingUri(uri)
+            }
+            if (queuedFiles.isNotEmpty()) {
+                processIncomingFiles(queuedFiles)
             }
 
             launch {
-                RisukoBridge.events.collect { ev -> handleCoreEvent(ev) }
+                for (attempt in 0 until 15) {
+                    val res = RisukoBridge.call("get_missed_schedules")
+                    if (res.isSuccess) {
+                        val arr = res.getOrNull() as? JSONArray
+                        val gids = buildList {
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val obj = arr.optJSONObject(i)
+                                    val gid = obj?.optCleanString("gid") ?: arr.optString(i)
+                                    if (gid.isNotBlank() && gid != "null") add(gid)
+                                }
+                            }
+                        }
+                        if (gids.isNotEmpty()) {
+                            _state.update { it.copy(missedScheduleGids = gids) }
+                        }
+                        refreshTasksInternal()
+                        break
+                    }
+                    delay(300)
+                }
             }
             launch {
                 while (true) {
@@ -171,23 +209,99 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun syncForegroundNotification(
+        active: Int,
+        waiting: Int,
+        rawProgress: Double,
+        downloadSpeed: Long,
+        uploadSpeed: Long,
+    ) {
+        val app = getApplication<Application>()
+        val total = active + waiting
+        if (total > 0) {
+            val prog = if (rawProgress < 0.0 || active <= 0) {
+                -1
+            } else {
+                (rawProgress * 100.0).toInt().coerceIn(0, 100)
+            }
+            val detail = if (active > 0) {
+                "↓ ${formatBytes(downloadSpeed)}/s  ↑ ${formatBytes(uploadSpeed)}/s"
+            } else {
+                _state.value.t("task.waiting", "Waiting")
+            }
+            MainActivity.requestNotificationPermissionIfActive()
+            RisukoForegroundService.show(app, prog, total, detail)
+        } else {
+            RisukoForegroundService.hide(app)
+        }
+    }
+
+    private fun notifyForegroundActivityStarted() {
+        val app = getApplication<Application>()
+        val s = _state.value
+        val count = (s.counts.active + s.counts.waiting).coerceAtLeast(1)
+        val prog = if (s.overallProgress < 0.0 || s.counts.active <= 0) {
+            -1
+        } else {
+            (s.overallProgress * 100.0).toInt().coerceIn(0, 100)
+        }
+        val detail = if (s.downloadSpeed > 0L || s.uploadSpeed > 0L) {
+            "↓ ${formatBytes(s.downloadSpeed)}/s  ↑ ${formatBytes(s.uploadSpeed)}/s"
+        } else {
+            ""
+        }
+        MainActivity.requestNotificationPermissionIfActive()
+        RisukoForegroundService.show(app, prog, count, detail)
+    }
+
     private fun handleCoreEvent(ev: JSONObject) {
         when (ev.optCleanString("kind")) {
             "global-stat-updated" -> {
                 val dl = ev.optLong("download_speed", 0L)
                 val ul = ev.optLong("upload_speed", 0L)
                 val active = ev.optInt("num_active", 0)
-                val prog = (ev.optDouble("progress", 0.0) * 100.0).toInt().coerceIn(0, 100)
-                _state.update { it.copy(downloadSpeed = dl, uploadSpeed = ul, overallProgress = ev.optDouble("progress", 0.0)) }
-                val app = getApplication<Application>()
-                if (active > 0) {
-                    MainActivity.requestNotificationPermissionIfActive()
-                    RisukoForegroundService.show(app, prog, active, "↓ ${formatBytes(dl)}/s  ↑ ${formatBytes(ul)}/s")
-                } else {
-                    RisukoForegroundService.hide(app)
-                }
+                val waiting = ev.optInt("num_waiting", 0)
+                val rawProg = ev.optDouble("progress", -1.0)
+                _state.update { it.copy(downloadSpeed = dl, uploadSpeed = ul, overallProgress = rawProg) }
+                syncForegroundNotification(active, waiting, rawProg, dl, ul)
             }
-            "task-list-changed", "download-complete", "download-paused", "download-error" -> {
+            "download-complete" -> {
+                val s = _state.value
+                if (s.config.optBoolean("task-notification", true)) {
+                    val gid = ev.optCleanString("gid")
+                    val name = ev.optCleanString("name").ifBlank { gid }
+                    val seeded = ev.optBoolean("seeded", false)
+                    val title = if (seeded) {
+                        s.t("task.bt-download-complete-notify", "BT Download Completed, seeding...")
+                    } else {
+                        s.t("task.download-complete-notify", "Download Completed")
+                    }
+                    val body = if (seeded) {
+                        "$name\n${s.t("task.bt-download-complete-tips", "Tips: You can stop a task to end its seeding")}"
+                    } else {
+                        name
+                    }
+                    RisukoForegroundService.postTaskEventNotification(getApplication(), gid, title, body)
+                }
+                refreshTasks()
+            }
+            "download-error" -> {
+                val s = _state.value
+                if (s.config.optBoolean("task-notification", true) && !ev.optBoolean("will_retry", false)) {
+                    val gid = ev.optCleanString("gid")
+                    val name = ev.optCleanString("name").ifBlank { gid }
+                    val errorMessage = ev.optCleanString("error_message")
+                    val title = s.tArgs(
+                        "task.download-error-message",
+                        "Error occurred when downloading {{taskName}}",
+                        "taskName" to name,
+                    )
+                    val body = errorMessage.ifBlank { name }
+                    RisukoForegroundService.postTaskEventNotification(getApplication(), gid, title, body)
+                }
+                refreshTasks()
+            }
+            "task-list-changed", "download-paused" -> {
                 refreshTasks()
             }
             "share-updated" -> refreshShares()
@@ -208,58 +322,63 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
 
     fun loadConfigAndI18n() {
         viewModelScope.launch {
-            val cfgRes = RisukoBridge.call("get_config")
-            val cfg = cfgRes.getOrNull() as? JSONObject ?: JSONObject()
-            val systemLocale = java.util.Locale.getDefault().toLanguageTag()
-            val bundleRes = RisukoBridge.call(
-                "get_i18n_bundle",
-                JSONObject().put("systemLocale", systemLocale),
+            loadConfigAndI18nInternal()
+        }
+    }
+
+    private suspend fun loadConfigAndI18nInternal() {
+        val cfgRes = RisukoBridge.call("get_config")
+        val cfg = cfgRes.getOrNull() as? JSONObject ?: JSONObject()
+        val systemLocale = Locale.getDefault().toLanguageTag()
+        val bundleRes = RisukoBridge.call(
+            "get_i18n_bundle",
+            JSONObject().put("systemLocale", systemLocale),
+        )
+        val bundle = bundleRes.getOrNull() as? JSONObject ?: JSONObject()
+
+        val strObj = bundle.optJSONObject("strings")
+        val map = buildMap {
+            if (strObj != null) {
+                val keys = strObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    put(k, strObj.optString(k))
+                }
+            }
+        }
+        val locArr = bundle.optJSONArray("locales")
+        val locs = buildList {
+            if (locArr != null) {
+                for (i in 0 until locArr.length()) {
+                    val o = locArr.optJSONObject(i) ?: continue
+                    add(LocaleOptionModel(o.optString("tag"), o.optString("label"), o.optBoolean("rtl")))
+                }
+            }
+        }
+        val theme = cfg.optCleanString("theme", "auto")
+        val localePref = cfg.optCleanString("locale", "auto").ifBlank { "auto" }
+        val legalAccepted = cfg.optBoolean("legal-accepted", false)
+        val engineMode = cfg.optCleanString("engine-mode", "MAX")
+
+        _state.update {
+            it.copy(
+                config = cfg,
+                themePref = theme,
+                legalAccepted = legalAccepted,
+                engineMode = engineMode,
+                localePref = localePref,
+                locale = bundle.optString("locale", "en-US"),
+                isRtl = bundle.optBoolean("rtl", false),
+                strings = map,
+                availableLocales = locs,
             )
-            val bundle = bundleRes.getOrNull() as? JSONObject ?: JSONObject()
-
-            val strObj = bundle.optJSONObject("strings")
-            val map = buildMap {
-                if (strObj != null) {
-                    val keys = strObj.keys()
-                    while (keys.hasNext()) {
-                        val k = keys.next()
-                        put(k, strObj.optString(k))
-                    }
-                }
-            }
-            val locArr = bundle.optJSONArray("locales")
-            val locs = buildList {
-                if (locArr != null) {
-                    for (i in 0 until locArr.length()) {
-                        val o = locArr.optJSONObject(i) ?: continue
-                        add(LocaleOptionModel(o.optString("tag"), o.optString("label"), o.optBoolean("rtl")))
-                    }
-                }
-            }
-            val theme = cfg.optCleanString("theme", "auto")
-            val localePref = cfg.optCleanString("locale", "auto").ifBlank { "auto" }
-            val legalAccepted = cfg.optBoolean("legal-accepted", false)
-            val engineMode = cfg.optCleanString("engine-mode", "MAX")
-
-            _state.update {
-                it.copy(
-                    config = cfg,
-                    themePref = theme,
-                    legalAccepted = legalAccepted,
-                    engineMode = engineMode,
-                    localePref = localePref,
-                    locale = bundle.optString("locale", "en-US"),
-                    isRtl = bundle.optBoolean("rtl", false),
-                    strings = map,
-                    availableLocales = locs,
-                )
-            }
         }
     }
 
     fun acceptLegal() {
         savePreference(JSONObject().put("legal-accepted", true))
         _state.update { it.copy(legalAccepted = true) }
+        MainActivity.requestNotificationPermissionIfActive()
     }
 
     fun savePreference(patch: JSONObject, onDone: (() -> Unit)? = null) {
@@ -268,7 +387,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             if (res.isFailure) {
                 showToast(res.exceptionOrNull()?.message ?: _state.value.t("preferences.save-fail-message", "Save failed"))
             } else {
-                loadConfigAndI18n()
+                loadConfigAndI18nInternal()
                 onDone?.invoke()
             }
         }
@@ -310,101 +429,169 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshTasks() {
         viewModelScope.launch {
-            val s = _state.value
-            val params = JSONObject()
-                .put("view", s.filter)
-                .put("filterText", s.searchQuery)
-                .put("filterTag", s.selectedTag)
-                .put("sortBy", s.sortBy)
-                .put("sortDesc", s.sortDesc)
-            val res = RisukoBridge.call("list_tasks", params).getOrNull() as? JSONObject ?: return@launch
-            val parsedTasks = parseTaskList(res.optJSONArray("tasks"))
-            val countsObj = res.optJSONObject("counts")
-            val counts = if (countsObj != null) {
-                TaskCountsModel(
-                    all = countsObj.optInt("all"),
-                    active = countsObj.optInt("active"),
-                    waiting = countsObj.optInt("waiting"),
-                    scheduled = countsObj.optInt("scheduled"),
-                    completed = countsObj.optInt("completed"),
-                    stopped = countsObj.optInt("stopped"),
-                )
-            } else TaskCountsModel()
-            val tagsArr = res.optJSONArray("tags")
-            val tags = buildList {
-                if (tagsArr != null) {
-                    for (i in 0 until tagsArr.length()) add(tagsArr.optString(i))
-                }
-            }
-            _state.update {
-                it.copy(
-                    tasks = parsedTasks,
-                    counts = counts,
-                    tags = tags,
-                    downloadSpeed = res.optLong("downloadSpeed", it.downloadSpeed),
-                    uploadSpeed = res.optLong("uploadSpeed", it.uploadSpeed),
-                    overallProgress = res.optDouble("overallProgress", it.overallProgress),
-                )
-            }
+            refreshTasksInternal()
         }
     }
 
-    fun addUris(uris: List<String>, outs: List<String>?, options: JSONObject, onSuccess: () -> Unit) {
+    private suspend fun refreshTasksInternal() {
+        val s = _state.value
+        val params = JSONObject()
+            .put("view", s.filter)
+            .put("filterText", s.searchQuery)
+            .put("filterTag", s.selectedTag)
+            .put("sortBy", s.sortBy)
+            .put("sortDesc", s.sortDesc)
+        val res = RisukoBridge.call("list_tasks", params).getOrNull() as? JSONObject ?: return
+        val parsedTasks = parseTaskList(res.optJSONArray("tasks"))
+        val countsObj = res.optJSONObject("counts")
+        val counts = if (countsObj != null) {
+            TaskCountsModel(
+                all = countsObj.optInt("all"),
+                active = countsObj.optInt("active"),
+                waiting = countsObj.optInt("waiting"),
+                scheduled = countsObj.optInt("scheduled"),
+                completed = countsObj.optInt("completed"),
+                stopped = countsObj.optInt("stopped"),
+            )
+        } else TaskCountsModel()
+        val tagsArr = res.optJSONArray("tags")
+        val tags = buildList {
+            if (tagsArr != null) {
+                for (i in 0 until tagsArr.length()) add(tagsArr.optString(i))
+            }
+        }
+        val dl = res.optLong("downloadSpeed", s.downloadSpeed)
+        val ul = res.optLong("uploadSpeed", s.uploadSpeed)
+        val rawProg = res.optDouble("overallProgress", -1.0)
+        _state.update {
+            it.copy(
+                tasks = parsedTasks,
+                counts = counts,
+                tags = tags,
+                downloadSpeed = dl,
+                uploadSpeed = ul,
+                overallProgress = rawProg,
+            )
+        }
+        syncForegroundNotification(counts.active, counts.waiting, rawProg, dl, ul)
+    }
+
+    fun addUris(
+        uris: List<String>,
+        outs: List<String>?,
+        options: JSONObject,
+        mirrorMode: Boolean = false,
+        onDone: (Boolean) -> Unit,
+    ) {
         viewModelScope.launch {
             val params = JSONObject()
                 .put("uris", JSONArray(uris))
                 .put("options", options)
+                .put("mirrorMode", mirrorMode)
             if (!outs.isNullOrEmpty()) {
                 params.put("outs", JSONArray(outs))
             }
             val res = RisukoBridge.call("add_uri", params)
             if (res.isFailure) {
                 showToast(res.exceptionOrNull()?.message ?: "Add task failed")
+                onDone(false)
             } else {
+                notifyForegroundActivityStarted()
                 refreshTasks()
-                onSuccess()
+                onDone(true)
             }
         }
     }
 
-    fun addLocalMetadataFiles(paths: List<String>, options: JSONObject, onSuccess: () -> Unit) {
+    fun addLocalMetadataFiles(paths: List<String>, options: JSONObject, onDone: (Boolean) -> Unit) {
         viewModelScope.launch {
-            val torrents = paths.filter { it.lowercase().endsWith(".torrent") || (!it.lowercase().endsWith(".nzb") && !it.lowercase().endsWith(".meta4") && !it.lowercase().endsWith(".metalink")) }
-            val nzbs = paths.filter { it.lowercase().endsWith(".nzb") }
-            val metalinks = paths.filter { it.lowercase().endsWith(".meta4") || it.lowercase().endsWith(".metalink") }
-            var err: String? = null
-            if (torrents.isNotEmpty()) {
-                val r = RisukoBridge.call("add_torrent_files", JSONObject().put("paths", JSONArray(torrents)).put("options", options))
-                if (r.isFailure) err = r.exceptionOrNull()?.message
+            val torrents = paths.filter {
+                val lower = it.lowercase(Locale.ROOT)
+                lower.endsWith(".torrent") || (!lower.endsWith(".nzb") && !lower.endsWith(".meta4") && !lower.endsWith(".metalink"))
             }
-            if (nzbs.isNotEmpty()) {
-                val r = RisukoBridge.call("add_nzb_files", JSONObject().put("paths", JSONArray(nzbs)).put("options", options))
-                if (r.isFailure) err = r.exceptionOrNull()?.message
+            val nzbs = paths.filter { it.lowercase(Locale.ROOT).endsWith(".nzb") }
+            val metalinks = paths.filter {
+                val lower = it.lowercase(Locale.ROOT)
+                lower.endsWith(".meta4") || lower.endsWith(".metalink")
             }
-            if (metalinks.isNotEmpty()) {
-                val r = RisukoBridge.call("add_metalink_files", JSONObject().put("paths", JSONArray(metalinks)).put("options", options))
-                if (r.isFailure) err = r.exceptionOrNull()?.message
+            val errors = mutableListOf<String>()
+            var addedAny = false
+            suspend fun submitBatch(method: String, batch: List<String>) {
+                if (batch.isEmpty()) return
+                val res = RisukoBridge.call(method, JSONObject().put("paths", JSONArray(batch)).put("options", options))
+                if (res.isFailure) {
+                    errors.add(res.exceptionOrNull()?.message ?: "Add task failed")
+                    return
+                }
+                val arr = res.getOrNull() as? JSONArray
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val itemErr = item.optNullableString("error")
+                        if (itemErr != null) {
+                            errors.add(itemErr)
+                        } else if (item.optNullableString("gid") != null) {
+                            addedAny = true
+                        }
+                    }
+                } else {
+                    addedAny = true
+                }
             }
-            if (err != null) {
-                showToast(err)
-            } else {
+            submitBatch("add_torrent_files", torrents)
+            submitBatch("add_nzb_files", nzbs)
+            submitBatch("add_metalink_files", metalinks)
+            if (addedAny) {
+                notifyForegroundActivityStarted()
                 refreshTasks()
-                onSuccess()
             }
+            if (errors.isNotEmpty()) {
+                showToast(errors.joinToString("\n"))
+                onDone(false)
+            } else {
+                onDone(true)
+            }
+        }
+    }
+
+    fun startTaskNow(gid: String) {
+        viewModelScope.launch {
+            val res = RisukoBridge.call("start_task_now", JSONObject().put("gid", gid))
+            if (res.isFailure) {
+                showToast(res.exceptionOrNull()?.message ?: "Failed to start task")
+            } else {
+                notifyForegroundActivityStarted()
+            }
+            refreshTasks()
         }
     }
 
     fun pauseOrResumeTask(task: TaskItemModel) {
         viewModelScope.launch {
-            val method = if (task.status == "active" || task.status == "waiting") "pause_task" else "unpause_task"
-            RisukoBridge.call(method, JSONObject().put("gid", task.gid))
+            val (method, resuming) = when (task.status) {
+                "active", "waiting" -> "pause_task" to false
+                "scheduled" -> "start_task_now" to true
+                "removed" -> "restart_task" to true
+                else -> "unpause_task" to true
+            }
+            val res = RisukoBridge.call(method, JSONObject().put("gid", task.gid))
+            if (res.isFailure) {
+                showToast(res.exceptionOrNull()?.message ?: "Action failed")
+            } else if (resuming) {
+                notifyForegroundActivityStarted()
+            }
             refreshTasks()
         }
     }
 
     fun restartTask(gid: String) {
         viewModelScope.launch {
-            RisukoBridge.call("restart_task", JSONObject().put("gid", gid))
+            val res = RisukoBridge.call("restart_task", JSONObject().put("gid", gid))
+            if (res.isFailure) {
+                showToast(res.exceptionOrNull()?.message ?: "Restart failed")
+            } else {
+                notifyForegroundActivityStarted()
+            }
             refreshTasks()
         }
     }
@@ -519,7 +706,11 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun loadLogs(selectedFile: String? = null, level: String? = null, search: String? = null) {
-        viewModelScope.launch {
+        loadLogsJob?.cancel()
+        loadLogsJob = viewModelScope.launch {
+            if (!search.isNullOrBlank()) {
+                delay(200)
+            }
             val arr = RisukoBridge.call("list_log_files").getOrNull() as? JSONArray
             val files = buildList {
                 if (arr != null) {
@@ -559,35 +750,66 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             if (res.isFailure) {
                 showToast(res.exceptionOrNull()?.message ?: _state.value.t("sync.cloud-sync-fail", "Sync failed"))
             } else {
-                loadConfigAndI18n()
+                loadConfigAndI18nInternal()
                 showToast(_state.value.t("sync.cloud-sync-success", "Settings synced successfully"))
             }
         }
     }
 
-    fun handleIncomingUri(uri: String) {
-        if (!_state.value.initialized) {
-            synchronized(pendingUris) {
-                pendingUris.add(uri)
-            }
-            return
+    fun stopEngine(onStopped: (() -> Unit)? = null) {
+        viewModelScope.launch {
+            RisukoForegroundService.hide(getApplication())
+            RisukoBridge.call("stop_engine")
+            onStopped?.invoke()
         }
-        processIncomingUri(uri)
+    }
+
+    fun handleIncomingUri(uri: String) {
+        val ready = synchronized(pendingUris) {
+            if (!isBooted) {
+                pendingUris.add(uri)
+                false
+            } else {
+                true
+            }
+        }
+        if (ready) {
+            processIncomingUri(uri)
+        }
+    }
+
+    fun handleIncomingFiles(files: List<String>) {
+        if (files.isEmpty()) return
+        val ready = synchronized(pendingUris) {
+            if (!isBooted) {
+                pendingFiles.addAll(files)
+                false
+            } else {
+                true
+            }
+        }
+        if (ready) {
+            processIncomingFiles(files)
+        }
+    }
+
+    private fun processIncomingFiles(files: List<String>) {
+        _state.update { it.copy(pendingAddFiles = (it.pendingAddFiles + files).distinct()) }
     }
 
     private fun processIncomingUri(uri: String) {
-        val lower = uri.lowercase()
+        val lower = uri.lowercase(Locale.ROOT)
         when {
             lower.startsWith("risuko://auth") -> {
                 val code = android.net.Uri.parse(uri).getQueryParameter("code")
                 if (!code.isNullOrBlank()) {
                     viewModelScope.launch {
                         val res = RisukoBridge.call("complete_github_login", JSONObject().put("code", code))
-                        val outcome = (res.getOrNull() as? String)?.trim()?.lowercase()
+                        val outcome = (res.getOrNull() as? String)?.trim()?.lowercase(Locale.ROOT)
                         refreshAuth()
                         when (outcome) {
                             "signed-in" -> {
-                                loadConfigAndI18n()
+                                loadConfigAndI18nInternal()
                                 showToast(_state.value.t("sync.login-verify-success", "Logged in successfully"))
                             }
                             else -> {
@@ -601,7 +823,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 _state.update { it.copy(pendingShareCode = uri) }
             }
             lower.startsWith("content://") || lower.endsWith(".torrent") || lower.endsWith(".nzb") || lower.endsWith(".meta4") || lower.endsWith(".metalink") -> {
-                _state.update { it.copy(pendingAddFiles = listOf(uri)) }
+                processIncomingFiles(listOf(uri))
             }
             else -> {
                 _state.update { it.copy(pendingAddUri = uri) }
@@ -614,6 +836,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setDynamicColor(enabled: Boolean) {
+        uiPrefs.edit().putBoolean("dynamic_color", enabled).apply()
         _state.update { it.copy(dynamicColor = enabled) }
     }
 
@@ -652,13 +875,34 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                     !firstUri.isNullOrBlank() -> firstUri
                     else -> gid
                 }
-                val protocol = when {
-                    obj.has("bittorrent") && !obj.isNull("bittorrent") -> "BT"
-                    obj.has("ed2k") && !obj.isNull("ed2k") -> "eD2K"
-                    obj.has("usenet") && !obj.isNull("usenet") -> "Usenet"
-                    firstUri?.lowercase()?.startsWith("magnet:") == true -> "Magnet"
-                    firstUri?.lowercase()?.startsWith("ftp://") == true -> "FTP"
-                    else -> "HTTP"
+                val kind = obj.optCleanString("kind").lowercase(Locale.ROOT)
+                val uriLower = firstUri?.lowercase(Locale.ROOT).orEmpty()
+                val protocol = when (kind) {
+                    "torrent" -> if (uriLower.startsWith("magnet:")) "Magnet" else "BT"
+                    "ed2k" -> "eD2K"
+                    "usenet" -> "Usenet"
+                    "ftp" -> when {
+                        uriLower.startsWith("sftp://") -> "SFTP"
+                        uriLower.startsWith("ftps://") -> "FTPS"
+                        else -> "FTP"
+                    }
+                    "m3u8" -> "HLS"
+                    "metalink" -> "Metalink"
+                    "media" -> "Media"
+                    "adc" -> "ADC"
+                    "gnutella" -> "Gnutella"
+                    "g2" -> "G2"
+                    "http" -> "HTTP"
+                    else -> when {
+                        obj.has("bittorrent") && !obj.isNull("bittorrent") -> "BT"
+                        obj.has("ed2k") && !obj.isNull("ed2k") -> "eD2K"
+                        obj.has("usenet") && !obj.isNull("usenet") -> "Usenet"
+                        uriLower.startsWith("magnet:") -> "Magnet"
+                        uriLower.startsWith("sftp://") -> "SFTP"
+                        uriLower.startsWith("ftps://") -> "FTPS"
+                        uriLower.startsWith("ftp://") -> "FTP"
+                        else -> "HTTP"
+                    }
                 }
                 val dir = obj.optCleanString("dir")
                 out.add(
@@ -684,10 +928,10 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         fun formatBytes(bytes: Long): String {
             if (bytes < 1024L) return "${bytes} B"
             val kb = bytes / 1024.0
-            if (kb < 1024.0) return String.format("%.1f KB", kb)
+            if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
             val mb = kb / 1024.0
-            if (mb < 1024.0) return String.format("%.1f MB", mb)
-            return String.format("%.2f GB", mb / 1024.0)
+            if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
+            return String.format(Locale.US, "%.2f GB", mb / 1024.0)
         }
     }
 }
