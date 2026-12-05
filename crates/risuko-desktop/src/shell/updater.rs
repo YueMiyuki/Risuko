@@ -227,17 +227,29 @@ fn validate_trusted_comment(
     Ok(())
 }
 
+fn decode_minisign_pubkey(pubkey_text: &str) -> Result<minisign_verify::PublicKey, String> {
+    let trimmed = pubkey_text.trim();
+    if trimmed.is_empty() {
+        return Err("No signing public key configured".to_string());
+    }
+    if trimmed.starts_with("untrusted comment:") {
+        return minisign_verify::PublicKey::decode(trimmed).map_err(|e| e.to_string());
+    }
+    if let Ok(pk) = minisign_verify::PublicKey::from_base64(trimmed) {
+        return Ok(pk);
+    }
+    let decoded = decode_base64_standard(trimmed)?;
+    let utf8 = String::from_utf8(decoded).map_err(|e| format!("Invalid UTF-8 public key: {e}"))?;
+    minisign_verify::PublicKey::decode(utf8.trim()).map_err(|e| e.to_string())
+}
+
 pub fn verify_minisign_payload(
     payload: &[u8],
     signature_text: &str,
     expected_file: Option<&str>,
     expected_version: Option<&str>,
 ) -> Result<(), String> {
-    let pubkey = UPDATER_PUBKEY.trim();
-    if pubkey.is_empty() {
-        return Err("No signing public key configured".to_string());
-    }
-    let pk = minisign_verify::PublicKey::from_base64(pubkey).map_err(|e| e.to_string())?;
+    let pk = decode_minisign_pubkey(UPDATER_PUBKEY)?;
     let sig = decode_minisign_signature(signature_text)?;
     pk.verify(payload, &sig, false).map_err(|e| e.to_string())?;
     validate_trusted_comment(sig.trusted_comment(), expected_file, expected_version)
@@ -245,7 +257,10 @@ pub fn verify_minisign_payload(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_base64_standard, is_newer_version, validate_trusted_comment, UpdateInfo};
+    use super::{
+        decode_base64_standard, decode_minisign_pubkey, is_newer_version, validate_trusted_comment,
+        UpdateInfo,
+    };
 
     #[test]
     fn trusted_comment_validation_checks_file_and_version() {
@@ -293,5 +308,17 @@ mod tests {
             b"untrusted comment: test"
         );
         assert!(decode_base64_standard("not!valid").is_err());
+    }
+
+    #[test]
+    fn pubkey_decoder_accepts_bare_raw_and_tauri_base64_formats() {
+        let bare = "RWTd4Yzh9GXgnM46g1U78JdfLJDLxX+n8kRPAkn/Vdhm6KLi7JHknZSn";
+        let raw_two_line = format!("untrusted comment: minisign public key\n{bare}\n");
+        let tauri_b64 = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUldUZDRZemg5R1hnbk00NmcxVTc4SmRmTEpETHhYK244a1JQQWtuL1ZkaG02S0xpN0pIa25aU24K";
+        assert!(decode_minisign_pubkey(bare).is_ok());
+        assert!(decode_minisign_pubkey(&raw_two_line).is_ok());
+        assert!(decode_minisign_pubkey(tauri_b64).is_ok());
+        assert!(decode_minisign_pubkey("").is_err());
+        assert!(decode_minisign_pubkey("not-a-valid-key").is_err());
     }
 }
