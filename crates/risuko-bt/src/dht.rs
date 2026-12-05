@@ -709,9 +709,9 @@ impl Dht {
     }
 
     pub async fn shutdown(&self) {
-        self.persist_routing_state().await;
         self.shutdown.store(true, Ordering::Release);
         self.stop_tasks();
+        self.persist_routing_state().await;
     }
 }
 
@@ -981,8 +981,11 @@ impl Dht {
             .unwrap_or_default();
         let dht = Dht::spawn_with_options(proxy, options).await?;
         dht.add_bootstrap_nodes(preserved);
-        let warm = dht.clone();
-        tokio::spawn(async move { warm.bootstrap().await });
+        #[cfg(not(test))]
+        {
+            let warm = dht.clone();
+            tokio::spawn(async move { warm.bootstrap().await });
+        }
         Ok(dht)
     }
 
@@ -1893,6 +1896,9 @@ impl Dht {
     }
 
     async fn bootstrap_for(self: &Arc<Self>, target: Id20) {
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let mut rx = self.get_peers_stream(target, Duration::from_secs(15), None);
         while rx.recv().await.is_some() {}
     }
