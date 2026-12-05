@@ -26,12 +26,13 @@ const ARIA2NEXT_VERSION: &str = "1.37.0";
 
 const RPC_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const RPC_BLOCKED_OPTION_STEM: &str = "risukocompletionscript";
-const RPC_BLOCKED_OPTION_NAMES: [&str; 5] = [
+const RPC_BLOCKED_OPTION_NAMES: [&str; 6] = [
     "usenetprofiles",
     "uploadsinkid",
     "risukoseedinplace",
     "risukorpcuntrusted",
     "risukoresumed",
+    "risukocookiemirrors",
 ];
 const RPC_SECRET_MASK: &str = "********";
 const RPC_SECRET_OPTIONS: [&str; 7] = [
@@ -1063,13 +1064,31 @@ fn mask_secret_options(mut options: Value) -> Value {
 }
 
 fn redact_uri_entry(entry: &mut Value) {
-    if let Some(cleaned) = entry
-        .get("uri")
-        .and_then(Value::as_str)
-        .map(redact_url_credentials)
-    {
-        if let Some(slot) = entry.get_mut("uri") {
-            *slot = Value::String(cleaned);
+    if let Value::String(s) = entry {
+        *s = redact_url_credentials(s);
+        return;
+    }
+    for key in ["uri", "currentUri"] {
+        if let Some(cleaned) = entry
+            .get(key)
+            .and_then(Value::as_str)
+            .map(redact_url_credentials)
+        {
+            if let Some(slot) = entry.get_mut(key) {
+                *slot = Value::String(cleaned);
+            }
+        }
+    }
+}
+
+fn redact_file_path(map: &mut Map<String, Value>) {
+    if let Some(raw) = map.get("path").and_then(Value::as_str) {
+        if let Ok(mut parsed) = url::Url::parse(raw.trim()) {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+                map.insert("path".to_string(), Value::String(parsed.to_string()));
+            }
         }
     }
 }
@@ -1085,14 +1104,28 @@ fn redact_task_value(mut value: Value) -> Value {
         Value::Object(map) => {
             if let Some(Value::Array(files)) = map.get_mut("files") {
                 for file in files.iter_mut() {
-                    if let Some(Value::Array(uris)) = file.get_mut("uris") {
-                        for u in uris.iter_mut() {
-                            redact_uri_entry(u);
+                    if let Some(file_map) = file.as_object_mut() {
+                        redact_file_path(file_map);
+                        if let Some(Value::Array(uris)) = file_map.get_mut("uris") {
+                            for u in uris.iter_mut() {
+                                redact_uri_entry(u);
+                            }
                         }
                     }
                 }
             }
-            if map.contains_key("uri") {
+            if let Some(Value::Array(uris)) = map.get_mut("uris") {
+                for u in uris.iter_mut() {
+                    redact_uri_entry(u);
+                }
+            }
+            if let Some(Value::Array(servers)) = map.get_mut("servers") {
+                for s in servers.iter_mut() {
+                    redact_uri_entry(s);
+                }
+            }
+            redact_file_path(map);
+            if map.contains_key("uri") || map.contains_key("currentUri") {
                 redact_uri_entry(&mut value);
             }
         }
@@ -1155,6 +1188,26 @@ fn validate_rpc_network_options(
                 return Err(invalid_params(
                     "doh-url must be a public https:// endpoint".into(),
                 ));
+            }
+        }
+    }
+    if let Some(val) = opts.get("doh-bootstrap") {
+        let raw = val
+            .as_str()
+            .ok_or_else(|| invalid_params("doh-bootstrap must be a string".into()))?
+            .trim();
+        for entry in raw
+            .split([',', ' ', '\t', '\r', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ip: std::net::IpAddr = entry
+                .parse()
+                .map_err(|_| invalid_params(format!("Invalid doh-bootstrap IP entry: {entry}")))?;
+            if !risuko_bt::webseed::is_allowed_destination(ip) {
+                return Err(invalid_params(format!(
+                    "doh-bootstrap entry must be a public IP: {entry}"
+                )));
             }
         }
     }
@@ -1229,11 +1282,10 @@ async fn check_save_options(
         .into_iter()
         .chain(rpc_paths::FILE_OPTIONS)
         .any(|key| options.contains_key(key));
-    if !names_a_path {
-        return Ok(());
-    }
     let current = current_options(state).await;
-    if rpc_paths::allows_any_dir(&current) {
+    let allow_any_dir = rpc_paths::allows_any_dir(&current);
+    validate_rpc_network_options(options, state.secret.is_empty(), allow_any_dir)?;
+    if !names_a_path || allow_any_dir {
         return Ok(());
     }
     rpc_paths::check_file_options(options).map_err(invalid_params)?;
@@ -1432,6 +1484,7 @@ fn dispatch_method<'a>(
                 Ok(Value::String(gid))
             }
 
+            #[cfg(feature = "usenet")]
             "risuko.addNzb" => {
                 let nzb_b64 = params
                     .first()
@@ -1541,8 +1594,9 @@ fn dispatch_method<'a>(
 
             "risuko.changeOption" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
-                let opts = task_options(&params, 1);
+                let mut opts = task_options(&params, 1);
                 check_save_options(state, &opts).await?;
+                stamp_rpc_untrusted(state, &mut opts).await;
                 state.manager.change_option(&gid, opts).await?;
                 Ok(Value::String("OK".into()))
             }
@@ -1557,6 +1611,21 @@ fn dispatch_method<'a>(
                     drop_masked_secrets(options);
                 }
                 check_task_patch(state, &patch).await?;
+                let has_changes = patch.uris.is_some()
+                    || patch.dir.is_some()
+                    || patch.out.is_some()
+                    || patch
+                        .trackers
+                        .as_ref()
+                        .is_some_and(|t| t.iter().any(|s| !s.trim().is_empty()))
+                    || patch.options.as_ref().is_some_and(|o| !o.is_empty());
+                if has_changes {
+                    let mut stamped = patch.options.take().unwrap_or_default();
+                    stamp_rpc_untrusted(state, &mut stamped).await;
+                    if !stamped.is_empty() {
+                        patch.options = Some(stamped);
+                    }
+                }
                 let outcome = state.manager.update_task(&gid, patch).await?;
                 serde_json::to_value(outcome).map_err(|e| RpcError::from(e.to_string()))
             }
@@ -1659,7 +1728,12 @@ fn dispatch_method<'a>(
 
             "risuko.getFiles" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
-                state.manager.get_files(&gid).await.map_err(RpcError::from)
+                state
+                    .manager
+                    .get_files(&gid)
+                    .await
+                    .map(redact_task_value)
+                    .map_err(RpcError::from)
             }
 
             "risuko.getServers" => {
@@ -1668,6 +1742,7 @@ fn dispatch_method<'a>(
                     .manager
                     .get_servers(&gid)
                     .await
+                    .map(redact_task_value)
                     .map_err(RpcError::from)
             }
 
@@ -1710,34 +1785,21 @@ fn dispatch_method<'a>(
                 Ok(Value::String("OK".into()))
             }
 
-            "risuko.getVersion" => Ok(match state.compat {
-                RpcCompatMode::Aria2Next => json!({
-                    "version": ARIA2NEXT_VERSION,
-                    "product": ARIA2NEXT_PRODUCT,
-                    "rpcVersion": "1",
-                    "enabledFeatures": [
-                        "HTTP",
-                        "HTTPS",
-                        "FTP",
-                        "FTPS",
-                        "SFTP",
-                        "BitTorrent",
-                        "JSON-RPC",
-                    ]
-                }),
-                RpcCompatMode::Standard => json!({
-                    "version": ENGINE_VERSION,
-                    "enabledFeatures": [
-                        "HTTP",
-                        "HTTPS",
-                        "FTP",
-                        "FTPS",
-                        "SFTP",
-                        "BitTorrent",
-                        "JSON-RPC",
-                    ]
-                }),
-            }),
+            "risuko.getVersion" => {
+                let features = enabled_features();
+                Ok(match state.compat {
+                    RpcCompatMode::Aria2Next => json!({
+                        "version": ARIA2NEXT_VERSION,
+                        "product": ARIA2NEXT_PRODUCT,
+                        "rpcVersion": "1",
+                        "enabledFeatures": features,
+                    }),
+                    RpcCompatMode::Standard => json!({
+                        "version": ENGINE_VERSION,
+                        "enabledFeatures": features,
+                    }),
+                })
+            }
 
             "risuko.listRoutingRules" => {
                 let rules = state.manager.list_routing_rules().await;
@@ -1844,12 +1906,26 @@ fn dispatch_method<'a>(
     })
 }
 
+fn enabled_features() -> Vec<&'static str> {
+    vec![
+        "HTTP",
+        "HTTPS",
+        "FTP",
+        "FTPS",
+        #[cfg(feature = "sftp")]
+        "SFTP",
+        "BitTorrent",
+        "JSON-RPC",
+    ]
+}
+
 fn list_methods() -> Value {
     let risuko_methods = [
         "addUri",
         "addMedia",
         "addTorrent",
         "addMetalink",
+        #[cfg(feature = "usenet")]
         "addNzb",
         "addEd2k",
         "remove",
@@ -2406,6 +2482,7 @@ mod tests {
         assert!(keys.is_empty());
     }
 
+    #[cfg(feature = "usenet")]
     #[test]
     fn list_methods_advertises_nzb_endpoint() {
         let methods = list_methods();
@@ -3061,6 +3138,7 @@ mod tests {
                 vec![json!("AAAA"), json!([]), options.clone()],
             ),
             ("aria2.addMetalink", vec![json!("AAAA"), options.clone()]),
+            #[cfg(feature = "usenet")]
             ("risuko.addNzb", vec![json!("AAAA"), options.clone()]),
             (
                 "risuko.addMedia",
@@ -3823,5 +3901,207 @@ mod tests {
             let response = call(&state, "aria2.remove", vec![json!(gid)]).await;
             assert_eq!(response["result"], json!(gid), "{response}");
         }
+    }
+
+    #[tokio::test]
+    async fn per_task_rpc_methods_enforce_network_and_no_secret_guards() {
+        let (no_secret, _dir1) = make_rpc_state("").await;
+        let call_open = |method: &str, params: Vec<Value>| {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": "1",
+                "method": method,
+                "params": params,
+            });
+            process_single_request(&no_secret, req)
+        };
+
+        let proxy_opt = json!({"all-proxy": "http://127.0.0.1:8080", "pause": "true"});
+        let ed2k_opt = json!({"ed2k-server": "1.2.3.4:4661", "pause": "true"});
+        let open_calls = [
+            (
+                "aria2.addUri",
+                vec![json!(["http://127.0.0.1:1/a.bin"]), proxy_opt.clone()],
+            ),
+            (
+                "risuko.addEd2k",
+                vec![
+                    json!("ed2k://|file|a.bin|1|0123456789ABCDEF0123456789ABCDEF|/"),
+                    ed2k_opt.clone(),
+                ],
+            ),
+            (
+                "risuko.addMedia",
+                vec![
+                    json!("https://www.youtube.com/watch?v=x"),
+                    proxy_opt.clone(),
+                ],
+            ),
+            (
+                "aria2.addTorrent",
+                vec![json!("AAAA"), json!([]), proxy_opt.clone()],
+            ),
+            ("aria2.addMetalink", vec![json!("AAAA"), proxy_opt.clone()]),
+            #[cfg(feature = "usenet")]
+            ("risuko.addNzb", vec![json!("AAAA"), proxy_opt.clone()]),
+        ];
+        for (method, params) in open_calls {
+            let resp = call_open(method, params).await.unwrap();
+            assert!(refused(&resp), "{method}: {resp}");
+        }
+
+        let added = call_open(
+            "aria2.addUri",
+            vec![
+                json!(["http://127.0.0.1:1/base.bin"]),
+                json!({"pause": "true"}),
+            ],
+        )
+        .await
+        .unwrap();
+        let gid = added["result"].as_str().unwrap().to_string();
+        for (method, params) in [
+            ("aria2.changeOption", vec![json!(gid), proxy_opt.clone()]),
+            (
+                "risuko.updateTask",
+                vec![json!(gid), json!({"options": ed2k_opt})],
+            ),
+        ] {
+            let resp = call_open(method, params).await.unwrap();
+            assert!(refused(&resp), "{method}: {resp}");
+        }
+
+        let (authed, _dir2) = make_rpc_state("secret").await;
+        let bad_ed2k = json!({"ed2k-server": "127.0.0.1:4661", "pause": "true"});
+        let resp = call(
+            &authed,
+            "risuko.addEd2k",
+            vec![
+                json!("ed2k://|file|a.bin|1|0123456789ABCDEF0123456789ABCDEF|/"),
+                bad_ed2k.clone(),
+            ],
+        )
+        .await;
+        assert!(refused(&resp), "{resp}");
+
+        for bad_boot in [
+            json!("not-an-ip"),
+            json!("127.0.0.1"),
+            json!("10.0.0.1"),
+            json!("169.254.169.254"),
+            json!("::1"),
+            json!("fe80::1"),
+            json!("1.1.1.1, 192.168.1.1"),
+            json!(123),
+        ] {
+            let resp = call(
+                &authed,
+                "aria2.changeGlobalOption",
+                vec![json!({"doh-bootstrap": bad_boot})],
+            )
+            .await;
+            assert!(refused(&resp), "{bad_boot}: {resp}");
+        }
+        let ok_boot = call(
+            &authed,
+            "aria2.changeGlobalOption",
+            vec![json!({"doh-bootstrap": "1.1.1.1, 2606:4700:4700::1111"})],
+        )
+        .await;
+        assert_eq!(ok_boot["result"], "OK", "{ok_boot}");
+
+        let task_added = add_paused(&authed, json!({})).await;
+        let task_gid = task_added["result"].as_str().unwrap().to_string();
+        let resp = call(
+            &authed,
+            "aria2.changeOption",
+            vec![json!(task_gid), bad_ed2k.clone()],
+        )
+        .await;
+        assert!(refused(&resp), "{resp}");
+        let resp = call(
+            &authed,
+            "risuko.updateTask",
+            vec![json!(task_gid), json!({"options": bad_ed2k})],
+        )
+        .await;
+        assert!(refused(&resp), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn get_files_and_get_servers_redact_url_credentials() {
+        let (state, _dir) = make_rpc_state("secret").await;
+        let added = call(
+            &state,
+            "aria2.addUri",
+            vec![
+                json!(["https://alice:hunter2@files.example/archive.bin"]),
+                json!({"pause": "true"}),
+            ],
+        )
+        .await;
+        let gid = added["result"].as_str().unwrap().to_string();
+
+        let files = call(&state, "aria2.getFiles", vec![json!(gid)]).await;
+        let files_text = files.to_string();
+        assert!(!files_text.contains("hunter2"), "{files_text}");
+        assert!(!files_text.contains("alice"), "{files_text}");
+        assert_eq!(
+            files["result"][0]["uris"][0]["uri"],
+            json!("https://files.example/archive.bin")
+        );
+
+        let servers = call(&state, "aria2.getServers", vec![json!(gid)]).await;
+        let servers_text = servers.to_string();
+        assert!(!servers_text.contains("hunter2"), "{servers_text}");
+        assert!(!servers_text.contains("alice"), "{servers_text}");
+        assert_eq!(
+            servers["result"][0]["servers"][0]["uri"],
+            json!("https://files.example/archive.bin")
+        );
+        assert_eq!(
+            servers["result"][0]["servers"][0]["currentUri"],
+            json!("https://files.example/archive.bin")
+        );
+    }
+
+    #[tokio::test]
+    async fn change_option_and_update_task_stamp_rpc_untrusted() {
+        let (state, _dir) = make_rpc_state("secret").await;
+        let mut pause = Map::new();
+        pause.insert("pause".into(), json!("true"));
+        let gid1 = state
+            .manager
+            .add_http_task(vec!["https://trusted.example/1.bin".into()], pause.clone())
+            .await
+            .unwrap();
+        let gid2 = state
+            .manager
+            .add_http_task(vec!["https://trusted.example/2.bin".into()], pause)
+            .await
+            .unwrap();
+
+        let r1 = call(
+            &state,
+            "aria2.changeOption",
+            vec![json!(gid1), json!({"max-download-limit": "10K"})],
+        )
+        .await;
+        assert_eq!(r1["result"], "OK", "{r1}");
+        let opts1 = state.manager.get_option(&gid1).await.unwrap();
+        assert_eq!(opts1["risuko-rpc-untrusted"], json!(true));
+
+        let r2 = call(
+            &state,
+            "risuko.updateTask",
+            vec![
+                json!(gid2),
+                json!({"uris": ["https://redirected.example/2.bin"]}),
+            ],
+        )
+        .await;
+        assert!(r2.get("result").is_some(), "{r2}");
+        let opts2 = state.manager.get_option(&gid2).await.unwrap();
+        assert_eq!(opts2["risuko-rpc-untrusted"], json!(true));
     }
 }

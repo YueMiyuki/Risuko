@@ -45,29 +45,38 @@ pub(crate) fn check_save_dir(dir: &str, roots: &[PathBuf]) -> Result<(), String>
 }
 
 pub(crate) fn check_out_name(out: &str) -> Result<(), String> {
+    check_out_name_for_platform(out, cfg!(windows))
+}
+
+fn check_out_name_for_platform(out: &str, windows: bool) -> Result<(), String> {
     if out.is_empty() {
         return Ok(());
     }
     let trimmed = out.trim();
     let escapes = has_parent_step(out)
-        || out.contains(['/', '\\', ':', '\0', '\r', '\n'])
-        || trimmed.is_empty()
+        || out.contains(['/', '\\'])
         || trimmed == "."
         || trimmed == ".."
-        || trimmed.ends_with('.')
-        || out.ends_with(['.', ' '])
         || starts_at_home(out)
         || starts_at_home(trimmed)
-        || risuko_util::is_windows_device_name(trimmed)
         || [out, trimmed].into_iter().any(|name| {
             let path = Path::new(name);
             path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_)))
         });
     if escapes {
-        Err(out_refusal(out))
-    } else {
-        Ok(())
+        return Err(out_refusal(out));
     }
+    let invalid_name = out.contains(['\0', '\r', '\n'])
+        || trimmed.is_empty()
+        || (windows
+            && (out.contains(':')
+                || trimmed.ends_with('.')
+                || out.ends_with(['.', ' '])
+                || risuko_util::is_windows_device_name(trimmed)));
+    if invalid_name {
+        return Err(invalid_out_refusal(out));
+    }
+    Ok(())
 }
 
 pub(crate) fn check_task_options(
@@ -146,6 +155,12 @@ fn dir_refusal(dir: &str) -> String {
 fn out_refusal(out: &str) -> String {
     format!(
         "Saving as {out} is not allowed for RPC clients: the name leads outside the save folder. {SWITCH_HINT}"
+    )
+}
+
+fn invalid_out_refusal(out: &str) -> String {
+    format!(
+        "Saving as {out} is not allowed for RPC clients: it is not a valid file name. {SWITCH_HINT}"
     )
 }
 
@@ -473,14 +488,22 @@ mod tests {
             " ~/x.mp4",
             "~\\x.mp4",
             "~/.config/autostart/x.desktop",
-            "CON.txt",
-            "NUL",
-            "a:b.bin",
-            "file.bin.",
-            "file.bin ",
         ] {
             let error = check_out_name(out).unwrap_err();
             assert!(error.contains("not allowed for RPC clients"), "{error}");
+            assert!(error.contains("leads outside the save folder"), "{error}");
+        }
+        for out in ["a\0b.bin", "a\nb.bin", "a\rb.bin", "   "] {
+            let error = check_out_name(out).unwrap_err();
+            assert!(error.contains("not a valid file name"), "{out:?}: {error}");
+            assert!(!error.contains("leads outside the save folder"), "{error}");
+        }
+        for out in ["CON.txt", "NUL", "a:b.bin", "file.bin.", "file.bin "] {
+            assert!(check_out_name_for_platform(out, false).is_ok(), "{out:?}");
+            let error = check_out_name_for_platform(out, true).unwrap_err();
+            assert!(error.contains("not a valid file name"), "{out:?}: {error}");
+            assert!(!error.contains("leads outside the save folder"), "{error}");
+            assert_eq!(check_out_name(out).is_err(), cfg!(windows), "{out:?}");
         }
     }
 

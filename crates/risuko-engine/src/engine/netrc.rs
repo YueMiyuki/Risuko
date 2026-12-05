@@ -225,4 +225,23 @@ mod tests {
         let n = Netrc::parse(txt);
         assert!(n.lookup("example.com").is_some());
     }
+
+    #[test]
+    fn lookup_for_scheme_ignores_default_when_disallowed() {
+        let txt = "\
+            machine example.com login alice password s3cret\n\
+            default login guest password g\n";
+        let n = Netrc::parse(txt);
+        assert!(n.lookup_for_scheme("other.example.com", false).is_none());
+        assert_eq!(
+            n.lookup_for_scheme("other.example.com", true)
+                .and_then(|e| e.login.as_deref()),
+            Some("guest")
+        );
+        let matched = n
+            .lookup_for_scheme("example.com", false)
+            .expect("matching machine entry");
+        assert_eq!(matched.login.as_deref(), Some("alice"));
+        assert_eq!(matched.password.as_deref(), Some("s3cret"));
+    }
 }
