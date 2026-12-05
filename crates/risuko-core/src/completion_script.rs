@@ -73,6 +73,60 @@ pub struct ApprovalStore {
     declined: Mutex<HashSet<ScriptPair>>,
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(windows)]
+fn windows_pathext() -> Vec<String> {
+    let raw = std::env::var("PATHEXT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| ".EXE;.CMD;.BAT;.COM;.PS1;.VBS".to_string());
+    raw.split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ext| {
+            if ext.starts_with('.') {
+                ext.to_string()
+            } else {
+                format!(".{ext}")
+            }
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn resolve_windows_candidate(base: &Path) -> Option<PathBuf> {
+    if is_executable_file(base) {
+        return Some(base.to_path_buf());
+    }
+    let base_os = base.as_os_str();
+    for ext in windows_pathext() {
+        let mut with_ext = base_os.to_os_string();
+        with_ext.push(&ext);
+        let path = PathBuf::from(with_ext);
+        if is_executable_file(&path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn resolve_command_path(command: &str) -> Option<PathBuf> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -80,21 +134,36 @@ fn resolve_command_path(command: &str) -> Option<PathBuf> {
     }
     let candidate = Path::new(trimmed);
     if candidate.is_absolute() || trimmed.contains(['/', '\\']) {
-        return candidate.is_file().then(|| candidate.to_path_buf());
+        #[cfg(windows)]
+        {
+            return resolve_windows_candidate(candidate);
+        }
+        #[cfg(not(windows))]
+        {
+            return is_executable_file(candidate).then(|| candidate.to_path_buf());
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Some(found) = resolve_windows_candidate(&cwd.join(trimmed)) {
+                return Some(found);
+            }
+        }
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let direct = dir.join(trimmed);
-        if direct.is_file() {
-            return Some(direct);
-        }
         #[cfg(windows)]
         {
-            for ext in ["exe", "cmd", "bat", "com"] {
-                let with_ext = dir.join(format!("{trimmed}.{ext}"));
-                if with_ext.is_file() {
-                    return Some(with_ext);
-                }
+            if let Some(found) = resolve_windows_candidate(&dir.join(trimmed)) {
+                return Some(found);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let direct = dir.join(trimmed);
+            if is_executable_file(&direct) {
+                return Some(direct);
             }
         }
     }
@@ -133,19 +202,28 @@ impl ApprovalStore {
     }
 
     pub fn is_approved(&self, pair: &ScriptPair) -> bool {
-        let stored_hash = {
-            let guard = self.approved.lock().unwrap_or_else(PoisonError::into_inner);
-            match guard.get(pair) {
-                Some(hash) => hash.clone(),
-                None => return false,
-            }
+        let Some(stored_hash) = self.stored_hash(pair) else {
+            return false;
         };
         let current_hash = hash_command_executable(&pair.command);
-        match (stored_hash, current_hash) {
-            (Some(expected), Some(actual)) => expected == actual,
-            (None, None) => true,
-            _ => false,
-        }
+        hashes_match(stored_hash.as_deref(), current_hash.as_deref())
+    }
+
+    pub async fn is_approved_async(&self, pair: &ScriptPair) -> bool {
+        let Some(stored_hash) = self.stored_hash(pair) else {
+            return false;
+        };
+        let command = pair.command.clone();
+        let current_hash = tokio::task::spawn_blocking(move || hash_command_executable(&command))
+            .await
+            .ok()
+            .flatten();
+        hashes_match(stored_hash.as_deref(), current_hash.as_deref())
+    }
+
+    fn stored_hash(&self, pair: &ScriptPair) -> Option<Option<String>> {
+        let guard = self.approved.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(pair).cloned()
     }
 
     pub fn is_declined(&self, pair: &ScriptPair) -> bool {
@@ -199,6 +277,10 @@ impl ApprovalStore {
             .clear();
         let _ = std::fs::remove_file(&self.file);
     }
+}
+
+fn hashes_match(stored: Option<&str>, current: Option<&str>) -> bool {
+    matches!((stored, current), (Some(expected), Some(actual)) if expected == actual)
 }
 
 fn load_approvals(file: &Path) -> HashMap<ScriptPair, Option<String>> {
@@ -278,6 +360,7 @@ pub async fn run_script(
         .env("RISUKO_PATH", path)
         .env("RISUKO_HASH", hash)
         .env("RISUKO_STATUS", status)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -374,5 +457,32 @@ mod tests {
         assert!(store.is_approved(&pair));
         let reloaded = ApprovalStore::open_in(dir.path());
         assert!(reloaded.is_approved(&pair));
+    }
+
+    #[tokio::test]
+    async fn approval_store_rejects_unresolved_and_non_executable_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ApprovalStore::open_in(dir.path());
+        let missing = ScriptPair::new("/nonexistent/risuko-missing-script", "{path}");
+        store.approve(&missing).unwrap();
+        assert!(!store.is_approved(&missing));
+        assert!(!store.is_approved_async(&missing).await);
+
+        let script = dir.path().join("hook.sh");
+        std::fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+        let pair = ScriptPair::new(&script.to_string_lossy(), "{path}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+            store.approve(&pair).unwrap();
+            assert!(!store.is_approved(&pair));
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        store.approve(&pair).unwrap();
+        assert!(store.is_approved_async(&pair).await);
+
+        std::fs::write(&script, "#!/bin/sh\necho tampered\n").unwrap();
+        assert!(!store.is_approved_async(&pair).await);
     }
 }

@@ -51,6 +51,7 @@ pub enum CoreEvent {
         name: String,
         error_code: String,
         error_message: String,
+        will_retry: bool,
     },
     CloudflareChallenge {
         gid: String,
@@ -116,6 +117,7 @@ pub struct RuntimePolicies {
     stats_accum: Mutex<StatsAccumState>,
     retry_attempts: Mutex<HashMap<String, u32>>,
     retry_handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    retry_started_gids: Mutex<HashSet<String>>,
     low_speed_strikes: Mutex<HashMap<String, u32>>,
     low_speed_cooldown: Mutex<HashMap<String, u64>>,
     cloudflare_skip_hosts: Mutex<HashSet<String>>,
@@ -144,6 +146,7 @@ impl RuntimePolicies {
             stats_accum: Mutex::new(StatsAccumState::default()),
             retry_attempts: Mutex::new(HashMap::new()),
             retry_handles: Mutex::new(HashMap::new()),
+            retry_started_gids: Mutex::new(HashSet::new()),
             low_speed_strikes: Mutex::new(HashMap::new()),
             low_speed_cooldown: Mutex::new(HashMap::new()),
             cloudflare_skip_hosts: Mutex::new(HashSet::new()),
@@ -262,10 +265,14 @@ impl RuntimePolicies {
             return;
         }
         let this = self.clone();
+        let rt_handle = rt.clone();
         rt.spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(mgr) = engine::get_manager().await else {
+                    if this.last_downloading.swap(false, Ordering::Relaxed) {
+                        this.emit(CoreEvent::DownloadActivityChanged { downloading: false });
+                    }
+                    this.polling_active.store(false, Ordering::SeqCst);
                     break;
                 };
                 let stat = mgr.get_global_stat().await;
@@ -285,6 +292,8 @@ impl RuntimePolicies {
                         "completedLength".into(),
                         "downloadSpeed".into(),
                         "uploadSpeed".into(),
+                        "seeder".into(),
+                        "usenetStage".into(),
                     ])
                     .await
                     .as_array()
@@ -313,7 +322,8 @@ impl RuntimePolicies {
                 }
 
                 this.record_active_samples(&active_tasks).await;
-                this.evaluate_low_speed(&active_tasks, &mgr).await;
+                this.evaluate_low_speed(&active_tasks, &mgr, &rt_handle)
+                    .await;
 
                 this.emit(CoreEvent::GlobalStatUpdated {
                     download_speed,
@@ -327,10 +337,20 @@ impl RuntimePolicies {
 
                 if num_active == 0 && num_waiting == 0 {
                     this.flush_stats().await;
+                    this.polling_active.store(false, Ordering::SeqCst);
+                    if let Some(mgr) = engine::get_manager().await {
+                        let stat = mgr.get_global_stat().await;
+                        if (parse_u64(stat.get("numActive")) > 0
+                            || parse_u64(stat.get("numWaiting")) > 0)
+                            && !this.polling_active.swap(true, Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                    }
                     break;
                 }
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            this.polling_active.store(false, Ordering::SeqCst);
         });
     }
 
@@ -409,9 +429,10 @@ impl RuntimePolicies {
     }
 
     async fn evaluate_low_speed(
-        &self,
+        self: &Arc<Self>,
         tasks: &[Value],
-        mgr: &risuko_engine::engine::manager::TaskManager,
+        mgr: &Arc<risuko_engine::engine::manager::TaskManager>,
+        rt: &tokio::runtime::Handle,
     ) {
         let (enabled, threshold_kb) = {
             let Ok(cfg) = self.config.lock() else {
@@ -455,7 +476,7 @@ impl RuntimePolicies {
                 let Some(gid) = task.get("gid").and_then(Value::as_str) else {
                     continue;
                 };
-                if task.get("status").and_then(Value::as_str) != Some("active") {
+                if !is_low_speed_eligible(task) {
                     continue;
                 }
                 active.insert(gid.to_string());
@@ -477,10 +498,25 @@ impl RuntimePolicies {
             cooldown.retain(|g, _| active.contains(g));
         }
         for gid in to_recover {
-            self.mark_ui_pause(&gid);
-            let _ = mgr.pause(&gid).await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let _ = mgr.unpause(&gid).await;
+            let this = self.clone();
+            let mgr = mgr.clone();
+            rt.spawn(async move {
+                this.mark_ui_pause(&gid);
+                if mgr.pause(&gid).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let still_paused = mgr
+                    .tell_status(&gid, &["status".into()])
+                    .await
+                    .ok()
+                    .and_then(|t| t.get("status").and_then(Value::as_str).map(str::to_string))
+                    .as_deref()
+                    == Some("paused");
+                if still_paused {
+                    let _ = mgr.unpause(&gid).await;
+                }
+            });
         }
     }
 
@@ -495,6 +531,16 @@ impl RuntimePolicies {
                 event: event.to_string(),
                 payload,
             });
+            if matches!(
+                event,
+                "engine:upload-complete" | "engine:upload-error" | "engine:upload-cancelled"
+            ) {
+                let this = self.clone();
+                let rt_handle = rt.clone();
+                rt.spawn(async move {
+                    this.maybe_trigger_shutdown_countdown(&rt_handle).await;
+                });
+            }
             return;
         }
 
@@ -508,7 +554,16 @@ impl RuntimePolicies {
             "engine:download-start" => {
                 self.cancel_shutdown_countdown();
                 if !gid.is_empty() {
-                    self.clear_retry_timer(&gid);
+                    let self_started = self
+                        .retry_started_gids
+                        .lock()
+                        .map(|mut set| set.remove(&gid))
+                        .unwrap_or(false);
+                    if self_started {
+                        self.clear_retry_timer(&gid);
+                    } else {
+                        self.clear_retry_state(&gid);
+                    }
                 }
                 self.ensure_active_sampler(rt);
                 self.emit(CoreEvent::TaskListChanged);
@@ -546,8 +601,13 @@ impl RuntimePolicies {
                     this.clear_retry_state(&gid);
                     let (name, folder, final_path, info_hash) = finalize_completed_task(&gid).await;
                     if (!is_bt_event && !seeded) || (is_bt_event && seeded) {
-                        this.maybe_run_completion_script(&gid, &final_path, &info_hash, "complete")
-                            .await;
+                        this.spawn_completion_script(
+                            &rt_handle,
+                            gid.clone(),
+                            final_path,
+                            info_hash,
+                            "complete",
+                        );
                         this.emit(CoreEvent::DownloadComplete {
                             gid: gid.clone(),
                             name,
@@ -567,9 +627,8 @@ impl RuntimePolicies {
                 rt.spawn(async move {
                     let (name, error_code, error_message, uri, path, hash) =
                         fetch_error_details(&gid).await;
-                    this.maybe_run_completion_script(&gid, &path, &hash, "error")
-                        .await;
-                    if error_code == "315" {
+                    this.spawn_completion_script(&rt_handle, gid.clone(), path, hash, "error");
+                    let will_retry = if error_code == "315" {
                         let host = risuko_http::Url::parse(&uri)
                             .ok()
                             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
@@ -593,14 +652,16 @@ impl RuntimePolicies {
                                 retried,
                             });
                         }
+                        false
                     } else {
-                        this.maybe_schedule_auto_retry(&gid, &rt_handle);
-                    }
+                        this.maybe_schedule_auto_retry(&gid, &error_code, &rt_handle)
+                    };
                     this.emit(CoreEvent::DownloadError {
                         gid,
                         name,
                         error_code,
                         error_message,
+                        will_retry,
                     });
                     this.emit(CoreEvent::TaskListChanged);
                 });
@@ -624,12 +685,23 @@ impl RuntimePolicies {
         if let Ok(mut map) = self.retry_attempts.lock() {
             map.remove(gid);
         }
+        if let Ok(mut set) = self.retry_started_gids.lock() {
+            set.remove(gid);
+        }
     }
 
-    fn maybe_schedule_auto_retry(self: &Arc<Self>, gid: &str, rt: &tokio::runtime::Handle) {
+    fn maybe_schedule_auto_retry(
+        self: &Arc<Self>,
+        gid: &str,
+        error_code: &str,
+        rt: &tokio::runtime::Handle,
+    ) -> bool {
+        if engine::is_permanent_error(Some(error_code)) {
+            return false;
+        }
         let (enabled, strategy, interval_secs, max_attempts) = {
             let Ok(cfg) = self.config.lock() else {
-                return;
+                return false;
             };
             let u = cfg.get_user_config();
             let en = u
@@ -655,11 +727,11 @@ impl RuntimePolicies {
                     v.as_u64()
                         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                 })
-                .unwrap_or(3) as u32;
+                .unwrap_or(5) as u32;
             (en, strat, interval, max_att)
         };
         if !enabled {
-            return;
+            return false;
         }
         let next_attempt = {
             let mut map = self
@@ -668,36 +740,63 @@ impl RuntimePolicies {
                 .unwrap_or_else(|e| e.into_inner());
             let next = map.get(gid).copied().unwrap_or(0).saturating_add(1);
             if max_attempts > 0 && next > max_attempts {
-                return;
+                return false;
             }
             map.insert(gid.to_string(), next);
             next
         };
-        let base_ms = interval_secs.saturating_mul(1000);
-        let delay_ms = if strategy.eq_ignore_ascii_case("exponential") {
-            let exp = next_attempt.saturating_sub(1).min(10);
-            base_ms.saturating_mul(1u64 << exp).min(300_000)
-        } else {
-            base_ms.min(300_000)
-        };
+        let delay_ms = retry_delay_ms(&strategy, interval_secs, next_attempt);
         self.clear_retry_timer(gid);
+        let this = self.clone();
         let gid_owned = gid.to_string();
         let handle = rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             if let Some(mgr) = engine::get_manager().await {
-                let _ = mgr.restart_task(&gid_owned).await;
+                let is_errored = mgr
+                    .tell_status(&gid_owned, &["status".into()])
+                    .await
+                    .ok()
+                    .and_then(|t| t.get("status").and_then(Value::as_str).map(str::to_string))
+                    .as_deref()
+                    == Some("error");
+                if is_errored {
+                    if let Ok(mut started) = this.retry_started_gids.lock() {
+                        started.insert(gid_owned.clone());
+                    }
+                    if mgr.unpause(&gid_owned).await.is_err() {
+                        if let Ok(mut started) = this.retry_started_gids.lock() {
+                            started.remove(&gid_owned);
+                        }
+                    }
+                }
             }
         });
         if let Ok(mut handles) = self.retry_handles.lock() {
             handles.insert(gid.to_string(), handle);
         }
+        true
+    }
+
+    fn spawn_completion_script(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        gid: String,
+        path: String,
+        hash: String,
+        status: &'static str,
+    ) {
+        let this = self.clone();
+        rt.spawn(async move {
+            this.maybe_run_completion_script(&gid, &path, &hash, status)
+                .await;
+        });
     }
 
     async fn maybe_run_completion_script(&self, gid: &str, path: &str, hash: &str, status: &str) {
         if cfg!(target_os = "android") {
             return;
         }
-        let (mut enabled, mut command, mut args, mut timeout_ms) = {
+        let global = {
             let Ok(cfg) = self.config.lock() else {
                 return;
             };
@@ -719,36 +818,12 @@ impl RuntimePolicies {
                     .and_then(Value::as_u64),
             )
         };
-        if let Some(mgr) = engine::get_manager().await {
-            if let Ok(opts) = mgr.get_option(gid).await {
-                if let Some(en) = opts.get("risuko-completion-script-enabled") {
-                    enabled = en.as_bool().unwrap_or(en.as_str() == Some("true"));
-                }
-                if let Some(cmd) = opts
-                    .get("risuko-completion-script-command")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    command = cmd.to_string();
-                }
-                if let Some(a) = opts
-                    .get("risuko-completion-script-args")
-                    .and_then(Value::as_str)
-                {
-                    args = a.to_string();
-                }
-                if let Some(t) = opts
-                    .get("risuko-completion-script-timeout-ms")
-                    .and_then(|v| {
-                        v.as_u64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                {
-                    timeout_ms = Some(t);
-                }
-            }
-        }
+        let task_opts = match engine::get_manager().await {
+            Some(mgr) => mgr.get_option(gid).await.ok(),
+            None => None,
+        };
+        let (enabled, command, args, timeout_ms) =
+            resolve_completion_script_options(global, task_opts.as_ref());
         if !enabled || command.is_empty() {
             return;
         }
@@ -756,7 +831,7 @@ impl RuntimePolicies {
         if pair.too_long() || self.approvals.is_declined(&pair) {
             return;
         }
-        if !self.approvals.is_approved(&pair) {
+        if !self.approvals.is_approved_async(&pair).await {
             self.emit(CoreEvent::ScriptApprovalRequired {
                 command,
                 args,
@@ -775,12 +850,8 @@ impl RuntimePolicies {
         }
     }
 
-    async fn maybe_trigger_shutdown_countdown(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
-        if cfg!(target_os = "android") {
-            return;
-        }
-        let should_shutdown = self
-            .config
+    fn is_shutdown_enabled(&self) -> bool {
+        self.config
             .lock()
             .ok()
             .and_then(|c| {
@@ -788,8 +859,11 @@ impl RuntimePolicies {
                     .get("shutdown-when-complete")
                     .and_then(Value::as_bool)
             })
-            .unwrap_or(false);
-        if !should_shutdown {
+            .unwrap_or(false)
+    }
+
+    async fn maybe_trigger_shutdown_countdown(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        if cfg!(target_os = "android") || !self.is_shutdown_enabled() {
             return;
         }
         let Some(mgr) = engine::get_manager().await else {
@@ -802,16 +876,30 @@ impl RuntimePolicies {
         {
             return;
         }
-        self.cancel_shutdown_countdown();
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.shutdown_cancel.lock() {
-            *guard = Some(cancel.clone());
+            if let Some(prev) = guard.replace(cancel.clone()) {
+                prev.store(true, Ordering::Relaxed);
+            }
         }
         let this = self.clone();
         rt.spawn(async move {
             for secs in (1..=SHUTDOWN_COUNTDOWN_SECS).rev() {
-                if cancel.load(Ordering::Relaxed) || this.has_pending_upload_jobs().await {
-                    this.emit(CoreEvent::ShutdownCountdown { seconds_left: None });
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if !this.is_shutdown_enabled() || this.has_pending_upload_jobs().await {
+                    let is_current = this.shutdown_cancel.lock().ok().is_some_and(|mut g| {
+                        if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
+                            *g = None;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if is_current {
+                        this.emit(CoreEvent::ShutdownCountdown { seconds_left: None });
+                    }
                     return;
                 }
                 this.emit(CoreEvent::ShutdownCountdown {
@@ -819,11 +907,32 @@ impl RuntimePolicies {
                 });
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            if !cancel.load(Ordering::Relaxed) && !this.has_pending_upload_jobs().await {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let still_should_shutdown = this.is_shutdown_enabled()
+                && !this.has_pending_upload_jobs().await
+                && match engine::get_manager().await {
+                    Some(mgr) => {
+                        let stat = mgr.get_global_stat().await;
+                        parse_u64(stat.get("numActive")) == 0
+                            && parse_u64(stat.get("numWaiting")) == 0
+                    }
+                    None => true,
+                };
+            let is_current = this.shutdown_cancel.lock().ok().is_some_and(|mut g| {
+                if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
+                    *g = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            if is_current {
                 this.emit(CoreEvent::ShutdownCountdown { seconds_left: None });
-                this.emit(CoreEvent::ShutdownTriggered);
-            } else {
-                this.emit(CoreEvent::ShutdownCountdown { seconds_left: None });
+                if still_should_shutdown {
+                    this.emit(CoreEvent::ShutdownTriggered);
+                }
             }
         });
     }
@@ -932,19 +1041,14 @@ async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, 
         .unwrap_or_default()
         .to_string();
 
-    let mut final_path = String::new();
     if let Some(files) = task.get("files").and_then(Value::as_array) {
         if files.len() == 1 {
             if let Some(p) = files[0].get("path").and_then(Value::as_str) {
-                match rename_part_file(p) {
-                    Ok(Some(renamed)) => final_path = renamed,
-                    _ => final_path = p.to_string(),
-                }
+                let _ = rename_part_file(p);
             }
-        } else if let Some(ref d) = dir {
-            final_path = d.clone();
         }
     }
+    let final_path = engine::task_path_from_status(&task, true);
     let name = task_display_name(&task, gid);
     let folder = if !final_path.is_empty() {
         Some(final_path.clone())
@@ -1010,14 +1114,7 @@ async fn fetch_error_details(gid: &str) -> (String, String, String, String, Stri
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let path = task
-        .get("files")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(|f| f.get("path"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let path = engine::task_path_from_status(&task, false);
     let hash = task
         .get("infoHash")
         .and_then(Value::as_str)
@@ -1069,4 +1166,223 @@ pub fn task_display_name(task: &Value, fallback: &str) -> String {
         return uri.to_string();
     }
     fallback.to_string()
+}
+
+const MAX_RETRY_DELAY_MS: u64 = 900_000;
+
+fn retry_delay_ms(strategy: &str, interval_secs: u64, next_attempt: u32) -> u64 {
+    let base_ms = interval_secs.saturating_mul(1000).max(1_000);
+    if strategy.eq_ignore_ascii_case("exponential") {
+        let exp = next_attempt.saturating_sub(1).min(20);
+        base_ms.saturating_mul(1u64 << exp).min(MAX_RETRY_DELAY_MS)
+    } else {
+        base_ms.min(MAX_RETRY_DELAY_MS)
+    }
+}
+
+fn is_low_speed_eligible(task: &Value) -> bool {
+    if task.get("status").and_then(Value::as_str) != Some("active") {
+        return false;
+    }
+    if task.get("seeder").and_then(Value::as_str) == Some("true")
+        || task.get("seeder").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    if parse_u64(task.get("totalLength")) == 0 {
+        return false;
+    }
+    if task
+        .get("usenetStage")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+    let kind = infer_task_kind(task);
+    matches!(kind.as_str(), "http" | "ftp" | "m3u8" | "media")
+}
+
+fn resolve_completion_script_options(
+    global: (bool, String, String, Option<u64>),
+    task_opts: Option<&Value>,
+) -> (bool, String, String, Option<u64>) {
+    let (mut enabled, mut command, mut args, mut timeout_ms) = global;
+    if let Some(opts) = task_opts {
+        let task_enabled = opts
+            .get("risuko-completion-script-enabled")
+            .map(|en| en.as_bool().unwrap_or(en.as_str() == Some("true")));
+        if let Some(en) = task_enabled {
+            enabled = en;
+        }
+        if let Some(cmd) = opts
+            .get("risuko-completion-script-command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            command = cmd.to_string();
+            if task_enabled.is_none() {
+                enabled = true;
+            }
+        }
+        if let Some(a) = opts
+            .get("risuko-completion-script-args")
+            .and_then(Value::as_str)
+        {
+            args = a.to_string();
+        }
+        if let Some(t) = opts
+            .get("risuko-completion-script-timeout-ms")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
+        {
+            timeout_ms = Some(t);
+        }
+    }
+    (enabled, command, args, timeout_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Map};
+
+    fn make_policies(user_overrides: Value) -> (tempfile::TempDir, Arc<RuntimePolicies>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = ConfigManager::with_dir(tmp.path().join("cfg")).unwrap();
+        if let Value::Object(map) = user_overrides {
+            cfg.set_user_config_map(&map).unwrap();
+        }
+        let storage: Arc<dyn risuko_engine::traits::StorageBackend> =
+            Arc::new(crate::storage::AppStorage::new(tmp.path().join("data")));
+        let stats = Arc::new(DownloadStatsManager::new(storage));
+        let approvals = Arc::new(ApprovalStore::open_in(&tmp.path().join("cfg")));
+        let policies = RuntimePolicies::new(Arc::new(Mutex::new(cfg)), stats, approvals);
+        (tmp, policies)
+    }
+
+    #[test]
+    fn low_speed_eligibility_filters_seeding_zero_len_and_swarm_protocols() {
+        assert!(is_low_speed_eligible(&json!({
+            "status": "active",
+            "kind": "http",
+            "totalLength": "1024",
+            "seeder": "false"
+        })));
+        assert!(is_low_speed_eligible(&json!({
+            "status": "active",
+            "kind": "media",
+            "totalLength": "4096"
+        })));
+        assert!(!is_low_speed_eligible(&json!({
+            "status": "active",
+            "kind": "http",
+            "totalLength": "0"
+        })));
+        assert!(!is_low_speed_eligible(&json!({
+            "status": "active",
+            "kind": "http",
+            "totalLength": "1024",
+            "seeder": "true"
+        })));
+        assert!(!is_low_speed_eligible(&json!({
+            "status": "active",
+            "kind": "torrent",
+            "totalLength": "1024"
+        })));
+        assert!(!is_low_speed_eligible(&json!({
+            "status": "active",
+            "kind": "ed2k",
+            "totalLength": "1024"
+        })));
+        assert!(!is_low_speed_eligible(&json!({
+            "status": "active",
+            "kind": "usenet",
+            "totalLength": "1024",
+            "usenetStage": "extracting"
+        })));
+    }
+
+    #[test]
+    fn retry_delay_caps_exponential_at_fifteen_minutes() {
+        assert_eq!(retry_delay_ms("exponential", 5, 1), 5_000);
+        assert_eq!(retry_delay_ms("exponential", 5, 2), 10_000);
+        assert_eq!(retry_delay_ms("exponential", 60, 10), 900_000);
+        assert_eq!(retry_delay_ms("static", 60, 10), 60_000);
+    }
+
+    #[test]
+    fn per_task_completion_script_command_enables_when_flag_unset() {
+        let global = (false, String::new(), String::new(), None);
+        let opts = json!({
+            "risuko-completion-script-command": "/usr/local/bin/hook",
+            "risuko-completion-script-args": "{path}"
+        });
+        let (en, cmd, args, _) = resolve_completion_script_options(global.clone(), Some(&opts));
+        assert!(en);
+        assert_eq!(cmd, "/usr/local/bin/hook");
+        assert_eq!(args, "{path}");
+
+        let disabled_opts = json!({
+            "risuko-completion-script-enabled": false,
+            "risuko-completion-script-command": "/usr/local/bin/hook"
+        });
+        let (en2, _, _, _) = resolve_completion_script_options(global, Some(&disabled_opts));
+        assert!(!en2);
+    }
+
+    #[tokio::test]
+    async fn auto_retry_skips_permanent_codes_and_resets_on_user_start() {
+        let (_tmp, policies) = make_policies(json!({
+            "auto-retry": true,
+            "auto-retry-interval": 60,
+            "auto-retry-max-attempts": 2,
+            "auto-retry-strategy": "static"
+        }));
+        let rt = tokio::runtime::Handle::current();
+
+        assert!(!policies.maybe_schedule_auto_retry("g1", "401", &rt));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "550", &rt));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "315", &rt));
+
+        assert!(policies.maybe_schedule_auto_retry("g1", "503", &rt));
+        assert!(policies.maybe_schedule_auto_retry("g1", "503", &rt));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "503", &rt));
+
+        policies
+            .retry_started_gids
+            .lock()
+            .unwrap()
+            .insert("g1".into());
+        policies.handle_engine_event(&rt, "engine:download-start", json!({ "gid": "g1" }));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "503", &rt));
+
+        policies.handle_engine_event(&rt, "engine:download-start", json!({ "gid": "g1" }));
+        assert!(policies.maybe_schedule_auto_retry("g1", "503", &rt));
+        policies.clear_retry_state("g1");
+        let _ = Map::new();
+    }
+
+    #[test]
+    fn multi_file_torrent_path_uses_torrent_subfolder() {
+        let task = json!({
+            "dir": "/downloads",
+            "bittorrent": { "info": { "name": "MyAlbum" } },
+            "files": [
+                { "path": "/downloads/MyAlbum/01.flac" },
+                { "path": "/downloads/MyAlbum/02.flac" }
+            ]
+        });
+        assert_eq!(
+            engine::task_path_from_status(&task, true),
+            "/downloads/MyAlbum"
+        );
+        assert_eq!(
+            engine::task_path_from_status(&task, false),
+            "/downloads/MyAlbum"
+        );
+    }
 }
