@@ -1092,18 +1092,38 @@ mod tests {
         let file_path = dir.path().join("payload.bin");
         std::fs::write(&file_path, b"hello").unwrap();
 
+        async fn read_put_request(
+            sock: &mut tokio::net::TcpStream,
+            expected_body: usize,
+        ) -> String {
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if let Some(hdr_end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if req.len() >= hdr_end + 4 + expected_body {
+                        break;
+                    }
+                }
+            }
+            String::from_utf8_lossy(&req).into_owned()
+        }
+
         let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ok_port = ok_listener.local_addr().unwrap().port();
         let captured_req = Arc::new(parking_lot::Mutex::new(String::new()));
         let captured_clone = Arc::clone(&captured_req);
         let ok_server = tokio::spawn(async move {
             let (mut sock, _) = ok_listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            *captured_clone.lock() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            *captured_clone.lock() = read_put_request(&mut sock, 5).await;
             sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
+            let _ = sock.shutdown().await;
         });
 
         let sink = S3Sink::new(cfg(
@@ -1149,12 +1169,12 @@ mod tests {
         let redir_port = redir_listener.local_addr().unwrap().port();
         let redir_server = tokio::spawn(async move {
             let (mut sock, _) = redir_listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let _ = sock.read(&mut buf).await.unwrap();
+            let _ = read_put_request(&mut sock, 5).await;
             let resp = format!(
                 "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{target_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
         });
 
         let redir_sink = S3Sink::new(cfg(
