@@ -17,11 +17,9 @@ risuko-http = { workspace = true }
 risuko-util = { workspace = true }
 risuko-share = { workspace = true }
 risuko-cookies = { workspace = true }
-risuko-cli = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-clap = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
@@ -29,7 +27,7 @@ base64 = "0.23"
 percent-encoding = "2"
 sha1 = "0.11"
 sha2 = "0.11"
-rand = "0.9"
+rand = "0.10"
 keyring-core = "1"
 fs4 = "1"
 async-trait = "0.1"
@@ -56,6 +54,8 @@ windows-sys = { version = "0.61", features = [
 dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+risuko-cli = { workspace = true }
+clap = { workspace = true }
 trash = "5"
 open = "5"
 

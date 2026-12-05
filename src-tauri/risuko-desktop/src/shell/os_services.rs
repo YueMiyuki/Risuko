@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -241,36 +241,6 @@ pub fn reveal_in_folder(path: &Path) -> Result<(), String> {
         };
         open_path(target)
     }
-}
-
-pub async fn pick_directory(initial: Option<&Path>) -> Option<PathBuf> {
-    let mut dialog = rfd::AsyncFileDialog::new();
-    if let Some(dir) = initial.filter(|d| d.exists()) {
-        dialog = dialog.set_directory(dir);
-    }
-    dialog.pick_folder().await.map(|h| h.path().to_path_buf())
-}
-
-pub async fn pick_files(title: &str, filter_name: &str, exts: &[&str]) -> Vec<PathBuf> {
-    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
-    if !exts.is_empty() {
-        dialog = dialog.add_filter(filter_name, exts);
-    }
-    dialog
-        .pick_files()
-        .await
-        .map(|list| list.into_iter().map(|h| h.path().to_path_buf()).collect())
-        .unwrap_or_default()
-}
-
-pub async fn save_file_dialog(title: &str, default_name: &str, ext: &str) -> Option<PathBuf> {
-    rfd::AsyncFileDialog::new()
-        .set_title(title)
-        .set_file_name(default_name)
-        .add_filter(ext, &[ext])
-        .save_file()
-        .await
-        .map(|h| h.path().to_path_buf())
 }
 
 pub async fn send_os_notification(title: String, body: String) {

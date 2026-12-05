@@ -24,29 +24,89 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
+import app.risuko.mobile.bridge.optCleanString
 import org.json.JSONArray
+import kotlin.math.ceil
+import kotlin.math.floor
 
-private data class StatsRangeOption(val label: String, val minutes: Long)
+private data class StatsRangeOption(val key: String, val fallback: String, val preset: String)
 
 private val statsRanges = listOf(
-    StatsRangeOption("24h", 24L * 60L),
-    StatsRangeOption("7d", 7L * 24L * 60L),
-    StatsRangeOption("30d", 30L * 24L * 60L),
-    StatsRangeOption("90d", 90L * 24L * 60L),
-    StatsRangeOption("All", 365L * 24L * 60L),
+    StatsRangeOption("stats.preset-1d", "1d", "1d"),
+    StatsRangeOption("stats.preset-7d", "7d", "7d"),
+    StatsRangeOption("stats.preset-30d", "30d", "30d"),
+    StatsRangeOption("stats.preset-6mo", "6mo", "6mo"),
+    StatsRangeOption("stats.preset-1yr", "1yr", "1yr"),
 )
+
+internal data class AxisLabelPlacement(val index: Int, val leftPx: Float)
+
+internal fun selectAxisLabels(
+    centers: FloatArray,
+    widths: FloatArray,
+    labels: List<String>,
+    plotWidth: Float,
+    minGap: Float,
+): List<AxisLabelPlacement> {
+    val n = minOf(centers.size, widths.size, labels.size)
+    if (n == 0 || plotWidth <= 0f) return emptyList()
+
+    val candidates = mutableListOf<Int>()
+    var runStart = 0
+    while (runStart < n) {
+        val lbl = labels[runStart]
+        var runEnd = runStart
+        while (runEnd + 1 < n && labels[runEnd + 1] == lbl) {
+            runEnd += 1
+        }
+        val rep = if (runEnd + 1 == n) runEnd else (runStart + runEnd) / 2
+        candidates.add(rep)
+        runStart = runEnd + 1
+    }
+
+    val m = candidates.size
+    var maxW = 1f
+    for (idx in candidates) {
+        if (widths[idx] > maxW) maxW = widths[idx]
+    }
+    val gap = minGap.coerceAtLeast(4f)
+    val maxLabels = floor(((plotWidth + gap) / (maxW + gap)).toDouble()).toInt().coerceAtLeast(1)
+    val stride = ceil(m.toDouble() / maxLabels.toDouble()).toInt().coerceAtLeast(1)
+
+    val picked = mutableListOf<AxisLabelPlacement>()
+    var allowedRight = Float.POSITIVE_INFINITY
+    for (k in (m - 1) downTo 0) {
+        if ((m - 1 - k) % stride != 0) continue
+        val idx = candidates[k]
+        val w = widths[idx]
+        val left = (centers[idx] - w * 0.5f).coerceIn(0f, (plotWidth - w).coerceAtLeast(0f))
+        if (left + w <= allowedRight) {
+            picked.add(AxisLabelPlacement(idx, left))
+            allowedRight = left - gap
+        }
+    }
+    picked.reverse()
+    return picked
+}
+
+private data class VolumeBucketPoint(val label: String, val bytes: Long)
+private data class SpeedSlotPoint(val label: String, val download: Long, val upload: Long)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -58,61 +118,86 @@ fun StatsScreen(
     var selectedProtocol by remember { mutableStateOf("all") }
 
     LaunchedEffect(selectedRange) {
-        viewModel.refreshStats(selectedRange.minutes)
+        viewModel.refreshStats(selectedRange.preset)
     }
 
     val stats = state.statsView
-    val monthlyArr = stats?.optJSONArray("monthly") ?: JSONArray()
-    val speedArr = stats?.optJSONArray("speed") ?: JSONArray()
+    val bucketsArr = stats?.optJSONArray("buckets") ?: JSONArray()
+    val speedArr = stats?.optJSONArray("speedSlots") ?: JSONArray()
     val protoArr = stats?.optJSONArray("protocolTotals") ?: JSONArray()
 
     val protocols = buildList {
         add("all")
         for (i in 0 until protoArr.length()) {
-            protoArr.optJSONObject(i)?.optString("protocol")?.takeIf { it.isNotBlank() }?.let { add(it) }
+            protoArr.optJSONObject(i)?.optCleanString("protocol")?.takeIf { it.isNotBlank() }?.let { add(it) }
         }
     }.distinct()
 
-    val monthlyPoints = buildList {
-        for (i in 0 until monthlyArr.length()) {
-            val m = monthlyArr.optJSONObject(i) ?: continue
-            val label = m.optString("month")
+    if (selectedProtocol !in protocols) {
+        selectedProtocol = "all"
+    }
+
+    val volumeBuckets = buildList {
+        for (i in 0 until bucketsArr.length()) {
+            val b = bucketsArr.optJSONObject(i) ?: continue
+            val label = b.optCleanString("label")
             val bytes = if (selectedProtocol == "all") {
-                m.optLong("total", 0L)
+                b.optLong("total", 0L)
             } else {
-                val ps = m.optJSONArray("protocols") ?: JSONArray()
+                val ps = b.optJSONArray("protocols") ?: JSONArray()
                 (0 until ps.length()).sumOf { idx ->
                     val p = ps.optJSONObject(idx)
-                    if (p?.optString("protocol") == selectedProtocol) p.optLong("receivedBytes", 0L) else 0L
+                    if (p?.optCleanString("protocol") == selectedProtocol) p.optLong("receivedBytes", 0L) else 0L
                 }
             }
-            add(label to bytes)
+            add(VolumeBucketPoint(label, bytes))
         }
     }
 
     val speedSeries = buildList {
         for (i in 0 until speedArr.length()) {
             val pt = speedArr.optJSONObject(i) ?: continue
-            val ps = pt.optJSONArray("protocols") ?: JSONArray()
-            var dl = 0L
-            var ul = 0L
-            for (j in 0 until ps.length()) {
-                val p = ps.optJSONObject(j) ?: continue
-                if (selectedProtocol == "all" || p.optString("protocol") == selectedProtocol) {
-                    dl += p.optLong("downloadSpeed", 0L)
-                    ul += p.optLong("uploadSpeed", 0L)
+            val label = pt.optCleanString("label")
+            if (selectedProtocol == "all") {
+                add(SpeedSlotPoint(label, pt.optLong("downloadSpeed", 0L), pt.optLong("uploadSpeed", 0L)))
+            } else {
+                val ps = pt.optJSONArray("protocols") ?: JSONArray()
+                var dl = 0L
+                var ul = 0L
+                for (j in 0 until ps.length()) {
+                    val p = ps.optJSONObject(j) ?: continue
+                    if (p.optCleanString("protocol") == selectedProtocol) {
+                        dl += p.optLong("downloadSpeed", 0L)
+                        ul += p.optLong("uploadSpeed", 0L)
+                    }
                 }
+                add(SpeedSlotPoint(label, dl, ul))
             }
-            add(dl to ul)
         }
     }
 
-    val totalDownloaded = monthlyPoints.sumOf { it.second }
-    val peakDl = speedSeries.maxOfOrNull { it.first } ?: 0L
-    val avgDl = if (speedSeries.isNotEmpty()) speedSeries.sumOf { it.first } / speedSeries.size else 0L
+    val totalDownloaded = volumeBuckets.sumOf { it.bytes }
+    val maxBucketBytes = volumeBuckets.maxOfOrNull { it.bytes } ?: 0L
+    val peakDl = if (selectedProtocol == "all") {
+        maxOf(stats?.optLong("peakDownloadSpeed", 0L) ?: 0L, speedSeries.maxOfOrNull { it.download } ?: 0L)
+    } else {
+        speedSeries.maxOfOrNull { it.download } ?: 0L
+    }
+    val avgDl = if (selectedProtocol == "all") {
+        stats?.optLong("avgDownloadSpeed", 0L) ?: 0L
+    } else {
+        val active = speedSeries.filter { it.download > 0L }
+        if (active.isNotEmpty()) active.sumOf { it.download } / active.size else 0L
+    }
+
+    val textMeasurer = rememberTextMeasurer()
+    val axisLabelStyle = MaterialTheme.typography.labelSmall.copy(
+        fontSize = 10.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 
     Column(modifier = Modifier.fillMaxSize()) {
-        TopAppBar(title = { Text(state.t("subnav.stats", "Download Stats")) })
+        TopAppBar(title = { Text(state.t("app.nav-stats", "Stats")) })
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -130,7 +215,7 @@ fun StatsScreen(
                         FilterChip(
                             selected = selectedRange == opt,
                             onClick = { selectedRange = opt },
-                            label = { Text(opt.label) },
+                            label = { Text(state.t(opt.key, opt.fallback)) },
                         )
                     }
                 }
@@ -148,7 +233,15 @@ fun StatsScreen(
                             FilterChip(
                                 selected = selectedProtocol == proto,
                                 onClick = { selectedProtocol = proto },
-                                label = { Text(if (proto == "all") "All Protocols" else proto.uppercase()) },
+                                label = {
+                                    Text(
+                                        if (proto == "all") {
+                                            state.t("app.mobile.all-protocols", "All protocols")
+                                        } else {
+                                            proto.uppercase()
+                                        },
+                                    )
+                                },
                             )
                         }
                     }
@@ -161,17 +254,17 @@ fun StatsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     KpiCard(
-                        title = "Total Downloaded",
+                        title = state.t("stats.received", "Received"),
                         value = RisukoViewModel.formatBytes(totalDownloaded),
                         modifier = Modifier.weight(1f),
                     )
                     KpiCard(
-                        title = "Peak Speed",
+                        title = state.t("app.mobile.peak-speed", "Peak speed"),
                         value = "${RisukoViewModel.formatBytes(peakDl)}/s",
                         modifier = Modifier.weight(1f),
                     )
                     KpiCard(
-                        title = "Average",
+                        title = state.t("app.mobile.avg-speed", "Average"),
                         value = "${RisukoViewModel.formatBytes(avgDl)}/s",
                         modifier = Modifier.weight(1f),
                     )
@@ -184,41 +277,112 @@ fun StatsScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text("Speed Timeline", style = MaterialTheme.typography.titleMedium)
-                        if (speedSeries.isEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
-                                "No speed samples recorded in this period.",
+                                state.t("stats.volume-chart-label", "Received volume"),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                RisukoViewModel.formatBytes(maxBucketBytes),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (volumeBuckets.isEmpty()) {
+                            Text(
+                                state.t("stats.loading", "Loading..."),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         } else {
-                            val dlColor = MaterialTheme.colorScheme.primary
-                            val ulColor = MaterialTheme.colorScheme.tertiary
+                            val barColor = MaterialTheme.colorScheme.primary
+                            val emptyBarColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            val emptyBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                            val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
                             Canvas(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(140.dp),
+                                    .height(176.dp),
                             ) {
-                                val maxVal = (speedSeries.maxOfOrNull { maxOf(it.first, it.second) } ?: 1L)
-                                    .coerceAtLeast(1L)
-                                    .toFloat()
-                                val stepX = if (speedSeries.size > 1) size.width / (speedSeries.size - 1) else size.width
-                                val dlPath = Path()
-                                val ulPath = Path()
-                                speedSeries.forEachIndexed { idx, (dl, ul) ->
-                                    val x = idx * stepX
-                                    val dlY = size.height - (dl / maxVal) * size.height
-                                    val ulY = size.height - (ul / maxVal) * size.height
-                                    if (idx == 0) {
-                                        dlPath.moveTo(x, dlY)
-                                        ulPath.moveTo(x, ulY)
-                                    } else {
-                                        dlPath.lineTo(x, dlY)
-                                        ulPath.lineTo(x, ulY)
-                                    }
+                                val labelAreaPx = 22.dp.toPx()
+                                val plotTop = 4.dp.toPx()
+                                val plotH = (size.height - labelAreaPx - plotTop).coerceAtLeast(1f)
+                                val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                                for (step in floatArrayOf(0f, 0.5f, 1f)) {
+                                    val y = plotTop + plotH * step
+                                    drawLine(
+                                        color = gridColor,
+                                        start = Offset(0f, y),
+                                        end = Offset(size.width, y),
+                                        strokeWidth = 1.dp.toPx(),
+                                        pathEffect = dash,
+                                    )
                                 }
-                                drawPath(dlPath, color = dlColor, style = Stroke(width = 4f, cap = StrokeCap.Round))
-                                drawPath(ulPath, color = ulColor, style = Stroke(width = 3f, cap = StrokeCap.Round))
+
+                                val maxVal = maxBucketBytes.coerceAtLeast(1L).toFloat()
+                                val count = volumeBuckets.size
+                                val slotW = size.width / count
+                                val barW = (slotW * 0.62f).coerceIn(4.dp.toPx(), 32.dp.toPx())
+                                val cornerPx = (barW * 0.28f).coerceIn(2.dp.toPx(), 6.dp.toPx())
+                                val corner = CornerRadius(cornerPx, cornerPx)
+                                val strokeW = 1.dp.toPx()
+
+                                val centers = FloatArray(count)
+                                val widths = FloatArray(count)
+                                val labels = ArrayList<String>(count)
+                                val layouts = ArrayList<androidx.compose.ui.text.TextLayoutResult>(count)
+
+                                volumeBuckets.forEachIndexed { idx, bucket ->
+                                    val center = (idx + 0.5f) * slotW
+                                    val left = center - barW * 0.5f
+                                    drawRoundRect(
+                                        color = emptyBarColor,
+                                        topLeft = Offset(left, plotTop),
+                                        size = Size(barW, plotH),
+                                        cornerRadius = corner,
+                                    )
+                                    drawRoundRect(
+                                        color = emptyBorderColor,
+                                        topLeft = Offset(left, plotTop),
+                                        size = Size(barW, plotH),
+                                        cornerRadius = corner,
+                                        style = Stroke(width = strokeW),
+                                    )
+                                    if (bucket.bytes > 0L) {
+                                        val barH = ((bucket.bytes / maxVal) * plotH)
+                                            .coerceIn(4.dp.toPx(), plotH)
+                                        drawRoundRect(
+                                            color = barColor,
+                                            topLeft = Offset(left, plotTop + plotH - barH),
+                                            size = Size(barW, barH),
+                                            cornerRadius = corner,
+                                        )
+                                    }
+                                    val measured = textMeasurer.measure(bucket.label, axisLabelStyle)
+                                    centers[idx] = center
+                                    widths[idx] = measured.size.width.toFloat()
+                                    labels.add(bucket.label)
+                                    layouts.add(measured)
+                                }
+
+                                val visible = selectAxisLabels(
+                                    centers = centers,
+                                    widths = widths,
+                                    labels = labels,
+                                    plotWidth = size.width,
+                                    minGap = 6.dp.toPx(),
+                                )
+                                val labelY = plotTop + plotH + 5.dp.toPx()
+                                for (p in visible) {
+                                    drawText(
+                                        textLayoutResult = layouts[p.index],
+                                        topLeft = Offset(p.leftPx, labelY),
+                                    )
+                                }
                             }
                         }
                     }
@@ -231,41 +395,96 @@ fun StatsScreen(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text("Monthly Volume", style = MaterialTheme.typography.titleMedium)
-                        val recent = monthlyPoints.takeLast(12)
-                        if (recent.isEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
-                                "No monthly download history yet.",
+                                state.t("app.mobile.speed-timeline", "Speed timeline"),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                "${RisukoViewModel.formatBytes(speedSeries.maxOfOrNull { maxOf(it.download, it.upload) } ?: 0L)}/s",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (speedSeries.size < 2) {
+                            Text(
+                                state.t("stats.loading", "Loading..."),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         } else {
-                            val barColor = MaterialTheme.colorScheme.primary
+                            val dlColor = MaterialTheme.colorScheme.primary
+                            val ulColor = MaterialTheme.colorScheme.tertiary
+                            val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
                             Canvas(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(140.dp),
+                                    .height(168.dp),
                             ) {
-                                val maxVal = (recent.maxOfOrNull { it.second } ?: 1L).coerceAtLeast(1L).toFloat()
-                                val slot = size.width / recent.size
-                                val barW = (slot * 0.65f).coerceAtLeast(6f)
-                                recent.forEachIndexed { idx, (_, bytes) ->
-                                    val barH = ((bytes / maxVal) * size.height).coerceAtLeast(4f)
-                                    val left = idx * slot + (slot - barW) / 2f
-                                    drawRoundRect(
-                                        color = barColor,
-                                        topLeft = Offset(left, size.height - barH),
-                                        size = Size(barW, barH),
-                                        cornerRadius = CornerRadius(6f, 6f),
+                                val labelAreaPx = 22.dp.toPx()
+                                val plotTop = 4.dp.toPx()
+                                val plotH = (size.height - labelAreaPx - plotTop).coerceAtLeast(1f)
+                                val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                                for (step in floatArrayOf(0f, 0.5f, 1f)) {
+                                    val y = plotTop + plotH * step
+                                    drawLine(
+                                        color = gridColor,
+                                        start = Offset(0f, y),
+                                        end = Offset(size.width, y),
+                                        strokeWidth = 1.dp.toPx(),
+                                        pathEffect = dash,
                                     )
                                 }
-                            }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(recent.first().first, style = MaterialTheme.typography.labelSmall)
-                                Text(recent.last().first, style = MaterialTheme.typography.labelSmall)
+
+                                val maxVal = (speedSeries.maxOfOrNull { maxOf(it.download, it.upload) } ?: 1L)
+                                    .coerceAtLeast(1024L)
+                                    .toFloat()
+                                val denom = (speedSeries.size - 1).toFloat()
+                                val dlPath = Path()
+                                val ulPath = Path()
+                                val centers = FloatArray(speedSeries.size)
+                                val widths = FloatArray(speedSeries.size)
+                                val labels = ArrayList<String>(speedSeries.size)
+                                val layouts = ArrayList<androidx.compose.ui.text.TextLayoutResult>(speedSeries.size)
+
+                                speedSeries.forEachIndexed { idx, pt ->
+                                    val x = size.width * (idx / denom)
+                                    val dlY = plotTop + plotH - (pt.download / maxVal).coerceIn(0f, 1f) * (plotH - 4f) - 2f
+                                    val ulY = plotTop + plotH - (pt.upload / maxVal).coerceIn(0f, 1f) * (plotH - 4f) - 2f
+                                    if (idx == 0) {
+                                        dlPath.moveTo(x, dlY)
+                                        ulPath.moveTo(x, ulY)
+                                    } else {
+                                        dlPath.lineTo(x, dlY)
+                                        ulPath.lineTo(x, ulY)
+                                    }
+                                    val measured = textMeasurer.measure(pt.label, axisLabelStyle)
+                                    centers[idx] = x
+                                    widths[idx] = measured.size.width.toFloat()
+                                    labels.add(pt.label)
+                                    layouts.add(measured)
+                                }
+                                drawPath(dlPath, color = dlColor, style = Stroke(width = 4f, cap = StrokeCap.Round))
+                                drawPath(ulPath, color = ulColor, style = Stroke(width = 3f, cap = StrokeCap.Round))
+
+                                val visible = selectAxisLabels(
+                                    centers = centers,
+                                    widths = widths,
+                                    labels = labels,
+                                    plotWidth = size.width,
+                                    minGap = 8.dp.toPx(),
+                                )
+                                val labelY = plotTop + plotH + 5.dp.toPx()
+                                for (p in visible) {
+                                    drawText(
+                                        textLayoutResult = layouts[p.index],
+                                        topLeft = Offset(p.leftPx, labelY),
+                                    )
+                                }
                             }
                         }
                     }
@@ -279,7 +498,7 @@ fun StatsScreen(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text("By Protocol", style = MaterialTheme.typography.titleMedium)
+                            Text(state.t("app.mobile.by-protocol", "By protocol"), style = MaterialTheme.typography.titleMedium)
                             for (i in 0 until protoArr.length()) {
                                 val p = protoArr.optJSONObject(i) ?: continue
                                 Row(
@@ -287,7 +506,7 @@ fun StatsScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
-                                        p.optString("protocol").uppercase(),
+                                        p.optCleanString("protocol").uppercase(),
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Medium,
                                     )

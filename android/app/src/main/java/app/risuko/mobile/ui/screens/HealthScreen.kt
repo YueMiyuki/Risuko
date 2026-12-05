@@ -16,8 +16,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Refresh
+import app.risuko.mobile.ui.RisukoIcons
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
@@ -71,19 +71,22 @@ fun HealthScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text("Diagnostics & Logs") },
+            title = { Text(state.t("app.mobile.diagnostics-logs", "Diagnostics & logs")) },
             navigationIcon = {
                 IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = state.t("sync.login-back", "Back"),
+                    )
                 }
             },
             actions = {
                 if (section == 0 && state.healthReport != null) {
                     IconButton(onClick = {
                         clipboard.setText(AnnotatedString(state.healthReport.toString(2)))
-                        viewModel.showToast("Health report copied")
+                        viewModel.showToast(state.t("about.copied", "Copied"))
                     }) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy report")
+                        Icon(RisukoIcons.ContentCopy, contentDescription = state.t("app.mobile.copy-json", "Copy JSON"))
                     }
                 }
             },
@@ -98,13 +101,13 @@ fun HealthScreen(
                 selected = section == 0,
                 onClick = { section = 0 },
                 shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                label = { Text("Health Checks") },
+                label = { Text(state.t("health.title", "Health Checks")) },
             )
             SegmentedButton(
                 selected = section == 1,
                 onClick = { section = 1 },
                 shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                label = { Text("Log Inspector") },
+                label = { Text(state.t("health.inspect-logs", "Inspect logs")) },
             )
         }
 
@@ -128,18 +131,25 @@ fun HealthScreen(
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Quick Check")
+                            Text(state.t("app.mobile.quick-check", "Quick check"))
                         }
                         OutlinedButton(
                             onClick = { viewModel.runHealthChecks(true) },
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("Full Check")
+                            Text(state.t("health.run-all", "Run all checks"))
                         }
                     }
                 }
 
                 if (report != null) {
+                    val overall = report.optString("overallStatus", "ok").lowercase()
+                    val overallLabel = state.t("health.statuses.$overall", overall.uppercase())
+                    val engineRunningText = if (report.optBoolean("engineRunning")) {
+                        state.t("app.yes", "Yes")
+                    } else {
+                        state.t("app.no", "No")
+                    }
                     item {
                         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                             Row(
@@ -151,12 +161,12 @@ fun HealthScreen(
                             ) {
                                 Column {
                                     Text(
-                                        text = "Overall: ${report.optString("overallStatus", "ok").uppercase()}",
+                                        text = "${state.t("stats.overall", "Overall")}: $overallLabel",
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
-                                        text = "Engine running: ${report.optBoolean("engineRunning")}",
+                                        text = "${state.t("app.mobile.engine-running", "Engine running")}: $engineRunningText",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
@@ -164,9 +174,9 @@ fun HealthScreen(
                                 AssistChip(
                                     onClick = {
                                         clipboard.setText(AnnotatedString(report.toString(2)))
-                                        viewModel.showToast("JSON report copied")
+                                        viewModel.showToast(state.t("about.copied", "Copied"))
                                     },
-                                    label = { Text("Copy JSON") },
+                                    label = { Text(state.t("app.mobile.copy-json", "Copy JSON")) },
                                 )
                             }
                         }
@@ -175,6 +185,8 @@ fun HealthScreen(
                     items(categories.length()) { idx ->
                         val cat = categories.optJSONObject(idx) ?: return@items
                         val checks = cat.optJSONArray("checks") ?: JSONArray()
+                        val catId = cat.optString("id")
+                        val catStatus = cat.optString("status").lowercase()
                         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                             Column(
                                 modifier = Modifier.padding(14.dp),
@@ -185,25 +197,28 @@ fun HealthScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
-                                        text = cat.optString("id").replace('-', ' ').replaceFirstChar { it.uppercase() },
+                                        text = state.t(
+                                            "health.categories.$catId",
+                                            catId.replace('-', ' ').replaceFirstChar { it.uppercase() },
+                                        ),
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
-                                        text = cat.optString("status").uppercase(),
+                                        text = state.t("health.statuses.$catStatus", catStatus.uppercase()),
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = statusColor(cat.optString("status")),
+                                        color = statusColor(catStatus),
                                     )
                                 }
                                 for (cIdx in 0 until checks.length()) {
                                     val c = checks.optJSONObject(cIdx) ?: continue
-                                    val st = c.optString("status")
+                                    val st = c.optString("status").lowercase()
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = "[${st.uppercase()}]",
+                                            text = "[${state.t("health.statuses.$st", st.uppercase())}]",
                                             style = MaterialTheme.typography.labelSmall,
                                             fontFamily = FontFamily.Monospace,
                                             color = statusColor(st),
@@ -255,7 +270,15 @@ fun HealthScreen(
                         FilterChip(
                             selected = logLevel == lvl,
                             onClick = { logLevel = lvl },
-                            label = { Text(lvl?.uppercase() ?: "ALL") },
+                            label = {
+                                Text(
+                                    if (lvl == null) {
+                                        state.t("health.logs-all-levels", "All levels")
+                                    } else {
+                                        state.t("health.log-levels.$lvl", lvl.uppercase())
+                                    },
+                                )
+                            },
                         )
                     }
                 }
@@ -265,13 +288,22 @@ fun HealthScreen(
                     onValueChange = { logSearch = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text("Filter log entries") },
+                    label = { Text(state.t("health.logs-search-placeholder", "Filter messages...")) },
                 )
 
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    if (state.logEntries.isEmpty()) {
+                        item {
+                            Text(
+                                state.t("health.logs-empty", "No log entries match the current filters"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
                     items(state.logEntries) { entry ->
                         val lvl = entry.optString("level", "info")
                         val ts = entry.optString("timestamp", "")

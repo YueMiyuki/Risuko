@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::shell::{
     app_menu, clipboard_watcher, os_services, single_instance, tray, windows, ShellBus,
+    ShellCommand,
 };
 use crate::ui::theme::apply_risuko_theme;
 
@@ -129,25 +130,49 @@ pub fn run() {
         os_services::is_opened_at_login() && run_mode != os_services::RUN_MODE_STANDARD;
     let initial_args = args;
 
-    gpui_kit::application()
-        .with_assets(RisukoAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            cx.set_global(bus.clone());
-            let t = core.i18n();
-            apply_risuko_theme(&cfg, gpui_kit::WindowAppearance::Light, cx);
-            tray::init_tray(cx, bus.clone(), &t);
-            app_menu::install_app_menus_and_keys(cx, &t);
+    let url_bus = bus.clone();
+    let reopen_bus = bus.clone();
+    let app = gpui_kit::application().with_assets(RisukoAssets);
+    app.on_open_urls(move |urls| {
+        url_bus.send(ShellCommand::ShowMain);
+        for raw in urls {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let local_path = risuko_http::Url::parse(trimmed)
+                .ok()
+                .filter(|u| u.scheme() == "file")
+                .and_then(|u| u.to_file_path().ok());
+            if let Some(path) = local_path {
+                url_bus.send(ShellCommand::OpenLocalFile(
+                    path.to_string_lossy().into_owned(),
+                ));
+                continue;
+            }
+            url_bus.send(ShellCommand::OpenDeepLink(trimmed.to_string()));
+        }
+    });
+    app.on_reopen(move |_cx| {
+        reopen_bus.send(ShellCommand::ShowMain);
+    });
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        cx.set_global(bus.clone());
+        let t = core.i18n();
+        apply_risuko_theme(&cfg, gpui_kit::WindowAppearance::Light, cx);
+        tray::init_tray(cx, bus.clone(), &t);
+        app_menu::install_app_menus_and_keys(cx, &t);
 
-            if hide_on_boot {
-                os_services::set_macos_activation_policy(run_mode, false);
-            } else {
-                windows::open_or_focus_main(core.clone(), cx);
-            }
-            if initial_args.len() > 1 {
-                single_instance::dispatch_forwarded_args(&bus, &initial_args);
-            }
-        });
+        if hide_on_boot {
+            os_services::set_macos_activation_policy(run_mode, false);
+        } else {
+            windows::open_or_focus_main(core.clone(), cx);
+        }
+        if initial_args.len() > 1 {
+            single_instance::dispatch_forwarded_args(&bus, &initial_args);
+        }
+    });
 }
 
 #[cfg(test)]

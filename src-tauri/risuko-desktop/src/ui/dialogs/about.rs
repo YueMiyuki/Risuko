@@ -8,7 +8,7 @@ use gpui_kit::{
 use risuko_core::i18n::I18n;
 
 use crate::shell::os_services;
-use crate::ui::motion::{mo_enter, EnterPreset};
+use crate::ui::motion::{mo_enter, spinning_icon, EnterPreset};
 use crate::ui::theme::RisukoPalette;
 use crate::ui::UiAction;
 
@@ -64,6 +64,7 @@ pub fn render_about_dialog(
         cx,
     );
 
+    let checking = update_status.as_deref() == Some(t.t("app.update-checking").as_str());
     v_flex()
         .id("about-dialog")
         .w(px(420.))
@@ -198,7 +199,19 @@ pub fn render_about_dialog(
                                 .font_medium()
                                 .text_color(gpui_kit::white())
                                 .on_click(move |_, window, cx| on_check_updates(window, cx))
-                                .child(Icon::new(IconName::RefreshCw).size(px(13.)))
+                                .child(if checking {
+                                    spinning_icon(
+                                        IconName::RefreshCw,
+                                        px(13.),
+                                        gpui_kit::white(),
+                                        "about-upd-spin",
+                                        cx,
+                                    )
+                                } else {
+                                    Icon::new(IconName::RefreshCw)
+                                        .size(px(13.))
+                                        .into_any_element()
+                                })
                                 .child(t.t("about.check-updates")),
                         )
                         .child(

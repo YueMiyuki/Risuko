@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -15,10 +15,9 @@ use risuko_core::torrent_ops::{CreateTorrentRequest, CreateTorrentResult};
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
-use crate::shell::os_services;
 use crate::ui::motion::segmented_pill_overlay;
 use crate::ui::theme::RisukoPalette;
-use crate::ui::{run_on_core, BoxUiAction};
+use crate::ui::{control_input, prompt_directory, prompt_files, run_on_core, BoxUiAction};
 
 pub struct CreateTorrentView {
     core: Arc<RisukoCore>,
@@ -299,8 +298,9 @@ impl Render for CreateTorrentView {
                             )
                             .child(
                                 h_flex()
+                                    .items_center()
                                     .gap(px(6.))
-                                    .child(div().flex_1().child(Input::new(&self.source_input)))
+                                    .child(div().flex_1().child(control_input(&self.source_input)))
                                     .child(
                                         h_flex()
                                             .id("ctor-pick-file")
@@ -314,17 +314,10 @@ impl Render for CreateTorrentView {
                                             .text_size(px(12.))
                                             .text_color(palette.text_1)
                                             .hover(|s| s.bg(palette.surface_2))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let rx = run_on_core(&this.core, |_| async move {
-                                                    os_services::pick_files(
-                                                        "Select source file",
-                                                        "All",
-                                                        &[],
-                                                    )
-                                                    .await
-                                                });
+                                            .on_click(cx.listener(|_this, _, window, cx| {
+                                                let rx = prompt_files(false, cx);
                                                 cx.spawn_in(window, async move |this, cx| {
-                                                    if let Ok(list) = rx.await {
+                                                    if let Ok(Ok(Some(list))) = rx.await {
                                                         if let Some(first) = list.first() {
                                                             let p = first
                                                                 .to_string_lossy()
@@ -365,27 +358,30 @@ impl Render for CreateTorrentView {
                                             .text_size(px(12.))
                                             .text_color(palette.text_1)
                                             .hover(|s| s.bg(palette.surface_2))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let rx = run_on_core(&this.core, |_| async move {
-                                                    os_services::pick_directory(None).await
-                                                });
+                                            .on_click(cx.listener(|_this, _, window, cx| {
+                                                let rx = prompt_directory(cx);
                                                 cx.spawn_in(window, async move |this, cx| {
-                                                    if let Ok(Some(dir)) = rx.await {
-                                                        let p = dir.to_string_lossy().into_owned();
-                                                        let _ =
-                                                            this.update_in(cx, |v, window, cx| {
-                                                                v.source_input.update(
-                                                                    cx,
-                                                                    |s, cx| {
-                                                                        s.set_value(
-                                                                            p.clone(),
-                                                                            window,
-                                                                            cx,
-                                                                        )
-                                                                    },
-                                                                );
-                                                                v.inspect_source(p, window, cx);
-                                                            });
+                                                    if let Ok(Ok(Some(mut list))) = rx.await {
+                                                        if let Some(dir) = list.pop() {
+                                                            let p =
+                                                                dir.to_string_lossy().into_owned();
+                                                            let _ = this.update_in(
+                                                                cx,
+                                                                |v, window, cx| {
+                                                                    v.source_input.update(
+                                                                        cx,
+                                                                        |s, cx| {
+                                                                            s.set_value(
+                                                                                p.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                    v.inspect_source(p, window, cx);
+                                                                },
+                                                            );
+                                                        }
                                                     }
                                                 })
                                                 .detach();
@@ -402,10 +398,10 @@ impl Render for CreateTorrentView {
                                 .child(bytes_to_size(sz)),
                         )
                     })
-                    .child(Input::new(&self.output_dir_input))
+                    .child(control_input(&self.output_dir_input))
                     .child(ver_row)
                     .child(Textarea::new(&self.trackers_input))
-                    .child(Input::new(&self.comment_input))
+                    .child(control_input(&self.comment_input))
                     .child(
                         h_flex()
                             .gap(px(16.))

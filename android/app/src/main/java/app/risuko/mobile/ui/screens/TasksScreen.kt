@@ -1,5 +1,10 @@
 package app.risuko.mobile.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -20,13 +25,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.SelectAll
-import androidx.compose.material.icons.filled.Speed
+import app.risuko.mobile.ui.RisukoIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CardDefaults
@@ -72,7 +74,15 @@ fun TasksScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         if (state.selectedGids.isNotEmpty()) {
             TopAppBar(
-                title = { Text("${state.selectedGids.size} selected") },
+                title = {
+                    Text(
+                        state.tArgs(
+                            "share.selected-count",
+                            "{{count}} selected",
+                            "count" to state.selectedGids.size,
+                        ),
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = { viewModel.clearSelection() }) {
                         Icon(Icons.Default.Close, contentDescription = null)
@@ -80,13 +90,13 @@ fun TasksScreen(
                 },
                 actions = {
                     IconButton(onClick = { viewModel.selectAllVisible() }) {
-                        Icon(Icons.Default.SelectAll, contentDescription = null)
+                        Icon(RisukoIcons.SelectAll, contentDescription = null)
                     }
                     IconButton(onClick = { viewModel.batchResumeSelected() }) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null)
                     }
                     IconButton(onClick = { viewModel.batchPauseSelected() }) {
-                        Icon(Icons.Default.Pause, contentDescription = null)
+                        Icon(RisukoIcons.Pause, contentDescription = null)
                     }
                     IconButton(onClick = {
                         confirmDeleteGids = state.selectedGids.toList()
@@ -112,7 +122,7 @@ fun TasksScreen(
                     AssistChip(
                         onClick = { viewModel.toggleEngineMode() },
                         label = { Text(state.engineMode) },
-                        leadingIcon = { Icon(Icons.Default.Speed, contentDescription = null) },
+                        leadingIcon = { Icon(RisukoIcons.Speed, contentDescription = null) },
                     )
                     IconButton(onClick = { showSearch = !showSearch }) {
                         Icon(Icons.Default.Search, contentDescription = null)
@@ -121,17 +131,21 @@ fun TasksScreen(
                         Icon(Icons.Default.PlayArrow, contentDescription = null)
                     }
                     IconButton(onClick = { viewModel.pauseAll() }) {
-                        Icon(Icons.Default.Pause, contentDescription = null)
+                        Icon(RisukoIcons.Pause, contentDescription = null)
                     }
                 },
             )
         }
 
-        if (showSearch) {
+        AnimatedVisibility(
+            visible = showSearch,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
             OutlinedTextField(
                 value = state.searchQuery,
                 onValueChange = { viewModel.setSearchQuery(it) },
-                placeholder = { Text("Search tasks...") },
+                placeholder = { Text(state.t("task.filter-placeholder", "Filter by name...")) },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -141,10 +155,10 @@ fun TasksScreen(
 
         val filters = listOf(
             Triple("all", state.t("task.all", "All"), state.counts.all),
-            Triple("active", state.t("task.active", "Active"), state.counts.active),
+            Triple("active", state.t("task.active", "Downloading"), state.counts.active),
             Triple("waiting", state.t("task.waiting", "Waiting"), state.counts.waiting),
-            Triple("scheduled", "Scheduled", state.counts.scheduled),
-            Triple("completed", "Completed", state.counts.completed),
+            Triple("scheduled", state.t("task.scheduled", "Scheduled"), state.counts.scheduled),
+            Triple("completed", state.t("task.completed", "Completed"), state.counts.completed),
             Triple("stopped", state.t("task.stopped", "Stopped"), state.counts.stopped),
         )
         Row(
@@ -271,7 +285,7 @@ fun TasksScreen(
                                     } else {
                                         IconButton(onClick = { viewModel.pauseOrResumeTask(task) }) {
                                             Icon(
-                                                if (task.status == "active" || task.status == "waiting") Icons.Default.Pause else Icons.Default.PlayArrow,
+                                                if (task.status == "active" || task.status == "waiting") RisukoIcons.Pause else Icons.Default.PlayArrow,
                                                 contentDescription = null,
                                             )
                                         }
@@ -284,7 +298,7 @@ fun TasksScreen(
                                                 MainActivity.revealFolder(task.dir.ifBlank { task.primaryPath })
                                             }
                                         }) {
-                                            Icon(Icons.Default.FolderOpen, contentDescription = null)
+                                            Icon(RisukoIcons.FolderOpen, contentDescription = null)
                                         }
                                     }
                                     IconButton(onClick = { onEditTask(task) }) {
@@ -306,16 +320,46 @@ fun TasksScreen(
     }
 
     confirmDeleteGids?.let { gids ->
+        val singleTaskName = if (gids.size == 1) {
+            state.tasks.find { it.gid == gids[0] }?.name ?: gids[0]
+        } else {
+            null
+        }
         AlertDialog(
             onDismissRequest = { confirmDeleteGids = null },
-            title = { Text("Delete ${gids.size} task(s)?") },
+            title = {
+                Text(
+                    if (gids.size == 1) {
+                        state.t("task.delete-task", "Delete Task")
+                    } else {
+                        state.t("task.delete-selected-tasks", "Delete Selected Tasks")
+                    },
+                )
+            },
             text = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = deleteFilesChecked,
-                        onCheckedChange = { deleteFilesChecked = it },
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (singleTaskName != null) {
+                            state.tArgs(
+                                "task.delete-task-confirm",
+                                "Are you sure you want to remove download task \"{{taskName}}\"?",
+                                "taskName" to singleTaskName,
+                            )
+                        } else {
+                            state.tArgs(
+                                "task.batch-delete-task-confirm",
+                                "Are you sure you want to remove {{count}} download tasks in batch?",
+                                "count" to gids.size,
+                            )
+                        },
                     )
-                    Text("Also delete files from storage")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = deleteFilesChecked,
+                            onCheckedChange = { deleteFilesChecked = it },
+                        )
+                        Text(state.t("task.delete-task-label", "Delete with Files"))
+                    }
                 }
             },
             confirmButton = {
@@ -323,11 +367,11 @@ fun TasksScreen(
                     viewModel.removeTasks(gids, deleteFilesChecked)
                     confirmDeleteGids = null
                 }) {
-                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                    Text(state.t("app.yes", "Yes"), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirmDeleteGids = null }) { Text("Cancel") }
+                TextButton(onClick = { confirmDeleteGids = null }) { Text(state.t("app.cancel", "Cancel")) }
             },
         )
     }

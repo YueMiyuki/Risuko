@@ -123,6 +123,14 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
 }
 
 pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
+    let run_mode = core
+        .get_config()
+        .ok()
+        .and_then(|c| c.get("run-mode").and_then(|v| v.as_i64()))
+        .unwrap_or(1);
+    super::os_services::set_macos_activation_policy(run_mode, true);
+    cx.activate(true);
+
     if let Some(handle) = cx.try_global::<WindowRegistry>().and_then(|r| r.main) {
         let alive = cx
             .update_window(handle, |_, window, _| {
@@ -130,12 +138,6 @@ pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
             })
             .is_ok();
         if alive {
-            let run_mode = core
-                .get_config()
-                .ok()
-                .and_then(|c| c.get("run-mode").and_then(|v| v.as_i64()))
-                .unwrap_or(1);
-            super::os_services::set_macos_activation_policy(run_mode, true);
             return;
         }
     }
@@ -159,6 +161,9 @@ pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
             cx.set_global(WindowRegistry::default());
         }
         cx.global_mut::<WindowRegistry>().main = Some(handle);
+        let _ = cx.update_window(handle, |_, window, _| {
+            window.activate_window();
+        });
     }
 }
 

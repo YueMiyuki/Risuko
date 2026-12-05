@@ -86,11 +86,11 @@ fun TaskDetailSheet(
     LaunchedEffect(gid) { load() }
 
     val tabs = listOf(
-        state.t("task.general", "Overview"),
-        state.t("task.files", "Files"),
-        state.t("task.peers", "Peers"),
-        state.t("task.trackers", "Trackers"),
-        state.t("task.options", "Options"),
+        state.t("task.detail-tab-general", "General"),
+        state.t("task.detail-tab-files", "Files"),
+        state.t("task.detail-tab-peers", "Peers"),
+        state.t("task.detail-tab-trackers", "Trackers"),
+        state.t("task.show-advanced-options", "Options"),
     )
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
@@ -113,7 +113,7 @@ fun TaskDetailSheet(
 
             val snap = detail
             if (snap == null) {
-                Text("Loading...", modifier = Modifier.padding(16.dp))
+                Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(16.dp))
             } else {
                 val task = snap.optJSONObject("task") ?: JSONObject()
                 Column(
@@ -129,10 +129,10 @@ fun TaskDetailSheet(
                             val done = task.optString("completedLength", "0").toLongOrNull() ?: 0L
                             val dl = task.optString("downloadSpeed", "0").toLongOrNull() ?: 0L
                             val ul = task.optString("uploadSpeed", "0").toLongOrNull() ?: 0L
-                            Text("GID: $gid", style = MaterialTheme.typography.bodySmall)
-                            Text("Directory: ${task.optString("dir")}", style = MaterialTheme.typography.bodySmall)
+                            Text("${state.t("task.task-gid", "GID")}: $gid", style = MaterialTheme.typography.bodySmall)
+                            Text("${state.t("task.task-dir", "Save to")}: ${task.optString("dir")}", style = MaterialTheme.typography.bodySmall)
                             Text(
-                                "Progress: ${RisukoViewModel.formatBytes(done)} / ${RisukoViewModel.formatBytes(total)} • ↓ ${RisukoViewModel.formatBytes(dl)}/s ↑ ${RisukoViewModel.formatBytes(ul)}/s",
+                                "${RisukoViewModel.formatBytes(done)} / ${RisukoViewModel.formatBytes(total)} • ↓ ${RisukoViewModel.formatBytes(dl)}/s ↑ ${RisukoViewModel.formatBytes(ul)}/s",
                                 style = MaterialTheme.typography.bodySmall,
                             )
 
@@ -145,7 +145,7 @@ fun TaskDetailSheet(
                             if (samples.isNotEmpty()) {
                                 val primary = MaterialTheme.colorScheme.primary
                                 val track = MaterialTheme.colorScheme.surfaceContainerHighest
-                                Text("60s Speed History", style = MaterialTheme.typography.labelMedium)
+                                Text(state.t("app.mobile.speed-history-60s", "60s speed history"), style = MaterialTheme.typography.labelMedium)
                                 Canvas(modifier = Modifier.fillMaxWidth().height(84.dp)) {
                                     drawRoundRect(track, cornerRadius = CornerRadius(12f, 12f))
                                     val maxVal = samples.maxOrNull()?.coerceAtLeast(1L) ?: 1L
@@ -170,7 +170,7 @@ fun TaskDetailSheet(
                                     Color(0xFF8C89F5),
                                     Color(0xFFC3C0FF),
                                 )
-                                Text("Piece Heat-Grid", style = MaterialTheme.typography.labelMedium)
+                                Text(state.t("app.mobile.piece-grid", "Pieces"), style = MaterialTheme.typography.labelMedium)
                                 Canvas(modifier = Modifier.fillMaxWidth().height(64.dp)) {
                                     val cols = 32
                                     val rows = ((grid.length() + cols - 1) / cols).coerceAtLeast(1)
@@ -223,16 +223,16 @@ fun TaskDetailSheet(
                                             "change_task_option",
                                             JSONObject().put("gid", gid).put("options", JSONObject().put("select-file", spec)),
                                         )
-                                        notice = "Saved file selection"
+                                        notice = state.t("task.edit-success", "Task updated")
                                         onChanged()
                                     }
                                 }
-                            }) { Text("Save Selection") }
+                            }) { Text(state.t("app.save", "Save")) }
                         }
                         2 -> {
                             val peers = snap.optJSONArray("peers")
                             if (peers == null || peers.length() == 0) {
-                                Text("No active peers", style = MaterialTheme.typography.bodySmall)
+                                Text(state.t("task.no-peers", "No peers connected"), style = MaterialTheme.typography.bodySmall)
                             } else {
                                 for (i in 0 until peers.length()) {
                                     val p = peers.optJSONObject(i) ?: continue
@@ -254,7 +254,7 @@ fun TaskDetailSheet(
                                 OutlinedTextField(
                                     value = trackerInput,
                                     onValueChange = { trackerInput = it },
-                                    placeholder = { Text("Add tracker URL") },
+                                    placeholder = { Text(state.t("app.mobile.add-tracker-placeholder", "Add tracker URL")) },
                                     singleLine = true,
                                     modifier = Modifier.weight(1f),
                                 )
@@ -267,11 +267,11 @@ fun TaskDetailSheet(
                                                 JSONObject().put("gid", gid).put("options", JSONObject().put("bt-tracker", u)),
                                             )
                                             trackerInput = ""
-                                            notice = "Tracker updated"
+                                            notice = state.t("task.edit-success", "Task updated")
                                             load()
                                         }
                                     }
-                                }) { Text("Add") }
+                                }) { Text(state.t("task.edit-mirror-add", "Add")) }
                             }
                             val tiers = task.optJSONObject("bittorrent")?.optJSONArray("announceList")
                             if (tiers != null) {
@@ -287,21 +287,21 @@ fun TaskDetailSheet(
                             OutlinedTextField(
                                 value = dlLimit,
                                 onValueChange = { dlLimit = it },
-                                label = { Text("Max Download Limit (bytes/s)") },
+                                label = { Text(state.t("preferences.transfer-speed-download", "Download limit")) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             OutlinedTextField(
                                 value = ulLimit,
                                 onValueChange = { ulLimit = it },
-                                label = { Text("Max Upload Limit (bytes/s)") },
+                                label = { Text(state.t("preferences.transfer-speed-upload", "Upload limit")) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             OutlinedTextField(
                                 value = split,
                                 onValueChange = { split = it },
-                                label = { Text("Split Connections") },
+                                label = { Text(state.t("task.task-split", "Splits")) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
@@ -312,10 +312,10 @@ fun TaskDetailSheet(
                                     if (ulLimit.isNotBlank()) opts.put("max-upload-limit", ulLimit.trim())
                                     if (split.isNotBlank()) opts.put("split", split.trim())
                                     RisukoBridge.call("change_task_option", JSONObject().put("gid", gid).put("options", opts))
-                                    notice = "Options saved"
+                                    notice = state.t("task.edit-success", "Task updated")
                                     onChanged()
                                 }
-                            }) { Text("Save Options") }
+                            }) { Text(state.t("app.save", "Save")) }
                         }
                     }
                     notice?.let { Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium) }

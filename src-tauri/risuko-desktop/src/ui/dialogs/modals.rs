@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::{
     div, px, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -10,7 +10,7 @@ use gpui_kit::{
 use risuko_core::i18n::I18n;
 
 use crate::ui::theme::RisukoPalette;
-use crate::ui::{UiAction, UiActionArg};
+use crate::ui::{control_input, UiAction, UiActionArg};
 
 fn dialog_shell(width: f32, palette: RisukoPalette) -> gpui_kit::Div {
     v_flex()
@@ -156,6 +156,11 @@ pub fn render_confirm_quit(
     } else {
         t.t("app.quit-confirm")
     };
+    #[cfg(target_os = "macos")]
+    let shortcut = "⌘Q";
+    #[cfg(not(target_os = "macos"))]
+    let shortcut = "Ctrl+Q";
+    let shortcut_hint = t.t_args("app.quit-confirm-shortcut", &[("shortcut", shortcut)]);
     dialog_shell(390., palette)
         .id("confirm-quit-dialog")
         .child(
@@ -166,10 +171,20 @@ pub fn render_confirm_quit(
                 .child(t.t("app.quit")),
         )
         .child(
-            div()
-                .text_size(px(13.))
-                .text_color(palette.text_2)
-                .child(body),
+            v_flex()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(palette.text_2)
+                        .child(body),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.text_3)
+                        .child(shortcut_hint),
+                ),
         )
         .child(
             h_flex()
@@ -181,13 +196,34 @@ pub fn render_confirm_quit(
                     palette,
                     on_cancel,
                 ))
-                .child(solid_btn(
-                    "quit-confirm",
-                    t.t("app.yes"),
-                    palette.danger,
-                    palette.danger.opacity(0.88),
-                    on_quit,
-                )),
+                .child(
+                    h_flex()
+                        .id("quit-confirm")
+                        .h(px(30.))
+                        .px(px(12.))
+                        .rounded(px(6.))
+                        .bg(palette.danger)
+                        .hover(move |s| s.bg(palette.danger.opacity(0.88)))
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .font_medium()
+                        .text_color(gpui_kit::white())
+                        .on_click(move |_, window, cx| on_quit(window, cx))
+                        .child(div().child(t.t("app.yes")))
+                        .child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(gpui_kit::rgba(0xffffff2e))
+                                .text_size(px(11.))
+                                .child(shortcut),
+                        )
+                        .test_support(),
+                ),
         )
         .test_support()
 }
@@ -245,7 +281,7 @@ pub fn render_schedule_dialog(
                         .text_color(palette.text_2)
                         .child(t.t("task.schedule-pick-time")),
                 )
-                .child(Input::new(minutes_input)),
+                .child(control_input(minutes_input)),
         )
         .child(
             h_flex()

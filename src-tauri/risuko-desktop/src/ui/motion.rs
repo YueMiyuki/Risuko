@@ -1,11 +1,13 @@
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::base::animation::{cubic_bezier, EffectTransition};
 use gpui_kit::base::motion::{transition, Presence, PresenceSample, Transition, TransitionId};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, pulsating_between, px, relative, Animation, AnimationExt as _, App, Div, ElementId, Hsla,
-    IntoElement, Pixels, Styled, Window,
+    div, pulsating_between, px, radians, relative, Animation, AnimationExt as _, App, Div,
+    ElementId, Hsla, IntoElement, Pixels, Styled, Window,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +195,25 @@ pub fn pulsing_dot(
             .repeat_synced()
             .with_easing(pulsating_between(0.45, 1.0)),
         |el, delta| el.opacity(delta),
+    )
+    .into_any_element()
+}
+
+pub fn spinning_icon(
+    icon: IconName,
+    size: Pixels,
+    color: Hsla,
+    id: impl Into<ElementId>,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let base = Icon::new(icon).size(size).text_color(color);
+    if cx.reduce_motion() {
+        return base.into_any_element();
+    }
+    base.with_animation(
+        id,
+        Animation::new(Duration::from_millis(850)).repeat(),
+        |ic, delta| ic.rotate(radians(delta * std::f32::consts::TAU)),
     )
     .into_any_element()
 }

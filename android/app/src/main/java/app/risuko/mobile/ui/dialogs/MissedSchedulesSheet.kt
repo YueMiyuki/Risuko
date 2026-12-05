@@ -16,10 +16,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import app.risuko.mobile.bridge.RisukoUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MissedSchedulesSheet(
+    state: RisukoUiState,
     gids: List<String>,
     onStartAll: () -> Unit,
     onDismiss: () -> Unit,
@@ -32,11 +34,11 @@ fun MissedSchedulesSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "Missed Scheduled Tasks",
+                text = state.t("task.missed-schedule-title", "Missed scheduled downloads"),
                 style = MaterialTheme.typography.titleLarge,
             )
             Text(
-                text = "${gids.size} scheduled download(s) missed their start time while the app was closed.",
+                text = "${state.t("task.missed-schedule-hint", "These downloads were due while the app was closed.")} (${gids.size})",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -45,10 +47,10 @@ fun MissedSchedulesSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
-                    Text("Dismiss")
+                    Text(state.t("task.missed-schedule-dismiss", "Dismiss"))
                 }
                 Button(onClick = onStartAll, modifier = Modifier.weight(1f)) {
-                    Text("Start All Now")
+                    Text(state.t("task.missed-schedule-start-all", "Start all"))
                 }
             }
             Spacer(Modifier.height(16.dp))

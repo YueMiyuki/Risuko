@@ -23,10 +23,10 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
+      cargo_profile: ${{ steps.targets.outputs.cargo_profile }}
       desktop_matrix: ${{ steps.targets.outputs.desktop_matrix }}
-      android_targets: ${{ steps.targets.outputs.android_targets }}
-      android_rust_targets: ${{ steps.targets.outputs.android_rust_targets }}
-      android_abis: ${{ steps.targets.outputs.android_abis }}
+      cli_matrix: ${{ steps.targets.outputs.cli_matrix }}
+      android_matrix: ${{ steps.targets.outputs.android_matrix }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -60,7 +60,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          all='[
+          all_desktop='[
             {"platform":"darwin/x64","os":"macos-latest","target":"x86_64-apple-darwin"},
             {"platform":"darwin/arm64","os":"macos-latest","target":"aarch64-apple-darwin"},
             {"platform":"linux/x64","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},
@@ -68,23 +68,29 @@ jobs:
             {"platform":"win32/x64","os":"windows-latest","target":"x86_64-pc-windows-msvc"},
             {"platform":"win32/ia32","os":"windows-latest","target":"i686-pc-windows-msvc"}
           ]'
+          all_android='[
+            {"abi":"arm","label":"arm","task":":app:assembleArmRelease","rust_target":"armv7-linux-androideabi"},
+            {"abi":"arm64","label":"arm64","task":":app:assembleArm64Release","rust_target":"aarch64-linux-android"},
+            {"abi":"x86","label":"x86","task":":app:assembleX86Release","rust_target":"i686-linux-android"},
+            {"abi":"x86_64","label":"x64","task":":app:assembleX86_64Release","rust_target":"x86_64-linux-android"}
+          ]'
           if [[ "$GITHUB_EVENT_NAME" == "release" ]]; then
             platforms='["darwin/x64","darwin/arm64","linux/x64","linux/arm64","win32/x64","win32/ia32"]'
-            android_targets=":app:assembleArmRelease :app:assembleArm64Release :app:assembleX86Release :app:assembleX86_64Release"
-            android_rust_targets="aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android"
-            android_abis="arm arm64 x86 x86_64"
+            android_abis='["arm","arm64","x86","x86_64"]'
+            cargo_profile="release"
           else
             platforms='["darwin/x64","win32/x64"]'
-            android_targets=":app:assembleArm64Release"
-            android_rust_targets="aarch64-linux-android"
-            android_abis="arm64"
+            android_abis='["arm64"]'
+            cargo_profile="release-fast"
           fi
-          matrix=$(jq -c --argjson p "$platforms" '{include: [.[] | select(.platform as $x | $p | index($x))]}' <<< "$all")
-          echo "desktop_matrix=$matrix" >> "$GITHUB_OUTPUT"
-          echo "android_targets=$android_targets" >> "$GITHUB_OUTPUT"
-          echo "android_rust_targets=$android_rust_targets" >> "$GITHUB_OUTPUT"
-          echo "android_abis=$android_abis" >> "$GITHUB_OUTPUT"
-          echo "Desktop: $(jq -r '[.include[].platform] | join(", ")' <<< "$matrix"); Android: $android_abis"
+          desktop_matrix=$(jq -c --argjson p "$platforms" '{include: [.[] | select(.platform as $x | $p | index($x))]}' <<< "$all_desktop")
+          cli_matrix=$(jq -c '{include: [.include[] | select(.target != "i686-pc-windows-msvc")]}' <<< "$desktop_matrix")
+          android_matrix=$(jq -c --argjson a "$android_abis" '{include: [.[] | select(.abi as $x | $a | index($x))]}' <<< "$all_android")
+          echo "cargo_profile=$cargo_profile" >> "$GITHUB_OUTPUT"
+          echo "desktop_matrix=$desktop_matrix" >> "$GITHUB_OUTPUT"
+          echo "cli_matrix=$cli_matrix" >> "$GITHUB_OUTPUT"
+          echo "android_matrix=$android_matrix" >> "$GITHUB_OUTPUT"
+          echo "Profile: $cargo_profile; Desktop: $(jq -r '[.include[].platform] | join(", ")' <<< "$desktop_matrix"); Android: $(jq -r '[.include[].abi] | join(", ")' <<< "$android_matrix")"
 
       - name: Upload release metadata
         if: github.event_name == 'release'
@@ -94,27 +100,24 @@ jobs:
           path: release-meta.json
 
   android-release:
-    name: Release (android)
+    name: Release (android/${{ matrix.label }})
     needs: meta
     runs-on: ubuntu-22.04
     env:
       SCCACHE_ENABLED: ${{ secrets.R2_CACHE_ACCESS_KEY_ID != '' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.meta.outputs.android_matrix) }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-        with:
-          run_install: false
-
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Stamp release version
         run: node scripts/set-version.mjs "${{ needs.meta.outputs.version }}"
@@ -133,7 +136,18 @@ jobs:
         with:
           packages: platform-tools
 
+      - name: Cache Android SDK packages
+        id: android-sdk-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/platforms/android-36
+            ${{ env.ANDROID_HOME }}/build-tools/35.0.0
+            ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          key: android-sdk-${{ runner.os }}-p36-bt35.0.0-ndk27.2.12479018
+
       - name: Install Android SDK packages
+        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -142,18 +156,19 @@ jobs:
             "build-tools;35.0.0" \
             "ndk;27.2.12479018"
 
-      - name: Setup Rust Android targets
+      - name: Setup Rust Android target
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: nightly-2026-10-22
-          targets: ${{ needs.meta.outputs.android_rust_targets }}
+          components: rust-src
+          targets: ${{ matrix.rust_target }}
 
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
         with:
           workspaces: "src-tauri -> target"
-          key: android
-          cache-targets: false
+          key: android-${{ matrix.abi }}
+          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
           save-if: ${{ github.event_name != 'release' }}
 
       - name: Setup sccache on the R2 build cache
@@ -163,34 +178,28 @@ jobs:
           access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-        env:
-          HUSKY: 0
-
       - name: Check that Cargo.lock matches the manifests
         working-directory: src-tauri
         run: cargo metadata --locked --format-version 1 > /dev/null
 
-      - name: Build Android release APKs
+      - name: Build Android release APK
         shell: bash
-        run: node scripts/android-env.mjs ./android/gradlew -p android $ANDROID_TARGETS
+        run: node scripts/android-env.mjs ./android/gradlew -p android -PrisukoCargoProfile=${{ needs.meta.outputs.cargo_profile }} ${{ matrix.task }}
         env:
-          ANDROID_TARGETS: ${{ needs.meta.outputs.android_targets }}
           ANDROID_NDK_VERSION: 27.2.12479018
           ANDROID_API_LEVEL: 24
           RISUKO_ANDROID_APPLICATION_ID: ${{ github.event_name == 'pull_request' && 'app.risuko.preview.mobile' || '' }}
 
-      - name: Sign Android release APKs
+      - name: Sign Android release APK
         if: github.event_name != 'pull_request'
-        run: pnpm android:sign
+        run: node scripts/sign-android-apks.mjs
         env:
           ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_BASE64 }}
           ANDROID_SIGNING_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEYSTORE_PASSWORD }}
           ANDROID_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_SIGNING_KEY_ALIAS }}
           ANDROID_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_SIGNING_KEY_PASSWORD }}
 
-      - name: Sign Android preview APKs with the debug key
+      - name: Sign Android preview APK with the debug key
         if: github.event_name == 'pull_request'
         shell: bash
         run: |
@@ -205,40 +214,33 @@ jobs:
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
-          pnpm android:sign
+          node scripts/sign-android-apks.mjs
         env:
           ANDROID_SIGNING_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
           ANDROID_SIGNING_KEYSTORE_PASSWORD: android
           ANDROID_SIGNING_KEY_ALIAS: androiddebugkey
 
-      - name: Package Android APKs with standardized names
+      - name: Package Android APK with standardized name
         shell: bash
         run: |
           set -euo pipefail
           version="${{ needs.meta.outputs.version }}"
-          abis="${{ needs.meta.outputs.android_abis }}"
+          abi="${{ matrix.abi }}"
+          label="${{ matrix.label }}"
           suffix="${{ github.event_name == 'pull_request' && '-preview' || '' }}"
           mkdir -p dist/android
-          declare -A labels=(
-            [arm]=arm
-            [arm64]=arm64
-            [x86]=x86
-            [x86_64]=x64
-          )
-          for abi in $abis; do
-            src="android/app/build/outputs/apk/${abi}/release/app-${abi}-release.apk"
-            if [[ ! -f "$src" ]]; then
-              echo "::error::Signed Android APK not found: $src"
-              find android/app/build/outputs/apk -type f -name '*.apk' -print || true
-              exit 1
-            fi
-            dest="dist/android/Risuko_${version}_android_${labels[$abi]}${suffix}.apk"
-            cp "$src" "$dest"
-            node scripts/write-sha256-sidecar.mjs "$dest"
-            echo "packaged: $dest"
-          done
+          src="android/app/build/outputs/apk/${abi}/release/app-${abi}-release.apk"
+          if [[ ! -f "$src" ]]; then
+            echo "::error::Signed Android APK not found: $src"
+            find android/app/build/outputs/apk -type f -name '*.apk' -print || true
+            exit 1
+          fi
+          dest="dist/android/Risuko_${version}_android_${label}${suffix}.apk"
+          cp "$src" "$dest"
+          node scripts/write-sha256-sidecar.mjs "$dest"
+          echo "packaged: $dest"
 
-      - name: Upload Android APKs to GitHub Release
+      - name: Upload Android APK to GitHub Release
         if: github.event_name == 'release'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
         with:
@@ -249,11 +251,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Upload Android APK artifacts (manual builds)
+      - name: Upload Android APK artifact (manual builds)
         if: github.event_name != 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: app-android
+          name: app-android-${{ matrix.label }}
           path: |
             dist/android/*.apk
             dist/android/*.apk.sha256
@@ -274,16 +276,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-        with:
-          run_install: false
-
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Stamp release version
         run: node scripts/set-version.mjs "${{ needs.meta.outputs.version }}"
@@ -292,6 +288,7 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: nightly-2026-10-22
+          components: rust-src
           targets: ${{ matrix.target }}
 
       - name: MSVC environment
@@ -305,15 +302,21 @@ jobs:
         with:
           workspaces: "src-tauri -> target"
           key: ${{ matrix.target }}
-          cache-targets: false
+          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
           save-if: ${{ github.event_name != 'release' }}
 
       - name: Setup sccache on the R2 build cache
-        if: env.SCCACHE_ENABLED == 'true' && runner.os != 'Windows'
+        if: env.SCCACHE_ENABLED == 'true'
         uses: ./.github/actions/setup-sccache
         with:
           access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+
+      - name: Setup fast linker and parallel rustc frontend
+        uses: ./.github/actions/setup-fast-linker
+        with:
+          target: ${{ matrix.target }}
+          optimize-size: "true"
 
       - name: Install Linux build dependencies
         if: startsWith(matrix.os, 'ubuntu')
@@ -326,15 +329,9 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libwayland-dev \
-            libssl-dev \
             pkg-config \
             xdg-utils \
             file
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-        env:
-          HUSKY: 0
 
       - name: Check that Cargo.lock matches the manifests
         shell: bash
@@ -343,21 +340,21 @@ jobs:
 
       - name: Build native desktop binary
         working-directory: src-tauri
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin risuko
+        run: node ../scripts/cargo-env.mjs cargo build --profile ${{ needs.meta.outputs.cargo_profile }} --locked --target ${{ matrix.target }} --bin risuko
         env:
           RISUKO_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
 
       - name: Bundle native desktop artifacts
-        run: node scripts/bundle-desktop.mjs --target ${{ matrix.target }} ${{ github.event_name == 'release' && runner.os == 'macOS' && '--dmg' || '' }}
+        run: node scripts/bundle-desktop.mjs --target ${{ matrix.target }} --profile ${{ needs.meta.outputs.cargo_profile }} ${{ github.event_name == 'release' && runner.os == 'macOS' && '--dmg' || '' }}
 
       - name: Verify local bundle output exists
         shell: bash
         run: |
           set -euo pipefail
-          bundle_dir="src-tauri/target/${{ matrix.target }}/release/bundle"
+          bundle_dir="src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/bundle"
           if [ ! -d "$bundle_dir" ]; then
             echo "::error::No bundle output found at $bundle_dir"
-            ls -la "src-tauri/target/${{ matrix.target }}/release" || true
+            ls -la "src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}" || true
             exit 1
           fi
           find "$bundle_dir" -maxdepth 3 -type f | sed 's/^/built: /'
@@ -367,6 +364,7 @@ jobs:
         env:
           MATRIX_PLATFORM: ${{ matrix.platform }}
           MATRIX_TARGET: ${{ matrix.target }}
+          CARGO_PROFILE: ${{ needs.meta.outputs.cargo_profile }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           RELEASE_TAGGED: ${{ github.event_name == 'release' }}
@@ -488,23 +486,78 @@ jobs:
             ${{ env.PORTABLE_ASSET }}
             ${{ env.PORTABLE_ASSET }}.sha256
 
+      - name: Dump macOS DMG diagnostics on failure
+        if: failure() && startsWith(matrix.platform, 'darwin')
+        shell: bash
+        run: |
+          set -euxo pipefail
+          dmg_dir="src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/bundle/dmg"
+          if [ -d "$dmg_dir" ]; then
+            echo "== DMG bundle directory =="
+            ls -la "$dmg_dir" || true
+            if [ -f "$dmg_dir/bundle_dmg.sh" ]; then
+              echo "== bundle_dmg.sh =="
+              sed -n '1,260p' "$dmg_dir/bundle_dmg.sh" || true
+            fi
+            for f in "$dmg_dir"/*.log; do
+              if [ -f "$f" ]; then
+                echo "== log: $f =="
+                cat "$f" || true
+              fi
+            done
+          else
+            echo "DMG directory not found: $dmg_dir"
+          fi
+
+  release-cli:
+    name: Release (cli ${{ matrix.platform }})
+    needs: meta
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.meta.outputs.cli_matrix) }}
+
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24
+
+      - name: Stamp release version
+        run: node scripts/set-version.mjs "${{ needs.meta.outputs.version }}"
+
+      - name: Setup Rust for ${{ matrix.target }}
+        uses: ./.github/actions/setup-rust-target
+        with:
+          target: ${{ matrix.target }}
+          cache-key: cli-${{ matrix.target }}
+          sccache-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          use-zigbuild: ${{ runner.os == 'Linux' && 'true' || 'false' }}
+
       - name: Build risuko-cli binary
-        if: matrix.target != 'i686-pc-windows-msvc' && runner.os != 'Linux'
+        if: runner.os != 'Linux'
         working-directory: src-tauri
-        run: cargo build --release --locked --target ${{ matrix.target }} -p risuko-cli
+        run: cargo build --profile ${{ needs.meta.outputs.cargo_profile }} --locked --target ${{ matrix.target }} -p risuko-cli
 
       - name: Build risuko-cli binary (glibc 2.17)
         if: runner.os == 'Linux'
         uses: ./.github/actions/build-cli-glibc
         with:
           target: ${{ matrix.target }}
+          profile: ${{ needs.meta.outputs.cargo_profile }}
 
       - name: Package risuko-cli binary (unix)
-        if: matrix.target != 'i686-pc-windows-msvc' && runner.os != 'Windows'
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          bin="src-tauri/target/${{ matrix.target }}/release/risuko"
+          bin="src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko"
           chmod +x "$bin"
           case "${{ matrix.platform }}" in
             darwin/arm64) label="darwin-arm64" ;;
@@ -516,12 +569,19 @@ jobs:
           tar czf "risuko-cli-${label}.tar.gz" -C "$(dirname "$bin")" risuko
           echo "CLI_ASSET=risuko-cli-${label}.tar.gz" >> "$GITHUB_ENV"
 
+      - name: Cache nfpm
+        if: runner.os == 'Linux' && github.event_name == 'release'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.local/share/risuko-nfpm
+          key: nfpm-v2.48.0-${{ matrix.platform }}
+
       - name: Package risuko-cli for the APT/RPM repos
         if: runner.os == 'Linux' && github.event_name == 'release'
         shell: bash
         env:
           VERSION: ${{ needs.meta.outputs.version }}
-          CLI_BINARY: src-tauri/target/${{ matrix.target }}/release/risuko
+          CLI_BINARY: src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko
         run: |
           set -euo pipefail
           case "${{ matrix.platform }}" in
@@ -541,14 +601,18 @@ jobs:
               ;;
           esac
           export NFPM_ARCH
-          curl -fsSL -o "$RUNNER_TEMP/nfpm.tar.gz" \
-            "https://github.com/goreleaser/nfpm/releases/download/v2.48.0/$nfpm_asset"
-          echo "$nfpm_sha256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP" nfpm
+          cache_dir="$HOME/.local/share/risuko-nfpm"
+          if [[ ! -x "$cache_dir/nfpm" ]]; then
+            mkdir -p "$cache_dir"
+            curl -fsSL -o "$RUNNER_TEMP/nfpm.tar.gz" \
+              "https://github.com/goreleaser/nfpm/releases/download/v2.48.0/$nfpm_asset"
+            echo "$nfpm_sha256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$cache_dir" nfpm
+          fi
           install -Dm755 "$CLI_BINARY" nfpm-staging/risuko-cli
           mkdir -p cli-packages
           for packager in deb rpm; do
-            "$RUNNER_TEMP/nfpm" package --config src-tauri/risuko-cli/nfpm.yaml \
+            "$cache_dir/nfpm" package --config src-tauri/risuko-cli/nfpm.yaml \
               --packager "$packager" --target cli-packages/
           done
 
@@ -561,24 +625,23 @@ jobs:
           if-no-files-found: error
 
       - name: Package risuko-cli binary (windows)
-        if: matrix.target != 'i686-pc-windows-msvc' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $bin = "src-tauri/target/${{ matrix.target }}/release/risuko.exe"
+          $bin = "src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko.exe"
           $label = "win32-x64"
           if ("${{ matrix.target }}" -match "aarch64") { $label = "win32-arm64" }
           Compress-Archive -Path $bin -DestinationPath "risuko-cli-${label}.zip"
           echo "CLI_ASSET=risuko-cli-${label}.zip" >> $env:GITHUB_ENV
 
       - name: Write risuko-cli SHA-256 sidecar
-        if: matrix.target != 'i686-pc-windows-msvc'
         shell: bash
         run: |
           set -euo pipefail
           node scripts/write-sha256-sidecar.mjs "$CLI_ASSET"
 
       - name: Upload risuko-cli to GitHub Release
-        if: github.event_name == 'release' && matrix.target != 'i686-pc-windows-msvc'
+        if: github.event_name == 'release'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
@@ -589,36 +652,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload risuko-cli artifact (manual builds)
-        if: github.event_name != 'release' && matrix.target != 'i686-pc-windows-msvc'
+        if: github.event_name != 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: risuko-cli-${{ matrix.target }}
           path: |
             ${{ env.CLI_ASSET }}
             ${{ env.CLI_ASSET }}.sha256
-
-      - name: Dump macOS DMG diagnostics on failure
-        if: failure() && startsWith(matrix.platform, 'darwin')
-        shell: bash
-        run: |
-          set -euxo pipefail
-          dmg_dir="src-tauri/target/${{ matrix.target }}/release/bundle/dmg"
-          if [ -d "$dmg_dir" ]; then
-            echo "== DMG bundle directory =="
-            ls -la "$dmg_dir" || true
-            if [ -f "$dmg_dir/bundle_dmg.sh" ]; then
-              echo "== bundle_dmg.sh =="
-              sed -n '1,260p' "$dmg_dir/bundle_dmg.sh" || true
-            fi
-            for f in "$dmg_dir"/*.log; do
-              if [ -f "$f" ]; then
-                echo "== log: $f =="
-                cat "$f" || true
-              fi
-            done
-          else
-            echo "DMG directory not found: $dmg_dir"
-          fi
 
   updater-manifest:
     name: Build updater latest.json
@@ -658,7 +698,7 @@ jobs:
 
   homebrew:
     name: Bump Homebrew tap
-    needs: [meta, release, updater-manifest]
+    needs: [meta, release, release-cli, updater-manifest]
     if: github.event_name == 'release' && !github.event.release.prerelease
     uses: ./.github/workflows/bump-homebrew-tap.yml
     with:
@@ -678,7 +718,7 @@ jobs:
 
   linux-repos:
     name: Publish APT/RPM repos
-    needs: [meta, release]
+    needs: [meta, release, release-cli]
     if: github.event_name == 'release' && !github.event.release.prerelease
     uses: ./.github/workflows/publish-linux-repos.yml
     with:
@@ -700,7 +740,7 @@ jobs:
 
   r2-mirror:
     name: Mirror release to R2
-    needs: [meta, release, android-release, updater-manifest]
+    needs: [meta, release, release-cli, android-release, updater-manifest]
     if: github.event_name == 'release'
     uses: ./.github/workflows/mirror-release-r2.yml
     with:
@@ -711,7 +751,7 @@ jobs:
 
   sync-version:
     name: Commit version bump (${{ matrix.branch }})
-    needs: [meta, release, android-release, updater-manifest]
+    needs: [meta, release, release-cli, android-release, updater-manifest]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     permissions:

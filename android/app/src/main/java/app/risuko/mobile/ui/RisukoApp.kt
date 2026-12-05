@@ -1,12 +1,18 @@
 package app.risuko.mobile.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.BarChart
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -14,6 +20,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -96,13 +103,16 @@ fun RisukoApp(
                     onFinishApp()
                 } else {
                     lastBackPressMs = now
-                    viewModel.showToast("Press back again to exit")
+                    viewModel.showToast(state.t("app.android-back-again-to-quit", "Swipe back again to quit Risuko"))
                 }
             }
         }
     }
 
     Scaffold(
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets.only(
+            WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom,
+        ),
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             if (!showHealth) {
@@ -110,8 +120,8 @@ fun RisukoApp(
                     NavigationBarItem(
                         selected = currentTab == MobileTab.Tasks,
                         onClick = { currentTab = MobileTab.Tasks },
-                        icon = { Icon(Icons.Default.Download, contentDescription = null) },
-                        label = { Text(state.t("subnav.task-list", "Tasks")) },
+                        icon = { Icon(RisukoIcons.Download, contentDescription = null) },
+                        label = { Text(state.t("app.nav-tasks", "Tasks")) },
                     )
                     NavigationBarItem(
                         selected = currentTab == MobileTab.Share,
@@ -120,7 +130,7 @@ fun RisukoApp(
                             viewModel.refreshShares()
                         },
                         icon = { Icon(Icons.Default.Share, contentDescription = null) },
-                        label = { Text(state.t("share.title", "Share")) },
+                        label = { Text(state.t("app.nav-share", "Share")) },
                     )
                     NavigationBarItem(
                         selected = currentTab == MobileTab.Stats,
@@ -128,14 +138,14 @@ fun RisukoApp(
                             currentTab = MobileTab.Stats
                             viewModel.refreshStats()
                         },
-                        icon = { Icon(Icons.Default.BarChart, contentDescription = null) },
-                        label = { Text(state.t("subnav.stats", "Stats")) },
+                        icon = { Icon(RisukoIcons.BarChart, contentDescription = null) },
+                        label = { Text(state.t("app.nav-stats", "Stats")) },
                     )
                     NavigationBarItem(
                         selected = currentTab == MobileTab.Settings,
                         onClick = { currentTab = MobileTab.Settings },
                         icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                        label = { Text(state.t("app.preferences", "Settings")) },
+                        label = { Text(state.t("app.nav-settings", "Settings")) },
                     )
                 }
             }
@@ -153,7 +163,11 @@ fun RisukoApp(
             }
         },
     ) { padding ->
-        Box(modifier = Modifier.padding(padding)) {
+        Box(
+            modifier = Modifier
+                .padding(padding)
+                .consumeWindowInsets(padding),
+        ) {
             if (showHealth) {
                 HealthScreen(
                     state = state,
@@ -161,35 +175,42 @@ fun RisukoApp(
                     onBack = { showHealth = false },
                 )
             } else {
-                when (currentTab) {
-                    MobileTab.Tasks -> TasksScreen(
-                        state = state,
-                        viewModel = viewModel,
-                        onOpenDetail = { detailGid = it },
-                        onEditTask = { editTask = it },
-                    )
-                    MobileTab.Share -> ShareScreen(
-                        state = state,
-                        viewModel = viewModel,
-                        initialCode = scannedShareCode,
-                        onConsumeCode = { scannedShareCode = null },
-                        onPickFiles = { cb -> onPickFiles(listOf("*/*"), cb) },
-                        onPickDirectory = onPickDirectory,
-                        onOpenQrScanner = { showQrScanner = true },
-                    )
-                    MobileTab.Stats -> StatsScreen(state = state, viewModel = viewModel)
-                    MobileTab.Settings -> SettingsScreen(
-                        state = state,
-                        viewModel = viewModel,
-                        onPickDirectory = onPickDirectory,
-                        onOpenLogin = { showLogin = true },
-                        onOpenHealth = {
-                            viewModel.runHealthChecks(false)
-                            showHealth = true
-                        },
-                        onOpenAbout = { showAbout = true },
-                        onRequestStorageAccess = onRequestStorageAccess,
-                    )
+                AnimatedContent(
+                    targetState = currentTab,
+                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                    label = "mobile-tab-transition",
+                ) { tab ->
+                    when (tab) {
+                        MobileTab.Tasks -> TasksScreen(
+                            state = state,
+                            viewModel = viewModel,
+                            onOpenDetail = { detailGid = it },
+                            onEditTask = { editTask = it },
+                        )
+                        MobileTab.Share -> ShareScreen(
+                            state = state,
+                            viewModel = viewModel,
+                            initialCode = scannedShareCode,
+                            onConsumeCode = { scannedShareCode = null },
+                            onPickFiles = { cb -> onPickFiles(listOf("*/*"), cb) },
+                            onPickDirectory = onPickDirectory,
+                            onOpenQrScanner = { showQrScanner = true },
+                            onOpenLogin = { showLogin = true },
+                        )
+                        MobileTab.Stats -> StatsScreen(state = state, viewModel = viewModel)
+                        MobileTab.Settings -> SettingsScreen(
+                            state = state,
+                            viewModel = viewModel,
+                            onPickDirectory = onPickDirectory,
+                            onOpenLogin = { showLogin = true },
+                            onOpenHealth = {
+                                viewModel.runHealthChecks(false)
+                                showHealth = true
+                            },
+                            onOpenAbout = { showAbout = true },
+                            onRequestStorageAccess = onRequestStorageAccess,
+                        )
+                    }
                 }
             }
         }
@@ -227,6 +248,7 @@ fun RisukoApp(
     editTask?.let { task ->
         EditTaskSheet(
             task = task,
+            state = state,
             onDismiss = { editTask = null },
             onSaved = {
                 editTask = null
@@ -237,6 +259,7 @@ fun RisukoApp(
 
     if (showQrScanner) {
         QrScannerSheet(
+            state = state,
             onScanned = { code ->
                 showQrScanner = false
                 scannedShareCode = code
@@ -256,6 +279,7 @@ fun RisukoApp(
 
     if (showAbout) {
         AboutSheet(
+            state = state,
             onOpenUrl = onOpenExternalUrl,
             onDismiss = { showAbout = false },
         )
@@ -263,6 +287,7 @@ fun RisukoApp(
 
     if (state.missedScheduleGids.isNotEmpty()) {
         MissedSchedulesSheet(
+            state = state,
             gids = state.missedScheduleGids,
             onStartAll = { viewModel.startMissedSchedules(state.missedScheduleGids) },
             onDismiss = { viewModel.dismissMissedSchedules() },
@@ -271,6 +296,8 @@ fun RisukoApp(
 
     if (state.initialized && !state.legalAccepted) {
         LegalGateDialog(
+            state = state,
+            onOpenExternalUrl = onOpenExternalUrl,
             onAccept = { viewModel.acceptLegal() },
             onDecline = onFinishApp,
         )

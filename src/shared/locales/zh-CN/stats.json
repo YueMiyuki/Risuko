@@ -13,6 +13,8 @@
 	"loading": "加载中…",
 	"empty": "此时间范围内没有统计数据",
 	"monthly-chart-label": "按协议统计的每月接收流量",
+	"volume-chart-label": "接收流量",
+	"period": "日期",
 	"month": "月份",
 	"protocol": "协议",
 	"speed": "速度",

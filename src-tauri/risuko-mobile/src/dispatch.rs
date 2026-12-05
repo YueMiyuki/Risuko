@@ -11,6 +11,7 @@ use risuko_core::parsers::curl::parse_curl_command;
 use risuko_core::parsers::rename_pattern::build_outs;
 use risuko_core::preferences::TRACKER_SOURCE_OPTIONS;
 use risuko_core::share_service::{generate_qr_matrix, parse_share_input, ResolvedShareSession};
+use risuko_core::stats_timeline::StatsPreset;
 use risuko_core::{RisukoCore, TaskSortBy, TaskViewFilter};
 use serde_json::{json, Map, Value};
 
@@ -63,6 +64,11 @@ pub async fn dispatch_call(
             Ok(json!({ "changed": changed }))
         }
         "get_i18n_bundle" => {
+            let sys_loc = opt_str(&params, "systemLocale");
+            if !sys_loc.trim().is_empty() {
+                risuko_core::i18n::set_system_locale_hint(sys_loc);
+                core.refresh_i18n();
+            }
             let i18n = core.i18n();
             let locales: Vec<Value> = AVAILABLE_LOCALES
                 .iter()
@@ -255,16 +261,18 @@ pub async fn dispatch_call(
             to_val(core.search_preferences(query, false))
         }
         "get_download_stats" => {
-            let now_min = (std::time::SystemTime::now()
+            let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_secs()
-                / 60) as i64;
+                .as_secs() as i64;
             let start = params
                 .get("start")
                 .and_then(Value::as_i64)
-                .unwrap_or_else(|| now_min.saturating_sub(30 * 24 * 60));
-            let end = params.get("end").and_then(Value::as_i64).unwrap_or(now_min);
+                .unwrap_or_else(|| now_secs.saturating_sub(30 * 24 * 60 * 60));
+            let end = params
+                .get("end")
+                .and_then(Value::as_i64)
+                .unwrap_or(now_secs);
             let query = DownloadStatsQuery {
                 start,
                 end,
@@ -276,6 +284,10 @@ pub async fn dispatch_call(
                     .to_string(),
             };
             to_val(core.get_download_stats(query).await?)
+        }
+        "get_stats_timeline" => {
+            let preset = StatsPreset::from_tag(opt_str(&params, "preset"));
+            to_val(core.get_stats_timeline(preset).await?)
         }
         "run_health_checks" => {
             let slow = opt_bool(&params, "slowProbes", false);

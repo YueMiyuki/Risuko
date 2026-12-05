@@ -13,6 +13,8 @@
 	"loading": "載入中…",
 	"empty": "此時間範圍內沒有統計資料",
 	"monthly-chart-label": "各通訊協定每月接收流量",
+	"volume-chart-label": "接收流量",
+	"period": "日期",
 	"month": "月份",
 	"protocol": "通訊協定",
 	"speed": "速度",

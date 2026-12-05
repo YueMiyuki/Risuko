@@ -18,6 +18,8 @@ tracing = "0.1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22"
+ndk-context = "0.1"
+rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
 tempfile = "3"

@@ -215,3 +215,42 @@ test("treats an explicitly manual tag ref as an unsigned Actions artifact build"
 		assert.equal(result.extraAssets.length, 0);
 	});
 });
+
+test("supports packaging non-default Cargo profiles such as release-fast", () => {
+	withFixture((root) => {
+		const cargoTarget = join(root, "src-tauri", "target");
+		const outputDir = join(root, "out");
+		write(
+			join(
+				cargoTarget,
+				"x86_64-pc-windows-msvc",
+				"release-fast",
+				"bundle",
+				"nsis",
+				"Risuko-setup.exe",
+			),
+			"fast-setup",
+		);
+		write(
+			join(cargoTarget, "x86_64-pc-windows-msvc", "release-fast", "Risuko.exe"),
+			"fast-portable",
+		);
+
+		const result = packageReleaseAssets({
+			root,
+			outputDir,
+			platform: "win32/x64",
+			target: "x86_64-pc-windows-msvc",
+			profile: "release-fast",
+			tagged: false,
+			version: "1.3.0",
+		});
+
+		assert.equal(result.appAsset, "Risuko_1.3.0_win32_x64.setup.exe");
+		assert.equal(result.portableAsset, "Risuko_1.3.0_win32_x64.portable.exe");
+		assert.equal(
+			readFileSync(join(outputDir, result.portableAsset), "utf8"),
+			"fast-portable",
+		);
+	});
+});

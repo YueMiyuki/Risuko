@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import app.risuko.mobile.bridge.RisukoUiState
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -51,6 +52,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QrScannerSheet(
+    state: RisukoUiState,
     onScanned: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -87,17 +89,20 @@ fun QrScannerSheet(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
-                text = "Scan Share QR Code",
+                text = state.t("share.scan-qr", "Scan QR code"),
                 style = MaterialTheme.typography.titleLarge,
             )
             if (!hasCameraPermission) {
                 Text(
-                    text = "Camera permission is required to scan a share QR code.",
+                    text = state.t(
+                        "app.mobile.camera-permission-required",
+                        "Camera permission is required to scan a share QR code.",
+                    ),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) {
-                    Text("Grant Camera Permission")
+                    Text(state.t("app.mobile.grant-camera-permission", "Grant camera permission"))
                 }
             } else {
                 CameraQrPreview(

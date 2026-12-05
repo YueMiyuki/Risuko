@@ -16,7 +16,7 @@ use risuko_core::RisukoCore;
 use crate::shell::os_services;
 
 use super::log_inspector::LogInspectorView;
-use super::motion::{inline_presence, modal_presence};
+use super::motion::{inline_presence, modal_presence, spinning_icon};
 use super::run_on_core;
 use super::theme::RisukoPalette;
 use super::BoxAppActionArg;
@@ -272,17 +272,33 @@ impl Render for HealthView {
                                     .px(px(12.))
                                     .rounded(px(6.))
                                     .bg(palette.primary)
-                                    .hover(|s| s.bg(palette.primary_hover))
                                     .items_center()
                                     .gap(px(6.))
-                                    .cursor_pointer()
+                                    .when(self.loading, |el| el.opacity(0.75))
+                                    .when(!self.loading, |el| {
+                                        el.cursor_pointer().hover(|s| s.bg(palette.primary_hover))
+                                    })
                                     .text_size(px(12.))
                                     .font_medium()
                                     .text_color(gpui_kit::white())
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.run_check(None, true, window, cx);
+                                        if !this.loading {
+                                            this.run_check(None, true, window, cx);
+                                        }
                                     }))
-                                    .child(Icon::new(IconName::RefreshCw).size(px(13.)))
+                                    .child(if self.loading {
+                                        spinning_icon(
+                                            IconName::RefreshCw,
+                                            px(13.),
+                                            gpui_kit::white(),
+                                            "health-run-spin",
+                                            cx,
+                                        )
+                                    } else {
+                                        Icon::new(IconName::RefreshCw)
+                                            .size(px(13.))
+                                            .into_any_element()
+                                    })
                                     .child(t.t("health.run-all"))
                                     .test_support(),
                             ),

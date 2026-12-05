@@ -1,5 +1,6 @@
 package app.risuko.mobile.bridge
 
+import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -26,7 +27,12 @@ object RisukoBridge {
     }
 
     @JvmStatic
-    external fun nativeInit(filesDir: String, cacheDir: String, defaultDownloadDir: String): String
+    external fun nativeInit(
+        context: Context,
+        filesDir: String,
+        cacheDir: String,
+        defaultDownloadDir: String,
+    ): String
 
     @JvmStatic
     external fun nativeCall(method: String, paramsJson: String): String
@@ -39,10 +45,15 @@ object RisukoBridge {
         }
     }
 
-    suspend fun init(filesDir: String, cacheDir: String, defaultDownloadDir: String): Result<JSONObject> =
+    suspend fun init(
+        context: Context,
+        filesDir: String,
+        cacheDir: String,
+        defaultDownloadDir: String,
+    ): Result<JSONObject> =
         withContext(Dispatchers.IO) {
             ensureLoaded()
-            parseEnvelope(nativeInit(filesDir, cacheDir, defaultDownloadDir))
+            parseEnvelope(nativeInit(context.applicationContext, filesDir, cacheDir, defaultDownloadDir))
         }
 
     suspend fun call(method: String, params: JSONObject = JSONObject()): Result<Any?> =
@@ -77,4 +88,16 @@ object RisukoBridge {
             Result.failure(t)
         }
     }
+}
+
+fun JSONObject.optCleanString(key: String, fallback: String = ""): String {
+    if (!has(key) || isNull(key)) return fallback
+    val v = optString(key, fallback)
+    return if (v == "null") fallback else v
+}
+
+fun JSONObject.optNullableString(key: String): String? {
+    if (!has(key) || isNull(key)) return null
+    val v = optString(key, "")
+    return v.takeIf { it.isNotBlank() && it != "null" }
 }

@@ -1,5 +1,14 @@
 package app.risuko.mobile.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -8,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,18 +26,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.UploadFile
-import androidx.compose.material3.AssistChip
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -37,14 +44,16 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -55,15 +64,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.risuko.mobile.bridge.RisukoBridge
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
+import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.bridge.optNullableString
+import app.risuko.mobile.ui.RisukoIcons
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -80,14 +95,17 @@ fun ShareScreen(
     onPickFiles: ((List<String>) -> Unit) -> Unit,
     onPickDirectory: ((String?) -> Unit) -> Unit,
     onOpenQrScanner: () -> Unit,
+    onOpenLogin: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
-    var mode by remember { mutableStateOf(0) }
+    var mode by remember { mutableIntStateOf(0) }
     var receiveCode by remember { mutableStateOf("") }
+    var sendBusy by remember { mutableStateOf(false) }
     var lookupBusy by remember { mutableStateOf(false) }
+    var receiveBusy by remember { mutableStateOf(false) }
     var resolvedSession by remember { mutableStateOf<JSONObject?>(null) }
-    var receiveDir by remember(state.config) { mutableStateOf(state.config.optString("dir", "")) }
+    var receiveDir by remember(state.config) { mutableStateOf(state.config.optCleanString("dir", "")) }
     var qrCache by remember { mutableStateOf<Map<String, QrData>>(emptyMap()) }
 
     fun performLookup(raw: String) {
@@ -102,7 +120,7 @@ fun ShareScreen(
             if (obj != null) {
                 resolvedSession = obj
             } else {
-                viewModel.showToast(res.exceptionOrNull()?.message ?: "Share code not found")
+                viewModel.showToast(res.exceptionOrNull()?.message ?: state.t("share.scan-failed", "Share code not found"))
             }
         }
     }
@@ -118,7 +136,7 @@ fun ShareScreen(
 
     LaunchedEffect(state.shareTransfers) {
         for (item in state.shareTransfers) {
-            val url = item.optString("url").takeIf { it.isNotBlank() } ?: continue
+            val url = item.optNullableString("url") ?: continue
             if (!qrCache.containsKey(url)) {
                 val res = RisukoBridge.call("generate_qr", JSONObject().put("content", url))
                 val obj = res.getOrNull() as? JSONObject ?: continue
@@ -134,8 +152,64 @@ fun ShareScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text(state.t("share.title", "P2P Share")) },
+            title = { Text(state.t("share.title", "Share")) },
         )
+
+        if (!state.isLoggedIn) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                ElevatedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Default.Share,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(26.dp),
+                            )
+                        }
+                        Text(
+                            text = state.t("share.login-required-title", "Sign in to share files"),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = state.t("share.login-required-description", "P2P file sharing requires an account. Sign in to send and receive files securely."),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(
+                            onClick = onOpenLogin,
+                            modifier = Modifier.padding(top = 4.dp),
+                        ) {
+                            Text(state.t("sync.login", "Login"))
+                        }
+                    }
+                }
+            }
+            return
+        }
 
         SingleChoiceSegmentedButtonRow(
             modifier = Modifier
@@ -159,155 +233,253 @@ fun ShareScreen(
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            if (mode == 0) {
-                item {
-                    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+            item {
+                AnimatedContent(
+                    targetState = mode,
+                    transitionSpec = { fadeIn() togetherWith fadeOut() },
+                    label = "share-mode-panel",
+                ) { currentMode ->
+                    if (currentMode == 0) {
+                        ElevatedCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(18.dp),
                         ) {
-                            Text(
-                                text = state.t("share.send-description", "Share files or a folder directly peer-to-peer with a one-time code or QR."),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            Column(
+                                modifier = Modifier.padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
                             ) {
-                                Button(
-                                    onClick = {
-                                        onPickFiles { paths ->
-                                            if (paths.isNotEmpty()) viewModel.startShareSend(paths)
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f),
+                                Text(
+                                    text = state.t("share.send-title", "Send files"),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = state.t("share.send-description", "Pick files to share. The recipient enters the code or opens the link."),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(state.t("share.select-files", "Files"))
-                                }
-                                FilledTonalButton(
-                                    onClick = {
-                                        onPickDirectory { dir ->
-                                            if (!dir.isNullOrBlank()) viewModel.startShareSend(listOf(dir))
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(state.t("share.select-folder", "Folder"))
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                item {
-                    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            OutlinedTextField(
-                                value = receiveCode,
-                                onValueChange = { receiveCode = it },
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true,
-                                label = { Text(state.t("share.enter-code", "Share code or link")) },
-                                trailingIcon = {
-                                    IconButton(onClick = onOpenQrScanner) {
-                                        Icon(Icons.Default.QrCodeScanner, contentDescription = "Scan QR")
-                                    }
-                                },
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Button(
-                                    onClick = { performLookup(receiveCode) },
-                                    enabled = receiveCode.isNotBlank() && !lookupBusy,
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Text(if (lookupBusy) "Looking up..." else state.t("share.lookup", "Lookup"))
-                                }
-                                OutlinedButton(onClick = onOpenQrScanner) {
-                                    Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Scan QR")
-                                }
-                            }
-
-                            resolvedSession?.let { sess ->
-                                val filesArr = sess.optJSONArray("files") ?: JSONArray()
-                                val totalBytes = (0 until filesArr.length()).sumOf { i ->
-                                    filesArr.optJSONObject(i)?.optLong("size", 0L) ?: 0L
-                                }
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                                        .padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = "Code: ${sess.optString("deviceCode")} · ${filesArr.length()} file(s) · ${RisukoViewModel.formatBytes(totalBytes)}",
-                                        style = MaterialTheme.typography.titleSmall,
-                                    )
-                                    for (i in 0 until minOf(filesArr.length(), 5)) {
-                                        val f = filesArr.optJSONObject(i) ?: continue
-                                        Text(
-                                            text = "${f.optString("relPath", f.optString("name"))} (${RisukoViewModel.formatBytes(f.optLong("size", 0L))})",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        OutlinedTextField(
-                                            value = receiveDir,
-                                            onValueChange = { receiveDir = it },
-                                            modifier = Modifier.weight(1f),
-                                            singleLine = true,
-                                            label = { Text("Save to") },
-                                        )
-                                        IconButton(onClick = { onPickDirectory { d -> if (!d.isNullOrBlank()) receiveDir = d } }) {
-                                            Icon(Icons.Default.FolderOpen, contentDescription = "Pick folder")
-                                        }
-                                    }
                                     Button(
+                                        enabled = !sendBusy,
                                         onClick = {
-                                            scope.launch {
-                                                val res = RisukoBridge.call(
-                                                    "share_start_receive",
-                                                    JSONObject()
-                                                        .put("session", sess)
-                                                        .put("destDir", receiveDir),
-                                                )
-                                                if (res.isFailure) {
-                                                    viewModel.showToast(res.exceptionOrNull()?.message ?: "Receive failed")
-                                                } else {
-                                                    resolvedSession = null
-                                                    receiveCode = ""
-                                                    viewModel.refreshShares()
+                                            onPickFiles { paths ->
+                                                if (paths.isNotEmpty()) {
+                                                    sendBusy = true
+                                                    scope.launch {
+                                                        val res = RisukoBridge.call(
+                                                            "share_start_send",
+                                                            JSONObject().put("paths", JSONArray(paths)),
+                                                        )
+                                                        sendBusy = false
+                                                        if (res.isFailure) {
+                                                            viewModel.showToast(res.exceptionOrNull()?.message ?: state.t("share.status-error", "Failed"))
+                                                        }
+                                                        viewModel.refreshShares()
+                                                    }
                                                 }
                                             }
                                         },
-                                        enabled = receiveDir.isNotBlank(),
-                                        modifier = Modifier.fillMaxWidth(),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp),
                                     ) {
-                                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        if (sendBusy) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                            )
+                                        } else {
+                                            Icon(RisukoIcons.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        }
                                         Spacer(Modifier.width(6.dp))
-                                        Text(state.t("share.accept", "Receive Files"))
+                                        Text(state.t("share.add-files", "Add files"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    FilledTonalButton(
+                                        enabled = !sendBusy,
+                                        onClick = {
+                                            onPickDirectory { dir ->
+                                                if (!dir.isNullOrBlank()) {
+                                                    sendBusy = true
+                                                    scope.launch {
+                                                        val res = RisukoBridge.call(
+                                                            "share_start_send",
+                                                            JSONObject().put("paths", JSONArray(listOf(dir))),
+                                                        )
+                                                        sendBusy = false
+                                                        if (res.isFailure) {
+                                                            viewModel.showToast(res.exceptionOrNull()?.message ?: state.t("share.status-error", "Failed"))
+                                                        }
+                                                        viewModel.refreshShares()
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp),
+                                    ) {
+                                        Icon(RisukoIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(state.t("share.add-folder", "Add folder"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ElevatedCard(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .animateContentSize(),
+                            shape = RoundedCornerShape(18.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Text(
+                                    text = state.t("share.receive-title", "Receive files"),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                OutlinedTextField(
+                                    value = receiveCode,
+                                    onValueChange = { receiveCode = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    label = { Text(state.t("share.code-placeholder", "Enter code")) },
+                                    trailingIcon = {
+                                        IconButton(onClick = onOpenQrScanner) {
+                                            Icon(
+                                                RisukoIcons.QrCodeScanner,
+                                                contentDescription = state.t("share.scan-qr", "Scan QR code"),
+                                            )
+                                        }
+                                    },
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Button(
+                                        onClick = { performLookup(receiveCode) },
+                                        enabled = receiveCode.isNotBlank() && !lookupBusy,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp),
+                                    ) {
+                                        if (lookupBusy) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                        }
+                                        Text(state.t("share.look-up", "Look up"))
+                                    }
+                                    OutlinedButton(
+                                        onClick = onOpenQrScanner,
+                                        modifier = Modifier.height(44.dp),
+                                    ) {
+                                        Icon(RisukoIcons.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(state.t("share.scan-qr", "Scan QR code"))
+                                    }
+                                }
+
+                                AnimatedVisibility(
+                                    visible = resolvedSession != null,
+                                    enter = expandVertically() + fadeIn(),
+                                    exit = shrinkVertically() + fadeOut(),
+                                ) {
+                                    resolvedSession?.let { sess ->
+                                        val filesArr = sess.optJSONArray("files") ?: JSONArray()
+                                        val totalBytes = (0 until filesArr.length()).sumOf { i ->
+                                            filesArr.optJSONObject(i)?.optLong("size", 0L) ?: 0L
+                                        }
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(14.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                                .padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            Text(
+                                                text = "${sess.optCleanString("deviceCode")} · ${state.tArgs("share.n-files", "{{count}} files", "count" to filesArr.length())} · ${RisukoViewModel.formatBytes(totalBytes)}",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            for (i in 0 until minOf(filesArr.length(), 5)) {
+                                                val f = filesArr.optJSONObject(i) ?: continue
+                                                val fname = f.optNullableString("relPath") ?: f.optCleanString("name")
+                                                Text(
+                                                    text = "$fname (${RisukoViewModel.formatBytes(f.optLong("size", 0L))})",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            OutlinedTextField(
+                                                value = receiveDir,
+                                                onValueChange = { receiveDir = it },
+                                                modifier = Modifier.fillMaxWidth(),
+                                                singleLine = true,
+                                                label = { Text(state.t("task.task-dir", "Save to")) },
+                                                trailingIcon = {
+                                                    IconButton(onClick = { onPickDirectory { d -> if (!d.isNullOrBlank()) receiveDir = d } }) {
+                                                        Icon(RisukoIcons.FolderOpen, contentDescription = state.t("app.browse", "Browse"))
+                                                    }
+                                                },
+                                            )
+                                            Button(
+                                                onClick = {
+                                                    receiveBusy = true
+                                                    scope.launch {
+                                                        val res = RisukoBridge.call(
+                                                            "share_start_receive",
+                                                            JSONObject()
+                                                                .put("session", sess)
+                                                                .put("destDir", receiveDir),
+                                                        )
+                                                        receiveBusy = false
+                                                        if (res.isFailure) {
+                                                            viewModel.showToast(
+                                                                res.exceptionOrNull()?.message ?: state.t("share.status-error", "Failed"),
+                                                            )
+                                                        } else {
+                                                            resolvedSession = null
+                                                            receiveCode = ""
+                                                            viewModel.refreshShares()
+                                                        }
+                                                    }
+                                                },
+                                                enabled = receiveDir.isNotBlank() && !receiveBusy,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(44.dp),
+                                            ) {
+                                                if (receiveBusy) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(16.dp),
+                                                        strokeWidth = 2.dp,
+                                                        color = MaterialTheme.colorScheme.onPrimary,
+                                                    )
+                                                    Spacer(Modifier.width(8.dp))
+                                                } else {
+                                                    Icon(RisukoIcons.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                    Spacer(Modifier.width(6.dp))
+                                                }
+                                                Text(state.t("share.choose-folder-receive", "Receive Files"))
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -321,26 +493,29 @@ fun ShareScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 32.dp),
+                            .padding(vertical = 36.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = state.t("share.no-transfers", "No active share transfers"),
+                            text = state.t("share.empty-hint", "Add files or a folder to start sharing."),
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
             } else {
-                items(state.shareTransfers, key = { it.optString("id") }) { transfer ->
+                items(state.shareTransfers, key = { it.optCleanString("id") }) { transfer ->
                     ShareTransferCard(
+                        state = state,
                         transfer = transfer,
-                        qrData = transfer.optString("url").takeIf { it.isNotBlank() }?.let { qrCache[it] },
+                        qrData = transfer.optNullableString("url")?.let { qrCache[it] },
                         onCopy = { text ->
                             clipboard.setText(AnnotatedString(text))
-                            viewModel.showToast("Copied")
+                            viewModel.showToast(state.t("share.copied", "Copied to clipboard"))
                         },
-                        onCancel = { viewModel.cancelShare(transfer.optString("id")) },
-                        onRemove = { viewModel.removeShare(transfer.optString("id")) },
+                        onCancel = { viewModel.cancelShare(transfer.optCleanString("id")) },
+                        onRemove = { viewModel.removeShare(transfer.optCleanString("id")) },
                     )
                 }
             }
@@ -350,121 +525,220 @@ fun ShareScreen(
 
 @Composable
 private fun ShareTransferCard(
+    state: RisukoUiState,
     transfer: JSONObject,
     qrData: QrData?,
     onCopy: (String) -> Unit,
     onCancel: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    val direction = transfer.optString("direction", "send")
-    val status = transfer.optString("status", "")
-    val code = transfer.optString("deviceCode")
-    val url = transfer.optString("url")
-    val path = transfer.optString("path", "")
+    val direction = transfer.optCleanString("direction", "send")
+    val status = transfer.optCleanString("status", "")
+    val code = transfer.optNullableString("deviceCode")
+    val url = transfer.optNullableString("url")
+    val path = transfer.optCleanString("path", "").lowercase()
     val transferred = transfer.optLong("transferred", 0L)
     val total = transfer.optLong("total", 0L)
     val speed = transfer.optDouble("speedBps", 0.0).toLong()
-    val error = transfer.optString("error").takeIf { it.isNotBlank() }
+    val error = transfer.optNullableString("error")
     val files = transfer.optJSONArray("files")
     val fileCount = files?.length() ?: 0
-    val firstName = files?.optJSONObject(0)?.optString("name")?.takeIf { it.isNotBlank() }
-        ?: if (direction == "send") "Outgoing Share" else "Incoming Share"
-    val progress = if (total > 0L) (transferred.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
+    val firstName = files?.optJSONObject(0)?.optNullableString("name")
+        ?: if (direction == "send") state.t("share.send-title", "Send files") else state.t("share.receive-title", "Receive files")
+    val rawProgress = if (total > 0L) (transferred.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
+    val animatedProgress by animateFloatAsState(targetValue = rawProgress, label = "share-progress")
     val active = status in setOf("preparing", "waiting", "connecting", "transferring")
+    val directionLabel = if (direction == "send") state.t("share.send", "Send") else state.t("share.receive", "Receive")
+    val statusLabel = state.t("share.status-${status.lowercase()}", status.replaceFirstChar { it.uppercase() })
+    val pathBadge: Pair<String, Color>? = when (path) {
+        "direct" -> state.t("share.path-direct-short", "P2P") to MaterialTheme.colorScheme.primary
+        "relay" -> state.t("share.path-relay-short", "Relay") to MaterialTheme.colorScheme.secondary
+        "mixed" -> state.t("share.path-mixed-short", "Mixed") to MaterialTheme.colorScheme.tertiary
+        else -> null
+    }
 
     ElevatedCard(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(),
+        shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.elevatedCardColors(),
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (direction == "send") RisukoIcons.UploadFile else RisukoIcons.Download,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = if (fileCount > 1) "$firstName (+${fileCount - 1})" else firstName,
                         style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${direction.uppercase()} · ${status.uppercase()}",
+                        text = "$directionLabel · $statusLabel",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                if (path.isNotBlank() && path != "unknown") {
-                    AssistChip(
-                        onClick = {},
-                        label = { Text(path.replaceFirstChar { it.uppercase() }) },
+                        color = if (status == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     )
                 }
                 IconButton(onClick = if (active) onCancel else onRemove) {
                     Icon(
                         imageVector = if (active) Icons.Default.Close else Icons.Default.Delete,
-                        contentDescription = if (active) "Cancel" else "Remove",
+                        contentDescription = if (active) state.t("share.cancel", "Cancel") else state.t("share.remove", "Remove"),
                     )
                 }
             }
 
-            if (code.isNotBlank() && direction == "send" && active) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+            if (code != null && direction == "send" && active) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (qrData != null) {
+                        QrCanvas(
+                            qr = qrData,
+                            modifier = Modifier
+                                .size(180.dp)
+                                .aspectRatio(1f),
+                        )
+                        Text(
+                            text = state.t("share.qr-hint", "Scan to open on another device"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
                         Text(
                             text = code,
-                            style = MaterialTheme.typography.headlineSmall,
+                            style = MaterialTheme.typography.headlineMedium,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
+                            letterSpacing = 3.sp,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(onClick = { onCopy(code) }) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Code")
-                            }
-                            if (url.isNotBlank()) {
-                                OutlinedButton(onClick = { onCopy(url) }) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Link")
-                                }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = { onCopy(code) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp),
+                        ) {
+                            Icon(RisukoIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(state.t("share.copy-code", "Copy code"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (url != null) {
+                            OutlinedButton(
+                                onClick = { onCopy(url) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp),
+                            ) {
+                                Icon(RisukoIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(state.t("share.copy-url", "Copy link"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
-                    if (qrData != null) {
-                        QrCanvas(qr = qrData, modifier = Modifier.size(108.dp))
-                    }
                 }
             }
 
-            if (total > 0L) {
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "${RisukoViewModel.formatBytes(transferred)} / ${RisukoViewModel.formatBytes(total)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (speed > 0L) {
-                        Text(
-                            text = "${RisukoViewModel.formatBytes(speed)}/s",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
+            if (total > 0L || status in setOf("preparing", "connecting")) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (status in setOf("preparing", "connecting") && transferred == 0L) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            strokeCap = StrokeCap.Round,
                         )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { animatedProgress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            strokeCap = StrokeCap.Round,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (pathBadge != null) {
+                                val (badgeLabel, badgeTint) = pathBadge
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = badgeTint.copy(alpha = 0.14f),
+                                ) {
+                                    Text(
+                                        text = badgeLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = badgeTint,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                            if (total > 0L) {
+                                val pct = (rawProgress * 100f).toInt()
+                                Text(
+                                    text = "$pct% · ${RisukoViewModel.formatBytes(transferred)} / ${RisukoViewModel.formatBytes(total)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        if (speed > 0L && status == "transferring") {
+                            Text(
+                                text = "${RisukoViewModel.formatBytes(speed)}/s",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     }
                 }
             }
@@ -484,21 +758,24 @@ private fun ShareTransferCard(
 private fun QrCanvas(qr: QrData, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(14.dp))
             .background(Color.White)
-            .padding(6.dp),
+            .padding(10.dp),
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val cellW = size.width / qr.width
-            val cellH = size.height / qr.width
+            val side = minOf(size.width, size.height)
+            val cell = side / qr.width
+            val ox = (size.width - side) / 2f
+            val oy = (size.height - side) / 2f
             for (y in 0 until qr.width) {
                 val row = y * qr.width
                 for (x in 0 until qr.width) {
                     if (qr.modules[row + x]) {
                         drawRect(
                             color = Color.Black,
-                            topLeft = Offset(x * cellW, y * cellH),
-                            size = Size(cellW + 0.5f, cellH + 0.5f),
+                            topLeft = Offset(ox + x * cell, oy + y * cell),
+                            size = Size(cell + 0.5f, cell + 0.5f),
                         )
                     }
                 }

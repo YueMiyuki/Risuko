@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::os::raw::c_void;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use jni::errors::LogErrorAndDefault;
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{Global, JClass, JObject, JString};
 use jni::sys::{jint, jstring, JNI_VERSION_1_6};
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
 use risuko_core::RisukoCore;
@@ -13,6 +13,10 @@ use serde_json::{json, Value};
 use crate::dispatch::dispatch_call;
 
 static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+static ANDROID_RUNTIME_INIT: Once = Once::new();
+static APP_CONTEXT: OnceLock<Global<JObject<'static>>> = OnceLock::new();
+static BRIDGE_CLASS: OnceLock<Global<JClass<'static>>> = OnceLock::new();
+static MAIN_ACTIVITY_CLASS: OnceLock<Global<JClass<'static>>> = OnceLock::new();
 static CORE: OnceLock<Arc<RisukoCore>> = OnceLock::new();
 static DIR_PICKERS: OnceLock<Mutex<HashMap<String, tokio::sync::oneshot::Sender<Option<String>>>>> =
     OnceLock::new();
@@ -25,15 +29,50 @@ pub extern "system" fn JNI_OnLoad(vm: *mut jni::sys::JavaVM, _: *mut c_void) -> 
     JNI_VERSION_1_6
 }
 
+fn init_android_runtime<'local>(
+    env: &mut Env<'local>,
+    bridge_class: &JClass<'local>,
+    app_context: JObject<'local>,
+) {
+    if BRIDGE_CLASS.get().is_none() {
+        if let Ok(global_cls) = env.new_global_ref(bridge_class) {
+            let _ = BRIDGE_CLASS.set(global_cls);
+        }
+    }
+    if MAIN_ACTIVITY_CLASS.get().is_none() {
+        if let Ok(cls) = env.find_class(jni_str!("app/risuko/mobile/MainActivity")) {
+            if let Ok(global_cls) = env.new_global_ref(&cls) {
+                let _ = MAIN_ACTIVITY_CLASS.set(global_cls);
+            }
+        }
+    }
+    if APP_CONTEXT.get().is_none() {
+        if let Ok(global_ctx) = env.new_global_ref(&app_context) {
+            let _ = APP_CONTEXT.set(global_ctx);
+        }
+    }
+    ANDROID_RUNTIME_INIT.call_once(|| {
+        if let (Some(vm), Some(ctx)) = (JAVA_VM.get(), APP_CONTEXT.get()) {
+            // SAFETY: JavaVM and OnceLock GlobalRef remain valid for the lifetime of the process
+            unsafe {
+                ndk_context::initialize_android_context(
+                    vm.get_raw().cast::<c_void>(),
+                    ctx.as_raw().cast::<c_void>(),
+                );
+            }
+        }
+    });
+    let _ = rustls_platform_verifier::android::init_with_env(env, app_context);
+}
+
 fn emit_core_event_to_kotlin(event_json: &str) {
-    let Some(vm) = JAVA_VM.get() else {
+    let (Some(vm), Some(cls)) = (JAVA_VM.get(), BRIDGE_CLASS.get()) else {
         return;
     };
     let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-        let cls = env.find_class(jni_str!("app/risuko/mobile/bridge/RisukoBridge"))?;
         let payload = env.new_string(event_json)?;
         env.call_static_method(
-            &cls,
+            cls,
             jni_str!("onCoreEvent"),
             jni_sig!("(Ljava/lang/String;)V"),
             &[JValue::Object(&payload)],
@@ -53,16 +92,25 @@ pub fn stage_content_uri(uri: &str) -> Result<String, String> {
     let vm = JAVA_VM.get().ok_or("JavaVM not initialized")?;
     let staged = vm
         .attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
-            let cls = main_activity_class(env)?;
             let s = env.new_string(uri)?;
-            let val = env
-                .call_static_method(
+            let val = if let Some(cls) = MAIN_ACTIVITY_CLASS.get() {
+                env.call_static_method(
+                    cls,
+                    jni_str!("stageContentUri"),
+                    jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                    &[JValue::Object(&s)],
+                )?
+                .l()?
+            } else {
+                let cls = main_activity_class(env)?;
+                env.call_static_method(
                     &cls,
                     jni_str!("stageContentUri"),
                     jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
                     &[JValue::Object(&s)],
                 )?
-                .l()?;
+                .l()?
+            };
             if val.is_null() {
                 return Ok(None);
             }
@@ -76,12 +124,14 @@ pub fn stage_content_uri(uri: &str) -> Result<String, String> {
 #[no_mangle]
 pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'local>(
     mut env: EnvUnowned<'local>,
-    _class: JClass<'local>,
+    class: JClass<'local>,
+    app_context: JObject<'local>,
     files_dir: JString<'local>,
     cache_dir: JString<'local>,
     default_download_dir: JString<'local>,
 ) -> jstring {
     let outcome = env.with_env(|env| -> jni::errors::Result<String> {
+        init_android_runtime(env, &class, app_context);
         let files = files_dir.try_to_string(env)?;
         let cache = cache_dir.try_to_string(env)?;
         let dl_dir = default_download_dir.try_to_string(env).unwrap_or_default();

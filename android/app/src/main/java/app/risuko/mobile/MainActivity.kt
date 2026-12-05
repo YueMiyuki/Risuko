@@ -115,6 +115,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIntent(intent)
     }
 
@@ -129,7 +130,10 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         when (intent.action) {
             Intent.ACTION_VIEW -> {
-                intent.dataString?.takeIf { it.isNotBlank() }?.let { viewModel.handleIncomingUri(it) }
+                intent.dataString?.takeIf { it.isNotBlank() }?.let {
+                    intent.data = null
+                    viewModel.handleIncomingUri(it)
+                }
             }
             Intent.ACTION_SEND -> {
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)

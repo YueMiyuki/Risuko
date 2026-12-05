@@ -10,9 +10,13 @@ inputs:
     required: false
     default: risuko-cli
   artifact:
-    description: File under target/<triple>/release whose glibc requirement is checked
+    description: File under target/<triple>/<profile> whose glibc requirement is checked
     required: false
     default: risuko
+  profile:
+    description: Cargo build profile
+    required: false
+    default: release
 
 runs:
   using: composite
@@ -21,7 +25,14 @@ runs:
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
       with:
         version: 0.16.0
-        use-cache: false
+        use-cache: true
+
+    - name: Cache cargo-zigbuild
+      id: zigbuild-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/.local/share/risuko-zigbuild
+        key: cargo-zigbuild-v0.24.0-${{ runner.os }}-${{ runner.arch }}
 
     - name: Build ${{ inputs.package }} (glibc 2.17)
       working-directory: src-tauri
@@ -30,6 +41,7 @@ runs:
         MATRIX_TARGET: ${{ inputs.target }}
         PACKAGE: ${{ inputs.package }}
         ARTIFACT: ${{ inputs.artifact }}
+        PROFILE: ${{ inputs.profile }}
       run: |
         set -euo pipefail
         case "$MATRIX_TARGET" in
@@ -38,13 +50,17 @@ runs:
           *) echo "::error::No cargo-zigbuild build for $MATRIX_TARGET"; exit 1 ;;
         esac
         zigbuild_dir="cargo-zigbuild-${MATRIX_TARGET%%-*}-unknown-linux-gnu"
-        curl -fsSL -o "$RUNNER_TEMP/zigbuild.tar.xz" \
-          "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.0/$zigbuild_dir.tar.xz"
-        echo "$zigbuild_sha256  $RUNNER_TEMP/zigbuild.tar.xz" | sha256sum -c -
-        tar -xJf "$RUNNER_TEMP/zigbuild.tar.xz" -C "$RUNNER_TEMP"
-        export PATH="$RUNNER_TEMP/$zigbuild_dir:$PATH"
-        cargo zigbuild --release --locked --target "$MATRIX_TARGET.2.17" -p "$PACKAGE"
-        glibc=$(objdump -T "target/$MATRIX_TARGET/release/$ARTIFACT" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n1)
+        cache_dir="$HOME/.local/share/risuko-zigbuild"
+        if [[ ! -x "$cache_dir/$zigbuild_dir/cargo-zigbuild" ]]; then
+          mkdir -p "$cache_dir"
+          curl -fsSL -o "$RUNNER_TEMP/zigbuild.tar.xz" \
+            "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.0/$zigbuild_dir.tar.xz"
+          echo "$zigbuild_sha256  $RUNNER_TEMP/zigbuild.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/zigbuild.tar.xz" -C "$cache_dir"
+        fi
+        export PATH="$cache_dir/$zigbuild_dir:$PATH"
+        cargo zigbuild --profile "$PROFILE" --locked --target "$MATRIX_TARGET.2.17" -p "$PACKAGE"
+        glibc=$(objdump -T "target/$MATRIX_TARGET/$PROFILE/$ARTIFACT" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n1)
         if [[ "$(printf '%s\n' GLIBC_2.17 "$glibc" | sort -V | tail -n1)" != GLIBC_2.17 ]]; then
           echo "::error::$PACKAGE requires $glibc, above the glibc 2.17 floor"
           exit 1

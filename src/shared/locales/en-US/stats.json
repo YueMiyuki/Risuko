@@ -13,6 +13,8 @@
 	"loading": "Loading...",
 	"empty": "No stats in this range",
 	"monthly-chart-label": "Monthly received bytes by protocol",
+	"volume-chart-label": "Received volume",
+	"period": "Date",
 	"month": "Month",
 	"protocol": "Protocol",
 	"speed": "Speed",

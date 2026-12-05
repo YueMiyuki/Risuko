@@ -214,6 +214,7 @@ impl RisukoCore {
 
         let (share, mut share_rx) = ShareService::new(paths.cache_dir.join("share"), || {});
 
+        let pending_login_path = paths.config_dir.join("pending-login.json");
         let core = Arc::new(Self {
             runtime,
             paths,
@@ -226,7 +227,11 @@ impl RisukoCore {
             approvals,
             torrent_create: Arc::new(TorrentCreateState::default()),
             tracker_cache: Arc::new(TrackerCache::default()),
-            auth: Arc::new(CloudAuthClient::new(sync_server, sync_token)),
+            auth: Arc::new(CloudAuthClient::with_pending_file(
+                sync_server,
+                sync_token,
+                pending_login_path,
+            )),
             sync_http: Arc::new(CloudSyncHttp::new()),
             share: share.clone(),
             policies: policies.clone(),
@@ -257,6 +262,23 @@ impl RisukoCore {
 
     pub fn i18n(&self) -> I18n {
         self.i18n.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn refresh_i18n(&self) {
+        let locale_pref = self
+            .config
+            .lock()
+            .ok()
+            .and_then(|cfg| {
+                cfg.get_user_config()
+                    .get("locale")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "auto".to_string());
+        if let Ok(mut guard) = self.i18n.lock() {
+            *guard = I18n::new(&locale_pref);
+        }
     }
 
     pub fn mark_clipboard_self_write(&self, text: String) {
@@ -338,7 +360,9 @@ impl RisukoCore {
             let this = self.clone();
             self.runtime.spawn(async move {
                 let _ = this.auth.fetch_server_config().await;
-                let _ = this.auth.fetch_me().await;
+                if this.auth.fetch_me().await.is_ok() {
+                    this.policies.emit(CoreEvent::AuthChanged);
+                }
             });
         }
         Ok(())
@@ -1108,6 +1132,13 @@ impl RisukoCore {
                 for target in trash_targets_for_task(t) {
                     let _ = torrent_ops::trash_item_sync(&target);
                 }
+                if let Some(files) = t.get("files").and_then(Value::as_array) {
+                    for file in files {
+                        if let Some(p) = file.get("path").and_then(Value::as_str) {
+                            torrent_ops::remove_download_sidecars(p);
+                        }
+                    }
+                }
                 let _ = torrent_ops::cleanup_torrent_sidecars_for_task(t);
             }
         }
@@ -1406,6 +1437,19 @@ impl RisukoCore {
         self.stats.query(query).await
     }
 
+    pub async fn get_stats_timeline(
+        &self,
+        preset: crate::stats_timeline::StatsPreset,
+    ) -> Result<crate::stats_timeline::StatsTimelineView, String> {
+        self.policies.flush_stats().await;
+        let now = chrono::Local::now();
+        let query = crate::stats_timeline::query_for_preset_at(preset, now);
+        let raw = self.stats.query(query).await?;
+        Ok(crate::stats_timeline::build_stats_timeline_at(
+            &raw, preset, now,
+        ))
+    }
+
     pub async fn run_health_checks(
         &self,
         categories: Option<&[String]>,
@@ -1456,6 +1500,7 @@ impl RisukoCore {
         let (token, user) = self.auth.verify_otp(email, code).await?;
         self.save_preference(json!({ "cloud-sync-token": token }), true)
             .await?;
+        self.policies.emit(CoreEvent::AuthChanged);
         Ok(user)
     }
 
@@ -1469,6 +1514,7 @@ impl RisukoCore {
             let _ = self
                 .save_preference(json!({ "cloud-sync-token": tok }), true)
                 .await;
+            self.policies.emit(CoreEvent::AuthChanged);
         }
         outcome
     }
@@ -1486,6 +1532,7 @@ impl RisukoCore {
             true,
         )
         .await?;
+        self.policies.emit(CoreEvent::AuthChanged);
         Ok(())
     }
 

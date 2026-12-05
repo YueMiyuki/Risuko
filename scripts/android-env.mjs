@@ -7,34 +7,37 @@ import {
 	canonicalizeCargoTargetDir,
 	cleanAndroidJniLibs,
 } from "./android-jni-libs.mjs";
+import {
+	detectRustcInfo,
+	detectSccache,
+	mergeRustflags,
+	targetTripleToEnvKey,
+} from "./cargo-env.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-function findSccache() {
-	if (process.env.RUSTC_WRAPPER) {
-		return process.env.RUSTC_WRAPPER;
-	}
-	if (process.platform === "win32") {
-		const result = spawnSync("where.exe", ["sccache"], { encoding: "utf8" });
-		const path = result.stdout?.trim().split(/\r?\n/)[0];
-		if (result.status === 0 && path) {
-			return path;
-		}
-		for (const dir of (process.env.PATH || "").split(delimiter)) {
-			if (!dir) {
-				continue;
-			}
-			const candidate = join(dir, "sccache.exe");
-			if (existsSync(candidate)) {
-				return candidate;
-			}
-		}
-		return "";
-	}
-	const result = spawnSync("which", ["sccache"], { encoding: "utf8" });
-	const path = result.stdout?.trim();
-	return result.status === 0 && path ? path : "";
-}
+const ANDROID_TARGETS = [
+	{
+		triple: "aarch64-linux-android",
+		clangPrefix: "aarch64-linux-android",
+		pageSize16k: true,
+	},
+	{
+		triple: "armv7-linux-androideabi",
+		clangPrefix: "armv7a-linux-androideabi",
+		pageSize16k: false,
+	},
+	{
+		triple: "i686-linux-android",
+		clangPrefix: "i686-linux-android",
+		pageSize16k: false,
+	},
+	{
+		triple: "x86_64-linux-android",
+		clangPrefix: "x86_64-linux-android",
+		pageSize16k: true,
+	},
+];
 
 const sdkRoot =
 	process.env.ANDROID_HOME ||
@@ -66,7 +69,8 @@ if (!prebuiltHost) {
 	process.exit(1);
 }
 const llvmBin = join(prebuiltRoot, prebuiltHost, "bin");
-const api = process.env.ANDROID_API_LEVEL || "35";
+const api = process.env.ANDROID_API_LEVEL || "24";
+const javaExe = process.platform === "win32" ? "java.exe" : "java";
 const javaHomeCandidates = [
 	process.env.ANDROID_JAVA_HOME,
 	"/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home",
@@ -74,7 +78,7 @@ const javaHomeCandidates = [
 	process.env.JAVA_HOME,
 ].filter(Boolean);
 const javaHome = javaHomeCandidates.find((path) =>
-	existsSync(join(path, "bin", "java")),
+	existsSync(join(path, "bin", javaExe)),
 );
 const javaBin = javaHome ? join(javaHome, "bin") : "";
 
@@ -85,18 +89,98 @@ if (!existsSync(llvmBin)) {
 
 cleanAndroidJniLibs(join(projectRoot, "android/app/src/main/jniLibs"));
 
-const sccache = findSccache();
-if (sccache) {
-	process.env.RUSTC_WRAPPER = sccache;
-} else if (!process.env.RUSTC_WRAPPER) {
+const sccache = detectSccache();
+if (!sccache && !process.env.RUSTC_WRAPPER && process.env.RISUKO_NO_SCCACHE !== "1") {
 	console.warn(
 		"[Risuko] sccache not found; install sccache and add it to PATH to speed up Rust rebuilds",
 	);
 }
 
+const rawArgs = process.argv.slice(2);
+let prebuildTargets = [];
+let prebuildProfile = "release";
+const args = [];
+for (let i = 0; i < rawArgs.length; i += 1) {
+	const arg = rawArgs[i];
+	if (arg === "--cargo-targets" && rawArgs[i + 1]) {
+		prebuildTargets = rawArgs[i + 1]
+			.split(",")
+			.map((t) => t.trim())
+			.filter(Boolean);
+		i += 1;
+	} else if (arg === "--cargo-profile" && rawArgs[i + 1]) {
+		prebuildProfile = rawArgs[i + 1].trim();
+		i += 1;
+	} else {
+		args.push(arg);
+	}
+}
+const isDebugInvocation =
+	prebuildProfile === "debug" || args.some((a) => /Debug/i.test(a));
+
+const { isNightly, sysroot } = detectRustcInfo();
+const hasRustSrc = Boolean(
+	sysroot &&
+		existsSync(join(sysroot, "lib", "rustlib", "src", "rust", "library", "Cargo.toml")),
+);
+const clangExt = process.platform === "win32" ? ".cmd" : "";
+const exeExt = process.platform === "win32" ? ".exe" : "";
+
+const targetEnv = {};
+for (const { triple, clangPrefix, pageSize16k } of ANDROID_TARGETS) {
+	const ccKey = triple.replace(/-/g, "_");
+	const envKey = targetTripleToEnvKey(triple);
+	const cc = join(llvmBin, `${clangPrefix}${api}-clang${clangExt}`);
+	const cxx = join(llvmBin, `${clangPrefix}${api}-clang++${clangExt}`);
+	targetEnv[`CC_${ccKey}`] = cc;
+	targetEnv[`CXX_${ccKey}`] = cxx;
+	targetEnv[`AR_${ccKey}`] = join(llvmBin, `llvm-ar${exeExt}`);
+	targetEnv[`RANLIB_${ccKey}`] = join(llvmBin, `llvm-ranlib${exeExt}`);
+	targetEnv[`CARGO_TARGET_${envKey}_LINKER`] = cc;
+
+	const extraFlags = [];
+	if (pageSize16k) {
+		extraFlags.push("-C", "link-arg=-Wl,-z,max-page-size=16384");
+	}
+	if (isNightly && process.env.RISUKO_NO_PARALLEL_FRONTEND !== "1") {
+		extraFlags.push("-Z", "threads=0");
+	}
+	if (!isDebugInvocation && process.env.RISUKO_NO_SIZE_FLAGS !== "1") {
+		extraFlags.push(
+			"-C",
+			"force-unwind-tables=no",
+			"-C",
+			"llvm-args=-enable-machine-outliner=always",
+			"-C",
+			"link-arg=-Wl,--gc-sections",
+			"-C",
+			"link-arg=-Wl,--icf=all",
+		);
+		if (isNightly) {
+			extraFlags.push(
+				"-Z",
+				"merge-functions=aliases",
+				"-Z",
+				"fmt-debug=shallow",
+			);
+		}
+	}
+	if (extraFlags.length > 0) {
+		const flagsVar = `CARGO_TARGET_${envKey}_RUSTFLAGS`;
+		targetEnv[flagsVar] = mergeRustflags(process.env[flagsVar], extraFlags);
+	}
+}
+
 const env = canonicalizeCargoTargetDir({
 	...process.env,
-	...(sccache ? { RUSTC_WRAPPER: sccache } : {}),
+	...(sccache
+		? {
+				RUSTC_WRAPPER: sccache,
+				SCCACHE_ALLOW_INCREMENTAL: process.env.SCCACHE_ALLOW_INCREMENTAL || "1",
+				SCCACHE_DIRECT: process.env.SCCACHE_DIRECT || "true",
+				SCCACHE_BASEDIRS: process.env.SCCACHE_BASEDIRS || projectRoot,
+			}
+		: {}),
 	ANDROID_HOME: sdkRoot,
 	ANDROID_SDK_ROOT: sdkRoot,
 	ANDROID_NDK_HOME: ndkHome,
@@ -105,50 +189,48 @@ const env = canonicalizeCargoTargetDir({
 	PATH: [javaBin, llvmBin, process.env.PATH || ""]
 		.filter(Boolean)
 		.join(delimiter),
-	CC_aarch64_linux_android: join(llvmBin, `aarch64-linux-android${api}-clang`),
-	CXX_aarch64_linux_android: join(
-		llvmBin,
-		`aarch64-linux-android${api}-clang++`,
-	),
-	AR_aarch64_linux_android: join(llvmBin, "llvm-ar"),
-	RANLIB_aarch64_linux_android: join(llvmBin, "llvm-ranlib"),
-	CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: join(
-		llvmBin,
-		`aarch64-linux-android${api}-clang`,
-	),
-	CC_armv7_linux_androideabi: join(
-		llvmBin,
-		`armv7a-linux-androideabi${api}-clang`,
-	),
-	CXX_armv7_linux_androideabi: join(
-		llvmBin,
-		`armv7a-linux-androideabi${api}-clang++`,
-	),
-	AR_armv7_linux_androideabi: join(llvmBin, "llvm-ar"),
-	RANLIB_armv7_linux_androideabi: join(llvmBin, "llvm-ranlib"),
-	CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER: join(
-		llvmBin,
-		`armv7a-linux-androideabi${api}-clang`,
-	),
-	CC_i686_linux_android: join(llvmBin, `i686-linux-android${api}-clang`),
-	CXX_i686_linux_android: join(llvmBin, `i686-linux-android${api}-clang++`),
-	AR_i686_linux_android: join(llvmBin, "llvm-ar"),
-	RANLIB_i686_linux_android: join(llvmBin, "llvm-ranlib"),
-	CARGO_TARGET_I686_LINUX_ANDROID_LINKER: join(
-		llvmBin,
-		`i686-linux-android${api}-clang`,
-	),
-	CC_x86_64_linux_android: join(llvmBin, `x86_64-linux-android${api}-clang`),
-	CXX_x86_64_linux_android: join(llvmBin, `x86_64-linux-android${api}-clang++`),
-	AR_x86_64_linux_android: join(llvmBin, "llvm-ar"),
-	RANLIB_x86_64_linux_android: join(llvmBin, "llvm-ranlib"),
-	CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER: join(
-		llvmBin,
-		`x86_64-linux-android${api}-clang`,
-	),
+	...targetEnv,
 });
 
-const args = process.argv.slice(2);
+if (prebuildTargets.length > 0) {
+	const cargoArgs = [
+		"build",
+		"--manifest-path",
+		join(projectRoot, "src-tauri", "Cargo.toml"),
+		"--locked",
+		"-p",
+		"risuko-mobile",
+	];
+	if (prebuildProfile === "release") {
+		cargoArgs.push("--release");
+		if (isNightly && hasRustSrc && process.env.RISUKO_NO_BUILD_STD !== "1") {
+			cargoArgs.push(
+				"-Z",
+				"build-std=std,panic_abort",
+				"-Z",
+				"build-std-features=optimize_for_size",
+			);
+		}
+	} else if (prebuildProfile && prebuildProfile !== "debug") {
+		cargoArgs.push("--profile", prebuildProfile);
+	}
+	for (const triple of prebuildTargets) {
+		cargoArgs.push("--target", triple);
+	}
+	const cargoRes = spawnSync("cargo", cargoArgs, {
+		stdio: "inherit",
+		env,
+		cwd: projectRoot,
+	});
+	if (cargoRes.error) {
+		console.error(cargoRes.error.message);
+		process.exit(1);
+	}
+	if (cargoRes.status !== 0) {
+		process.exit(cargoRes.status ?? 1);
+	}
+}
+
 if (args.length === 0) {
 	console.log(`ANDROID_HOME=${env.ANDROID_HOME}`);
 	console.log(`ANDROID_NDK_HOME=${env.ANDROID_NDK_HOME}`);
@@ -162,9 +244,23 @@ if (args.length === 0) {
 	process.exit(0);
 }
 
-const child = spawn(args[0], args.slice(1), {
+let command = args[0];
+if (
+	process.platform === "win32" &&
+	(command === "./android/gradlew" || command === "android/gradlew")
+) {
+	command = join(projectRoot, "android", "gradlew.bat");
+}
+
+const child = spawn(command, args.slice(1), {
 	stdio: "inherit",
 	env,
+	shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(command),
+});
+
+child.on("error", (err) => {
+	console.error(err instanceof Error ? err.message : err);
+	process.exit(1);
 });
 
 child.on("exit", (code, signal) => {

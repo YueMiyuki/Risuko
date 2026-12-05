@@ -22,8 +22,8 @@ use super::motion::{
 };
 use super::theme::RisukoPalette;
 use super::{
-    run_on_core, spawn_on_core, status_bar_color, status_dot_color, task_gid, task_name,
-    task_primary_path, task_progress, task_status, task_u64,
+    control_input, run_on_core, spawn_on_core, status_bar_color, status_dot_color, task_gid,
+    task_name, task_primary_path, task_progress, task_status, task_u64,
 };
 
 pub struct FlyoutView {
@@ -643,17 +643,18 @@ impl Render for FlyoutView {
                             .relative()
                             .top(px((1.0 - p) * -3.0))
                             .opacity(p)
+                            .items_center()
                             .px(px(10.))
                             .py(px(6.))
                             .gap(px(6.))
                             .border_b_1()
                             .border_color(palette.border)
                             .bg(palette.surface_1)
-                            .child(div().flex_1().child(Input::new(&self.quick_url)))
+                            .child(div().flex_1().child(control_input(&self.quick_url)))
                             .child(
                                 h_flex()
                                     .id("flyout-add-submit")
-                                    .h(px(30.))
+                                    .h(px(32.))
                                     .px(px(10.))
                                     .rounded(px(6.))
                                     .bg(palette.primary)

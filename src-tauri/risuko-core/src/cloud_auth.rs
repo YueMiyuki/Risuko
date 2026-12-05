@@ -1,8 +1,9 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use rand::RngCore;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -75,13 +76,13 @@ fn sha256_base64url(input: &str) -> String {
 }
 
 fn random_secret() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
+    let bytes: [u8; 32] = rand::rng().random();
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 pub struct CloudAuthClient {
     http: risuko_http::Client,
+    pending_path: Option<PathBuf>,
     inner: Mutex<AuthInner>,
 }
 
@@ -95,18 +96,34 @@ struct AuthInner {
 
 impl CloudAuthClient {
     pub fn new(server_url: String, token: Option<String>) -> Self {
+        Self::build(server_url, token, None)
+    }
+
+    pub fn with_pending_file(
+        server_url: String,
+        token: Option<String>,
+        pending_path: PathBuf,
+    ) -> Self {
+        Self::build(server_url, token, Some(pending_path))
+    }
+
+    fn build(server_url: String, token: Option<String>, pending_path: Option<PathBuf>) -> Self {
         let http = risuko_http::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
             .expect("http client");
+        let pending_login = pending_path
+            .as_ref()
+            .and_then(|path| load_pending_login_file(path));
         Self {
             http,
+            pending_path,
             inner: Mutex::new(AuthInner {
                 server_url: normalize_sync_server_url(Some(&server_url)),
                 token: token.filter(|t| !t.trim().is_empty()),
                 user: None,
                 server_config: None,
-                pending_login: None,
+                pending_login,
             }),
         }
     }
@@ -166,34 +183,52 @@ impl CloudAuthClient {
     }
 
     pub fn begin_login_challenge(&self) -> String {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let now = now_ms();
-        let secret = match guard.pending_login.as_ref() {
-            Some(p) if p.expires_at > now => p.secret.clone(),
-            _ => random_secret(),
+        let (secret, pending) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let now = now_ms();
+            let secret = match guard.pending_login.as_ref() {
+                Some(p) if p.expires_at > now => p.secret.clone(),
+                _ => random_secret(),
+            };
+            let pending = PendingLogin {
+                secret: secret.clone(),
+                expires_at: now + PENDING_LOGIN_TTL_MS,
+            };
+            guard.pending_login = Some(pending.clone());
+            (secret, pending)
         };
-        guard.pending_login = Some(PendingLogin {
-            secret: secret.clone(),
-            expires_at: now + PENDING_LOGIN_TTL_MS,
-        });
+        if let Some(ref path) = self.pending_path {
+            save_pending_login_file(path, &pending);
+        }
         sha256_base64url(&secret)
     }
 
-    fn take_valid_pending_secret(&self) -> Option<String> {
+    fn read_valid_pending_secret(&self) -> Option<String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
-        match guard.pending_login.as_ref() {
-            Some(p) if p.expires_at > now => Some(p.secret.clone()),
-            _ => {
-                guard.pending_login = None;
-                None
+        if let Some(p) = guard.pending_login.as_ref() {
+            if p.expires_at > now {
+                return Some(p.secret.clone());
             }
+            guard.pending_login = None;
         }
+        if let Some(ref path) = self.pending_path {
+            if let Some(loaded) = load_pending_login_file(path) {
+                let secret = loaded.secret.clone();
+                guard.pending_login = Some(loaded);
+                return Some(secret);
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        None
     }
 
     fn clear_pending_login(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.pending_login = None;
+        }
+        if let Some(ref path) = self.pending_path {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -270,7 +305,7 @@ impl CloudAuthClient {
     }
 
     pub async fn verify_otp(&self, email: &str, code: &str) -> Result<(String, SyncUser), String> {
-        let secret = self.take_valid_pending_secret();
+        let secret = self.read_valid_pending_secret();
         let url = format!("{}/auth/verify-otp", self.server_url());
         let resp = self
             .http
@@ -306,7 +341,7 @@ impl CloudAuthClient {
     }
 
     pub async fn complete_github_login(&self, code: &str) -> (LinkLoginOutcome, Option<String>) {
-        let Some(secret) = self.take_valid_pending_secret() else {
+        let Some(secret) = self.read_valid_pending_secret() else {
             return (LinkLoginOutcome::Ignored, None);
         };
         if code.trim().is_empty() {
@@ -396,6 +431,9 @@ impl CloudAuthClient {
             guard.user = Some(user);
             guard.pending_login = None;
         }
+        if let Some(ref path) = self.pending_path {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     pub fn clear_local(&self) {
@@ -405,6 +443,32 @@ impl CloudAuthClient {
             guard.pending_login = None;
         }
         self.clear_pending_login();
+    }
+}
+
+fn load_pending_login_file(path: &std::path::Path) -> Option<PendingLogin> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let pending: PendingLogin = serde_json::from_str(&raw).ok()?;
+    if pending.expires_at > now_ms() && !pending.secret.is_empty() {
+        Some(pending)
+    } else {
+        let _ = std::fs::remove_file(path);
+        None
+    }
+}
+
+fn save_pending_login_file(path: &std::path::Path, pending: &PendingLogin) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(pending) {
+        if std::fs::write(path, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
     }
 }
 
@@ -422,5 +486,33 @@ mod tests {
         let client = CloudAuthClient::new("https://sync.example.com".into(), None);
         let url = client.github_oauth_url();
         assert!(url.starts_with("https://sync.example.com/auth/github?challenge="));
+    }
+
+    #[test]
+    fn persists_pending_login_across_client_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pending-login.json");
+        let first = CloudAuthClient::with_pending_file(
+            "https://sync.example.com".into(),
+            None,
+            file.clone(),
+        );
+        let challenge1 = first.begin_login_challenge();
+        assert!(file.exists());
+
+        let second = CloudAuthClient::with_pending_file(
+            "https://sync.example.com".into(),
+            None,
+            file.clone(),
+        );
+        let secret = second.read_valid_pending_secret().expect("reloaded secret");
+        assert_eq!(sha256_base64url(&secret), challenge1);
+        assert_eq!(
+            second.read_valid_pending_secret().as_deref(),
+            Some(secret.as_str())
+        );
+
+        second.clear_local();
+        assert!(!file.exists());
     }
 }

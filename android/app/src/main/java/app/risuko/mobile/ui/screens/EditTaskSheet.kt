@@ -21,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoBridge
+import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.TaskItemModel
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -29,6 +30,7 @@ import org.json.JSONObject
 @Composable
 fun EditTaskSheet(
     task: TaskItemModel,
+    state: RisukoUiState,
     onDismiss: () -> Unit,
     onSaved: () -> Unit,
 ) {
@@ -47,15 +49,15 @@ fun EditTaskSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("Edit Task & Schedule", style = MaterialTheme.typography.titleLarge)
-            OutlinedTextField(value = outName, onValueChange = { outName = it }, label = { Text("Filename") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = dir, onValueChange = { dir = it }, label = { Text("Directory") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = dlLimit, onValueChange = { dlLimit = it }, label = { Text("Max Download (bytes/s)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = ulLimit, onValueChange = { ulLimit = it }, label = { Text("Max Upload (bytes/s)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = delayMins, onValueChange = { delayMins = it }, label = { Text("Delay start (minutes)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Text(state.t("task.edit-dialog-title", "Edit task"), style = MaterialTheme.typography.titleLarge)
+            OutlinedTextField(value = outName, onValueChange = { outName = it }, label = { Text(state.t("task.task-out", "File name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = dir, onValueChange = { dir = it }, label = { Text(state.t("task.task-dir", "Save to")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = dlLimit, onValueChange = { dlLimit = it }, label = { Text(state.t("preferences.transfer-speed-download", "Download limit")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = ulLimit, onValueChange = { ulLimit = it }, label = { Text(state.t("preferences.transfer-speed-upload", "Upload limit")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = delayMins, onValueChange = { delayMins = it }, label = { Text(state.t("app.mobile.delay-start-minutes", "Delay start (minutes)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = onDismiss) { Text("Cancel") }
+                TextButton(onClick = onDismiss) { Text(state.t("app.cancel", "Cancel")) }
                 Button(onClick = {
                     scope.launch {
                         val opts = JSONObject()
@@ -77,7 +79,7 @@ fun EditTaskSheet(
                         }
                         onSaved()
                     }
-                }) { Text("Save") }
+                }) { Text(state.t("task.edit-confirm", "Save")) }
             }
         }
     }

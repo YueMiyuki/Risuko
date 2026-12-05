@@ -17,10 +17,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.BuildConfig
+import app.risuko.mobile.bridge.RisukoUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AboutSheet(
+    state: RisukoUiState,
     onOpenUrl: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -37,12 +39,12 @@ fun AboutSheet(
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                text = "Version ${BuildConfig.VERSION_NAME} (Native Rust + Material 3)",
+                text = "v${BuildConfig.VERSION_NAME}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                text = "Cross-platform multi-protocol download manager powered by the unified Rust risuko-engine and Jetpack Compose.",
+                text = state.t("about.tagline", "A full-featured download manager"),
                 style = MaterialTheme.typography.bodyMedium,
             )
             Row(
@@ -50,7 +52,7 @@ fun AboutSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 OutlinedButton(
-                    onClick = { onOpenUrl("https://github.com/risuko-app/Risuko") },
+                    onClick = { onOpenUrl("https://github.com/YueMiyuki/Risuko") },
                     modifier = Modifier.weight(1f),
                 ) {
                     Text("GitHub")
@@ -59,7 +61,7 @@ fun AboutSheet(
                     onClick = { onOpenUrl("https://risuko.app") },
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Website")
+                    Text(state.t("app.mobile.website", "Website"))
                 }
             }
             Spacer(Modifier.height(16.dp))

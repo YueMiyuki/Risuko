@@ -321,27 +321,55 @@ pub fn rename_part_file(from_path: &str) -> Result<Option<String>, String> {
     Ok(Some(to.to_string_lossy().into_owned()))
 }
 
+fn delete_or_trash_path(p: &Path) -> Result<bool, String> {
+    if !p.exists() {
+        return Ok(false);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        trash::delete(p).map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "android")]
+    {
+        if p.is_dir() {
+            std::fs::remove_dir_all(p).map_err(|e| e.to_string())?;
+        } else {
+            std::fs::remove_file(p).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(true)
+}
+
+pub fn remove_download_sidecars(path: &str) {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let clean = strip_temp_download_suffix(trimmed).unwrap_or_else(|| trimmed.to_string());
+    let part = format!("{clean}{TEMP_DOWNLOAD_SUFFIX}");
+    for candidate in [
+        format!("{part}{CHUNK_META_SUFFIX}"),
+        format!("{part}{RESUME_META_SUFFIX}"),
+        format!("{clean}{CHUNK_META_SUFFIX}"),
+        format!("{clean}{RESUME_META_SUFFIX}"),
+    ] {
+        let _ = std::fs::remove_file(candidate);
+    }
+}
+
 pub fn trash_item_sync(path: &str) -> Result<bool, String> {
-    let p = Path::new(path);
-    let existed = p.exists();
-    if existed {
-        #[cfg(not(target_os = "android"))]
-        {
-            trash::delete(p).map_err(|e| e.to_string())?;
-        }
-        #[cfg(target_os = "android")]
-        {
-            if p.is_dir() {
-                std::fs::remove_dir_all(p).map_err(|e| e.to_string())?;
-            } else {
-                std::fs::remove_file(p).map_err(|e| e.to_string())?;
-            }
-        }
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
     }
-    if path.ends_with(TEMP_DOWNLOAD_SUFFIX) {
-        let _ = std::fs::remove_file(format!("{path}{CHUNK_META_SUFFIX}"));
-        let _ = std::fs::remove_file(format!("{path}{RESUME_META_SUFFIX}"));
+    let clean = strip_temp_download_suffix(trimmed).unwrap_or_else(|| trimmed.to_string());
+    let part = format!("{clean}{TEMP_DOWNLOAD_SUFFIX}");
+
+    let mut existed = delete_or_trash_path(Path::new(&clean))?;
+    if part != clean && delete_or_trash_path(Path::new(&part))? {
+        existed = true;
     }
+    remove_download_sidecars(trimmed);
     Ok(existed)
 }
 
@@ -759,5 +787,49 @@ mod tests {
         assert_eq!(PathBuf::from(&final_path), dir.path().join("movie.mkv"));
         assert!(dir.path().join("movie.mkv").exists());
         assert!(!chunks.exists());
+    }
+
+    #[test]
+    fn trash_item_sync_removes_part_and_sidecars_from_clean_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("video.mp4");
+        let part = dir.path().join("video.mp4.part");
+        let chunks = dir
+            .path()
+            .join(format!("video.mp4.part{CHUNK_META_SUFFIX}"));
+        let resume = dir
+            .path()
+            .join(format!("video.mp4.part{RESUME_META_SUFFIX}"));
+        std::fs::write(&part, b"partial").unwrap();
+        std::fs::write(&chunks, b"chunks").unwrap();
+        std::fs::write(&resume, b"resume").unwrap();
+
+        let removed = trash_item_sync(&clean.to_string_lossy()).unwrap();
+        assert!(removed);
+        assert!(!part.exists());
+        assert!(!chunks.exists());
+        assert!(!resume.exists());
+    }
+
+    #[test]
+    fn trash_item_sync_removes_completed_file_and_sidecars_from_part_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("archive.zip");
+        let part = dir.path().join("archive.zip.part");
+        let chunks = dir
+            .path()
+            .join(format!("archive.zip.part{CHUNK_META_SUFFIX}"));
+        let resume = dir
+            .path()
+            .join(format!("archive.zip.part{RESUME_META_SUFFIX}"));
+        std::fs::write(&clean, b"done").unwrap();
+        std::fs::write(&chunks, b"stale").unwrap();
+        std::fs::write(&resume, b"stale").unwrap();
+
+        let removed = trash_item_sync(&part.to_string_lossy()).unwrap();
+        assert!(removed);
+        assert!(!clean.exists());
+        assert!(!chunks.exists());
+        assert!(!resume.exists());
     }
 }

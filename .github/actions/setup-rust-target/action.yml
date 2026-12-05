@@ -1,5 +1,5 @@
 name: Setup Rust for a release target
-description: Install the Rust target, the MSVC environment on Windows, the cargo cache and Linux build deps
+description: Install the Rust target, the MSVC environment on Windows, build caching, and fast linker
 
 inputs:
   target:
@@ -8,6 +8,18 @@ inputs:
   cache-key:
     description: Key for the cargo cache
     required: true
+  sccache-access-key-id:
+    description: Optional R2 access key id for sccache
+    required: false
+    default: ""
+  sccache-secret-access-key:
+    description: Optional R2 secret access key for sccache
+    required: false
+    default: ""
+  use-zigbuild:
+    description: Skip linker override when cargo-zigbuild provides the linker
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -15,6 +27,7 @@ runs:
     - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
       with:
         toolchain: nightly-2026-10-22
+        components: rust-src
         targets: ${{ inputs.target }}
 
     - name: MSVC environment
@@ -27,10 +40,18 @@ runs:
       with:
         workspaces: src-tauri -> target
         key: ${{ inputs.cache-key }}
+        cache-targets: ${{ inputs.sccache-access-key-id == '' }}
 
-    - name: Install Linux build deps
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libssl-dev pkg-config
+    - name: Setup sccache on the R2 build cache
+      if: inputs.sccache-access-key-id != ''
+      uses: ./.github/actions/setup-sccache
+      with:
+        access-key-id: ${{ inputs.sccache-access-key-id }}
+        secret-access-key: ${{ inputs.sccache-secret-access-key }}
+
+    - name: Setup fast linker and parallel rustc frontend
+      uses: ./.github/actions/setup-fast-linker
+      with:
+        target: ${{ inputs.target }}
+        linker: ${{ inputs.use-zigbuild != 'true' && 'true' || 'false' }}
+        optimize-size: "true"

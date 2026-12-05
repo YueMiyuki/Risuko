@@ -5945,8 +5945,9 @@ impl TaskManager {
             let _ = tokio::task::spawn_blocking(move || cleanup.execute()).await;
         }
         self.cleanup_p2p_partial(gid).await;
-        if let Some((epoch, _)) = worker.filter(|_| is_ed2k) {
-            if !self.wait_for_worker_epoch_exit(gid, epoch).await {
+        if let Some((epoch, _)) = worker {
+            let exited = self.wait_for_worker_epoch_exit(gid, epoch).await;
+            if !exited && is_ed2k {
                 tracing::warn!("[task:{gid}] eD2K worker still running; keeping its partial file");
             }
         }

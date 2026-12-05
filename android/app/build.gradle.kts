@@ -1,9 +1,19 @@
 import java.io.File
+import java.nio.file.Files
 import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
 import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 import javax.inject.Inject
@@ -34,15 +44,6 @@ val versionCodeValue = providers.environmentVariable("RISUKO_ANDROID_VERSION_COD
         major * 1_000_000 + minor * 1_000 + patch
     }
 
-data class AbiSpec(val abi: String, val rustTarget: String, val pageSize16k: Boolean)
-
-val allAbis = listOf(
-    AbiSpec("armeabi-v7a", "armv7-linux-androideabi", false),
-    AbiSpec("arm64-v8a", "aarch64-linux-android", true),
-    AbiSpec("x86", "i686-linux-android", false),
-    AbiSpec("x86_64", "x86_64-linux-android", true),
-)
-
 abstract class CargoAndroidBuildTask @Inject constructor(
     private val execOperations: ExecOperations,
 ) : DefaultTask() {
@@ -50,16 +51,34 @@ abstract class CargoAndroidBuildTask @Inject constructor(
     abstract val abis: ListProperty<String>
 
     @get:Input
-    abstract val releaseBuild: Property<Boolean>
+    abstract val cargoProfile: Property<String>
+
+    @get:Input
+    abstract val skipCargoBuild: Property<Boolean>
+
+    @get:Internal
+    abstract val repoRootDir: DirectoryProperty
+
+    @get:Internal
+    abstract val cargoTargetDirOverride: Property<String>
+
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val rustInputs: ConfigurableFileCollection
 
     @get:OutputDirectory
-    abstract val outputDir: org.gradle.api.file.DirectoryProperty
+    abstract val outputDir: DirectoryProperty
 
     @TaskAction
     fun buildRustLibs() {
-        val repoRoot = project.rootProject.projectDir.parentFile
+        val repoRoot = repoRootDir.get().asFile
         val manifest = File(repoRoot, "src-tauri/Cargo.toml")
-        val targetRoot = File(repoRoot, "src-tauri/target")
+        val targetOverride = cargoTargetDirOverride.orNull?.trim().orEmpty()
+        val targetRoot = if (targetOverride.isNotEmpty()) {
+            File(targetOverride)
+        } else {
+            File(repoRoot, "src-tauri/target")
+        }
         val outRoot = outputDir.get().asFile
         outRoot.mkdirs()
 
@@ -69,39 +88,99 @@ abstract class CargoAndroidBuildTask @Inject constructor(
             "x86" to Triple("i686-linux-android", "I686_LINUX_ANDROID", false),
             "x86_64" to Triple("x86_64-linux-android", "X86_64_LINUX_ANDROID", true),
         )
-        val isRelease = releaseBuild.get()
-        val profileDir = if (isRelease) "release" else "debug"
+        val profile = cargoProfile.get()
+        val requestedAbis = abis.get()
 
-        for (abi in abis.get()) {
-            val (rustTarget, envKey, use16k) = specMap[abi]
-                ?: error("Unsupported Android ABI: $abi")
+        if (!skipCargoBuild.get()) {
             val args = mutableListOf(
                 "build",
                 "--manifest-path",
                 manifest.absolutePath,
+                "--locked",
                 "-p",
                 "risuko-mobile",
-                "--target",
-                rustTarget,
             )
-            if (isRelease) {
-                args.add("--release")
+            when (profile) {
+                "release" -> {
+                    args.add("--release")
+                    val sysroot = runCatching {
+                        ProcessBuilder("rustc", "--print", "sysroot")
+                            .start()
+                            .inputStream
+                            .bufferedReader()
+                            .readText()
+                            .trim()
+                    }.getOrDefault("")
+                    val isNightly = runCatching {
+                        ProcessBuilder("rustc", "-vV")
+                            .start()
+                            .inputStream
+                            .bufferedReader()
+                            .readText()
+                            .contains("nightly", ignoreCase = true)
+                    }.getOrDefault(false)
+                    val hasRustSrc = sysroot.isNotEmpty() &&
+                        File(sysroot, "lib/rustlib/src/rust/library/Cargo.toml").exists()
+                    if (isNightly && hasRustSrc && System.getenv("RISUKO_NO_BUILD_STD") != "1") {
+                        args.add("-Z")
+                        args.add("build-std=std,panic_abort")
+                        args.add("-Z")
+                        args.add("build-std-features=optimize_for_size")
+                    }
+                }
+                "debug" -> {}
+                else -> {
+                    args.add("--profile")
+                    args.add(profile)
+                }
+            }
+            for (abi in requestedAbis) {
+                val (rustTarget) = specMap[abi]
+                    ?: error("Unsupported Android ABI: $abi")
+                args.add("--target")
+                args.add(rustTarget)
             }
             execOperations.exec {
                 workingDir = repoRoot
                 executable = "cargo"
                 this.args = args
-                if (use16k) {
-                    val existing = System.getenv("CARGO_TARGET_${envKey}_RUSTFLAGS").orEmpty()
-                    val flag = "-C link-arg=-Wl,-z,max-page-size=16384"
-                    val merged = if (existing.contains("max-page-size")) existing else "$existing $flag".trim()
-                    environment("CARGO_TARGET_${envKey}_RUSTFLAGS", merged)
+                for (abi in requestedAbis) {
+                    val (_, envKey, use16k) = specMap[abi]!!
+                    var merged = System.getenv("CARGO_TARGET_${envKey}_RUSTFLAGS").orEmpty().trim()
+                    fun addFlag(flag: String) {
+                        if (!merged.contains(flag)) {
+                            merged = "$merged $flag".trim()
+                        }
+                    }
+                    if (use16k) {
+                        addFlag("-C link-arg=-Wl,-z,max-page-size=16384")
+                    }
+                    if (profile != "debug") {
+                        addFlag("-C force-unwind-tables=no")
+                        addFlag("-C llvm-args=-enable-machine-outliner=always")
+                        addFlag("-C link-arg=-Wl,--gc-sections")
+                        addFlag("-C link-arg=-Wl,--icf=all")
+                    }
+                    if (merged.isNotEmpty()) {
+                        environment("CARGO_TARGET_${envKey}_RUSTFLAGS", merged)
+                    }
                 }
             }
-            val builtSo = File(targetRoot, "$rustTarget/$profileDir/librisuko_mobile.so")
+        }
+
+        for (abi in requestedAbis) {
+            val (rustTarget) = specMap[abi]
+                ?: error("Unsupported Android ABI: $abi")
+            val builtSo = File(targetRoot, "$rustTarget/$profile/librisuko_mobile.so")
             check(builtSo.exists()) { "Expected native library not found: ${builtSo.absolutePath}" }
             val abiDir = File(outRoot, abi).apply { mkdirs() }
-            builtSo.copyTo(File(abiDir, "librisuko_mobile.so"), overwrite = true)
+            val destSo = File(abiDir, "librisuko_mobile.so")
+            val unchanged = destSo.exists() &&
+                destSo.length() == builtSo.length() &&
+                Files.mismatch(destSo.toPath(), builtSo.toPath()) == -1L
+            if (!unchanged) {
+                builtSo.copyTo(destSo, overwrite = true)
+            }
         }
     }
 }
@@ -110,6 +189,7 @@ android {
     namespace = "app.risuko.mobile"
     compileSdk = 36
     buildToolsVersion = "35.0.0"
+    ndkVersion = providers.environmentVariable("ANDROID_NDK_VERSION").orElse("27.2.12479018").get()
 
     defaultConfig {
         applicationId = providers.environmentVariable("RISUKO_ANDROID_APPLICATION_ID")
@@ -178,7 +258,7 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            useLegacyPackaging = true
         }
     }
 }
@@ -191,15 +271,58 @@ val flavorAbis = mapOf(
     "universal" to listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64"),
 )
 
+val repoRootLayoutDir = rootProject.layout.projectDirectory.dir("..")
+val mobileRustCrates = listOf(
+    "risuko-mobile",
+    "risuko-core",
+    "risuko-engine",
+    "risuko-bt",
+    "risuko-ed2k",
+    "risuko-http",
+    "risuko-util",
+    "risuko-share",
+    "risuko-cookies",
+)
+val releaseProfileOverride = providers.gradleProperty("risukoCargoProfile")
+    .orElse(providers.environmentVariable("RISUKO_CARGO_PROFILE"))
+val skipCargoProp = providers.gradleProperty("risukoSkipCargoBuild")
+    .orElse(providers.environmentVariable("RISUKO_SKIP_CARGO_BUILD"))
+    .map { it.equals("true", ignoreCase = true) || it == "1" }
+    .orElse(false)
+val cargoTargetDirProp = providers.environmentVariable("CARGO_TARGET_DIR").orElse("")
+
 androidComponents {
     onVariants { variant ->
         val flavor = variant.flavorName.orEmpty()
         val abiList = flavorAbis[flavor] ?: listOf("arm64-v8a")
         val isRel = variant.buildType == "release"
         val capName = variant.name.replaceFirstChar { it.uppercaseChar() }
+        val resolvedProfile = if (isRel) {
+            releaseProfileOverride.map { it.ifBlank { "release" } }.orElse("release")
+        } else {
+            providers.provider { "debug" }
+        }
         val cargoTask = tasks.register<CargoAndroidBuildTask>("cargoBuild$capName") {
             abis.set(abiList)
-            releaseBuild.set(isRel)
+            cargoProfile.set(resolvedProfile)
+            skipCargoBuild.set(skipCargoProp)
+            repoRootDir.set(repoRootLayoutDir)
+            cargoTargetDirOverride.set(cargoTargetDirProp)
+            rustInputs.from(
+                repoRootLayoutDir.file("src-tauri/Cargo.toml"),
+                repoRootLayoutDir.file("src-tauri/Cargo.lock"),
+                repoRootLayoutDir.file("src/shared/configKeys.json"),
+                repoRootLayoutDir.file("src/shared/syncCategories.json"),
+                fileTree(repoRootLayoutDir.dir("src/shared/locales")),
+            )
+            for (crate in mobileRustCrates) {
+                rustInputs.from(
+                    fileTree(repoRootLayoutDir.dir("src-tauri/$crate")) {
+                        include("Cargo.toml", "build.rs", "src/**", "data/**")
+                    },
+                )
+            }
+            outputs.upToDateWhen { !skipCargoBuild.get() }
             outputDir.set(layout.buildDirectory.dir("generated/jniLibs/${variant.name}"))
         }
         variant.sources.jniLibs?.addGeneratedSourceDirectory(
@@ -209,12 +332,39 @@ androidComponents {
     }
 }
 
+abstract class RustlsPlatformVerifierVersion :
+    ValueSource<String, RustlsPlatformVerifierVersion.Params> {
+    interface Params : ValueSourceParameters {
+        val lockFile: RegularFileProperty
+    }
+
+    override fun obtain(): String {
+        val lines = parameters.lockFile.get().asFile.readLines()
+        val idx = lines.indexOfFirst { it.trim() == """name = "rustls-platform-verifier-android"""" }
+        val version = if (idx < 0) {
+            null
+        } else {
+            lines.drop(idx + 1)
+                .firstOrNull { it.trimStart().startsWith("version = ") }
+                ?.substringAfter('"', "")
+                ?.substringBefore('"', "")
+                ?.takeIf { it.isNotEmpty() }
+        }
+        return version ?: error("rustls-platform-verifier-android not found in Cargo.lock")
+    }
+}
+
+val rustlsPlatformVerifierVersion = providers.of(RustlsPlatformVerifierVersion::class.java) {
+    parameters.lockFile.set(rootProject.layout.projectDirectory.file("../src-tauri/Cargo.lock"))
+}
+
 dependencies {
+    implementation("org.rustls:rustls-platform-verifier:${rustlsPlatformVerifierVersion.get()}")
     implementation(platform("androidx.compose:compose-bom:2025.08.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")

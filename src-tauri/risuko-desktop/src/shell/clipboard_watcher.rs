@@ -193,11 +193,19 @@ mod prev_focus {
             app.activateWithOptions(NSApplicationActivationOptions::empty());
         }
     }
+    pub fn clear() {
+        PREV_APP_PID.store(0, Ordering::SeqCst);
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub fn remember_prev_focus() {
     prev_focus::remember();
+}
+
+pub fn clear_prev_focus() {
+    #[cfg(target_os = "macos")]
+    prev_focus::clear();
 }
 
 pub fn restore_prev_focus() {

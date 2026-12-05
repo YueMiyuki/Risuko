@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Enter as InputEnter, Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter as InputEnter, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -21,10 +21,14 @@ use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 use serde_json::{Map, Value};
 
-use crate::shell::os_services;
-use crate::ui::motion::{inline_presence, mo_enter, segmented_pill_overlay, EnterPreset};
+use crate::ui::motion::{
+    inline_presence, mo_enter, segmented_pill_overlay, spinning_icon, EnterPreset,
+};
 use crate::ui::theme::RisukoPalette;
-use crate::ui::{run_on_core, BoxUiAction, BoxUiActionArg};
+use crate::ui::{
+    control_input, control_input_sm, prompt_directory, prompt_files, run_on_core, BoxUiAction,
+    BoxUiActionArg,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddTaskTab {
@@ -1243,7 +1247,7 @@ impl Render for AddTaskView {
                                                             }
                                                         },
                                                     ))
-                                                    .child(Input::new(mirror_input)),
+                                                    .child(control_input_sm(mirror_input)),
                                             )
                                             .child(
                                                 h_flex()
@@ -1754,22 +1758,31 @@ impl Render for AddTaskView {
                                     if this.busy {
                                         return;
                                     }
-                                    let rx = run_on_core(&this.core, |_| async move {
-                                        os_services::pick_files(
-                                            "Select Download Files",
-                                            "Download Metadata",
-                                            &["torrent", "nzb", "meta4", "metalink"],
-                                        )
-                                        .await
-                                    });
+                                    let rx = prompt_files(true, cx);
                                     cx.spawn_in(window, async move |this, cx| {
-                                        if let Ok(paths) = rx.await {
+                                        if let Ok(Ok(Some(paths))) = rx.await {
                                             let _ = this.update(cx, |v, cx| {
                                                 let list: Vec<String> = paths
                                                     .into_iter()
+                                                    .filter(|p| {
+                                                        p.extension()
+                                                            .and_then(|e| e.to_str())
+                                                            .is_some_and(|ext| {
+                                                                matches!(
+                                                                    ext.to_ascii_lowercase()
+                                                                        .as_str(),
+                                                                    "torrent"
+                                                                        | "nzb"
+                                                                        | "meta4"
+                                                                        | "metalink"
+                                                                )
+                                                            })
+                                                    })
                                                     .map(|p| p.to_string_lossy().into_owned())
                                                     .collect();
-                                                v.set_local_files(list, cx);
+                                                if !list.is_empty() {
+                                                    v.set_local_files(list, cx);
+                                                }
                                             });
                                         }
                                     })
@@ -1996,7 +2009,7 @@ impl Render for AddTaskView {
                                             .text_color(palette.text_2)
                                             .child(t.t("task.task-out")),
                                     )
-                                    .child(Input::new(&self.out_input)),
+                                    .child(control_input(&self.out_input)),
                             )
                             .child(
                                 h_flex()
@@ -2014,11 +2027,12 @@ impl Render for AddTaskView {
                                             )
                                             .child(
                                                 h_flex()
+                                                    .items_center()
                                                     .gap(px(8.))
                                                     .child(
                                                         div()
                                                             .flex_1()
-                                                            .child(Input::new(&self.dir_input)),
+                                                            .child(control_input(&self.dir_input)),
                                                     )
                                                     .child(
                                                         h_flex()
@@ -2035,47 +2049,38 @@ impl Render for AddTaskView {
                                                             .text_color(palette.text_1)
                                                             .hover(|s| s.bg(palette.surface_2))
                                                             .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    let cur = PathBuf::from(
-                                                                        this.dir_input
-                                                                            .read(cx)
-                                                                            .value()
-                                                                            .to_string(),
-                                                                    );
-                                                                    let rx = run_on_core(
-                                                                        &this.core,
-                                                                        |_| async move {
-                                                                            os_services::pick_directory(
-                                                                                Some(cur.as_path()),
-                                                                            )
-                                                                            .await
-                                                                        },
-                                                                    );
+                                                                |_this, _, window, cx| {
+                                                                    let rx = prompt_directory(cx);
                                                                     cx.spawn_in(
                                                                         window,
                                                                         async move |this, cx| {
-                                                                            if let Ok(Some(path)) =
-                                                                                rx.await
+                                                                            if let Ok(Ok(Some(
+                                                                                mut paths,
+                                                                            ))) = rx.await
                                                                             {
-                                                                                let s = path
-                                                                                    .to_string_lossy()
-                                                                                    .into_owned();
-                                                                                let _ = this
-                                                                                    .update_in(
-                                                                                        cx,
-                                                                                        |v, window, cx| {
-                                                                                            v.dir_input.update(
-                                                                                                cx,
-                                                                                                |i, cx| {
-                                                                                                    i.set_value(
-                                                                                                        s,
-                                                                                                        window,
-                                                                                                        cx,
-                                                                                                    )
-                                                                                                },
-                                                                                            );
-                                                                                        },
-                                                                                    );
+                                                                                if let Some(path) =
+                                                                                    paths.pop()
+                                                                                {
+                                                                                    let s = path
+                                                                                        .to_string_lossy()
+                                                                                        .into_owned();
+                                                                                    let _ = this
+                                                                                        .update_in(
+                                                                                            cx,
+                                                                                            |v, window, cx| {
+                                                                                                v.dir_input.update(
+                                                                                                    cx,
+                                                                                                    |i, cx| {
+                                                                                                        i.set_value(
+                                                                                                            s,
+                                                                                                            window,
+                                                                                                            cx,
+                                                                                                        )
+                                                                                                    },
+                                                                                                );
+                                                                                            },
+                                                                                        );
+                                                                                }
                                                                             }
                                                                         },
                                                                     )
@@ -2100,7 +2105,7 @@ impl Render for AddTaskView {
                                                     .text_color(palette.text_2)
                                                     .child(t.t("task.task-split")),
                                             )
-                                            .child(Input::new(&self.split_input)),
+                                            .child(control_input(&self.split_input)),
                                     ),
                             )
                             .when(!self.dir_history.is_empty(), |col| col.child(dir_chips)),
@@ -2120,19 +2125,29 @@ impl Render for AddTaskView {
                                 .gap(px(8.))
                                 .child(
                                     h_flex()
+                                        .items_center()
                                         .gap(px(8.))
-                                        .child(div().flex_1().child(Input::new(&self.ua_input)))
-                                        .child(div().flex_1().child(Input::new(&self.auth_input))),
+                                        .child(
+                                            div().flex_1().child(control_input(&self.ua_input)),
+                                        )
+                                        .child(
+                                            div().flex_1().child(control_input(&self.auth_input)),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
+                                        .items_center()
                                         .gap(px(8.))
                                         .child(
-                                            div().flex_1().child(Input::new(&self.referer_input)),
+                                            div()
+                                                .flex_1()
+                                                .child(control_input(&self.referer_input)),
                                         )
-                                        .child(div().flex_1().child(Input::new(&self.proxy_input))),
+                                        .child(
+                                            div().flex_1().child(control_input(&self.proxy_input)),
+                                        ),
                                 )
-                                .child(Input::new(&self.cookie_input))
+                                .child(control_input(&self.cookie_input))
                                 .child(
                                     Checkbox::new("add-jump-dl")
                                         .checked(self.jump_to_downloading)
@@ -2240,7 +2255,19 @@ impl Render for AddTaskView {
                                             this.submit(window, cx);
                                         }
                                     }))
-                                    .child(Icon::new(IconName::Download).size(px(13.5)))
+                                    .child(if self.busy {
+                                        spinning_icon(
+                                            IconName::RefreshCw,
+                                            px(13.5),
+                                            gpui_kit::white(),
+                                            "add-submit-spin",
+                                            cx,
+                                        )
+                                    } else {
+                                        Icon::new(IconName::Download)
+                                            .size(px(13.5))
+                                            .into_any_element()
+                                    })
                                     .child(submit_label)
                                     .test_support(),
                             ),

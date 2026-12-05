@@ -58,6 +58,8 @@ jobs:
     name: Rust (fmt, clippy, tests)
     runs-on: ubuntu-22.04
     timeout-minutes: 60
+    env:
+      SCCACHE_ENABLED: ${{ secrets.R2_CACHE_ACCESS_KEY_ID != '' }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -75,6 +77,17 @@ jobs:
         with:
           workspaces: "src-tauri -> target"
           key: ci
+          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
+
+      - name: Setup sccache on the R2 build cache
+        if: env.SCCACHE_ENABLED == 'true'
+        uses: ./.github/actions/setup-sccache
+        with:
+          access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+
+      - name: Setup fast linker and parallel rustc frontend
+        uses: ./.github/actions/setup-fast-linker
 
       - name: Install Linux build dependencies
         shell: bash
@@ -86,7 +99,6 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libwayland-dev \
-            libssl-dev \
             pkg-config
 
       - name: Format
@@ -105,6 +117,8 @@ jobs:
     name: Rust tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      SCCACHE_ENABLED: ${{ secrets.R2_CACHE_ACCESS_KEY_ID != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -125,6 +139,17 @@ jobs:
         with:
           workspaces: "src-tauri -> target"
           key: ci-${{ matrix.os }}
+          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
+
+      - name: Setup sccache on the R2 build cache
+        if: env.SCCACHE_ENABLED == 'true'
+        uses: ./.github/actions/setup-sccache
+        with:
+          access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+
+      - name: Setup fast linker and parallel rustc frontend
+        uses: ./.github/actions/setup-fast-linker
 
       - name: Tests
         working-directory: src-tauri
@@ -134,22 +159,18 @@ jobs:
     name: Android (unit tests, arm64 debug APK)
     runs-on: ubuntu-22.04
     timeout-minutes: 60
+    env:
+      SCCACHE_ENABLED: ${{ secrets.R2_CACHE_ACCESS_KEY_ID != '' }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
-        with:
-          run_install: false
-
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24
-          cache: pnpm
 
       - name: Setup Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
@@ -165,7 +186,18 @@ jobs:
         with:
           packages: platform-tools
 
+      - name: Cache Android SDK packages
+        id: android-sdk-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/platforms/android-36
+            ${{ env.ANDROID_HOME }}/build-tools/35.0.0
+            ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          key: android-sdk-${{ runner.os }}-p36-bt35.0.0-ndk27.2.12479018
+
       - name: Install Android SDK packages
+        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -185,14 +217,17 @@ jobs:
         with:
           workspaces: "src-tauri -> target"
           key: ci-android
+          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-        env:
-          HUSKY: 0
+      - name: Setup sccache on the R2 build cache
+        if: env.SCCACHE_ENABLED == 'true'
+        uses: ./.github/actions/setup-sccache
+        with:
+          access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
 
       - name: Android unit tests and debug APK
-        run: pnpm android:test && pnpm android:build:debug:unsigned
+        run: node scripts/android-env.mjs ./android/gradlew -p android :app:testArm64DebugUnitTest :app:assembleArm64Debug
         env:
           ANDROID_NDK_VERSION: 27.2.12479018
           ANDROID_API_LEVEL: 24

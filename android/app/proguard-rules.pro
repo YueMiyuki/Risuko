@@ -10,3 +10,4 @@
     public static ** revealFolder(java.lang.String);
     native <methods>;
 }
+-keep,includedescriptorclasses class org.rustls.platformverifier.** { *; }

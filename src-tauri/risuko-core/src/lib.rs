@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "android"))]
 pub mod cli;
 pub mod cloud_auth;
 pub mod cloud_sync;
@@ -14,6 +15,7 @@ pub mod preferences;
 pub mod runtime_policies;
 pub mod search_index;
 pub mod share_service;
+pub mod stats_timeline;
 pub mod storage;
 pub mod torrent_ops;
 pub mod upload_ops;

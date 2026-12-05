@@ -10,6 +10,18 @@ pub const REFERENCE_LOCALE: &str = "en-US";
 type LocaleMap = Arc<HashMap<String, String>>;
 
 static LOCALE_CACHE: OnceLock<Mutex<HashMap<&'static str, LocaleMap>>> = OnceLock::new();
+static SYSTEM_LOCALE_HINT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn set_system_locale_hint(tag: &str) {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let slot = SYSTEM_LOCALE_HINT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(trimmed.to_string());
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocaleOption {
@@ -140,6 +152,13 @@ pub fn ltr_value(locale: &str, value: &str) -> String {
 pub fn match_supported_locale(raw: &str) -> &'static str {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        if let Some(hint) = SYSTEM_LOCALE_HINT
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| g.clone())
+        {
+            return match_tag(&hint);
+        }
         let detected = sys_locale::get_locale().unwrap_or_else(|| REFERENCE_LOCALE.to_string());
         return match_tag(&detected);
     }

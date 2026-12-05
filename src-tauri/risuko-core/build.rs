@@ -70,13 +70,18 @@ fn main() {
     let dest = out_dir.join("locales_gen.rs");
     let mut out = fs::File::create(&dest).expect("create locales_gen.rs");
 
+    let compression = if env::var("PROFILE").as_deref() == Ok("debug") {
+        Compression::fast()
+    } else {
+        Compression::best()
+    };
     writeln!(out, "pub const LOCALE_BLOBS: &[(&str, &[u8])] = &[").unwrap();
     for (idx, tag) in tags.iter().enumerate() {
         let dir = locales_root.join(tag);
         println!("cargo:rerun-if-changed={}", dir.display());
         let map = read_locale_dir(&dir);
         let raw_json = serde_json::to_vec(&map).expect("serialize locale json");
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+        let mut encoder = ZlibEncoder::new(Vec::new(), compression);
         encoder.write_all(&raw_json).expect("compress locale");
         let compressed = encoder.finish().expect("finish locale compression");
         let bin_name = format!("locale_{idx}.bin");

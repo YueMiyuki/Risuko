@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use risuko_core::RisukoCore;
 
-use crate::shell::{clipboard_watcher, ShellBus, ShellCommand};
+use crate::shell::{clipboard_watcher, windows, ShellBus, ShellCommand};
 
 use super::motion::{mo_enter, EnterPreset};
 use super::theme::RisukoPalette;
@@ -42,9 +42,13 @@ impl ClipPromptView {
     }
 
     fn accept(&self, cx: &mut Context<Self>) {
+        clipboard_watcher::clear_prev_focus();
+        let uri = self.uri.clone();
+        let core = self.core.clone();
+        windows::open_or_focus_main(core, cx);
         if let Some(bus) = cx.try_global::<ShellBus>() {
             bus.send(ShellCommand::HideClipPrompt);
-            bus.send(ShellCommand::ClipPromptAccept(self.uri.clone()));
+            bus.send(ShellCommand::ClipPromptAccept(uri));
         }
     }
 }

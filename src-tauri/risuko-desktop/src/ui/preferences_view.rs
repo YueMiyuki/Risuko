@@ -29,10 +29,11 @@ use serde_json::{json, Map, Value};
 use crate::shell::os_services;
 use crate::shell::protocol_handlers::{self, DefaultProtocolClients};
 
-use super::motion::{glide_pill, inline_presence, mo_enter, segmented_pill_overlay, EnterPreset};
-use super::run_on_core;
+use super::motion::{
+    glide_pill, inline_presence, mo_enter, segmented_pill_overlay, spinning_icon, EnterPreset,
+};
 use super::theme::{apply_risuko_theme, font_family_for_pref, font_size_for_pref, RisukoPalette};
-use super::BoxUiAction;
+use super::{control_input, prompt_directory, run_on_core, BoxUiAction};
 
 const SYNC_CATEGORY_IDS: &[&str] = &[
     "appearance",
@@ -1635,8 +1636,9 @@ impl Render for PreferencesView {
                                 .gap(px(10.))
                                 .child(
                                     h_flex()
+                                        .items_center()
                                         .gap(px(8.))
-                                        .child(div().flex_1().child(Input::new(&self.dir_input)))
+                                        .child(div().flex_1().child(control_input(&self.dir_input)))
                                         .child(
                                             h_flex()
                                                 .id("pref-pick-dir")
@@ -1651,35 +1653,35 @@ impl Render for PreferencesView {
                                                 .text_size(px(12.))
                                                 .text_color(palette.text_1)
                                                 .hover(|s| s.bg(palette.surface_2))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    let rx =
-                                                        run_on_core(&this.core, |_| async move {
-                                                            os_services::pick_directory(None).await
-                                                        });
+                                                .on_click(cx.listener(|_this, _, window, cx| {
+                                                    let rx = prompt_directory(cx);
                                                     cx.spawn_in(window, async move |this, cx| {
-                                                        if let Ok(Some(path)) = rx.await {
-                                                            let s =
-                                                                path.to_string_lossy().into_owned();
-                                                            let _ = this.update_in(
-                                                                cx,
-                                                                |v, window, cx| {
-                                                                    v.dir_input.update(
-                                                                        cx,
-                                                                        |i, cx| {
-                                                                            i.set_value(
-                                                                                s.clone(),
-                                                                                window,
-                                                                                cx,
-                                                                            )
-                                                                        },
-                                                                    );
-                                                                    v.save_patch(
-                                                                        json!({ "dir": s }),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            );
+                                                        if let Ok(Ok(Some(mut paths))) = rx.await {
+                                                            if let Some(path) = paths.pop() {
+                                                                let s = path
+                                                                    .to_string_lossy()
+                                                                    .into_owned();
+                                                                let _ = this.update_in(
+                                                                    cx,
+                                                                    |v, window, cx| {
+                                                                        v.dir_input.update(
+                                                                            cx,
+                                                                            |i, cx| {
+                                                                                i.set_value(
+                                                                                    s.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                )
+                                                                            },
+                                                                        );
+                                                                        v.save_patch(
+                                                                            json!({ "dir": s }),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }
                                                         }
                                                     })
                                                     .detach();
@@ -2263,7 +2265,19 @@ impl Render for PreferencesView {
                                                     })
                                                     .detach();
                                                 }))
-                                                .child(Icon::new(IconName::RefreshCw).size(px(12.)))
+                                                .child(if self.busy {
+                                                    spinning_icon(
+                                                        IconName::RefreshCw,
+                                                        px(12.),
+                                                        gpui_kit::white(),
+                                                        "pref-sync-tr-spin",
+                                                        cx,
+                                                    )
+                                                } else {
+                                                    Icon::new(IconName::RefreshCw)
+                                                        .size(px(12.))
+                                                        .into_any_element()
+                                                })
                                                 .child(t.t("preferences.sync-tracker-tips")),
                                         ),
                                 ),
@@ -2347,8 +2361,13 @@ impl Render for PreferencesView {
                                         .child(field_label(&t.t("preferences.rpc-secret"), palette))
                                         .child(
                                             h_flex()
+                                                .items_center()
                                                 .gap(px(6.))
-                                                .child(div().flex_1().child(Input::new(&self.rpc_secret_input)))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .child(control_input(&self.rpc_secret_input)),
+                                                )
                                                 .child(
                                                     h_flex()
                                                         .id("dice-rpc-secret")
@@ -3790,13 +3809,20 @@ impl Render for PreferencesView {
                                         .px(px(14.))
                                         .rounded(px(6.))
                                         .bg(palette.primary)
-                                        .hover(|s| s.bg(palette.primary_hover))
                                         .items_center()
-                                        .cursor_pointer()
+                                        .gap(px(6.))
+                                        .when(self.busy, |el| el.opacity(0.7))
+                                        .when(!self.busy, |el| {
+                                            el.cursor_pointer()
+                                                .hover(|s| s.bg(palette.primary_hover))
+                                        })
                                         .text_size(px(12.))
                                         .font_medium()
                                         .text_color(gpui_kit::white())
                                         .on_click(cx.listener(|this, _, window, cx| {
+                                            if this.busy {
+                                                return;
+                                            }
                                             this.busy = true;
                                             cx.notify();
                                             let rx = run_on_core(&this.core, |core| async move {
@@ -3817,6 +3843,15 @@ impl Render for PreferencesView {
                                             })
                                             .detach();
                                         }))
+                                        .when(self.busy, |el| {
+                                            el.child(spinning_icon(
+                                                IconName::RefreshCw,
+                                                px(12.),
+                                                gpui_kit::white(),
+                                                "pref-sync-push-spin",
+                                                cx,
+                                            ))
+                                        })
                                         .child(t.t("sync.cloud-sync-push")),
                                 )
                                 .child(
@@ -4029,7 +4064,7 @@ fn input_row(label: &str, state: &Entity<InputState>, palette: RisukoPalette) ->
     v_flex()
         .gap(px(4.))
         .child(field_label(label, palette))
-        .child(Input::new(state))
+        .child(control_input(state))
 }
 
 fn port_with_dice(
@@ -4044,8 +4079,9 @@ fn port_with_dice(
         .child(field_label(label, palette))
         .child(
             h_flex()
+                .items_center()
                 .gap(px(6.))
-                .child(div().flex_1().child(Input::new(state)))
+                .child(div().flex_1().child(control_input(state)))
                 .child(
                     h_flex()
                         .id(dice_id)

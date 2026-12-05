@@ -423,6 +423,17 @@ impl WorkspaceView {
             CoreEvent::ShareUpdated => {
                 self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
             }
+            CoreEvent::AuthChanged => {
+                if self.core.auth_snapshot().is_logged_in
+                    && self.modal_open
+                    && matches!(self.modal, Some(ActiveModal::Login(_)))
+                {
+                    self.close_modal(cx);
+                }
+                self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
+                self.preferences_view.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            }
             CoreEvent::MissedSchedules { gids } if !gids.is_empty() => {
                 self.open_modal(ActiveModal::MissedSchedules { gids }, cx);
             }
@@ -453,7 +464,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match cmd {
-            ShellCommand::ShowMain => window.activate_window(),
+            ShellCommand::ShowMain => {
+                cx.activate(true);
+                window.activate_window();
+            }
             ShellCommand::HideMain => {
                 let run_mode = self
                     .core
@@ -470,18 +484,22 @@ impl WorkspaceView {
             }
             ShellCommand::HideClipPrompt => windows::close_clip_prompt(cx),
             ShellCommand::ClipPromptAccept(uri) => {
+                cx.activate(true);
                 window.activate_window();
                 self.open_add_task(AddTaskTab::Links, Some(uri), window, cx);
             }
             ShellCommand::OpenNewTask(uri) => {
+                cx.activate(true);
                 window.activate_window();
                 self.open_add_task(AddTaskTab::Links, uri, window, cx);
             }
             ShellCommand::OpenNewBtTask | ShellCommand::OpenFileDialog => {
+                cx.activate(true);
                 window.activate_window();
                 self.open_add_task(AddTaskTab::Links, None, window, cx);
             }
             ShellCommand::OpenLocalFile(path) => {
+                cx.activate(true);
                 window.activate_window();
                 self.open_add_task(AddTaskTab::Links, None, window, cx);
                 if let Some(ActiveModal::AddTask(ent)) = &self.modal {
@@ -489,6 +507,7 @@ impl WorkspaceView {
                 }
             }
             ShellCommand::OpenDeepLink(url) => {
+                cx.activate(true);
                 window.activate_window();
                 self.handle_deep_link(&url, window, cx);
             }
@@ -542,10 +561,15 @@ impl WorkspaceView {
                 );
             }
             ShellCommand::ConfirmQuit => {
-                windows::close_flyout(cx);
-                window.activate_window();
-                self.focus_handle.focus(window, cx);
-                self.open_modal(ActiveModal::ConfirmQuit, cx);
+                if self.modal_open && matches!(self.modal, Some(ActiveModal::ConfirmQuit)) {
+                    self.perform_quit(window, cx);
+                } else {
+                    windows::close_flyout(cx);
+                    cx.activate(true);
+                    window.activate_window();
+                    self.focus_handle.focus(window, cx);
+                    self.open_modal(ActiveModal::ConfirmQuit, cx);
+                }
             }
             ShellCommand::QuitNow => self.perform_quit(window, cx),
             ShellCommand::ReloadUi => self.refresh_tasks(window, cx),
@@ -607,8 +631,28 @@ impl WorkspaceView {
                         core.complete_github_login(&code_owned).await
                     });
                     cx.spawn_in(window, async move |this, cx| {
-                        let _ = rx.await;
-                        let _ = this.update(cx, |_, cx| cx.notify());
+                        let outcome = rx.await.ok();
+                        let _ = this.update(cx, |ws, cx| {
+                            match outcome {
+                                Some(risuko_core::cloud_auth::LinkLoginOutcome::SignedIn) => {
+                                    if ws.modal_open
+                                        && matches!(ws.modal, Some(ActiveModal::Login(_)))
+                                    {
+                                        ws.close_modal(cx);
+                                    }
+                                    ws.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
+                                    ws.preferences_view.update(cx, |_, cx| cx.notify());
+                                }
+                                Some(risuko_core::cloud_auth::LinkLoginOutcome::Failed) => {
+                                    let msg = ws.core.i18n().t("sync.login-link-fail");
+                                    if let Some(ActiveModal::Login(ent)) = &ws.modal {
+                                        ent.update(cx, |v, cx| v.set_status(msg, cx));
+                                    }
+                                }
+                                _ => {}
+                            }
+                            cx.notify();
+                        });
                     })
                     .detach();
                 }
@@ -616,7 +660,10 @@ impl WorkspaceView {
             return;
         }
         if lower.starts_with("risuko://share/") {
+            let owned = url.to_string();
             self.section = NavSection::Share;
+            self.share_view
+                .update(cx, |v, cx| v.open_from_deep_link(&owned, window, cx));
             cx.notify();
             return;
         }
@@ -1822,6 +1869,11 @@ impl Render for WorkspaceView {
                         this.detail_open = false;
                         cx.notify();
                     }
+                } else if ev.keystroke.key.eq_ignore_ascii_case("enter")
+                    && this.modal_open
+                    && matches!(this.modal, Some(ActiveModal::ConfirmQuit))
+                {
+                    this.perform_quit(window, cx);
                 }
             }))
             .relative()

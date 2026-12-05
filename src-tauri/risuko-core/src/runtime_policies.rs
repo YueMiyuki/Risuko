@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::Datelike;
+use chrono::{Datelike, TimeZone};
 use risuko_engine::config::ConfigManager;
 use risuko_engine::engine;
 use risuko_engine::engine::stats::{
@@ -67,6 +67,7 @@ pub enum CoreEvent {
         payload: Value,
     },
     ShareUpdated,
+    AuthChanged,
     ShutdownCountdown {
         seconds_left: Option<u32>,
     },
@@ -330,7 +331,10 @@ impl RuntimePolicies {
             .unwrap_or_default()
             .as_secs() as i64;
         let minute = (now_secs / 60) * 60;
-        let dt = chrono::DateTime::from_timestamp(now_secs, 0).unwrap_or_default();
+        let dt = chrono::Local
+            .timestamp_opt(now_secs, 0)
+            .single()
+            .unwrap_or_else(chrono::Local::now);
         let month = format!("{:04}-{:02}", dt.year(), dt.month());
 
         let should_flush = {

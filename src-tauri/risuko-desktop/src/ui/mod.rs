@@ -15,10 +15,12 @@ pub mod theme;
 pub mod workspace_view;
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::{App, Hsla, Window};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::{px, App, Entity, Hsla, PathPromptOptions, Styled, Window};
 use risuko_core::RisukoCore;
 use serde_json::Value;
 
@@ -70,6 +72,47 @@ where
     let cloned = core.clone();
     let fut = f(cloned);
     core.runtime_handle().spawn(fut);
+}
+
+pub fn control_input(state: &Entity<InputState>) -> Input {
+    let mut input = Input::new(state);
+    let style = Styled::style(&mut input);
+    style.size.height = Some(px(32.).into());
+    style.padding.top = Some(px(0.).into());
+    style.padding.bottom = Some(px(0.).into());
+    input
+}
+
+pub fn control_input_sm(state: &Entity<InputState>) -> Input {
+    let mut input = Input::new(state);
+    let style = Styled::style(&mut input);
+    style.size.height = Some(px(28.).into());
+    style.padding.top = Some(px(0.).into());
+    style.padding.bottom = Some(px(0.).into());
+    input
+}
+
+pub fn prompt_directory(
+    cx: &mut App,
+) -> futures_channel::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
+    cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: None,
+    })
+}
+
+pub fn prompt_files(
+    multiple: bool,
+    cx: &mut App,
+) -> futures_channel::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
+    cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple,
+        prompt: None,
+    })
 }
 
 pub fn task_gid(task: &Value) -> &str {

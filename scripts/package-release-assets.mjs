@@ -167,8 +167,9 @@ export function packageReleaseAssets(options = {}) {
 		throw new Error("MATRIX_TARGET is required for release packaging");
 
 	const cargoTargetDir = resolveCargoTargetDir(root);
+	const profile = options.profile ?? process.env.CARGO_PROFILE ?? "release";
 	const bundleDir = resolve(
-		options.bundleDir ?? join(cargoTargetDir, target, "release", "bundle"),
+		options.bundleDir ?? join(cargoTargetDir, target, profile, "bundle"),
 	);
 	const outputDir = resolve(options.outputDir ?? root);
 	mkdirSync(outputDir, { recursive: true });
@@ -319,7 +320,7 @@ export function packageReleaseAssets(options = {}) {
 		result.appAsset = appAsset;
 
 		const portable = assertFile(
-			join(cargoTargetDir, target, "release", "Risuko.exe"),
+			join(cargoTargetDir, target, profile, "Risuko.exe"),
 			"Windows portable executable",
 		);
 		result.portableAsset = canonicalAssetName(

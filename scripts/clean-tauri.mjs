@@ -82,6 +82,7 @@ function queueCrossTargets() {
 
 function queueReleaseAndIncremental() {
 	queue(join(TARGET, "release"), "target/release");
+	queue(join(TARGET, "release-fast"), "target/release-fast");
 	if (withIncremental) {
 		queue(join(TARGET, "debug", "incremental"), "target/debug/incremental");
 	}

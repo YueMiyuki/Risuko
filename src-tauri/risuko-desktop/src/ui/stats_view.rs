@@ -4,49 +4,18 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    canvas, div, point, px, rgb, Context, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathBuilder, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    canvas, div, fill, point, px, quad, rgb, size, BorderStyle, Bounds, Context, Corners, Edges,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, Render,
+    ShapedLine, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    TextAlign, TextRun, Window,
 };
-use risuko_core::engine::stats::{DownloadStatsQuery, DownloadStatsView};
-use risuko_core::utils::downsample::bucket_by_time;
+use risuko_core::stats_timeline::{select_axis_labels, StatsPreset, StatsTimelineView};
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
-use super::motion::{mo_enter, segmented_pill_overlay, EnterPreset};
+use super::motion::{mo_enter, segmented_pill_overlay, spinning_icon, EnterPreset};
 use super::run_on_core;
 use super::theme::RisukoPalette;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StatsRange {
-    Day,
-    Week,
-    Month,
-    SixMonths,
-    Year,
-}
-
-impl StatsRange {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Day => "stats.preset-1d",
-            Self::Week => "stats.preset-7d",
-            Self::Month => "stats.preset-30d",
-            Self::SixMonths => "stats.preset-6mo",
-            Self::Year => "stats.preset-1yr",
-        }
-    }
-
-    fn minutes(self) -> i64 {
-        match self {
-            Self::Day => 24 * 60,
-            Self::Week => 7 * 24 * 60,
-            Self::Month => 30 * 24 * 60,
-            Self::SixMonths => 180 * 24 * 60,
-            Self::Year => 365 * 24 * 60,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpeedDir {
@@ -58,21 +27,40 @@ enum SpeedDir {
 fn protocol_color(proto: &str) -> Hsla {
     match proto.to_ascii_lowercase().as_str() {
         "http" | "https" => rgb(0x619eff).into(),
-        "bt" | "bittorrent" => rgb(0xa78bfa).into(),
+        "bt" | "bittorrent" | "torrent" => rgb(0xa78bfa).into(),
         "ed2k" => rgb(0xf59e0b).into(),
         "ftp" | "sftp" => rgb(0x14b8a6).into(),
         "usenet" | "nzb" => rgb(0xec4899).into(),
-        "media" | "hls" => rgb(0x22c55e).into(),
+        "media" | "hls" | "m3u8" => rgb(0x22c55e).into(),
         _ => rgb(0x94a3b8).into(),
     }
 }
 
+struct BarSlot {
+    label: String,
+    total: u64,
+    segs: Vec<(Hsla, u64)>,
+}
+
+fn shape_axis_label(text: &str, font_size: Pixels, color: Hsla, window: &mut Window) -> ShapedLine {
+    let s = SharedString::from(text.to_string());
+    let run = TextRun {
+        len: s.len(),
+        font: window.text_style().font(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window.text_system().shape_line(s, font_size, &[run], None)
+}
+
 pub struct StatsView {
     core: Arc<RisukoCore>,
-    range: StatsRange,
+    range: StatsPreset,
     speed_dir: SpeedDir,
     protocol_filter: Option<String>,
-    view: Option<DownloadStatsView>,
+    timeline: Option<StatsTimelineView>,
     loading: bool,
 }
 
@@ -80,10 +68,10 @@ impl StatsView {
     pub fn new(core: Arc<RisukoCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut s = Self {
             core,
-            range: StatsRange::Month,
+            range: StatsPreset::Month,
             speed_dir: SpeedDir::Both,
             protocol_filter: None,
-            view: None,
+            timeline: None,
             loading: false,
         };
         s.reload(window, cx);
@@ -93,25 +81,15 @@ impl StatsView {
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.loading = true;
         cx.notify();
-        let now_min = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            / 60) as i64;
-        let query = DownloadStatsQuery {
-            start: now_min.saturating_sub(self.range.minutes()),
-            end: now_min,
-            start_month: "2020-01".to_string(),
-            end_month: "2099-12".to_string(),
-        };
-        let rx = run_on_core(&self.core, |core| async move {
-            core.get_download_stats(query).await
+        let preset = self.range;
+        let rx = run_on_core(&self.core, move |core| async move {
+            core.get_stats_timeline(preset).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |v, cx| {
                 if let Ok(Ok(data)) = res {
-                    v.view = Some(data);
+                    v.timeline = Some(data);
                 }
                 v.loading = false;
                 cx.notify();
@@ -127,13 +105,7 @@ impl Render for StatsView {
         let t = self.core.i18n();
         let rtl = t.is_rtl();
 
-        let ranges = [
-            StatsRange::Day,
-            StatsRange::Week,
-            StatsRange::Month,
-            StatsRange::SixMonths,
-            StatsRange::Year,
-        ];
+        let ranges = StatsPreset::ALL;
         let active_range_idx = ranges.iter().position(|&r| r == self.range).unwrap_or(2);
         let mut range_inner = h_flex().relative().h(px(24.)).child(
             segmented_pill_overlay(
@@ -171,7 +143,7 @@ impl Render for StatsView {
                         this.range = r;
                         this.reload(window, cx);
                     }))
-                    .child(t.t(r.key())),
+                    .child(t.t(r.i18n_key())),
             );
         }
         let range_bar = h_flex()
@@ -180,10 +152,17 @@ impl Render for StatsView {
             .bg(palette.surface_2)
             .child(range_inner);
 
+        let proto_flt_owned = self.protocol_filter.clone();
         let total_received: u64 = self
-            .view
+            .timeline
             .as_ref()
-            .map(|d| d.protocol_totals.iter().map(|p| p.received_bytes).sum())
+            .map(|d| {
+                d.protocol_totals
+                    .iter()
+                    .filter(|p| proto_flt_owned.as_deref().is_none_or(|f| f == p.protocol))
+                    .map(|p| p.received_bytes)
+                    .sum()
+            })
             .unwrap_or(0);
 
         #[cfg(not(target_os = "macos"))]
@@ -242,7 +221,19 @@ impl Render for StatsView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.reload(window, cx);
                         }))
-                        .child(Icon::new(IconName::RefreshCw).size(px(13.))),
+                        .child(if self.loading {
+                            spinning_icon(
+                                IconName::RefreshCw,
+                                px(13.),
+                                palette.text_2,
+                                "stats-refresh-spin",
+                                cx,
+                            )
+                        } else {
+                            Icon::new(IconName::RefreshCw)
+                                .size(px(13.))
+                                .into_any_element()
+                        }),
                 ),
             );
 
@@ -254,14 +245,8 @@ impl Render for StatsView {
             .py(px(20.))
             .gap(px(24.));
 
-        if let Some(data) = &self.view {
-            let max_month = data
-                .monthly
-                .iter()
-                .map(|m| m.total)
-                .max()
-                .unwrap_or(1)
-                .max(1);
+        if let Some(data) = &self.timeline {
+            let proto_flt = self.protocol_filter.as_deref();
 
             let mut legend = h_flex().gap(px(10.)).flex_wrap();
             let all_active = self.protocol_filter.is_none();
@@ -332,8 +317,205 @@ impl Render for StatsView {
                 );
             }
 
-            let mut monthly_bars = v_flex().gap(px(8.));
-            let mut monthly_table = v_flex()
+            let bar_slots: Vec<BarSlot> = data
+                .buckets
+                .iter()
+                .map(|b| {
+                    let segs: Vec<(Hsla, u64)> = b
+                        .protocols
+                        .iter()
+                        .filter(|p| {
+                            p.received_bytes > 0 && proto_flt.is_none_or(|f| f == p.protocol)
+                        })
+                        .map(|p| (protocol_color(&p.protocol), p.received_bytes))
+                        .collect();
+                    let total: u64 = segs.iter().map(|&(_, bytes)| bytes).sum();
+                    BarSlot {
+                        label: b.label.clone(),
+                        total,
+                        segs,
+                    }
+                })
+                .collect();
+
+            let max_bar_bytes = bar_slots.iter().map(|b| b.total).max().unwrap_or(0);
+            let scale_max_bytes = max_bar_bytes.max(1);
+            let grid_col = palette.border;
+            let label_col = palette.text_3;
+            let empty_bar_bg = palette.surface_2.opacity(0.75);
+            let empty_bar_border = palette.border;
+
+            let volume_chart = v_flex()
+                .p(px(16.))
+                .rounded(px(8.))
+                .bg(palette.surface_1)
+                .border_1()
+                .border_color(palette.border)
+                .gap(px(10.))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_semibold()
+                                .text_color(palette.text_1)
+                                .child(t.t("stats.volume-chart-label")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(palette.text_3)
+                                .child(bytes_to_size(max_bar_bytes)),
+                        ),
+                )
+                .child(
+                    div().w_full().h(px(210.)).child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                let w = f32::from(bounds.size.width).max(1.0);
+                                let h = f32::from(bounds.size.height).max(1.0);
+                                let plot_top_off = 4.0f32;
+                                let label_strip_h = 26.0f32;
+                                let plot_h = (h - plot_top_off - label_strip_h).max(1.0);
+                                let plot_top = bounds.origin.y + px(plot_top_off);
+
+                                for step in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                                    let y = plot_top + px(plot_h * step);
+                                    let mut grid =
+                                        PathBuilder::stroke(px(1.)).dash_array(&[px(4.), px(3.)]);
+                                    grid.move_to(point(bounds.origin.x, y));
+                                    grid.line_to(point(bounds.origin.x + px(w), y));
+                                    if let Ok(path) = grid.build() {
+                                        window.paint_path(path, grid_col);
+                                    }
+                                }
+
+                                let n = bar_slots.len();
+                                if n == 0 {
+                                    return;
+                                }
+
+                                let slot_w = w / n as f32;
+                                let bar_w = (slot_w * 0.62).clamp(4.0, 38.0);
+                                let radius = (bar_w * 0.25).clamp(2.0, 5.0);
+                                let mut centers = Vec::with_capacity(n);
+                                let mut widths = Vec::with_capacity(n);
+                                let mut shaped = Vec::with_capacity(n);
+                                let mut label_refs: Vec<&str> = Vec::with_capacity(n);
+
+                                for (i, slot) in bar_slots.iter().enumerate() {
+                                    let label = &slot.label;
+                                    let total = &slot.total;
+                                    let segs = &slot.segs;
+                                    let center = (i as f32 + 0.5) * slot_w;
+                                    let bar_left = center - bar_w * 0.5;
+                                    let bar_x = bounds.origin.x + px(bar_left);
+
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(bar_x, plot_top),
+                                            size(px(bar_w), px(plot_h)),
+                                        ),
+                                        Corners::all(px(radius)),
+                                        empty_bar_bg,
+                                        Edges::all(px(1.)),
+                                        empty_bar_border,
+                                        BorderStyle::Solid,
+                                    ));
+
+                                    if *total > 0 {
+                                        let fill_h = ((*total as f32 / scale_max_bytes as f32)
+                                            .clamp(0.0, 1.0)
+                                            * plot_h)
+                                            .max(4.0)
+                                            .min(plot_h);
+                                        let mut cursor_y = plot_top_off + plot_h;
+                                        let seg_count = segs.len();
+                                        for (seg_idx, &(col, bytes)) in segs.iter().enumerate() {
+                                            let seg_h = if seg_idx + 1 == seg_count {
+                                                (cursor_y - (plot_top_off + plot_h - fill_h))
+                                                    .max(0.0)
+                                            } else {
+                                                (fill_h * (bytes as f32 / *total as f32)).max(1.0)
+                                            };
+                                            let top_y = (cursor_y - seg_h)
+                                                .max(plot_top_off + plot_h - fill_h);
+                                            let draw_h = (cursor_y - top_y).max(0.0);
+                                            if draw_h > 0.0 {
+                                                let corners = if seg_count == 1 {
+                                                    Corners::all(px(radius))
+                                                } else if seg_idx == 0 {
+                                                    Corners {
+                                                        top_left: px(0.),
+                                                        top_right: px(0.),
+                                                        bottom_left: px(radius),
+                                                        bottom_right: px(radius),
+                                                    }
+                                                } else if seg_idx + 1 == seg_count {
+                                                    Corners {
+                                                        top_left: px(radius),
+                                                        top_right: px(radius),
+                                                        bottom_left: px(0.),
+                                                        bottom_right: px(0.),
+                                                    }
+                                                } else {
+                                                    Corners::all(px(0.))
+                                                };
+                                                window.paint_quad(
+                                                    fill(
+                                                        Bounds::new(
+                                                            point(
+                                                                bar_x,
+                                                                bounds.origin.y + px(top_y),
+                                                            ),
+                                                            size(px(bar_w), px(draw_h)),
+                                                        ),
+                                                        col,
+                                                    )
+                                                    .corner_radii(corners),
+                                                );
+                                                cursor_y = top_y;
+                                            }
+                                        }
+                                    }
+
+                                    let line = shape_axis_label(label, px(10.5), label_col, window);
+                                    centers.push(center);
+                                    widths.push(f32::from(line.width));
+                                    shaped.push(line);
+                                    label_refs.push(label.as_str());
+                                }
+
+                                let visible =
+                                    select_axis_labels(&centers, &widths, &label_refs, w, 8.0);
+                                let label_y = plot_top + px(plot_h + 7.0);
+                                for (idx, left) in visible {
+                                    let _ = shaped[idx].paint(
+                                        point(bounds.origin.x + px(left), label_y),
+                                        px(14.),
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )
+                        .size_full(),
+                    ),
+                );
+
+            let period_col_header = match data.preset {
+                StatsPreset::Day => t.t("stats.time"),
+                StatsPreset::Week | StatsPreset::Month => t.t("stats.period"),
+                StatsPreset::SixMonths | StatsPreset::Year => t.t("stats.month"),
+            };
+
+            let mut table_row_count = 0usize;
+            let mut breakdown_table = v_flex()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(palette.border)
@@ -348,128 +530,76 @@ impl Render for StatsView {
                         .text_size(px(11.))
                         .font_medium()
                         .text_color(palette.text_3)
-                        .child(div().w(px(110.)).child(t.t("stats.month")))
+                        .child(div().w(px(140.)).child(period_col_header))
                         .child(div().flex_1().child(t.t("stats.protocol")))
                         .child(div().w(px(110.)).child(t.t("stats.received"))),
                 );
 
-            if data.monthly.is_empty() {
-                monthly_bars = monthly_bars.child(
-                    div()
-                        .py(px(24.))
-                        .text_size(px(12.5))
-                        .text_color(palette.text_3)
-                        .child(t.t("stats.empty")),
-                );
-            } else {
-                for m in data.monthly.iter().rev().take(12) {
-                    let mut segs = h_flex()
-                        .flex_1()
-                        .h(px(14.))
-                        .rounded(px(4.))
-                        .bg(palette.surface_2)
-                        .overflow_hidden();
-                    for mp in &m.protocols {
-                        if self
-                            .protocol_filter
-                            .as_deref()
-                            .is_some_and(|f| f != mp.protocol)
-                        {
-                            continue;
-                        }
-                        let frac = (mp.received_bytes as f32 / max_month as f32).clamp(0.0, 1.0);
-                        if frac > 0.002 {
-                            segs = segs.child(
-                                div()
-                                    .h_full()
-                                    .w(gpui_kit::relative(frac))
-                                    .bg(protocol_color(&mp.protocol)),
-                            );
-                        }
-                        monthly_table = monthly_table.child(
-                            h_flex()
-                                .px(px(12.))
-                                .py(px(6.))
-                                .border_b_1()
-                                .border_color(palette.border)
-                                .text_size(px(12.))
-                                .child(
-                                    div()
-                                        .w(px(110.))
-                                        .text_color(palette.text_2)
-                                        .child(m.month.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_color(palette.text_1)
-                                        .child(mp.protocol.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(110.))
-                                        .text_color(palette.text_2)
-                                        .child(bytes_to_size(mp.received_bytes)),
-                                ),
-                        );
+            for bucket in data.buckets.iter().rev() {
+                for bp in &bucket.protocols {
+                    if bp.received_bytes == 0 || proto_flt.is_some_and(|f| f != bp.protocol) {
+                        continue;
                     }
-                    monthly_bars = monthly_bars.child(
+                    table_row_count += 1;
+                    breakdown_table = breakdown_table.child(
                         h_flex()
-                            .items_center()
-                            .gap(px(10.))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .border_b_1()
+                            .border_color(palette.border)
+                            .text_size(px(12.))
                             .child(
                                 div()
-                                    .w(px(74.))
-                                    .text_size(px(11.5))
+                                    .w(px(140.))
                                     .text_color(palette.text_2)
-                                    .child(m.month.clone()),
+                                    .child(bucket.key.clone()),
                             )
-                            .child(segs)
                             .child(
                                 div()
-                                    .w(px(76.))
-                                    .text_size(px(11.5))
-                                    .text_color(palette.text_3)
-                                    .child(bytes_to_size(m.total)),
+                                    .flex_1()
+                                    .text_color(palette.text_1)
+                                    .child(bp.protocol.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.))
+                                    .text_color(palette.text_2)
+                                    .child(bytes_to_size(bp.received_bytes)),
                             ),
                     );
                 }
             }
 
-            let proto_flt = self.protocol_filter.as_deref();
-            let raw_pts: Vec<(f64, f64, f64)> = data
-                .speed
+            let speed_points: Vec<(String, f64, f64)> = data
+                .speed_slots
                 .iter()
-                .map(|pt| {
-                    let (dl, ul) = pt
-                        .protocols
-                        .iter()
-                        .filter(|p| proto_flt.is_none_or(|f| f == p.protocol))
-                        .fold((0u64, 0u64), |(d, u), p| {
-                            (
-                                d.saturating_add(p.download_speed),
-                                u.saturating_add(p.upload_speed),
-                            )
-                        });
-                    (pt.minute as f64 * 60.0, dl as f64, ul as f64)
+                .map(|slot| {
+                    if let Some(flt) = proto_flt {
+                        let (dl, ul) = slot.protocols.iter().filter(|p| p.protocol == flt).fold(
+                            (0u64, 0u64),
+                            |(d, u), p| {
+                                (
+                                    d.saturating_add(p.download_speed),
+                                    u.saturating_add(p.upload_speed),
+                                )
+                            },
+                        );
+                        (slot.label.clone(), dl as f64, ul as f64)
+                    } else {
+                        (
+                            slot.label.clone(),
+                            slot.download_speed as f64,
+                            slot.upload_speed as f64,
+                        )
+                    }
                 })
                 .collect();
-            let buckets = bucket_by_time(&raw_pts, 120, 180.0, |p| p.0);
-            let sampled: Vec<(f64, f64)> = buckets
-                .into_iter()
-                .map(|b| {
-                    let n = b.items.len().max(1) as f64;
-                    let dl = b.items.iter().map(|i| i.1).sum::<f64>() / n;
-                    let ul = b.items.iter().map(|i| i.2).sum::<f64>() / n;
-                    (dl, ul)
-                })
-                .collect();
-            let max_s = sampled
+            let raw_max_s = speed_points
                 .iter()
-                .map(|p| p.0.max(p.1))
-                .fold(1024.0_f64, f64::max);
+                .map(|p| p.1.max(p.2))
+                .fold(0.0_f64, f64::max);
+            let scale_max_s = raw_max_s.max(1024.0);
             let dir_mode = self.speed_dir;
-            let grid_col = palette.border;
             let dl_col: Hsla = rgb(0x14b8a6).into();
             let ul_col: Hsla = rgb(0xfb923c).into();
 
@@ -532,29 +662,25 @@ impl Render for StatsView {
                                     div()
                                         .text_size(px(11.5))
                                         .text_color(palette.text_3)
-                                        .child(format!("{}/s", bytes_to_size(max_s as u64))),
+                                        .child(format!("{}/s", bytes_to_size(raw_max_s as u64))),
                                 ),
                         )
                         .child(dir_bar),
                 )
-                .child(if sampled.len() < 2 {
-                    div()
-                        .h(px(220.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.5))
-                        .text_color(palette.text_3)
-                        .child(t.t("stats.speed-empty"))
-                } else {
-                    div().w_full().h(px(300.)).child(
+                .child(
+                    div().w_full().h(px(250.)).child(
                         canvas(
                             |_, _, _| {},
-                            move |bounds, _, window, _| {
+                            move |bounds, _, window, cx| {
                                 let w = f32::from(bounds.size.width).max(1.0);
                                 let h = f32::from(bounds.size.height).max(1.0);
+                                let plot_top_off = 4.0f32;
+                                let label_strip_h = 26.0f32;
+                                let plot_h = (h - plot_top_off - label_strip_h).max(1.0);
+                                let plot_top = bounds.origin.y + px(plot_top_off);
+
                                 for step in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
-                                    let y = bounds.origin.y + px(h * step);
+                                    let y = plot_top + px(plot_h * step);
                                     let mut grid =
                                         PathBuilder::stroke(px(1.)).dash_array(&[px(4.), px(3.)]);
                                     grid.move_to(point(bounds.origin.x, y));
@@ -563,16 +689,19 @@ impl Render for StatsView {
                                         window.paint_path(path, grid_col);
                                     }
                                 }
-                                let denom = (sampled.len() - 1) as f32;
+
+                                let n = speed_points.len();
+                                if n < 2 {
+                                    return;
+                                }
+                                let denom = (n - 1) as f32;
+
                                 if matches!(dir_mode, SpeedDir::Down | SpeedDir::Both) {
                                     let mut pb = PathBuilder::stroke(px(2.));
-                                    for (i, &(dl, _)) in sampled.iter().enumerate() {
+                                    for (i, (_, dl, _)) in speed_points.iter().enumerate() {
                                         let x = bounds.origin.x + px(w * (i as f32 / denom));
-                                        let y = bounds.origin.y
-                                            + px(h
-                                                - ((dl / max_s) as f32).clamp(0.0, 1.0)
-                                                    * (h - 8.0)
-                                                - 4.0);
+                                        let norm = (*dl / scale_max_s).clamp(0.0, 1.0) as f32;
+                                        let y = plot_top + px(plot_h - norm * (plot_h - 6.0) - 3.0);
                                         if i == 0 {
                                             pb.move_to(point(x, y));
                                         } else {
@@ -583,16 +712,14 @@ impl Render for StatsView {
                                         window.paint_path(path, dl_col);
                                     }
                                 }
+
                                 if matches!(dir_mode, SpeedDir::Up | SpeedDir::Both) {
                                     let mut pb =
                                         PathBuilder::stroke(px(1.75)).dash_array(&[px(5.), px(3.)]);
-                                    for (i, &(_, ul)) in sampled.iter().enumerate() {
+                                    for (i, (_, _, ul)) in speed_points.iter().enumerate() {
                                         let x = bounds.origin.x + px(w * (i as f32 / denom));
-                                        let y = bounds.origin.y
-                                            + px(h
-                                                - ((ul / max_s) as f32).clamp(0.0, 1.0)
-                                                    * (h - 8.0)
-                                                - 4.0);
+                                        let norm = (*ul / scale_max_s).clamp(0.0, 1.0) as f32;
+                                        let y = plot_top + px(plot_h - norm * (plot_h - 6.0) - 3.0);
                                         if i == 0 {
                                             pb.move_to(point(x, y));
                                         } else {
@@ -603,32 +730,41 @@ impl Render for StatsView {
                                         window.paint_path(path, ul_col);
                                     }
                                 }
+
+                                let mut centers = Vec::with_capacity(n);
+                                let mut widths = Vec::with_capacity(n);
+                                let mut shaped = Vec::with_capacity(n);
+                                let mut label_refs: Vec<&str> = Vec::with_capacity(n);
+                                for (i, (label, _, _)) in speed_points.iter().enumerate() {
+                                    let line = shape_axis_label(label, px(10.5), label_col, window);
+                                    centers.push(w * (i as f32 / denom));
+                                    widths.push(f32::from(line.width));
+                                    shaped.push(line);
+                                    label_refs.push(label.as_str());
+                                }
+                                let visible =
+                                    select_axis_labels(&centers, &widths, &label_refs, w, 10.0);
+                                let label_y = plot_top + px(plot_h + 7.0);
+                                for (idx, left) in visible {
+                                    let _ = shaped[idx].paint(
+                                        point(bounds.origin.x + px(left), label_y),
+                                        px(14.),
+                                        TextAlign::Left,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             },
                         )
                         .size_full(),
-                    )
-                });
+                    ),
+                );
 
             body_inner = body_inner
                 .child(legend)
-                .child(
-                    v_flex()
-                        .p(px(16.))
-                        .rounded(px(8.))
-                        .bg(palette.surface_1)
-                        .border_1()
-                        .border_color(palette.border)
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_semibold()
-                                .text_color(palette.text_1)
-                                .child(t.t("stats.monthly-chart-label")),
-                        )
-                        .child(monthly_bars),
-                )
-                .when(!data.monthly.is_empty(), |col| col.child(monthly_table))
+                .child(volume_chart)
+                .when(table_row_count > 0, |col| col.child(breakdown_table))
                 .child(speed_chart);
         } else if self.loading {
             body_inner = body_inner.child(

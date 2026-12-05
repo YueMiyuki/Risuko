@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::ui::motion::{mo_enter, segmented_pill_overlay, EnterPreset};
 use crate::ui::theme::RisukoPalette;
-use crate::ui::{run_on_core, task_is_bt, BoxUiAction};
+use crate::ui::{control_input, run_on_core, task_is_bt, BoxUiAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditTab {
@@ -477,5 +477,5 @@ fn field_box(label: &str, state: &Entity<InputState>, palette: RisukoPalette) ->
                 .text_color(palette.text_2)
                 .child(label.to_string()),
         )
-        .child(Input::new(state))
+        .child(control_input(state))
 }
