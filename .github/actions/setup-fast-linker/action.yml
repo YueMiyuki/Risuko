@@ -62,7 +62,7 @@ runs:
             fi
           elif [[ "$RUNNER_OS" == "Windows" && "$target" == *pc-windows-msvc && -z "${!linker_var:-}" ]]; then
             lld_link=""
-            bundled="$sysroot/lib/rustlib/$host/bin/gcc-ld/lld-link.exe"
+            bundled="$sysroot/lib/rustlib/$host/bin/rust-lld.exe"
             if [[ -f "$bundled" ]]; then
               lld_link="$bundled"
             elif command -v lld-link.exe >/dev/null 2>&1; then

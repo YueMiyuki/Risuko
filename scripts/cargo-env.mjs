@@ -251,8 +251,7 @@ export function detectFastLinker({
 				"rustlib",
 				host,
 				"bin",
-				"gcc-ld",
-				"lld-link.exe",
+				"rust-lld.exe",
 			);
 			if (fileExists(bundled)) {
 				return { linker: bundled, flags: [] };
@@ -449,18 +448,14 @@ function main() {
 		console.log(`HOST=${host}`);
 		console.log(`NIGHTLY=${isNightly}`);
 		if (env.RUSTC_WRAPPER) {
-			console.log(`RUSTC_WRAPPER=${env.RUSTC_WRAPPER}`);
+			console.log("RUSTC_WRAPPER is set");
 		}
 		const hostKey = targetTripleToEnvKey(host);
 		if (env[`CARGO_TARGET_${hostKey}_LINKER`]) {
-			console.log(
-				`CARGO_TARGET_${hostKey}_LINKER=${env[`CARGO_TARGET_${hostKey}_LINKER`]}`,
-			);
+			console.log(`CARGO_TARGET_${hostKey}_LINKER is set`);
 		}
 		if (env[`CARGO_TARGET_${hostKey}_RUSTFLAGS`]) {
-			console.log(
-				`CARGO_TARGET_${hostKey}_RUSTFLAGS=${env[`CARGO_TARGET_${hostKey}_RUSTFLAGS`]}`,
-			);
+			console.log(`CARGO_TARGET_${hostKey}_RUSTFLAGS is set`);
 		}
 		process.exit(0);
 	}

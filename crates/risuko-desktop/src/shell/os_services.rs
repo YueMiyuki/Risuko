@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::OnceLock;
 
 pub const RUN_MODE_STANDARD: i64 = 1;
 pub const RUN_MODE_TRAY: i64 = 2;

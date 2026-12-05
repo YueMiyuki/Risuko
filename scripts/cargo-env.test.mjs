@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
@@ -126,6 +127,28 @@ test("detects fastest linker per OS without overriding incompatible cross target
 			which: (cmd) => (cmd === "lld-link" ? "C:\\LLVM\\bin\\lld-link.exe" : ""),
 		}),
 		{ linker: "C:\\LLVM\\bin\\lld-link.exe", flags: [] },
+	);
+
+	assert.deepEqual(
+		detectFastLinker({
+			platform: "win32",
+			target: "x86_64-pc-windows-msvc",
+			host: "x86_64-pc-windows-msvc",
+			sysroot: "/rust",
+			which: () => "",
+			fileExists: (p) => p.endsWith("rust-lld.exe"),
+		}),
+		{
+			linker: join(
+				"/rust",
+				"lib",
+				"rustlib",
+				"x86_64-pc-windows-msvc",
+				"bin",
+				"rust-lld.exe",
+			),
+			flags: [],
+		},
 	);
 
 	assert.equal(

@@ -1,3 +1,4 @@
+#[cfg(target_os = "macos")]
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
@@ -258,8 +259,6 @@ pub fn update_tray_speed(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = num_active;
-        let mut _h = std::collections::hash_map::DefaultHasher::new();
-        0u8.hash(&mut _h);
     }
 }
 

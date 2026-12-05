@@ -270,6 +270,7 @@ jobs:
       contents: write
     env:
       SCCACHE_ENABLED: ${{ secrets.R2_CACHE_ACCESS_KEY_ID != '' }}
+      MINISIGN_ENABLED: ${{ secrets.MINISIGN_PRIVATE_KEY != '' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.meta.outputs.desktop_matrix) }}
@@ -329,6 +330,8 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y \
+            libdbus-1-dev \
+            libfontconfig1-dev \
             libxcb1-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
@@ -371,7 +374,7 @@ jobs:
           echo "$tools_dir" >> "$GITHUB_PATH"
 
       - name: Setup minisign and signing key
-        if: github.event_name == 'release' && secrets.MINISIGN_PRIVATE_KEY != ''
+        if: github.event_name == 'release' && env.MINISIGN_ENABLED == 'true'
         shell: bash
         env:
           MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
@@ -519,7 +522,7 @@ jobs:
           node scripts/write-sha256-sidecar.mjs "$PORTABLE_ASSET"
 
       - name: Sign Windows portable exe
-        if: runner.os == 'Windows' && github.event_name == 'release' && secrets.MINISIGN_PRIVATE_KEY != ''
+        if: runner.os == 'Windows' && github.event_name == 'release' && env.MINISIGN_ENABLED == 'true'
         shell: bash
         env:
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}

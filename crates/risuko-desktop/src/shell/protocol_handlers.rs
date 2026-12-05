@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+#[cfg(target_os = "macos")]
 const APP_IDENTIFIER: &str = "app.risuko.Risuko";
 
 pub const PROTOCOL_GROUPS: [(&str, &[&str]); 6] = [

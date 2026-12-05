@@ -603,7 +603,11 @@ export function bundleDesktop(options = {}) {
 	}
 
 	const portableDest = join(profileDir, "Risuko.exe");
-	if (resolve(binaryPath) !== resolve(portableDest)) {
+	const samePath =
+		process.platform === "win32"
+			? resolve(binaryPath).toLowerCase() === resolve(portableDest).toLowerCase()
+			: resolve(binaryPath) === resolve(portableDest);
+	if (!samePath) {
 		copyFileSync(binaryPath, portableDest);
 	}
 	const nsisDir = join(bundleDir, "nsis");

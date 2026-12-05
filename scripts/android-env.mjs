@@ -238,7 +238,7 @@ if (args.length === 0) {
 		console.log("JAVA_HOME is set");
 	}
 	if (env.RUSTC_WRAPPER) {
-		console.log(`RUSTC_WRAPPER=${env.RUSTC_WRAPPER}`);
+		console.log("RUSTC_WRAPPER is set");
 	}
 	console.log(`PATH prefix=${llvmBin}`);
 	process.exit(0);
