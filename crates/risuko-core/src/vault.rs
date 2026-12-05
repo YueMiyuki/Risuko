@@ -31,6 +31,10 @@ fn build_default_store() -> Result<Arc<keyring_core::CredentialStore>, Error> {
     not(any(target_os = "macos", target_os = "ios", target_os = "android"))
 ))]
 fn build_default_store() -> Result<Arc<keyring_core::CredentialStore>, Error> {
+    #[cfg(target_os = "linux")]
+    if is_sandboxed() {
+        return portal::PortalSecretStore::open().map(|s| s as Arc<keyring_core::CredentialStore>);
+    }
     dbus_secret_service_keyring_store::Store::new().map(|s| s as Arc<keyring_core::CredentialStore>)
 }
 
@@ -45,6 +49,218 @@ fn build_default_store() -> Result<Arc<keyring_core::CredentialStore>, Error> {
 )))]
 fn build_default_store() -> Result<Arc<keyring_core::CredentialStore>, Error> {
     Err(Error::NoDefaultStore)
+}
+
+#[cfg(target_os = "linux")]
+fn is_sandboxed() -> bool {
+    std::env::var_os("FLATPAK_ID").is_some()
+        || std::path::Path::new("/.flatpak-info").exists()
+        || std::env::var_os("SNAP").is_some()
+}
+
+#[cfg(target_os = "linux")]
+mod portal {
+    use std::any::Any;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use futures_lite::future::block_on;
+    use keyring_core::api::{Credential, CredentialApi, CredentialPersistence, CredentialStoreApi};
+    use keyring_core::{Entry, Error, Result};
+
+    #[derive(Debug)]
+    enum Backend {
+        Keyring(oo7::Keyring),
+        #[cfg(test)]
+        File(oo7::file::UnlockedKeyring),
+    }
+
+    impl Backend {
+        async fn set_secret(&self, service: &str, account: &str, secret: &[u8]) -> Result<()> {
+            let label = format!("Risuko ({service}/{account})");
+            let attrs = [("service", service), ("username", account)];
+            let secret = oo7::Secret::blob(secret);
+            match self {
+                Self::Keyring(kr) => kr
+                    .create_item(&label, &attrs, secret, true)
+                    .await
+                    .map_err(map_oo7_err),
+                #[cfg(test)]
+                Self::File(kr) => kr
+                    .create_item(&label, &attrs, secret, true)
+                    .await
+                    .map(|_| ())
+                    .map_err(map_file_err),
+            }
+        }
+
+        async fn get_secret(&self, service: &str, account: &str) -> Result<Vec<u8>> {
+            let attrs = [("service", service), ("username", account)];
+            match self {
+                Self::Keyring(kr) => {
+                    let items = kr.search_items(&attrs).await.map_err(map_oo7_err)?;
+                    match items.as_slice() {
+                        [] => Err(Error::NoEntry),
+                        [item] => {
+                            let secret = item.secret().await.map_err(map_oo7_err)?;
+                            Ok(secret.as_bytes().to_vec())
+                        }
+                        _ => Err(Error::Ambiguous(Vec::new())),
+                    }
+                }
+                #[cfg(test)]
+                Self::File(kr) => {
+                    let items = kr.search_items(&attrs).await.map_err(map_file_err)?;
+                    match items.as_slice() {
+                        [] => Err(Error::NoEntry),
+                        [oo7::file::Item::Unlocked(item)] => Ok(item.secret().as_bytes().to_vec()),
+                        [oo7::file::Item::Locked(_)] => {
+                            Err(Error::NoStorageAccess(Box::new(oo7::file::Error::Locked)))
+                        }
+                        _ => Err(Error::Ambiguous(Vec::new())),
+                    }
+                }
+            }
+        }
+
+        async fn count_matches(&self, service: &str, account: &str) -> Result<usize> {
+            let attrs = [("service", service), ("username", account)];
+            match self {
+                Self::Keyring(kr) => kr
+                    .search_items(&attrs)
+                    .await
+                    .map(|v| v.len())
+                    .map_err(map_oo7_err),
+                #[cfg(test)]
+                Self::File(kr) => kr
+                    .search_items(&attrs)
+                    .await
+                    .map(|v| v.len())
+                    .map_err(map_file_err),
+            }
+        }
+
+        async fn delete(&self, service: &str, account: &str) -> Result<()> {
+            let count = self.count_matches(service, account).await?;
+            if count == 0 {
+                return Err(Error::NoEntry);
+            }
+            let attrs = [("service", service), ("username", account)];
+            match self {
+                Self::Keyring(kr) => kr.delete(&attrs).await.map_err(map_oo7_err),
+                #[cfg(test)]
+                Self::File(kr) => kr.delete(&attrs).await.map_err(map_file_err),
+            }
+        }
+    }
+
+    fn map_oo7_err(err: oo7::Error) -> Error {
+        Error::PlatformFailure(Box::new(err))
+    }
+
+    #[cfg(test)]
+    fn map_file_err(err: oo7::file::Error) -> Error {
+        Error::PlatformFailure(Box::new(err))
+    }
+
+    #[derive(Debug)]
+    pub(super) struct PortalSecretStore {
+        backend: Arc<Backend>,
+    }
+
+    impl PortalSecretStore {
+        pub(super) fn open() -> Result<Arc<Self>> {
+            let keyring = block_on(oo7::Keyring::new()).map_err(map_oo7_err)?;
+            Ok(Arc::new(Self {
+                backend: Arc::new(Backend::Keyring(keyring)),
+            }))
+        }
+
+        #[cfg(test)]
+        pub(super) fn from_file(keyring: oo7::file::UnlockedKeyring) -> Arc<Self> {
+            Arc::new(Self {
+                backend: Arc::new(Backend::File(keyring)),
+            })
+        }
+    }
+
+    impl CredentialStoreApi for PortalSecretStore {
+        fn vendor(&self) -> String {
+            "risuko-portal-secret".to_string()
+        }
+
+        fn id(&self) -> String {
+            "oo7-portal".to_string()
+        }
+
+        fn build(
+            &self,
+            service: &str,
+            user: &str,
+            modifiers: Option<&HashMap<&str, &str>>,
+        ) -> Result<Entry> {
+            if modifiers.is_some_and(|m| !m.is_empty()) {
+                return Err(Error::Invalid(
+                    "modifiers".to_string(),
+                    "modifiers are not supported".to_string(),
+                ));
+            }
+            let cred = Arc::new(PortalSecretCredential {
+                backend: Arc::clone(&self.backend),
+                service: service.to_string(),
+                account: user.to_string(),
+            });
+            Ok(Entry::new_with_credential(cred))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn persistence(&self) -> CredentialPersistence {
+            CredentialPersistence::UntilDelete
+        }
+    }
+
+    #[derive(Debug)]
+    struct PortalSecretCredential {
+        backend: Arc<Backend>,
+        service: String,
+        account: String,
+    }
+
+    impl CredentialApi for PortalSecretCredential {
+        fn set_secret(&self, secret: &[u8]) -> Result<()> {
+            block_on(
+                self.backend
+                    .set_secret(&self.service, &self.account, secret),
+            )
+        }
+
+        fn get_secret(&self) -> Result<Vec<u8>> {
+            block_on(self.backend.get_secret(&self.service, &self.account))
+        }
+
+        fn delete_credential(&self) -> Result<()> {
+            block_on(self.backend.delete(&self.service, &self.account))
+        }
+
+        fn get_credential(&self) -> Result<Option<Arc<Credential>>> {
+            match block_on(self.backend.count_matches(&self.service, &self.account))? {
+                0 => Err(Error::NoEntry),
+                1 => Ok(None),
+                _ => Err(Error::Ambiguous(Vec::new())),
+            }
+        }
+
+        fn get_specifiers(&self) -> Option<(String, String)> {
+            Some((self.service.clone(), self.account.clone()))
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
 }
 
 pub struct VaultManager {
@@ -178,5 +394,50 @@ mod tests {
         assert!(m.put("id", &json!({"k": "v"})).is_err());
         assert_eq!(m.get("id").unwrap(), None);
         assert!(m.remove("id").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_file_store_round_trip_and_reload() {
+        use std::collections::HashMap;
+
+        use futures_lite::future::block_on;
+        use keyring_core::CredentialStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("default.keyring");
+        let secret = oo7::Secret::blob([0x42u8; 64]);
+
+        let keyring = block_on(oo7::file::UnlockedKeyring::load(&path, secret.clone())).unwrap();
+        let store: Arc<CredentialStore> = portal::PortalSecretStore::from_file(keyring);
+
+        let entry = Entry::new_in_store(&store, SERVICE, "profile-1").unwrap();
+        assert!(matches!(entry.get_password(), Err(Error::NoEntry)));
+        assert!(matches!(entry.delete_credential(), Err(Error::NoEntry)));
+
+        entry.set_password(r#"{"token":"first"}"#).unwrap();
+        assert_eq!(entry.get_password().unwrap(), r#"{"token":"first"}"#);
+
+        entry.set_password(r#"{"token":"second"}"#).unwrap();
+        assert_eq!(entry.get_password().unwrap(), r#"{"token":"second"}"#);
+
+        let other = Entry::new_in_store(&store, SINK_SERVICE, "profile-1").unwrap();
+        assert!(matches!(other.get_password(), Err(Error::NoEntry)));
+
+        let mods = HashMap::from([("target", "custom")]);
+        assert!(matches!(
+            Entry::new_in_store_with_modifiers(&store, SERVICE, "profile-1", &mods),
+            Err(Error::Invalid(_, _))
+        ));
+
+        drop(store);
+
+        let reloaded = block_on(oo7::file::UnlockedKeyring::load(&path, secret)).unwrap();
+        let store2: Arc<CredentialStore> = portal::PortalSecretStore::from_file(reloaded);
+        let entry2 = Entry::new_in_store(&store2, SERVICE, "profile-1").unwrap();
+        assert_eq!(entry2.get_password().unwrap(), r#"{"token":"second"}"#);
+
+        entry2.delete_credential().unwrap();
+        assert!(matches!(entry2.get_password(), Err(Error::NoEntry)));
     }
 }
