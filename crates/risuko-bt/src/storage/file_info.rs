@@ -13,6 +13,7 @@ pub struct FileInfo {
 
 #[derive(Debug, Clone)]
 pub struct FileSet {
+    root: PathBuf,
     files: Vec<FileInfo>,
     total_length: u64,
 }
@@ -47,9 +48,14 @@ impl FileSet {
             })
             .collect();
         Self {
+            root: root.to_path_buf(),
             files,
             total_length: offset,
         }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn files(&self) -> &[FileInfo] {

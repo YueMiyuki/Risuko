@@ -270,6 +270,7 @@ struct SourceScheduler {
     cancel_token: CancellationToken,
     pending: Arc<AtomicU32>,
     wake: Arc<Notify>,
+    allow_loopback_link: bool,
 }
 
 struct DownloadWorkerGuard(CancellationToken);
@@ -378,6 +379,7 @@ fn kad_lookup_active(task: &Option<tokio::task::JoinHandle<()>>, running: &Atomi
 }
 
 impl SourceScheduler {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         client_hash: [u8; 16],
         client_port: u16,
@@ -388,6 +390,7 @@ impl SourceScheduler {
         peer_count: Arc<AtomicU32>,
         proxy: risuko_http::ProxyConnector,
         throttle: Throttle,
+        allow_loopback_link: bool,
     ) -> Arc<Self> {
         let peer_cancel = cancel_token.clone();
         let peer_proxy = proxy.clone();
@@ -429,6 +432,7 @@ impl SourceScheduler {
             wake,
             queued,
             sources,
+            allow_loopback_link,
         )
     }
 
@@ -451,9 +455,11 @@ impl SourceScheduler {
             Arc::new(parking_lot::Mutex::new(SourceBook::new(
                 MAX_TRACKED_SOURCES,
             ))),
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_dispatcher_and_wake(
         cancel_token: CancellationToken,
         queue_capacity: usize,
@@ -462,6 +468,7 @@ impl SourceScheduler {
         wake: Arc<Notify>,
         queued: Arc<QueuedSources>,
         sources: Arc<parking_lot::Mutex<SourceBook>>,
+        allow_loopback_link: bool,
     ) -> Arc<Self> {
         let permits = Arc::new(Semaphore::new(max_active_dials));
         let (candidates, mut pending_candidates) = mpsc::channel::<SourceCandidate>(queue_capacity);
@@ -542,6 +549,7 @@ impl SourceScheduler {
             cancel_token,
             pending,
             wake,
+            allow_loopback_link,
         })
     }
 
@@ -550,11 +558,12 @@ impl SourceScheduler {
     }
 
     fn submit_at(&self, candidate: SourceCandidate, now: Instant) -> bool {
-        let usable_addr = if candidate.origin == SourceOrigin::Kad {
-            usable_source_addr(candidate.addr)
-        } else {
-            candidate.addr.port() != 0
-        };
+        let usable_addr = usable_source_addr_for_origin(
+            candidate.origin,
+            candidate.addr,
+            cfg!(test),
+            self.allow_loopback_link,
+        );
         if self.cancel_token.is_cancelled() || !usable_addr {
             return false;
         }
@@ -576,6 +585,24 @@ impl SourceScheduler {
 
 fn usable_source_addr(addr: SocketAddrV4) -> bool {
     addr.port() != 0 && is_public_ipv4(*addr.ip())
+}
+
+fn usable_source_addr_for_origin(
+    origin: SourceOrigin,
+    addr: SocketAddrV4,
+    allow_non_public_in_tests: bool,
+    allow_loopback_link: bool,
+) -> bool {
+    if usable_source_addr(addr) {
+        return true;
+    }
+    if origin == SourceOrigin::Link && allow_loopback_link && addr.port() != 0 {
+        return addr.ip().is_loopback();
+    }
+    if origin != SourceOrigin::Kad && allow_non_public_in_tests {
+        return addr.port() != 0;
+    }
+    false
 }
 
 fn is_foreign_high_id_source(ip: u32, port: u16, own_id: u32, own_port: u16) -> bool {
@@ -714,6 +741,8 @@ async fn run_download(
             part_map,
         ))
     });
+    let allow_loopback_link =
+        !ed2k_servers.is_empty() && ed2k_servers.iter().all(|s| s.trim().starts_with("127."));
     let scheduler = SourceScheduler::new(
         client_hash,
         client_port,
@@ -724,6 +753,7 @@ async fn run_download(
         peer_count.clone(),
         proxy.clone(),
         throttle,
+        allow_loopback_link,
     );
 
     let servers = server_list(&ed2k_servers);

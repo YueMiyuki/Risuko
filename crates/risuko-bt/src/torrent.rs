@@ -137,6 +137,7 @@ pub struct TorrentInit {
     pub root_dir: PathBuf,
     pub only_files: Option<Vec<usize>>,
     pub verified_files: Vec<super::create::FileStamp>,
+    pub allow_existing_files: bool,
     pub max_outstanding_per_peer: Option<usize>,
     pub max_peers: Option<usize>,
     pub hash_fail_ban_strikes: Option<u8>,
@@ -1722,9 +1723,12 @@ async fn torrent_loop(
         max_peers
     );
     let storage = Arc::new(
-        FilesystemStorage::new(&info, &init.root_dir).with_parts_dir(
-            super::storage::parts_dir_for(&init.root_dir, &info_hash.to_hex()),
-        ),
+        FilesystemStorage::new(&info, &init.root_dir)
+            .with_allow_existing_files(init.allow_existing_files)
+            .with_parts_dir(super::storage::parts_dir_for(
+                &init.root_dir,
+                &info_hash.to_hex(),
+            )),
     );
     let mut piece_tracker = PieceTracker::new(lengths).with_order_salt(rand::rng().random::<u64>());
     let mut requested_files = init.only_files.clone();
@@ -1753,6 +1757,9 @@ async fn torrent_loop(
         let info = Arc::clone(&info);
         let stamps = init.verified_files;
         tokio::spawn(async move {
+            if !storage.allows_existing_files() {
+                return;
+            }
             if stamped_files_unchanged(&storage, &info, stamps).await {
                 mark_all_pieces_found(&lengths, scan_tx).await;
             } else if storage.has_existing_payload_files().await {
@@ -2500,6 +2507,17 @@ async fn torrent_loop(
                             .await
                         {
                             tracing::warn!("preallocate failed for {info_hash}: {e}");
+                            if let StorageError::Io(ref io_err) = e {
+                                if matches!(
+                                    io_err.kind(),
+                                    std::io::ErrorKind::AlreadyExists
+                                        | std::io::ErrorKind::InvalidInput
+                                ) {
+                                    let msg = format!("Could not prepare download files: {io_err}");
+                                    stats.lock().error = Some(msg.clone());
+                                    write_tasks.halt(msg);
+                                }
+                            }
                         }
                         scanning = false;
                         stats.lock().left_bytes = piece_tracker.bytes_left();

@@ -36,8 +36,19 @@ pub fn is_allowed_destination(ip: IpAddr) -> bool {
                 && !ip.is_unique_local()
                 && !ip.is_multicast()
                 && (segments[0] & 0xffc0) != 0xfec0
+                && !is_disallowed_ipv6_special_prefix(segments)
         }
     }
+}
+
+pub(crate) fn is_disallowed_ipv6_special_prefix(segments: [u16; 8]) -> bool {
+    (segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && ((segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0)
+            || segments[2] == 0x0001))
+        || segments[0] == 0x2002
+        || (segments[0] == 0x2001
+            && (segments[1] == 0x0000 || (segments[1] == 0x0002 && segments[2] == 0x0000)))
 }
 
 const INTERNAL_DOMAIN_SUFFIXES: [&str; 6] = [

@@ -570,6 +570,7 @@ impl ShareManager {
                                     id: id_for_events.clone(),
                                     event: ShareEvent::Terminated,
                                 });
+                                finished = true;
                             }
                         }
                     }
@@ -847,10 +848,18 @@ async fn run_receive(
         anyhow::bail!("cancelled");
     }
 
-    let planned: Vec<(Hash, PathBuf)> = match format {
+    let mut expected_by_rel: HashMap<PathBuf, Vec<u64>> = HashMap::new();
+    for meta in files {
+        expected_by_rel
+            .entry(sanitize_rel_path(&meta.name))
+            .or_default()
+            .push(meta.size);
+    }
+    let planned: Vec<(Hash, PathBuf, PathBuf)> = match format {
         BlobFormat::Raw => {
             let name = files.first().map(|f| f.name.as_str()).unwrap_or("");
-            vec![(hash, dest_dir.join(sanitize_rel_path(name)))]
+            let rel = sanitize_rel_path(name);
+            vec![(hash, dest_dir.join(&rel), rel)]
         }
         _ => {
             let collection = tokio::select! {
@@ -867,14 +876,38 @@ async fn run_receive(
                     }
                 }
             };
-            collection
+            if !files.is_empty() && collection.len() != files.len() {
+                shutdown_store(store).await;
+                anyhow::bail!("received collection entry count does not match announced files");
+            }
+            let mut remaining_counts: HashMap<PathBuf, usize> = expected_by_rel
                 .iter()
-                .map(|(name, child)| (*child, dest_dir.join(sanitize_rel_path(name))))
-                .collect()
+                .map(|(rel, sizes)| (rel.clone(), sizes.len()))
+                .collect();
+            let mut out = Vec::with_capacity(collection.len());
+            for (name, child) in collection.iter() {
+                let rel = sanitize_rel_path(name);
+                if !files.is_empty() {
+                    let Some(rem) = remaining_counts.get_mut(&rel) else {
+                        shutdown_store(store).await;
+                        anyhow::bail!("received unexpected file in collection: {name}");
+                    };
+                    if *rem == 0 {
+                        shutdown_store(store).await;
+                        anyhow::bail!("received duplicate unexpected file in collection: {name}");
+                    }
+                    *rem -= 1;
+                }
+                out.push((*child, dest_dir.join(&rel), rel));
+            }
+            out
         }
     };
 
-    let planned_targets: Vec<PathBuf> = planned.iter().map(|(_, target)| target.clone()).collect();
+    let planned_targets: Vec<PathBuf> = planned
+        .iter()
+        .map(|(_, target, _)| target.clone())
+        .collect();
     let (staging, staged_paths) =
         match StagingPool::create_for_targets(dest_dir, id, &planned_targets, Some(data_dir)).await
         {
@@ -893,9 +926,11 @@ async fn run_receive(
 
     let mut planned_exports: Vec<(Hash, PathBuf)> = Vec::with_capacity(planned.len());
     let mut staged_entries: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(planned.len());
-    for ((child, target), staged_path) in planned.into_iter().zip(staged_paths) {
+    let mut staged_rels: Vec<PathBuf> = Vec::with_capacity(planned.len());
+    for ((child, target, rel), staged_path) in planned.into_iter().zip(staged_paths) {
         planned_exports.push((child, staged_path.clone()));
         staged_entries.push((staged_path, target));
+        staged_rels.push(rel);
     }
 
     let concurrency = std::thread::available_parallelism()
@@ -911,6 +946,33 @@ async fn run_receive(
     if cancel.is_cancelled() {
         staging.cleanup().await;
         anyhow::bail!("cancelled");
+    }
+
+    if !files.is_empty() {
+        for ((staged_path, _), rel) in staged_entries.iter().zip(staged_rels.iter()) {
+            let actual = match tokio::fs::metadata(staged_path).await {
+                Ok(m) => m.len(),
+                Err(err) => {
+                    staging.cleanup().await;
+                    return Err(err.into());
+                }
+            };
+            let matched = expected_by_rel
+                .get_mut(rel)
+                .and_then(|sizes| {
+                    sizes
+                        .iter()
+                        .position(|s| *s == actual)
+                        .map(|idx| sizes.swap_remove(idx))
+                })
+                .is_some();
+            if !matched {
+                staging.cleanup().await;
+                anyhow::bail!(
+                    "received file size ({actual}) does not match announced file metadata"
+                );
+            }
+        }
     }
 
     let publish_result = publish_staged_files(
@@ -3119,10 +3181,17 @@ const ANNOUNCED_SLACK: u64 = 4 * 1024 * 1024;
 const COLLECTION_ENTRY_OVERHEAD: u64 = 40;
 
 fn announced_limit(files: &[FileMeta]) -> u64 {
-    let total = files.iter().fold(0u64, |sum, f| sum.saturating_add(f.size));
-    let entries = files.iter().fold(0u64, |sum, f| {
-        sum.saturating_add((f.name.len() as u64).saturating_add(COLLECTION_ENTRY_OVERHEAD))
-    });
+    let total = files
+        .iter()
+        .try_fold(0u64, |sum, f| sum.checked_add(f.size))
+        .unwrap_or(u64::MAX);
+    let entries = files
+        .iter()
+        .try_fold(0u64, |sum, f| {
+            let overhead = (f.name.len() as u64).checked_add(COLLECTION_ENTRY_OVERHEAD)?;
+            sum.checked_add(overhead)
+        })
+        .unwrap_or(u64::MAX);
     total
         .saturating_add(total / 8)
         .saturating_add(entries)

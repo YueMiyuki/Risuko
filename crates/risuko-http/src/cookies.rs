@@ -1,20 +1,24 @@
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::HeaderValue;
-use publicsuffix::Psl;
-use url::Url;
+use url::{Host, Url};
 
-pub struct Jar {
-    inner: Mutex<cookie_store::CookieStore>,
+struct StoredCookie {
+    name: String,
+    value: String,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+    expires_at: Option<SystemTime>,
 }
 
-impl Default for Jar {
-    fn default() -> Self {
-        Self {
-            inner: Mutex::new(cookie_store::CookieStore::default()),
-        }
-    }
+#[derive(Default)]
+pub struct Jar {
+    inner: Mutex<Vec<StoredCookie>>,
 }
 
 impl Jar {
@@ -23,14 +27,10 @@ impl Jar {
     }
 
     pub fn load_netscape<R: Read>(&self, reader: R) -> std::io::Result<usize> {
-        let mut count = 0usize;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let mut parsed = Vec::new();
+        let now_secs = now_unix_secs();
         let mut buf = BufReader::new(reader);
         let mut line = String::new();
-        let mut url_str = String::with_capacity(128);
         while buf.read_line(&mut line)? > 0 {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
@@ -69,47 +69,36 @@ impl Jar {
                             let secure = secure_raw.eq_ignore_ascii_case("TRUE");
                             let expires_raw = expires_col.trim();
                             let mut expired = false;
-                            let expires_epoch: Option<i64> =
-                                if expires_raw.is_empty() || expires_raw == "0" {
-                                    None
-                                } else {
-                                    match expires_raw.parse::<i64>() {
-                                        Ok(v) if v <= now => {
-                                            expired = true;
-                                            None
-                                        }
-                                        Ok(v) => Some(v),
-                                        Err(_) => None,
+                            let expires_at = if expires_raw.is_empty() || expires_raw == "0" {
+                                None
+                            } else {
+                                match expires_raw.parse::<i64>() {
+                                    Ok(v) if v <= now_secs => {
+                                        expired = true;
+                                        None
                                     }
-                                };
+                                    Ok(v) => Some(UNIX_EPOCH + Duration::from_secs(v as u64)),
+                                    Err(_) => None,
+                                }
+                            };
                             if !expired {
-                                let bare_domain = domain_field.trim_start_matches('.');
-                                url_str.clear();
-                                url_str.push_str(if secure { "https://" } else { "http://" });
-                                url_str.push_str(bare_domain);
-                                url_str.push_str(path);
-                                if let Ok(url) = Url::parse(&url_str) {
-                                    let mut builder =
-                                        cookie::Cookie::build((name, value)).path(path);
-                                    if include_subdomains {
-                                        builder = builder.domain(bare_domain);
-                                    }
-                                    if secure {
-                                        builder = builder.secure(true);
-                                    }
-                                    if let Some(epoch) = expires_epoch {
-                                        builder = builder.expires(
-                                            cookie::time::OffsetDateTime::from_unix_timestamp(
-                                                epoch,
-                                            )
-                                            .ok(),
-                                        );
-                                    }
-                                    let built = builder.build();
-                                    if let Ok(mut store) = self.inner.lock() {
-                                        let _ = store.insert_raw(&built, &url);
-                                    }
-                                    count += 1;
+                                let bare_domain =
+                                    domain_field.trim().trim_matches('.').to_ascii_lowercase();
+                                if !bare_domain.is_empty() {
+                                    let cookie_path = if path.starts_with('/') {
+                                        path.to_string()
+                                    } else {
+                                        "/".to_string()
+                                    };
+                                    parsed.push(StoredCookie {
+                                        name: name.to_string(),
+                                        value: value.to_string(),
+                                        domain: bare_domain,
+                                        host_only: !include_subdomains,
+                                        path: cookie_path,
+                                        secure,
+                                        expires_at,
+                                    });
                                 }
                             }
                         }
@@ -125,38 +114,65 @@ impl Jar {
             }
             line.clear();
         }
+        let count = parsed.len();
+        if let Ok(mut store) = self.inner.lock() {
+            for cookie in parsed {
+                upsert_cookie(&mut store, cookie);
+            }
+        }
         Ok(count)
     }
 
     pub fn set_cookies(&self, cookies: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        let Some(req_host) = url.host_str().map(normalize_host) else {
+            return;
+        };
+        let now = SystemTime::now();
         let Ok(mut store) = self.inner.lock() else {
             return;
         };
+        store.retain(|c| c.expires_at.is_none_or(|exp| exp > now));
         for hv in cookies {
-            let Ok(s) = hv.to_str() else { continue };
-            let Ok(parsed) = cookie::Cookie::parse(s) else {
+            let Ok(raw) = hv.to_str() else { continue };
+            let Some((entry, remove)) = parse_set_cookie(raw, url, &req_host, now) else {
                 continue;
             };
-            if parsed
-                .domain()
-                .is_some_and(|domain| spans_unrelated_sites(domain, url))
-            {
-                continue;
+            if remove {
+                store.retain(|c| {
+                    !(c.name == entry.name && c.domain == entry.domain && c.path == entry.path)
+                });
+            } else {
+                upsert_cookie(&mut store, entry);
             }
-            let _ = store.insert_raw(&parsed, url);
         }
     }
 
     pub fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        let req_host = normalize_host(url.host_str()?);
+        let req_path = url.path();
+        let is_secure = matches!(url.scheme(), "https" | "wss");
+        let now = SystemTime::now();
         let store = self.inner.lock().ok()?;
         let mut s = String::new();
-        for c in store.matches(url) {
+        for c in store.iter() {
+            if c.expires_at.is_some_and(|exp| exp <= now) {
+                continue;
+            }
+            if c.secure && !is_secure {
+                continue;
+            }
+            if !domain_matches(&req_host, &c.domain, c.host_only) {
+                continue;
+            }
+            if !path_matches(req_path, &c.path) {
+                continue;
+            }
             if !s.is_empty() {
                 s.push_str("; ");
             }
-            s.push_str(c.name());
+            s.push_str(&c.name);
             s.push('=');
-            s.push_str(c.value());
+            s.push_str(&c.value);
         }
         if s.is_empty() {
             return None;
@@ -165,8 +181,330 @@ impl Jar {
     }
 }
 
-static PUBLIC_SUFFIXES: LazyLock<Option<publicsuffix::List>> =
-    LazyLock::new(|| include_str!("../data/public_suffix_list.dat").parse().ok());
+fn upsert_cookie(store: &mut Vec<StoredCookie>, cookie: StoredCookie) {
+    if let Some(existing) = store
+        .iter_mut()
+        .find(|c| c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
+    {
+        *existing = cookie;
+    } else {
+        store.push(cookie);
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn default_path(url_path: &str) -> String {
+    if url_path.is_empty() || !url_path.starts_with('/') {
+        return "/".to_string();
+    }
+    match url_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => url_path[..idx].to_string(),
+    }
+}
+
+fn domain_matches(req_host: &str, cookie_domain: &str, host_only: bool) -> bool {
+    if req_host == cookie_domain {
+        return true;
+    }
+    if host_only || req_host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    req_host.len() > cookie_domain.len()
+        && req_host.ends_with(cookie_domain)
+        && req_host.as_bytes()[req_host.len() - cookie_domain.len() - 1] == b'.'
+}
+
+fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    let req = if req_path.is_empty() { "/" } else { req_path };
+    if req == cookie_path {
+        return true;
+    }
+    if req.starts_with(cookie_path) {
+        if cookie_path.ends_with('/') {
+            return true;
+        }
+        return req.as_bytes().get(cookie_path.len()) == Some(&b'/');
+    }
+    false
+}
+
+fn parse_set_cookie(
+    raw: &str,
+    url: &Url,
+    req_host: &str,
+    now: SystemTime,
+) -> Option<(StoredCookie, bool)> {
+    let mut parts = raw.split(';');
+    let pair = parts.next()?.trim();
+    let (name, value) = pair.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let value = value.trim();
+
+    let mut domain_attr: Option<String> = None;
+    let mut path_attr: Option<String> = None;
+    let mut secure = false;
+    let mut max_age: Option<i64> = None;
+    let mut expires_at: Option<SystemTime> = None;
+
+    for attr in parts {
+        let attr = attr.trim();
+        if attr.is_empty() {
+            continue;
+        }
+        let (k, v) = match attr.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (attr, None),
+        };
+        if k.eq_ignore_ascii_case("domain") {
+            if let Some(val) = v {
+                let cleaned = val.trim_start_matches('.').trim().to_ascii_lowercase();
+                if !cleaned.is_empty() {
+                    domain_attr = Some(cleaned);
+                }
+            }
+        } else if k.eq_ignore_ascii_case("path") {
+            if let Some(val) = v {
+                if val.starts_with('/') {
+                    path_attr = Some(val.to_string());
+                }
+            }
+        } else if k.eq_ignore_ascii_case("secure") {
+            secure = true;
+        } else if k.eq_ignore_ascii_case("max-age") {
+            if let Some(val) = v {
+                if let Ok(secs) = val.parse::<i64>() {
+                    max_age = Some(secs);
+                }
+            }
+        } else if k.eq_ignore_ascii_case("expires") {
+            if let Some(val) = v {
+                if let Some(ts) = parse_cookie_date(val) {
+                    expires_at = Some(ts);
+                }
+            }
+        }
+    }
+
+    let (domain, host_only) = match domain_attr {
+        Some(dom) => {
+            if spans_unrelated_sites(&dom, url) || !domain_matches(req_host, &dom, false) {
+                return None;
+            }
+            (dom, false)
+        }
+        None => (req_host.to_string(), true),
+    };
+
+    let path = path_attr.unwrap_or_else(|| default_path(url.path()));
+    let (final_expires, remove) = match max_age {
+        Some(secs) if secs <= 0 => (None, true),
+        Some(secs) => (Some(now + Duration::from_secs(secs as u64)), false),
+        None => match expires_at {
+            Some(ts) if ts <= now => (Some(ts), true),
+            other => (other, false),
+        },
+    };
+
+    Some((
+        StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            domain,
+            host_only,
+            path,
+            secure,
+            expires_at: final_expires,
+        },
+        remove,
+    ))
+}
+
+fn parse_cookie_date(input: &str) -> Option<SystemTime> {
+    let mut time: Option<(u32, u32, u32)> = None;
+    let mut day: Option<u32> = None;
+    let mut month: Option<u32> = None;
+    let mut year: Option<i64> = None;
+
+    for token in input.split(|c: char| !c.is_ascii_alphanumeric() && c != ':') {
+        if token.is_empty() {
+            continue;
+        }
+        if time.is_none() && token.contains(':') {
+            let mut hms = token.split(':');
+            if let (Some(h), Some(m), Some(s), None) =
+                (hms.next(), hms.next(), hms.next(), hms.next())
+            {
+                if let (Ok(h), Ok(m), Ok(s)) =
+                    (h.parse::<u32>(), m.parse::<u32>(), s.parse::<u32>())
+                {
+                    if h <= 23 && m <= 59 && s <= 59 {
+                        time = Some((h, m, s));
+                        continue;
+                    }
+                }
+            }
+        }
+        if month.is_none() && token.len() >= 3 {
+            if let Some(m) = parse_month(&token[..3]) {
+                month = Some(m);
+                continue;
+            }
+        }
+        if token.bytes().all(|b| b.is_ascii_digit()) {
+            if day.is_none() && token.len() <= 2 {
+                if let Ok(d) = token.parse::<u32>() {
+                    if (1..=31).contains(&d) {
+                        day = Some(d);
+                        continue;
+                    }
+                }
+            }
+            if year.is_none() && (token.len() == 2 || token.len() == 4) {
+                if let Ok(mut y) = token.parse::<i64>() {
+                    if token.len() == 2 {
+                        y += if y >= 70 { 1900 } else { 2000 };
+                    }
+                    if y >= 1601 {
+                        year = Some(y);
+                    }
+                }
+            }
+        }
+    }
+
+    let (hour, minute, second) = time?;
+    let day = day?;
+    let month = month?;
+    let year = year?;
+    let days = days_from_civil(year, month, day)?;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    if secs < 0 {
+        Some(UNIX_EPOCH)
+    } else {
+        Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+    }
+}
+
+fn parse_month(s: &str) -> Option<u32> {
+    match s.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+struct PslRules {
+    exact: HashSet<Box<str>>,
+    wildcard: HashSet<Box<str>>,
+    exception: HashSet<Box<str>>,
+}
+
+impl PslRules {
+    fn parse(raw: &str) -> Self {
+        let mut exact = HashSet::new();
+        let mut wildcard = HashSet::new();
+        let mut exception = HashSet::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix('!') {
+                if let Some(norm) = normalize_psl_rule(rest) {
+                    exception.insert(norm.into_boxed_str());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("*.") {
+                if let Some(norm) = normalize_psl_rule(rest) {
+                    wildcard.insert(norm.into_boxed_str());
+                }
+            } else if let Some(norm) = normalize_psl_rule(trimmed) {
+                exact.insert(norm.into_boxed_str());
+            }
+        }
+        Self {
+            exact,
+            wildcard,
+            exception,
+        }
+    }
+
+    fn is_public_suffix(&self, domain: &str) -> bool {
+        if self.exception.contains(domain) {
+            return false;
+        }
+        if self.exact.contains(domain) {
+            return true;
+        }
+        if let Some((_, parent)) = domain.split_once('.') {
+            if !parent.is_empty() && self.wildcard.contains(parent) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn normalize_psl_rule(rule: &str) -> Option<String> {
+    let trimmed = rule.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.is_ascii() {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    match Host::parse(trimmed).ok()? {
+        Host::Domain(d) => Some(d),
+        _ => None,
+    }
+}
+
+static PUBLIC_SUFFIXES: LazyLock<Option<PslRules>> = LazyLock::new(|| {
+    let compressed = include_bytes!(concat!(env!("OUT_DIR"), "/psl.bin"));
+    let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
+    let mut raw = String::new();
+    decoder.read_to_string(&mut raw).ok()?;
+    Some(PslRules::parse(&raw))
+});
 
 fn spans_unrelated_sites(domain: &str, url: &Url) -> bool {
     let domain = domain.trim_matches('.').to_ascii_lowercase();
@@ -179,10 +517,9 @@ fn spans_unrelated_sites(domain: &str, url: &Url) -> bool {
     if !domain.contains('.') {
         return true;
     }
-    PUBLIC_SUFFIXES.as_ref().is_some_and(|list| {
-        list.suffix(domain.as_bytes())
-            .is_some_and(|suffix| suffix.is_known() && suffix.as_bytes() == domain.as_bytes())
-    })
+    PUBLIC_SUFFIXES
+        .as_ref()
+        .is_some_and(|rules| rules.is_public_suffix(&domain))
 }
 
 pub(crate) type SharedJar = Arc<Jar>;
@@ -271,6 +608,29 @@ mod tests {
         let http = Url::parse("http://example.com/").unwrap();
         assert!(jar.cookies(&http).is_none());
         assert!(jar.cookies(&https).is_some());
+    }
+
+    #[test]
+    fn host_only_path_and_max_age_follow_rfc6265() {
+        let jar = Jar::new();
+        let url = Url::parse("https://a.example.com/app/page").unwrap();
+        let h1 = HeaderValue::from_static("hostonly=1");
+        jar.set_cookies(&mut std::iter::once(&h1), &url);
+        assert_eq!(
+            jar.cookies(&Url::parse("https://a.example.com/app/other").unwrap())
+                .unwrap(),
+            "hostonly=1"
+        );
+        assert!(jar
+            .cookies(&Url::parse("https://sub.a.example.com/app/other").unwrap())
+            .is_none());
+        assert!(jar
+            .cookies(&Url::parse("https://a.example.com/app2/other").unwrap())
+            .is_none());
+
+        let del = HeaderValue::from_static("hostonly=; Path=/app; Max-Age=0");
+        jar.set_cookies(&mut std::iter::once(&del), &url);
+        assert!(jar.cookies(&url).is_none());
     }
 
     #[test]

@@ -340,7 +340,8 @@ impl Session {
                 return false;
             }
         }
-        let dial = (is_high_id(hello.client_id) && hello.port != 0)
+        let ip_allowed = cfg!(test) || crate::kad::routing::is_public_ipv4(self.ip);
+        let dial = (is_high_id(hello.client_id) && hello.port != 0 && ip_allowed)
             .then(|| SocketAddrV4::new(self.ip, hello.port));
         self.peer = Some(Peer {
             user: hello.user_hash,

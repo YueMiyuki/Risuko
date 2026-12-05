@@ -52,6 +52,10 @@ impl UploadQueue {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty() && self.waiting.is_empty()
+    }
+
     #[cfg(test)]
     pub fn slots(&self) -> usize {
         self.slots.len()

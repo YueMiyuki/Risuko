@@ -1,6 +1,6 @@
 use std::io;
 
-use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder};
+use async_compression::tokio::bufread::{GzipDecoder, ZlibDecoder};
 use futures_util::TryStreamExt;
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
@@ -22,7 +22,6 @@ pub(crate) fn maybe_decompress(body: RespBody, encoding: Option<&str>) -> RespBo
             decoder.multiple_members(true);
             wrap(decoder)
         }
-        Some("br") => wrap(BrotliDecoder::new(reader(body))),
         Some("deflate" | "x-deflate") => wrap(ZlibDecoder::new(reader(body))),
         _ => body,
     }

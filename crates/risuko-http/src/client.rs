@@ -39,7 +39,6 @@ struct ClientInner {
     redirect: Policy,
     timeout: Option<Duration>,
     auto_gzip: bool,
-    auto_brotli: bool,
     auto_deflate: bool,
     cookie_jar: Option<SharedJar>,
     accepts: HeaderValue,
@@ -135,7 +134,7 @@ impl Client {
                 .send_once(&method, &url, &headers, body.clone())
                 .await?;
             let status = resp.status();
-            if !is_redirect_status(status) {
+            if !is_redirect_status(status) || !self.inner.redirect.follow {
                 return Ok(resp);
             }
             redirects += 1;
@@ -284,7 +283,6 @@ impl Client {
             .map(|s| s.trim().to_ascii_lowercase());
         let should_decode = match encoding.as_deref() {
             Some("gzip" | "x-gzip") => self.inner.auto_gzip,
-            Some("br") => self.inner.auto_brotli,
             Some("deflate" | "x-deflate") => self.inner.auto_deflate,
             _ => false,
         };
@@ -340,7 +338,6 @@ pub struct ClientBuilder {
     tcp_nodelay: bool,
     tcp_keepalive: Option<Duration>,
     auto_gzip: bool,
-    auto_brotli: bool,
     auto_deflate: bool,
     danger_accept_invalid_certs: bool,
     proxy: Option<Proxy>,
@@ -365,7 +362,6 @@ impl ClientBuilder {
             tcp_nodelay: true,
             tcp_keepalive: None,
             auto_gzip: false,
-            auto_brotli: false,
             auto_deflate: false,
             danger_accept_invalid_certs: false,
             proxy: None,
@@ -432,8 +428,7 @@ impl ClientBuilder {
         self.auto_gzip = b;
         self
     }
-    pub fn brotli(mut self, b: bool) -> Self {
-        self.auto_brotli = b;
+    pub fn brotli(self, _b: bool) -> Self {
         self
     }
     pub fn deflate(mut self, b: bool) -> Self {
@@ -525,9 +520,6 @@ impl ClientBuilder {
         if self.auto_gzip {
             accepts.push("gzip");
         }
-        if self.auto_brotli {
-            accepts.push("br");
-        }
         if self.auto_deflate {
             accepts.push("deflate");
         }
@@ -543,7 +535,6 @@ impl ClientBuilder {
             redirect: self.redirect,
             timeout: self.timeout,
             auto_gzip: self.auto_gzip,
-            auto_brotli: self.auto_brotli,
             auto_deflate: self.auto_deflate,
             cookie_jar: self.cookie_jar,
             accepts,
@@ -580,6 +571,7 @@ pub fn tls_roots() -> Arc<RootCertStore> {
     ROOTS
         .get_or_init(|| {
             let mut roots = RootCertStore::empty();
+            #[cfg(feature = "bundled-roots")]
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             let loaded = rustls_native_certs::load_native_certs();
             let added = add_system_certs(&mut roots, loaded.certs);
@@ -694,9 +686,16 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "bundled-roots")]
     #[test]
     fn tls_roots_hold_at_least_the_bundled_authorities() {
         assert!(tls_roots().len() >= webpki_roots::TLS_SERVER_ROOTS.len());
+    }
+
+    #[cfg(not(feature = "bundled-roots"))]
+    #[test]
+    fn tls_roots_load_system_authorities() {
+        assert!(!tls_roots().is_empty());
     }
 
     #[test]

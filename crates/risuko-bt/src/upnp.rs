@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use parking_lot::Mutex;
-use serde::Deserialize;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -194,7 +193,10 @@ async fn discover_and_map(
         .ok()
         .flatten();
     let endpoints = ssdp_discover(DISCOVER_TIMEOUT, default_gateway).await?;
-    let ifaces = NetworkInterface::show().unwrap_or_default();
+    if endpoints.is_empty() {
+        return Ok(0);
+    }
+    let mut ifaces: Option<Vec<NetworkInterface>> = None;
     for ep in endpoints {
         let root = match fetch_root_desc(&ep.location).await {
             Ok(r) => r,
@@ -207,9 +209,10 @@ async fn discover_and_map(
             continue;
         };
         let gateway = *ep.received_from.ip();
-        let Some(local_ip) =
-            route_local_ipv4(gateway).or_else(|| pick_local_ipv4(&ifaces, gateway))
-        else {
+        let Some(local_ip) = route_local_ipv4(gateway).or_else(|| {
+            let list = ifaces.get_or_insert_with(|| NetworkInterface::show().unwrap_or_default());
+            pick_local_ipv4(list, gateway)
+        }) else {
             continue;
         };
         let external_ip = get_external_ip(&control_url, &service_type).await.ok();
@@ -414,37 +417,120 @@ fn parse_ssdp_response(buf: &[u8], from: SocketAddrV4) -> std::io::Result<Discov
     })
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default)]
 struct RootDesc {
-    device: DeviceXml,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct DeviceXml {
-    #[serde(rename = "serviceList", default)]
-    service_list: ServiceList,
-    #[serde(rename = "deviceList", default)]
-    device_list: DeviceList,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct DeviceList {
-    #[serde(rename = "device", default)]
-    devices: Vec<DeviceXml>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct ServiceList {
-    #[serde(rename = "service", default)]
     services: Vec<ServiceXml>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Default)]
 struct ServiceXml {
-    #[serde(rename = "serviceType", default)]
     service_type: String,
-    #[serde(rename = "controlURL", default)]
     control_url: String,
+}
+
+fn xml_unescape(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn xml_local_name(tag: &str) -> &str {
+    tag.rsplit_once(':').map_or(tag, |(_, name)| name)
+}
+
+fn find_xml_element_text(xml: &str, target: &str) -> Option<String> {
+    let mut rest = xml;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find('>') else {
+            break;
+        };
+        let header = rest[..close].trim();
+        rest = &rest[close + 1..];
+        if header.starts_with('/') || header.starts_with('!') || header.starts_with('?') {
+            continue;
+        }
+        let self_closing = header.ends_with('/');
+        let name = header
+            .trim_end_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if xml_local_name(name) != target {
+            continue;
+        }
+        if self_closing {
+            return Some(String::new());
+        }
+        let mut scan = rest;
+        while let Some(end_open) = scan.find("</") {
+            let after = &scan[end_open + 2..];
+            let Some(end_close) = after.find('>') else {
+                break;
+            };
+            let end_name = after[..end_close].trim();
+            if xml_local_name(end_name) == target {
+                let len = scan.as_ptr() as usize - rest.as_ptr() as usize + end_open;
+                return Some(xml_unescape(rest[..len].trim()));
+            }
+            scan = &after[end_close + 1..];
+        }
+    }
+    None
+}
+
+fn parse_root_desc(xml: &str) -> std::io::Result<RootDesc> {
+    if !xml.contains('<') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid UPnP root description XML",
+        ));
+    }
+    let mut services = Vec::new();
+    let mut rest = xml;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find('>') else {
+            break;
+        };
+        let header = rest[..close].trim();
+        rest = &rest[close + 1..];
+        if header.starts_with('/') || header.starts_with('!') || header.starts_with('?') {
+            continue;
+        }
+        if header.ends_with('/') {
+            continue;
+        }
+        let name = header.split_whitespace().next().unwrap_or("");
+        if xml_local_name(name) != "service" {
+            continue;
+        }
+        let mut scan = rest;
+        while let Some(end_open) = scan.find("</") {
+            let after = &scan[end_open + 2..];
+            let Some(end_close) = after.find('>') else {
+                break;
+            };
+            let end_name = after[..end_close].trim();
+            if xml_local_name(end_name) == "service" {
+                let len = scan.as_ptr() as usize - rest.as_ptr() as usize + end_open;
+                let inner = &rest[..len];
+                services.push(ServiceXml {
+                    service_type: find_xml_element_text(inner, "serviceType").unwrap_or_default(),
+                    control_url: find_xml_element_text(inner, "controlURL").unwrap_or_default(),
+                });
+                rest = &after[end_close + 1..];
+                break;
+            }
+            scan = &after[end_close + 1..];
+        }
+    }
+    Ok(RootDesc { services })
 }
 
 fn upnp_http_client() -> std::io::Result<&'static risuko_http::Client> {
@@ -470,22 +556,12 @@ async fn fetch_root_desc(location: &Url) -> std::io::Result<RootDesc> {
         .text_limited(1024 * 1024)
         .await
         .map_err(io_other)?;
-    quick_xml::de::from_str::<RootDesc>(&body).map_err(io_other)
+    parse_root_desc(&body)
 }
 
 fn find_wan_service(root: &RootDesc, base: &Url) -> Option<(Url, String)> {
-    fn walk<'a>(d: &'a DeviceXml, out: &mut Vec<&'a ServiceXml>) {
-        for s in &d.service_list.services {
-            out.push(s);
-        }
-        for c in &d.device_list.devices {
-            walk(c, out);
-        }
-    }
-    let mut all = Vec::new();
-    walk(&root.device, &mut all);
     for target in [ST_WAN_IP, ST_WAN_PPP] {
-        for s in &all {
+        for s in &root.services {
             if s.service_type == target {
                 if let Ok(url) = base.join(&s.control_url) {
                     if url.scheme() == "http" && url.host() == base.host() {
@@ -830,14 +906,14 @@ mod tests {
     </deviceList>
   </device>
 </root>"#;
-        let root: RootDesc = quick_xml::de::from_str(xml).unwrap();
+        let root = parse_root_desc(xml).unwrap();
         let base = Url::parse("http://192.168.1.1:5000/rootDesc.xml").unwrap();
         let ctrl = find_wan_service(&root, &base).unwrap();
         assert_eq!(ctrl.0.as_str(), "http://192.168.1.1:5000/ctl/IPConn");
         assert_eq!(ctrl.1, ST_WAN_IP);
 
         let elsewhere = xml.replace("/ctl/IPConn", "http://10.0.0.5:8080/ctl");
-        let root: RootDesc = quick_xml::de::from_str(&elsewhere).unwrap();
+        let root = parse_root_desc(&elsewhere).unwrap();
         assert!(find_wan_service(&root, &base).is_none());
     }
 

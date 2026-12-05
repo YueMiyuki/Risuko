@@ -446,6 +446,10 @@ impl ShareRegistry {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.files.read().is_empty()
+    }
+
     pub fn has_offerable(&self) -> bool {
         self.files
             .read()

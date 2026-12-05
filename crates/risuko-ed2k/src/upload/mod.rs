@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{interval, timeout, Duration, Instant};
+use tokio::time::{sleep, timeout, Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use risuko_util::limiter::RateLimiter;
@@ -323,13 +323,26 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
 }
 
 async fn housekeeping(shared: Arc<Shared>) {
-    let mut tick = interval(HOUSEKEEPING_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut changes = shared.registry.subscribe();
     let mut ticks = 0u32;
     loop {
+        let idle = shared.registry.is_empty()
+            && shared.connections.lock().is_empty()
+            && shared.queue.lock().is_empty();
+        if idle {
+            tokio::select! {
+                _ = shared.shutdown.cancelled() => return,
+                res = changes.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
         tokio::select! {
             _ = shared.shutdown.cancelled() => return,
-            _ = tick.tick() => {}
+            _ = sleep(HOUSEKEEPING_INTERVAL) => {}
         }
         shared.registry.sample_stats();
         ticks += 1;

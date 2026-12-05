@@ -222,6 +222,7 @@ pub struct SessionOptions {
     pub download_limiter: Option<Arc<super::limiter::RateLimiter>>,
     pub upload_limiter: Option<Arc<super::limiter::RateLimiter>>,
     pub disable_local_service_discovery: bool,
+    pub lazy_discovery: bool,
     pub encryption: super::peer::EncryptionPolicy,
     pub p2p_proxy: Option<risuko_http::ProxyConnector>,
 }
@@ -239,6 +240,7 @@ pub struct AddTorrentOptions {
     pub download_limit: u64,
     pub upload_limit: u64,
     pub verified_files: Vec<super::create::FileStamp>,
+    pub allow_existing_files: bool,
 }
 
 impl Default for AddTorrentOptions {
@@ -255,6 +257,7 @@ impl Default for AddTorrentOptions {
             download_limit: 0,
             upload_limit: 0,
             verified_files: Vec::new(),
+            allow_existing_files: true,
         }
     }
 }
@@ -305,6 +308,8 @@ pub struct Session {
     lsd: Mutex<Option<Arc<super::lsd::LocalServiceDiscovery>>>,
     lsd_router_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     dht: Mutex<Option<Arc<super::dht::Dht>>>,
+    discovery_init: TokioMutex<()>,
+    discovery_started: std::sync::atomic::AtomicBool,
     blocklist: Arc<ParkingRwLock<BlockList>>,
     blocklist_apply: TokioMutex<()>,
     conn_budget: Arc<super::conn_budget::ConnBudget>,
@@ -423,7 +428,8 @@ impl Session {
             (v4, v6) => v4.or(v6),
         };
 
-        let dht = if opts.disable_dht {
+        let lazy_discovery = opts.lazy_discovery;
+        let dht = if opts.disable_dht || lazy_discovery {
             None
         } else {
             let dht =
@@ -434,11 +440,12 @@ impl Session {
             dht
         };
 
-        let port_forwarding = if opts
-            .listen
-            .as_ref()
-            .map(|l| l.enable_upnp_port_forwarding)
-            .unwrap_or(false)
+        let port_forwarding = if !lazy_discovery
+            && opts
+                .listen
+                .as_ref()
+                .map(|l| l.enable_upnp_port_forwarding)
+                .unwrap_or(false)
         {
             let mappings = upnp_mapping_specs(
                 local_port,
@@ -489,6 +496,8 @@ impl Session {
             lsd: Mutex::new(None),
             lsd_router_handle: Mutex::new(None),
             dht: Mutex::new(dht),
+            discovery_init: TokioMutex::new(()),
+            discovery_started: std::sync::atomic::AtomicBool::new(!lazy_discovery),
             blocklist,
             blocklist_apply: TokioMutex::new(()),
             conn_budget,
@@ -501,41 +510,8 @@ impl Session {
             });
         }
 
-        if !session.opts.disable_local_service_discovery {
-            match super::lsd::LocalServiceDiscovery::spawn(local_port, Vec::new()) {
-                Ok((svc, mut rx)) => {
-                    let weak = Arc::downgrade(&session);
-                    let router = tokio::spawn(async move {
-                        while let Some((ih, addr)) = rx.recv().await {
-                            let Some(s) = weak.upgrade() else {
-                                return;
-                            };
-                            let Some(handle) = s.get(TorrentIdOrHash::Hash(ih)) else {
-                                continue;
-                            };
-                            let is_private = handle
-                                .metadata
-                                .load()
-                                .as_ref()
-                                .is_some_and(|meta| meta.info.private);
-                            if !is_private {
-                                let _ = handle
-                                    .cmd_tx()
-                                    .send(super::torrent::TorrentCommand::AddPeer(
-                                        super::torrent::PeerCandidate {
-                                            addr,
-                                            source: super::torrent::PeerSource::Lsd,
-                                        },
-                                    ))
-                                    .await;
-                            }
-                        }
-                    });
-                    *session.lsd.lock() = Some(svc);
-                    *session.lsd_router_handle.lock() = Some(router);
-                }
-                Err(e) => tracing::warn!("lsd: not started: {e}"),
-            }
+        if !lazy_discovery && !session.opts.disable_local_service_discovery {
+            session.start_lsd();
         }
 
         let limits = HandshakeLimits::new();
@@ -576,6 +552,107 @@ impl Session {
         }
 
         Ok(session)
+    }
+
+    fn start_lsd(self: &Arc<Self>) {
+        if self.opts.disable_local_service_discovery || self.lsd.lock().is_some() {
+            return;
+        }
+        match super::lsd::LocalServiceDiscovery::spawn(self.listen_port, Vec::new()) {
+            Ok((svc, mut rx)) => {
+                let weak = Arc::downgrade(self);
+                let router = tokio::spawn(async move {
+                    while let Some((ih, addr)) = rx.recv().await {
+                        let Some(s) = weak.upgrade() else {
+                            return;
+                        };
+                        let Some(handle) = s.get(TorrentIdOrHash::Hash(ih)) else {
+                            continue;
+                        };
+                        let is_private = handle
+                            .metadata
+                            .load()
+                            .as_ref()
+                            .is_some_and(|meta| meta.info.private);
+                        if !is_private {
+                            let _ = handle
+                                .cmd_tx()
+                                .send(super::torrent::TorrentCommand::AddPeer(
+                                    super::torrent::PeerCandidate {
+                                        addr,
+                                        source: super::torrent::PeerSource::Lsd,
+                                    },
+                                ))
+                                .await;
+                        }
+                    }
+                });
+                *self.lsd.lock() = Some(svc);
+                *self.lsd_router_handle.lock() = Some(router);
+            }
+            Err(e) => tracing::warn!("lsd: not started: {e}"),
+        }
+    }
+
+    pub async fn ensure_discovery(self: &Arc<Self>) {
+        if self
+            .discovery_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let _guard = self.discovery_init.lock().await;
+        if self
+            .discovery_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let existing_dht = self.dht.lock().clone();
+        let dht = if self.opts.disable_dht {
+            None
+        } else if let Some(existing) = existing_dht {
+            Some(existing)
+        } else {
+            let proxy = self.p2p_proxy.read().await.clone();
+            let created = super::dht::Dht::shared_with_proxy(proxy, self.opts.dht.clone()).await;
+            if let Some(d) = created.as_ref() {
+                d.set_announce_v6(self.accept6_handle.lock().is_some());
+            } else {
+                tracing::warn!("dht: not started");
+            }
+            *self.dht.lock() = created.clone();
+            created
+        };
+        if self
+            .opts
+            .listen
+            .as_ref()
+            .is_some_and(|l| l.enable_upnp_port_forwarding)
+        {
+            let mut forwarding = self.port_forwarding.lock();
+            if forwarding.is_none() {
+                let utp4_port = self
+                    .utp
+                    .as_ref()
+                    .map(|utp| utp.local_addr())
+                    .filter(SocketAddr::is_ipv4)
+                    .map(|addr| addr.port());
+                let mappings = upnp_mapping_specs(
+                    self.listen_port,
+                    utp4_port,
+                    dht.as_ref().and_then(|d| d.local_port_for(false)),
+                );
+                *forwarding = Some(PortForwarding::spawn(
+                    mappings,
+                    upnp_lease(&self.opts),
+                    None,
+                ));
+            }
+        }
+        self.start_lsd();
+        self.discovery_started
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn admits_inbound(&self, ip: IpAddr) -> bool {
@@ -775,6 +852,7 @@ impl Session {
         if let Some((id, t)) = self.existing_live_torrent(meta.info_hash).await? {
             return Ok(AddTorrentResponse::AlreadyManaged(id, t));
         }
+        self.ensure_discovery().await;
 
         let root_dir = opts
             .output_folder
@@ -828,6 +906,7 @@ impl Session {
             root_dir,
             only_files: opts.only_files,
             verified_files: opts.verified_files,
+            allow_existing_files: opts.allow_existing_files,
             max_outstanding_per_peer: self.opts.max_outstanding_requests_per_peer,
             max_peers: self.opts.max_peers_per_torrent,
             hash_fail_ban_strikes: self.opts.hash_fail_ban_strikes,

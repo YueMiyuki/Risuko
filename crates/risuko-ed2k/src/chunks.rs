@@ -11,6 +11,7 @@ use super::share::{hashset_matches, PartMap};
 use super::types::*;
 
 pub const ED2K_BLOCK_SIZE: u64 = 184_320;
+const BLOCKS_PER_CHUNK: usize = ED2K_CHUNK_SIZE.div_ceil(ED2K_BLOCK_SIZE) as usize;
 
 const MAX_DUPLICATE_REQUESTERS: u16 = 2;
 
@@ -128,9 +129,8 @@ pub struct ChunkManager {
     hashing: Vec<bool>,
     covered: Vec<Vec<(u64, u64)>>,
     part_bytes: Vec<u64>,
-    blocks: Vec<Block>,
-    first_block: Vec<usize>,
-    req_count: Vec<u16>,
+    req_count: HashMap<usize, u16>,
+    part_req_count: HashMap<usize, u32>,
     peer_blocks: HashMap<u64, Vec<usize>>,
     completed_length: u64,
     file: Option<Arc<std::fs::File>>,
@@ -209,24 +209,6 @@ fn covers(ranges: &[(u64, u64)], s: u64, e: u64) -> bool {
 impl ChunkManager {
     pub fn new(file_path: PathBuf, file_size: u64) -> Self {
         let count = chunk_count(file_size);
-        let mut blocks = Vec::new();
-        let mut first_block = Vec::with_capacity(count as usize + 1);
-        for part in 0..count {
-            first_block.push(blocks.len());
-            let ps = part * ED2K_CHUNK_SIZE;
-            let pe = (ps + ED2K_CHUNK_SIZE).min(file_size);
-            let mut s = ps;
-            while s < pe {
-                let e = (s + ED2K_BLOCK_SIZE).min(pe);
-                blocks.push(Block {
-                    start: s,
-                    end: e,
-                    part: part as usize,
-                });
-                s = e;
-            }
-        }
-        first_block.push(blocks.len());
         Self {
             file_path,
             file_size,
@@ -239,9 +221,8 @@ impl ChunkManager {
             hashing: vec![false; count as usize],
             covered: vec![Vec::new(); count as usize],
             part_bytes: vec![0; count as usize],
-            req_count: vec![0; blocks.len()],
-            blocks,
-            first_block,
+            req_count: HashMap::new(),
+            part_req_count: HashMap::new(),
             peer_blocks: HashMap::new(),
             completed_length: 0,
             file: None,
@@ -254,6 +235,51 @@ impl ChunkManager {
             met_save_lock: Arc::new(Mutex::new(())),
             cancel: None,
             part_map: None,
+        }
+    }
+
+    fn part_block_range(&self, part: usize) -> std::ops::Range<usize> {
+        let (ps, pe) = self.chunk_range(part as u64);
+        let blocks_in_part = (pe - ps).div_ceil(ED2K_BLOCK_SIZE) as usize;
+        let start = part * BLOCKS_PER_CHUNK;
+        start..start + blocks_in_part
+    }
+
+    fn block_at(&self, idx: usize) -> Block {
+        let part = idx / BLOCKS_PER_CHUNK;
+        let offset_in_part = (idx % BLOCKS_PER_CHUNK) as u64 * ED2K_BLOCK_SIZE;
+        let (ps, pe) = self.chunk_range(part as u64);
+        let start = (ps + offset_in_part).min(pe);
+        let end = (start + ED2K_BLOCK_SIZE).min(pe);
+        Block { start, end, part }
+    }
+
+    fn req_count_of(&self, idx: usize) -> u16 {
+        self.req_count.get(&idx).copied().unwrap_or(0)
+    }
+
+    fn inc_req(&mut self, idx: usize) {
+        let part = idx / BLOCKS_PER_CHUNK;
+        let entry = self.req_count.entry(idx).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *self.part_req_count.entry(part).or_insert(0) += 1;
+    }
+
+    fn dec_req(&mut self, idx: usize) {
+        let part = idx / BLOCKS_PER_CHUNK;
+        if let Some(c) = self.req_count.get_mut(&idx) {
+            if *c <= 1 {
+                self.req_count.remove(&idx);
+            } else {
+                *c -= 1;
+            }
+            if let Some(pc) = self.part_req_count.get_mut(&part) {
+                if *pc <= 1 {
+                    self.part_req_count.remove(&part);
+                } else {
+                    *pc -= 1;
+                }
+            }
         }
     }
 
@@ -427,33 +453,29 @@ impl ChunkManager {
     }
 
     fn block_done(&self, idx: usize) -> bool {
-        let b = self.blocks[idx];
+        let b = self.block_at(idx);
         covers(&self.covered[b.part], b.start, b.end)
     }
 
     fn part_started(&self, part: usize) -> bool {
-        self.part_bytes[part] > 0
-            || (self.first_block[part]..self.first_block[part + 1]).any(|i| self.req_count[i] > 0)
+        self.part_bytes[part] > 0 || self.part_req_count.get(&part).copied().unwrap_or(0) > 0
     }
 
     pub fn assign_blocks(&mut self, peer: u64, peer_parts: &[bool], max: usize) -> Vec<(u64, u64)> {
-        if let Some(mine) = self.peer_blocks.get_mut(&peer) {
-            let blocks = &self.blocks;
-            let covered = &self.covered;
-            let req_count = &mut self.req_count;
-            mine.retain(|&i| {
-                let b = blocks[i];
-                if covers(&covered[b.part], b.start, b.end) {
-                    req_count[i] = req_count[i].saturating_sub(1);
-                    false
+        if let Some(mine) = self.peer_blocks.remove(&peer) {
+            let mut remaining = Vec::with_capacity(mine.len());
+            for i in mine {
+                let b = self.block_at(i);
+                if covers(&self.covered[b.part], b.start, b.end) {
+                    self.dec_req(i);
                 } else {
-                    true
+                    remaining.push(i);
                 }
-            });
-            if !mine.is_empty() {
+            }
+            if !remaining.is_empty() {
+                self.peer_blocks.insert(peer, remaining);
                 return Vec::new();
             }
-            self.peer_blocks.remove(&peer);
         }
 
         let mut picked: Vec<usize> = Vec::with_capacity(max);
@@ -467,8 +489,8 @@ impl ChunkManager {
                 {
                     continue;
                 }
-                for i in self.first_block[part]..self.first_block[part + 1] {
-                    if self.req_count[i] == 0 && !self.block_done(i) {
+                for i in self.part_block_range(part) {
+                    if self.req_count_of(i) == 0 && !self.block_done(i) {
                         picked.push(i);
                         self.claim_retest(part, peer);
                         if picked.len() >= max {
@@ -486,11 +508,9 @@ impl ChunkManager {
                 {
                     continue;
                 }
-                for i in self.first_block[part]..self.first_block[part + 1] {
-                    if self.req_count[i] > 0
-                        && self.req_count[i] < MAX_DUPLICATE_REQUESTERS
-                        && !self.block_done(i)
-                    {
+                for i in self.part_block_range(part) {
+                    let count = self.req_count_of(i);
+                    if count > 0 && count < MAX_DUPLICATE_REQUESTERS && !self.block_done(i) {
                         picked.push(i);
                         if picked.len() >= max {
                             break 'endgame;
@@ -504,8 +524,9 @@ impl ChunkManager {
         }
         let mut ranges = Vec::with_capacity(picked.len());
         for &i in &picked {
-            self.req_count[i] = self.req_count[i].saturating_add(1);
-            ranges.push((self.blocks[i].start, self.blocks[i].end));
+            self.inc_req(i);
+            let b = self.block_at(i);
+            ranges.push((b.start, b.end));
         }
         self.peer_blocks.insert(peer, picked);
         ranges
@@ -514,7 +535,7 @@ impl ChunkManager {
     pub fn release_peer(&mut self, peer: u64) {
         if let Some(held) = self.peer_blocks.remove(&peer) {
             for i in held {
-                self.req_count[i] = self.req_count[i].saturating_sub(1);
+                self.dec_req(i);
             }
         }
         let abandoned: Vec<usize> = self
@@ -547,13 +568,14 @@ impl ChunkManager {
         self.part_bytes[part] = 0;
         self.covered[part].clear();
         self.set_chunk_status(part, ChunkStatus::Missing);
-        let (lo, hi) = (self.first_block[part], self.first_block[part + 1]);
+        let range = self.part_block_range(part);
         for held in self.peer_blocks.values_mut() {
-            held.retain(|&i| !(lo..hi).contains(&i));
+            held.retain(|&i| !range.contains(&i));
         }
-        for c in &mut self.req_count[lo..hi] {
-            *c = 0;
+        for i in range {
+            self.req_count.remove(&i);
         }
+        self.part_req_count.remove(&part);
     }
 
     pub async fn init_file(&mut self) -> Result<(), String> {
@@ -570,6 +592,10 @@ impl ChunkManager {
             .open(&self.file_path)
             .await
             .map_err(|e| format!("Failed to create file: {}", e))?;
+
+        let std_file = file.into_std().await;
+        mark_sparse(&std_file);
+        let file = tokio::fs::File::from_std(std_file);
 
         file.set_len(self.file_size)
             .await
@@ -641,7 +667,7 @@ impl ChunkManager {
     fn writable_part(&self, peer: u64, offset: u64, end: u64) -> Option<usize> {
         let block = self.peer_blocks.get(&peer).and_then(|held| {
             held.iter()
-                .map(|&i| self.blocks[i])
+                .map(|&i| self.block_at(i))
                 .find(|b| b.start <= offset && end <= b.end)
         })?;
         let part = block.part;
@@ -727,6 +753,29 @@ impl ChunkManager {
         self.reset_part(part);
     }
 }
+
+#[cfg(windows)]
+fn mark_sparse(file: &std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+    let mut returned = 0u32;
+    // SAFETY: valid OS handle and null pointers paired with zero sizes
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle() as _,
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn mark_sparse(_file: &std::fs::File) {}
 
 #[cfg(test)]
 mod tests {

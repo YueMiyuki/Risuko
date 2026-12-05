@@ -82,7 +82,11 @@ pub const TAG_EMULE_UDP_PORT: u8 = 0x21;
 pub const LOW_ID_THRESHOLD: u32 = 16_777_216;
 
 pub fn is_high_id(client_id: u32) -> bool {
-    client_id >= LOW_ID_THRESHOLD
+    if client_id < LOW_ID_THRESHOLD {
+        return false;
+    }
+    let ip = client_id_to_ip(client_id);
+    !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
 }
 
 pub fn client_id_to_ip(client_id: u32) -> std::net::Ipv4Addr {

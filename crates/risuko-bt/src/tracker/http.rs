@@ -38,8 +38,33 @@ impl Destination {
     }
 }
 
+fn is_allowed_announce_destination(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !ip.is_unspecified()
+                && !ip.is_link_local()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+                && !crate::net::is_shared_cgnat(ip)
+        }
+        IpAddr::V6(ip) => {
+            if ip.is_unspecified() {
+                return false;
+            }
+            if let Some(ipv4) = ip.to_ipv4() {
+                return is_allowed_announce_destination(IpAddr::V4(ipv4));
+            }
+            let segments = ip.segments();
+            !ip.is_unicast_link_local()
+                && !ip.is_multicast()
+                && (segments[0] & 0xffc0) != 0xfec0
+                && !crate::webseed::is_disallowed_ipv6_special_prefix(segments)
+        }
+    }
+}
+
 fn redirect_stays_on_announce(url: &url::Url) -> bool {
-    url.path().ends_with("/announce")
+    url.path().ends_with("/announce") && crate::webseed::is_allowed_webseed_url(url)
 }
 
 fn client_builder(destination: Destination) -> risuko_http::ClientBuilder {
@@ -49,9 +74,9 @@ fn client_builder(destination: Destination) -> risuko_http::ClientBuilder {
         .connect_timeout(Duration::from_secs(5))
         .pool_max_idle_per_host(4);
     match destination {
-        Destination::Announce => {
-            builder.redirect(risuko_http::Policy::limited(3).allow_only(redirect_stays_on_announce))
-        }
+        Destination::Announce => builder
+            .direct_address_filter(is_allowed_announce_destination)
+            .redirect(risuko_http::Policy::limited(3).allow_only(redirect_stays_on_announce)),
         Destination::PublicOnly => {
             builder.direct_address_filter(crate::webseed::is_allowed_destination)
         }
@@ -946,7 +971,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let allowed = |raw: &str| redirect_stays_on_announce(&url::Url::parse(raw).unwrap());
-        assert!(allowed("http://127.0.0.1:1/announce?info_hash=x"));
+        assert!(!allowed("http://127.0.0.1:1/announce?info_hash=x"));
         assert!(allowed("https://t.example/v2/announce"));
         assert!(!allowed("http://127.0.0.1:1/admin?next=/announce"));
         assert!(!allowed("http://127.0.0.1:1/announce.php"));

@@ -26,10 +26,8 @@ risuko-http = { workspace = true }
 risuko-util = { workspace = true }
 socket2 = "0.6"
 url = "2"
-quick-xml = { version = "0.42", features = ["serialize"] }
 httparse = "1"
 network-interface = "2"
-netdev = { version = "0.47", default-features = false, features = ["gateway"] }
 dunce = "1"
 serde = { version = "1", features = ["derive"] }
 num-bigint = "0.5"
@@ -40,6 +38,7 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_System_IO",
     "Win32_System_Ioctl",

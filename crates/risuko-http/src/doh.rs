@@ -85,6 +85,7 @@ impl DohResolver {
         });
         let client = ClientBuilder::new()
             .resolver_arc(bootstrap)
+            .redirect(crate::redirect::Policy::none())
             .connect_timeout(QUERY_TIMEOUT)
             .timeout(QUERY_TIMEOUT)
             .pool_idle_timeout(Duration::from_secs(90))
@@ -289,7 +290,14 @@ struct BootstrapResolver {
 
 impl Resolve for BootstrapResolver {
     fn resolve(&self, host: &str) -> Resolving {
-        if host.eq_ignore_ascii_case(&self.host) && !self.ips.is_empty() {
+        if !host.eq_ignore_ascii_case(&self.host) {
+            return Box::pin(async {
+                Err(Error::Connect(
+                    "DoH bootstrap refused unexpected host".into(),
+                ))
+            });
+        }
+        if !self.ips.is_empty() {
             let addrs = ips_to_addrs(self.ips.clone());
             return Box::pin(async move { Ok(addrs) });
         }

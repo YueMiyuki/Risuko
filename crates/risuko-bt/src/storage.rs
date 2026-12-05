@@ -267,6 +267,8 @@ pub fn parts_dir_for(root: &Path, info_hash_hex: &str) -> PathBuf {
 pub struct FilesystemStorage {
     layout: FileSet,
     piece_length: u64,
+    allow_existing_files: bool,
+    owned_files: Arc<Mutex<Vec<bool>>>,
     handles: Arc<HandleCache>,
     parts_dir: Option<PathBuf>,
     shadowed: Mutex<Vec<bool>>,
@@ -303,6 +305,8 @@ impl FilesystemStorage {
         Self {
             layout,
             piece_length: info.piece_length as u64,
+            allow_existing_files: true,
+            owned_files: Arc::new(Mutex::new(vec![false; files])),
             handles,
             parts_dir: None,
             shadowed: Mutex::new(vec![false; files]),
@@ -359,6 +363,15 @@ impl FilesystemStorage {
     pub fn with_parts_dir(mut self, dir: PathBuf) -> Self {
         self.parts_dir = Some(dir);
         self
+    }
+
+    pub fn with_allow_existing_files(mut self, allow: bool) -> Self {
+        self.allow_existing_files = allow;
+        self
+    }
+
+    pub fn allows_existing_files(&self) -> bool {
+        self.allow_existing_files
     }
 
     fn shadow_path(&self, idx: usize) -> Option<PathBuf> {
@@ -619,13 +632,17 @@ impl FilesystemStorage {
     ) -> Result<Arc<std::fs::File>, StorageError> {
         if self.is_shadowed(idx) {
             if let Some(path) = self.shadow_path(idx) {
+                let root = self.parts_dir.as_deref().unwrap_or(self.layout.root());
                 return open_cached(
                     &self.shadow_handles,
                     &self.unsynced,
                     self.quota,
                     idx,
+                    root,
                     &path,
                     write,
+                    true,
+                    None,
                 )
                 .await;
             }
@@ -639,8 +656,11 @@ impl FilesystemStorage {
             &self.unsynced,
             self.quota,
             idx,
+            self.layout.root(),
             &self.layout.files()[idx].path,
             write,
+            self.allow_existing_files,
+            Some(&self.owned_files),
         )
         .await
     }
@@ -737,36 +757,52 @@ impl FilesystemStorage {
             .iter()
             .enumerate()
             .filter(|(idx, f)| !f.padding && selected.is_none_or(|set| set.contains(idx)))
-            .map(|(_, f)| {
+            .map(|(idx, f)| {
                 #[cfg(unix)]
                 {
-                    (f.path.clone(), f.length, f.executable)
+                    (idx, f.path.clone(), f.length, f.executable)
                 }
                 #[cfg(not(unix))]
                 {
-                    (f.path.clone(), f.length, false)
+                    (idx, f.path.clone(), f.length, false)
                 }
             })
             .collect();
         if items.is_empty() {
             return Ok(());
         }
+        let root = self.layout.root().to_path_buf();
+        let allow_existing = self.allow_existing_files;
+        let owned_files = Arc::clone(&self.owned_files);
         task::spawn_blocking(move || -> io::Result<()> {
             let mut created_dirs: std::collections::HashSet<std::path::PathBuf> =
                 std::collections::HashSet::new();
-            for (path, target_len, _executable) in items {
+            for (idx, path, target_len, _executable) in items {
+                verify_no_symlink_components(&root, &path)?;
                 if let Some(parent) = path.parent() {
                     if !created_dirs.contains(parent) {
                         std::fs::create_dir_all(parent)?;
+                        verify_no_symlink_components(&root, parent)?;
                         created_dirs.insert(parent.to_path_buf());
                     }
                 }
-                let file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(&path)?;
+                let already_owned = owned_files.lock().get(idx).copied().unwrap_or(false);
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                if !allow_existing && !already_owned {
+                    opts.create_new(true);
+                } else {
+                    opts.create(true).truncate(false);
+                }
+                let file = opts.open(&path)?;
+                if let Some(slot) = owned_files.lock().get_mut(idx) {
+                    *slot = true;
+                }
                 mark_sparse(&file);
                 let current = file.metadata()?.len();
                 if current != target_len {
@@ -928,13 +964,53 @@ impl Drop for FilesystemStorage {
     }
 }
 
+fn verify_no_symlink_components(root: &Path, target: &Path) -> io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(root) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink at {}", root.display()),
+            ));
+        }
+    }
+    if let Ok(rel) = target.strip_prefix(root) {
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to follow symlink at {}", cur.display()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+        }
+    } else if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink at {}", target.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn open_cached(
     cache: &HandleCache,
     unsynced: &Mutex<HashSet<PathBuf>>,
     quota: HandleQuota,
     idx: usize,
+    root: &Path,
     path: &Path,
     write: bool,
+    allow_existing: bool,
+    owned_files: Option<&Arc<Mutex<Vec<bool>>>>,
 ) -> Result<Arc<std::fs::File>, StorageError> {
     if let Some(Some(slot)) = cache.lock().get_mut(idx) {
         if slot.writable || !write {
@@ -942,18 +1018,40 @@ async fn open_cached(
             return Ok(slot.file.clone());
         }
     }
+    let root = root.to_path_buf();
     let path = path.to_path_buf();
     let slot_path = path.clone();
+    let owned_files = owned_files.cloned();
     let file = task::spawn_blocking(move || -> io::Result<std::fs::File> {
+        verify_no_symlink_components(&root, &path)?;
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
         if !write {
             return opts.open(&path);
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
+            verify_no_symlink_components(&root, parent)?;
         }
-        let file = opts.create(true).write(true).truncate(false).open(&path)?;
+        let already_owned = owned_files
+            .as_ref()
+            .is_some_and(|set| set.lock().get(idx).copied().unwrap_or(false));
+        if !allow_existing && !already_owned {
+            opts.create_new(true).write(true);
+        } else {
+            opts.create(true).write(true).truncate(false);
+        }
+        let file = opts.open(&path)?;
+        if let Some(set) = &owned_files {
+            if let Some(slot) = set.lock().get_mut(idx) {
+                *slot = true;
+            }
+        }
         if file.metadata().is_ok_and(|m| m.len() == 0) {
             mark_sparse(&file);
         }
@@ -996,7 +1094,14 @@ fn writable_handles(slots: impl IntoIterator<Item = HandleSlot>) -> Vec<Arc<std:
 }
 
 fn sync_path(path: &Path) -> io::Result<()> {
-    match std::fs::OpenOptions::new().write(true).open(path) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(path) {
         Ok(file) => file.sync_data(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),

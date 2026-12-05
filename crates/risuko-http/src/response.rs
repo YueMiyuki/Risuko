@@ -76,16 +76,8 @@ impl Response {
         }
     }
 
-    pub async fn bytes(mut self) -> Result<Bytes> {
-        let body = self
-            .body
-            .take()
-            .ok_or_else(|| Error::Body("body already consumed".into()))?;
-        let collected = with_deadline(self.deadline, body.collect())
-            .await
-            .ok_or(Error::Timeout)?
-            .map_err(|e| Error::Body(e.to_string()))?;
-        Ok(collected.to_bytes())
+    pub async fn bytes(self) -> Result<Bytes> {
+        self.bytes_limited(32 * 1024 * 1024).await
     }
 
     pub async fn bytes_limited(mut self, max: usize) -> Result<Bytes> {

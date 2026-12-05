@@ -37,10 +37,25 @@ pub(super) async fn run_server_announcer(shared: Arc<Shared>, kad_udp_port: Opti
             let servers = shared.servers.read();
             (!servers.is_empty()).then(|| servers[next % servers.len()].clone())
         };
-        let Some(entry) = entry.filter(|_| shared.registry.has_offerable()) else {
+        if !shared.registry.has_offerable() {
             tokio::select! {
                 _ = shared.shutdown.cancelled() => return,
-                _ = changes.changed() => {}
+                res = changes.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(entry) = entry else {
+            tokio::select! {
+                _ = shared.shutdown.cancelled() => return,
+                res = changes.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
                 _ = sleep(OFFER_INTERVAL) => {}
             }
             continue;
@@ -233,8 +248,21 @@ async fn offer(
 }
 
 pub(super) async fn run_kad_publisher(shared: Arc<Shared>, kad: Arc<KadService>) {
+    let mut changes = shared.registry.subscribe();
     let mut due: HashMap<[u8; 16], Instant> = HashMap::new();
     loop {
+        if !shared.registry.has_offerable() {
+            due.clear();
+            tokio::select! {
+                _ = shared.shutdown.cancelled() => return,
+                res = changes.changed() => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
         tokio::select! {
             _ = shared.shutdown.cancelled() => return,
             _ = sleep(KAD_PUBLISH_TICK) => {}
