@@ -198,6 +198,7 @@ pub async fn run_health_checks(
     if want("network") {
         let mut checks = Vec::new();
         let proxy = options.get_str("all-proxy").unwrap_or("").trim();
+        let sanitized_proxy = crate::cloud_sync::strip_proxy_credentials(proxy);
         if proxy.is_empty() {
             checks.push(HealthCheck::ok(
                 "http-proxy",
@@ -209,16 +210,19 @@ pub async fn run_health_checks(
                     "http-proxy",
                     format!("Proxy reachable ({ms}ms)"),
                 )),
-                Err(e) => checks.push(HealthCheck::fail(
-                    "http-proxy",
-                    format!("Proxy unreachable: {e}"),
-                    Some(HealthFix::open_pref("proxy")),
-                )),
+                Err(e) => {
+                    let msg = e.replace(proxy, &sanitized_proxy);
+                    checks.push(HealthCheck::fail(
+                        "http-proxy",
+                        format!("Proxy unreachable: {msg}"),
+                        Some(HealthFix::open_pref("proxy")),
+                    ));
+                }
             }
         } else {
             checks.push(HealthCheck::ok(
                 "http-proxy",
-                format!("Configured ({proxy})"),
+                format!("Configured ({sanitized_proxy})"),
             ));
         }
 
@@ -290,37 +294,44 @@ pub async fn run_health_checks(
                 Some(HealthFix::open_pref("dir")),
             ));
         } else {
-            let p = Path::new(dir);
-            if !p.exists() {
-                checks.push(HealthCheck::fail(
-                    "download-dir",
-                    format!("Directory missing: {dir}"),
-                    Some(HealthFix::open_pref("dir")),
-                ));
-            } else {
-                match fs4::available_space(p) {
-                    Ok(avail) => {
-                        let gib = avail as f64 / (1024.0 * 1024.0 * 1024.0);
-                        let check = if avail < 2 * 1024 * 1024 * 1024 {
-                            HealthCheck::warn(
-                                "download-dir",
-                                format!("Low disk space ({gib:.2} GiB free) at {dir}"),
-                                Some(HealthFix::open_pref("dir")),
-                            )
-                        } else {
-                            HealthCheck::ok(
-                                "download-dir",
-                                format!("{gib:.1} GiB available at {dir}"),
-                            )
-                        };
-                        checks.push(check);
-                    }
-                    Err(e) => checks.push(HealthCheck::warn(
-                        "download-dir",
-                        format!("Could not query free space: {e}"),
-                        None,
-                    )),
+            let dir_owned = dir.to_string();
+            let probe = tokio::task::spawn_blocking(move || {
+                let p = Path::new(&dir_owned);
+                if !p.exists() {
+                    Ok(None)
+                } else {
+                    fs4::available_space(p).map(Some).map_err(|e| e.to_string())
                 }
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+            match probe {
+                Ok(None) => {
+                    checks.push(HealthCheck::fail(
+                        "download-dir",
+                        format!("Directory missing: {dir}"),
+                        Some(HealthFix::open_pref("dir")),
+                    ));
+                }
+                Ok(Some(avail)) => {
+                    let gib = avail as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let check = if avail < 2 * 1024 * 1024 * 1024 {
+                        HealthCheck::warn(
+                            "download-dir",
+                            format!("Low disk space ({gib:.2} GiB free) at {dir}"),
+                            Some(HealthFix::open_pref("dir")),
+                        )
+                    } else {
+                        HealthCheck::ok("download-dir", format!("{gib:.1} GiB available at {dir}"))
+                    };
+                    checks.push(check);
+                }
+                Err(e) => checks.push(HealthCheck::warn(
+                    "download-dir",
+                    format!("Could not query free space: {e}"),
+                    None,
+                )),
             }
         }
         cats.push(HealthCategory::from_checks("disk", checks));
@@ -380,7 +391,13 @@ pub async fn run_health_checks(
 
     if want("logs") {
         let mut checks = Vec::new();
-        match crate::logging::list_log_files(log_dir) {
+        let log_dir_owned = log_dir.to_path_buf();
+        let listed =
+            tokio::task::spawn_blocking(move || crate::logging::list_log_files(&log_dir_owned))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+        match listed {
             Ok(files) => {
                 let total_bytes: u64 = files.iter().map(|f| f.size).sum();
                 checks.push(
@@ -406,9 +423,16 @@ pub async fn run_health_checks(
 
     #[cfg(not(target_os = "android"))]
     if want("tools") {
+        let found_tools = tokio::task::spawn_blocking(|| {
+            ["yt-dlp", "ffmpeg"]
+                .into_iter()
+                .map(|tool| (tool, which_tool(tool)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
         let mut checks = Vec::new();
-        for tool in ["yt-dlp", "ffmpeg"] {
-            let found = which_tool(tool);
+        for (tool, found) in found_tools {
             checks.push(if let Some(p) = found {
                 HealthCheck::ok(tool, format!("Available ({p})"))
             } else {
@@ -470,4 +494,32 @@ fn which_tool(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn redacts_proxy_credentials_from_health_report() {
+        let mut sys = Map::new();
+        sys.insert(
+            "all-proxy".into(),
+            json!("http://alice:supersecret@proxy.example:8080"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let report = run_health_checks(
+            &sys,
+            &Map::new(),
+            dir.path(),
+            Some(&["network".to_string()]),
+            false,
+            HealthPlatformContext::default(),
+        )
+        .await;
+        let serialized = serde_json::to_string(&report).unwrap();
+        assert!(!serialized.contains("supersecret"));
+        assert!(!serialized.contains("alice"));
+        assert!(serialized.contains("http://proxy.example:8080"));
+    }
 }

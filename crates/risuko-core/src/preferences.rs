@@ -137,29 +137,33 @@ pub const LIVE_TASK_OPTION_KEYS: &[&str] = &[
 #[serde(rename_all = "camelCase")]
 pub struct UsenetArchiveLimits {
     pub max_entries: u64,
-    pub max_total_bytes: u64,
+    #[serde(alias = "maxTotalBytes")]
+    pub max_expanded_bytes: u64,
     pub max_entry_bytes: u64,
-    pub max_ratio: u64,
-    pub min_free_bytes: u64,
-    pub max_active_secs: u64,
+    #[serde(alias = "maxRatio")]
+    pub max_compression_ratio: u64,
+    #[serde(alias = "minFreeBytes")]
+    pub free_space_reserve_bytes: u64,
+    #[serde(alias = "maxActiveSecs")]
+    pub max_active_seconds: u64,
 }
 
 pub const DESKTOP_USENET_ARCHIVE_LIMITS: UsenetArchiveLimits = UsenetArchiveLimits {
     max_entries: 500_000,
-    max_total_bytes: 2 * 1024 * 1024 * 1024 * 1024,
+    max_expanded_bytes: 2 * 1024 * 1024 * 1024 * 1024,
     max_entry_bytes: 512 * 1024 * 1024 * 1024,
-    max_ratio: 1000,
-    min_free_bytes: 10 * 1024 * 1024 * 1024,
-    max_active_secs: 6 * 3600,
+    max_compression_ratio: 1000,
+    free_space_reserve_bytes: 10 * 1024 * 1024 * 1024,
+    max_active_seconds: 6 * 3600,
 };
 
 pub const ANDROID_USENET_ARCHIVE_LIMITS: UsenetArchiveLimits = UsenetArchiveLimits {
     max_entries: 100_000,
-    max_total_bytes: 256 * 1024 * 1024 * 1024,
+    max_expanded_bytes: 256 * 1024 * 1024 * 1024,
     max_entry_bytes: 64 * 1024 * 1024 * 1024,
-    max_ratio: 1000,
-    min_free_bytes: 2 * 1024 * 1024 * 1024,
-    max_active_secs: 2 * 3600,
+    max_compression_ratio: 1000,
+    free_space_reserve_bytes: 2 * 1024 * 1024 * 1024,
+    max_active_seconds: 2 * 3600,
 };
 
 pub fn default_usenet_archive_limits() -> UsenetArchiveLimits {
@@ -177,24 +181,44 @@ pub fn clamp_usenet_archive_limits(value: &Value, defaults: UsenetArchiveLimits)
     let Some(obj) = value.as_object() else {
         return (value.clone(), false);
     };
-    let pairs = [
-        ("maxEntries", defaults.max_entries),
-        ("maxTotalBytes", defaults.max_total_bytes),
-        ("maxEntryBytes", defaults.max_entry_bytes),
-        ("maxRatio", defaults.max_ratio),
-        ("minFreeBytes", defaults.min_free_bytes),
-        ("maxActiveSecs", defaults.max_active_secs),
+    let specs: [(&str, Option<&str>, u64); 6] = [
+        ("maxEntries", None, defaults.max_entries),
+        (
+            "maxExpandedBytes",
+            Some("maxTotalBytes"),
+            defaults.max_expanded_bytes,
+        ),
+        ("maxEntryBytes", None, defaults.max_entry_bytes),
+        (
+            "maxCompressionRatio",
+            Some("maxRatio"),
+            defaults.max_compression_ratio,
+        ),
+        (
+            "freeSpaceReserveBytes",
+            Some("minFreeBytes"),
+            defaults.free_space_reserve_bytes,
+        ),
+        (
+            "maxActiveSeconds",
+            Some("maxActiveSecs"),
+            defaults.max_active_seconds,
+        ),
     ];
     let mut out = obj.clone();
     let mut adjusted = false;
-    for (key, fallback) in pairs {
-        let parsed = out.get(key).and_then(|v| {
+    for (key, alias, fallback) in specs {
+        let raw = out.get(key).or_else(|| alias.and_then(|a| out.get(a)));
+        let parsed = raw.and_then(|v| {
             v.as_u64().or_else(|| {
                 v.as_f64()
                     .filter(|f| f.is_finite() && *f > 0.0)
                     .map(|f| f as u64)
             })
         });
+        if let Some(a) = alias {
+            out.remove(a);
+        }
         match parsed {
             Some(v) if v > 0 && v <= fallback.saturating_mul(4) => {
                 out.insert(key.to_string(), Value::from(v));
@@ -291,7 +315,7 @@ pub fn prepare_preference_patch(params: Value) -> Result<Value, String> {
     let p2p_udp_bypass = if p2p.udp_override_server.is_empty() {
         p2p_bypass.clone()
     } else {
-        p2p.udp_override_bypass
+        normalize_proxy_bypass(&p2p.udp_override_bypass)
     };
     let p2p_server = p2p.server;
     let p2p_enabled = p2p.enabled && (!p2p_server.is_empty() || !p2p_udp_server.is_empty());
@@ -479,11 +503,60 @@ pub fn merge_tracker_lists(raw_lists: &[String]) -> String {
     trackers.join(",")
 }
 
-type TrackerCacheMap = std::collections::HashMap<Vec<String>, (Instant, Vec<String>)>;
+type TrackerCacheKey = Vec<(String, Option<String>, String)>;
+type TrackerCacheMap = std::collections::HashMap<TrackerCacheKey, (Instant, Vec<String>)>;
 
 #[derive(Default)]
 pub struct TrackerCache {
     entries: Mutex<TrackerCacheMap>,
+}
+
+fn resolve_proxy_bypass_for_scope(
+    user: &Map<String, Value>,
+    system: &Map<String, Value>,
+    scope: &str,
+) -> String {
+    let proxy_val = user.get("proxy").unwrap_or(&Value::Null);
+    let normalized = risuko_engine::config::normalize_proxy_config(proxy_val);
+    let http = normalized.get("http").and_then(Value::as_object);
+    let enabled = value_as_bool(http.and_then(|p| p.get("enable")));
+    let server = http
+        .and_then(|p| p.get("server"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let scope_match = http
+        .and_then(|p| p.get("scope"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(scope))
+            })
+        })
+        .unwrap_or(false);
+    if enabled && !server.is_empty() && scope_match {
+        let bypass = http
+            .and_then(|p| p.get("bypass"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return normalize_proxy_bypass(bypass);
+    }
+    if scope == "download" {
+        let fallback_server = system
+            .get("all-proxy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if !fallback_server.is_empty() {
+            let bypass = system
+                .get("no-proxy")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return normalize_proxy_bypass(bypass);
+        }
+    }
+    String::new()
 }
 
 impl TrackerCache {
@@ -493,23 +566,16 @@ impl TrackerCache {
         system: &Map<String, Value>,
         urls: Vec<String>,
     ) -> Result<Vec<String>, String> {
-        let key: Vec<String> = urls
+        let raw_urls: Vec<String> = urls
             .iter()
             .take(MAX_TRACKER_SOURCE_URLS)
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty())
             .collect();
-        {
-            let cache = self.entries.lock().await;
-            if let Some((at, data)) = cache.get(&key) {
-                if at.elapsed() < Duration::from_secs(600) {
-                    return Ok(data.clone());
-                }
-            }
-        }
 
+        let bypass = resolve_proxy_bypass_for_scope(user, system, "update-trackers");
         let mut targets = Vec::new();
-        for raw in &key {
+        for raw in &raw_urls {
             let Ok(url) = Url::parse(raw) else {
                 continue;
             };
@@ -520,23 +586,62 @@ impl TrackerCache {
                 continue;
             }
             let proxy = resolve_proxy_for_scope(user, system, "update-trackers", &url)?;
-            targets.push((url, proxy));
+            targets.push((url, proxy, bypass.clone()));
+        }
+        if targets.is_empty() {
+            return Err("No valid tracker source URLs".to_string());
         }
 
-        let results: Vec<String> = stream::iter(targets)
-            .map(|(url, proxy)| async move { fetch_one_tracker_source(url, proxy).await })
-            .buffer_unordered(MAX_TRACKER_SOURCE_CONCURRENCY)
-            .filter_map(|res| async move { res.ok() })
-            .collect()
-            .await;
+        let cache_key: TrackerCacheKey = targets
+            .iter()
+            .map(|(u, p, b)| (u.as_str().to_string(), p.clone(), b.clone()))
+            .collect();
+        {
+            let cache = self.entries.lock().await;
+            if let Some((at, data)) = cache.get(&cache_key) {
+                if at.elapsed() < Duration::from_secs(600) {
+                    return Ok(data.clone());
+                }
+            }
+        }
+
+        let mut indexed: Vec<(usize, Result<String, String>)> =
+            stream::iter(targets.into_iter().enumerate())
+                .map(|(idx, (url, proxy, bypass))| async move {
+                    (idx, fetch_one_tracker_source(url, proxy, bypass).await)
+                })
+                .buffer_unordered(MAX_TRACKER_SOURCE_CONCURRENCY)
+                .collect()
+                .await;
+        indexed.sort_by_key(|(idx, _)| *idx);
+
+        let mut results = Vec::new();
+        let mut first_err: Option<String> = None;
+        for (_, res) in indexed {
+            match res {
+                Ok(body) => results.push(body),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if results.is_empty() {
+            return Err(first_err.unwrap_or_else(|| "Failed to fetch tracker sources".to_string()));
+        }
 
         let mut cache = self.entries.lock().await;
-        cache.insert(key, (Instant::now(), results.clone()));
+        cache.insert(cache_key, (Instant::now(), results.clone()));
         Ok(results)
     }
 }
 
-async fn fetch_one_tracker_source(url: Url, proxy_url: Option<String>) -> Result<String, String> {
+async fn fetch_one_tracker_source(
+    url: Url,
+    proxy_url: Option<String>,
+    bypass: String,
+) -> Result<String, String> {
     if !risuko_bt::webseed::is_allowed_webseed_url(&url) {
         return Err("Tracker source URL refused".to_string());
     }
@@ -553,6 +658,9 @@ async fn fetch_one_tracker_source(url: Url, proxy_url: Option<String>) -> Result
     if let Some(proxy_str) = proxy_url {
         let proxy = risuko_http::Proxy::all(&proxy_str).map_err(|e| e.to_string())?;
         builder = builder.proxy(proxy);
+        if !bypass.is_empty() {
+            builder = builder.no_proxy(NoProxy::parse(&bypass));
+        }
     }
     let client = builder.build().map_err(|e| e.to_string())?;
     let resp = client
@@ -599,7 +707,13 @@ mod tests {
     #[test]
     fn clamps_usenet_archive_limits_to_four_times_default() {
         let (clamped, adjusted) = clamp_usenet_archive_limits(
-            &json!({"maxEntries": 99_999_999u64, "maxRatio": 0}),
+            &json!({
+                "maxEntries": 99_999_999u64,
+                "maxTotalBytes": 500_000u64,
+                "maxRatio": 0,
+                "minFreeBytes": 1_000_000u64,
+                "maxActiveSecs": 120u64
+            }),
             ANDROID_USENET_ARCHIVE_LIMITS,
         );
         assert!(adjusted);
@@ -607,9 +721,53 @@ mod tests {
             clamped["maxEntries"].as_u64(),
             Some(ANDROID_USENET_ARCHIVE_LIMITS.max_entries * 4)
         );
+        assert_eq!(clamped["maxExpandedBytes"].as_u64(), Some(500_000));
         assert_eq!(
-            clamped["maxRatio"].as_u64(),
-            Some(ANDROID_USENET_ARCHIVE_LIMITS.max_ratio)
+            clamped["maxCompressionRatio"].as_u64(),
+            Some(ANDROID_USENET_ARCHIVE_LIMITS.max_compression_ratio)
         );
+        assert_eq!(clamped["freeSpaceReserveBytes"].as_u64(), Some(1_000_000));
+        assert_eq!(clamped["maxActiveSeconds"].as_u64(), Some(120));
+        assert!(clamped.get("maxTotalBytes").is_none());
+        assert!(clamped.get("maxRatio").is_none());
+        assert!(clamped.get("minFreeBytes").is_none());
+        assert!(clamped.get("maxActiveSecs").is_none());
+    }
+
+    #[test]
+    fn normalizes_p2p_udp_override_bypass() {
+        let prepared = prepare_preference_patch(json!({
+            "proxy": {
+                "p2p": {
+                    "enable": true,
+                    "server": "socks5://127.0.0.1:1080",
+                    "bypass": "localhost; 10.0.0.0/8",
+                    "udp": {
+                        "server": "socks5://127.0.0.1:1081",
+                        "bypass": "  192.168.0.0/16 ;  localhost  "
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let expected = normalize_proxy_bypass("  192.168.0.0/16 ;  localhost  ");
+        assert_eq!(
+            prepared["p2p-udp-no-proxy"].as_str(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn tracker_cache_returns_err_and_does_not_cache_on_all_failures() {
+        let cache = TrackerCache::default();
+        let err = cache
+            .fetch(
+                &Map::new(),
+                &Map::new(),
+                vec!["http://127.0.0.1:9/trackers.txt".into()],
+            )
+            .await;
+        assert!(err.is_err());
+        assert!(cache.entries.lock().await.is_empty());
     }
 }

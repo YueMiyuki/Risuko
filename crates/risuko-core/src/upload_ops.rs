@@ -88,23 +88,36 @@ fn apply_sink_secrets(config: &mut SinkConfig, secrets: &Value) {
 }
 
 async fn persist_sink_secrets(
-    vault: &VaultManager,
+    vault: &Arc<VaultManager>,
     mgr: &UploadSinkManager,
     id: &str,
     config: &SinkConfig,
 ) {
     match extract_sink_secrets(config) {
         Some(v) => {
-            if vault.enabled() && vault.put_sink(id, &v).is_ok() {
+            let vault_clone = vault.clone();
+            let id_owned = id.to_string();
+            let v_clone = v.clone();
+            let saved_in_vault = tokio::task::spawn_blocking(move || {
+                vault_clone.enabled() && vault_clone.put_sink(&id_owned, &v_clone).is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if saved_in_vault {
                 let _ = mgr.remove_sink_secret_fallback(id).await;
                 return;
             }
             let _ = mgr.put_sink_secret_fallback(id, &v).await;
         }
         None => {
-            if vault.enabled() {
-                let _ = vault.remove_sink(id);
-            }
+            let vault_clone = vault.clone();
+            let id_owned = id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                if vault_clone.enabled() {
+                    let _ = vault_clone.remove_sink(&id_owned);
+                }
+            })
+            .await;
             let _ = mgr.remove_sink_secret_fallback(id).await;
         }
     }
@@ -134,7 +147,7 @@ pub async fn rehydrate_upload_sinks(mgr: &UploadSinkManager, vault: &Arc<VaultMa
 
 pub async fn add_sink(
     mgr: &UploadSinkManager,
-    vault: &VaultManager,
+    vault: &Arc<VaultManager>,
     mut record: UploadSinkRecord,
     login_from: Option<String>,
 ) -> Result<UploadSinkRecord, String> {
@@ -153,7 +166,7 @@ pub async fn add_sink(
 
 pub async fn update_sink(
     mgr: &UploadSinkManager,
-    vault: &VaultManager,
+    vault: &Arc<VaultManager>,
     mut record: UploadSinkRecord,
 ) -> Result<(), String> {
     let saved = mgr
@@ -164,8 +177,16 @@ pub async fn update_sink(
     if saved.is_some_and(|s| same_sink_destination(&s.config, &record.config)) {
         if let Some(secrets) = mgr.get_sink_secret_fallback(&record.id).await {
             apply_sink_secrets(&mut record.config, &secrets);
-        } else if vault.enabled() {
-            if let Ok(Some(secrets)) = vault.get_sink(&record.id) {
+        } else {
+            let vault_clone = vault.clone();
+            let id_owned = record.id.clone();
+            if let Ok(Some(Ok(Some(secrets)))) = tokio::task::spawn_blocking(move || {
+                vault_clone
+                    .enabled()
+                    .then(|| vault_clone.get_sink(&id_owned))
+            })
+            .await
+            {
                 apply_sink_secrets(&mut record.config, &secrets);
             }
         }
@@ -179,11 +200,16 @@ pub async fn update_sink(
 
 pub async fn remove_sink(
     mgr: &UploadSinkManager,
-    vault: &VaultManager,
+    vault: &Arc<VaultManager>,
     id: &str,
 ) -> Result<(), String> {
     mgr.remove_sink(id).await?;
-    let _ = vault.remove_sink(id);
+    let vault_clone = vault.clone();
+    let id_owned = id.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = vault_clone.remove_sink(&id_owned);
+    })
+    .await;
     Ok(())
 }
 

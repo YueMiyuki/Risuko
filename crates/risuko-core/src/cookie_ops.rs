@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
 use risuko_cookies::{cookies_for_url, list_browsers, BrowserInfo};
@@ -5,8 +6,11 @@ use risuko_engine::engine;
 use risuko_engine::engine::cookie_store::{eligible_cookies, CookieEntry, StoredCookie};
 use risuko_http::Url;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "android"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(not(target_os = "android"))]
 use tokio::net::TcpListener;
+#[cfg(not(target_os = "android"))]
 use tokio::time::timeout;
 
 pub const APP_BOUND_COOKIES_ERROR: &str = "APP_BOUND_COOKIES_UNSUPPORTED";
@@ -196,24 +200,48 @@ pub async fn retry_with_cookies(gid: &str, payload: RetryWithCookiesPayload) -> 
 }
 
 pub async fn capture_user_agent() -> Result<String, String> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("bind localhost listener failed: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| format!("read local addr failed: {e}"))?
-        .port();
-    let _url = format!("http://127.0.0.1:{port}/risuko-ua-capture");
+    #[cfg(target_os = "android")]
+    {
+        Err("Browser User-Agent capture is not supported on Android".to_string())
+    }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = open::that(&_url);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind localhost listener failed: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("read local addr failed: {e}"))?
+            .port();
+        let url = format!("http://127.0.0.1:{port}/risuko-ua-capture");
+        open::that(&url).map_err(|e| format!("failed to open browser: {e}"))?;
+        capture_user_agent_from_listener(listener, Duration::from_secs(60)).await
     }
-    timeout(Duration::from_secs(60), async {
+}
+
+#[cfg(not(target_os = "android"))]
+async fn capture_user_agent_from_listener(
+    listener: TcpListener,
+    overall_timeout: Duration,
+) -> Result<String, String> {
+    timeout(overall_timeout, async {
+        let mut accept_errors = 0u32;
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                continue;
+            let (mut stream, _) = match listener.accept().await {
+                Ok(conn) => {
+                    accept_errors = 0;
+                    conn
+                }
+                Err(e) => {
+                    accept_errors += 1;
+                    if accept_errors >= 5 {
+                        return Err(format!("accept failed: {e}"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             };
-            let mut buf = vec![0u8; 4096];
+            let mut buf = vec![0u8; 16 * 1024];
             let mut total = 0usize;
             let parsed = loop {
                 match timeout(Duration::from_secs(5), stream.read(&mut buf[total..])).await {
@@ -234,25 +262,30 @@ pub async fn capture_user_agent() -> Result<String, String> {
                     _ => break None,
                 }
             };
-            let body = "<!doctype html><meta charset=utf-8><title>Risuko</title><h1>User-Agent captured</h1><script>setTimeout(()=>window.close(),1500)</script>";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
+            let valid_ua = parsed
+                .filter(|(path, ua)| path.starts_with("/risuko-ua-capture") && !ua.is_empty())
+                .map(|(_, ua)| ua);
+            if let Some(ua) = valid_ua {
+                let body = "<!doctype html><meta charset=utf-8><title>Risuko</title><h1>User-Agent captured</h1><script>setTimeout(()=>window.close(),1500)</script>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return Ok(ua);
+            }
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.shutdown().await;
-            if let Some((path, ua)) = parsed {
-                if path.starts_with("/risuko-ua-capture") && !ua.is_empty() {
-                    return ua;
-                }
-            }
         }
     })
     .await
-    .map_err(|_| "timed out waiting for browser to open the capture URL".to_string())
+    .map_err(|_| "timed out waiting for browser to open the capture URL".to_string())?
 }
 
+#[cfg(not(target_os = "android"))]
 fn parse_ua_request(buf: &[u8]) -> Option<(String, String)> {
     let text = std::str::from_utf8(buf).ok()?;
     let mut lines = text.split("\r\n");
@@ -266,4 +299,40 @@ fn parse_ua_request(buf: &[u8]) -> Option<(String, String)> {
         }
     }
     None
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capture_user_agent_rejects_missing_ua_and_accepts_large_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(capture_user_agent_from_listener(
+            listener,
+            Duration::from_secs(5),
+        ));
+
+        let mut s1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s1.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r1 = Vec::new();
+        s1.read_to_end(&mut r1).await.unwrap();
+        assert!(String::from_utf8_lossy(&r1).starts_with("HTTP/1.1 404"));
+
+        let mut s2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let pad = "x".repeat(6000);
+        let req = format!(
+            "GET /risuko-ua-capture HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {pad}\r\nUser-Agent: RisukoTest/1.0\r\n\r\n"
+        );
+        s2.write_all(req.as_bytes()).await.unwrap();
+        let mut r2 = Vec::new();
+        s2.read_to_end(&mut r2).await.unwrap();
+        assert!(String::from_utf8_lossy(&r2).starts_with("HTTP/1.1 200"));
+
+        let ua = task.await.unwrap().unwrap();
+        assert_eq!(ua, "RisukoTest/1.0");
+    }
 }

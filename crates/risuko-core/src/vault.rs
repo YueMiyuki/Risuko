@@ -75,6 +75,10 @@ impl VaultManager {
         *self.enabled.get_or_init(Self::probe)
     }
 
+    pub fn enabled_if_ready(&self) -> Option<bool> {
+        self.enabled.get().copied()
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(enabled: bool) -> Self {
         Self {
@@ -166,7 +170,10 @@ mod tests {
 
     #[test]
     fn disabled_vault_behavior() {
+        let fresh = VaultManager::new();
+        assert_eq!(fresh.enabled_if_ready(), None);
         let m = VaultManager::for_test(false);
+        assert_eq!(m.enabled_if_ready(), Some(false));
         assert!(!m.enabled());
         assert!(m.put("id", &json!({"k": "v"})).is_err());
         assert_eq!(m.get("id").unwrap(), None);
