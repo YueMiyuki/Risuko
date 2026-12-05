@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use http::HeaderValue;
 use url::{Host, Url};
 
+const MAX_COOKIE_LIFETIME_SECS: u64 = 400 * 86_400;
+
 struct StoredCookie {
     name: String,
     value: String,
@@ -77,7 +79,13 @@ impl Jar {
                                         expired = true;
                                         None
                                     }
-                                    Ok(v) => Some(UNIX_EPOCH + Duration::from_secs(v as u64)),
+                                    Ok(v) => {
+                                        let max_secs = (now_secs.max(0) as u64)
+                                            .saturating_add(MAX_COOKIE_LIFETIME_SECS);
+                                        UNIX_EPOCH.checked_add(Duration::from_secs(
+                                            (v as u64).min(max_secs),
+                                        ))
+                                    }
                                     Err(_) => None,
                                 }
                             };
@@ -153,29 +161,27 @@ impl Jar {
         let is_secure = matches!(url.scheme(), "https" | "wss");
         let now = SystemTime::now();
         let store = self.inner.lock().ok()?;
+        let mut matched: Vec<&StoredCookie> = store
+            .iter()
+            .filter(|c| {
+                !c.expires_at.is_some_and(|exp| exp <= now)
+                    && (!c.secure || is_secure)
+                    && domain_matches(&req_host, &c.domain, c.host_only)
+                    && path_matches(req_path, &c.path)
+            })
+            .collect();
+        if matched.is_empty() {
+            return None;
+        }
+        matched.sort_by_key(|a| std::cmp::Reverse(a.path.len()));
         let mut s = String::new();
-        for c in store.iter() {
-            if c.expires_at.is_some_and(|exp| exp <= now) {
-                continue;
-            }
-            if c.secure && !is_secure {
-                continue;
-            }
-            if !domain_matches(&req_host, &c.domain, c.host_only) {
-                continue;
-            }
-            if !path_matches(req_path, &c.path) {
-                continue;
-            }
+        for c in matched {
             if !s.is_empty() {
                 s.push_str("; ");
             }
             s.push_str(&c.name);
             s.push('=');
             s.push_str(&c.value);
-        }
-        if s.is_empty() {
-            return None;
         }
         HeaderValue::from_str(&s).ok()
     }
@@ -305,10 +311,17 @@ fn parse_set_cookie(
 
     let (domain, host_only) = match domain_attr {
         Some(dom) => {
-            if spans_unrelated_sites(&dom, url) || !domain_matches(req_host, &dom, false) {
+            if is_host_only_domain(&dom) {
+                if dom == req_host {
+                    (req_host.to_string(), true)
+                } else {
+                    return None;
+                }
+            } else if !domain_matches(req_host, &dom, false) {
                 return None;
+            } else {
+                (dom, false)
             }
-            (dom, false)
         }
         None => (req_host.to_string(), true),
     };
@@ -316,7 +329,10 @@ fn parse_set_cookie(
     let path = path_attr.unwrap_or_else(|| default_path(url.path()));
     let (final_expires, remove) = match max_age {
         Some(secs) if secs <= 0 => (None, true),
-        Some(secs) => (Some(now + Duration::from_secs(secs as u64)), false),
+        Some(secs) => {
+            let clamped = (secs as u64).min(MAX_COOKIE_LIFETIME_SECS);
+            (now.checked_add(Duration::from_secs(clamped)), false)
+        }
         None => match expires_at {
             Some(ts) if ts <= now => (Some(ts), true),
             other => (other, false),
@@ -401,7 +417,7 @@ fn parse_cookie_date(input: &str) -> Option<SystemTime> {
     if secs < 0 {
         Some(UNIX_EPOCH)
     } else {
-        Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+        UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
     }
 }
 
@@ -506,20 +522,26 @@ static PUBLIC_SUFFIXES: LazyLock<Option<PslRules>> = LazyLock::new(|| {
     Some(PslRules::parse(&raw))
 });
 
-fn spans_unrelated_sites(domain: &str, url: &Url) -> bool {
+fn is_host_only_domain(domain: &str) -> bool {
     let domain = domain.trim_matches('.').to_ascii_lowercase();
-    if url
-        .host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case(&domain))
-    {
-        return false;
-    }
-    if !domain.contains('.') {
+    if domain.is_empty() || !domain.contains('.') || domain.parse::<std::net::IpAddr>().is_ok() {
         return true;
     }
     PUBLIC_SUFFIXES
         .as_ref()
         .is_some_and(|rules| rules.is_public_suffix(&domain))
+}
+
+#[cfg(test)]
+fn spans_unrelated_sites(domain: &str, url: &Url) -> bool {
+    let domain = domain.trim_matches('.').to_ascii_lowercase();
+    if url
+        .host_str()
+        .is_some_and(|host| normalize_host(host) == domain)
+    {
+        return false;
+    }
+    is_host_only_domain(&domain)
 }
 
 pub(crate) type SharedJar = Arc<Jar>;
@@ -677,5 +699,52 @@ mod tests {
         let merged = merged.to_str().unwrap();
         assert!(merged.contains("live=yes"));
         assert!(merged.contains("loaded=1"));
+    }
+
+    #[test]
+    fn huge_max_age_and_netscape_expiry_do_not_overflow() {
+        let jar = Jar::new();
+        let url = Url::parse("https://example.com/").unwrap();
+        let header = HeaderValue::from_static("huge=1; Max-Age=9223372036854775807");
+        jar.set_cookies(&mut std::iter::once(&header), &url);
+        assert_eq!(jar.cookies(&url).unwrap().to_str().unwrap(), "huge=1");
+
+        let netscape = ".example.com\tTRUE\t/\tFALSE\t9223372036854775807\tnet\t2\n";
+        let jar2 = Jar::new();
+        assert_eq!(jar2.load_netscape(netscape.as_bytes()).unwrap(), 1);
+        assert_eq!(jar2.cookies(&url).unwrap().to_str().unwrap(), "net=2");
+    }
+
+    #[test]
+    fn public_suffix_domain_matching_request_host_stays_host_only() {
+        let jar = Jar::new();
+        let apex = Url::parse("https://github.io/").unwrap();
+        let header = HeaderValue::from_static("sid=secret; Domain=github.io; Path=/");
+        jar.set_cookies(&mut std::iter::once(&header), &apex);
+        assert_eq!(jar.cookies(&apex).unwrap().to_str().unwrap(), "sid=secret");
+        let sub = Url::parse("https://attacker.github.io/").unwrap();
+        assert!(jar.cookies(&sub).is_none());
+
+        let local = Url::parse("http://localhost/").unwrap();
+        let h_local = HeaderValue::from_static("dev=1; Domain=localhost; Path=/");
+        jar.set_cookies(&mut std::iter::once(&h_local), &local);
+        assert_eq!(jar.cookies(&local).unwrap().to_str().unwrap(), "dev=1");
+        assert!(jar
+            .cookies(&Url::parse("http://sub.localhost/").unwrap())
+            .is_none());
+    }
+
+    #[test]
+    fn cookies_are_ordered_longest_path_first() {
+        let jar = Jar::new();
+        let url = Url::parse("https://example.com/a/b/c").unwrap();
+        for raw in ["root=1; Path=/", "deep=3; Path=/a/b", "mid=2; Path=/a"] {
+            let header = HeaderValue::from_static(raw);
+            jar.set_cookies(&mut std::iter::once(&header), &url);
+        }
+        assert_eq!(
+            jar.cookies(&url).unwrap().to_str().unwrap(),
+            "deep=3; mid=2; root=1"
+        );
     }
 }
