@@ -1,0 +1,208 @@
+package app.risuko.mobile
+
+import app.risuko.mobile.bridge.RisukoBridge
+import app.risuko.mobile.bridge.RisukoViewModel
+import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.bridge.optNullableString
+import app.risuko.mobile.ui.screens.selectAxisLabels
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Locale
+
+class RisukoModelsTest {
+    @Test
+    fun parseEnvelopeHandlesOkAndErr() {
+        val ok = RisukoBridge.parseEnvelope("""{"ok":true}""")
+        assertTrue(ok.isSuccess)
+        assertEquals(true, ok.getOrThrow().optBoolean("ok"))
+
+        val err = RisukoBridge.parseEnvelope("""{"err":"boom"}""")
+        assertTrue(err.isFailure)
+        assertEquals("boom", err.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun parseCallEnvelopeUnwrapsValue() {
+        val obj = RisukoBridge.parseCallEnvelope("""{"ok":{"count":3}}""")
+        assertTrue(obj.isSuccess)
+        assertEquals(3, (obj.getOrThrow() as JSONObject).optInt("count"))
+
+        val err = RisukoBridge.parseCallEnvelope("""{"err":"denied"}""")
+        assertTrue(err.isFailure)
+        assertEquals("denied", err.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun parseTaskListExtractsMetadataAndProgress() {
+        val raw = JSONArray().put(
+            JSONObject()
+                .put("gid", "abc123")
+                .put("status", "active")
+                .put("dir", "/storage/emulated/0/Download/Risuko")
+                .put("totalLength", "1048576")
+                .put("completedLength", "524288")
+                .put("downloadSpeed", "262144")
+                .put("uploadSpeed", "0")
+                .put(
+                    "files",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("path", "/storage/emulated/0/Download/Risuko/ubuntu.iso.part")
+                            .put("uris", JSONArray().put(JSONObject().put("uri", "https://example.com/ubuntu.iso"))),
+                    ),
+                ),
+        )
+        val parsed = RisukoViewModel.parseTaskList(raw)
+        assertEquals(1, parsed.size)
+        val item = parsed[0]
+        assertEquals("abc123", item.gid)
+        assertEquals("ubuntu.iso", item.name)
+        assertEquals("HTTP", item.protocol)
+        assertEquals(0.5f, item.progress, 0.001f)
+    }
+
+    @Test
+    fun formatBytesFormatsUnits() {
+        assertEquals("512 B", RisukoViewModel.formatBytes(512L))
+        assertEquals("2.0 KB", RisukoViewModel.formatBytes(2048L))
+        assertEquals("1.5 MB", RisukoViewModel.formatBytes((1.5 * 1024 * 1024).toLong()))
+        assertEquals("2.00 GB", RisukoViewModel.formatBytes(2L * 1024L * 1024L * 1024L))
+    }
+
+    @Test
+    fun cleanStringHelpersIgnoreJsonNulls() {
+        val obj = JSONObject("""{"out":null,"error":null,"name":"file.bin","nullText":"null"}""")
+        assertEquals("", obj.optCleanString("out"))
+        assertEquals("fallback", obj.optCleanString("error", "fallback"))
+        assertNull(obj.optNullableString("error"))
+        assertNull(obj.optNullableString("nullText"))
+        assertEquals("file.bin", obj.optNullableString("name"))
+    }
+
+    @Test
+    fun parseTaskListHandlesJsonNullFieldsWithoutShowingNull() {
+        val raw = JSONArray(
+            """[{
+                "gid":"g1",
+                "status":"active",
+                "dir":"/storage/emulated/0/Download/Risuko",
+                "bittorrent":null,
+                "errorMessage":null,
+                "totalLength":"100",
+                "completedLength":"50",
+                "files":[{"path":null,"uris":[{"uri":"https://example.com/demo.zip"}]}]
+            }]""",
+        )
+        val parsed = RisukoViewModel.parseTaskList(raw)
+        assertEquals(1, parsed.size)
+        assertEquals("https://example.com/demo.zip", parsed[0].name)
+        assertNull(parsed[0].errorMessage)
+    }
+
+    @Test
+    fun selectAxisLabelsShowsAllSevenDaysAndThinsThirtyDaysWithoutOverlap() {
+        val weekLabels = listOf("11-29", "11-30", "12-01", "12-02", "12-03", "12-04", "12-05")
+        val weekSlot = 328f / 7f
+        val weekCenters = FloatArray(7) { (it + 0.5f) * weekSlot }
+        val weekWidths = FloatArray(7) { 32f }
+        val weekPicked = selectAxisLabels(weekCenters, weekWidths, weekLabels, 328f, 6f)
+        assertEquals(7, weekPicked.size)
+
+        val monthLabels = (1..30).map { "11-%02d".format(it) }
+        val monthSlot = 328f / 30f
+        val monthCenters = FloatArray(30) { (it + 0.5f) * monthSlot }
+        val monthWidths = FloatArray(30) { 32f }
+        val monthPicked = selectAxisLabels(monthCenters, monthWidths, monthLabels, 328f, 6f)
+        assertTrue(monthPicked.size in 5..10)
+        assertEquals(29, monthPicked.last().index)
+        for (i in 0 until monthPicked.size - 1) {
+            val rightEdge = monthPicked[i].leftPx + monthWidths[monthPicked[i].index]
+            assertTrue(rightEdge + 6f <= monthPicked[i + 1].leftPx + 0.01f)
+        }
+
+        val dupLabels = listOf("12-03", "12-03", "12-04", "12-04", "12-05", "12-05")
+        val dupSlot = 300f / 6f
+        val dupCenters = FloatArray(6) { (it + 0.5f) * dupSlot }
+        val dupWidths = FloatArray(6) { 32f }
+        val dupPicked = selectAxisLabels(dupCenters, dupWidths, dupLabels, 300f, 6f)
+        assertEquals(listOf("12-03", "12-04", "12-05"), dupPicked.map { dupLabels[it.index] })
+    }
+
+    @Test
+    fun parseTaskListMapsProtocolBadgesFromKindAndUri() {
+        val cases = listOf(
+            Triple("torrent", "https://example.com/a.torrent", "BT"),
+            Triple("torrent", "magnet:?xt=urn:btih:abc", "Magnet"),
+            Triple("ed2k", "ed2k://|file|a|1|h|/", "eD2K"),
+            Triple("usenet", "", "Usenet"),
+            Triple("ftp", "ftp://host/file.bin", "FTP"),
+            Triple("ftp", "sftp://host/file.bin", "SFTP"),
+            Triple("ftp", "ftps://host/file.bin", "FTPS"),
+            Triple("m3u8", "https://example.com/live.m3u8", "HLS"),
+            Triple("metalink", "https://example.com/a.meta4", "Metalink"),
+            Triple("media", "https://example.com/video", "Media"),
+            Triple("adc", "adc://hub", "ADC"),
+            Triple("gnutella", "urn:sha1:abc", "Gnutella"),
+            Triple("g2", "g2://node", "G2"),
+            Triple("http", "https://example.com/file.zip", "HTTP"),
+        )
+        val arr = JSONArray()
+        cases.forEachIndexed { idx, (kind, uri, _) ->
+            val files = if (uri.isNotEmpty()) {
+                JSONArray().put(JSONObject().put("uris", JSONArray().put(JSONObject().put("uri", uri))))
+            } else {
+                JSONArray()
+            }
+            arr.put(
+                JSONObject()
+                    .put("gid", "g$idx")
+                    .put("status", "active")
+                    .put("kind", kind)
+                    .put("files", files),
+            )
+        }
+        val parsed = RisukoViewModel.parseTaskList(arr)
+        assertEquals(cases.size, parsed.size)
+        cases.forEachIndexed { idx, (_, _, expected) ->
+            assertEquals("case $idx", expected, parsed[idx].protocol)
+        }
+    }
+
+    @Test
+    fun formatBytesIsLocaleIndependent() {
+        val prev = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.FRANCE)
+            assertEquals("512 B", RisukoViewModel.formatBytes(512L))
+            assertEquals("2.0 KB", RisukoViewModel.formatBytes(2048L))
+            assertEquals("1.5 MB", RisukoViewModel.formatBytes((1.5 * 1024 * 1024).toLong()))
+            assertEquals("2.00 GB", RisukoViewModel.formatBytes(2L * 1024L * 1024L * 1024L))
+        } finally {
+            Locale.setDefault(prev)
+        }
+    }
+
+    @Test
+    fun sanitizeStageFilenameStripsUnsafeCharsAndPreservesExtension() {
+        assertEquals("shared-file", MainActivity.sanitizeStageFilename("..."))
+        assertEquals("a_b_c.torrent", MainActivity.sanitizeStageFilename("a/b:c\u0000\n.torrent"))
+        val longName = "a".repeat(200) + ".metalink"
+        val sanitized = MainActivity.sanitizeStageFilename(longName)
+        assertTrue(sanitized.length <= 120)
+        assertTrue(sanitized.endsWith(".metalink"))
+    }
+
+    @Test
+    fun eventNotificationIdNeverCollidesWithForegroundNotificationId() {
+        for (gid in listOf("", "abc", "0", "4737", "deadbeef12345678")) {
+            val id = RisukoForegroundService.eventNotificationId(gid)
+            assertNotEquals(4737, id)
+            assertTrue(id >= 10_000)
+        }
+    }
+}

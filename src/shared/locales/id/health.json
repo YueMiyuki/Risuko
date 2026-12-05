@@ -1,0 +1,58 @@
+{
+	"title": "Pemeriksaan Kesehatan",
+	"subtitle": "Periksa status mesin, jaringan, dan sistem",
+	"run-all": "Jalankan semua pemeriksaan",
+	"inspect-logs": "Periksa log",
+	"run-group": "Jalankan",
+	"last-run": "Pemeriksaan terakhir",
+	"never-run": "Tidak pernah",
+	"collapse": "Ciutkan",
+	"expand": "Luaskan",
+	"justNow": "baru saja",
+	"secondsAgo": "{{count}} dtk lalu",
+	"minutesAgo": "{{count}} mnt lalu",
+	"hoursAgo": "{{count}} jam lalu",
+	"loading": "Menjalankan pemeriksaan…",
+	"error": "Pemeriksaan gagal: {{error}}",
+	"logs-title": "Log aplikasi",
+	"logs-file": "Berkas log",
+	"logs-level": "Tingkat",
+	"logs-all-levels": "Semua tingkat",
+	"logs-search": "Cari log",
+	"logs-search-placeholder": "Saring pesan...",
+	"logs-refresh": "Segarkan log",
+	"logs-loading": "Memuat log...",
+	"logs-no-files": "Tidak ada berkas log",
+	"logs-empty": "Tidak ada entri yang cocok dengan filter",
+	"logs-error": "Log tidak dapat dibaca: {{error}}",
+	"logs-truncated": "Hanya bagian terbaru yang dibatasi dari berkas ini yang ditampilkan.",
+	"log-levels": {
+		"trace": "Jejak",
+		"debug": "Debug",
+		"info": "Info",
+		"warn": "Peringatan",
+		"error": "Kesalahan",
+		"unknown": "Tidak diketahui"
+	},
+	"statuses": {
+		"ok": "Sehat",
+		"warn": "Peringatan",
+		"fail": "Gagal",
+		"skipped": "Tidak aktif"
+	},
+	"categories": {
+		"general": "Umum",
+		"network": "Jaringan",
+		"bittorrent": "BitTorrent",
+		"disk": "Disk",
+		"system": "Sistem",
+		"config": "Konfigurasi",
+		"logs": "Log",
+		"tools": "Alat"
+	},
+	"fixes": {
+		"open-preference": "Buka preferensi",
+		"restart-engine": "Mulai ulang mesin",
+		"open-log-dir": "Buka folder log"
+	}
+}

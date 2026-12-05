@@ -1,0 +1,311 @@
+package app.risuko.mobile.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import app.risuko.mobile.bridge.RisukoViewModel
+import app.risuko.mobile.bridge.TaskItemModel
+import app.risuko.mobile.ui.dialogs.AboutSheet
+import app.risuko.mobile.ui.dialogs.LegalGateDialog
+import app.risuko.mobile.ui.dialogs.LoginDialog
+import app.risuko.mobile.ui.dialogs.MissedSchedulesSheet
+import app.risuko.mobile.ui.screens.AddTaskSheet
+import app.risuko.mobile.ui.screens.EditTaskSheet
+import app.risuko.mobile.ui.screens.HealthScreen
+import app.risuko.mobile.ui.screens.QrScannerSheet
+import app.risuko.mobile.ui.screens.SettingsScreen
+import app.risuko.mobile.ui.screens.ShareScreen
+import app.risuko.mobile.ui.screens.StatsScreen
+import app.risuko.mobile.ui.screens.TaskDetailSheet
+import app.risuko.mobile.ui.screens.TasksScreen
+
+private enum class MobileTab { Tasks, Share, Stats, Settings }
+
+@Composable
+fun RisukoApp(
+    viewModel: RisukoViewModel,
+    onPickDirectory: ((String?) -> Unit) -> Unit,
+    onPickFiles: (List<String>, (List<String>) -> Unit) -> Unit,
+    onOpenExternalUrl: (String) -> Unit,
+    onRequestStorageAccess: () -> Boolean,
+    onFinishApp: () -> Unit,
+) {
+    val state by viewModel.state.collectAsState()
+    var currentTab by rememberSaveable { mutableStateOf(MobileTab.Tasks) }
+    var storagePrompted by rememberSaveable { mutableStateOf(false) }
+    var showAddSheet by remember { mutableStateOf(false) }
+    var detailGid by remember { mutableStateOf<String?>(null) }
+    var editTask by remember { mutableStateOf<TaskItemModel?>(null) }
+    var showHealth by remember { mutableStateOf(false) }
+    var showLogin by remember { mutableStateOf(false) }
+    var showAbout by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
+    var scannedShareCode by remember { mutableStateOf<String?>(null) }
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.toastMessage) {
+        val msg = state.toastMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearToast()
+        }
+    }
+
+    LaunchedEffect(state.pendingAddUri, state.pendingAddFiles, state.pendingShareCode) {
+        if (state.pendingAddUri != null || state.pendingAddFiles.isNotEmpty()) {
+            currentTab = MobileTab.Tasks
+            showAddSheet = true
+        } else if (state.pendingShareCode != null) {
+            scannedShareCode = state.pendingShareCode
+            currentTab = MobileTab.Share
+            viewModel.consumePendingIntents()
+        }
+    }
+
+    BackHandler {
+        when {
+            showHealth -> showHealth = false
+            state.selectedGids.isNotEmpty() -> viewModel.clearSelection()
+            currentTab != MobileTab.Tasks -> currentTab = MobileTab.Tasks
+            else -> {
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressMs < 2000L) {
+                    onFinishApp()
+                } else {
+                    lastBackPressMs = now
+                    viewModel.showToast(state.t("app.android-back-again-to-quit", "Swipe back again to quit Risuko"))
+                }
+            }
+        }
+    }
+
+    Scaffold(
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets.only(
+            WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom,
+        ),
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            if (!showHealth) {
+                NavigationBar {
+                    NavigationBarItem(
+                        selected = currentTab == MobileTab.Tasks,
+                        onClick = { currentTab = MobileTab.Tasks },
+                        icon = { Icon(RisukoIcons.Download, contentDescription = null) },
+                        label = { Text(state.t("app.nav-tasks", "Tasks")) },
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == MobileTab.Share,
+                        onClick = {
+                            currentTab = MobileTab.Share
+                            viewModel.refreshShares()
+                        },
+                        icon = { Icon(Icons.Default.Share, contentDescription = null) },
+                        label = { Text(state.t("app.nav-share", "Share")) },
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == MobileTab.Stats,
+                        onClick = {
+                            currentTab = MobileTab.Stats
+                            viewModel.refreshStats()
+                        },
+                        icon = { Icon(RisukoIcons.BarChart, contentDescription = null) },
+                        label = { Text(state.t("app.nav-stats", "Stats")) },
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == MobileTab.Settings,
+                        onClick = { currentTab = MobileTab.Settings },
+                        icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                        label = { Text(state.t("app.nav-settings", "Settings")) },
+                    )
+                }
+            }
+        },
+        floatingActionButton = {
+            if (!showHealth && currentTab == MobileTab.Tasks && state.selectedGids.isEmpty()) {
+                ExtendedFloatingActionButton(
+                    onClick = {
+                        if (!storagePrompted) {
+                            storagePrompted = true
+                            onRequestStorageAccess()
+                        }
+                        showAddSheet = true
+                    },
+                    icon = { Icon(Icons.Default.Add, contentDescription = null) },
+                    text = { Text(state.t("task.new-task", "Add")) },
+                )
+            }
+        },
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .padding(padding)
+                .consumeWindowInsets(padding),
+        ) {
+            if (showHealth) {
+                HealthScreen(
+                    state = state,
+                    viewModel = viewModel,
+                    onBack = { showHealth = false },
+                )
+            } else {
+                AnimatedContent(
+                    targetState = currentTab,
+                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                    label = "mobile-tab-transition",
+                ) { tab ->
+                    when (tab) {
+                        MobileTab.Tasks -> TasksScreen(
+                            state = state,
+                            viewModel = viewModel,
+                            onOpenDetail = { detailGid = it },
+                            onEditTask = { editTask = it },
+                        )
+                        MobileTab.Share -> ShareScreen(
+                            state = state,
+                            viewModel = viewModel,
+                            initialCode = scannedShareCode,
+                            onConsumeCode = { scannedShareCode = null },
+                            onPickFiles = { cb -> onPickFiles(listOf("*/*"), cb) },
+                            onPickDirectory = onPickDirectory,
+                            onRequestStorageAccess = onRequestStorageAccess,
+                            onOpenQrScanner = { showQrScanner = true },
+                            onOpenLogin = { showLogin = true },
+                        )
+                        MobileTab.Stats -> StatsScreen(state = state, viewModel = viewModel)
+                        MobileTab.Settings -> SettingsScreen(
+                            state = state,
+                            viewModel = viewModel,
+                            onPickDirectory = onPickDirectory,
+                            onOpenLogin = { showLogin = true },
+                            onOpenHealth = {
+                                viewModel.runHealthChecks(false)
+                                showHealth = true
+                            },
+                            onOpenAbout = { showAbout = true },
+                            onRequestStorageAccess = onRequestStorageAccess,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showAddSheet) {
+        AddTaskSheet(
+            state = state,
+            viewModel = viewModel,
+            initialUri = state.pendingAddUri,
+            initialFiles = state.pendingAddFiles,
+            onPickDirectory = onPickDirectory,
+            onPickMetadataFiles = { cb ->
+                onPickFiles(
+                    listOf("application/x-bittorrent", "application/x-nzb", "application/metalink4+xml", "*/*"),
+                    cb,
+                )
+            },
+            onDismiss = {
+                showAddSheet = false
+                viewModel.consumePendingIntents()
+            },
+        )
+    }
+
+    detailGid?.let { gid ->
+        TaskDetailSheet(
+            gid = gid,
+            state = state,
+            onDismiss = { detailGid = null },
+            onChanged = { viewModel.refreshTasks() },
+        )
+    }
+
+    editTask?.let { task ->
+        EditTaskSheet(
+            task = task,
+            state = state,
+            onDismiss = { editTask = null },
+            onSaved = {
+                editTask = null
+                viewModel.refreshTasks()
+            },
+        )
+    }
+
+    if (showQrScanner) {
+        QrScannerSheet(
+            state = state,
+            onScanned = { code ->
+                showQrScanner = false
+                scannedShareCode = code
+            },
+            onDismiss = { showQrScanner = false },
+        )
+    }
+
+    if (showLogin) {
+        LoginDialog(
+            state = state,
+            onOpenExternalUrl = onOpenExternalUrl,
+            onChanged = { viewModel.refreshAuth() },
+            onDismiss = { showLogin = false },
+        )
+    }
+
+    if (showAbout) {
+        AboutSheet(
+            state = state,
+            onOpenUrl = onOpenExternalUrl,
+            onDismiss = { showAbout = false },
+        )
+    }
+
+    if (state.missedScheduleGids.isNotEmpty()) {
+        MissedSchedulesSheet(
+            state = state,
+            gids = state.missedScheduleGids,
+            onStartAll = { viewModel.startMissedSchedules(state.missedScheduleGids) },
+            onDismiss = { viewModel.dismissMissedSchedules() },
+        )
+    }
+
+    if (state.initialized && !state.legalAccepted) {
+        LegalGateDialog(
+            state = state,
+            onOpenExternalUrl = onOpenExternalUrl,
+            onAccept = { viewModel.acceptLegal() },
+            onDecline = { viewModel.stopEngine { onFinishApp() } },
+        )
+    }
+}

@@ -5,10 +5,13 @@ import { pathToFileURL } from "node:url";
 
 import { normalizeVersion } from "./set-version.mjs";
 
-export const METAINFO = "src-tauri/linux/app.risuko.Risuko.metainfo.xml";
+export const METAINFO = "crates/linux/app.risuko.Risuko.metainfo.xml";
 
 function escapeXml(text) {
-	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+	return text
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;");
 }
 
 export function releaseNotes(text) {
@@ -18,15 +21,24 @@ export function releaseNotes(text) {
 	const start = lines.findIndex((line) => /^#+\s*What's Changed/i.test(line));
 	if (start === -1) {
 		const summary = lines
-			.filter((line) => line && !line.startsWith("#") && !line.startsWith("**Full Changelog**"))
+			.filter(
+				(line) =>
+					line &&
+					!line.startsWith("#") &&
+					!line.startsWith("**Full Changelog**"),
+			)
 			.join(" ");
 		return summary ? [summary] : [];
 	}
 	const notes = [];
 	for (const line of lines.slice(start + 1)) {
-		if (line.startsWith("#") || line.startsWith("**Full Changelog**")) break;
+		if (line.startsWith("#") || line.startsWith("**Full Changelog**")) {
+			break;
+		}
 		const match = line.match(/^[*-]\s+(.+?)(?:\s+by\s+@\S+\s+in\s+\S+)?$/);
-		if (match) notes.push(match[1]);
+		if (match) {
+			notes.push(match[1]);
+		}
 	}
 	return notes;
 }
@@ -47,7 +59,11 @@ export function addRelease(xml, version, date, notes = []) {
 		const body =
 			notes.length === 1
 				? [`        <p>${escapeXml(notes[0])}</p>`]
-				: ["        <ul>", ...notes.map((note) => `          <li>${escapeXml(note)}</li>`), "        </ul>"];
+				: [
+						"        <ul>",
+						...notes.map((note) => `          <li>${escapeXml(note)}</li>`),
+						"        </ul>",
+					];
 		entry = [
 			`    <release version="${version}" date="${date}">`,
 			"      <description>",
@@ -60,10 +76,15 @@ export function addRelease(xml, version, date, notes = []) {
 	return xml.replace(/<releases>\n/, `<releases>\n${entry}`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (
+	process.argv[1] &&
+	import.meta.url === pathToFileURL(process.argv[1]).href
+) {
 	const [version, date, notesFile] = process.argv.slice(2);
 	if (!version || !date) {
-		console.error("Usage: node scripts/add-metainfo-release.mjs <version> <yyyy-mm-dd> [notes-file]");
+		console.error(
+			"Usage: node scripts/add-metainfo-release.mjs <version> <yyyy-mm-dd> [notes-file]",
+		);
 		process.exit(2);
 	}
 	const path = resolve(import.meta.dirname, "..", METAINFO);
@@ -74,6 +95,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		console.log(`${METAINFO} already lists ${version}`);
 	} else {
 		writeFileSync(path, next);
-		console.log(`Added ${version} (${date}) to ${METAINFO} with ${notes.length} note(s)`);
+		console.log(
+			`Added ${version} (${date}) to ${METAINFO} with ${notes.length} note(s)`,
+		);
 	}
 }

@@ -50,18 +50,27 @@ try {
 		"https://github.com/YueMiyuki/Risuko/releases/download/v1.2.3/Risuko_1.2.3_win32_x64.setup.exe",
 	);
 	assert.throws(() => buildManifest(dir, { repo: "x/y" }), /version required/);
-	assert.throws(() => buildManifest(dir, { version: "1.0.0" }), /repo .* required/);
+	assert.throws(
+		() => buildManifest(dir, { version: "1.0.0" }),
+		/repo .* required/,
+	);
 
 	const emptyDir = mkdtempSync(join(tmpdir(), "frag-empty-"));
 	try {
-		assert.throws(() => buildManifest(emptyDir, { version: "1.0.0", repo: "x/y" }), /no fragments/);
+		assert.throws(
+			() => buildManifest(emptyDir, { version: "1.0.0", repo: "x/y" }),
+			/no fragments/,
+		);
 	} finally {
 		rmSync(emptyDir, { recursive: true, force: true });
 	}
 
 	const badDir = mkdtempSync(join(tmpdir(), "frag-bad-"));
 	try {
-		writeFileSync(join(badDir, "bad.json"), JSON.stringify({ key: "linux-x86_64", asset: "a" }));
+		writeFileSync(
+			join(badDir, "bad.json"),
+			JSON.stringify({ key: "linux-x86_64", asset: "a" }),
+		);
 		assert.throws(
 			() => buildManifest(badDir, { version: "1.0.0", repo: "x/y" }),
 			/incomplete fragment/,
@@ -83,40 +92,44 @@ try {
 			() => buildManifest(dupDir, { version: "1.0.0", repo: "x/y" }),
 			/duplicate fragment key/,
 		);
-		} finally {
-			rmSync(dupDir, { recursive: true, force: true });
-		}
-
-		const weirdDir = mkdtempSync(join(tmpdir(), "frag-weird-"));
-		try {
-			writeFileSync(
-				join(weirdDir, "b.json"),
-				JSON.stringify({ key: "b", asset: "b.tar.gz", signature: "SIG_B" }),
-			);
-			writeFileSync(
-				join(weirdDir, "a.json"),
-				JSON.stringify({ key: "a", asset: "a.tar.gz", signature: "SIG_A" }),
-			);
-			writeFileSync(
-				join(weirdDir, "proto.json"),
-				JSON.stringify({
-					key: "__proto__",
-					asset: "proto.tar.gz",
-					signature: "SIG_P",
-				}),
-			);
-			const weird = buildManifest(weirdDir, {
-				version: "1.0.0",
-				repo: "x/y",
-			});
-			assert.equal(Object.getPrototypeOf(weird.platforms), null);
-			assert.deepEqual(Object.keys(weird.platforms), ["a", "b", "__proto__"]);
-			assert.equal(weird.platforms.__proto__.signature, "SIG_P");
-		} finally {
-			rmSync(weirdDir, { recursive: true, force: true });
-		}
-
-		console.log("ok");
 	} finally {
+		rmSync(dupDir, { recursive: true, force: true });
+	}
+
+	const weirdDir = mkdtempSync(join(tmpdir(), "frag-weird-"));
+	try {
+		writeFileSync(
+			join(weirdDir, "b.json"),
+			JSON.stringify({ key: "b", asset: "b.tar.gz", signature: "SIG_B" }),
+		);
+		writeFileSync(
+			join(weirdDir, "a.json"),
+			JSON.stringify({ key: "a", asset: "a.tar.gz", signature: "SIG_A" }),
+		);
+		writeFileSync(
+			join(weirdDir, "proto.json"),
+			JSON.stringify({
+				key: "__proto__",
+				asset: "proto.tar.gz",
+				signature: "SIG_P",
+			}),
+		);
+		const weird = buildManifest(weirdDir, {
+			version: "1.0.0",
+			repo: "x/y",
+		});
+		assert.equal(Object.getPrototypeOf(weird.platforms), null);
+		assert.deepEqual(Object.keys(weird.platforms), ["a", "b", "__proto__"]);
+		assert.equal(
+			Object.getOwnPropertyDescriptor(weird.platforms, "__proto__").value
+				.signature,
+			"SIG_P",
+		);
+	} finally {
+		rmSync(weirdDir, { recursive: true, force: true });
+	}
+
+	console.log("ok");
+} finally {
 	rmSync(dir, { recursive: true, force: true });
 }

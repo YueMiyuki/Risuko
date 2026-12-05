@@ -3,14 +3,13 @@
 	"vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
 	"files": {
 		"includes": [
-			"**/*.vue",
-			"**/*.ts",
-			"**/*.json",
-			"**/*.css",
 			"**/*.js",
+			"**/*.mjs",
+			"**/*.json",
 			"!!**/dist",
-			"!!src/renderer/pages/index/index.html",
-			"!!src/renderer/components/ui/*"
+			"!!**/node_modules",
+			"!!crates",
+			"!!android"
 		]
 	},
 	"formatter": { "enabled": true, "indentStyle": "tab" },
@@ -18,7 +17,6 @@
 		"enabled": true,
 		"rules": {
 			"preset": "recommended",
-			"suspicious": {},
 			"style": {
 				"noNonNullAssertion": "off",
 				"useBlockStatements": "error",
@@ -27,78 +25,16 @@
 		},
 		"includes": [
 			"**",
-			"!**/*.d.ts",
-			"!src/shared/locales/*",
+			"!src/shared/locales/**",
 			"!node_modules/",
 			"!dist",
-			"!src-tauri/",
-			"src/shared/locales/all.ts",
-			"src/shared/locales/app.ts",
-			"src/shared/locales/index.ts",
-			"src/shared/locales/LocaleManager.ts"
+			"!crates/",
+			"!android/"
 		]
 	},
-	"css": {
-		"parser": { "cssModules": false, "tailwindDirectives": true },
-		"formatter": { "enabled": true }
-	},
 	"javascript": {
-		"formatter": { "quoteStyle": "double" },
-		"globals": ["exports", "navigator", "window", "document"]
+		"formatter": { "quoteStyle": "double" }
 	},
-	"overrides": [
-		{
-			"includes": ["*.vue", "**/*.vue"],
-			"linter": {
-				"rules": {
-					"correctness": {
-						"noUnusedImports": "off",
-						"noUnusedVariables": "off"
-					}
-				}
-			}
-		},
-		{
-			"includes": ["src/**/*.{js,mjs,cjs,ts,mts,cts,vue}"],
-			"javascript": {
-				"globals": ["__static", "appId"]
-			},
-			"linter": {
-				"rules": {
-					"suspicious": { "noConsole": "warn" }
-				}
-			}
-		},
-		{
-			"includes": ["src/shared/utils/logger.ts"],
-			"linter": {
-				"rules": {
-					"suspicious": { "noConsole": "off" }
-				}
-			}
-		},
-		{
-			"includes": [
-				"src/renderer/components/ui/**/*.vue",
-				"src/renderer/components/ui/**/*.ts"
-			],
-			"linter": {
-				"rules": {
-					"correctness": { "noUnusedImports": "off" },
-					"style": { "useSymbolDescription": "off" }
-				}
-			}
-		},
-		{
-			"includes": ["**/*.css"],
-			"linter": {
-				"rules": {
-					"complexity": { "noImportantStyles": "off" },
-					"style": { "noDescendingSpecificity": "off" }
-				}
-			}
-		}
-	],
 	"assist": {
 		"enabled": true,
 		"actions": { "source": { "organizeImports": "on" } }

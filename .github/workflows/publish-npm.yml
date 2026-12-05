@@ -87,7 +87,7 @@ jobs:
   build-cli:
     name: CLI (${{ matrix.target }})
     needs: meta
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ github.event_name == 'workflow_run' && matrix.release_asset != '' && 'ubuntu-latest' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -96,57 +96,96 @@ jobs:
             os: macos-latest
             binary: risuko
             npm_dir: darwin-arm64
+            release_asset: risuko-cli-darwin-arm64.tar.gz
           - target: x86_64-apple-darwin
             os: macos-latest
             binary: risuko
             npm_dir: darwin-x64
+            release_asset: risuko-cli-darwin-x64.tar.gz
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             binary: risuko
             npm_dir: linux-x64-gnu
+            release_asset: risuko-cli-linux-x64.tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             binary: risuko
             npm_dir: linux-arm64-gnu
+            release_asset: risuko-cli-linux-arm64.tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             binary: risuko.exe
             npm_dir: win32-x64-msvc
+            release_asset: risuko-cli-win32-x64.zip
           - target: aarch64-pc-windows-msvc
             os: windows-latest
             binary: risuko.exe
             npm_dir: win32-arm64-msvc
+            release_asset: ""
 
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Reuse prebuilt CLI binary from GitHub Release
+        if: github.event_name == 'workflow_run' && matrix.release_asset != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.meta.outputs.version }}
+          ASSET: ${{ matrix.release_asset }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          mkdir -p staged
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --dir "$RUNNER_TEMP"
+          if [[ "$ASSET" == *.tar.gz ]]; then
+            tar -xzf "$RUNNER_TEMP/$ASSET" -C staged "$BINARY"
+          else
+            unzip -o "$RUNNER_TEMP/$ASSET" "$BINARY" -d staged
+          fi
+          test -s "staged/$BINARY"
+
+      - if: github.event_name != 'workflow_run' || matrix.release_asset == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.meta.outputs.sha }}
 
       - name: Stamp release version
+        if: github.event_name != 'workflow_run' || matrix.release_asset == ''
         run: node scripts/set-version.mjs "${{ needs.meta.outputs.version }}"
 
       - name: Setup Rust for ${{ matrix.target }}
+        if: github.event_name != 'workflow_run' || matrix.release_asset == ''
         uses: ./.github/actions/setup-rust-target
         with:
           target: ${{ matrix.target }}
           cache-key: cli-${{ matrix.target }}
+          sccache-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          use-zigbuild: ${{ runner.os == 'Linux' && 'true' || 'false' }}
 
       - name: Build risuko-cli
-        if: runner.os != 'Linux'
-        working-directory: src-tauri
-        run: cargo build --release --locked --target ${{ matrix.target }} -p risuko-cli
+        if: (github.event_name != 'workflow_run' || matrix.release_asset == '') && runner.os != 'Linux'
+        working-directory: crates
+        run: node ../scripts/cargo-env.mjs cargo build --release --locked --target ${{ matrix.target }} -p risuko-cli
 
       - name: Build risuko-cli (glibc 2.17)
-        if: runner.os == 'Linux'
+        if: (github.event_name != 'workflow_run' || matrix.release_asset == '') && runner.os == 'Linux'
         uses: ./.github/actions/build-cli-glibc
         with:
           target: ${{ matrix.target }}
+
+      - name: Stage built CLI binary
+        if: github.event_name != 'workflow_run' || matrix.release_asset == ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p staged
+          cp "crates/target/${{ matrix.target }}/release/${{ matrix.binary }}" "staged/${{ matrix.binary }}"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: cli-${{ matrix.npm_dir }}
-          path: src-tauri/target/${{ matrix.target }}/release/${{ matrix.binary }}
+          path: staged/${{ matrix.binary }}
 
   build-napi:
     name: NAPI (${{ matrix.target }})
@@ -194,11 +233,14 @@ jobs:
         with:
           target: ${{ matrix.target }}
           cache-key: napi-${{ matrix.target }}
+          sccache-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          use-zigbuild: ${{ runner.os == 'Linux' && 'true' || 'false' }}
 
       - name: Build risuko-napi
         if: runner.os != 'Linux'
-        working-directory: src-tauri
-        run: cargo build --release --locked --target ${{ matrix.target }} -p risuko-napi
+        working-directory: crates
+        run: node ../scripts/cargo-env.mjs cargo build --release --locked --target ${{ matrix.target }} -p risuko-napi
 
       - name: Build risuko-napi (glibc 2.17)
         if: runner.os == 'Linux'
@@ -212,11 +254,11 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ runner.os }}" == "Windows" ]]; then
-            src="src-tauri/target/${{ matrix.target }}/release/risuko_napi.dll"
+            src="crates/target/${{ matrix.target }}/release/risuko_napi.dll"
           elif [[ "${{ runner.os }}" == "macOS" ]]; then
-            src="src-tauri/target/${{ matrix.target }}/release/librisuko_napi.dylib"
+            src="crates/target/${{ matrix.target }}/release/librisuko_napi.dylib"
           else
-            src="src-tauri/target/${{ matrix.target }}/release/librisuko_napi.so"
+            src="crates/target/${{ matrix.target }}/release/librisuko_napi.so"
           fi
           cp "$src" "${{ matrix.node_file }}"
 

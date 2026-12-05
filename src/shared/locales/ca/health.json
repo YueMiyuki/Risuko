@@ -1,0 +1,58 @@
+{
+	"title": "Comprovacions de salut",
+	"subtitle": "Inspecciona l'estat del motor, la xarxa i el sistema",
+	"run-all": "Executa totes les comprovacions",
+	"inspect-logs": "Inspecciona els registres",
+	"run-group": "Executa",
+	"last-run": "Última comprovació",
+	"never-run": "Mai",
+	"collapse": "Replega",
+	"expand": "Expandeix",
+	"justNow": "ara mateix",
+	"secondsAgo": "fa {{count}} s",
+	"minutesAgo": "fa {{count}} min",
+	"hoursAgo": "fa {{count}} h",
+	"loading": "Executant comprovacions…",
+	"error": "Han fallat les comprovacions: {{error}}",
+	"logs-title": "Registres de l'aplicació",
+	"logs-file": "Fitxer de registre",
+	"logs-level": "Nivell",
+	"logs-all-levels": "Tots els nivells",
+	"logs-search": "Cerca als registres",
+	"logs-search-placeholder": "Filtra els missatges...",
+	"logs-refresh": "Actualitza els registres",
+	"logs-loading": "Carregant els registres...",
+	"logs-no-files": "No s'han trobat fitxers de registre",
+	"logs-empty": "No hi ha entrades que coincideixin amb els filtres",
+	"logs-error": "No s'han pogut llegir els registres: {{error}}",
+	"logs-truncated": "Només es mostra la part més recent i limitada del fitxer.",
+	"log-levels": {
+		"trace": "Traça",
+		"debug": "Depuració",
+		"info": "Informació",
+		"warn": "Avís",
+		"error": "Error",
+		"unknown": "Desconegut"
+	},
+	"statuses": {
+		"ok": "Correcte",
+		"warn": "Avís",
+		"fail": "Error",
+		"skipped": "Inactiu"
+	},
+	"categories": {
+		"general": "General",
+		"network": "Xarxa",
+		"bittorrent": "BitTorrent",
+		"disk": "Disc",
+		"system": "Sistema",
+		"config": "Configuració",
+		"logs": "Registres",
+		"tools": "Eines"
+	},
+	"fixes": {
+		"open-preference": "Obre preferències",
+		"restart-engine": "Reinicia el motor",
+		"open-log-dir": "Obre carpeta de registres"
+	}
+}

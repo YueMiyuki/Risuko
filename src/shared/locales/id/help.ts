@@ -1,7 +1,0 @@
-export default {
-	"official-website": "Risuko Website",
-	manual: "Panduan",
-	"release-notes": "Catatan Rilis...",
-	"report-problem": "Laporkan Masalah",
-	"toggle-dev-tools": "Alihkan Alat Pengembang",
-};

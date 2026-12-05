@@ -224,9 +224,16 @@ function localeDir(root, tag) {
 	return tags.includes(tag) ? join(root, tag) : undefined;
 }
 
+function isJsonLocaleDir(dir) {
+	return readdirSync(dir).some((file) => file.endsWith(".json"));
+}
+
 async function loadReference(root) {
 	const dir = join(root, REFERENCE);
 	const objects = await loadLocaleObjects(dir);
+	if (isJsonLocaleDir(dir)) {
+		return objects;
+	}
 	const order = parseAreaOrder(readFileSync(join(dir, "index.ts"), "utf8"));
 	if (order.length === 0) {
 		throw new Error(`${REFERENCE}/index.ts imports no areas`);
@@ -268,7 +275,17 @@ function nonStringLeaves(tag, locale) {
 
 function sourceProblems(tag, dir, reference) {
 	const problems = [];
+	const jsonMode = isJsonLocaleDir(dir);
 	for (const file of readdirSync(dir).sort()) {
+		if (jsonMode) {
+			if (!file.endsWith(".json")) {
+				continue;
+			}
+			if (!reference.has(basename(file, ".json"))) {
+				problems.push(`${tag}/${file}: not an ${REFERENCE} area`);
+			}
+			continue;
+		}
 		if (!file.endsWith(".ts")) {
 			continue;
 		}
@@ -317,18 +334,33 @@ export async function applyLocale(root, tag, translations, options = {}) {
 		translations,
 		options,
 	);
+	const jsonMode = isJsonLocaleDir(join(root, REFERENCE));
 	const files = [...areas].map(([area, object]) => {
+		if (jsonMode) {
+			return [
+				join(dir, `${area}.json`),
+				`${JSON.stringify(object, null, "\t")}\n`,
+			];
+		}
 		const english = readFileSync(join(root, REFERENCE, `${area}.ts`), "utf8");
 		return [
 			join(dir, `${area}.ts`),
 			renderArea(object, blankLineKeys(english)),
 		];
 	});
-	files.push([join(dir, "index.ts"), renderIndex([...areas.keys()])]);
+	if (!jsonMode) {
+		files.push([join(dir, "index.ts"), renderIndex([...areas.keys()])]);
+	}
 	for (const [file, content] of files) {
 		writeFileSync(file, content);
 	}
-	return { problems: [], applied, kept, areas: [...areas.keys()] };
+	return { problems: [], applied, kept, areas: [...areas.keys()], jsonMode };
+}
+
+export function formatApplyWrittenMessage(tag, result) {
+	return result.jsonMode
+		? `${tag}: wrote ${result.areas.length} JSON area file(s); run pnpm fmt`
+		: `${tag}: wrote ${result.areas.length} area file(s) and index.ts; run pnpm fmt`;
 }
 
 function takeOption(args, name) {
@@ -404,9 +436,7 @@ async function main(argv) {
 		console.error(
 			`${tag}: ${result.applied} translation(s) applied, ${result.kept} existing kept${result.kept > 0 ? " (use --overwrite to replace them)" : ""}`,
 		);
-		console.error(
-			`${tag}: wrote ${result.areas.length} area file(s) and index.ts; run pnpm fmt`,
-		);
+		console.error(formatApplyWrittenMessage(tag, result));
 		return;
 	}
 	if (command === "--help" || command === "-h" || command === "help") {

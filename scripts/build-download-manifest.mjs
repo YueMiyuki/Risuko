@@ -8,17 +8,27 @@ const SKIPPED = /\.(sha256|sig)$|^(latest|manifest)\.json$/;
 
 export function buildDownloadManifest(dir, { tag, name, publishedAt } = {}) {
 	tag = String(tag ?? "");
-	if (!/^v\d+\.\d+\.\d+/.test(tag)) throw new Error(`tag must look like vX.Y.Z, got '${tag}'`);
+	if (!/^v\d+\.\d+\.\d+/.test(tag)) {
+		throw new Error(`tag must look like vX.Y.Z, got '${tag}'`);
+	}
 	const assets = [];
 	for (const file of readdirSync(dir).sort()) {
-		if (SKIPPED.test(file)) continue;
+		if (SKIPPED.test(file)) {
+			continue;
+		}
 		const path = join(dir, file);
 		const stat = statSync(path);
-		if (!stat.isFile()) continue;
-		const sha256 = createHash("sha256").update(readFileSync(path)).digest("hex");
+		if (!stat.isFile()) {
+			continue;
+		}
+		const sha256 = createHash("sha256")
+			.update(readFileSync(path))
+			.digest("hex");
 		assets.push({ name: file, size: stat.size, sha256 });
 	}
-	if (assets.length === 0) throw new Error(`no assets in ${dir}`);
+	if (assets.length === 0) {
+		throw new Error(`no assets in ${dir}`);
+	}
 
 	return {
 		version: tag.slice(1),
@@ -29,7 +39,10 @@ export function buildDownloadManifest(dir, { tag, name, publishedAt } = {}) {
 	};
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (
+	process.argv[1] &&
+	import.meta.url === pathToFileURL(process.argv[1]).href
+) {
 	const [dir, out = "manifest.json"] = process.argv.slice(2);
 	if (!dir) {
 		console.error("Usage: build-download-manifest.mjs <assets-dir> [out]");
@@ -41,5 +54,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 		publishedAt: process.env.PUBLISHED_AT,
 	});
 	writeFileSync(out, `${JSON.stringify(manifest, null, 2)}\n`);
-	console.log(`wrote ${out}: ${manifest.assets.length} assets for ${manifest.tag}`);
+	console.log(
+		`wrote ${out}: ${manifest.assets.length} assets for ${manifest.tag}`,
+	);
 }

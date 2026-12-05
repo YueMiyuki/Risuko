@@ -3,21 +3,33 @@ description: Install sccache and start it against the shared R2 bucket
 
 inputs:
   access-key-id:
-    description: R2 access key id for the build cache
-    required: true
+    description: R2 access key id for read-write build cache access
+    required: false
+    default: ""
   secret-access-key:
-    description: R2 secret access key for the build cache
-    required: true
+    description: R2 secret access key for read-write build cache access
+    required: false
+    default: ""
+  read-only-access-key-id:
+    description: Optional R2 access key id for read-only build cache access on pull requests
+    required: false
+    default: ""
+  read-only-secret-access-key:
+    description: Optional R2 secret access key for read-only build cache access on pull requests
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
     - name: Setup sccache
+      if: (github.event_name == 'pull_request' && inputs.read-only-access-key-id != '' && inputs.read-only-secret-access-key != '') || (github.event_name != 'pull_request' && inputs.access-key-id != '' && inputs.secret-access-key != '')
       uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
       with:
-        version: v0.18.0
+        version: v0.20.1
 
     - name: Start sccache on the R2 build cache
+      if: (github.event_name == 'pull_request' && inputs.read-only-access-key-id != '' && inputs.read-only-secret-access-key != '') || (github.event_name != 'pull_request' && inputs.access-key-id != '' && inputs.secret-access-key != '')
       continue-on-error: true
       shell: bash
       env:
@@ -25,10 +37,19 @@ runs:
         SCCACHE_ENDPOINT: https://84f15756736ca53a547ffa05d311056f.r2.cloudflarestorage.com
         SCCACHE_REGION: auto
         SCCACHE_IDLE_TIMEOUT: "0"
-        AWS_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
-        AWS_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+        SCCACHE_BASEDIRS: ${{ github.workspace }}
+        SCCACHE_DIRECT: "true"
+        SCCACHE_ALLOW_INCREMENTAL: "1"
+        SCCACHE_S3_READ_ONLY: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
+        AWS_ACCESS_KEY_ID: ${{ github.event_name == 'pull_request' && inputs.read-only-access-key-id || inputs.access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ github.event_name == 'pull_request' && inputs.read-only-secret-access-key || inputs.secret-access-key }}
       run: |
         set -euo pipefail
         sccache --start-server
         sccache --show-stats
-        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+        {
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_ALLOW_INCREMENTAL=1"
+          echo "SCCACHE_DIRECT=true"
+          echo "SCCACHE_S3_READ_ONLY=${SCCACHE_S3_READ_ONLY}"
+        } >> "$GITHUB_ENV"

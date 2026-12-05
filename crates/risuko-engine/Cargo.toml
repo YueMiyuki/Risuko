@@ -1,0 +1,81 @@
+[package]
+name = "risuko-engine"
+version.workspace = true
+description = "Risuko download engine — multi-protocol download library"
+authors = ["YueMiyuki"]
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "risuko_engine"
+
+[features]
+default = ["usenet", "upload-sinks", "ws-rpc", "legacy-p2p", "bundled-roots", "sftp"]
+usenet = ["dep:rust-par2", "dep:quick-xml", "dep:fs4"]
+upload-sinks = ["dep:hmac", "sftp"]
+ws-rpc = ["dep:tokio-tungstenite"]
+legacy-p2p = ["dep:tiger", "dep:data-encoding"]
+bundled-roots = ["risuko-http/bundled-roots"]
+sftp = ["dep:russh"]
+
+[package.metadata.cargo-machete]
+ignored = ["md-5"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["process", "sync", "time", "rt", "net", "macros", "io-util", "fs"] }
+hex = "0.4"
+httpdate = "1"
+parking_lot = "0.13"
+thiserror = "2"
+percent-encoding = "2"
+tracing = "0.1"
+dirs = "7"
+sha1 = "0.11"
+tiger = { version = "0.2", optional = true }
+data-encoding = { version = "2", optional = true }
+sha2 = "0.11"
+md-5 = "0.11"
+hmac = { version = "0.13", optional = true }
+risuko-bt = { workspace = true }
+risuko-ed2k = { workspace = true }
+risuko-util = { workspace = true }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-tungstenite = { version = "0.29", optional = true }
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.23"
+futures-util = "0.3"
+rand = "0.10"
+risuko-http = { workspace = true }
+tokio-util = { version = "0.7", features = ["io"] }
+async-trait = "0.1"
+bytes = "1"
+tempfile = "3"
+rust-par2 = { version = "=0.2.0", optional = true }
+fs4 = { version = "1", optional = true }
+url = "2"
+quick-xml = { version = "0.42", features = ["serialize"], optional = true }
+aes = "0.9"
+cbc = "0.2"
+glob = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+russh = { version = "0.65", default-features = false, features = ["ring"], optional = true }
+same-file = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", features = ["fs"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+rcgen = "0.14"
+tokio = { version = "1", features = ["full", "test-util"] }
