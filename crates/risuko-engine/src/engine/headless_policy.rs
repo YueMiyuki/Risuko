@@ -113,7 +113,7 @@ pub(crate) fn script_settings(user: &Map<String, Value>) -> ScriptSettings {
     }
 }
 
-pub(crate) fn is_permanent_error(code: Option<&str>) -> bool {
+pub fn is_permanent_error(code: Option<&str>) -> bool {
     code.map(str::trim)
         .is_some_and(|code| PERMANENT_ERROR_CODES.contains(&code))
 }

@@ -1072,4 +1072,118 @@ mod tests {
         assert!(!s3_error_is_credential_failure(""));
         assert!(!s3_error_is_credential_failure("service unavailable"));
     }
+
+    #[test]
+    fn rejects_parent_traversal_in_prefix() {
+        for bad in ["..", "../escape", "uploads/../secret", "a/b/.."] {
+            assert!(
+                S3Sink::new(cfg("https://s3.amazonaws.com", "b", bad, true)).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_normalizes_relative_key_and_refuses_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("payload.bin");
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let captured_req = Arc::new(parking_lot::Mutex::new(String::new()));
+        let captured_clone = Arc::clone(&captured_req);
+        let ok_server = tokio::spawn(async move {
+            let (mut sock, _) = ok_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            *captured_clone.lock() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let sink = S3Sink::new(cfg(
+            &format!("http://127.0.0.1:{ok_port}"),
+            "bkt",
+            "/pre/",
+            true,
+        ))
+        .unwrap();
+        let (tx, _rx) = tokio::sync::watch::channel(super::super::sink::UploadProgress {
+            uploaded: 0,
+            total: 0,
+        });
+        let ctl = UploadControl {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: tx,
+        };
+        let upload_file = UploadFile {
+            local_path: file_path.clone(),
+            remote_relative: "/dir// sub/file.bin ".into(),
+            size: 5,
+        };
+        let uploaded_url = sink.upload(&upload_file, &ctl).await.unwrap();
+        ok_server.await.unwrap();
+        assert_eq!(
+            uploaded_url,
+            format!("http://127.0.0.1:{ok_port}/bkt/pre/dir/%20sub/file.bin%20")
+        );
+        let req_line = captured_req
+            .lock()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            req_line.starts_with("PUT /bkt/pre/dir/%20sub/file.bin%20 HTTP/1.1"),
+            "{req_line}"
+        );
+
+        let redirect_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = redirect_target.local_addr().unwrap().port();
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_port = redir_listener.local_addr().unwrap().port();
+        let redir_server = tokio::spawn(async move {
+            let (mut sock, _) = redir_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{target_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let redir_sink = S3Sink::new(cfg(
+            &format!("http://127.0.0.1:{redir_port}"),
+            "bkt",
+            "",
+            true,
+        ))
+        .unwrap();
+        let err = redir_sink
+            .upload(
+                &UploadFile {
+                    local_path: file_path,
+                    remote_relative: "file.bin".into(),
+                    size: 5,
+                },
+                &ctl,
+            )
+            .await
+            .unwrap_err();
+        redir_server.await.unwrap();
+        assert!(!err.retryable, "{err:?}");
+        assert!(err.message.contains("307"), "{err}");
+        assert!(err.message.contains("Location:"), "{err}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), redirect_target.accept())
+                .await
+                .is_err(),
+            "redirect target must not be contacted"
+        );
+    }
 }

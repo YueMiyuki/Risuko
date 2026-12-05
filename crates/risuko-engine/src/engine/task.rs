@@ -436,6 +436,8 @@ pub struct DownloadTask {
     pub bt_announce_list: Vec<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bt_file_stamps: Vec<TaskFileStamp>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bt_files_initialized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -457,6 +459,10 @@ pub struct DownloadTask {
     pub bt_files_cache: Option<(u64, bool)>,
     #[serde(skip, default)]
     pub bt_peers_key: Option<(u64, u32)>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -518,6 +524,10 @@ impl DownloadTask {
             .map(TaskFileStamp::to_stamp)
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default()
+    }
+
+    pub(crate) fn has_initialized_bt_files(&self) -> bool {
+        self.bt_files_initialized || self.completed_length > 0 || !self.bt_file_stamps.is_empty()
     }
 
     pub fn new_http(

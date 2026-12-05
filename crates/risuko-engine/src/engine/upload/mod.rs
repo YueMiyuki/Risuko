@@ -36,10 +36,11 @@ pub fn resolve_category(name: &str) -> Option<String> {
     }
     let ext = name[dot..].to_ascii_lowercase();
     static MUSIC: &[&str] = &[
-        ".aac", ".ape", ".flac", ".flav", ".m4a", ".mp3", ".ogg", ".wav", ".wma",
+        ".aac", ".ape", ".flac", ".m4a", ".mp3", ".ogg", ".wav", ".wma",
     ];
     static VIDEO: &[&str] = &[
-        ".avi", ".m3u8", ".m4v", ".mkv", ".mov", ".mp4", ".mpg", ".rmvb", ".ts", ".vob", ".wmv",
+        ".avi", ".flv", ".m3u8", ".m4v", ".mkv", ".mov", ".mp4", ".mpg", ".rmvb", ".ts", ".vob",
+        ".wmv",
     ];
     static IMAGE: &[&str] = &[
         ".ai", ".bmp", ".eps", ".fig", ".gif", ".heic", ".icn", ".ico", ".jpeg", ".jpg", ".png",
@@ -75,4 +76,16 @@ pub fn resolve_category(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_category_maps_flv_to_video_and_ignores_typo() {
+        assert_eq!(resolve_category("clip.flv").as_deref(), Some("video"));
+        assert_eq!(resolve_category("song.flac").as_deref(), Some("music"));
+        assert_eq!(resolve_category("not-real.flav"), None);
+    }
 }

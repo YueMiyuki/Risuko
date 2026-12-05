@@ -24,29 +24,61 @@ pub fn is_part_claimed(path: &Path) -> bool {
         .contains(&key)
 }
 
-#[cfg(any(target_os = "macos", windows))]
-fn fold_file_name(path: &Path) -> PathBuf {
-    match path.file_name() {
-        Some(name) => path.with_file_name(name.to_string_lossy().to_lowercase()),
-        None => path.to_path_buf(),
+fn fold_component(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        std::ffi::OsString::from(name.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        name.to_os_string()
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
-fn fold_file_name(path: &Path) -> PathBuf {
-    path.to_path_buf()
+fn lexically_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => match out.components().next_back() {
+                Some(std::path::Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(std::path::Component::RootDir | std::path::Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
+            std::path::Component::Normal(name) => out.push(fold_component(name)),
+        }
+    }
+    out
+}
+
+pub(crate) fn normalized_path_key(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return lexically_normalize(path);
+        };
+        missing.push(name);
+        let Some(parent) = existing.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return lexically_normalize(path);
+        };
+        existing = parent;
+    }
+    let mut full = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_path_buf());
+    for part in missing.into_iter().rev() {
+        full.push(part);
+    }
+    lexically_normalize(&full)
 }
 
 fn claim_key(path: &Path) -> PathBuf {
-    let path = fold_file_name(path);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    match (parent.canonicalize(), path.file_name()) {
-        (Ok(parent), Some(name)) => parent.join(name),
-        _ => path.to_path_buf(),
-    }
+    normalized_path_key(path)
 }
 
 impl PartClaim {
@@ -80,6 +112,7 @@ pub(crate) struct RenamedPart {
 }
 
 fn part_reserved_elsewhere(options: &Map<String, Value>, part_path: &Path) -> bool {
+    let target = normalized_path_key(part_path);
     part_path.exists()
         && options
             .get(RESERVED_PARTS_OPTION)
@@ -88,7 +121,7 @@ fn part_reserved_elsewhere(options: &Map<String, Value>, part_path: &Path) -> bo
                 parts
                     .iter()
                     .filter_map(Value::as_str)
-                    .any(|reserved| Path::new(reserved) == part_path)
+                    .any(|reserved| normalized_path_key(Path::new(reserved)) == target)
             })
 }
 

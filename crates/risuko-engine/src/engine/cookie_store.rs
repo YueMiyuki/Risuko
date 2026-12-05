@@ -87,25 +87,30 @@ impl CookieStore {
         let host = host_of(target_url)?;
         let req_path = path_of(target_url);
         let s = self.state.read();
-        let entry = if let Some(entry) = s.entries.get(&host) {
-            Some(entry)
-        } else {
-            let mut best: Option<&CookieEntry> = None;
-            for entry in s.entries.values() {
-                if host_matches(&host, &entry.host) {
-                    best = match best {
-                        Some(prev) if prev.host.len() >= entry.host.len() => Some(prev),
-                        _ => Some(entry),
-                    };
-                }
+        let mut candidates: Vec<&CookieEntry> = s
+            .entries
+            .values()
+            .filter(|entry| host_matches(&host, &entry.host))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|a, b| {
+            b.host
+                .len()
+                .cmp(&a.host.len())
+                .then_with(|| a.host.cmp(&b.host))
+        });
+        for entry in candidates {
+            let mut scoped = entry.clone();
+            scoped
+                .cookies
+                .retain(|c| cookie_matches_url(c, &host, &req_path));
+            if !scoped.cookies.is_empty() {
+                return Some(scoped);
             }
-            best
-        }?;
-        let mut scoped = entry.clone();
-        scoped
-            .cookies
-            .retain(|c| cookie_matches_url(c, &host, &req_path));
-        Some(scoped)
+        }
+        None
     }
 
     pub fn upsert(&self, mut entry: CookieEntry) -> Result<(), String> {
@@ -249,7 +254,12 @@ pub(crate) fn host_of(target_url: &str) -> Option<String> {
 
 pub(crate) fn path_of(target_url: &str) -> String {
     if let Ok(url) = url::Url::parse(target_url) {
-        return url.path().to_string();
+        let path = url.path();
+        return if path.is_empty() {
+            "/".to_string()
+        } else {
+            path.to_string()
+        };
     }
     let trimmed = target_url
         .trim_start_matches("http://")
@@ -258,6 +268,7 @@ pub(crate) fn path_of(target_url: &str) -> String {
         Some(idx) => trimmed[idx..]
             .split(['?', '#'])
             .next()
+            .filter(|p| !p.is_empty())
             .unwrap_or("/")
             .to_string(),
         None => "/".to_string(),
@@ -281,10 +292,15 @@ fn cookie_path_matches(request_path: &str, cookie_path: &str) -> bool {
     if cp.is_empty() || cp == "/" {
         return true;
     }
-    if request_path == cp {
+    let req = if request_path.is_empty() {
+        "/"
+    } else {
+        request_path
+    };
+    if req == cp {
         return true;
     }
-    if let Some(rest) = request_path.strip_prefix(cp) {
+    if let Some(rest) = req.strip_prefix(cp) {
         cp.ends_with('/') || rest.starts_with('/')
     } else {
         false
@@ -685,5 +701,111 @@ mod tests {
         assert!(reloaded.find_for_url("https://first.example/a").is_none());
         assert!(reloaded.find_for_url("https://second.example/a").is_none());
         assert!(reloaded.list().is_empty());
+    }
+
+    #[test]
+    fn find_for_url_enforces_host_only_vs_dot_domain_and_path_scoping() {
+        let dir = TempDir::new().unwrap();
+        let store = CookieStore::new(dir.path());
+        store
+            .upsert(CookieEntry {
+                host: "example.com".into(),
+                cookies: vec![
+                    StoredCookie {
+                        name: "host_only".into(),
+                        value: "1".into(),
+                        domain: "example.com".into(),
+                        path: "/app".into(),
+                        ..Default::default()
+                    },
+                    StoredCookie {
+                        name: "wide".into(),
+                        value: "2".into(),
+                        domain: ".example.com".into(),
+                        path: "/app".into(),
+                        ..Default::default()
+                    },
+                    StoredCookie {
+                        name: "empty_path".into(),
+                        value: "3".into(),
+                        domain: ".example.com".into(),
+                        path: String::new(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let names = |url: &str| -> Vec<String> {
+            store
+                .find_for_url(url)
+                .map(|e| e.cookies.into_iter().map(|c| c.name).collect())
+                .unwrap_or_default()
+        };
+
+        assert_eq!(
+            names("https://example.com/app"),
+            vec!["host_only", "wide", "empty_path"]
+        );
+        assert_eq!(
+            names("https://example.com/app/file.bin"),
+            vec!["host_only", "wide", "empty_path"]
+        );
+        assert_eq!(names("https://example.com/application"), vec!["empty_path"]);
+        assert_eq!(names("https://example.com"), vec!["empty_path"]);
+        assert_eq!(
+            names("https://sub.example.com/app/file.bin"),
+            vec!["wide", "empty_path"]
+        );
+        assert_eq!(
+            names("https://sub.example.com/application"),
+            vec!["empty_path"]
+        );
+    }
+
+    #[test]
+    fn find_for_url_falls_back_to_parent_domain_when_exact_host_has_no_matching_cookies() {
+        let dir = TempDir::new().unwrap();
+        let store = CookieStore::new(dir.path());
+        store
+            .upsert(CookieEntry {
+                host: "sub.example.com".into(),
+                cookies: vec![StoredCookie {
+                    name: "admin".into(),
+                    value: "only".into(),
+                    domain: "sub.example.com".into(),
+                    path: "/admin".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert(CookieEntry {
+                host: "example.com".into(),
+                cookies: vec![StoredCookie {
+                    name: "parent".into(),
+                    value: "ok".into(),
+                    domain: ".example.com".into(),
+                    path: "/".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let hit = store
+            .find_for_url("https://sub.example.com/downloads/file.bin")
+            .expect("should fall back to parent entry");
+        assert_eq!(hit.host, "example.com");
+        assert_eq!(hit.cookies.len(), 1);
+        assert_eq!(hit.cookies[0].name, "parent");
+
+        let exact = store
+            .find_for_url("https://sub.example.com/admin/panel")
+            .expect("exact host matches /admin");
+        assert_eq!(exact.host, "sub.example.com");
+        assert_eq!(exact.cookies[0].name, "admin");
     }
 }

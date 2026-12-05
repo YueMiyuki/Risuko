@@ -664,6 +664,107 @@ fn media_info_command(
     Ok((cmd, home))
 }
 
+#[derive(Debug)]
+enum CappedCommandError {
+    Spawn(std::io::Error),
+    TimedOut,
+    StdoutExceeded,
+    Wait(std::io::Error),
+}
+
+async fn run_capped_command(
+    mut cmd: Command,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus), CappedCommandError> {
+    cmd.kill_on_drop(true);
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().map_err(CappedCommandError::Spawn)?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| CappedCommandError::Spawn(std::io::Error::other("missing stdout pipe")))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| CappedCommandError::Spawn(std::io::Error::other("missing stderr pipe")))?;
+
+    let read_work = async {
+        let out_fut = async move {
+            let mut stdout_pipe = stdout_pipe;
+            let mut buf = Vec::new();
+            let mut limited = (&mut stdout_pipe).take((max_stdout + 1) as u64);
+            let _ = limited.read_to_end(&mut buf).await;
+            drop(stdout_pipe);
+            buf
+        };
+        let err_fut = async move {
+            let mut stderr_pipe = stderr_pipe;
+            let mut buf = Vec::new();
+            let mut limited = (&mut stderr_pipe).take((max_stderr + 1) as u64);
+            let _ = limited.read_to_end(&mut buf).await;
+            let _ = tokio::io::copy(&mut stderr_pipe, &mut tokio::io::sink()).await;
+            buf
+        };
+        let mut out_fut = std::pin::pin!(out_fut);
+        let mut err_fut = std::pin::pin!(err_fut);
+        let mut out_done: Option<Vec<u8>> = None;
+        let mut err_done: Option<Vec<u8>> = None;
+        loop {
+            match (&out_done, &err_done) {
+                (Some(_), Some(_)) => break,
+                (None, None) => {
+                    tokio::select! {
+                        buf = &mut out_fut => {
+                            if buf.len() > max_stdout {
+                                return Err(CappedCommandError::StdoutExceeded);
+                            }
+                            out_done = Some(buf);
+                        }
+                        buf = &mut err_fut => {
+                            err_done = Some(buf);
+                        }
+                    }
+                }
+                (None, Some(_)) => {
+                    let buf = out_fut.as_mut().await;
+                    if buf.len() > max_stdout {
+                        return Err(CappedCommandError::StdoutExceeded);
+                    }
+                    out_done = Some(buf);
+                }
+                (Some(_), None) => {
+                    err_done = Some(err_fut.as_mut().await);
+                }
+            }
+        }
+        let status = child.wait().await.map_err(CappedCommandError::Wait)?;
+        Ok((
+            out_done.unwrap_or_default(),
+            err_done.unwrap_or_default(),
+            status,
+        ))
+    };
+
+    match tokio::time::timeout(timeout, read_work).await {
+        Ok(Ok(res)) => Ok(res),
+        Ok(Err(CappedCommandError::StdoutExceeded)) => {
+            kill_tree(&mut child).await;
+            Err(CappedCommandError::StdoutExceeded)
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            kill_tree(&mut child).await;
+            Err(CappedCommandError::TimedOut)
+        }
+    }
+}
+
 pub async fn get_media_info(url: &str, options: &Map<String, Value>) -> Result<MediaInfo, String> {
     const INFO_TIMEOUT: Duration = Duration::from_secs(60);
     const MAX_INFO_STDOUT: usize = 8 * 1024 * 1024;
@@ -676,57 +777,20 @@ pub async fn get_media_info(url: &str, options: &Map<String, Value>) -> Result<M
 
     let (mut cmd, _home) = media_info_command(url, options)?;
     cmd.arg("--").arg(url);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    #[cfg(unix)]
-    cmd.process_group(0);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to run yt-dlp: {e}"))?;
-
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture yt-dlp stdout".to_string())?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| "failed to capture yt-dlp stderr".to_string())?;
-
-    let read_work = async {
-        let out_fut = async {
-            let mut buf = Vec::new();
-            let mut limited = (&mut stdout_pipe).take((MAX_INFO_STDOUT + 1) as u64);
-            let _ = limited.read_to_end(&mut buf).await;
-            if buf.len() <= MAX_INFO_STDOUT {
-                let _ = tokio::io::copy(&mut stdout_pipe, &mut tokio::io::sink()).await;
-            }
-            buf
-        };
-        let err_fut = async {
-            let mut buf = Vec::new();
-            let mut limited = (&mut stderr_pipe).take((MAX_INFO_STDERR + 1) as u64);
-            let _ = limited.read_to_end(&mut buf).await;
-            let _ = tokio::io::copy(&mut stderr_pipe, &mut tokio::io::sink()).await;
-            buf
-        };
-        tokio::join!(out_fut, err_fut, child.wait())
-    };
-
-    let (stdout_buf, stderr_buf, status_res) =
-        match tokio::time::timeout(INFO_TIMEOUT, read_work).await {
+    let (stdout_buf, stderr_buf, status) =
+        match run_capped_command(cmd, INFO_TIMEOUT, MAX_INFO_STDOUT, MAX_INFO_STDERR).await {
             Ok(res) => res,
-            Err(_) => {
-                kill_tree(&mut child).await;
+            Err(CappedCommandError::Spawn(e)) | Err(CappedCommandError::Wait(e)) => {
+                return Err(format!("failed to run yt-dlp: {e}"));
+            }
+            Err(CappedCommandError::TimedOut) => {
                 return Err("yt-dlp metadata lookup timed out".to_string());
             }
+            Err(CappedCommandError::StdoutExceeded) => {
+                return Err("yt-dlp metadata output exceeded 8 MiB limit".to_string());
+            }
         };
-
-    if stdout_buf.len() > MAX_INFO_STDOUT {
-        return Err("yt-dlp metadata output exceeded 8 MiB limit".to_string());
-    }
-    let status = status_res.map_err(|e| format!("failed to run yt-dlp: {e}"))?;
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr_buf);
@@ -1156,5 +1220,18 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!text.contains("Continuing without ffmpeg"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_command_stdout_breaks_fast_without_waiting_for_timeout() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "while true; do printf '%01024d' 0; done"]);
+        let started = std::time::Instant::now();
+        let err = run_capped_command(cmd, Duration::from_secs(10), 2048, 2048)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CappedCommandError::StdoutExceeded), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

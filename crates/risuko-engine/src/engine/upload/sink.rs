@@ -295,19 +295,14 @@ pub trait UploadSink: Send + Sync {
 pub type BoxedSink = Arc<dyn UploadSink>;
 
 pub fn validate_remote_relative(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return Err("Remote upload path is empty".to_string());
     }
-    if trimmed.contains(['\0', '\r', '\n', '\\']) {
+    if raw.chars().any(|c| c.is_control() || c == '\\') {
         return Err(format!("Unsafe characters in remote path: '{raw}'"));
     }
-    let rel = trimmed.trim_start_matches('/');
-    if rel.is_empty() {
-        return Err("Remote upload path is empty".to_string());
-    }
     let mut parts = Vec::new();
-    for seg in rel.split('/') {
+    for seg in raw.split('/') {
         if seg.is_empty() {
             continue;
         }
@@ -325,7 +320,7 @@ pub fn validate_remote_relative(raw: &str) -> Result<String, String> {
 }
 
 pub fn validate_remote_base_path(raw: &str) -> Result<(), String> {
-    if raw.contains(['\0', '\r', '\n', '\\']) {
+    if raw.chars().any(|c| c.is_control() || c == '\\') {
         return Err(format!("Unsafe characters in remote base path: '{raw}'"));
     }
     if raw.split('/').any(|seg| seg == "..") {
@@ -557,5 +552,36 @@ mod tests {
             "S3 PUT https://h/b/IMG_4031-oauth-login.jpg returned 503 Service Unavailable: busy",
         );
         assert!(e.retryable);
+    }
+
+    #[test]
+    fn validate_remote_relative_preserves_spaces_and_rejects_traversal_or_controls() {
+        assert_eq!(
+            validate_remote_relative(" leading.txt").unwrap(),
+            " leading.txt"
+        );
+        assert_eq!(
+            validate_remote_relative("trailing.txt ").unwrap(),
+            "trailing.txt "
+        );
+        assert_eq!(
+            validate_remote_relative("/dir// sub/file.bin ").unwrap(),
+            "dir/ sub/file.bin "
+        );
+        for bad in [
+            "", "/", "///", "../evil", "a/../b", "./a", "a/./b", "a\\b", "a\nb", "a\r", "a\0b",
+        ] {
+            assert!(validate_remote_relative(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_remote_base_path_allows_normal_paths_and_rejects_traversal_or_controls() {
+        for ok in ["", "/", "/uploads/2026", "uploads/ sub "] {
+            assert!(validate_remote_base_path(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["..", "../uploads", "/a/../b", "a\\b", "a\nb", "a\0b"] {
+            assert!(validate_remote_base_path(bad).is_err(), "{bad:?}");
+        }
     }
 }

@@ -2362,7 +2362,7 @@ impl TaskManager {
         let ed2k_port_mapper = None;
 
         #[cfg(feature = "sftp")]
-        super::ssh_known_hosts::init_known_hosts_dir(config_dir);
+        super::ssh_known_hosts::init_known_hosts_dir(config_dir).await;
 
         let manager = Self {
             tasks: Arc::new(RevLock::new(saved_tasks)),
@@ -2955,7 +2955,23 @@ impl TaskManager {
     }
 
     pub async fn is_path_claimed_by_other_task(&self, exclude_gid: &str, path: &Path) -> bool {
-        let target = path.to_string_lossy();
+        fn strip_part(s: &str) -> Option<&str> {
+            #[cfg(any(target_os = "macos", windows))]
+            {
+                let cut = s.len().checked_sub(5)?;
+                s.get(cut..)
+                    .filter(|tail| tail.eq_ignore_ascii_case(".part"))
+                    .map(|_| &s[..cut])
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
+            {
+                s.strip_suffix(".part")
+            }
+        }
+        let target_key = super::part_claim::normalized_path_key(path);
+        let target_str = path.to_string_lossy();
+        let target_stem_key = strip_part(&target_str)
+            .map(|stem| super::part_claim::normalized_path_key(Path::new(stem)));
         let tasks = self.tasks.read().await;
         tasks.iter().any(|t| {
             if t.gid == exclude_gid
@@ -2968,12 +2984,22 @@ impl TaskManager {
             }
             t.files.iter().any(|f| {
                 let fp = f.path.trim();
-                !fp.is_empty()
-                    && (Path::new(fp) == path
-                        || format!("{fp}.part") == target.as_ref()
-                        || fp
-                            .strip_suffix(".part")
-                            .is_some_and(|c| Path::new(c) == path))
+                if fp.is_empty() {
+                    return false;
+                }
+                let cand_key = super::part_claim::normalized_path_key(Path::new(fp));
+                if cand_key == target_key {
+                    return true;
+                }
+                if target_stem_key
+                    .as_ref()
+                    .is_some_and(|stem| cand_key == *stem)
+                {
+                    return true;
+                }
+                strip_part(fp).is_some_and(|stem| {
+                    super::part_claim::normalized_path_key(Path::new(stem)) == target_key
+                })
             })
         })
     }
@@ -3153,6 +3179,9 @@ impl TaskManager {
                         .find(|task| is_live_magnet(task, &gid, &magnet_uri))
                     {
                         verified_files = task.verified_files();
+                        if task.has_initialized_bt_files() {
+                            resolve_options.insert("risuko-resumed".into(), Value::Bool(true));
+                        }
                         if let Some(trackers) = task.options.get("bt-tracker") {
                             resolve_options.insert("bt-tracker".to_string(), trackers.clone());
                         }
@@ -4008,23 +4037,9 @@ impl TaskManager {
         {
             return;
         }
-        let Some(uri) = uris.first() else {
+        let Some(primary) = uris.first() else {
             return;
         };
-        let Some(entry) = store.find_for_url(uri) else {
-            tracing::debug!("apply_stored_cookies: no entry for uri={uri}");
-            return;
-        };
-        if entry.cookies.is_empty() {
-            return;
-        }
-
-        tracing::debug!(
-            "apply_stored_cookies: matched stored entry (browser={}, {} cookie(s))",
-            entry.browser_id,
-            entry.cookies.len(),
-        );
-
         let has_cookie = merged
             .get("cookie")
             .and_then(|v| v.as_str())
@@ -4033,50 +4048,101 @@ impl TaskManager {
                 .get("header")
                 .map(header_contains_cookie)
                 .unwrap_or(false);
-        if !has_cookie {
-            let is_https = uri
-                .split_once("://")
-                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-            let cookie_header =
-                super::cookie_store::cookies_to_header_for(&entry.cookies, is_https);
-            if !cookie_header.is_empty() {
-                tracing::debug!(
-                    "apply_stored_cookies: injecting cookie header ({} bytes)",
-                    cookie_header.len(),
-                );
-                if is_https {
-                    let plain = super::cookie_store::cookies_to_header_for(&entry.cookies, false);
-                    if plain != cookie_header {
-                        merged.insert(
-                            super::http::COOKIE_HTTP_OPTION.to_string(),
-                            Value::String(plain),
-                        );
-                    }
+
+        let mut matched_hosts: Vec<String> = Vec::new();
+        let mut primary_entry: Option<super::cookie_store::CookieEntry> = None;
+        let mut per_uri = Map::new();
+        let mut any_uri_cookie = false;
+
+        for (idx, uri) in uris.iter().enumerate() {
+            let entry = store.find_for_url(uri).filter(|e| !e.cookies.is_empty());
+            if let Some(entry) = entry {
+                if !matched_hosts.iter().any(|h| h == &entry.host) {
+                    matched_hosts.push(entry.host.clone());
                 }
-                merged.insert("cookie".to_string(), Value::String(cookie_header));
-                merged.insert(
-                    super::http::COOKIE_HOST_OPTION.to_string(),
-                    Value::String(entry.host.clone()),
+                if !has_cookie {
+                    let is_https = uri
+                        .split_once("://")
+                        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+                    let header =
+                        super::cookie_store::cookies_to_header_for(&entry.cookies, is_https);
+                    if !header.is_empty() {
+                        any_uri_cookie = true;
+                    }
+                    per_uri.insert(uri.clone(), Value::String(header));
+                }
+                if idx == 0 {
+                    primary_entry = Some(entry);
+                }
+            } else if !has_cookie {
+                per_uri.insert(uri.clone(), Value::String(String::new()));
+            }
+        }
+
+        if let Some(entry) = primary_entry.as_ref() {
+            tracing::debug!(
+                "apply_stored_cookies: matched stored entry (browser={}, {} cookie(s))",
+                entry.browser_id,
+                entry.cookies.len(),
+            );
+            if !has_cookie {
+                let is_https = primary
+                    .split_once("://")
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+                let cookie_header =
+                    super::cookie_store::cookies_to_header_for(&entry.cookies, is_https);
+                if !cookie_header.is_empty() {
+                    tracing::debug!(
+                        "apply_stored_cookies: injecting cookie header ({} bytes)",
+                        cookie_header.len(),
+                    );
+                    if is_https {
+                        let plain =
+                            super::cookie_store::cookies_to_header_for(&entry.cookies, false);
+                        if plain != cookie_header {
+                            merged.insert(
+                                super::http::COOKIE_HTTP_OPTION.to_string(),
+                                Value::String(plain),
+                            );
+                        }
+                    }
+                    merged.insert("cookie".to_string(), Value::String(cookie_header));
+                    merged.insert(
+                        super::http::COOKIE_HOST_OPTION.to_string(),
+                        Value::String(entry.host.clone()),
+                    );
+                }
+            } else {
+                tracing::debug!(
+                    "apply_stored_cookies: cookie already set on task, leaving stored entry untouched"
                 );
             }
-        } else {
-            tracing::debug!(
-                "apply_stored_cookies: cookie already set on task, leaving stored entry untouched"
-            );
+
+            let has_ua = merged
+                .get("user-agent")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            if !has_ua && !entry.user_agent.is_empty() {
+                merged.insert(
+                    "user-agent".to_string(),
+                    Value::String(entry.user_agent.clone()),
+                );
+            }
+        } else if !any_uri_cookie {
+            tracing::debug!("apply_stored_cookies: no entry for uri={primary}");
+            return;
         }
 
-        let has_ua = merged
-            .get("user-agent")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty());
-        if !has_ua && !entry.user_agent.is_empty() {
+        if !has_cookie && uris.len() > 1 && any_uri_cookie {
             merged.insert(
-                "user-agent".to_string(),
-                Value::String(entry.user_agent.clone()),
+                super::http::COOKIE_MIRRORS_OPTION.to_string(),
+                Value::Object(per_uri),
             );
         }
 
-        store.touch(&entry.host);
+        for host in matched_hosts {
+            store.touch(&host);
+        }
     }
 
     pub fn cookie_store(&self) -> &Arc<CookieStore> {
@@ -5283,6 +5349,11 @@ impl TaskManager {
                             }
                         }
 
+                        if stats.error.is_none()
+                            && (stats.downloaded_bytes > 0 || stats.is_finished)
+                        {
+                            task.bt_files_initialized = true;
+                        }
                         if let Some(error) = stats.error.as_ref() {
                             if surfaces_torrent_error(
                                 task,
@@ -5503,6 +5574,7 @@ impl TaskManager {
             Map<String, Value>,
             Vec<risuko_bt::create::FileStamp>,
             bool,
+            bool,
         );
         let candidates: Vec<Candidate> = {
             let torrent_ids = self.torrent_ids.read().await;
@@ -5524,11 +5596,12 @@ impl TaskManager {
                         options.merge_task_options(&task.options),
                         task.verified_files(),
                         !task.bt_file_stamps.is_empty(),
+                        task.has_initialized_bt_files(),
                     )
                 })
                 .collect()
         };
-        for (gid, info_hash, merged, verified_files, had_stamps) in candidates {
+        for (gid, info_hash, merged, verified_files, had_stamps, initialized_files) in candidates {
             let Some(path) = self.saved_torrent_path(&info_hash) else {
                 continue;
             };
@@ -5569,7 +5642,9 @@ impl TaskManager {
                 Vec::new()
             };
             let mut resumed_merged = merged.clone();
-            resumed_merged.insert("risuko-resumed".into(), Value::Bool(true));
+            if initialized_files {
+                resumed_merged.insert("risuko-resumed".into(), Value::Bool(true));
+            }
             match engine
                 .add_verified_torrent_bytes(&data, &resumed_merged, verified_files)
                 .await
@@ -5636,6 +5711,7 @@ impl TaskManager {
                 }
                 if let Some(task) = tasks.iter_mut().find(|t| takes_late_file_stamps(t, &gid)) {
                     task.bt_file_stamps = stored;
+                    task.bt_files_initialized = true;
                 }
             }
         });
@@ -16040,5 +16116,180 @@ mod tests {
             .map(|e| e.path())
             .collect();
         assert_eq!(entries, vec![path]);
+    }
+
+    #[tokio::test]
+    async fn is_path_claimed_normalizes_separators_part_suffix_and_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut task = make_task("owner", TaskStatus::Active);
+        task.files = vec![DownloadFile {
+            index: "1".into(),
+            path: format!("{}/./Report.bin.part", sub.display()),
+            length: "10".into(),
+            completed_length: "0".into(),
+            selected: "true".into(),
+            uris: Vec::new(),
+        }];
+        let mgr = make_test_manager(vec![task]);
+
+        assert!(
+            mgr.is_path_claimed_by_other_task("other", &sub.join("Report.bin"))
+                .await
+        );
+        assert!(
+            mgr.is_path_claimed_by_other_task(
+                "other",
+                &sub.join("..").join("sub").join("Report.bin.part")
+            )
+            .await
+        );
+        assert!(
+            !mgr.is_path_claimed_by_other_task("owner", &sub.join("Report.bin"))
+                .await
+        );
+        assert_eq!(
+            mgr.is_path_claimed_by_other_task("other", &sub.join("report.bin"))
+                .await,
+            cfg!(any(target_os = "macos", windows))
+        );
+    }
+
+    #[tokio::test]
+    async fn untrusted_rpc_torrent_restore_only_allows_existing_files_after_initialization() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let pack = dir.path().join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let victim = pack.join("a.bin");
+        let payload = vec![0x55u8; STAMPED_PIECE * 2];
+        std::fs::write(&victim, &payload).unwrap();
+        let created = risuko_bt::create::create_torrent(
+            &victim,
+            &risuko_bt::create::CreateOptions {
+                version: risuko_bt::core::MetaVersion::V1,
+                piece_length: Some(STAMPED_PIECE as u32),
+                ..Default::default()
+            },
+            |_, _| {},
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        let info_hash = created.info_hash_v1.unwrap().to_hex();
+
+        let mut opts = Map::new();
+        opts.insert(
+            "dir".into(),
+            Value::String(pack.to_string_lossy().into_owned()),
+        );
+        opts.insert("risuko-rpc-untrusted".into(), Value::Bool(true));
+        let mut never_started = DownloadTask::new_torrent(
+            "rpc-new".into(),
+            pack.to_string_lossy().into_owned(),
+            None,
+            opts.clone(),
+        );
+        never_started.status = TaskStatus::Active;
+        never_started.info_hash = Some(info_hash.clone());
+        mgr.persist_torrent_file(&info_hash, &created.bytes).await;
+        mgr.tasks.write().await.push(never_started);
+
+        mgr.restore_saved_torrent_files().await;
+        let stats = restored_stats(
+            &mgr,
+            "rpc-new",
+            "AlreadyExists error on uninitialized restore",
+            |s| s.error.is_some(),
+        )
+        .await;
+        assert!(stats.error.is_some(), "expected AlreadyExists error");
+
+        forget_torrent_like_a_restart(&mgr, "rpc-new").await;
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let t = tasks.iter_mut().find(|t| t.gid == "rpc-new").unwrap();
+            t.status = TaskStatus::Active;
+            t.error_code = None;
+            t.error_message = None;
+            t.bt_files_initialized = true;
+        }
+        mgr.restore_saved_torrent_files().await;
+        let stats = restored_stats(&mgr, "rpc-new", "initialized torrent to resume", |s| {
+            s.is_finished
+        })
+        .await;
+        assert!(stats.error.is_none());
+        assert_eq!(stats.downloaded_bytes, stats.total_bytes);
+    }
+
+    #[test]
+    fn mirror_stored_cookies_are_scoped_independently_per_mirror_uri() {
+        use super::super::cookie_store::{CookieEntry, StoredCookie};
+        let dir = tempfile::tempdir().unwrap();
+        let store = CookieStore::new(dir.path());
+        store
+            .upsert(CookieEntry {
+                host: "example.com".into(),
+                cookies: vec![
+                    StoredCookie {
+                        name: "host_app".into(),
+                        value: "secret".into(),
+                        domain: "a.example.com".into(),
+                        path: "/app".into(),
+                        secure: true,
+                        ..Default::default()
+                    },
+                    StoredCookie {
+                        name: "shared".into(),
+                        value: "ok".into(),
+                        domain: ".example.com".into(),
+                        path: "/".into(),
+                        secure: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert(CookieEntry {
+                host: "mirror2.org".into(),
+                cookies: vec![StoredCookie {
+                    name: "m2".into(),
+                    value: "v2".into(),
+                    domain: "mirror2.org".into(),
+                    path: "/".into(),
+                    secure: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let uris = vec![
+            "https://a.example.com/app/file.bin".to_string(),
+            "https://a.example.com/other/file.bin".to_string(),
+            "https://b.example.com/app/file.bin".to_string(),
+            "http://mirror2.org/file.bin".to_string(),
+            "https://unrelated.test/file.bin".to_string(),
+        ];
+        let mut merged = Map::new();
+        merged.insert("no-netrc".into(), Value::Bool(true));
+        TaskManager::apply_stored_cookies_from(&store, &uris, &mut merged);
+
+        let base = http::build_headers(&merged);
+        let cookie_for = |uri: &str| {
+            http::headers_for_uri(&base, uri, &uris[0], &merged)
+                .get(risuko_http::header::COOKIE)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(
+            cookie_for(&uris[0]).as_deref(),
+            Some("host_app=secret; shared=ok")
+        );
+        assert_eq!(cookie_for(&uris[1]).as_deref(), Some("shared=ok"));
+        assert_eq!(cookie_for(&uris[2]).as_deref(), Some("shared=ok"));
+        assert_eq!(cookie_for(&uris[3]).as_deref(), Some("m2=v2"));
+        assert_eq!(cookie_for(&uris[4]), None);
     }
 }

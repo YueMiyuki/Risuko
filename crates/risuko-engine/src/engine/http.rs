@@ -1130,6 +1130,7 @@ fn build_mirror_headers(
 
 pub(crate) const COOKIE_HOST_OPTION: &str = "risuko-cookie-host";
 pub(crate) const COOKIE_HTTP_OPTION: &str = "risuko-cookie-http";
+pub(crate) const COOKIE_MIRRORS_OPTION: &str = "risuko-cookie-mirrors";
 
 fn primary_uri<'a>(all_uris: &'a [String], fallback: &'a str) -> &'a str {
     all_uris.first().map_or(fallback, String::as_str)
@@ -1153,6 +1154,22 @@ pub(super) fn static_headers_for_uri(
         .unwrap_or(false);
     if uri != primary && !same_origin(uri, primary) && !(shared_auth && is_https_uri(uri)) {
         headers.remove(risuko_http::header::AUTHORIZATION);
+    }
+    if let Some(mirrors) = options
+        .get(COOKIE_MIRRORS_OPTION)
+        .and_then(Value::as_object)
+    {
+        if let Some(cookie_str) = mirrors.get(uri).and_then(Value::as_str) {
+            match HeaderValue::from_str(cookie_str) {
+                Ok(value) if !cookie_str.is_empty() => {
+                    headers.insert(risuko_http::header::COOKIE, value);
+                }
+                _ => {
+                    headers.remove(risuko_http::header::COOKIE);
+                }
+            }
+            return headers;
+        }
     }
     if let Some(scope) = options.get(COOKIE_HOST_OPTION).and_then(Value::as_str) {
         let in_scope = super::cookie_store::host_of(uri)

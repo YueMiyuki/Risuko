@@ -70,7 +70,15 @@ impl risuko_http::Resolve for FailClosedResolver {
 }
 
 pub fn apply_settings(settings: &DohSettings) {
-    let mut guard = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
+    apply_settings_with(&APPLIED, settings, risuko_http::set_global_resolver);
+}
+
+fn apply_settings_with(
+    slot: &Mutex<Option<DohSettings>>,
+    settings: &DohSettings,
+    set_resolver: impl FnOnce(Option<std::sync::Arc<dyn risuko_http::Resolve>>),
+) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
 
     if guard.as_ref() == Some(settings) {
         return;
@@ -84,7 +92,7 @@ pub fn apply_settings(settings: &DohSettings) {
         };
         match risuko_http::DohResolver::new(cfg) {
             Ok(resolver) => {
-                risuko_http::set_global_resolver(Some(std::sync::Arc::new(resolver)));
+                set_resolver(Some(std::sync::Arc::new(resolver)));
                 tracing::info!(
                     "DoH enabled: endpoint={} bootstrap={} fallback={}",
                     redacted_url_host(&settings.url),
@@ -94,13 +102,20 @@ pub fn apply_settings(settings: &DohSettings) {
             }
             Err(e) => {
                 if !settings.fallback {
-                    risuko_http::set_global_resolver(Some(std::sync::Arc::new(
-                        FailClosedResolver {
-                            reason: "DoH is enabled without fallback, but endpoint URL is invalid",
-                        },
-                    )));
+                    set_resolver(Some(std::sync::Arc::new(FailClosedResolver {
+                        reason: "DoH is enabled without fallback, but endpoint URL is invalid",
+                    })));
                     tracing::error!(
                         "DoH config invalid ({}) with fallback disabled; blocking plaintext DNS",
+                        e
+                    );
+                } else if guard
+                    .as_ref()
+                    .is_some_and(|prev| prev.enabled && !prev.fallback)
+                {
+                    set_resolver(None);
+                    tracing::warn!(
+                        "DoH config invalid ({}); fallback enabled, reverting to system DNS",
                         e
                     );
                 } else {
@@ -110,14 +125,14 @@ pub fn apply_settings(settings: &DohSettings) {
             }
         }
     } else if settings.enabled && !settings.fallback {
-        risuko_http::set_global_resolver(Some(std::sync::Arc::new(FailClosedResolver {
+        set_resolver(Some(std::sync::Arc::new(FailClosedResolver {
             reason: "DoH is enabled without fallback, but no endpoint URL is configured",
         })));
         tracing::error!(
             "DoH enabled without endpoint URL and fallback disabled; blocking plaintext DNS"
         );
     } else {
-        risuko_http::set_global_resolver(None);
+        set_resolver(None);
         if settings.enabled {
             tracing::warn!("DoH enabled but no endpoint URL set; using system DNS");
         } else {
@@ -181,5 +196,72 @@ mod tests {
         let s = DohSettings::from_options(opts.as_object().unwrap());
         assert!(s.enabled);
         assert!(!s.is_active());
+    }
+
+    #[tokio::test]
+    async fn fail_closed_invalid_url_blocks_dns() {
+        let slot = Mutex::new(None);
+        let mut installed: Option<Option<std::sync::Arc<dyn risuko_http::Resolve>>> = None;
+        let settings = DohSettings {
+            enabled: true,
+            url: "http://plaintext.example/dns-query".into(),
+            bootstrap: Vec::new(),
+            fallback: false,
+        };
+        apply_settings_with(&slot, &settings, |r| installed = Some(r));
+        let resolver = installed
+            .expect("resolver update")
+            .expect("fail-closed resolver");
+        let err = resolver.resolve("example.com").await.err().expect("error");
+        assert!(err.to_string().contains("endpoint URL is invalid"), "{err}");
+        assert_eq!(*slot.lock().unwrap(), Some(settings));
+    }
+
+    #[tokio::test]
+    async fn fail_closed_empty_url_blocks_dns() {
+        let slot = Mutex::new(None);
+        let mut installed: Option<Option<std::sync::Arc<dyn risuko_http::Resolve>>> = None;
+        let settings = DohSettings {
+            enabled: true,
+            url: String::new(),
+            bootstrap: Vec::new(),
+            fallback: false,
+        };
+        apply_settings_with(&slot, &settings, |r| installed = Some(r));
+        let resolver = installed
+            .expect("resolver update")
+            .expect("fail-closed resolver");
+        let err = resolver.resolve("example.com").await.err().expect("error");
+        assert!(
+            err.to_string().contains("no endpoint URL is configured"),
+            "{err}"
+        );
+        assert_eq!(*slot.lock().unwrap(), Some(settings));
+    }
+
+    #[test]
+    fn switching_fallback_from_false_to_true_clears_fail_closed_resolver() {
+        let slot = Mutex::new(None);
+        let fail_closed = DohSettings {
+            enabled: true,
+            url: "http://plaintext.example/dns-query".into(),
+            bootstrap: Vec::new(),
+            fallback: false,
+        };
+        let mut installed = None;
+        apply_settings_with(&slot, &fail_closed, |r| installed = Some(r));
+        assert!(installed.unwrap().is_some());
+
+        let with_fallback = DohSettings {
+            fallback: true,
+            ..fail_closed
+        };
+        let mut cleared = None;
+        apply_settings_with(&slot, &with_fallback, |r| cleared = Some(r));
+        assert!(
+            matches!(cleared, Some(None)),
+            "expected global resolver to be cleared back to system DNS"
+        );
+        assert_eq!(*slot.lock().unwrap(), Some(with_fallback));
     }
 }

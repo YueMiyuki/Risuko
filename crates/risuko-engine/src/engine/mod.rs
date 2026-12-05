@@ -58,7 +58,7 @@ pub mod gnutella;
 #[cfg(all(test, feature = "legacy-p2p"))]
 mod p2p_tests;
 
-pub use headless_policy::task_path_from_status;
+pub use headless_policy::{is_permanent_error, task_path_from_status};
 pub use part_claim::is_part_claimed;
 pub use session::SESSION_FILENAME;
 
