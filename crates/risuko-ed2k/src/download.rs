@@ -587,6 +587,15 @@ fn usable_source_addr(addr: SocketAddrV4) -> bool {
     addr.port() != 0 && is_public_ipv4(*addr.ip())
 }
 
+fn all_servers_loopback(ed2k_servers: &[String]) -> bool {
+    !ed2k_servers.is_empty()
+        && ed2k_servers.iter().all(|s| {
+            s.trim()
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| addr.ip().is_loopback())
+        })
+}
+
 fn usable_source_addr_for_origin(
     origin: SourceOrigin,
     addr: SocketAddrV4,
@@ -741,8 +750,7 @@ async fn run_download(
             part_map,
         ))
     });
-    let allow_loopback_link =
-        !ed2k_servers.is_empty() && ed2k_servers.iter().all(|s| s.trim().starts_with("127."));
+    let allow_loopback_link = all_servers_loopback(&ed2k_servers);
     let scheduler = SourceScheduler::new(
         client_hash,
         client_port,
@@ -2176,6 +2184,28 @@ mod tests {
             Ipv4Addr::new(8, 8, 8, 8),
             4662,
         )));
+
+        assert!(all_servers_loopback(&["127.0.0.1:4661".into()]));
+        assert!(all_servers_loopback(&["[::1]:4661".into()]));
+        assert!(!all_servers_loopback(&[]));
+        assert!(!all_servers_loopback(&["127.example.com:4661".into()]));
+        assert!(!all_servers_loopback(&["127.0.0.1".into()]));
+        assert!(!all_servers_loopback(&[
+            "127.0.0.1:4661".into(),
+            "1.2.3.4:4661".into(),
+        ]));
+        assert!(!usable_source_addr_for_origin(
+            SourceOrigin::Link,
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4662),
+            false,
+            all_servers_loopback(&["127.example.com:4661".into()]),
+        ));
+        assert!(usable_source_addr_for_origin(
+            SourceOrigin::Link,
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4662),
+            false,
+            all_servers_loopback(&["127.0.0.1:1".into()]),
+        ));
 
         let link_addr = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 4662);
         let server_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4663);
