@@ -319,6 +319,7 @@ impl AddTaskView {
 
     pub fn set_local_files(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         let mut added = false;
+        let mut pending_torrents: Vec<(u64, String)> = Vec::new();
         for path in paths {
             let Some(file_kind) = classify_file_kind(&path) else {
                 continue;
@@ -332,27 +333,11 @@ impl AddTaskView {
             if exists {
                 continue;
             }
-            let mut label = file_display_label(&path);
-            let mut files = Vec::new();
-            let mut selected_indices = BTreeSet::new();
-            let mut preview_disabled = false;
-            if file_kind == FileBatchKind::Torrent {
-                if let Ok(payload) = resolve_torrent_path(&path, false, None, 0, Some(200)) {
-                    preview_disabled = payload.preview_disabled;
-                    if !payload.preview_disabled {
-                        for (i, f) in payload.files.into_iter().enumerate() {
-                            let idx = i + 1;
-                            let name = if f.path.is_empty() { f.name } else { f.path };
-                            files.push((idx, name, f.length.max(0) as u64));
-                            selected_indices.insert(idx);
-                        }
-                        if files.len() == 1 {
-                            label = files[0].1.clone();
-                        }
-                    }
-                }
-            }
+            let label = file_display_label(&path);
             let id = self.alloc_item_id();
+            if file_kind == FileBatchKind::Torrent {
+                pending_torrents.push((id, path.clone()));
+            }
             self.queued_items.push(QueuedBatchItem {
                 id,
                 expanded: true,
@@ -361,9 +346,9 @@ impl AddTaskView {
                     path,
                     label,
                     file_kind,
-                    files,
-                    selected_indices,
-                    preview_disabled,
+                    files: Vec::new(),
+                    selected_indices: BTreeSet::new(),
+                    preview_disabled: false,
                 },
             });
             added = true;
@@ -373,34 +358,103 @@ impl AddTaskView {
             self.status_msg = None;
             cx.notify();
         }
+        for (item_id, path) in pending_torrents {
+            let rx = run_on_core(&self.core, |_| async move {
+                tokio::task::spawn_blocking(move || {
+                    resolve_torrent_path(&path, false, None, 0, Some(200))
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Some(payload)) = rx.await {
+                    let _ = this.update(cx, |v, cx| {
+                        let Some(item) = v.queued_items.iter_mut().find(|it| it.id == item_id)
+                        else {
+                            return;
+                        };
+                        let QueuedItemKind::File {
+                            label,
+                            files,
+                            selected_indices,
+                            preview_disabled,
+                            ..
+                        } = &mut item.kind
+                        else {
+                            return;
+                        };
+                        *preview_disabled = payload.preview_disabled;
+                        if !payload.preview_disabled {
+                            files.clear();
+                            selected_indices.clear();
+                            for (i, f) in payload.files.into_iter().enumerate() {
+                                let idx = i + 1;
+                                let name = if f.path.is_empty() { f.name } else { f.path };
+                                files.push((idx, name, f.length.max(0) as u64));
+                                selected_indices.insert(idx);
+                            }
+                            if files.len() == 1 {
+                                *label = files[0].1.clone();
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn force_preview_torrent(&mut self, item_id: u64, cx: &mut Context<Self>) {
-        let Some(item) = self.queued_items.iter_mut().find(|it| it.id == item_id) else {
-            return;
-        };
-        let QueuedItemKind::File {
-            path,
-            files,
-            selected_indices,
-            preview_disabled,
-            ..
-        } = &mut item.kind
-        else {
-            return;
-        };
-        if let Ok(payload) = resolve_torrent_path(path, true, None, 0, Some(200)) {
-            files.clear();
-            selected_indices.clear();
-            for (i, f) in payload.files.into_iter().enumerate() {
-                let idx = i + 1;
-                let name = if f.path.is_empty() { f.name } else { f.path };
-                files.push((idx, name, f.length.max(0) as u64));
-                selected_indices.insert(idx);
+        let Some(path) = self.queued_items.iter().find_map(|it| {
+            if it.id != item_id {
+                return None;
             }
-            *preview_disabled = false;
-            cx.notify();
-        }
+            match &it.kind {
+                QueuedItemKind::File { path, .. } => Some(path.clone()),
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        let rx = run_on_core(&self.core, |_| async move {
+            tokio::task::spawn_blocking(move || {
+                resolve_torrent_path(&path, true, None, 0, Some(200))
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(payload)) = rx.await {
+                let _ = this.update(cx, |v, cx| {
+                    let Some(item) = v.queued_items.iter_mut().find(|it| it.id == item_id) else {
+                        return;
+                    };
+                    let QueuedItemKind::File {
+                        files,
+                        selected_indices,
+                        preview_disabled,
+                        ..
+                    } = &mut item.kind
+                    else {
+                        return;
+                    };
+                    files.clear();
+                    selected_indices.clear();
+                    for (i, f) in payload.files.into_iter().enumerate() {
+                        let idx = i + 1;
+                        let name = if f.path.is_empty() { f.name } else { f.path };
+                        files.push((idx, name, f.length.max(0) as u64));
+                        selected_indices.insert(idx);
+                    }
+                    *preview_disabled = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn enqueue_raw_uris(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {

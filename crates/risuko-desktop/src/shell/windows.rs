@@ -1,14 +1,18 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, DisplayId, Global, Pixels,
-    Size, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
+    point, px, size, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, DisplayId, Global,
+    Pixels, Size, WeakEntity, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
 };
+use risuko_core::runtime_policies::CoreEvent;
 use risuko_core::RisukoCore;
+use serde_json::Value;
 
+use crate::shell::{os_services, tray, ShellBus, ShellCommand};
 use crate::ui::clip_prompt_view::ClipPromptView;
 use crate::ui::flyout_view::FlyoutView;
 use crate::ui::workspace_view::WorkspaceView;
+use crate::ui::{run_on_core, spawn_on_core};
 
 const POPUP_MARGIN_X: f64 = 10.0;
 const POPUP_MARGIN_Y: f64 = 6.0;
@@ -16,11 +20,223 @@ const POPUP_MARGIN_Y: f64 = 6.0;
 #[derive(Default)]
 pub struct WindowRegistry {
     pub main: Option<AnyWindowHandle>,
+    pub main_view: Option<WeakEntity<WorkspaceView>>,
     pub flyout: Option<AnyWindowHandle>,
     pub clip_prompt: Option<AnyWindowHandle>,
 }
 
 impl Global for WindowRegistry {}
+
+struct ShellRuntimeInstalled;
+impl Global for ShellRuntimeInstalled {}
+
+fn main_window_if_alive(cx: &mut App) -> Option<(AnyWindowHandle, WeakEntity<WorkspaceView>)> {
+    let reg = cx.try_global::<WindowRegistry>()?;
+    let handle = reg.main?;
+    let view = reg.main_view.clone()?;
+    view.upgrade()?;
+    let alive = cx.update_window(handle, |_, _, _| ()).is_ok();
+    alive.then_some((handle, view))
+}
+
+fn with_main_workspace(
+    core: &Arc<RisukoCore>,
+    open_if_closed: bool,
+    cx: &mut App,
+    f: impl FnOnce(&mut WorkspaceView, &mut gpui_kit::Window, &mut gpui_kit::Context<WorkspaceView>),
+) {
+    let target = match main_window_if_alive(cx) {
+        Some(pair) => Some(pair),
+        None if open_if_closed => {
+            open_or_focus_main(core.clone(), cx);
+            main_window_if_alive(cx)
+        }
+        None => None,
+    };
+    if let Some((handle, view)) = target {
+        let _ = cx.update_window(handle, |_, window, cx| {
+            let _ = view.update(cx, |ws, cx| f(ws, window, cx));
+        });
+    }
+}
+
+pub fn install_shell_runtime(core: Arc<RisukoCore>, cx: &mut App) {
+    if cx.has_global::<ShellRuntimeInstalled>() {
+        return;
+    }
+    cx.set_global(ShellRuntimeInstalled);
+
+    let mut core_rx = core.subscribe();
+    let (ev_tx, ev_rx) = async_channel::unbounded::<CoreEvent>();
+    core.runtime_handle().spawn(async move {
+        while let Ok(ev) = core_rx.recv().await {
+            if ev_tx.send(ev).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let ev_core = core.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while let Ok(ev) = ev_rx.recv().await {
+            let core_ref = ev_core.clone();
+            cx.update(move |cx| handle_app_core_event(&core_ref, ev, cx));
+        }
+    })
+    .detach();
+
+    if let Some(bus_rx) = cx.try_global::<ShellBus>().map(|b| b.rx.clone()) {
+        let cmd_core = core;
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            while let Ok(cmd) = bus_rx.recv().await {
+                let core_ref = cmd_core.clone();
+                cx.update(move |cx| handle_app_shell_command(&core_ref, cmd, cx));
+            }
+        })
+        .detach();
+    }
+}
+
+fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
+    match ev {
+        CoreEvent::GlobalStatUpdated {
+            download_speed,
+            upload_speed,
+            num_active,
+            ..
+        } => {
+            let show_speed = core
+                .get_config()
+                .ok()
+                .and_then(|c| c.get("tray-speedometer").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let t = core.i18n();
+            tray::update_tray_speed(cx, download_speed, upload_speed, num_active, show_speed, &t);
+            with_main_workspace(core, false, cx, |ws, window, cx| {
+                ws.handle_ui_core_event(ev, window, cx);
+            });
+        }
+        CoreEvent::DownloadComplete { ref name, .. } => {
+            let notify = core
+                .get_config()
+                .ok()
+                .and_then(|c| c.get("task-notification").and_then(Value::as_bool))
+                .unwrap_or(true);
+            if notify {
+                let title = core.i18n().t("task.download-complete-notify");
+                let body = name.clone();
+                spawn_on_core(core, |_| async move {
+                    os_services::send_os_notification(title, body).await;
+                });
+            }
+            with_main_workspace(core, false, cx, |ws, window, cx| {
+                ws.handle_ui_core_event(ev, window, cx);
+            });
+        }
+        CoreEvent::DownloadActivityChanged { downloading } => {
+            os_services::set_sleep_inhibit(downloading);
+        }
+        CoreEvent::ShutdownTriggered => {
+            spawn_on_core(core, |core| async move {
+                let _ = core.stop_engine().await;
+                let _ = os_services::shutdown_system().await;
+            });
+        }
+        CoreEvent::MissedSchedules { ref gids } if !gids.is_empty() => {
+            with_main_workspace(core, true, cx, |ws, window, cx| {
+                ws.handle_ui_core_event(ev, window, cx);
+            });
+        }
+        CoreEvent::CloudflareChallenge { .. } | CoreEvent::ScriptApprovalRequired { .. } => {
+            with_main_workspace(core, true, cx, |ws, window, cx| {
+                ws.handle_ui_core_event(ev, window, cx);
+            });
+        }
+        other => {
+            with_main_workspace(core, false, cx, |ws, window, cx| {
+                ws.handle_ui_core_event(other, window, cx);
+            });
+        }
+    }
+}
+
+fn handle_app_shell_command(core: &Arc<RisukoCore>, cmd: ShellCommand, cx: &mut App) {
+    match cmd {
+        ShellCommand::ShowMain => {
+            open_or_focus_main(core.clone(), cx);
+        }
+        ShellCommand::HideMain => {
+            let run_mode = core
+                .get_config()
+                .ok()
+                .and_then(|c| c.get("run-mode").and_then(Value::as_i64))
+                .unwrap_or(1);
+            os_services::set_macos_activation_policy(run_mode, false);
+        }
+        ShellCommand::ToggleFlyout => toggle_flyout(core.clone(), cx),
+        ShellCommand::HideFlyout => close_flyout(cx),
+        ShellCommand::ShowClipPrompt(uri) => show_clip_prompt(core.clone(), uri, cx),
+        ShellCommand::HideClipPrompt => close_clip_prompt(cx),
+        ShellCommand::PauseAll => {
+            if main_window_if_alive(cx).is_some() {
+                with_main_workspace(core, false, cx, |ws, window, cx| {
+                    ws.handle_shell_command(ShellCommand::PauseAll, window, cx);
+                });
+            } else {
+                spawn_on_core(core, |c| async move {
+                    let _ = c.pause_all().await;
+                });
+            }
+        }
+        ShellCommand::ResumeAll => {
+            if main_window_if_alive(cx).is_some() {
+                with_main_workspace(core, false, cx, |ws, window, cx| {
+                    ws.handle_shell_command(ShellCommand::ResumeAll, window, cx);
+                });
+            } else {
+                spawn_on_core(core, |c| async move {
+                    let _ = c.unpause_all().await;
+                });
+            }
+        }
+        ShellCommand::QuitNow => {
+            let rx = run_on_core(core, |core| async move {
+                let _ = core.stop_engine().await;
+            });
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let _ = rx.await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        }
+        ShellCommand::ClipPromptAccept(_)
+        | ShellCommand::OpenNewTask(_)
+        | ShellCommand::OpenNewBtTask
+        | ShellCommand::OpenFileDialog
+        | ShellCommand::OpenLocalFile(_)
+        | ShellCommand::OpenDeepLink(_)
+        | ShellCommand::NavigateTasks
+        | ShellCommand::NavigatePreferences
+        | ShellCommand::NavigateShare
+        | ShellCommand::NavigateStats
+        | ShellCommand::NavigateHealth
+        | ShellCommand::CheckForUpdates
+        | ShellCommand::ShowAbout
+        | ShellCommand::ConfirmQuit => {
+            with_main_workspace(core, true, cx, |ws, window, cx| {
+                ws.handle_shell_command(cmd, window, cx);
+            });
+        }
+        ShellCommand::ReloadUi
+        | ShellCommand::FocusSearch
+        | ShellCommand::SelectAllTasks
+        | ShellCommand::DeleteSelectedTasks => {
+            with_main_workspace(core, false, cx, |ws, window, cx| {
+                ws.handle_shell_command(cmd, window, cx);
+            });
+        }
+    }
+}
 
 fn popup_origin(
     icon: Option<(f64, f64, f64, f64)>,
@@ -154,13 +370,15 @@ pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
         ..Default::default()
     };
 
-    if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, |window, cx| {
+    if let Ok((handle, view)) = gpui_kit::open_window(opts, cx, |window, cx| {
         cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
     }) {
         if !cx.has_global::<WindowRegistry>() {
             cx.set_global(WindowRegistry::default());
         }
-        cx.global_mut::<WindowRegistry>().main = Some(handle);
+        let reg = cx.global_mut::<WindowRegistry>();
+        reg.main = Some(handle);
+        reg.main_view = Some(view.downgrade());
         let _ = cx.update_window(handle, |_, window, _| {
             window.activate_window();
         });

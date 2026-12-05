@@ -1,4 +1,5 @@
-use std::io::{BufRead, BufReader, Write};
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -36,12 +37,58 @@ fn lock_file_path(config_dir: &Path) -> PathBuf {
     config_dir.join(INSTANCE_FILE)
 }
 
+const MAX_FORWARD_LINE_BYTES: u64 = 64 * 1024;
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .is_ok()
+}
+
+#[cfg(not(unix))]
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    for chunk in buf.chunks_mut(8) {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        let v = h.finish().to_le_bytes();
+        let n = chunk.len().min(v.len());
+        chunk[..n].copy_from_slice(&v[..n]);
+    }
+    true
+}
+
 fn random_token() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{:x}-{:x}", std::process::id(), now)
+    let mut bytes = [0u8; 32];
+    if !fill_os_random(&mut bytes) {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in bytes.chunks_mut(8) {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u32(std::process::id());
+            let v = h.finish().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(unix)]
+fn set_owner_only_permissions(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn set_owner_only_permissions(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 pub fn try_forward_to_existing(config_dir: &Path, args: &[String]) -> bool {
@@ -80,12 +127,11 @@ pub fn start_listener(config_dir: &Path, bus: ShellBus) -> Option<SingleInstance
     let _ = std::fs::create_dir_all(config_dir);
     let lock_path = lock_file_path(config_dir);
     if let Ok(json) = serde_json::to_string(&lock) {
-        let _ = std::fs::write(&lock_path, json);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let _ = risuko_engine::traits::write_file_atomically_with(
+            &lock_path,
+            json.as_bytes(),
+            set_owner_only_permissions,
+        );
     }
 
     let _ = std::thread::Builder::new()
@@ -93,7 +139,7 @@ pub fn start_listener(config_dir: &Path, bus: ShellBus) -> Option<SingleInstance
         .spawn(move || {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                let mut reader = BufReader::new(stream);
+                let mut reader = BufReader::new(stream.take(MAX_FORWARD_LINE_BYTES));
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
                     if let Ok(msg) = serde_json::from_str::<ForwardPayload>(&line) {
@@ -136,4 +182,19 @@ pub fn is_deep_link(s: &str) -> bool {
         || lower.starts_with("gnutella:")
         || lower.starts_with("gnet:")
         || lower.starts_with("g2:")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::random_token;
+
+    #[test]
+    fn random_token_is_64_hex_chars_and_unique() {
+        let a = random_token();
+        let b = random_token();
+        assert_eq!(a.len(), 64);
+        assert_eq!(b.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
 }

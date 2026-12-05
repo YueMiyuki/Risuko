@@ -121,6 +121,7 @@ pub struct RuntimePolicies {
     cloudflare_skip_hosts: Mutex<HashSet<String>>,
     cloudflare_retried_gids: Mutex<HashSet<String>>,
     shutdown_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    upload_sinks: std::sync::OnceLock<Arc<risuko_engine::engine::upload::UploadSinkManager>>,
     polling_active: AtomicBool,
     last_downloading: AtomicBool,
 }
@@ -148,9 +149,21 @@ impl RuntimePolicies {
             cloudflare_skip_hosts: Mutex::new(HashSet::new()),
             cloudflare_retried_gids: Mutex::new(HashSet::new()),
             shutdown_cancel: Mutex::new(None),
+            upload_sinks: std::sync::OnceLock::new(),
             polling_active: AtomicBool::new(false),
             last_downloading: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_upload_sinks(&self, sinks: Arc<risuko_engine::engine::upload::UploadSinkManager>) {
+        let _ = self.upload_sinks.set(sinks);
+    }
+
+    async fn has_pending_upload_jobs(&self) -> bool {
+        match self.upload_sinks.get() {
+            Some(sinks) => sinks.has_pending_jobs().await,
+            None => false,
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
@@ -267,12 +280,11 @@ impl RuntimePolicies {
                     mgr.tell_active(&[
                         "gid".into(),
                         "status".into(),
+                        "kind".into(),
                         "totalLength".into(),
                         "completedLength".into(),
                         "downloadSpeed".into(),
                         "uploadSpeed".into(),
-                        "bittorrent".into(),
-                        "files".into(),
                     ])
                     .await
                     .as_array()
@@ -784,7 +796,10 @@ impl RuntimePolicies {
             return;
         };
         let stat = mgr.get_global_stat().await;
-        if parse_u64(stat.get("numActive")) > 0 || parse_u64(stat.get("numWaiting")) > 0 {
+        if parse_u64(stat.get("numActive")) > 0
+            || parse_u64(stat.get("numWaiting")) > 0
+            || self.has_pending_upload_jobs().await
+        {
             return;
         }
         self.cancel_shutdown_countdown();
@@ -795,7 +810,8 @@ impl RuntimePolicies {
         let this = self.clone();
         rt.spawn(async move {
             for secs in (1..=SHUTDOWN_COUNTDOWN_SECS).rev() {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) || this.has_pending_upload_jobs().await {
+                    this.emit(CoreEvent::ShutdownCountdown { seconds_left: None });
                     return;
                 }
                 this.emit(CoreEvent::ShutdownCountdown {
@@ -803,9 +819,11 @@ impl RuntimePolicies {
                 });
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            if !cancel.load(Ordering::Relaxed) {
+            if !cancel.load(Ordering::Relaxed) && !this.has_pending_upload_jobs().await {
                 this.emit(CoreEvent::ShutdownCountdown { seconds_left: None });
                 this.emit(CoreEvent::ShutdownTriggered);
+            } else {
+                this.emit(CoreEvent::ShutdownCountdown { seconds_left: None });
             }
         });
     }
@@ -837,6 +855,12 @@ pub fn parse_u64(v: Option<&Value>) -> u64 {
 }
 
 fn infer_task_kind(task: &Value) -> String {
+    if let Some(kind) = task.get("kind").and_then(Value::as_str) {
+        return match kind {
+            "torrent" => "bt".to_string(),
+            other => other.to_string(),
+        };
+    }
     if task.get("bittorrent").is_some() {
         return "bt".to_string();
     }

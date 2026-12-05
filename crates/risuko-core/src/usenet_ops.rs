@@ -231,6 +231,7 @@ pub async fn test_profile(
     config: &Mutex<ConfigManager>,
     vault: &Arc<VaultManager>,
     profile: UsenetProviderProfile,
+    inline_credentials: Option<UsenetCredentials>,
 ) -> Result<String, String> {
     let (config_dir, saved, http_proxy) = {
         let cfg = config
@@ -255,7 +256,19 @@ pub async fn test_profile(
         (cfg.config_dir().to_path_buf(), saved, proxy)
     };
 
-    let credentials = if saved_server_matches(&saved, &profile) {
+    let inline = inline_credentials.and_then(|c| {
+        let username = c.username.filter(|s| !s.is_empty());
+        let password = c.password.filter(|s| !s.is_empty());
+        if username.is_some() || password.is_some() {
+            Some(UsenetCredentials { username, password })
+        } else {
+            None
+        }
+    });
+
+    let credentials = if inline.is_some() {
+        inline
+    } else if saved_server_matches(&saved, &profile) {
         VaultCredentialResolver::with_config_dir(vault.clone(), config_dir)
             .resolve(&profile.id)
             .await?

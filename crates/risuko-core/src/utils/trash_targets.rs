@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +40,25 @@ fn climbs(path: &str) -> bool {
     normalize(path).split('/').any(|segment| segment == "..")
 }
 
+fn is_inside_base(path: &str, base: &str) -> bool {
+    if climbs(path) {
+        return false;
+    }
+    let norm = normalize(path);
+    if base.is_empty() {
+        return !norm.is_empty();
+    }
+    if norm == base {
+        return false;
+    }
+    let prefix = if base == "/" {
+        "/".to_string()
+    } else {
+        format!("{base}/")
+    };
+    norm.starts_with(&prefix)
+}
+
 pub fn torrent_trash_targets(
     dir: &str,
     folder_name: &str,
@@ -49,17 +69,16 @@ pub fn torrent_trash_targets(
     let mut files = Vec::new();
     for path in file_paths {
         let trimmed = path.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !is_inside_base(trimmed, &base) {
             continue;
         }
-        let norm = normalize(trimmed);
-        if norm == base || !seen.insert(trimmed.to_string()) {
+        if !seen.insert(trimmed.to_string()) {
             continue;
         }
         files.push(trimmed.to_string());
     }
 
-    let folder = if is_child_name(folder_name) {
+    let folder = if is_child_name(folder_name) && !base.is_empty() {
         format!("{base}/{folder_name}")
     } else {
         String::new()
@@ -83,42 +102,58 @@ pub fn trash_targets_for_task(task: &Value) -> Vec<String> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim();
-    let files: Vec<String> = task
-        .get("files")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|f| f.get("path").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let bt_name = task
-        .get("bittorrent")
-        .and_then(|bt| bt.get("info"))
-        .and_then(|info| info.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-
-    if files.len() > 1 || !bt_name.is_empty() {
-        let targets = torrent_trash_targets(dir, bt_name, &files);
-        if let Some(folder) = targets.folder {
-            return vec![folder];
-        }
-        return targets.files;
-    }
-
     let base = normalize(dir);
-    files
-        .into_iter()
-        .filter(|p| !p.trim().is_empty() && normalize(p) != base)
-        .collect()
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    if let Some(arr) = task.get("files").and_then(Value::as_array) {
+        for f in arr {
+            if f.get("selected").and_then(Value::as_str) == Some("false") {
+                continue;
+            }
+            let Some(raw) = f.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !is_inside_base(trimmed, &base) {
+                continue;
+            }
+            if seen.insert(trimmed.to_string()) {
+                targets.push(trimmed.to_string());
+            }
+        }
+    }
+    targets
+}
+
+pub fn empty_subdirs_for_task(task: &Value) -> Vec<PathBuf> {
+    let dir = task
+        .get("dir")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if dir.is_empty() {
+        return Vec::new();
+    }
+    let base_norm = normalize(dir);
+    let mut dirs = BTreeSet::new();
+    for target in trash_targets_for_task(task) {
+        let mut cur = Path::new(&target).parent();
+        while let Some(parent) = cur {
+            let norm = normalize(&parent.to_string_lossy());
+            if norm.is_empty() || norm == base_norm || !is_inside_base(&norm, &base_norm) {
+                break;
+            }
+            dirs.insert((std::cmp::Reverse(norm.len()), parent.to_path_buf()));
+            cur = parent.parent();
+        }
+    }
+    dirs.into_iter().map(|(_, p)| p).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn returns_folder_only_when_all_files_live_inside_subfolder() {
@@ -138,9 +173,46 @@ mod tests {
         let t = torrent_trash_targets(
             "/downloads",
             "..",
-            &["/downloads".to_string(), "/downloads/file.bin".to_string()],
+            &[
+                "/downloads".to_string(),
+                "/downloads/../etc/passwd".to_string(),
+                "/downloads/file.bin".to_string(),
+            ],
         );
         assert_eq!(t.folder, None);
         assert_eq!(t.files, vec!["/downloads/file.bin"]);
+
+        let single_escape = json!({
+            "dir": "/downloads",
+            "files": [{"path": "/downloads/../secret.txt"}]
+        });
+        assert!(trash_targets_for_task(&single_escape).is_empty());
+    }
+
+    #[test]
+    fn torrent_trash_returns_individual_files_not_parent_folder() {
+        let task = json!({
+            "dir": "/downloads",
+            "bittorrent": { "info": { "name": "Album" } },
+            "files": [
+                {"path": "/downloads/Album/disc1/01.flac", "selected": "true"},
+                {"path": "/downloads/Album/02.flac", "selected": "true"},
+                {"path": "/downloads/Album/03.flac", "selected": "false"}
+            ]
+        });
+        assert_eq!(
+            trash_targets_for_task(&task),
+            vec![
+                "/downloads/Album/disc1/01.flac".to_string(),
+                "/downloads/Album/02.flac".to_string(),
+            ]
+        );
+        assert_eq!(
+            empty_subdirs_for_task(&task),
+            vec![
+                PathBuf::from("/downloads/Album/disc1"),
+                PathBuf::from("/downloads/Album"),
+            ]
+        );
     }
 }

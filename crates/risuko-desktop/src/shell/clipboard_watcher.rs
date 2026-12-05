@@ -10,7 +10,7 @@ const MAX_CLIPBOARD_BYTES: usize = 8 * 1024;
 
 pub struct ClipboardWatcherHandle {
     #[cfg(target_os = "macos")]
-    stop: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     stop: Mutex<Option<clipboard_rs::WatcherShutdown>>,
 }
@@ -20,16 +20,15 @@ impl ClipboardWatcherHandle {
         let last_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         #[cfg(target_os = "macos")]
         {
-            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let stop_bg = stop.clone();
             let last_count = objc2_app_kit::NSPasteboard::generalPasteboard().changeCount();
             let _ = std::thread::Builder::new()
                 .name("risuko-clipboard-watch".into())
                 .spawn(move || {
-                    watch_macos(core, bus, last_seen, rx, last_count);
+                    watch_macos(core, bus, last_seen, stop_bg, last_count);
                 });
-            Self {
-                stop: Mutex::new(Some(tx)),
-            }
+            Self { stop }
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
@@ -57,8 +56,10 @@ impl ClipboardWatcherHandle {
     pub fn stop(&self) {
         #[cfg(target_os = "macos")]
         {
-            if let Ok(mut g) = self.stop.lock() {
-                let _ = g.take();
+            let (lock, cv) = &*self.stop;
+            if let Ok(mut g) = lock.lock() {
+                *g = true;
+                cv.notify_all();
             }
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -129,17 +130,36 @@ fn watch_macos(
     core: Arc<RisukoCore>,
     bus: ShellBus,
     last_seen: Arc<Mutex<Option<String>>>,
-    stop: std::sync::mpsc::Receiver<()>,
+    stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
     mut last_count: isize,
 ) {
     use objc2_app_kit::NSPasteboard;
-    use std::sync::mpsc::RecvTimeoutError;
 
     let pb = NSPasteboard::generalPasteboard();
-    while let Err(RecvTimeoutError::Timeout) =
-        stop.recv_timeout(std::time::Duration::from_millis(500))
-    {
-        let count = pb.changeCount();
+    let (lock, cv) = &*stop;
+    let Ok(mut stopped) = lock.lock() else {
+        return;
+    };
+    let mut was_enabled = core.clipboard_watch_enabled();
+    while !*stopped {
+        let (next, _) = match cv.wait_timeout(stopped, std::time::Duration::from_secs(1)) {
+            Ok(pair) => pair,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        stopped = next;
+        if *stopped {
+            break;
+        }
+        if !core.clipboard_watch_enabled() {
+            was_enabled = false;
+            continue;
+        }
+        let count = objc2::rc::autoreleasepool(|_| pb.changeCount());
+        if !was_enabled {
+            was_enabled = true;
+            last_count = count;
+            continue;
+        }
         if count != last_count {
             last_count = count;
             if let Some(text) = super::os_services::read_clipboard_text() {

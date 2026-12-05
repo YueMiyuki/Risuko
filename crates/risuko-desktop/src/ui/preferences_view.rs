@@ -2717,7 +2717,8 @@ impl Render for PreferencesView {
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         let prof = p_for_test.clone();
                                                         let rx = run_on_core(&this.core, |core| async move {
-                                                            core.usenet_test_profile(prof).await
+                                                            core.usenet_test_profile(prof, None)
+                                                                .await
                                                         });
                                                         cx.spawn_in(window, async move |this, cx| {
                                                             let res = rx.await;

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use risuko_engine::traits::write_file_atomically;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -53,15 +54,71 @@ pub struct ScriptRunResult {
     pub message: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+struct ApprovedEntry {
+    command: String,
+    args: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct ApprovalsFile {
-    approved: Vec<ScriptPair>,
+    approved: Vec<ApprovedEntry>,
 }
 
 pub struct ApprovalStore {
     file: PathBuf,
-    approved: Mutex<HashSet<ScriptPair>>,
+    approved: Mutex<HashMap<ScriptPair, Option<String>>>,
     declined: Mutex<HashSet<ScriptPair>>,
+}
+
+fn resolve_command_path(command: &str) -> Option<PathBuf> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() || trimmed.contains(['/', '\\']) {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let direct = dir.join(trimmed);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        #[cfg(windows)]
+        {
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let with_ext = dir.join(format!("{trimmed}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn hash_command_executable(command: &str) -> Option<String> {
+    let path = resolve_command_path(command)?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Some(hex)
 }
 
 impl ApprovalStore {
@@ -76,10 +133,19 @@ impl ApprovalStore {
     }
 
     pub fn is_approved(&self, pair: &ScriptPair) -> bool {
-        self.approved
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(pair)
+        let stored_hash = {
+            let guard = self.approved.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.get(pair) {
+                Some(hash) => hash.clone(),
+                None => return false,
+            }
+        };
+        let current_hash = hash_command_executable(&pair.command);
+        match (stored_hash, current_hash) {
+            (Some(expected), Some(actual)) => expected == actual,
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     pub fn is_declined(&self, pair: &ScriptPair) -> bool {
@@ -93,10 +159,17 @@ impl ApprovalStore {
         if pair.too_long() {
             return Err("Completion script exceeds maximum allowed length".to_string());
         }
-        let mut list: Vec<ScriptPair> = {
-            let mut set = self.approved.lock().unwrap_or_else(PoisonError::into_inner);
-            set.insert(pair.clone());
-            set.iter().cloned().collect()
+        let sha256 = hash_command_executable(&pair.command);
+        let mut list: Vec<ApprovedEntry> = {
+            let mut map = self.approved.lock().unwrap_or_else(PoisonError::into_inner);
+            map.insert(pair.clone(), sha256);
+            map.iter()
+                .map(|(p, h)| ApprovedEntry {
+                    command: p.command.clone(),
+                    args: p.args.clone(),
+                    sha256: h.clone(),
+                })
+                .collect()
         };
         self.declined
             .lock()
@@ -114,14 +187,39 @@ impl ApprovalStore {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(pair.clone());
     }
+
+    pub fn clear(&self) {
+        self.approved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.declined
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let _ = std::fs::remove_file(&self.file);
+    }
 }
 
-fn load_approvals(file: &Path) -> HashSet<ScriptPair> {
+fn load_approvals(file: &Path) -> HashMap<ScriptPair, Option<String>> {
     let Ok(bytes) = std::fs::read(file) else {
-        return HashSet::new();
+        return HashMap::new();
     };
     serde_json::from_slice::<ApprovalsFile>(&bytes)
-        .map(|f| f.approved.into_iter().collect())
+        .map(|f| {
+            f.approved
+                .into_iter()
+                .map(|e| {
+                    (
+                        ScriptPair {
+                            command: e.command,
+                            args: e.args,
+                        },
+                        e.sha256,
+                    )
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -207,6 +305,7 @@ pub async fn run_script(
             if let Some(ref mut pipe) = out_pipe {
                 let mut limited = pipe.take((MAX_OUTPUT_BYTES + 1) as u64);
                 let _ = limited.read_to_end(&mut buf).await;
+                let _ = tokio::io::copy(pipe, &mut tokio::io::sink()).await;
             }
             buf
         };
@@ -215,6 +314,7 @@ pub async fn run_script(
             if let Some(ref mut pipe) = err_pipe {
                 let mut limited = pipe.take((MAX_OUTPUT_BYTES + 1) as u64);
                 let _ = limited.read_to_end(&mut buf).await;
+                let _ = tokio::io::copy(pipe, &mut tokio::io::sink()).await;
             }
             buf
         };

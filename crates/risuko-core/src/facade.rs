@@ -11,7 +11,7 @@ use risuko_engine::engine::options::EngineOptions;
 use risuko_engine::engine::stats::{DownloadStatsManager, DownloadStatsQuery, DownloadStatsView};
 use risuko_engine::engine::task::TaskPatch;
 use risuko_engine::engine::upload::{UploadRule, UploadSinkManager, UploadSinkRecord};
-use risuko_engine::engine::usenet::UsenetProviderProfile;
+use risuko_engine::engine::usenet::{UsenetCredentials, UsenetProviderProfile};
 use risuko_engine::traits::StorageBackend;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -54,10 +54,10 @@ use crate::upload_ops;
 use crate::usenet_ops::{self, VaultCredentialResolver};
 use crate::utils::format::parse_bitfield_grid;
 use crate::utils::speed_limit::{effective_global_speed_options, EngineMode};
-use crate::utils::trash_targets::trash_targets_for_task;
+use crate::utils::trash_targets::{empty_subdirs_for_task, trash_targets_for_task};
 use crate::vault::VaultManager;
 
-const SESSION_FILENAME: &str = "download.session";
+const LEGACY_SESSION_FILENAME: &str = "download.session";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -152,7 +152,11 @@ impl RisukoCore {
 
     pub fn boot_with_paths(paths: AppPaths, init_log: bool) -> Result<Arc<Self>, String> {
         paths.ensure_dirs()?;
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 6))
+            .unwrap_or(4);
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
             .enable_all()
             .thread_name("risuko-core")
             .build()
@@ -205,6 +209,7 @@ impl RisukoCore {
             runtime.handle().clone(),
         ));
         let upload_sinks = Arc::new(UploadSinkManager::new(storage, event_sink));
+        policies.set_upload_sinks(upload_sinks.clone());
         if let Err(e) = upload_sinks.load() {
             tracing::warn!("Failed to load upload sinks: {e}");
         }
@@ -279,6 +284,18 @@ impl RisukoCore {
         if let Ok(mut guard) = self.i18n.lock() {
             *guard = I18n::new(&locale_pref);
         }
+    }
+
+    pub fn clipboard_watch_enabled(&self) -> bool {
+        self.config
+            .lock()
+            .ok()
+            .and_then(|cfg| {
+                cfg.get_user_config()
+                    .get("clipboard-watch")
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(true)
     }
 
     pub fn mark_clipboard_self_write(&self, text: String) {
@@ -381,32 +398,56 @@ impl RisukoCore {
     }
 
     pub async fn restart_engine(self: &Arc<Self>) -> Result<(), String> {
-        let cfg =
-            ConfigManager::with_dir(self.paths.config_dir.clone()).map_err(|e| e.to_string())?;
-        let sink: Arc<dyn risuko_engine::traits::EventSink> = Arc::new(CoreEventSink::new(
-            self.policies.clone(),
-            self.runtime.handle().clone(),
-        ));
-        engine::restart_engine(&cfg, sink, Some(self.upload_sinks.clone()))
-            .await
-            .map_err(|e| e.to_string())
+        self.stop_engine().await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        self.start_engine().await
     }
 
     pub async fn reset_session(self: &Arc<Self>) -> Result<(), String> {
         self.stop_engine().await?;
-        let session_path = self.paths.config_dir.join(SESSION_FILENAME);
-        let _ = std::fs::remove_file(session_path);
+        let _ = std::fs::remove_file(self.paths.config_dir.join(engine::SESSION_FILENAME));
+        let _ = std::fs::remove_file(self.paths.config_dir.join(LEGACY_SESSION_FILENAME));
+        let _ = std::fs::remove_dir_all(self.paths.config_dir.join("usenet-manifests"));
         self.start_engine().await
     }
 
     pub async fn factory_reset(self: &Arc<Self>) -> Result<(), String> {
+        let usenet_ids: Vec<String> = self
+            .config
+            .lock()
+            .ok()
+            .and_then(|cfg| {
+                cfg.get_user_config()
+                    .get("usenet-profiles")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| p.get("id").and_then(Value::as_str).map(str::to_string))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+
         self.stop_engine().await?;
         {
             let mut cfg = self.config.lock().map_err(|e| e.to_string())?;
             cfg.reset().map_err(|e| e.to_string())?;
         }
-        let session_path = self.paths.config_dir.join(SESSION_FILENAME);
-        let _ = std::fs::remove_file(session_path);
+        let _ = std::fs::remove_file(self.paths.config_dir.join(engine::SESSION_FILENAME));
+        let _ = std::fs::remove_file(self.paths.config_dir.join(LEGACY_SESSION_FILENAME));
+        let _ = std::fs::remove_dir_all(self.paths.config_dir.join("usenet-manifests"));
+        let _ = std::fs::remove_file(self.paths.config_dir.join("cookies.json"));
+        let _ = std::fs::remove_file(self.paths.config_dir.join("pending-login.json"));
+        let _ = std::fs::remove_file(engine::usenet_credential_fallback_path(
+            &self.paths.config_dir,
+        ));
+        for id in usenet_ids {
+            let _ = usenet_ops::remove_credentials(&self.paths.config_dir, &self.vault, &id);
+        }
+        for sink in self.upload_sinks.list_sinks().await {
+            let _ = upload_ops::remove_sink(&self.upload_sinks, &self.vault, &sink.id).await;
+        }
+        self.approvals.clear();
         let _ = self.stats.clear().await;
         self.auth.clear_local();
         if let Ok(mut i18n) = self.i18n.lock() {
@@ -516,11 +557,18 @@ impl RisukoCore {
             }
         }
 
+        let mut live_global_updates = system_updates.clone();
+        for key in ["task-routing-rules", "file-category-dirs"] {
+            if let Some(val) = user_updates.get(key) {
+                live_global_updates.insert(key.to_string(), val.clone());
+            }
+        }
+
         if needs_restart {
             self.restart_engine().await?;
-        } else if !system_updates.is_empty() {
+        } else if !live_global_updates.is_empty() {
             if let Some(mgr) = engine::get_manager().await {
-                mgr.change_global_option(system_updates.clone()).await;
+                mgr.change_global_option(live_global_updates).await;
                 let mut live_task_opts = Map::new();
                 for key in LIVE_TASK_OPTION_KEYS {
                     if let Some(val) = system_updates.get(*key) {
@@ -648,26 +696,59 @@ impl RisukoCore {
         sort_desc: bool,
     ) -> Result<TaskListSnapshot, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let summary_keys: Vec<String> = [
+            "gid",
+            "status",
+            "kind",
+            "totalLength",
+            "completedLength",
+            "downloadSpeed",
+            "uploadSpeed",
+            "uploadLength",
+            "connections",
+            "dir",
+            "tag",
+            "files",
+            "errorCode",
+            "errorMessage",
+            "createdAt",
+            "startAt",
+            "scheduleMissed",
+            "seeder",
+            "seedingTime",
+            "infoHash",
+            "bittorrent",
+            "numSeeders",
+            "numPeers",
+            "ed2kLink",
+            "m3u8Link",
+            "usenetStage",
+            "usenetWarning",
+            "usenetRepairFailure",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
         let active = mgr
-            .tell_active(&[])
+            .tell_active(&summary_keys)
             .await
             .as_array()
             .cloned()
             .unwrap_or_default();
         let waiting = mgr
-            .tell_waiting(0, 1000, &[])
+            .tell_waiting(0, usize::MAX, &summary_keys)
             .await
             .as_array()
             .cloned()
             .unwrap_or_default();
         let stopped = mgr
-            .tell_stopped(0, 1000, &[])
+            .tell_stopped(0, usize::MAX, &summary_keys)
             .await
             .as_array()
             .cloned()
             .unwrap_or_default();
         let scheduled = mgr
-            .tell_scheduled(0, 1000, &[])
+            .tell_scheduled(0, usize::MAX, &summary_keys)
             .await
             .as_array()
             .cloned()
@@ -1129,15 +1210,35 @@ impl RisukoCore {
         let _ = mgr.save_session().await;
         if delete_files {
             if let Some(ref t) = task {
-                for target in trash_targets_for_task(t) {
-                    let _ = torrent_ops::trash_item_sync(&target);
-                }
-                if let Some(files) = t.get("files").and_then(Value::as_array) {
-                    for file in files {
-                        if let Some(p) = file.get("path").and_then(Value::as_str) {
-                            torrent_ops::remove_download_sidecars(p);
-                        }
+                let is_torrent = t.get("bittorrent").is_some();
+                let allow_clean = is_torrent || status == "complete";
+                let targets = trash_targets_for_task(t);
+                let mut busy_paths = std::collections::HashSet::new();
+                for target in &targets {
+                    let clean = torrent_ops::strip_temp_download_suffix(target)
+                        .unwrap_or_else(|| target.clone());
+                    let part = format!("{clean}{TEMP_DOWNLOAD_SUFFIX}");
+                    if engine::is_part_claimed(Path::new(&part))
+                        || mgr
+                            .is_path_claimed_by_other_task(gid, Path::new(&part))
+                            .await
+                    {
+                        busy_paths.insert(PathBuf::from(&part));
                     }
+                    if mgr
+                        .is_path_claimed_by_other_task(gid, Path::new(&clean))
+                        .await
+                    {
+                        busy_paths.insert(PathBuf::from(&clean));
+                    }
+                }
+                for target in &targets {
+                    let _ = torrent_ops::trash_task_file(target, allow_clean, |p| {
+                        busy_paths.contains(p) || engine::is_part_claimed(p)
+                    });
+                }
+                if is_torrent || targets.len() > 1 {
+                    torrent_ops::prune_empty_dirs(&empty_subdirs_for_task(t));
                 }
                 let _ = torrent_ops::cleanup_torrent_sidecars_for_task(t);
             }
@@ -1365,8 +1466,9 @@ impl RisukoCore {
     pub async fn usenet_test_profile(
         &self,
         profile: UsenetProviderProfile,
+        inline_credentials: Option<UsenetCredentials>,
     ) -> Result<String, String> {
-        usenet_ops::test_profile(&self.config, &self.vault, profile).await
+        usenet_ops::test_profile(&self.config, &self.vault, profile, inline_credentials).await
     }
 
     pub async fn list_upload_sinks(&self) -> Vec<UploadSinkRecord> {
@@ -1619,46 +1721,61 @@ impl RisukoCore {
                 }
                 SyncStep::Push => {
                     let base_rev = revs.get(&cat_id).copied().unwrap_or(0);
-                    let (ts, rev) = self
+                    let dirty_slice = dirty_map.get(&cat_id).map(Vec::as_slice);
+                    let (ts, rev, merged_data) = self
                         .sync_http
                         .push_category(
                             &self.auth,
                             &cat_id,
                             without_sync_secrets(&cat_id, &local_data),
-                            dirty_map.get(&cat_id).map(Vec::as_slice),
+                            dirty_slice,
                             base_rev,
                         )
                         .await?;
+                    if let Some(merged_conflict) = merged_data {
+                        self.apply_synced_category(
+                            &cat_id,
+                            &local_data,
+                            &merged_conflict,
+                            dirty_slice,
+                        )
+                        .await?;
+                    }
                     timestamps.insert(cat_id.clone(), ts);
                     revs.insert(cat_id.clone(), rev);
                     dirty_map.insert(cat_id.clone(), Vec::new());
                     pushed.push(cat_id);
                 }
                 SyncStep::Merge => {
+                    let dirty_slice = dirty_map.get(&cat_id).map(Vec::as_slice);
                     let combined = crate::cloud_sync::merge_sync_conflict(
                         &cat_id,
                         &local_data,
                         &remote_declared,
-                        dirty_map.get(&cat_id).map(Vec::as_slice),
+                        dirty_slice,
                     );
-                    self.apply_synced_category(
-                        &cat_id,
-                        &local_data,
-                        &combined,
-                        dirty_map.get(&cat_id).map(Vec::as_slice),
-                    )
-                    .await?;
+                    self.apply_synced_category(&cat_id, &local_data, &combined, dirty_slice)
+                        .await?;
                     let base_rev = remote.revs.get(&cat_id).copied().unwrap_or(0);
-                    let (ts, rev) = self
+                    let (ts, rev, merged_data) = self
                         .sync_http
                         .push_category(
                             &self.auth,
                             &cat_id,
                             without_sync_secrets(&cat_id, &combined),
-                            dirty_map.get(&cat_id).map(Vec::as_slice),
+                            dirty_slice,
                             base_rev,
                         )
                         .await?;
+                    if let Some(merged_conflict) = merged_data {
+                        self.apply_synced_category(
+                            &cat_id,
+                            &local_data,
+                            &merged_conflict,
+                            dirty_slice,
+                        )
+                        .await?;
+                    }
                     timestamps.insert(cat_id.clone(), ts);
                     revs.insert(cat_id.clone(), rev);
                     dirty_map.insert(cat_id.clone(), Vec::new());
@@ -1767,6 +1884,7 @@ impl RisukoCore {
     }
 
     pub fn share_remove(&self, id: &str) {
+        self.share.cancel_in_runtime(self.runtime.handle(), id);
         self.share.remove_transfer(id);
         self.policies.emit(CoreEvent::ShareUpdated);
     }

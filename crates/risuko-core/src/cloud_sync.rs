@@ -198,10 +198,29 @@ fn rewrite_path_prefer_local(val: &mut Value, local: Option<&Value>, path: &[&st
     }
 }
 
+pub fn is_device_local_or_blocked_override(key: &str) -> bool {
+    if SYNC_REGISTRY.device_local_keys.iter().any(|k| k == key) {
+        return true;
+    }
+    let folded: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    folded.starts_with("risukocompletionscript")
+        || matches!(
+            folded.as_str(),
+            "usenetprofiles" | "uploadsinkid" | "risukoseedinplace" | "risukorpcuntrusted"
+        )
+}
+
 pub fn without_sync_secrets(category_id: &str, data: &Map<String, Value>) -> Map<String, Value> {
     let mut out = data.clone();
     for secret_key in &SYNC_REGISTRY.secret_sync_keys {
         out.remove(secret_key);
+    }
+    for local_key in &SYNC_REGISTRY.device_local_keys {
+        out.remove(local_key);
     }
     if category_id == "network" {
         let mut root = Value::Object(out);
@@ -214,7 +233,7 @@ pub fn without_sync_secrets(category_id: &str, data: &Map<String, Value>) -> Map
         if let Some(overrides) = out.get("engine-overrides").and_then(Value::as_object) {
             let mut cleaned = Map::new();
             for (k, v) in overrides {
-                if is_secret_option(k) {
+                if is_secret_option(k) || is_device_local_or_blocked_override(k) {
                     continue;
                 }
                 if let Some(s) = v.as_str() {
@@ -292,7 +311,7 @@ pub fn keep_local_sync_secrets(
                 .unwrap_or_default();
             let mut merged = overrides;
             for (k, v) in &local_overrides {
-                if is_secret_option(k) {
+                if is_secret_option(k) || is_device_local_or_blocked_override(k) {
                     merged.insert(k.clone(), v.clone());
                 } else if let (Some(inc_s), Some(loc_s)) =
                     (merged.get(k).and_then(Value::as_str), v.as_str())
@@ -527,11 +546,12 @@ impl CloudSyncHttp {
         mut local_data: Map<String, Value>,
         dirty_keys: Option<&[String]>,
         mut base_rev: u64,
-    ) -> Result<(u64, u64), String> {
+    ) -> Result<(u64, u64, Option<Map<String, Value>>), String> {
         let headers = auth.auth_headers();
         if headers.is_empty() {
             return Err("Not signed in".to_string());
         }
+        let mut merged_conflict = false;
         for _ in 0..MAX_PUSH_ATTEMPTS {
             let payload_data = if category_id == STATS_CATEGORY {
                 local_data.clone()
@@ -564,6 +584,7 @@ impl CloudSyncHttp {
                 if let Some(remote_data) = body.get("data").and_then(Value::as_object) {
                     local_data =
                         merge_sync_conflict(category_id, &local_data, remote_data, dirty_keys);
+                    merged_conflict = true;
                 }
                 base_rev = remote_rev;
                 continue;
@@ -583,7 +604,8 @@ impl CloudSyncHttp {
                 .get("rev")
                 .and_then(Value::as_u64)
                 .unwrap_or(base_rev + 1);
-            return Ok((ts, rev));
+            let merged_data = merged_conflict.then_some(local_data);
+            return Ok((ts, rev, merged_data));
         }
         Err("Sync conflict persisted after retries".to_string())
     }

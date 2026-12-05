@@ -436,7 +436,16 @@ pub fn render_script_approval(
                 .border_color(palette.border)
                 .text_size(px(12.))
                 .text_color(palette.text_1)
-                .child(format!("{command} {args}")),
+                .child({
+                    let (vis_cmd, vis_args) =
+                        risuko_core::completion_script::ScriptPair::new(command, args)
+                            .visible_summary();
+                    if vis_args.is_empty() {
+                        vis_cmd
+                    } else {
+                        format!("{vis_cmd} {vis_args}")
+                    }
+                }),
         )
         .child(
             h_flex()

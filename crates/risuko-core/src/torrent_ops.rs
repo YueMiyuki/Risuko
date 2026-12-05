@@ -358,19 +358,43 @@ pub fn remove_download_sidecars(path: &str) {
 }
 
 pub fn trash_item_sync(path: &str) -> Result<bool, String> {
+    trash_task_file(path, true, |_| false)
+}
+
+pub fn trash_task_file(
+    path: &str,
+    allow_clean_file: bool,
+    is_part_busy: impl Fn(&Path) -> bool,
+) -> Result<bool, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
     let clean = strip_temp_download_suffix(trimmed).unwrap_or_else(|| trimmed.to_string());
     let part = format!("{clean}{TEMP_DOWNLOAD_SUFFIX}");
+    let part_path = Path::new(&part);
+    let part_busy = is_part_busy(part_path);
 
-    let mut existed = delete_or_trash_path(Path::new(&clean))?;
-    if part != clean && delete_or_trash_path(Path::new(&part))? {
+    let mut existed = false;
+    if allow_clean_file
+        && !is_part_busy(Path::new(&clean))
+        && delete_or_trash_path(Path::new(&clean))?
+    {
         existed = true;
     }
-    remove_download_sidecars(trimmed);
+    if part != clean && !part_busy && delete_or_trash_path(part_path)? {
+        existed = true;
+    }
+    if !part_busy {
+        remove_download_sidecars(trimmed);
+    }
     Ok(existed)
+}
+
+pub fn prune_empty_dirs(dirs: &[PathBuf]) {
+    for dir in dirs {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 pub fn cleanup_torrent_sidecars_for_task(task: &Value) -> u32 {
@@ -831,5 +855,39 @@ mod tests {
         assert!(!clean.exists());
         assert!(!chunks.exists());
         assert!(!resume.exists());
+    }
+
+    #[test]
+    fn incomplete_task_trash_keeps_preexisting_clean_and_claimed_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("iso.img");
+        let part = dir.path().join("iso.img.part");
+        std::fs::write(&clean, b"existing completed file").unwrap();
+        std::fs::write(&part, b"active download").unwrap();
+
+        let removed = trash_task_file(&clean.to_string_lossy(), false, |p| p == part).unwrap();
+        assert!(!removed);
+        assert!(clean.exists());
+        assert!(part.exists());
+
+        let removed = trash_task_file(&clean.to_string_lossy(), false, |_| false).unwrap();
+        assert!(removed);
+        assert!(clean.exists());
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn prune_empty_dirs_leaves_non_empty_folder_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path().join("Album");
+        let empty_sub = album.join("empty");
+        std::fs::create_dir_all(&empty_sub).unwrap();
+        let note = album.join("notes.txt");
+        std::fs::write(&note, b"keep me").unwrap();
+
+        prune_empty_dirs(&[empty_sub.clone(), album.clone()]);
+        assert!(!empty_sub.exists());
+        assert!(album.exists());
+        assert!(note.exists());
     }
 }

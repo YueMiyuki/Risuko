@@ -69,18 +69,32 @@ pub fn split_task_links_with_renames(raw: &str) -> Vec<ParsedTaskLink> {
     result
 }
 
+fn is_safe_rename_filename(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.contains(['/', '\\', ':']) || name.chars().any(char::is_control) {
+        return false;
+    }
+    if name.contains("..") && name.chars().all(|c| c == '.' || c.is_whitespace()) {
+        return false;
+    }
+    if cfg!(windows) && name.ends_with(['.', ' ']) {
+        return false;
+    }
+    !risuko_util::is_windows_device_name(name)
+}
+
 fn parse_rename_directive(line: &str) -> Option<String> {
     let lower = line.to_ascii_lowercase();
-    if lower.starts_with("out=") {
-        return Some(line[4..].trim().to_string());
-    }
-    if lower.starts_with("rename:") {
-        return Some(line[7..].trim().to_string());
-    }
-    if lower.starts_with("rename=") {
-        return Some(line[7..].trim().to_string());
-    }
-    None
+    let raw = if lower.starts_with("out=") {
+        line[4..].trim()
+    } else if lower.starts_with("rename:") || lower.starts_with("rename=") {
+        line[7..].trim()
+    } else {
+        return None;
+    };
+    is_safe_rename_filename(raw).then(|| raw.to_string())
 }
 
 pub fn detect_uri_protocol(uri: &str) -> &'static str {

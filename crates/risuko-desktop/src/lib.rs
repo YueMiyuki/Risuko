@@ -163,6 +163,7 @@ pub fn run() {
         apply_risuko_theme(&cfg, gpui_kit::WindowAppearance::Light, cx);
         tray::init_tray(cx, bus.clone(), &t);
         app_menu::install_app_menus_and_keys(cx, &t);
+        windows::install_shell_runtime(core.clone(), cx);
 
         if hide_on_boot {
             os_services::set_macos_activation_policy(run_mode, false);

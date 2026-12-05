@@ -39,6 +39,7 @@ pub struct FlyoutView {
     dl_speed: u64,
     ul_speed: u64,
     hovered_gid: Option<String>,
+    poll_running: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -83,10 +84,10 @@ impl FlyoutView {
             dl_speed: 0,
             ul_speed: 0,
             hovered_gid: None,
+            poll_running: false,
             _subs: vec![sub_search, sub_active],
         };
         view.refresh(window, cx);
-        view.start_poll(window, cx);
         view
     }
 
@@ -99,7 +100,7 @@ impl FlyoutView {
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(snap)) = rx.await {
-                let _ = this.update(cx, |v, cx| {
+                let _ = this.update_in(cx, |v, window, cx| {
                     v.tasks = snap.tasks;
                     if let Some(ref hovered) = v.hovered_gid {
                         if !v.tasks.iter().any(|t| task_gid(t) == hovered.as_str()) {
@@ -109,6 +110,7 @@ impl FlyoutView {
                     v.counts = snap.counts;
                     v.dl_speed = snap.download_speed;
                     v.ul_speed = snap.upload_speed;
+                    v.ensure_active_poll(window, cx);
                     cx.notify();
                 });
             }
@@ -116,15 +118,25 @@ impl FlyoutView {
         .detach();
     }
 
-    fn start_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ensure_active_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.poll_running || (self.counts.active == 0 && self.counts.waiting == 0) {
+            return;
+        }
+        self.poll_running = true;
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            let alive = this
+            let keep_going = this
                 .update_in(cx, |v, window, cx| {
-                    v.refresh(window, cx);
+                    if v.counts.active > 0 || v.counts.waiting > 0 {
+                        v.refresh(window, cx);
+                        true
+                    } else {
+                        v.poll_running = false;
+                        false
+                    }
                 })
-                .is_ok();
-            if !alive {
+                .unwrap_or(false);
+            if !keep_going {
                 break;
             }
         })

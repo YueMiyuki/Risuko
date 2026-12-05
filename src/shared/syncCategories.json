@@ -12,7 +12,15 @@
 		"clipboard-watch-notice-seen",
 		"rpc-allow-any-dir",
 		"rpc-host",
-		"default-client-off"
+		"default-client-off",
+		"dir",
+		"netrc-path",
+		"load-cookies",
+		"file-category-dirs",
+		"task-routing-rules",
+		"completion-script-enabled",
+		"completion-script-command",
+		"completion-script-args"
 	],
 	"secretSyncKeys": [
 		"rpc-secret",
@@ -68,11 +76,7 @@
 		},
 		{
 			"id": "directories",
-			"keys": [
-				"favorite-directories",
-				"history-directories",
-				"file-category-dirs"
-			]
+			"keys": ["favorite-directories", "history-directories"]
 		},
 		{
 			"id": "download",
@@ -87,7 +91,6 @@
 				"no-confirm-before-delete-task",
 				"resume-all-when-app-launched",
 				"use-remote-file-time",
-				"dir",
 				"auto-file-renaming",
 				"connect-timeout",
 				"file-allocation",
@@ -98,7 +101,6 @@
 				"bt-upload-rate-limit",
 				"engine-mode",
 				"max-worker-retries",
-				"netrc-path",
 				"no-netrc",
 				"out",
 				"referer",
@@ -109,7 +111,6 @@
 				"uri-selector",
 				"send-auth-to-all-mirrors",
 				"user-agent",
-				"load-cookies",
 				"bt-create-subfolder"
 			]
 		},
@@ -123,17 +124,11 @@
 		},
 		{
 			"id": "task-routing",
-			"keys": ["task-routing-rules"]
+			"keys": []
 		},
 		{
 			"id": "notifications",
-			"keys": [
-				"task-notification",
-				"completion-script-enabled",
-				"completion-script-command",
-				"completion-script-args",
-				"completion-script-timeout-ms"
-			]
+			"keys": ["task-notification", "completion-script-timeout-ms"]
 		},
 		{
 			"id": "low-speed",

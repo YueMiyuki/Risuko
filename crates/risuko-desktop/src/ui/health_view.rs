@@ -28,6 +28,8 @@ pub struct HealthView {
     initialized_groups: bool,
     last_run_at: Option<Instant>,
     loading: bool,
+    visible: bool,
+    poll_running: bool,
     show_logs: bool,
     log_inspector: Entity<LogInspectorView>,
     notice: Option<String>,
@@ -55,36 +57,66 @@ impl HealthView {
                 })),
             )
         });
-        let mut view = Self {
+        Self {
             core,
             report: None,
             expanded_groups: BTreeSet::new(),
             initialized_groups: false,
             last_run_at: None,
             loading: false,
+            visible: false,
+            poll_running: false,
             show_logs: false,
             log_inspector,
             notice: None,
             on_open_pref: Box::new(on_open_pref),
-        };
-        view.run_check(None, false, window, cx);
+        }
+    }
+
+    fn ensure_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.poll_running || !self.visible {
+            return;
+        }
+        self.poll_running = true;
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_secs(15))
                 .await;
-            let alive = this
+            let keep_going = this
                 .update_in(cx, |v, window, cx| {
+                    if !v.visible {
+                        v.poll_running = false;
+                        return false;
+                    }
                     if !v.loading && !v.show_logs {
                         v.run_check(None, false, window, cx);
                     }
+                    true
                 })
-                .is_ok();
-            if !alive {
+                .unwrap_or(false);
+            if !keep_going {
                 break;
             }
         })
         .detach();
-        view
+    }
+
+    pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.visible = visible;
+        if visible {
+            if !self.loading
+                && self
+                    .last_run_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+            {
+                self.run_check(None, false, window, cx);
+            }
+            self.ensure_poll(window, cx);
+        }
+    }
+
+    pub fn hide(&mut self) {
+        self.visible = false;
     }
 
     pub fn run_check(

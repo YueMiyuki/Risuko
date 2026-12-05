@@ -22,7 +22,7 @@ use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
 use serde_json::{json, Value};
 
-use crate::shell::{app_menu, os_services, tray, updater, windows, ShellBus, ShellCommand};
+use crate::shell::{app_menu, os_services, tray, updater, windows, ShellCommand};
 
 use super::dialogs::about::render_about_dialog;
 use super::dialogs::add_task::{AddTaskTab, AddTaskView};
@@ -134,6 +134,7 @@ pub struct WorkspaceView {
     detail_panel: Option<Entity<TaskDetailPanel>>,
     modal_open: bool,
     modal: Option<ActiveModal>,
+    poll_running: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -181,6 +182,7 @@ impl WorkspaceView {
             HealthView::new(core.clone(), window, cx, move |tab, cx| {
                 let _ = weak_for_health.update(cx, |ws, cx| {
                     ws.section = NavSection::Preferences;
+                    ws.health_view.update(cx, |h, _| h.hide());
                     ws.preferences_view.update(cx, |p, cx| p.open_tab(&tab, cx));
                     cx.notify();
                 });
@@ -260,12 +262,31 @@ impl WorkspaceView {
             detail_panel: None,
             modal_open: false,
             modal: None,
+            poll_running: false,
             _subscriptions: subs,
         };
+        let weak_self = cx.weak_entity();
+        if !cx.has_global::<windows::WindowRegistry>() {
+            cx.set_global(windows::WindowRegistry::default());
+        }
+        {
+            let reg = cx.global_mut::<windows::WindowRegistry>();
+            if reg.main.is_none() {
+                reg.main = Some(window.window_handle());
+            }
+            reg.main_view = Some(weak_self);
+        }
+        windows::install_shell_runtime(ws.core.clone(), cx);
         ws.focus_handle.focus(window, cx);
-        ws.start_event_loops(window, cx);
         ws.refresh_tasks(window, cx);
         ws
+    }
+
+    fn set_section(&mut self, next: NavSection, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = next;
+        self.health_view.update(cx, |h, cx| {
+            h.set_visible(next == NavSection::Health, window, cx)
+        });
     }
 
     fn open_modal(&mut self, modal: ActiveModal, cx: &mut Context<Self>) {
@@ -317,108 +338,50 @@ impl WorkspaceView {
         }
     }
 
-    fn start_event_loops(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut core_rx = self.core.subscribe();
-        let (ev_tx, ev_rx) = async_channel::unbounded::<CoreEvent>();
-        self.core.runtime_handle().spawn(async move {
-            while let Ok(ev) = core_rx.recv().await {
-                if ev_tx.send(ev).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        cx.spawn_in(window, async move |this, cx| {
-            while let Ok(ev) = ev_rx.recv().await {
-                let alive = this
-                    .update_in(cx, |ws, window, cx| {
-                        ws.handle_core_event(ev, window, cx);
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        if let Some(bus_rx) = cx.try_global::<ShellBus>().map(|b| b.rx.clone()) {
-            cx.spawn_in(window, async move |this, cx| {
-                while let Ok(cmd) = bus_rx.recv().await {
-                    let alive = this
-                        .update_in(cx, |ws, window, cx| {
-                            ws.handle_shell_command(cmd, window, cx);
-                        })
-                        .is_ok();
-                    if !alive {
-                        break;
-                    }
-                }
-            })
-            .detach();
+    fn ensure_active_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.poll_running || (self.counts.active == 0 && self.counts.waiting == 0) {
+            return;
         }
-
+        self.poll_running = true;
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let alive = this
+            let keep_going = this
                 .update_in(cx, |ws, window, cx| {
                     if ws.counts.active > 0 || ws.counts.waiting > 0 {
                         ws.refresh_tasks(window, cx);
+                        true
+                    } else {
+                        ws.poll_running = false;
+                        false
                     }
                 })
-                .is_ok();
-            if !alive {
+                .unwrap_or(false);
+            if !keep_going {
                 break;
             }
         })
         .detach();
     }
 
-    fn handle_core_event(&mut self, ev: CoreEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_ui_core_event(
+        &mut self,
+        ev: CoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match ev {
             CoreEvent::TaskListChanged => self.refresh_tasks(window, cx),
             CoreEvent::GlobalStatUpdated {
                 download_speed,
                 upload_speed,
-                num_active,
                 ..
             } => {
                 self.download_speed = download_speed;
                 self.upload_speed = upload_speed;
-                let show_speed = self
-                    .core
-                    .get_config()
-                    .ok()
-                    .and_then(|c| c.get("tray-speedometer").and_then(Value::as_bool))
-                    .unwrap_or(false);
-                let t = self.core.i18n();
-                tray::update_tray_speed(
-                    cx,
-                    download_speed,
-                    upload_speed,
-                    num_active,
-                    show_speed,
-                    &t,
-                );
                 cx.notify();
             }
-            CoreEvent::DownloadComplete { name, .. } => {
+            CoreEvent::DownloadComplete { .. } => {
                 self.refresh_tasks(window, cx);
-                let notify = self
-                    .core
-                    .get_config()
-                    .ok()
-                    .and_then(|c| c.get("task-notification").and_then(Value::as_bool))
-                    .unwrap_or(true);
-                if notify {
-                    let title = self.core.i18n().t("task.download-complete-notify");
-                    spawn_on_core(&self.core, |_| async move {
-                        os_services::send_os_notification(title, name).await;
-                    });
-                }
-            }
-            CoreEvent::DownloadActivityChanged { downloading } => {
-                os_services::set_sleep_inhibit(downloading);
             }
             CoreEvent::ShareUpdated => {
                 self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
@@ -447,17 +410,11 @@ impl WorkspaceView {
                 self.shutdown_seconds = seconds_left;
                 cx.notify();
             }
-            CoreEvent::ShutdownTriggered => {
-                spawn_on_core(&self.core, |core| async move {
-                    let _ = core.stop_engine().await;
-                    let _ = os_services::shutdown_system().await;
-                });
-            }
             _ => {}
         }
     }
 
-    fn handle_shell_command(
+    pub(crate) fn handle_shell_command(
         &mut self,
         cmd: ShellCommand,
         window: &mut Window,
@@ -512,24 +469,24 @@ impl WorkspaceView {
                 self.handle_deep_link(&url, window, cx);
             }
             ShellCommand::NavigateTasks => {
-                self.section = NavSection::Tasks;
+                self.set_section(NavSection::Tasks, window, cx);
                 cx.notify();
             }
             ShellCommand::NavigatePreferences => {
-                self.section = NavSection::Preferences;
+                self.set_section(NavSection::Preferences, window, cx);
                 cx.notify();
             }
             ShellCommand::NavigateShare => {
-                self.section = NavSection::Share;
+                self.set_section(NavSection::Share, window, cx);
                 cx.notify();
             }
             ShellCommand::NavigateStats => {
-                self.section = NavSection::Stats;
+                self.set_section(NavSection::Stats, window, cx);
                 self.stats_view.update(cx, |v, cx| v.reload(window, cx));
                 cx.notify();
             }
             ShellCommand::NavigateHealth => {
-                self.section = NavSection::Health;
+                self.set_section(NavSection::Health, window, cx);
                 cx.notify();
             }
             ShellCommand::PauseAll => {
@@ -575,7 +532,7 @@ impl WorkspaceView {
             ShellCommand::ReloadUi => self.refresh_tasks(window, cx),
             ShellCommand::FocusSearch => {
                 if !self.modal_open {
-                    self.section = NavSection::Tasks;
+                    self.set_section(NavSection::Tasks, window, cx);
                     self.search_input.focus_handle(cx).focus(window, cx);
                     cx.notify();
                 }
@@ -661,7 +618,7 @@ impl WorkspaceView {
         }
         if lower.starts_with("risuko://share/") {
             let owned = url.to_string();
-            self.section = NavSection::Share;
+            self.set_section(NavSection::Share, window, cx);
             self.share_view
                 .update(cx, |v, cx| v.open_from_deep_link(&owned, window, cx));
             cx.notify();
@@ -741,7 +698,7 @@ impl WorkspaceView {
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(snap)) = rx.await {
-                let _ = this.update(cx, |ws, cx| {
+                let _ = this.update_in(cx, |ws, window, cx| {
                     if ws.refresh_seq != seq {
                         return;
                     }
@@ -755,6 +712,7 @@ impl WorkspaceView {
                     if ws.page > total_pages {
                         ws.page = total_pages;
                     }
+                    ws.ensure_active_poll(window, cx);
                     cx.notify();
                 });
             }
@@ -784,7 +742,7 @@ impl WorkspaceView {
                         ws.close_modal(cx);
                         ws.focus_handle.focus(window, cx);
                         if jump_to_downloading {
-                            ws.section = NavSection::Tasks;
+                            ws.set_section(NavSection::Tasks, window, cx);
                             ws.filter = TaskViewFilter::Active;
                             ws.page = 1;
                         }
@@ -968,7 +926,7 @@ impl Render for WorkspaceView {
                 }),
                 on_select_filter: Box::new(move |flt, window, cx| {
                     let _ = w_flt.update(cx, |ws, cx| {
-                        ws.section = NavSection::Tasks;
+                        ws.set_section(NavSection::Tasks, window, cx);
                         ws.filter = flt;
                         ws.page = 1;
                         ws.open_toolbar_menu = None;
@@ -978,7 +936,7 @@ impl Render for WorkspaceView {
                 }),
                 on_select_section: Box::new(move |sec, window, cx| {
                     let _ = w_sec.update(cx, |ws, cx| {
-                        ws.section = sec;
+                        ws.set_section(sec, window, cx);
                         ws.open_toolbar_menu = None;
                         if sec == NavSection::Stats {
                             ws.stats_view.update(cx, |v, cx| v.reload(window, cx));

@@ -103,17 +103,27 @@ pub fn init_logging(
         .rotation(tracing_appender::rolling::Rotation::DAILY)
         .filename_prefix("risuko")
         .filename_suffix("log")
+        .max_log_files(14)
         .build(&log_dir);
 
     match appender {
         Ok(file_appender) => {
+            use tracing_subscriber::filter::{LevelFilter, Targets};
+            use tracing_subscriber::layer::SubscriberExt;
+            use tracing_subscriber::util::SubscriberInitExt;
+
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-            let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_ansi(false)
-                .with_writer(non_blocking)
+            let spec = std::env::var("RUST_LOG").unwrap_or_else(|_| level.to_string());
+            let filter: Targets = spec
+                .parse()
+                .unwrap_or_else(|_| Targets::new().with_default(LevelFilter::WARN));
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(non_blocking),
+                )
                 .try_init();
             (log_dir, Some(guard))
         }

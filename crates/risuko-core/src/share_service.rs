@@ -293,7 +293,11 @@ impl ShareService {
             }
         };
 
-        let total: u64 = info.files.iter().map(|f| f.size).sum();
+        let total: u64 = info
+            .files
+            .iter()
+            .try_fold(0u64, |acc, f| acc.checked_add(f.size))
+            .ok_or_else(|| "Total share size overflow".to_string())?;
         let mut req = self.http.post(format!("{}/share", auth.server_url()));
         for (k, v) in headers {
             req = req.header(k, v);
@@ -430,7 +434,10 @@ impl ShareService {
         }
         let ticket = ticket.ok_or("Timed out waiting for the sender")?;
         let id = uuid::Uuid::new_v4().to_string();
-        let total: u64 = files.iter().map(|f| f.size).sum();
+        let total: u64 = files
+            .iter()
+            .try_fold(0u64, |acc, f| acc.checked_add(f.size))
+            .ok_or_else(|| "Total share size overflow".to_string())?;
         let entry = ShareTransfer {
             id: id.clone(),
             direction: ShareDirection::Receive,
@@ -485,9 +492,13 @@ impl ShareService {
         if let Some(sid) = share_id {
             let headers = auth.auth_headers();
             if !headers.is_empty() {
+                let encoded = percent_encoding::utf8_percent_encode(
+                    sid.trim(),
+                    percent_encoding::NON_ALPHANUMERIC,
+                );
                 let mut req = self
                     .http
-                    .delete(format!("{}/share/{sid}", auth.server_url()));
+                    .delete(format!("{}/share/{encoded}", auth.server_url()));
                 for (k, v) in headers {
                     req = req.header(k, v);
                 }
@@ -497,12 +508,23 @@ impl ShareService {
     }
 
     pub fn remove_transfer(&self, id: &str) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.cancel_in_runtime(&handle, id);
+        }
         if let Ok(mut s) = self.speed_samples.lock() {
             s.remove(id);
         }
         if let Ok(mut transfers) = self.transfers.lock() {
             transfers.retain(|t| t.id != id);
         }
+    }
+
+    pub fn cancel_in_runtime(&self, rt: &tokio::runtime::Handle, id: &str) {
+        let mgr = self.manager.clone();
+        let id_owned = id.to_string();
+        rt.spawn(async move {
+            let _ = mgr.cancel(&id_owned).await;
+        });
     }
 
     fn mark_error(&self, id: &str, msg: String) {

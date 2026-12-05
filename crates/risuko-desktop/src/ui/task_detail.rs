@@ -43,6 +43,7 @@ pub struct TaskDetailPanel {
     selected_file_indices: BTreeSet<usize>,
     status_notice: Option<String>,
     inline_mode: bool,
+    poll_running: bool,
     on_close: BoxUiAction,
     on_mutated: BoxUiAction,
 }
@@ -65,29 +66,45 @@ impl TaskDetailPanel {
             selected_file_indices: BTreeSet::new(),
             status_notice: None,
             inline_mode: false,
+            poll_running: false,
             on_close: Box::new(on_close),
             on_mutated: Box::new(on_mutated),
         };
         panel.refresh(window, cx);
+        panel
+    }
+
+    fn ensure_active_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| matches!(task_status(&s.task), "active" | "waiting"));
+        if self.poll_running || !active {
+            return;
+        }
+        self.poll_running = true;
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            let alive = this
+            let keep_going = this
                 .update_in(cx, |panel, window, cx| {
                     let active = panel
                         .snapshot
                         .as_ref()
-                        .is_some_and(|s| task_status(&s.task) == "active");
+                        .is_some_and(|s| matches!(task_status(&s.task), "active" | "waiting"));
                     if active {
                         panel.refresh(window, cx);
+                        true
+                    } else {
+                        panel.poll_running = false;
+                        false
                     }
                 })
-                .is_ok();
-            if !alive {
+                .unwrap_or(false);
+            if !keep_going {
                 break;
             }
         })
         .detach();
-        panel
     }
 
     pub fn set_inline_mode(&mut self, inline: bool) {
@@ -106,7 +123,7 @@ impl TaskDetailPanel {
         );
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(snap)) = rx.await {
-                let _ = this.update(cx, |panel, cx| {
+                let _ = this.update_in(cx, |panel, window, cx| {
                     if panel.snapshot.is_none() {
                         if let Some(files) = snap.task.get("files").and_then(Value::as_array) {
                             panel.selected_file_indices.clear();
@@ -125,6 +142,7 @@ impl TaskDetailPanel {
                         }
                     }
                     panel.snapshot = Some(snap);
+                    panel.ensure_active_poll(window, cx);
                     cx.notify();
                 });
             }

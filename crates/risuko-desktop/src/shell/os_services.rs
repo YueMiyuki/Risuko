@@ -262,12 +262,19 @@ pub async fn send_os_notification(title: String, body: String) {
     }
     #[cfg(target_os = "macos")]
     {
-        let safe_title = title.replace('"', "\\\"");
-        let safe_body = body.replace('"', "\\\"");
-        let script = format!("display notification \"{safe_body}\" with title \"{safe_title}\"");
         let _ = tokio::task::spawn_blocking(move || {
             let _ = std::process::Command::new("osascript")
-                .args(["-e", &script])
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 1 of argv) with title (item 2 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    &body,
+                    &title,
+                ])
                 .status();
         })
         .await;

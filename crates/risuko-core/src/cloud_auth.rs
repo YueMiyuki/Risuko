@@ -51,16 +51,35 @@ struct PendingLogin {
     expires_at: u64,
 }
 
+fn is_loopback_host(url: &risuko_http::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 pub fn normalize_sync_server_url(raw: Option<&str>) -> String {
     let trimmed = raw.unwrap_or_default().trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return DEFAULT_SYNC_SERVER_URL.to_string();
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else {
         format!("https://{trimmed}")
+    };
+    let Ok(mut parsed) = risuko_http::Url::parse(&candidate) else {
+        return DEFAULT_SYNC_SERVER_URL.to_string();
+    };
+    if parsed.scheme() == "http" && !is_loopback_host(&parsed) {
+        let _ = parsed.set_scheme("https");
     }
+    parsed.to_string().trim_end_matches('/').to_string()
 }
 
 fn now_ms() -> u64 {
@@ -129,9 +148,22 @@ impl CloudAuthClient {
     }
 
     pub fn set_server_url(&self, raw: Option<&str>) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.server_url = normalize_sync_server_url(raw);
+        let next = normalize_sync_server_url(raw);
+        let changed = if let Ok(mut guard) = self.inner.lock() {
+            let changed = guard.server_url != next;
+            guard.server_url = next;
             guard.server_config = None;
+            if changed {
+                guard.token = None;
+                guard.user = None;
+                guard.pending_login = None;
+            }
+            changed
+        } else {
+            false
+        };
+        if changed {
+            self.clear_pending_login();
         }
     }
 
