@@ -1,7 +1,0 @@
-<resources xmlns:tools="http://schemas.android.com/tools">
-    <style name="Theme.risuko" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <item name="android:windowSplashScreenAnimatedIcon">@drawable/empty_splash_icon</item>
-        <item name="android:windowSplashScreenBackground">#141218</item>
-        <item name="android:windowDisablePreview">true</item>
-    </style>
-</resources>

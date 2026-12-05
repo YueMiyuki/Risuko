@@ -1,8 +1,0 @@
-export default {
-	app: "Risuko",
-	file: "Bestand",
-	task: "Taak",
-	edit: "Bewerken",
-	window: "Venster",
-	help: "Help",
-};

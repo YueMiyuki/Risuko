@@ -1,0 +1,159 @@
+[workspace]
+members = [
+	"risuko-engine",
+	"risuko-bt",
+	"risuko-ed2k",
+	"risuko-util",
+	"risuko-core",
+	"risuko-desktop",
+	"risuko-mobile",
+	"risuko-cli",
+	"risuko-napi",
+	"risuko-http",
+	"risuko-cookies",
+	"risuko-share",
+]
+
+[workspace.package]
+version = "1.3.0"
+authors = ["YueMiyuki"]
+edition = "2021"
+rust-version = "1.95"
+
+[workspace.dependencies]
+risuko-engine = { path = "risuko-engine" }
+risuko-bt = { path = "risuko-bt" }
+risuko-ed2k = { path = "risuko-ed2k" }
+risuko-util = { path = "risuko-util" }
+risuko-core = { path = "risuko-core" }
+risuko-desktop = { path = "risuko-desktop" }
+risuko-cli = { path = "risuko-cli" }
+risuko-http = { path = "risuko-http" }
+risuko-cookies = { path = "risuko-cookies" }
+risuko-share = { path = "risuko-share" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["process", "sync", "time", "rt", "rt-multi-thread", "net", "macros", "signal", "io-util", "fs"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+
+[package]
+name = "risuko"
+version.workspace = true
+description = "A full-featured download manager"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints.rust]
+linker_messages = "allow"
+
+[profile.release]
+opt-level = "z"
+strip = "symbols"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.release.package.risuko-util]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.blake3]
+opt-level = 3
+
+[profile.release.package.cbc]
+opt-level = 3
+
+[profile.release.package.md-5]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.rust-par2]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 0
+debug = false
+incremental = false
+
+[profile.dev.package.image]
+opt-level = 1
+
+[profile.dev.package.resvg]
+opt-level = 1
+
+[profile.dev.package.tiny-skia]
+opt-level = 1
+
+[profile.dev.package.usvg]
+opt-level = 1
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+
+[profile.dev.package.aes]
+opt-level = 2
+
+[profile.dev.package.blake3]
+opt-level = 2
+
+[profile.dev.package.cbc]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.md-5]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.num-bigint]
+opt-level = 2
+
+[profile.dev.package.rcgen]
+opt-level = 2
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.rust-par2]
+opt-level = 2
+
+[profile.dev.package.sha1]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[dependencies]
+risuko-core = { workspace = true }
+clap = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+risuko-desktop = { workspace = true }

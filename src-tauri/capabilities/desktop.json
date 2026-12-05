@@ -1,7 +1,0 @@
-{
-	"identifier": "desktop",
-	"description": "Desktop-only capabilities for Risuko",
-	"windows": ["main"],
-	"platforms": ["macOS", "windows", "linux"],
-	"permissions": ["notification:default", "updater:default"]
-}

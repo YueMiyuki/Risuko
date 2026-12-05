@@ -1,0 +1,58 @@
+{
+	"title": "Comprobaciones de estado",
+	"subtitle": "Inspecciona el estado del motor, la red y el sistema",
+	"run-all": "Ejecutar todas las comprobaciones",
+	"inspect-logs": "Inspeccionar registros",
+	"run-group": "Ejecutar",
+	"last-run": "Última comprobación",
+	"never-run": "Nunca",
+	"collapse": "Contraer",
+	"expand": "Expandir",
+	"justNow": "justo ahora",
+	"secondsAgo": "hace {{count}} s",
+	"minutesAgo": "hace {{count}} min",
+	"hoursAgo": "hace {{count}} h",
+	"loading": "Ejecutando comprobaciones…",
+	"error": "Comprobaciones fallidas: {{error}}",
+	"logs-title": "Registros de la aplicación",
+	"logs-file": "Archivo de registro",
+	"logs-level": "Nivel",
+	"logs-all-levels": "Todos los niveles",
+	"logs-search": "Buscar en registros",
+	"logs-search-placeholder": "Filtrar mensajes...",
+	"logs-refresh": "Actualizar registros",
+	"logs-loading": "Cargando registros...",
+	"logs-no-files": "No se encontraron archivos de registro",
+	"logs-empty": "No hay entradas que coincidan con los filtros",
+	"logs-error": "No se pudieron leer los registros: {{error}}",
+	"logs-truncated": "Solo se muestra la parte más reciente y limitada de este archivo.",
+	"log-levels": {
+		"trace": "Traza",
+		"debug": "Depuración",
+		"info": "Información",
+		"warn": "Advertencia",
+		"error": "Error",
+		"unknown": "Desconocido"
+	},
+	"statuses": {
+		"ok": "Correcto",
+		"warn": "Advertencia",
+		"fail": "Fallido",
+		"skipped": "Inactivo"
+	},
+	"categories": {
+		"general": "General",
+		"network": "Red",
+		"bittorrent": "BitTorrent",
+		"disk": "Disco",
+		"system": "Sistema",
+		"config": "Configuración",
+		"logs": "Registros",
+		"tools": "Herramientas"
+	},
+	"fixes": {
+		"open-preference": "Abrir preferencias",
+		"restart-engine": "Reiniciar motor",
+		"open-log-dir": "Abrir carpeta de registros"
+	}
+}

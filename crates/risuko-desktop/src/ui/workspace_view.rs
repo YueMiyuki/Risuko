@@ -1,0 +1,1882 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{InputEvent, InputState, SelectAll as InputSelectAll};
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::component::Icon;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, hsla, px, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    WindowControlArea,
+};
+use risuko_core::runtime_policies::CoreEvent;
+use risuko_core::utils::speed_limit::EngineMode;
+use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
+use serde_json::{json, Value};
+
+use crate::shell::{app_menu, os_services, tray, updater, windows, ShellCommand};
+
+use super::dialogs::about::render_about_dialog;
+use super::dialogs::add_task::{AddTaskTab, AddTaskView};
+use super::dialogs::create_torrent::CreateTorrentView;
+use super::dialogs::edit_task::EditTaskView;
+use super::dialogs::legal_gate::render_legal_gate;
+use super::dialogs::login::LoginDialogView;
+use super::dialogs::modals::{
+    render_cloudflare_modal, render_confirm_delete, render_confirm_quit, render_missed_schedules,
+    render_schedule_dialog, render_script_approval, render_shutdown_banner,
+};
+use super::health_view::HealthView;
+use super::motion::{inline_presence, mo_enter, modal_presence, sheet_presence, EnterPreset};
+use super::preferences_view::PreferencesView;
+use super::share_view::ShareView;
+use super::sidebar::{render_sidebar, SidebarCallbacks, SidebarProps};
+use super::stats_view::StatsView;
+use super::task_detail::TaskDetailPanel;
+use super::task_row::TaskRowCallbacks;
+use super::tasks_view::{render_tasks_view, TaskToolbarMenu, TasksViewCallbacks, TasksViewProps};
+use super::theme::{apply_risuko_theme, RisukoPalette};
+use super::{run_on_core, spawn_on_core, task_gid, task_primary_path, NavSection, TaskDensity};
+
+enum ActiveModal {
+    AddTask(Entity<AddTaskView>),
+    CreateTorrent(Entity<CreateTorrentView>),
+    EditTask(Entity<EditTaskView>),
+    Login(Entity<LoginDialogView>),
+    Schedule {
+        gid: String,
+        minutes_input: Entity<InputState>,
+    },
+    About {
+        update_status: Option<String>,
+        copied: bool,
+    },
+    ConfirmQuit,
+    ConfirmDelete {
+        gids: Vec<String>,
+        task_name: String,
+        delete_files: bool,
+    },
+    MissedSchedules {
+        gids: Vec<String>,
+    },
+    Cloudflare {
+        gid: String,
+        host: String,
+        url: String,
+    },
+    ScriptApproval {
+        command: String,
+        args: String,
+    },
+}
+
+impl ActiveModal {
+    fn kind_key(&self) -> &'static str {
+        match self {
+            Self::AddTask(_) => "add-task",
+            Self::CreateTorrent(_) => "create-torrent",
+            Self::EditTask(_) => "edit-task",
+            Self::Login(_) => "login",
+            Self::Schedule { .. } => "schedule",
+            Self::About { .. } => "about",
+            Self::ConfirmQuit => "confirm-quit",
+            Self::ConfirmDelete { .. } => "confirm-delete",
+            Self::MissedSchedules { .. } => "missed-schedules",
+            Self::Cloudflare { .. } => "cloudflare",
+            Self::ScriptApproval { .. } => "script-approval",
+        }
+    }
+}
+
+pub struct WorkspaceView {
+    core: Arc<RisukoCore>,
+    focus_handle: FocusHandle,
+    section: NavSection,
+    sidebar_collapsed: bool,
+    filter: TaskViewFilter,
+    tasks_filter: TaskViewFilter,
+    refresh_seq: u64,
+    last_top_pill_y: f32,
+    last_bottom_pill_y: f32,
+    selected_tag: Option<String>,
+    sort_by: TaskSortBy,
+    sort_asc: bool,
+    page: usize,
+    page_size: usize,
+    density: TaskDensity,
+    open_toolbar_menu: Option<TaskToolbarMenu>,
+    refresh_spin_at: Option<Instant>,
+    tasks: Vec<Value>,
+    counts: TaskCounts,
+    tags: Vec<String>,
+    selected_gids: BTreeSet<String>,
+    collapsed_files_gids: BTreeSet<String>,
+    download_speed: u64,
+    upload_speed: u64,
+    engine_mode: EngineMode,
+    legal_accepted: bool,
+    shutdown_seconds: Option<u32>,
+    search_input: Entity<InputState>,
+    share_view: Entity<ShareView>,
+    stats_view: Entity<StatsView>,
+    health_view: Entity<HealthView>,
+    preferences_view: Entity<PreferencesView>,
+    detail_open: bool,
+    detail_panel: Option<Entity<TaskDetailPanel>>,
+    modal_open: bool,
+    modal: Option<ActiveModal>,
+    poll_running: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl WorkspaceView {
+    pub fn new(core: Arc<RisukoCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let cfg = core.get_config().unwrap_or_else(|_| json!({}));
+        apply_risuko_theme(&cfg, window.appearance(), cx);
+        let t = core.i18n();
+        let legal_accepted = cfg
+            .get("legal-accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let sidebar_collapsed = cfg
+            .get("sidebar-collapsed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let density = match cfg.get("task-list-style").and_then(Value::as_str) {
+            Some("card") => TaskDensity::Card,
+            _ => TaskDensity::Compact,
+        };
+        let engine_mode = if cfg
+            .get("speed-limit-enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            EngineMode::Limit
+        } else {
+            EngineMode::Max
+        };
+
+        let placeholder = t.t("task.filter-placeholder");
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let weak_for_share_login = cx.weak_entity();
+        let share_view = cx.new(|cx| {
+            ShareView::new(core.clone(), window, cx, move |window, cx| {
+                let _ = weak_for_share_login.update(cx, |ws, cx| {
+                    ws.open_login(window, cx);
+                });
+            })
+        });
+        let stats_view = cx.new(|cx| StatsView::new(core.clone(), window, cx));
+
+        let weak_for_health = cx.weak_entity();
+        let health_view = cx.new(|cx| {
+            HealthView::new(core.clone(), window, cx, move |tab, cx| {
+                let _ = weak_for_health.update(cx, |ws, cx| {
+                    ws.section = NavSection::Preferences;
+                    ws.health_view.update(cx, |h, _| h.hide());
+                    ws.preferences_view.update(cx, |p, cx| p.open_tab(&tab, cx));
+                    cx.notify();
+                });
+            })
+        });
+
+        let weak_for_pref = cx.weak_entity();
+        let weak_for_login = cx.weak_entity();
+        let preferences_view = cx.new(|cx| {
+            PreferencesView::new(
+                core.clone(),
+                window,
+                cx,
+                move |window, cx| {
+                    let _ = weak_for_pref.update(cx, |ws, cx| {
+                        ws.sync_config_ui(window, cx);
+                        let t = ws.core.i18n();
+                        tray::update_tray_labels(cx, &t);
+                        app_menu::update_native_menus(cx, &t);
+                        cx.notify();
+                    });
+                },
+                move |window, cx| {
+                    let _ = weak_for_login.update(cx, |ws, cx| {
+                        ws.open_login(window, cx);
+                    });
+                },
+            )
+        });
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.page = 1;
+                    this.refresh_tasks(window, cx);
+                }
+            },
+        ));
+
+        let mut ws = Self {
+            core,
+            focus_handle: cx.focus_handle(),
+            section: NavSection::Tasks,
+            sidebar_collapsed,
+            filter: TaskViewFilter::All,
+            tasks_filter: TaskViewFilter::All,
+            refresh_seq: 0,
+            last_top_pill_y: 0.0,
+            last_bottom_pill_y: 0.0,
+            selected_tag: None,
+            sort_by: TaskSortBy::Default,
+            sort_asc: true,
+            page: 1,
+            page_size: 20,
+            density,
+            open_toolbar_menu: None,
+            refresh_spin_at: None,
+            tasks: Vec::new(),
+            counts: TaskCounts::default(),
+            tags: Vec::new(),
+            selected_gids: BTreeSet::new(),
+            collapsed_files_gids: BTreeSet::new(),
+            download_speed: 0,
+            upload_speed: 0,
+            engine_mode,
+            legal_accepted,
+            shutdown_seconds: None,
+            search_input,
+            share_view,
+            stats_view,
+            health_view,
+            preferences_view,
+            detail_open: false,
+            detail_panel: None,
+            modal_open: false,
+            modal: None,
+            poll_running: false,
+            _subscriptions: subs,
+        };
+        let weak_self = cx.weak_entity();
+        if !cx.has_global::<windows::WindowRegistry>() {
+            cx.set_global(windows::WindowRegistry::default());
+        }
+        {
+            let reg = cx.global_mut::<windows::WindowRegistry>();
+            if reg.main.is_none() {
+                reg.main = Some(window.window_handle());
+            }
+            reg.main_view = Some(weak_self);
+        }
+        windows::install_shell_runtime(ws.core.clone(), cx);
+        ws.focus_handle.focus(window, cx);
+        ws.refresh_tasks(window, cx);
+        ws
+    }
+
+    fn set_section(&mut self, next: NavSection, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = next;
+        self.health_view.update(cx, |h, cx| {
+            h.set_visible(next == NavSection::Health, window, cx)
+        });
+    }
+
+    fn open_modal(&mut self, modal: ActiveModal, cx: &mut Context<Self>) {
+        self.modal = Some(modal);
+        self.modal_open = true;
+        cx.notify();
+    }
+
+    fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.modal_open = false;
+        cx.notify();
+    }
+
+    fn dismiss_modal_outside(&mut self, cx: &mut Context<Self>) {
+        if !self.modal_open {
+            return;
+        }
+        match &self.modal {
+            Some(ActiveModal::ScriptApproval { .. }) | None => {}
+            Some(ActiveModal::CreateTorrent(ent)) => {
+                if !ent.read(cx).is_busy() {
+                    self.close_modal(cx);
+                }
+            }
+            Some(_) => self.close_modal(cx),
+        }
+    }
+
+    fn sync_config_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(cfg) = self.core.get_config() {
+            apply_risuko_theme(&cfg, window.appearance(), cx);
+            self.sidebar_collapsed = cfg
+                .get("sidebar-collapsed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            self.density = match cfg.get("task-list-style").and_then(Value::as_str) {
+                Some("card") => TaskDensity::Card,
+                _ => TaskDensity::Compact,
+            };
+            self.engine_mode = if cfg
+                .get("speed-limit-enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                EngineMode::Limit
+            } else {
+                EngineMode::Max
+            };
+        }
+    }
+
+    fn ensure_active_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.poll_running || (self.counts.active == 0 && self.counts.waiting == 0) {
+            return;
+        }
+        self.poll_running = true;
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let keep_going = this
+                .update_in(cx, |ws, window, cx| {
+                    if ws.counts.active > 0 || ws.counts.waiting > 0 {
+                        ws.refresh_tasks(window, cx);
+                        true
+                    } else {
+                        ws.poll_running = false;
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_ui_core_event(
+        &mut self,
+        ev: CoreEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            CoreEvent::TaskListChanged => self.refresh_tasks(window, cx),
+            CoreEvent::GlobalStatUpdated {
+                download_speed,
+                upload_speed,
+                ..
+            } => {
+                self.download_speed = download_speed;
+                self.upload_speed = upload_speed;
+                cx.notify();
+            }
+            CoreEvent::DownloadComplete { .. } => {
+                self.refresh_tasks(window, cx);
+            }
+            CoreEvent::ShareUpdated => {
+                self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
+            }
+            CoreEvent::AuthChanged => {
+                if self.core.auth_snapshot().is_logged_in
+                    && self.modal_open
+                    && matches!(self.modal, Some(ActiveModal::Login(_)))
+                {
+                    self.close_modal(cx);
+                }
+                self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
+                self.preferences_view.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            }
+            CoreEvent::MissedSchedules { gids } if !gids.is_empty() => {
+                self.open_modal(ActiveModal::MissedSchedules { gids }, cx);
+            }
+            CoreEvent::CloudflareChallenge { gid, host, url, .. } => {
+                self.open_modal(ActiveModal::Cloudflare { gid, host, url }, cx);
+            }
+            CoreEvent::ScriptApprovalRequired { command, args, .. } => {
+                self.open_modal(ActiveModal::ScriptApproval { command, args }, cx);
+            }
+            CoreEvent::ShutdownCountdown { seconds_left } => {
+                self.shutdown_seconds = seconds_left;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_shell_command(
+        &mut self,
+        cmd: ShellCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            ShellCommand::ShowMain => {
+                cx.activate(true);
+                window.activate_window();
+            }
+            ShellCommand::HideMain => {
+                let run_mode = self
+                    .core
+                    .get_config()
+                    .ok()
+                    .and_then(|c| c.get("run-mode").and_then(Value::as_i64))
+                    .unwrap_or(1);
+                os_services::set_macos_activation_policy(run_mode, false);
+            }
+            ShellCommand::ToggleFlyout => windows::toggle_flyout(self.core.clone(), cx),
+            ShellCommand::HideFlyout => windows::close_flyout(cx),
+            ShellCommand::ShowClipPrompt(uri) => {
+                windows::show_clip_prompt(self.core.clone(), uri, cx);
+            }
+            ShellCommand::HideClipPrompt => windows::close_clip_prompt(cx),
+            ShellCommand::ClipPromptAccept(uri) => {
+                cx.activate(true);
+                window.activate_window();
+                self.open_add_task(AddTaskTab::Links, Some(uri), window, cx);
+            }
+            ShellCommand::OpenNewTask(uri) => {
+                cx.activate(true);
+                window.activate_window();
+                self.open_add_task(AddTaskTab::Links, uri, window, cx);
+            }
+            ShellCommand::OpenNewBtTask | ShellCommand::OpenFileDialog => {
+                cx.activate(true);
+                window.activate_window();
+                self.open_add_task(AddTaskTab::Links, None, window, cx);
+            }
+            ShellCommand::OpenLocalFile(path) => {
+                cx.activate(true);
+                window.activate_window();
+                self.open_add_task(AddTaskTab::Links, None, window, cx);
+                if let Some(ActiveModal::AddTask(ent)) = &self.modal {
+                    ent.update(cx, |v, cx| v.set_local_files(vec![path], cx));
+                }
+            }
+            ShellCommand::OpenDeepLink(url) => {
+                cx.activate(true);
+                window.activate_window();
+                self.handle_deep_link(&url, window, cx);
+            }
+            ShellCommand::NavigateTasks => {
+                self.set_section(NavSection::Tasks, window, cx);
+                cx.notify();
+            }
+            ShellCommand::NavigatePreferences => {
+                self.set_section(NavSection::Preferences, window, cx);
+                cx.notify();
+            }
+            ShellCommand::NavigateShare => {
+                self.set_section(NavSection::Share, window, cx);
+                cx.notify();
+            }
+            ShellCommand::NavigateStats => {
+                self.set_section(NavSection::Stats, window, cx);
+                self.stats_view.update(cx, |v, cx| v.reload(window, cx));
+                cx.notify();
+            }
+            ShellCommand::NavigateHealth => {
+                self.set_section(NavSection::Health, window, cx);
+                cx.notify();
+            }
+            ShellCommand::PauseAll => {
+                let rx = run_on_core(&self.core, |c| async move { c.pause_all().await });
+                self.refresh_after(rx, window, cx);
+            }
+            ShellCommand::ResumeAll => {
+                let rx = run_on_core(&self.core, |c| async move { c.unpause_all().await });
+                self.refresh_after(rx, window, cx);
+            }
+            ShellCommand::CheckForUpdates => {
+                let t = self.core.i18n();
+                self.open_modal(
+                    ActiveModal::About {
+                        update_status: Some(t.t("app.update-checking")),
+                        copied: false,
+                    },
+                    cx,
+                );
+                self.run_update_check(window, cx);
+            }
+            ShellCommand::ShowAbout => {
+                self.open_modal(
+                    ActiveModal::About {
+                        update_status: None,
+                        copied: false,
+                    },
+                    cx,
+                );
+            }
+            ShellCommand::ConfirmQuit => {
+                if self.modal_open && matches!(self.modal, Some(ActiveModal::ConfirmQuit)) {
+                    self.perform_quit(window, cx);
+                } else {
+                    windows::close_flyout(cx);
+                    cx.activate(true);
+                    window.activate_window();
+                    self.focus_handle.focus(window, cx);
+                    self.open_modal(ActiveModal::ConfirmQuit, cx);
+                }
+            }
+            ShellCommand::QuitNow => self.perform_quit(window, cx),
+            ShellCommand::ReloadUi => self.refresh_tasks(window, cx),
+            ShellCommand::FocusSearch => {
+                if !self.modal_open {
+                    self.set_section(NavSection::Tasks, window, cx);
+                    self.search_input.focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                }
+            }
+            ShellCommand::SelectAllTasks => {
+                if !self.modal_open && !self.detail_open && self.section == NavSection::Tasks {
+                    self.selected_gids =
+                        self.tasks.iter().map(|t| task_gid(t).to_string()).collect();
+                    cx.notify();
+                }
+            }
+            ShellCommand::DeleteSelectedTasks => {
+                if !self.selected_gids.is_empty() {
+                    let gids: Vec<String> = self.selected_gids.iter().cloned().collect();
+                    self.open_confirm_delete(gids, false, cx);
+                }
+            }
+        }
+    }
+
+    fn open_confirm_delete(
+        &mut self,
+        gids: Vec<String>,
+        delete_files: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let task_name = gids
+            .first()
+            .and_then(|g| {
+                self.tasks
+                    .iter()
+                    .find(|t| task_gid(t) == g.as_str())
+                    .map(super::task_name)
+            })
+            .unwrap_or_default();
+        self.open_modal(
+            ActiveModal::ConfirmDelete {
+                gids,
+                task_name,
+                delete_files,
+            },
+            cx,
+        );
+    }
+
+    fn handle_deep_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("risuko://auth") {
+            if let Ok(parsed) = risuko_http::Url::parse(url) {
+                if let Some((_, code)) = parsed.query_pairs().find(|(k, _)| k == "code") {
+                    let code_owned = code.into_owned();
+                    let rx = run_on_core(&self.core, |core| async move {
+                        core.complete_github_login(&code_owned).await
+                    });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let outcome = rx.await.ok();
+                        let _ = this.update(cx, |ws, cx| {
+                            match outcome {
+                                Some(risuko_core::cloud_auth::LinkLoginOutcome::SignedIn) => {
+                                    if ws.modal_open
+                                        && matches!(ws.modal, Some(ActiveModal::Login(_)))
+                                    {
+                                        ws.close_modal(cx);
+                                    }
+                                    ws.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
+                                    ws.preferences_view.update(cx, |_, cx| cx.notify());
+                                }
+                                Some(risuko_core::cloud_auth::LinkLoginOutcome::Failed) => {
+                                    let msg = ws.core.i18n().t("sync.login-link-fail");
+                                    if let Some(ActiveModal::Login(ent)) = &ws.modal {
+                                        ent.update(cx, |v, cx| v.set_status(msg, cx));
+                                    }
+                                }
+                                _ => {}
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            return;
+        }
+        if lower.starts_with("risuko://share/") {
+            let owned = url.to_string();
+            self.set_section(NavSection::Share, window, cx);
+            self.share_view
+                .update(cx, |v, cx| v.open_from_deep_link(&owned, window, cx));
+            cx.notify();
+            return;
+        }
+        self.open_add_task(AddTaskTab::Links, Some(url.to_string()), window, cx);
+    }
+
+    fn perform_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = run_on_core(&self.core, |core| async move {
+            let _ = core.stop_engine().await;
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let _ = rx.await;
+            let _ = cx.update(|_, cx| cx.quit());
+        })
+        .detach();
+    }
+
+    fn run_update_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let proxy = self.core.get_config().ok().and_then(|c| {
+            c.get("all-proxy")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        let rx = run_on_core(&self.core, |_| async move {
+            updater::check_for_updates(proxy).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |ws, cx| {
+                let t = ws.core.i18n();
+                let status = match res {
+                    Ok(Ok(Some(info))) => {
+                        format!("{}: v{}", t.t("app.update-available"), info.version)
+                    }
+                    Ok(Ok(None)) => t.t("app.update-unavailable"),
+                    Ok(Err(e)) => format!("{}: {e}", t.t("app.update-error")),
+                    Err(_) => t.t("app.update-cancelled"),
+                };
+                if ws.modal_open {
+                    if let Some(ActiveModal::About { update_status, .. }) = &mut ws.modal {
+                        *update_status = Some(status);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_after<T: Send + 'static>(
+        &self,
+        rx: futures_channel::oneshot::Receiver<T>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let _ = rx.await;
+            let _ = this.update_in(cx, |ws, window, cx| ws.refresh_tasks(window, cx));
+        })
+        .detach();
+    }
+
+    pub fn refresh_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        let seq = self.refresh_seq;
+        let filter = self.filter;
+        let query = self.search_input.read(cx).value().to_string();
+        let tag = self.selected_tag.clone().unwrap_or_default();
+        let sort_by = self.sort_by;
+        let sort_desc = !self.sort_asc;
+
+        let rx = run_on_core(&self.core, |core| async move {
+            core.list_tasks(filter, &query, &tag, sort_by, sort_desc)
+                .await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(snap)) = rx.await {
+                let _ = this.update_in(cx, |ws, window, cx| {
+                    if ws.refresh_seq != seq {
+                        return;
+                    }
+                    ws.tasks = snap.tasks;
+                    ws.tasks_filter = filter;
+                    ws.counts = snap.counts;
+                    ws.tags = snap.tags;
+                    ws.download_speed = snap.download_speed;
+                    ws.upload_speed = snap.upload_speed;
+                    let total_pages = ws.tasks.len().div_ceil(ws.page_size.max(1)).max(1);
+                    if ws.page > total_pages {
+                        ws.page = total_pages;
+                    }
+                    ws.ensure_active_poll(window, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_add_task(
+        &mut self,
+        tab: AddTaskTab,
+        initial_uri: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak1 = cx.weak_entity();
+        let weak2 = cx.weak_entity();
+        let weak3 = cx.weak_entity();
+        let view = cx.new(|cx| {
+            AddTaskView::new(
+                self.core.clone(),
+                tab,
+                initial_uri,
+                window,
+                cx,
+                move |jump_to_downloading, window, cx| {
+                    let _ = weak1.update(cx, |ws, cx| {
+                        ws.close_modal(cx);
+                        ws.focus_handle.focus(window, cx);
+                        if jump_to_downloading {
+                            ws.set_section(NavSection::Tasks, window, cx);
+                            ws.filter = TaskViewFilter::Active;
+                            ws.page = 1;
+                        }
+                        ws.refresh_tasks(window, cx);
+                    });
+                },
+                move |window, cx| {
+                    let _ = weak2.update(cx, |ws, cx| {
+                        ws.close_modal(cx);
+                        ws.focus_handle.focus(window, cx);
+                    });
+                },
+                move |window, cx| {
+                    let _ = weak3.update(cx, |ws, cx| {
+                        ws.open_create_torrent(window, cx);
+                    });
+                },
+            )
+        });
+        self.open_modal(ActiveModal::AddTask(view), cx);
+    }
+
+    fn open_create_torrent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        let view = cx.new(|cx| {
+            CreateTorrentView::new(self.core.clone(), window, cx, move |window, cx| {
+                let _ = weak.update(cx, |ws, cx| {
+                    ws.close_modal(cx);
+                    ws.focus_handle.focus(window, cx);
+                });
+            })
+        });
+        self.focus_handle.focus(window, cx);
+        self.open_modal(ActiveModal::CreateTorrent(view), cx);
+    }
+
+    fn open_edit_task(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
+        let weak1 = cx.weak_entity();
+        let weak2 = cx.weak_entity();
+        let view = cx.new(|cx| {
+            EditTaskView::new(
+                self.core.clone(),
+                gid,
+                window,
+                cx,
+                move |window, cx| {
+                    let _ = weak1.update(cx, |ws, cx| {
+                        ws.close_modal(cx);
+                        ws.focus_handle.focus(window, cx);
+                        ws.refresh_tasks(window, cx);
+                    });
+                },
+                move |window, cx| {
+                    let _ = weak2.update(cx, |ws, cx| {
+                        ws.close_modal(cx);
+                        ws.focus_handle.focus(window, cx);
+                    });
+                },
+            )
+        });
+        self.focus_handle.focus(window, cx);
+        self.open_modal(ActiveModal::EditTask(view), cx);
+    }
+
+    fn open_schedule_dialog(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("30");
+            s.set_value("30", window, cx);
+            s
+        });
+        self.focus_handle.focus(window, cx);
+        self.open_modal(
+            ActiveModal::Schedule {
+                gid,
+                minutes_input: input,
+            },
+            cx,
+        );
+    }
+
+    fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        let view = cx.new(|cx| {
+            LoginDialogView::new(self.core.clone(), window, cx, move |window, cx| {
+                let _ = weak.update(cx, |ws, cx| {
+                    ws.close_modal(cx);
+                    ws.focus_handle.focus(window, cx);
+                });
+            })
+        });
+        self.focus_handle.focus(window, cx);
+        self.open_modal(ActiveModal::Login(view), cx);
+    }
+
+    fn open_detail(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
+        let weak1 = cx.weak_entity();
+        let weak2 = cx.weak_entity();
+        let panel = cx.new(|cx| {
+            TaskDetailPanel::new(
+                self.core.clone(),
+                gid,
+                window,
+                cx,
+                move |_window, cx| {
+                    let _ = weak1.update(cx, |ws, cx| {
+                        ws.detail_open = false;
+                        cx.notify();
+                    });
+                },
+                move |window, cx| {
+                    let _ = weak2.update(cx, |ws, cx| {
+                        ws.refresh_tasks(window, cx);
+                    });
+                },
+            )
+        });
+        self.detail_panel = Some(panel);
+        self.detail_open = true;
+        cx.notify();
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = RisukoPalette::current(cx);
+        let t = self.core.i18n();
+        let rtl = t.is_rtl();
+        let win_w = window.viewport_size().width;
+        let inline_detail_mode = win_w >= px(1100.0);
+
+        if let Some(panel) = &self.detail_panel {
+            panel.update(cx, |p, _| p.set_inline_mode(inline_detail_mode));
+        }
+
+        match self.section {
+            NavSection::Tasks => {
+                let idx = match self.filter {
+                    TaskViewFilter::All => 0,
+                    TaskViewFilter::Active => 1,
+                    TaskViewFilter::Waiting => 2,
+                    TaskViewFilter::Completed => 3,
+                    TaskViewFilter::Stopped => 4,
+                    TaskViewFilter::Scheduled => 5,
+                };
+                self.last_top_pill_y = idx as f32 * 31.0;
+            }
+            NavSection::Share => self.last_top_pill_y = 199.0,
+            NavSection::Health => self.last_top_pill_y = 230.0,
+            NavSection::Stats => self.last_bottom_pill_y = 0.0,
+            NavSection::Preferences => self.last_bottom_pill_y = 31.0,
+        }
+
+        let sidebar_props = SidebarProps {
+            collapsed: self.sidebar_collapsed,
+            section: self.section,
+            filter: self.filter,
+            last_top_pill_y: self.last_top_pill_y,
+            last_bottom_pill_y: self.last_bottom_pill_y,
+            counts: self.counts.clone(),
+            download_speed: self.download_speed,
+            upload_speed: self.upload_speed,
+            engine_mode: self.engine_mode,
+        };
+
+        let weak = cx.weak_entity();
+        let w_add = weak.clone();
+        let w_flt = weak.clone();
+        let w_sec = weak.clone();
+        let w_mode = weak.clone();
+        let w_about = weak.clone();
+
+        let sidebar = render_sidebar(
+            &sidebar_props,
+            &t,
+            palette,
+            SidebarCallbacks {
+                on_add_task: Box::new(move |window, cx| {
+                    let _ = w_add.update(cx, |ws, cx| {
+                        ws.open_add_task(AddTaskTab::Links, None, window, cx);
+                    });
+                }),
+                on_select_filter: Box::new(move |flt, window, cx| {
+                    let _ = w_flt.update(cx, |ws, cx| {
+                        ws.set_section(NavSection::Tasks, window, cx);
+                        ws.filter = flt;
+                        ws.page = 1;
+                        ws.open_toolbar_menu = None;
+                        ws.refresh_tasks(window, cx);
+                        cx.notify();
+                    });
+                }),
+                on_select_section: Box::new(move |sec, window, cx| {
+                    let _ = w_sec.update(cx, |ws, cx| {
+                        ws.set_section(sec, window, cx);
+                        ws.open_toolbar_menu = None;
+                        if sec == NavSection::Stats {
+                            ws.stats_view.update(cx, |v, cx| v.reload(window, cx));
+                        } else if sec == NavSection::Share {
+                            ws.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_toggle_engine_mode: Box::new(move |window, cx| {
+                    let _ =
+                        w_mode.update(cx, |ws, cx| {
+                            let rx = run_on_core(&ws.core, |core| async move {
+                                core.toggle_engine_mode().await
+                            });
+                            cx.spawn_in(window, async move |this, cx| {
+                                if let Ok(Ok(mode)) = rx.await {
+                                    let _ = this.update(cx, |ws, cx| {
+                                        ws.engine_mode = mode;
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .detach();
+                        });
+                }),
+                on_open_about: Box::new(move |_, cx| {
+                    let _ = w_about.update(cx, |ws, cx| {
+                        ws.open_modal(
+                            ActiveModal::About {
+                                update_status: None,
+                                copied: false,
+                            },
+                            cx,
+                        );
+                    });
+                }),
+            },
+            window,
+            cx,
+        );
+
+        let inline_detail_should_open =
+            inline_detail_mode && self.detail_open && self.detail_panel.is_some();
+        let inline_detail_sample = inline_presence(
+            "task-detail-inline",
+            inline_detail_should_open,
+            180,
+            140,
+            window,
+            cx,
+        );
+        let inline_detail = if inline_detail_sample.should_render() {
+            let p = inline_detail_sample.progress.clamp(0.0, 1.0);
+            self.detail_panel.clone().map(|panel| {
+                div()
+                    .w(px(380.0 * p))
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .opacity(p)
+                    .child(panel)
+                    .into_any_element()
+            })
+        } else {
+            None
+        };
+
+        let search_query = self.search_input.read(cx).value().to_string();
+
+        let main_pane = match self.section {
+            NavSection::Tasks => {
+                let w1 = weak.clone();
+                let w2 = weak.clone();
+                let w3 = weak.clone();
+                let w3b = weak.clone();
+                let w4 = weak.clone();
+                let w5 = weak.clone();
+                let w6 = weak.clone();
+                let w7 = weak.clone();
+                let w8 = weak.clone();
+                let w8b = weak.clone();
+                let w9 = weak.clone();
+                let w10 = weak.clone();
+                let w11 = weak.clone();
+                let w12 = weak.clone();
+                let w13 = weak.clone();
+                let w14 = weak.clone();
+                let w15 = weak.clone();
+                let w16 = weak.clone();
+                let w17 = weak.clone();
+                let w18 = weak.clone();
+                let w19 = weak.clone();
+                let w20 = weak.clone();
+                let w21 = weak.clone();
+                let w22 = weak.clone();
+                let w23 = weak.clone();
+                let w24 = weak.clone();
+
+                let row_cb = TaskRowCallbacks {
+                    on_select: Rc::new(move |gid, multi, _, cx| {
+                        let _ = w1.update(cx, |ws, cx| {
+                            ws.open_toolbar_menu = None;
+                            if multi {
+                                if !ws.selected_gids.insert(gid.clone()) {
+                                    ws.selected_gids.remove(&gid);
+                                }
+                            } else if ws.selected_gids.len() == 1 && ws.selected_gids.contains(&gid)
+                            {
+                                ws.selected_gids.clear();
+                            } else {
+                                ws.selected_gids.clear();
+                                ws.selected_gids.insert(gid);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    on_open_detail: Rc::new(move |gid, window, cx| {
+                        let _ = w2.update(cx, |ws, cx| ws.open_detail(gid, window, cx));
+                    }),
+                    on_toggle_pause: Rc::new(move |gid, status, window, cx| {
+                        let _ = w3.update(cx, |ws, cx| {
+                            let rx = run_on_core(&ws.core, |c| async move {
+                                if status == "active" {
+                                    let _ = c.pause_task(&gid).await;
+                                } else if status == "scheduled" {
+                                    let _ = c.start_task_now(&gid).await;
+                                } else {
+                                    let _ = c.unpause_task(&gid).await;
+                                }
+                            });
+                            ws.refresh_after(rx, window, cx);
+                        });
+                    }),
+                    on_stop_seeding: Rc::new(move |gid, window, cx| {
+                        let _ = w3b.update(cx, |ws, cx| {
+                            let rx =
+                                run_on_core(&ws.core, |c| async move { c.pause_task(&gid).await });
+                            ws.refresh_after(rx, window, cx);
+                        });
+                    }),
+                    on_delete: Rc::new(move |gid, shift_skip_confirm, window, cx| {
+                        let _ = w4.update(cx, |ws, cx| {
+                            let no_confirm = shift_skip_confirm
+                                || ws
+                                    .core
+                                    .get_config()
+                                    .ok()
+                                    .and_then(|c| {
+                                        c.get("no-confirm-before-delete-task")
+                                            .and_then(Value::as_bool)
+                                    })
+                                    .unwrap_or(false);
+                            if no_confirm {
+                                let rx = run_on_core(&ws.core, |c| async move {
+                                    c.remove_task(&gid, false).await
+                                });
+                                ws.refresh_after(rx, window, cx);
+                            } else {
+                                ws.open_confirm_delete(vec![gid], false, cx);
+                            }
+                        });
+                    }),
+                    on_restart: Rc::new(move |gid, window, cx| {
+                        let _ = w5.update(cx, |ws, cx| {
+                            let rx =
+                                run_on_core(
+                                    &ws.core,
+                                    |c| async move { c.restart_task(&gid).await },
+                                );
+                            ws.refresh_after(rx, window, cx);
+                        });
+                    }),
+                    on_open_file: Rc::new(move |gid, _, cx| {
+                        let _ = w6.update(cx, |ws, _| {
+                            if let Some(path) = ws
+                                .tasks
+                                .iter()
+                                .find(|t| task_gid(t) == gid)
+                                .and_then(task_primary_path)
+                            {
+                                let _ = os_services::open_path(Path::new(&path));
+                            }
+                        });
+                    }),
+                    on_reveal_folder: Rc::new(move |gid, _, cx| {
+                        let _ = w7.update(cx, |ws, _| {
+                            if let Some(path) = ws
+                                .tasks
+                                .iter()
+                                .find(|t| task_gid(t) == gid)
+                                .and_then(task_primary_path)
+                            {
+                                let _ = os_services::reveal_in_folder(Path::new(&path));
+                            }
+                        });
+                    }),
+                    on_copy_link: Rc::new(move |uri, _, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(uri));
+                    }),
+                    on_edit: Rc::new(move |gid, window, cx| {
+                        let _ = w8.update(cx, |ws, cx| ws.open_edit_task(gid, window, cx));
+                    }),
+                    on_schedule: Rc::new(move |gid, window, cx| {
+                        let _ = w8b.update(cx, |ws, cx| ws.open_schedule_dialog(gid, window, cx));
+                    }),
+                    on_toggle_files: Rc::new(move |gid, _, cx| {
+                        let _ = w9.update(cx, |ws, cx| {
+                            if !ws.collapsed_files_gids.insert(gid.clone()) {
+                                ws.collapsed_files_gids.remove(&gid);
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    on_move_up: Rc::new(move |gid, window, cx| {
+                        let _ = w10.update(cx, |ws, cx| {
+                            if let Some(idx) = ws.tasks.iter().position(|t| task_gid(t) == gid) {
+                                if idx > 0 {
+                                    let target = task_gid(&ws.tasks[idx - 1]).to_string();
+                                    let rx = run_on_core(&ws.core, |c| async move {
+                                        c.reorder_tasks(vec![gid], target, false).await
+                                    });
+                                    ws.refresh_after(rx, window, cx);
+                                }
+                            }
+                        });
+                    }),
+                    on_move_down: Rc::new(move |gid, window, cx| {
+                        let _ = w11.update(cx, |ws, cx| {
+                            if let Some(idx) = ws.tasks.iter().position(|t| task_gid(t) == gid) {
+                                if idx + 1 < ws.tasks.len() {
+                                    let target = task_gid(&ws.tasks[idx + 1]).to_string();
+                                    let rx = run_on_core(&ws.core, |c| async move {
+                                        c.reorder_tasks(vec![gid], target, true).await
+                                    });
+                                    ws.refresh_after(rx, window, cx);
+                                }
+                            }
+                        });
+                    }),
+                };
+
+                render_tasks_view(
+                    TasksViewProps {
+                        filter: self.filter,
+                        tasks_filter: self.tasks_filter,
+                        tasks: &self.tasks,
+                        tags: &self.tags,
+                        selected_tag: self.selected_tag.as_deref(),
+                        selected: &self.selected_gids,
+                        collapsed_files: &self.collapsed_files_gids,
+                        sort_by: self.sort_by,
+                        sort_asc: self.sort_asc,
+                        page: self.page,
+                        page_size: self.page_size,
+                        density: self.density,
+                        search_input: &self.search_input,
+                        search_query: &search_query,
+                        open_menu: self.open_toolbar_menu,
+                        refresh_spin_at: self.refresh_spin_at,
+                        inline_detail,
+                    },
+                    &t,
+                    palette,
+                    TasksViewCallbacks {
+                        row: row_cb,
+                        on_select_tag: Rc::new(move |tag, window, cx| {
+                            let _ = w12.update(cx, |ws, cx| {
+                                ws.selected_tag = tag;
+                                ws.page = 1;
+                                ws.open_toolbar_menu = None;
+                                ws.refresh_tasks(window, cx);
+                            });
+                        }),
+                        on_change_sort: Rc::new(move |sb, window, cx| {
+                            let _ = w13.update(cx, |ws, cx| {
+                                ws.sort_by = sb;
+                                ws.open_toolbar_menu = None;
+                                ws.refresh_tasks(window, cx);
+                            });
+                        }),
+                        on_toggle_sort_dir: Rc::new(move |window, cx| {
+                            let _ = w14.update(cx, |ws, cx| {
+                                ws.sort_asc = !ws.sort_asc;
+                                ws.refresh_tasks(window, cx);
+                            });
+                        }),
+                        on_change_page_size: Rc::new(move |ps, _, cx| {
+                            let _ = w15.update(cx, |ws, cx| {
+                                ws.page_size = ps;
+                                ws.page = 1;
+                                ws.open_toolbar_menu = None;
+                                cx.notify();
+                            });
+                        }),
+                        on_change_page: Rc::new(move |pg, _, cx| {
+                            let _ = w16.update(cx, |ws, cx| {
+                                ws.page = pg.max(1);
+                                cx.notify();
+                            });
+                        }),
+                        on_toggle_menu: Rc::new(move |menu, _, cx| {
+                            let _ = w17.update(cx, |ws, cx| {
+                                ws.open_toolbar_menu = menu;
+                                cx.notify();
+                            });
+                        }),
+                        on_clear_search: Rc::new(move |window, cx| {
+                            let _ = w18.update(cx, |ws, cx| {
+                                ws.search_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                ws.page = 1;
+                                ws.refresh_tasks(window, cx);
+                            });
+                        }),
+                        on_refresh: Rc::new(move |window, cx| {
+                            let _ = w19.update(cx, |ws, cx| {
+                                ws.refresh_spin_at = Some(Instant::now());
+                                ws.refresh_tasks(window, cx);
+                                cx.notify();
+                            });
+                        }),
+                        on_resume_action: Rc::new(move |window, cx| {
+                            let _ =
+                                w20.update(cx, |ws, cx| {
+                                    if ws.selected_gids.is_empty() {
+                                        let rx = run_on_core(&ws.core, |c| async move {
+                                            c.unpause_all().await
+                                        });
+                                        ws.refresh_after(rx, window, cx);
+                                    } else {
+                                        let gids: Vec<String> =
+                                            ws.selected_gids.iter().cloned().collect();
+                                        let rx = run_on_core(&ws.core, |c| async move {
+                                            c.batch_resume(&gids).await
+                                        });
+                                        ws.refresh_after(rx, window, cx);
+                                    }
+                                });
+                        }),
+                        on_pause_action: Rc::new(move |window, cx| {
+                            let _ =
+                                w21.update(cx, |ws, cx| {
+                                    if ws.selected_gids.is_empty() {
+                                        let rx = run_on_core(&ws.core, |c| async move {
+                                            c.pause_all().await
+                                        });
+                                        ws.refresh_after(rx, window, cx);
+                                    } else {
+                                        let gids: Vec<String> =
+                                            ws.selected_gids.iter().cloned().collect();
+                                        let rx = run_on_core(&ws.core, |c| async move {
+                                            c.batch_pause(&gids).await
+                                        });
+                                        ws.refresh_after(rx, window, cx);
+                                    }
+                                });
+                        }),
+                        on_purge_completed: Rc::new(move |window, cx| {
+                            let _ = w22.update(cx, |ws, cx| {
+                                let rx = run_on_core(&ws.core, |c| async move {
+                                    c.purge_download_result().await
+                                });
+                                ws.refresh_after(rx, window, cx);
+                            });
+                        }),
+                        on_toggle_select_all: Rc::new(move |_, cx| {
+                            let _ = w23.update(cx, |ws, cx| {
+                                if !ws.tasks.is_empty() && ws.selected_gids.len() >= ws.tasks.len()
+                                {
+                                    ws.selected_gids.clear();
+                                } else {
+                                    ws.selected_gids =
+                                        ws.tasks.iter().map(|t| task_gid(t).to_string()).collect();
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_batch_delete: Rc::new(move |delete_files, _, cx| {
+                            let _ = w24.update(cx, |ws, cx| {
+                                let gids: Vec<String> = ws.selected_gids.iter().cloned().collect();
+                                if !gids.is_empty() {
+                                    ws.open_confirm_delete(gids, delete_files, cx);
+                                }
+                            });
+                        }),
+                        on_add_task: {
+                            let w_add_empty = weak.clone();
+                            Rc::new(move |window, cx| {
+                                let _ = w_add_empty.update(cx, |ws, cx| {
+                                    ws.open_add_task(AddTaskTab::Links, None, window, cx);
+                                });
+                            })
+                        },
+                    },
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            }
+            NavSection::Share => self.share_view.clone().into_any_element(),
+            NavSection::Stats => self.stats_view.clone().into_any_element(),
+            NavSection::Health => self.health_view.clone().into_any_element(),
+            NavSection::Preferences => self.preferences_view.clone().into_any_element(),
+        };
+
+        let sheet_should_open =
+            !inline_detail_mode && self.detail_open && self.detail_panel.is_some();
+        let sheet_sample = sheet_presence("task-detail-sheet", sheet_should_open, window, cx);
+        if !self.detail_open
+            && !sheet_sample.should_render()
+            && !inline_detail_sample.should_render()
+        {
+            self.detail_panel = None;
+        }
+        let sheet_overlay = if sheet_sample.should_render() {
+            self.detail_panel.clone().map(|panel| {
+                let p = sheet_sample.progress.clamp(0.0, 1.0);
+                let drawer_w = (f32::from(win_w) * 0.75).clamp(320.0, 850.0);
+                let offset = px((1.0 - p) * drawer_w);
+                let w_bg = weak.clone();
+                div()
+                    .id("task-detail-sheet-overlay")
+                    .absolute()
+                    .inset_0()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.80 * p))
+                    .when(self.detail_open, |el| {
+                        el.occlude()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                let _ = w_bg.update(cx, |ws, cx| {
+                                    ws.detail_open = false;
+                                    cx.notify();
+                                });
+                            })
+                    })
+                    .child(
+                        div()
+                            .id("task-detail-sheet-panel")
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(drawer_w))
+                            .when(!rtl, |el| el.right(-offset))
+                            .when(rtl, |el| el.left(-offset))
+                            .shadow_xl()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(panel),
+                    )
+            })
+        } else {
+            None
+        };
+
+        let modal_sample = modal_presence(
+            "workspace-modal",
+            self.modal_open && self.modal.is_some(),
+            window,
+            cx,
+        );
+        if !self.modal_open && !modal_sample.should_render() {
+            self.modal = None;
+        }
+        let modal_overlay = if modal_sample.should_render() {
+            self.modal.as_ref().map(|m| {
+                let p = modal_sample.progress.clamp(0.0, 1.0);
+                let kind_key = m.kind_key();
+                let content = match m {
+                    ActiveModal::AddTask(v) => v.clone().into_any_element(),
+                    ActiveModal::CreateTorrent(v) => v.clone().into_any_element(),
+                    ActiveModal::EditTask(v) => v.clone().into_any_element(),
+                    ActiveModal::Login(v) => v.clone().into_any_element(),
+                    ActiveModal::Schedule { gid, minutes_input } => {
+                        let gid_c = gid.clone();
+                        let input_c = minutes_input.clone();
+                        let input_p = minutes_input.clone();
+                        let w_ok = weak.clone();
+                        let w_can = weak.clone();
+                        render_schedule_dialog(
+                            minutes_input,
+                            &t,
+                            palette,
+                            Rc::new(move |mins, window, cx| {
+                                input_p.update(cx, |s, cx| {
+                                    s.set_value(mins.to_string(), window, cx);
+                                });
+                            }),
+                            Rc::new(move |window, cx| {
+                                let mins: u64 =
+                                    input_c.read(cx).value().trim().parse().unwrap_or(30).max(1);
+                                let now_secs = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let target = now_secs + mins * 60;
+                                let g = gid_c.clone();
+                                let _ = w_ok.update(cx, |ws, cx| {
+                                    ws.close_modal(cx);
+                                    let rx = run_on_core(&ws.core, |c| async move {
+                                        c.set_task_schedule(&g, target).await
+                                    });
+                                    ws.refresh_after(rx, window, cx);
+                                });
+                            }),
+                            Rc::new(move |_, cx| {
+                                let _ = w_can.update(cx, |ws, cx| {
+                                    ws.close_modal(cx);
+                                });
+                            }),
+                        )
+                        .into_any_element()
+                    }
+                    ActiveModal::About {
+                        update_status,
+                        copied,
+                    } => {
+                        let w_upd = weak.clone();
+                        let w_cp = weak.clone();
+                        let w_cls = weak.clone();
+                        render_about_dialog(
+                            &t,
+                            palette,
+                            update_status.clone(),
+                            *copied,
+                            Rc::new(move |window, cx| {
+                                let _ = w_upd.update(cx, |ws, cx| ws.run_update_check(window, cx));
+                            }),
+                            Rc::new(move |_, cx| {
+                                let info = format!(
+                                    "Risuko v{} ({} / {})",
+                                    env!("CARGO_PKG_VERSION"),
+                                    std::env::consts::OS,
+                                    std::env::consts::ARCH
+                                );
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(info));
+                                let _ = w_cp.update(cx, |ws, cx| {
+                                    if let Some(ActiveModal::About { copied, .. }) = &mut ws.modal {
+                                        *copied = true;
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                            Rc::new(move |_, cx| {
+                                let _ = w_cls.update(cx, |ws, cx| {
+                                    ws.close_modal(cx);
+                                });
+                            }),
+                            cx,
+                        )
+                        .into_any_element()
+                    }
+                    ActiveModal::ConfirmQuit => {
+                        let w_q = weak.clone();
+                        let w_c = weak.clone();
+                        render_confirm_quit(
+                            self.counts.active,
+                            &t,
+                            palette,
+                            Rc::new(move |window, cx| {
+                                let _ = w_q.update(cx, |ws, cx| ws.perform_quit(window, cx));
+                            }),
+                            Rc::new(move |_, cx| {
+                                let _ = w_c.update(cx, |ws, cx| {
+                                    ws.close_modal(cx);
+                                });
+                            }),
+                        )
+                        .into_any_element()
+                    }
+                    ActiveModal::ConfirmDelete {
+                        gids,
+                        task_name,
+                        delete_files,
+                    } => {
+                        let count = gids.len();
+                        let df = *delete_files;
+                        let gids_c = gids.clone();
+                        let w_tog = weak.clone();
+                        let w_ok = weak.clone();
+                        let w_can = weak.clone();
+                        render_confirm_delete(
+                            count,
+                            task_name,
+                            df,
+                            &t,
+                            palette,
+                            Rc::new(move |val, _, cx| {
+                                let _ = w_tog.update(cx, |ws, cx| {
+                                    if let Some(ActiveModal::ConfirmDelete {
+                                        delete_files, ..
+                                    }) = &mut ws.modal
+                                    {
+                                        *delete_files = val;
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                            Rc::new(move |window, cx| {
+                                let gids_now = gids_c.clone();
+                                let _ = w_ok.update(cx, |ws, cx| {
+                                    let del_f = matches!(
+                                        ws.modal,
+                                        Some(ActiveModal::ConfirmDelete {
+                                            delete_files: true,
+                                            ..
+                                        })
+                                    );
+                                    ws.close_modal(cx);
+                                    ws.selected_gids.clear();
+                                    let rx = run_on_core(&ws.core, |c| async move {
+                                        c.batch_remove(&gids_now, del_f).await
+                                    });
+                                    ws.refresh_after(rx, window, cx);
+                                });
+                            }),
+                            Rc::new(move |_, cx| {
+                                let _ = w_can.update(cx, |ws, cx| {
+                                    ws.close_modal(cx);
+                                });
+                            }),
+                        )
+                        .into_any_element()
+                    }
+                    ActiveModal::MissedSchedules { gids } => {
+                        let gids_c = gids.clone();
+                        let w_st = weak.clone();
+                        let w_dis = weak.clone();
+                        render_missed_schedules(
+                            gids,
+                            &t,
+                            palette,
+                            Rc::new(move |window, cx| {
+                                let list = gids_c.clone();
+                                let _ = w_st.update(cx, |ws, cx| {
+                                    ws.close_modal(cx);
+                                    let rx = run_on_core(&ws.core, |c| async move {
+                                        for g in list {
+                                            let _ = c.start_task_now(&g).await;
+                                        }
+                                    });
+                                    ws.refresh_after(rx, window, cx);
+                                });
+                            }),
+                            Rc::new(move |_, cx| {
+                                let _ = w_dis.update(cx, |ws, cx| {
+                                    ws.close_modal(cx);
+                                });
+                            }),
+                        )
+                        .into_any_element()
+                    }
+                    ActiveModal::Cloudflare { gid, host, url } => {
+                        let gid_c = gid.clone();
+                        let url_c = url.clone();
+                        let w_ret = weak.clone();
+                        let w_dis = weak.clone();
+                        render_cloudflare_modal(
+                            host,
+                            url,
+                            &t,
+                            palette,
+                            Rc::new(move |_, _| {
+                                let _ = os_services::open_url(&url_c);
+                            }),
+                            Rc::new(move |window, cx| {
+                                let g = gid_c.clone();
+                                let _ = w_ret.update(cx, |ws, cx| {
+                                    ws.close_modal(cx);
+                                    let rx = run_on_core(&ws.core, |c| async move {
+                                        c.retry_with_cookies(
+                                            &g,
+                                            risuko_core::cookie_ops::RetryWithCookiesPayload {
+                                                cookie: None,
+                                                user_agent: None,
+                                            },
+                                        )
+                                        .await
+                                    });
+                                    ws.refresh_after(rx, window, cx);
+                                });
+                            }),
+                            Rc::new(move |_, cx| {
+                                let _ = w_dis.update(cx, |ws, cx| {
+                                    ws.close_modal(cx);
+                                });
+                            }),
+                        )
+                        .into_any_element()
+                    }
+                    ActiveModal::ScriptApproval { command, args } => {
+                        let cmd_c = command.clone();
+                        let args_c = args.clone();
+                        let cmd_d = command.clone();
+                        let args_d = args.clone();
+                        let w_ok = weak.clone();
+                        let w_no = weak.clone();
+                        render_script_approval(
+                            command,
+                            args,
+                            &t,
+                            palette,
+                            Rc::new(move |_, cx| {
+                                let _ = w_ok.update(cx, |ws, cx| {
+                                    let _ = ws.core.approve_completion_script(&cmd_c, &args_c);
+                                    ws.close_modal(cx);
+                                });
+                            }),
+                            Rc::new(move |_, cx| {
+                                let _ = w_no.update(cx, |ws, cx| {
+                                    ws.core.decline_completion_script(&cmd_d, &args_d);
+                                    ws.close_modal(cx);
+                                });
+                            }),
+                        )
+                        .into_any_element()
+                    }
+                };
+
+                let w_backdrop = weak.clone();
+                div()
+                    .id("workspace-modal-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(hsla(0.0, 0.0, 0.0, 0.45 * p))
+                    .when(self.modal_open, |el| {
+                        el.occlude()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                let _ = w_backdrop.update(cx, |ws, cx| {
+                                    ws.dismiss_modal_outside(cx);
+                                    ws.focus_handle.focus(window, cx);
+                                });
+                            })
+                    })
+                    .test_support()
+                    .child(
+                        div()
+                            .id("workspace-modal-card")
+                            .relative()
+                            .when(!self.modal_open, |el| {
+                                el.top(px((1.0 - p) * 6.0)).opacity(p)
+                            })
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(mo_enter(
+                                div().child(content),
+                                SharedString::from(format!("workspace-modal-kind-{kind_key}")),
+                                EnterPreset::DialogEnter,
+                                cx,
+                            )),
+                    )
+            })
+        } else {
+            None
+        };
+
+        let content_topbar = {
+            #[allow(unused_mut)]
+            let mut bar = h_flex()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(36.))
+                .window_control_area(WindowControlArea::Drag)
+                .items_center()
+                .when(!rtl, |el| el.justify_end())
+                .when(rtl, |el| el.justify_start());
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                let w_close = weak.clone();
+                bar = bar.child(
+                    h_flex()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .id("win-min")
+                                .w(px(44.))
+                                .h(px(36.))
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .opacity(0.4)
+                                .hover(|s| s.opacity(1.0).bg(palette.surface_2))
+                                .on_click(|_, window, _| window.minimize_window())
+                                .child(Icon::new(IconName::Minus).size(px(14.))),
+                        )
+                        .child(
+                            h_flex()
+                                .id("win-max")
+                                .w(px(44.))
+                                .h(px(36.))
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .opacity(0.4)
+                                .hover(|s| s.opacity(1.0).bg(palette.surface_2))
+                                .on_click(|_, window, _| window.zoom_window())
+                                .child(Icon::new(IconName::Maximize).size(px(13.))),
+                        )
+                        .child(
+                            h_flex()
+                                .id("win-close")
+                                .w(px(44.))
+                                .h(px(36.))
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .opacity(0.4)
+                                .hover(|s| {
+                                    s.opacity(1.0)
+                                        .bg(palette.danger)
+                                        .text_color(gpui_kit::white())
+                                })
+                                .on_click(move |_, window, cx| {
+                                    let _ = w_close.update(cx, |ws, cx| {
+                                        ws.handle_shell_command(
+                                            ShellCommand::ConfirmQuit,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .child(Icon::new(IconName::X).size(px(14.))),
+                        ),
+                );
+            }
+            bar
+        };
+
+        let w_legal_ok = weak.clone();
+        let w_legal_no = weak.clone();
+        let w_sd = weak.clone();
+
+        let shell_row = h_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .when(rtl, |el| el.flex_row_reverse())
+            .child(sidebar)
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .bg(palette.bg)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .pt(px(36.))
+                            .child(mo_enter(
+                                v_flex().flex_1().min_h_0().w_full().child(main_pane),
+                                SharedString::from(format!("workspace-page-{:?}", self.section)),
+                                EnterPreset::PageEnter,
+                                cx,
+                            )),
+                    )
+                    .child(content_topbar)
+                    .when_some(sheet_overlay, |el, ov| el.child(ov)),
+            );
+
+        div()
+            .id("workspace-root")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &InputSelectAll, _, cx| {
+                if !this.modal_open && !this.detail_open && this.section == NavSection::Tasks {
+                    this.selected_gids =
+                        this.tasks.iter().map(|t| task_gid(t).to_string()).collect();
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                    if this.modal_open {
+                        this.dismiss_modal_outside(cx);
+                        this.focus_handle.focus(window, cx);
+                    } else if this.open_toolbar_menu.is_some() {
+                        this.open_toolbar_menu = None;
+                        cx.notify();
+                    } else if this.detail_open {
+                        this.detail_open = false;
+                        cx.notify();
+                    }
+                } else if ev.keystroke.key.eq_ignore_ascii_case("enter")
+                    && this.modal_open
+                    && matches!(this.modal, Some(ActiveModal::ConfirmQuit))
+                {
+                    this.perform_quit(window, cx);
+                }
+            }))
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(palette.bg)
+            .text_color(palette.text_1)
+            .when_some(self.shutdown_seconds, |col, secs| {
+                let w_sd = w_sd.clone();
+                col.child(render_shutdown_banner(
+                    secs,
+                    &t,
+                    palette,
+                    Rc::new(move |cx| {
+                        let _ = w_sd.update(cx, |ws, cx| {
+                            ws.core.policies.cancel_shutdown_countdown();
+                            ws.shutdown_seconds = None;
+                            cx.notify();
+                        });
+                    }),
+                ))
+            })
+            .child(shell_row)
+            .when_some(modal_overlay, |root, ov| root.child(ov))
+            .when(!self.legal_accepted, |root| {
+                root.child(render_legal_gate(
+                    &t,
+                    palette,
+                    Rc::new(move |_, cx| {
+                        let _ = w_legal_ok.update(cx, |ws, cx| {
+                            ws.legal_accepted = true;
+                            spawn_on_core(&ws.core, |c| async move {
+                                let _ = c
+                                    .save_preference(json!({ "legal-accepted": true }), false)
+                                    .await;
+                            });
+                            cx.notify();
+                        });
+                    }),
+                    Rc::new(move |window, cx| {
+                        let _ = w_legal_no.update(cx, |ws, cx| ws.perform_quit(window, cx));
+                    }),
+                ))
+            })
+            .test_support()
+    }
+}

@@ -1,0 +1,85 @@
+name: Setup fast linker and parallel rustc frontend
+description: Configure rust-lld/lld-link and nightly parallel rustc frontend for the target
+
+inputs:
+  target:
+    description: Rust target triple (defaults to host)
+    required: false
+    default: ""
+  linker:
+    description: Whether to configure a fast linker
+    required: false
+    default: "true"
+  optimize-size:
+    description: Whether to add release size-optimization rustflags
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Configure fast linker and parallel frontend
+      shell: bash
+      env:
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_LINKER: ${{ inputs.linker }}
+        INPUT_OPTIMIZE_SIZE: ${{ inputs.optimize-size }}
+      run: |
+        set -euo pipefail
+        rustc_info=$(rustc -vV)
+        host=$(awk '/^host:/ { print $2 }' <<< "$rustc_info")
+        sysroot=$(rustc --print sysroot)
+        target="${INPUT_TARGET:-$host}"
+        env_key=$(printf '%s' "$target" | tr '[:lower:]-.' '[:upper:]__')
+        flags_var="CARGO_TARGET_${env_key}_RUSTFLAGS"
+        linker_var="CARGO_TARGET_${env_key}_LINKER"
+        existing_flags="${!flags_var:-}"
+        extra_flags=""
+
+        is_nightly="false"
+        if grep -qi 'nightly' <<< "$rustc_info"; then
+          is_nightly="true"
+          extra_flags="$extra_flags -Z threads=0"
+        fi
+
+        if [[ "$INPUT_OPTIMIZE_SIZE" == "true" ]]; then
+          extra_flags="$extra_flags -C force-unwind-tables=no -C llvm-args=-enable-machine-outliner=always"
+          if [[ "$is_nightly" == "true" ]]; then
+            extra_flags="$extra_flags -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none"
+          fi
+          if [[ "$target" == *apple-darwin ]]; then
+            extra_flags="$extra_flags -C link-arg=-Wl,-dead_strip"
+          fi
+        fi
+
+        if [[ "$INPUT_LINKER" == "true" ]]; then
+          if [[ "$RUNNER_OS" == "Linux" && "$target" == *unknown-linux-gnu ]]; then
+            gcc_ld="$sysroot/lib/rustlib/$host/bin/gcc-ld"
+            if [[ -x "$gcc_ld/ld.lld" && "$gcc_ld" != *[[:space:]]* ]]; then
+              extra_flags="$extra_flags -C link-arg=-B$gcc_ld -C link-arg=-fuse-ld=lld"
+            elif command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
+              extra_flags="$extra_flags -C link-arg=-fuse-ld=lld"
+            fi
+          elif [[ "$RUNNER_OS" == "Windows" && "$target" == *pc-windows-msvc && -z "${!linker_var:-}" ]]; then
+            lld_link=""
+            bundled="$sysroot/lib/rustlib/$host/bin/rust-lld.exe"
+            if [[ -f "$bundled" ]]; then
+              lld_link="$bundled"
+            elif command -v lld-link.exe >/dev/null 2>&1; then
+              lld_link=$(command -v lld-link.exe)
+            elif [[ -f "/c/Program Files/LLVM/bin/lld-link.exe" ]]; then
+              lld_link="/c/Program Files/LLVM/bin/lld-link.exe"
+            fi
+            if [[ -n "$lld_link" ]]; then
+              win_lld=$(cygpath -w "$lld_link" 2>/dev/null || printf '%s' "$lld_link")
+              echo "$linker_var=$win_lld" >> "$GITHUB_ENV"
+              echo "Configured fast linker: $linker_var=$win_lld"
+            fi
+          fi
+        fi
+
+        merged=$(printf '%s %s' "$existing_flags" "$extra_flags" | xargs)
+        if [[ -n "$merged" ]]; then
+          echo "$flags_var=$merged" >> "$GITHUB_ENV"
+          echo "Configured rustflags: $flags_var=$merged"
+        fi

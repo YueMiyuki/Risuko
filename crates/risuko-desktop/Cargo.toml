@@ -1,0 +1,64 @@
+[package]
+name = "risuko-desktop"
+version.workspace = true
+description = "Native GPUI desktop frontend for Risuko"
+authors.workspace = true
+edition.workspace = true
+
+[dependencies]
+risuko-core = { workspace = true }
+risuko-bt = { workspace = true }
+risuko-engine = { workspace = true }
+risuko-http = { workspace = true }
+risuko-share = { workspace = true }
+gpui-kit = "0.12.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = "0.1"
+tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+arboard = { version = "3.7", default-features = false }
+auto-launch = "0.6"
+open = "5"
+image = { version = "0.25", default-features = false, features = ["png"] }
+resvg = "0.49"
+tiny-skia = "0.12"
+usvg = "0.49"
+minisign-verify = "0.3"
+async-channel = "2.5"
+futures-channel = "0.3"
+futures-util = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+	"std",
+	"NSWorkspace",
+	"NSRunningApplication",
+	"NSPasteboard",
+	"NSApplication",
+	"libc",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = [
+	"Win32_Foundation",
+	"Win32_Storage_FileSystem",
+	"Win32_System_Power",
+	"Win32_UI_Shell",
+] }
+clipboard-rs = { version = "0.3", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", features = ["notification"] }
+notify-rust = "4"
+clipboard-rs = { version = "0.3", default-features = false, features = ["wayland"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+gpui-kit = { version = "0.12.0", features = ["test-support"] }
+tempfile = "3"

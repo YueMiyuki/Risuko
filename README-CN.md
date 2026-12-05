@@ -10,8 +10,8 @@
 
 ![GitHub_Release](https://img.shields.io/github/v/release/yuemiyuki/risuko?include_prereleases&style=for-the-badge&link=https%3A%2F%2Fgithub.com%2FYueMiyuki%2FRisuko%2Freleases)
 ![Rust](https://img.shields.io/badge/Rust-black?style=for-the-badge&logo=rust&logoColor=#E57324)
-![Vue](https://img.shields.io/badge/Vue%20js-35495E?style=for-the-badge&logo=vuedotjs&logoColor=4FC08D)
-![Vite](https://img.shields.io/badge/Vite-B73BFE?style=for-the-badge&logo=vite&logoColor=FFD62E)
+![GPUI](https://img.shields.io/badge/GPUI-Native%20Desktop-1f6feb?style=for-the-badge)
+![Android](https://img.shields.io/badge/Android-Material%203-3DDC84?style=for-the-badge&logo=android&logoColor=white)
 
 [English](./README.md) | 简体中文
 
@@ -147,11 +147,9 @@ pnpm android:build:signed
 
 ## 🛠 技术栈
 
-- [Tauri v2](https://v2.tauri.app/)
-- [Vue 3](https://vuejs.org/) + [Pinia](https://pinia.vuejs.org/) + [shadcn-vue](https://www.shadcn-vue.com/)
-- [Vite](https://vite.dev/)
-- [TypeScript](https://www.typescriptlang.org/)
-- [Tailwind CSS](https://tailwindcss.com/)
+- 统一 Rust 引擎与核心（`risuko-engine`、`risuko-bt`、`risuko-ed2k`、`risuko-http`、`risuko-share`、`risuko-core`）
+- 原生 GPU 加速桌面端界面：[GPUI (`gpui-kit`)](https://crates.io/crates/gpui-kit)
+- 原生 Material 3 Android 客户端：Kotlin + Jetpack Compose + CameraX + JNI（`risuko-mobile`）
 
 ## ☑️ TODO
 
@@ -161,18 +159,17 @@ pnpm android:build:signed
 ## 性能
 
 Risuko 的安装包比原始版本小得多，空闲时占用的内存和 CPU 也更少  
-在 Next v0.1.0 中，由于 aria2 被替换为原生 Rust 代码，性能得到了优化  
 所有数据都是在空闲状态下使用命令 `psrecord <PID> --plot memory.png --include-children --duration 60` 捕获  
 应用信息由 Finder 提供  
-相比原始版本，Risuko v1.3.0（2026 年 12 月在 Apple Silicon 上测得，窗口保持可见）具有：
-  - ~84% 的包体积减少（219.3 MB -> 36.0 MB）
-  - ~28% 的内存使用量减少（~425MB -> ~305MB）。该数字计入了 macOS 为窗口运行的 WebKit 进程；这些进程不是由应用自身启动的，所以 `psrecord` 统计不到。图中显示的是应用自身进程，约占 ~130MB
-  - ~96% 的峰值 CPU 使用率降低（~145% -> 计入 WebKit 进程约 ~5%，应用自身进程约 ~3%）
+相比原始版本，Risuko v1.4.0（2026 年 12 月在 Apple Silicon 上测得，窗口保持可见）具有：
+  - ~92% 的包体积减少（219.3 MB -> 17.1 MB）
+  - ~71% 的内存使用量减少（~425MB -> 稳定 122.0MB）。改用原生 GPUI 渲染后，macOS 不再为窗口启动外部 WebKit 进程，因此 `psrecord` 统计的即为应用完整内存占用
+  - ~98% 的峰值 CPU 使用率降低（~145% -> 峰值 2.6%，空闲平均 0.007%）
 
-| 原始版本 | Next | Risuko v0.3.0 | Risuko v1.3.0 |
-| ------- | ---- | ----------- | ----------- |
-| ![orignal_mem](./static/readme/Original_Memory.png) | ![0.0.4_mem](./static/readme/v0.0.4_Memory.png) | ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![1.3.0_mem](./static/readme/v1.3.0_Memory.png) |
-| ![original_appinfo](./static/readme/Original_AppInfo.png) | ![0.0.4_appinfo](./static/readme/v0.0.4_AppInfo.png) | ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | 36.0 MB |
+| 原始版本 | Risuko v0.3.0 | Risuko v1.3.0 | Risuko v1.4.0 |
+| ------- | ----------- | ----------- | ----------- |
+| ![orignal_mem](./static/readme/Original_Memory.png) | ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![1.3.0_mem](./static/readme/v1.3.0_Memory.png) | ![1.4.0_mem](./static/readme/v1.4.0_Memory.png) |
+| ![original_appinfo](./static/readme/Original_AppInfo.png) | ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | 36.0 MB | ![1.4.0_appinfo](./static/readme/v1.4.0_AppInfo.png) |
 
 本数据通过 [psrecord](https://github.com/astrofrog/psrecord) 生成
 

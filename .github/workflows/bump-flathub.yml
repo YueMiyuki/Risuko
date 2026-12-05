@@ -54,7 +54,7 @@ jobs:
           curl -fsSL --retry 3 -o source.tar.gz "$url"
           mkdir source
           tar -xzf source.tar.gz -C source --strip-components=1
-          if ! grep -q "<release version=\"$VERSION\"" source/src-tauri/linux/app.risuko.Risuko.metainfo.xml; then
+          if ! grep -q "<release version=\"$VERSION\"" source/crates/linux/app.risuko.Risuko.metainfo.xml; then
             echo "::warning::app.risuko.Risuko.metainfo.xml at $TAG has no release entry for $VERSION"
           fi
 
@@ -87,7 +87,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet ./flatpak-builder-tools/node 'tomlkit>=0.13.3,<1.0'
           "$RUNNER_TEMP/venv/bin/python" flatpak-builder-tools/cargo/flatpak-cargo-generator.py \
-            source/src-tauri/Cargo.lock -o cargo-sources.json
+            source/crates/Cargo.lock -o cargo-sources.json
           "$RUNNER_TEMP/venv/bin/flatpak-node-generator" pnpm source/pnpm-lock.yaml \
             --pnpm-store-version v11 -o generated-sources.json
 

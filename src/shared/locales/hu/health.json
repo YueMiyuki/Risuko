@@ -1,0 +1,58 @@
+{
+	"title": "Állapotellenőrzések",
+	"subtitle": "A motor, a hálózat és a rendszer állapotának vizsgálata",
+	"run-all": "Összes ellenőrzés futtatása",
+	"inspect-logs": "Naplók vizsgálata",
+	"run-group": "Futtatás",
+	"last-run": "Utolsó ellenőrzés",
+	"never-run": "Soha",
+	"collapse": "Összecsukás",
+	"expand": "Kibontás",
+	"justNow": "épp most",
+	"secondsAgo": "{{count}} mp-e",
+	"minutesAgo": "{{count}} perce",
+	"hoursAgo": "{{count}} órája",
+	"loading": "Ellenőrzések futnak…",
+	"error": "Az ellenőrzések sikertelenek: {{error}}",
+	"logs-title": "Alkalmazásnaplók",
+	"logs-file": "Naplófájl",
+	"logs-level": "Szint",
+	"logs-all-levels": "Minden szint",
+	"logs-search": "Keresés a naplókban",
+	"logs-search-placeholder": "Üzenetek szűrése...",
+	"logs-refresh": "Naplók frissítése",
+	"logs-loading": "Naplók betöltése...",
+	"logs-no-files": "Nem találhatók naplófájlok",
+	"logs-empty": "Nincs a szűrőknek megfelelő bejegyzés",
+	"logs-error": "A naplók nem olvashatók: {{error}}",
+	"logs-truncated": "A fájl legújabb korlátozott része látható.",
+	"log-levels": {
+		"trace": "Nyomkövetés",
+		"debug": "Hibakeresés",
+		"info": "Információ",
+		"warn": "Figyelmeztetés",
+		"error": "Hiba",
+		"unknown": "Ismeretlen"
+	},
+	"statuses": {
+		"ok": "Egészséges",
+		"warn": "Figyelmeztetés",
+		"fail": "Sikertelen",
+		"skipped": "Inaktív"
+	},
+	"categories": {
+		"general": "Általános",
+		"network": "Hálózat",
+		"bittorrent": "BitTorrent",
+		"disk": "Lemez",
+		"system": "Rendszer",
+		"config": "Beállítások",
+		"logs": "Naplók",
+		"tools": "Eszközök"
+	},
+	"fixes": {
+		"open-preference": "Beállítások megnyitása",
+		"restart-engine": "Motor újraindítása",
+		"open-log-dir": "Naplómappa megnyitása"
+	}
+}
