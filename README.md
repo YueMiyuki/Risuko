@@ -144,7 +144,7 @@ pnpm android:build:debug
 pnpm android:build:signed
 ```
 
-The standalone Material 3 Jetpack Compose project lives under `android/` and compiles `src-tauri/risuko-mobile` into `librisuko_mobile.so` automatically via Gradle (`CargoAndroidBuildTask`) with 16 KB ELF page alignment.
+The standalone Material 3 Jetpack Compose project lives under `android/` and compiles `crates/risuko-mobile` into `librisuko_mobile.so` automatically via Gradle (`CargoAndroidBuildTask`) with 16 KB ELF page alignment.
 
 Signing reads `ANDROID_SIGNING_KEYSTORE_PATH` (or `ANDROID_SIGNING_KEYSTORE_BASE64` in CI), `ANDROID_SIGNING_KEYSTORE_PASSWORD`, `ANDROID_SIGNING_KEY_ALIAS`, and optionally `ANDROID_SIGNING_KEY_PASSWORD`. See `scripts/sign-android-apks.mjs`.
 
@@ -165,20 +165,19 @@ If you are interested in participating in joint development, PR and Forks are we
 ## Optimizations
 
 Risuko is a much smaller download than the original, and uses less memory and CPU while idle  
-In Next v0.1.0, there is performance optimization because aria2 was replaced with native Rust  
 All measurements were captured while idle using the command `psrecord <PID> --plot memory.png --include-children --duration 60`  
 Application info provided by Finder  
-Compared to the original, Risuko v1.3.0 (measured on Apple Silicon in December 2026, with the window visible) has:
-  - ~84% less bundle size (219.3 MB -> 36.0 MB)
-  - ~28% less memory usage (~425MB -> ~305MB). This counts the WebKit processes that macOS runs for the window. `psrecord` does not see those, because the app does not start them itself; the app's own process, which is what the graph shows, uses ~130MB
-  - ~96% less peak CPU usage (~145% -> ~5% with the WebKit processes counted, ~3% for the app's own process)
+Compared to the original, Risuko v1.4.0 (measured on Apple Silicon in December 2026, with the window visible) has:
+  - ~92% less bundle size (219.3 MB -> 17.1 MB)
+  - ~71% less memory usage (~425MB -> 122.0MB flat). With native GPUI rendering, macOS no longer spawns external WebKit helper processes, so `psrecord` captures the entire application footprint
+  - ~98% less peak CPU usage (~145% -> 2.6% peak, 0.007% average while idle)
 
-| Original | Next | Risuko v0.3.0 | Risuko v1.3.0 |
-| ------- | ---- | ----------- | ----------- |
-| ![orignal_mem](./static/readme/Original_Memory.png) | ![0.0.4_mem](./static/readme/v0.0.4_Memory.png) | ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![1.3.0_mem](./static/readme/v1.3.0_Memory.png) |
-| ![original_appinfo](./static/readme/Original_AppInfo.png) | ![0.0.4_appinfo](./static/readme/v0.0.4_AppInfo.png) | ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | 36.0 MB |
+| Original | Risuko v0.3.0 | Risuko v1.3.0 | Risuko v1.4.0 |
+| ------- | ----------- | ----------- | ----------- |
+| ![orignal_mem](./static/readme/Original_Memory.png) | ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![1.3.0_mem](./static/readme/v1.3.0_Memory.png) | ![1.4.0_mem](./static/readme/v1.4.0_Memory.png) |
+| ![original_appinfo](./static/readme/Original_AppInfo.png) | ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | 36.0 MB | ![1.4.0_appinfo](./static/readme/v1.4.0_AppInfo.png) |
 
-This is generated with ![psrecord](https://github.com/astrofrog/psrecord)
+This is generated with [psrecord](https://github.com/astrofrog/psrecord)
 
 ## 🌍 Internationalization
 
