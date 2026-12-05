@@ -6,7 +6,10 @@ import {
 	existsSync,
 	mkdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
+	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -190,7 +193,8 @@ function hasCommand(cmd) {
 
 function runCommand(cmd, args, options = {}) {
 	const res = spawnSync(cmd, args, {
-		stdio: options.input !== undefined ? ["pipe", "inherit", "inherit"] : "inherit",
+		stdio:
+			options.input !== undefined ? ["pipe", "inherit", "inherit"] : "inherit",
 		env: options.env ?? process.env,
 		input: options.input,
 	});
@@ -215,7 +219,12 @@ export function encodeMinisignSignature(rawSigText) {
 	return `${Buffer.from(trimmed, "utf8").toString("base64")}\n`;
 }
 
-function signArtifactWithMinisign(filePath, canonicalName, version, options = {}) {
+export function signArtifactWithMinisign(
+	filePath,
+	canonicalName,
+	version,
+	options = {},
+) {
 	if (options.skipSystemTools) {
 		return "";
 	}
@@ -224,10 +233,17 @@ function signArtifactWithMinisign(filePath, canonicalName, version, options = {}
 		process.env.RISUKO_MINISIGN_KEY_PATH ??
 		""
 	).trim();
-	if (!keyPath || !existsSync(keyPath) || !hasCommand("minisign")) {
+	if (!keyPath) {
 		return "";
 	}
-	const password = options.minisignPassword ?? process.env.MINISIGN_PASSWORD ?? "";
+	if (!existsSync(keyPath)) {
+		throw new Error(`Minisign secret key not found: ${keyPath}`);
+	}
+	if (!hasCommand("minisign")) {
+		throw new Error("minisign not found on PATH");
+	}
+	const password =
+		options.minisignPassword ?? process.env.MINISIGN_PASSWORD ?? "";
 	const rawSigPath = `${filePath}.raw.sig`;
 	const sigPath = `${filePath}.sig`;
 	rmSync(rawSigPath, { force: true });
@@ -237,6 +253,7 @@ function signArtifactWithMinisign(filePath, canonicalName, version, options = {}
 			"minisign",
 			[
 				"-S",
+				"-H",
 				"-s",
 				keyPath,
 				"-m",
@@ -256,8 +273,39 @@ function signArtifactWithMinisign(filePath, canonicalName, version, options = {}
 	return sigPath;
 }
 
-function escapeNsis(value) {
-	return String(value).replace(/\$/g, "$$").replace(/"/g, "$\\\"");
+export function escapeNsis(value) {
+	return String(value)
+		.replace(/\$/g, () => "$$")
+		.replace(/"/g, () => '$\\"');
+}
+
+export function isSameFile(a, b) {
+	if (!existsSync(a) || !existsSync(b)) {
+		return false;
+	}
+	try {
+		const statA = statSync(a, { bigint: true });
+		const statB = statSync(b, { bigint: true });
+		if (statA.ino !== 0n && statB.ino !== 0n) {
+			return statA.dev === statB.dev && statA.ino === statB.ino;
+		}
+	} catch {}
+	try {
+		return realpathSync.native(a) === realpathSync.native(b);
+	} catch {
+		return resolve(a) === resolve(b);
+	}
+}
+
+function findMakensis() {
+	if (hasCommand("makensis")) {
+		return "makensis";
+	}
+	const defaultPath = "C:\\Program Files (x86)\\NSIS\\makensis.exe";
+	if (existsSync(defaultPath)) {
+		return defaultPath;
+	}
+	return "";
 }
 
 export function renderNsisScript({
@@ -271,7 +319,8 @@ export function renderNsisScript({
 		? `Icon "${escapeNsis(iconPath)}"\nUninstallIcon "${escapeNsis(iconPath)}"\n`
 		: "";
 	const uninstallKey =
-		"Software\\Microsoft\\CurrentVersion\\Uninstall\\app.risuko.Risuko";
+		"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko";
+	const protocolKey = "Software\\Classes\\risuko";
 	return `Unicode True
 SetCompressor /SOLID lzma
 RequestExecutionLevel user
@@ -289,10 +338,15 @@ Section "Install"
   WriteRegStr HKCU "${uninstallKey}" "Publisher" "YueMiyuki"
   WriteRegStr HKCU "${uninstallKey}" "DisplayIcon" "$INSTDIR\\Risuko.exe"
   WriteRegStr HKCU "${uninstallKey}" "UninstallString" "$\\"$INSTDIR\\Uninstall.exe$\\""
+  WriteRegStr HKCU "${uninstallKey}" "QuietUninstallString" "$\\"$INSTDIR\\Uninstall.exe$\\" /S"
   WriteRegStr HKCU "${uninstallKey}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${uninstallKey}" "Architecture" "${escapeNsis(arch)}"
   WriteRegDWORD HKCU "${uninstallKey}" "NoModify" 1
   WriteRegDWORD HKCU "${uninstallKey}" "NoRepair" 1
+  WriteRegStr HKCU "${protocolKey}" "" "URL:risuko Protocol"
+  WriteRegStr HKCU "${protocolKey}" "URL Protocol" ""
+  WriteRegStr HKCU "${protocolKey}\\DefaultIcon" "" "$INSTDIR\\Risuko.exe,0"
+  WriteRegStr HKCU "${protocolKey}\\shell\\open\\command" "" "$\\"$INSTDIR\\Risuko.exe$\\" $\\"%1$\\""
 SectionEnd
 
 Section "Uninstall"
@@ -301,6 +355,7 @@ Section "Uninstall"
   Delete "$INSTDIR\\Uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${uninstallKey}"
+  DeleteRegKey HKCU "${protocolKey}"
 SectionEnd
 `;
 }
@@ -387,18 +442,27 @@ export function bundleDesktop(options = {}) {
 		) {
 			const dmgDir = join(bundleDir, "dmg");
 			mkdirSync(dmgDir, { recursive: true });
+			const stagingDir = join(dmgDir, "staging");
+			rmSync(stagingDir, { recursive: true, force: true });
+			mkdirSync(stagingDir, { recursive: true });
 			dmgPath = join(dmgDir, `Risuko_${version}_${arch}.dmg`);
-			runCommand("hdiutil", [
-				"create",
-				"-volname",
-				"Risuko",
-				"-srcfolder",
-				appDir,
-				"-ov",
-				"-format",
-				"UDZO",
-				dmgPath,
-			]);
+			try {
+				runCommand("cp", ["-R", appDir, join(stagingDir, "Risuko.app")]);
+				symlinkSync("/Applications", join(stagingDir, "Applications"));
+				runCommand("hdiutil", [
+					"create",
+					"-volname",
+					"Risuko",
+					"-srcfolder",
+					stagingDir,
+					"-ov",
+					"-format",
+					"UDZO",
+					dmgPath,
+				]);
+			} finally {
+				rmSync(stagingDir, { recursive: true, force: true });
+			}
 		}
 
 		return { platform, version, bundleDir, appDir, tarball, dmgPath };
@@ -552,7 +616,12 @@ export function bundleDesktop(options = {}) {
 					APPIMAGE_EXTRACT_AND_RUN: "1",
 				},
 			});
-			signArtifactWithMinisign(appImagePath, canonicalAppImage, version, options);
+			signArtifactWithMinisign(
+				appImagePath,
+				canonicalAppImage,
+				version,
+				options,
+			);
 		}
 
 		const nfpmConfig = join(root, "crates", "linux", "nfpm.yaml");
@@ -603,11 +672,7 @@ export function bundleDesktop(options = {}) {
 	}
 
 	const portableDest = join(profileDir, "Risuko.exe");
-	const samePath =
-		process.platform === "win32"
-			? resolve(binaryPath).toLowerCase() === resolve(portableDest).toLowerCase()
-			: resolve(binaryPath) === resolve(portableDest);
-	if (!samePath) {
+	if (!isSameFile(binaryPath, portableDest)) {
 		copyFileSync(binaryPath, portableDest);
 	}
 	const nsisDir = join(bundleDir, "nsis");
@@ -625,10 +690,16 @@ export function bundleDesktop(options = {}) {
 			iconPath: existsSync(iconIco) ? iconIco : "",
 		}),
 	);
-	if (!skipSystemTools && hasCommand("makensis")) {
-		runCommand("makensis", [nsisScriptPath]);
-	} else {
+	if (skipSystemTools) {
 		copyFileSync(binaryPath, setupFallback);
+	} else {
+		const makensis = findMakensis();
+		if (!makensis) {
+			throw new Error(
+				"makensis not found on PATH or at C:\\Program Files (x86)\\NSIS\\makensis.exe",
+			);
+		}
+		runCommand(makensis, [nsisScriptPath]);
 	}
 	signArtifactWithMinisign(
 		setupFallback,

@@ -49,7 +49,7 @@ function packageJsonsUnder(dir) {
 
 function tableBody(text, header) {
 	const escaped = header.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
-	const match = new RegExp(`^\\[${escaped}\\][ \\t]*$`, "m").exec(text);
+	const match = new RegExp(`^\\[${escaped}\\][ \\t]*\\r?$`, "m").exec(text);
 	if (!match) {
 		return null;
 	}
@@ -103,7 +103,7 @@ function updateCargoLock(path, crates, version, changes) {
 	const raw = readFileSync(path, "utf8");
 	const wanted = new Set(crates);
 	const next = raw.replace(
-		/^(\[\[package\]\]\nname = "([^"]+)"\nversion = ")[^"]*(")$/gm,
+		/^(\[\[package\]\]\r?\nname = "([^"]+)"\r?\nversion = ")[^"]*("\r?)$/gm,
 		(whole, head, name, tail) =>
 			wanted.has(name) ? `${head}${version}${tail}` : whole,
 	);

@@ -15,6 +15,7 @@ const LOOKUP_TIMEOUT_MS = 5_000;
 const UPDATER_PUBKEY =
 	"RWTd4Yzh9GXgnM46g1U78JdfLJDLxX+n8kRPAkn/Vdhm6KLi7JHknZSn";
 const LAST_UNSIGNED_RELEASE = [1, 0, 0, ""];
+const LAST_LEGACY_SIG_RELEASE = [1, 3, 0, ""];
 
 class DownloadHttpError extends Error {
 	constructor(statusCode, url) {
@@ -28,33 +29,33 @@ class DownloadHttpError extends Error {
 	}
 }
 
-const rawArgs = process.argv.slice(2);
 let version = null;
 let noCache = false;
 let allowLegacyNoChecksum = false;
 const appArgs = [];
 
-for (let i = 0; i < rawArgs.length; i++) {
-	const arg = rawArgs[i];
-	if (arg === "--version" || arg === "-v") {
-		const value = rawArgs[++i];
-		if (value === undefined) {
-			console.error(`${arg} needs a version such as 1.2.0`);
-			process.exit(1);
-		}
-		version = value.replace(/^v/, "");
-		if (!parseVersion(version)) {
-			console.error(
-				`Invalid version "${version}": expected a version such as 1.2.0`,
-			);
-			process.exit(1);
-		}
-	} else if (arg === "--no-cache") {
-		noCache = true;
-	} else if (arg === "--allow-legacy-no-checksum") {
-		allowLegacyNoChecksum = true;
-	} else if (arg === "--help" || arg === "-h") {
-		console.log(`Usage: risuko-app [launcher-options] [-- app-args...]
+function parseCliArgs(rawArgs) {
+	for (let i = 0; i < rawArgs.length; i++) {
+		const arg = rawArgs[i];
+		if (arg === "--version" || arg === "-v") {
+			const value = rawArgs[++i];
+			if (value === undefined) {
+				console.error(`${arg} needs a version such as 1.2.0`);
+				process.exit(1);
+			}
+			version = value.replace(/^v/, "");
+			if (!parseVersion(version)) {
+				console.error(
+					`Invalid version "${version}": expected a version such as 1.2.0`,
+				);
+				process.exit(1);
+			}
+		} else if (arg === "--no-cache") {
+			noCache = true;
+		} else if (arg === "--allow-legacy-no-checksum") {
+			allowLegacyNoChecksum = true;
+		} else if (arg === "--help" || arg === "-h") {
+			console.log(`Usage: risuko-app [launcher-options] [-- app-args...]
 
 Launcher options:
   --version <x.y.z>   Use a specific release version (default: latest)
@@ -70,12 +71,13 @@ Cache location:
   macOS:   ~/Library/Application Support/risuko-launcher/<version>/
   Linux:   $XDG_DATA_HOME/risuko-launcher/<version>/
   Windows: %APPDATA%\\risuko-launcher\\<version>\\`);
-		process.exit(0);
-	} else if (arg === "--") {
-		appArgs.push(...rawArgs.slice(i + 1));
-		break;
-	} else {
-		appArgs.push(arg);
+			process.exit(0);
+		} else if (arg === "--") {
+			appArgs.push(...rawArgs.slice(i + 1));
+			break;
+		} else {
+			appArgs.push(arg);
+		}
 	}
 }
 
@@ -334,8 +336,33 @@ function hashFile(filePath) {
 	});
 }
 
-function verifySignature(blake2b, signatureText, assetName) {
-	const publicKey = Buffer.from(UPDATER_PUBKEY, "base64");
+function isLegacySignatureRelease(releaseVersion) {
+	const parsed = parseVersion(releaseVersion);
+	return (
+		parsed !== null && compareVersions(parsed, LAST_LEGACY_SIG_RELEASE) <= 0
+	);
+}
+
+function signatureMetadataMismatch(meta, assetName, releaseVersion) {
+	if (isLegacySignatureRelease(releaseVersion)) {
+		return meta.version
+			? meta.version !== releaseVersion
+			: meta.file !== assetName;
+	}
+	return (
+		meta.file !== assetName ||
+		Boolean(meta.version && meta.version !== releaseVersion)
+	);
+}
+
+function verifySignature(
+	blake2b,
+	signatureText,
+	assetName,
+	releaseVersion = version,
+	pubkey = UPDATER_PUBKEY,
+) {
+	const publicKey = Buffer.from(pubkey, "base64");
 	const trimmedSig = signatureText.trim();
 	const decodedSig = trimmedSig.startsWith("untrusted comment:")
 		? trimmedSig
@@ -385,7 +412,7 @@ function verifySignature(blake2b, signatureText, assetName) {
 			return [field.slice(0, i), field.slice(i + 1)];
 		}),
 	);
-	if (meta.file !== assetName || (meta.version && meta.version !== version)) {
+	if (signatureMetadataMismatch(meta, assetName, releaseVersion)) {
 		throw new Error(
 			`Signature for ${assetName} belongs to a different release (${trusted})`,
 		);
@@ -578,7 +605,18 @@ async function main() {
 	});
 }
 
-main().catch((err) => {
-	console.error(`\nError: ${err.message}`);
-	process.exit(1);
-});
+if (require.main === module) {
+	parseCliArgs(process.argv.slice(2));
+	main().catch((err) => {
+		console.error(`\nError: ${err.message}`);
+		process.exit(1);
+	});
+} else {
+	module.exports = {
+		compareVersions,
+		isLegacySignatureRelease,
+		parseVersion,
+		signatureMetadataMismatch,
+		verifySignature,
+	};
+}

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
 	existsSync,
+	linkSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -14,9 +15,12 @@ import test from "node:test";
 import {
 	bundleDesktop,
 	encodeMinisignSignature,
+	escapeNsis,
 	FILE_ASSOCIATIONS,
+	isSameFile,
 	renderMacInfoPlist,
 	renderNsisScript,
+	signArtifactWithMinisign,
 	URL_SCHEMES,
 } from "./bundle-desktop.mjs";
 
@@ -217,14 +221,110 @@ test("encodeMinisignSignature wraps raw 4-line minisign into single-line base64"
 	assert.throws(() => encodeMinisignSignature("not a signature"));
 });
 
-test("renderNsisScript escapes special characters and configures user install", () => {
+test("escapeNsis doubles dollar signs and escapes double quotes", () => {
+	assert.equal(escapeNsis("C:\\$build\\Risuko.exe"), "C:\\$$build\\Risuko.exe");
+	assert.equal(escapeNsis('a$b"c$$d'), 'a$$b$\\"c$$$$d');
+});
+
+test("renderNsisScript escapes special characters, writes Windows uninstall key, QuietUninstallString, and risuko protocol handler", () => {
 	const nsi = renderNsisScript({
 		version: "1.4.0",
 		arch: "x64",
-		binaryPath: "C:\\build\\Risuko.exe",
+		binaryPath: "C:\\$build\\Risuko.exe",
 		outFile: "C:\\out\\Risuko_1.4.0_x64-setup.exe",
 	});
 	assert.match(nsi, /Unicode True/);
 	assert.match(nsi, /RequestExecutionLevel user/);
 	assert.match(nsi, /DisplayVersion" "1\.4\.0"/);
+	assert.match(nsi, /File "\/oname=Risuko\.exe" "C:\\\$\$build\\Risuko\.exe"/);
+	assert.match(
+		nsi,
+		/Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app\.risuko\.Risuko/,
+	);
+	assert.doesNotMatch(nsi, /Software\\Microsoft\\CurrentVersion\\Uninstall/);
+	assert.match(
+		nsi,
+		/"QuietUninstallString" "\$\\"(\$INSTDIR)\\Uninstall\.exe\$\\" \/S"/,
+	);
+	assert.match(
+		nsi,
+		/WriteRegStr HKCU "Software\\Classes\\risuko" "" "URL:risuko Protocol"/,
+	);
+	assert.match(
+		nsi,
+		/WriteRegStr HKCU "Software\\Classes\\risuko" "URL Protocol" ""/,
+	);
+	assert.match(
+		nsi,
+		/WriteRegStr HKCU "Software\\Classes\\risuko\\shell\\open\\command" "" "\$\\"(\$INSTDIR)\\Risuko\.exe\$\\" \$\\"%1\$\\""/,
+	);
+	assert.match(nsi, /DeleteRegKey HKCU "Software\\Classes\\risuko"/);
+});
+
+test("isSameFile checks file identity instead of lowercasing paths", () => {
+	withFixture((root) => {
+		const a = join(root, "alpha.exe");
+		const b = join(root, "beta.exe");
+		const link = join(root, "alpha-link.exe");
+		write(a, "one");
+		write(b, "two");
+		linkSync(a, link);
+
+		assert.equal(isSameFile(a, a), true);
+		assert.equal(isSameFile(a, link), true);
+		assert.equal(isSameFile(a, b), false);
+		assert.equal(isSameFile(a, join(root, "missing.exe")), false);
+
+		const lower = join(root, "casecheck.exe");
+		const upper = join(root, "CaseCheck.exe");
+		write(lower, "lower");
+		if (!existsSync(upper)) {
+			assert.equal(isSameFile(lower, upper), false);
+			write(upper, "upper");
+			assert.equal(isSameFile(lower, upper), false);
+		} else {
+			assert.equal(isSameFile(lower, upper), true);
+		}
+	});
+});
+
+test("bundleDesktop updates distinct Windows portable output even when Risuko.exe already exists", () => {
+	withFixture((root) => {
+		const targetDir = join(root, "crates", "target");
+		const profileDir = join(targetDir, "x86_64-pc-windows-msvc", "release");
+		const bin = join(profileDir, "custom-risuko.exe");
+		const existingPortable = join(profileDir, "Risuko.exe");
+		write(bin, "fresh-binary");
+		write(existingPortable, "stale-binary");
+
+		const res = bundleDesktop({
+			root,
+			cargoTargetDir: targetDir,
+			target: "x86_64-pc-windows-msvc",
+			binaryPath: bin,
+			skipSystemTools: true,
+		});
+
+		assert.equal(readFileSync(res.portableDest, "utf8"), "fresh-binary");
+	});
+});
+
+test("signArtifactWithMinisign throws when keyPath is set but missing", () => {
+	withFixture((root) => {
+		const artifact = join(root, "artifact.bin");
+		write(artifact, "data");
+		assert.equal(
+			signArtifactWithMinisign(artifact, "artifact.bin", "1.4.0", {
+				minisignKeyPath: "",
+			}),
+			"",
+		);
+		assert.throws(
+			() =>
+				signArtifactWithMinisign(artifact, "artifact.bin", "1.4.0", {
+					minisignKeyPath: join(root, "nonexistent.key"),
+				}),
+			/Minisign secret key not found/,
+		);
+	});
 });

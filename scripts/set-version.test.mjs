@@ -137,6 +137,35 @@ test("setVersion rewrites every manifest and only workspace lock entries", () =>
 	}
 });
 
+test("setVersion updates CRLF Cargo.toml and Cargo.lock files and preserves CRLF line endings", () => {
+	const root = fixture();
+	try {
+		for (const rel of [
+			"crates/Cargo.toml",
+			"crates/risuko-bt/Cargo.toml",
+			"crates/Cargo.lock",
+		]) {
+			const full = join(root, rel);
+			const content = readFileSync(full, "utf8").replace(/\n/g, "\r\n");
+			writeFileSync(full, content);
+		}
+		const { version } = setVersion(root, "2.5.0");
+		assert.equal(version, "2.5.0");
+		const toml = readFileSync(join(root, "crates/Cargo.toml"), "utf8");
+		assert.match(
+			toml,
+			/\[workspace\.package\]\r\nauthors = \["A"\]\r\nversion = "2\.5\.0"\r\n/,
+		);
+		const lock = readFileSync(join(root, "crates/Cargo.lock"), "utf8");
+		assert.match(lock, /name = "risuko"\r\nversion = "2\.5\.0"\r\n/);
+		assert.match(lock, /name = "risuko-bt"\r\nversion = "2\.5\.0"\r\n/);
+		assert.match(lock, /name = "unrelated"\r\nversion = "0\.1\.0"\r\n/);
+		assert.deepEqual(setVersion(root, "2.5.0").changes, []);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("setVersion covers the real repository layout", () => {
 	const root = mkdtempSync(join(tmpdir(), "risuko-set-version-repo-"));
 	try {

@@ -9,6 +9,23 @@ description: A full-featured download manager
 vendor: YueMiyuki
 homepage: https://risuko.app
 license: MIT
+overrides:
+  deb:
+    depends:
+      - libdbus-1-3
+      - libfontconfig1
+      - libxcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libwayland-client0
+  rpm:
+    depends:
+      - dbus-libs
+      - fontconfig
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - wayland-client
 contents:
   - src: ${STAGE_DIR}/usr/bin/risuko
     dst: /usr/bin/risuko

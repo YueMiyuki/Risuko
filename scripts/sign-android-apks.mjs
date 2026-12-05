@@ -29,8 +29,12 @@ function run(command, args, options = {}) {
 	const result = spawnSync(command, args, {
 		stdio: "inherit",
 		env: process.env,
+		shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(command),
 		...options,
 	});
+	if (result.error) {
+		fail(`Failed to run ${command}: ${result.error.message}`);
+	}
 	if (result.status !== 0) {
 		fail(`${command} failed with exit code ${result.status}`);
 	}
@@ -70,7 +74,7 @@ function findBuildTool(name) {
 	}
 	const candidates =
 		process.platform === "win32"
-			? [name, `${name}.bat`, `${name}.cmd`, `${name}.exe`]
+			? [`${name}.exe`, `${name}.bat`, `${name}.cmd`, name]
 			: [name];
 	const versions = readdirSync(buildToolsRoot)
 		.filter((entry) =>

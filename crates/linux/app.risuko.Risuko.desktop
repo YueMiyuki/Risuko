@@ -7,5 +7,5 @@ Exec=risuko %U
 Icon=app.risuko.Risuko
 Terminal=false
 Categories=Network;FileTransfer;
-MimeType=application/x-bittorrent;x-scheme-handler/risuko;x-scheme-handler/magnet;x-scheme-handler/thunder;x-scheme-handler/ed2k;x-scheme-handler/adc;x-scheme-handler/adcs;x-scheme-handler/dchub;x-scheme-handler/nmdc;x-scheme-handler/gnutella;x-scheme-handler/gnet;x-scheme-handler/g2;
+MimeType=application/x-bittorrent;application/metalink4+xml;application/x-nzb;x-scheme-handler/risuko;x-scheme-handler/magnet;x-scheme-handler/thunder;x-scheme-handler/ed2k;x-scheme-handler/adc;x-scheme-handler/adcs;x-scheme-handler/dchub;x-scheme-handler/nmdc;x-scheme-handler/gnutella;x-scheme-handler/gnet;x-scheme-handler/g2;
 StartupNotify=true
