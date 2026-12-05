@@ -894,7 +894,7 @@ jobs:
 
   linux-repos:
     name: Publish APT/RPM repos
-    needs: [meta, release, release-cli]
+    needs: [meta, release, release-cli, publish-release-assets]
     if: github.event_name == 'release' && !github.event.release.prerelease
     uses: ./.github/workflows/publish-linux-repos.yml
     with:
@@ -906,7 +906,7 @@ jobs:
 
   flathub:
     name: Bump Flathub
-    needs: [meta, release]
+    needs: [meta, release, publish-release-assets]
     if: github.event_name == 'release' && !github.event.release.prerelease
     uses: ./.github/workflows/bump-flathub.yml
     with:
