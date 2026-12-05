@@ -268,7 +268,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
-      MINISIGN_ENABLED: ${{ secrets.MINISIGN_PRIVATE_KEY != '' }}
+      MINISIGN_ENABLED: ${{ (secrets.MINISIGN_PRIVATE_KEY || secrets.TAURI_SIGNING_PRIVATE_KEY) != '' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.meta.outputs.desktop_matrix) }}
@@ -337,6 +337,7 @@ jobs:
             libxkbcommon-x11-dev \
             libwayland-dev \
             libfuse2 \
+            desktop-file-utils \
             pkg-config \
             xdg-utils \
             file
@@ -393,12 +394,16 @@ jobs:
           }
 
       - name: Setup minisign and signing key
-        if: github.event_name == 'release' && env.MINISIGN_ENABLED == 'true'
+        if: github.event_name == 'release'
         shell: bash
         env:
-          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY || secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
+          if [[ -z "${MINISIGN_PRIVATE_KEY// }" ]]; then
+            echo "::error::Neither MINISIGN_PRIVATE_KEY nor TAURI_SIGNING_PRIVATE_KEY secret is configured"
+            exit 1
+          fi
           minisign_dir="$RUNNER_TEMP/minisign-0.12"
           mkdir -p "$minisign_dir"
           verify_sha256() {
@@ -450,9 +455,22 @@ jobs:
             echo "::error::Unsupported runner OS $RUNNER_OS"
             exit 1
           fi
-          key_path="$RUNNER_TEMP/minisign.key"
           umask 077
-          printf '%s\n' "$MINISIGN_PRIVATE_KEY" > "$key_path"
+          key_path=$(node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const raw = (process.env.MINISIGN_PRIVATE_KEY || "").trim();
+            const decoded = raw.startsWith("untrusted comment:")
+              ? raw
+              : Buffer.from(raw, "base64").toString("utf8").trim();
+            if (!decoded.startsWith("untrusted comment:")) {
+              console.error("Signing key is neither raw nor base64-encoded minisign format");
+              process.exit(1);
+            }
+            const out = path.join(process.env.RUNNER_TEMP, "minisign.key");
+            fs.writeFileSync(out, decoded.replace(/\r\n/g, "\n") + "\n", { mode: 0o600 });
+            process.stdout.write(out);
+          ')
           chmod 600 "$key_path" || true
           echo "RISUKO_MINISIGN_KEY_PATH=$key_path" >> "$GITHUB_ENV"
 
@@ -465,12 +483,12 @@ jobs:
         working-directory: crates
         run: node ../scripts/cargo-env.mjs cargo build --profile ${{ needs.meta.outputs.cargo_profile }} --locked --target ${{ matrix.target }} --bin risuko
         env:
-          RISUKO_UPDATER_PUBKEY: ${{ secrets.RISUKO_UPDATER_PUBKEY }}
+          RISUKO_UPDATER_PUBKEY: ${{ secrets.RISUKO_UPDATER_PUBKEY || secrets.TAURI_UPDATER_PUBKEY }}
 
       - name: Bundle native desktop artifacts
         run: node scripts/bundle-desktop.mjs --target ${{ matrix.target }} --profile ${{ needs.meta.outputs.cargo_profile }} ${{ github.event_name == 'release' && runner.os == 'macOS' && '--dmg' || '' }}
         env:
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD || secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
       - name: Verify local bundle output exists
         shell: bash
@@ -586,11 +604,11 @@ jobs:
         if: runner.os == 'Windows' && github.event_name == 'release' && env.MINISIGN_ENABLED == 'true'
         shell: bash
         env:
-          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD || secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -H -s "$RUNNER_TEMP/minisign.key" -m "$PORTABLE_ASSET" -t "file:${PORTABLE_ASSET}	version:${VERSION}" -x "$PORTABLE_ASSET.raw.sig"
+          printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -H -s "$RISUKO_MINISIGN_KEY_PATH" -m "$PORTABLE_ASSET" -t "file:${PORTABLE_ASSET}	version:${VERSION}" -x "$PORTABLE_ASSET.raw.sig"
           node -e 'const fs = require("node:fs"); const raw = fs.readFileSync(process.argv[1], "utf8").trim(); fs.writeFileSync(process.argv[2], Buffer.from(raw, "utf8").toString("base64") + "\n");' "$PORTABLE_ASSET.raw.sig" "$PORTABLE_ASSET.sig"
           rm -f "$PORTABLE_ASSET.raw.sig"
           test -s "$PORTABLE_ASSET.sig"
@@ -598,7 +616,7 @@ jobs:
       - name: Clean up minisign key
         if: always() && github.event_name == 'release'
         shell: bash
-        run: rm -f "$RUNNER_TEMP/minisign.key"
+        run: rm -f "${RISUKO_MINISIGN_KEY_PATH:-$RUNNER_TEMP/minisign.key}"
 
       - name: Upload Windows portable exe for release
         if: runner.os == 'Windows' && github.event_name == 'release'
