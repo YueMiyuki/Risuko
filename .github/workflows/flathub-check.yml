@@ -108,24 +108,44 @@ jobs:
           name: flathub-context
           path: flathub
 
+      - name: Cache flatpak-builder state
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .flatpak-builder
+          key: flatpak-builder-x86_64-${{ hashFiles('flathub/cargo-sources.json') }}
+          restore-keys: |
+            flatpak-builder-x86_64-
+
       - name: Lint manifest
         run: flatpak-builder-lint manifest flathub/app.risuko.Risuko.yaml
 
       - name: Build Flatpak
-        uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3
-        with:
-          manifest-path: flathub/app.risuko.Risuko.yaml
-          build-bundle: false
-          upload-artifact: false
-          build-dir: builddir
-          repo-dir: repo
-          mirror-screenshots-url: https://dl.flathub.org/media
-          cache: true
-
-      - name: Lint built repository
         run: |
           set -euo pipefail
-          if ! ostree refs --repo=repo | grep -qx 'screenshots/x86_64' && [[ -d builddir/files/share/app-info/media ]]; then
+          runtime=$(sed -n 's/^runtime:[[:space:]]*//p' flathub/app.risuko.Risuko.yaml | tr -d "'\"")
+          sdk=$(sed -n 's/^sdk:[[:space:]]*//p' flathub/app.risuko.Risuko.yaml | tr -d "'\"")
+          version=$(sed -n 's/^runtime-version:[[:space:]]*//p' flathub/app.risuko.Risuko.yaml | tr -d "'\"")
+          extra_args=()
+          if ! flatpak info "${runtime}//${version}" >/dev/null 2>&1 || ! flatpak info "${sdk}//${version}" >/dev/null 2>&1; then
+            flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+            flatpak install --user -y --noninteractive flathub "${runtime}//${version}" "${sdk}//${version}"
+            extra_args+=(--user)
+          fi
+          flatpak-builder \
+            --repo=repo \
+            --disable-rofiles-fuse \
+            --force-clean \
+            --default-branch=master \
+            --arch=x86_64 \
+            --mirror-screenshots-url=https://dl.flathub.org/media \
+            --compose-url-policy=full \
+            --state-dir=.flatpak-builder \
+            "${extra_args[@]}" \
+            builddir \
+            flathub/app.risuko.Risuko.yaml
+          if [[ -d builddir/files/share/app-info/media ]]; then
             ostree commit --repo=repo --canonical-permissions --branch=screenshots/x86_64 builddir/files/share/app-info/media
           fi
-          flatpak-builder-lint repo repo
+
+      - name: Lint built repository
+        run: flatpak-builder-lint repo repo
