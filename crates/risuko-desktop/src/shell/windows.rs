@@ -419,17 +419,16 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
             .as_ref()
             .map(|d| f64::from(f32::from(d.bounds().size.width)))
             .unwrap_or(work.2);
+        let fallback_scale = if disp_w > 0.0 && a.x > disp_w * 1.1 {
+            2.0
+        } else {
+            1.0
+        };
         let scale = cx
             .try_global::<WindowRegistry>()
             .and_then(|r| r.last_scale_factor)
             .filter(|&s| s > 0.0)
-            .unwrap_or_else(|| {
-                if disp_w > 0.0 && a.x > disp_w * 1.1 {
-                    2.0
-                } else {
-                    1.0
-                }
-            });
+            .unwrap_or(fallback_scale);
         Some((a.x / scale, a.y / scale, a.width / scale, a.height / scale))
     });
     #[cfg(target_os = "macos")]

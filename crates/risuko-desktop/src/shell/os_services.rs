@@ -434,7 +434,7 @@ pub async fn shutdown_system() -> Result<(), String> {
         if !status.success() {
             return Err(format!("shutdown command failed: {status:?}"));
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
