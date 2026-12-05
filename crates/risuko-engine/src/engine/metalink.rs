@@ -77,6 +77,9 @@ fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
+        if i >= bytes.len() {
+            break;
+        }
         let key_start = i;
         while i < bytes.len()
             && !bytes[i].is_ascii_whitespace()
@@ -85,11 +88,18 @@ fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
         {
             i += 1;
         }
+        if i == key_start {
+            i += 1;
+            continue;
+        }
         let key = &attrs[key_start..i];
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i >= bytes.len() || bytes[i] != b'=' {
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b'=' {
             continue;
         }
         i += 1;
@@ -101,6 +111,13 @@ fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
         }
         let quote = bytes[i];
         if quote != b'"' && quote != b'\'' {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                i += 1;
+            }
+            if i == start {
+                i += 1;
+            }
             continue;
         }
         i += 1;
@@ -171,38 +188,56 @@ fn extract_elements<'a>(xml: &'a str, target: &str) -> Vec<(&'a str, &'a str)> {
     out
 }
 
-fn extract_raw_files(section: &str) -> Vec<RawFile> {
+fn extract_raw_hashes(section: &str) -> Vec<RawHash> {
+    extract_elements(section, "hash")
+        .into_iter()
+        .filter_map(|(h_attrs, h_body)| {
+            let kind = parse_xml_attr(h_attrs, "type")?;
+            Some(RawHash {
+                kind,
+                value: Some(xml_unescape(h_body)),
+            })
+        })
+        .collect()
+}
+
+fn extract_raw_urls(section: &str) -> Vec<RawUrl> {
+    extract_elements(section, "url")
+        .into_iter()
+        .filter_map(|(u_attrs, u_body)| {
+            let val = xml_unescape(u_body).trim().to_string();
+            if val.is_empty() {
+                return None;
+            }
+            Some(RawUrl {
+                priority: parse_xml_attr(u_attrs, "priority").and_then(|s| s.trim().parse().ok()),
+                preference: parse_xml_attr(u_attrs, "preference")
+                    .and_then(|s| s.trim().parse().ok()),
+                kind: parse_xml_attr(u_attrs, "type"),
+                value: val,
+            })
+        })
+        .collect()
+}
+
+fn extract_raw_files(section: &str, v3: bool) -> Vec<RawFile> {
     extract_elements(section, "file")
         .into_iter()
         .map(|(attrs, body)| {
             let name = parse_xml_attr(attrs, "name").unwrap_or_default();
-            let hashes = extract_elements(body, "hash")
-                .into_iter()
-                .filter_map(|(h_attrs, h_body)| {
-                    let kind = parse_xml_attr(h_attrs, "type")?;
-                    Some(RawHash {
-                        kind,
-                        value: Some(xml_unescape(h_body)),
-                    })
-                })
-                .collect();
-            let urls = extract_elements(body, "url")
-                .into_iter()
-                .filter_map(|(u_attrs, u_body)| {
-                    let val = xml_unescape(u_body).trim().to_string();
-                    if val.is_empty() {
-                        return None;
-                    }
-                    Some(RawUrl {
-                        priority: parse_xml_attr(u_attrs, "priority")
-                            .and_then(|s| s.trim().parse().ok()),
-                        preference: parse_xml_attr(u_attrs, "preference")
-                            .and_then(|s| s.trim().parse().ok()),
-                        kind: parse_xml_attr(u_attrs, "type"),
-                        value: val,
-                    })
-                })
-                .collect();
+            let (hashes, urls) = if v3 {
+                let hashes = extract_elements(body, "verification")
+                    .into_iter()
+                    .flat_map(|(_, inner)| extract_raw_hashes(inner))
+                    .collect();
+                let urls = extract_elements(body, "resources")
+                    .into_iter()
+                    .flat_map(|(_, inner)| extract_raw_urls(inner))
+                    .collect();
+                (hashes, urls)
+            } else {
+                (extract_raw_hashes(body), extract_raw_urls(body))
+            };
             RawFile { name, urls, hashes }
         })
         .collect()
@@ -223,7 +258,7 @@ pub fn parse(xml: &str) -> Result<Vec<MetalinkFile>, String> {
 }
 
 fn parse_v4(body: &str) -> Result<Vec<MetalinkFile>, String> {
-    let files: Vec<MetalinkFile> = extract_raw_files(body)
+    let files: Vec<MetalinkFile> = extract_raw_files(body, false)
         .into_iter()
         .map(|f| {
             let mut urls: Vec<(u32, String)> = f
@@ -252,7 +287,7 @@ fn parse_v3(body: &str) -> Result<Vec<MetalinkFile>, String> {
         .into_iter()
         .next()
         .map_or(body, |(_, inner)| inner);
-    let files: Vec<MetalinkFile> = extract_raw_files(files_section)
+    let files: Vec<MetalinkFile> = extract_raw_files(files_section, true)
         .into_iter()
         .map(|f| {
             let mut urls: Vec<(i64, String)> = f
@@ -433,5 +468,54 @@ mod tests {
             </resources></file></files></metalink>"#;
         let files = parse(v3).unwrap();
         assert_eq!(files[0].uris, vec!["http://h/a.bin".to_string()]);
+    }
+
+    #[test]
+    fn malformed_xml_attributes_terminate_cleanly() {
+        for xml in [
+            "<metalink / >",
+            "<metalink><file a/b></file></metalink>",
+            "<metalink xmlns=http://example.com></metalink>",
+        ] {
+            assert!(parse(xml).is_err(), "{xml}");
+        }
+        assert_eq!(
+            parse_xml_attr(r#"a/b name="ok.bin""#, "name").as_deref(),
+            Some("ok.bin")
+        );
+        assert_eq!(
+            parse_xml_attr(r#"xmlns=http://example.com version="3.0""#, "version").as_deref(),
+            Some("3.0")
+        );
+        assert_eq!(parse_xml_attr("/ = /", "name"), None);
+    }
+
+    #[test]
+    fn v3_ignores_publisher_url_and_unscoped_hashes() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<metalink version="3.0" xmlns="http://www.metalinker.org/">
+  <files>
+    <file name="distro.iso">
+      <publisher>
+        <name>Distro Project</name>
+        <url>https://publisher.example/</url>
+      </publisher>
+      <hash type="sha256">ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff</hash>
+      <verification>
+        <hash type="sha256">e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855</hash>
+      </verification>
+      <resources>
+        <url type="https" preference="100">https://mirror.example/distro.iso</url>
+      </resources>
+    </file>
+  </files>
+</metalink>"#;
+        let files = parse(xml).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].uris, vec!["https://mirror.example/distro.iso"]);
+        assert_eq!(
+            files[0].checksum.as_ref().unwrap().hex,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 }
