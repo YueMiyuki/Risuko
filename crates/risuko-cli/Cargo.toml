@@ -11,14 +11,14 @@ name = "risuko"
 path = "src/main.rs"
 
 [dependencies]
-risuko-engine = { path = "../risuko-engine", default-features = false }
+risuko-engine = { path = "../risuko-engine" }
 risuko-bt = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 risuko-http = { workspace = true }
 base64 = "0.23"
-tracing = { version = "0.1", features = ["release_max_level_info"] }
+tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
