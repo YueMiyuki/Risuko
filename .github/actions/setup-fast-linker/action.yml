@@ -43,7 +43,10 @@ runs:
         fi
 
         if [[ "$INPUT_OPTIMIZE_SIZE" == "true" ]]; then
-          extra_flags="$extra_flags -C force-unwind-tables=no -C llvm-args=-enable-machine-outliner=always"
+          if [[ "$target" != *windows* ]]; then
+            extra_flags="$extra_flags -C force-unwind-tables=no"
+          fi
+          extra_flags="$extra_flags -C llvm-args=-enable-machine-outliner=always"
           if [[ "$is_nightly" == "true" ]]; then
             extra_flags="$extra_flags -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none"
           fi

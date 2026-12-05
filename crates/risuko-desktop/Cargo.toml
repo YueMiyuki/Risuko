@@ -52,7 +52,7 @@ windows-sys = { version = "0.61", features = [
 clipboard-rs = { version = "0.3", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.13", features = ["notification"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "notification"] }
 notify-rust = "4"
 clipboard-rs = { version = "0.3", default-features = false, features = ["wayland"] }
 

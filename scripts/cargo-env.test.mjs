@@ -246,6 +246,19 @@ test("applies release size flags only on release and release-fast builds", () =>
 		rel.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS,
 		"-Z threads=0 -C force-unwind-tables=no -C llvm-args=-enable-machine-outliner=always -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none -C link-arg=-Wl,-dead_strip",
 	);
+
+	const winRel = buildCargoEnv({
+		baseEnv: {},
+		argv: ["cargo", "build", "--release"],
+		platform: "win32",
+		host: "x86_64-pc-windows-msvc",
+		isNightly: true,
+		linkerResolver: () => null,
+	});
+	assert.equal(
+		winRel.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS,
+		"-Z threads=0 -C llvm-args=-enable-machine-outliner=always -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none",
+	);
 });
 
 test("prepareCargoArgs injects build-std and host target only for strict release builds with rust-src", () => {
