@@ -21,9 +21,7 @@ arboard = { version = "3.7", default-features = false }
 auto-launch = "0.6"
 open = "5"
 image = { version = "0.25", default-features = false, features = ["png"] }
-resvg = "0.49"
-tiny-skia = "0.12"
-usvg = "0.49"
+notify-rust = "4"
 minisign-verify = "0.3"
 async-channel = "2.5"
 futures-channel = "0.3"
@@ -32,6 +30,9 @@ futures-util = "0.3"
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 objc2 = "0.6"
+resvg = "0.49"
+tiny-skia = "0.12"
+usvg = "0.49"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
 	"std",
 	"NSWorkspace",
@@ -48,12 +49,12 @@ windows-sys = { version = "0.61", features = [
 	"Win32_Storage_FileSystem",
 	"Win32_System_Power",
 	"Win32_UI_Shell",
+	"Win32_UI_Shell_Common",
 ] }
 clipboard-rs = { version = "0.3", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "notification"] }
-notify-rust = "4"
 clipboard-rs = { version = "0.3", default-features = false, features = ["wayland"] }
 
 [target.'cfg(unix)'.dependencies]
