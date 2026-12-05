@@ -159,10 +159,17 @@ impl ShareService {
     }
 
     pub fn apply_event(&self, env: ShareEnvelope) {
+        self.apply_event_at(env, now_ms());
+    }
+
+    fn apply_event_at(&self, env: ShareEnvelope, now: u64) {
         let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
         let Some(transfer) = transfers.iter_mut().find(|t| t.id == env.id) else {
             return;
         };
+        if transfer.status == ShareStatus::Cancelled {
+            return;
+        }
         match env.event {
             ShareEvent::Connected => {
                 if transfer.status != ShareStatus::Transferring {
@@ -178,40 +185,46 @@ impl ShareService {
                 if total > 0 {
                     transfer.total = total;
                 }
-                let now = now_ms();
                 let mut samples = self.speed_samples.lock().unwrap_or_else(|e| e.into_inner());
                 let mut speed = transfer.speed_bps;
-                if let Some(prev) = samples.get(&transfer.id) {
-                    if now > prev.at_ms {
-                        let dt = (now - prev.at_ms) as f64 / 1000.0;
-                        let delta = transferred.saturating_sub(prev.bytes) as f64;
-                        if dt >= 0.25 {
-                            let instant = delta / dt;
-                            speed = if speed > 0.0 {
-                                speed * 0.6 + instant * 0.4
+                let should_insert = match samples.get(&transfer.id) {
+                    None => true,
+                    Some(prev) => {
+                        if now > prev.at_ms {
+                            let dt = (now - prev.at_ms) as f64 / 1000.0;
+                            if dt >= 0.25 {
+                                let delta = transferred.saturating_sub(prev.bytes) as f64;
+                                let instant = delta / dt;
+                                speed = if speed > 0.0 {
+                                    speed * 0.6 + instant * 0.4
+                                } else {
+                                    instant
+                                };
+                                true
                             } else {
-                                instant
-                            };
+                                speed = prev.speed;
+                                false
+                            }
                         } else {
                             speed = prev.speed;
+                            false
                         }
                     }
+                };
+                if should_insert {
+                    samples.insert(
+                        transfer.id.clone(),
+                        SpeedSample {
+                            at_ms: now,
+                            bytes: transferred,
+                            speed,
+                        },
+                    );
                 }
-                samples.insert(
-                    transfer.id.clone(),
-                    SpeedSample {
-                        at_ms: now,
-                        bytes: transferred,
-                        speed,
-                    },
-                );
                 transfer.speed_bps = speed;
             }
             ShareEvent::Completed => {
-                if transfer.total > 0
-                    && transfer.transferred < transfer.total
-                    && transfer.status != ShareStatus::Cancelled
-                {
+                if transfer.total > 0 && transfer.transferred < transfer.total {
                     transfer.status = ShareStatus::Terminated;
                 } else {
                     transfer.status = ShareStatus::Completed;
@@ -224,21 +237,18 @@ impl ShareService {
                 }
             }
             ShareEvent::Terminated => {
-                if transfer.status != ShareStatus::Cancelled {
-                    transfer.status = ShareStatus::Terminated;
-                }
+                transfer.status = ShareStatus::Terminated;
                 if let Ok(mut s) = self.speed_samples.lock() {
                     s.remove(&transfer.id);
                 }
             }
             ShareEvent::Error { message } => {
-                if transfer.status != ShareStatus::Cancelled
-                    && transfer.total > 0
+                if transfer.total > 0
                     && transfer.transferred > 0
                     && transfer.transferred < transfer.total
                 {
                     transfer.status = ShareStatus::Terminated;
-                } else if transfer.status != ShareStatus::Cancelled {
+                } else {
                     transfer.status = ShareStatus::Error;
                 }
                 transfer.error = Some(message);
@@ -293,6 +303,11 @@ impl ShareService {
             }
         };
 
+        if self.is_cancelled_or_missing(&id) {
+            let _ = self.manager.cancel(&id).await;
+            return Err("Share cancelled".to_string());
+        }
+
         let total: u64 = info
             .files
             .iter()
@@ -332,23 +347,38 @@ impl ShareService {
             return Err(msg);
         }
 
-        let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(t) = transfers.iter_mut().find(|t| t.id == id) {
-            t.files = info.files;
-            t.total = total;
-            t.share_id = data
-                .get("shareId")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            t.device_code = data
-                .get("deviceCode")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            t.url = data.get("url").and_then(Value::as_str).map(str::to_string);
-            t.status = ShareStatus::Waiting;
-            return Ok(t.clone());
+        let share_id = data
+            .get("shareId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let outcome = {
+            let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(t) = transfers.iter_mut().find(|t| t.id == id) {
+                if t.status == ShareStatus::Cancelled {
+                    Err("Share cancelled".to_string())
+                } else {
+                    t.files = info.files;
+                    t.total = total;
+                    t.share_id = share_id.clone();
+                    t.device_code = data
+                        .get("deviceCode")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    t.url = data.get("url").and_then(Value::as_str).map(str::to_string);
+                    t.status = ShareStatus::Waiting;
+                    Ok(t.clone())
+                }
+            } else {
+                Err("Transfer missing".to_string())
+            }
+        };
+        if outcome.is_err() {
+            let _ = self.manager.cancel(&id).await;
+            if let Some(sid) = share_id {
+                self.delete_remote_share(auth, &sid).await;
+            }
         }
-        Err("Transfer missing".to_string())
+        outcome
     }
 
     pub async fn resolve_by_code(
@@ -386,9 +416,19 @@ impl ShareService {
         auth: &CloudAuthClient,
         share_id: &str,
     ) -> Result<ResolvedShareSession, String> {
+        self.resolve_by_id_status(auth, share_id)
+            .await
+            .map_err(|(_, msg)| msg)
+    }
+
+    async fn resolve_by_id_status(
+        &self,
+        auth: &CloudAuthClient,
+        share_id: &str,
+    ) -> Result<ResolvedShareSession, (Option<u16>, String)> {
         let headers = auth.auth_headers();
         if headers.is_empty() {
-            return Err("Login required".to_string());
+            return Err((Some(401), "Login required".to_string()));
         }
         let encoded = percent_encoding::utf8_percent_encode(
             share_id.trim(),
@@ -399,17 +439,20 @@ impl ShareService {
         for (k, v) in headers {
             req = req.header(k, v);
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(|e| (None, e.to_string()))?;
         let status = resp.status();
+        let code = status.as_u16();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
-            return Err(body
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("Share session not found")
-                .to_string());
+            return Err((
+                Some(code),
+                body.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Share session not found")
+                    .to_string(),
+            ));
         }
-        serde_json::from_value(body).map_err(|e| e.to_string())
+        serde_json::from_value(body).map_err(|e| (None, e.to_string()))
     }
 
     pub async fn start_receive(
@@ -422,12 +465,18 @@ impl ShareService {
         let mut files = session.files.clone();
         if ticket.is_none() {
             for _ in 0..60 {
-                if let Ok(polled) = self.resolve_by_id(auth, &session.share_id).await {
-                    if polled.ticket.is_some() {
-                        ticket = polled.ticket;
-                        files = polled.files;
-                        break;
+                match self.resolve_by_id_status(auth, &session.share_id).await {
+                    Ok(polled) => {
+                        if polled.ticket.is_some() {
+                            ticket = polled.ticket;
+                            files = polled.files;
+                            break;
+                        }
                     }
+                    Err((Some(401 | 403 | 404 | 410), msg)) => {
+                        return Err(msg);
+                    }
+                    Err(_) => {}
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -490,20 +539,32 @@ impl ShareService {
             s.remove(id);
         }
         if let Some(sid) = share_id {
-            let headers = auth.auth_headers();
-            if !headers.is_empty() {
-                let encoded = percent_encoding::utf8_percent_encode(
-                    sid.trim(),
-                    percent_encoding::NON_ALPHANUMERIC,
-                );
-                let mut req = self
-                    .http
-                    .delete(format!("{}/share/{encoded}", auth.server_url()));
-                for (k, v) in headers {
-                    req = req.header(k, v);
-                }
-                let _ = req.send().await;
+            self.delete_remote_share(auth, &sid).await;
+        }
+    }
+
+    async fn delete_remote_share(&self, auth: &CloudAuthClient, sid: &str) {
+        let headers = auth.auth_headers();
+        if !headers.is_empty() {
+            let encoded = percent_encoding::utf8_percent_encode(
+                sid.trim(),
+                percent_encoding::NON_ALPHANUMERIC,
+            );
+            let mut req = self
+                .http
+                .delete(format!("{}/share/{encoded}", auth.server_url()));
+            for (k, v) in headers {
+                req = req.header(k, v);
             }
+            let _ = req.send().await;
+        }
+    }
+
+    fn is_cancelled_or_missing(&self, id: &str) -> bool {
+        let transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
+        match transfers.iter().find(|t| t.id == id) {
+            Some(t) => t.status == ShareStatus::Cancelled,
+            None => true,
         }
     }
 
@@ -530,8 +591,10 @@ impl ShareService {
     fn mark_error(&self, id: &str, msg: String) {
         if let Ok(mut transfers) = self.transfers.lock() {
             if let Some(t) = transfers.iter_mut().find(|t| t.id == id) {
-                t.status = ShareStatus::Error;
-                t.error = Some(msg);
+                if t.status != ShareStatus::Cancelled {
+                    t.status = ShareStatus::Error;
+                    t.error = Some(msg);
+                }
             }
         }
     }
@@ -541,6 +604,25 @@ impl ShareService {
 mod tests {
     use super::*;
 
+    fn test_transfer(id: &str, status: ShareStatus) -> ShareTransfer {
+        ShareTransfer {
+            id: id.into(),
+            direction: ShareDirection::Send,
+            status,
+            files: Vec::new(),
+            device_code: None,
+            url: None,
+            share_id: None,
+            path: "unknown".into(),
+            transferred: 0,
+            total: 10_000,
+            speed_bps: 0.0,
+            error: None,
+            dest_dir: None,
+            created_at: 0,
+        }
+    }
+
     #[test]
     fn parses_share_codes_and_generates_qr() {
         assert_eq!(parse_share_input("risuko://share/ab12cd"), "AB12CD");
@@ -549,5 +631,127 @@ mod tests {
         let qr = generate_qr_matrix("https://risuko.app/share/AB12CD").unwrap();
         assert!(qr.width >= 21);
         assert_eq!(qr.modules.len(), qr.width * qr.width);
+    }
+
+    #[test]
+    fn computes_speed_over_100ms_progress_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rx) = ShareService::new(dir.path().to_path_buf(), || {});
+        svc.transfers
+            .lock()
+            .unwrap()
+            .push(test_transfer("t1", ShareStatus::Connecting));
+
+        for (i, ts) in [1_000u64, 1_100, 1_200, 1_300].into_iter().enumerate() {
+            svc.apply_event_at(
+                ShareEnvelope {
+                    id: "t1".into(),
+                    event: ShareEvent::Progress {
+                        transferred: ((i + 1) * 1_000) as u64,
+                        total: 10_000,
+                    },
+                },
+                ts,
+            );
+        }
+        let t = svc.list_transfers().into_iter().next().unwrap();
+        assert!(
+            (t.speed_bps - 10_000.0).abs() < 1e-3,
+            "speed={}",
+            t.speed_bps
+        );
+
+        svc.apply_event_at(
+            ShareEnvelope {
+                id: "t1".into(),
+                event: ShareEvent::Progress {
+                    transferred: 5_000,
+                    total: 10_000,
+                },
+            },
+            1_400,
+        );
+        let t2 = svc.list_transfers().into_iter().next().unwrap();
+        assert!((t2.speed_bps - 10_000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn cancelled_transfer_ignores_subsequent_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rx) = ShareService::new(dir.path().to_path_buf(), || {});
+        svc.transfers
+            .lock()
+            .unwrap()
+            .push(test_transfer("c1", ShareStatus::Cancelled));
+
+        for event in [
+            ShareEvent::Connected,
+            ShareEvent::Path {
+                path: PathKind::Direct,
+            },
+            ShareEvent::Progress {
+                transferred: 5_000,
+                total: 10_000,
+            },
+            ShareEvent::Completed,
+            ShareEvent::Terminated,
+            ShareEvent::Error {
+                message: "boom".into(),
+            },
+        ] {
+            svc.apply_event_at(
+                ShareEnvelope {
+                    id: "c1".into(),
+                    event,
+                },
+                2_000,
+            );
+        }
+        let t = svc.list_transfers().into_iter().next().unwrap();
+        assert_eq!(t.status, ShareStatus::Cancelled);
+        assert_eq!(t.path, "unknown");
+        assert_eq!(t.transferred, 0);
+        assert_eq!(t.error, None);
+    }
+
+    #[tokio::test]
+    async fn start_receive_aborts_immediately_on_terminal_4xx() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let body = r#"{"error":"Share expired"}"#;
+            let resp = format!(
+                "HTTP/1.1 410 Gone\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.shutdown().await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rx) = ShareService::new(dir.path().to_path_buf(), || {});
+        let auth = CloudAuthClient::new(format!("http://{addr}"), Some("tok".into()));
+        let session = ResolvedShareSession {
+            share_id: "sid1".into(),
+            device_code: "ABC123".into(),
+            ticket: None,
+            files: Vec::new(),
+            expires_at: 0,
+        };
+        let err = svc
+            .start_receive(&auth, session, dir.path().to_path_buf())
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert_eq!(err, "Share expired");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
