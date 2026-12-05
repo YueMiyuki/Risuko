@@ -451,7 +451,8 @@ mod tests {
     fn approval_store_persists_pairs() {
         let dir = tempfile::tempdir().unwrap();
         let store = ApprovalStore::open_in(dir.path());
-        let pair = ScriptPair::new("/bin/echo", "{path}");
+        let exe = std::env::current_exe().unwrap();
+        let pair = ScriptPair::new(&exe.to_string_lossy(), "{path}");
         assert!(!store.is_approved(&pair));
         store.approve(&pair).unwrap();
         assert!(store.is_approved(&pair));
