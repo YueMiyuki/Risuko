@@ -88,7 +88,7 @@
 		"parse-curl-ok": "已解析 cURL 命令",
 		"hide-advanced": "隐藏高级选项",
 		"advanced-hint": "文件名、分片数、请求头与批量重命名",
-		"rename-pattern": "批量重命名规则（如 ep_(01,+1).mp4）",
+		"rename-pattern": "批量重命名规则（如 ep_(01+1).mp4）",
 		"delay-start-minutes": "延迟开始（分钟）",
 		"speed-history-60s": "60 秒速度记录",
 		"piece-grid": "分片进度",

@@ -133,7 +133,7 @@ pnpm run build
 
 ### Android
 
-需要 Android SDK 36、build-tools 35.0.0、NDK 27.2.12479018，以及 Rust 的 Android 目标
+需要 Android SDK 36、build-tools 35.0.0、NDK 27.2.12479018、JDK 17+，以及 Rust 的 Android 目标
 
 ```bash
 # Debug 包，单 ABI（快一些）

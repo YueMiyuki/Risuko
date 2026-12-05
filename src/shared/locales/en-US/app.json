@@ -88,7 +88,7 @@
 		"parse-curl-ok": "Parsed cURL command",
 		"hide-advanced": "Hide advanced options",
 		"advanced-hint": "File name, splits, headers & batch rename",
-		"rename-pattern": "Batch rename pattern (e.g. ep_(01,+1).mp4)",
+		"rename-pattern": "Batch rename pattern (e.g. ep_(01+1).mp4)",
 		"delay-start-minutes": "Delay start (minutes)",
 		"speed-history-60s": "60s speed history",
 		"piece-grid": "Pieces",
