@@ -48,6 +48,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
+import app.risuko.mobile.bridge.optCleanString
+import kotlinx.coroutines.delay
 import org.json.JSONArray
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -65,6 +67,9 @@ fun HealthScreen(
 
     LaunchedEffect(section, selectedLogFile, logLevel, logSearch) {
         if (section == 1) {
+            if (logSearch.isNotBlank()) {
+                delay(200)
+            }
             viewModel.loadLogs(selectedLogFile, logLevel, logSearch.takeIf { it.isNotBlank() })
         }
     }
@@ -305,9 +310,9 @@ fun HealthScreen(
                         }
                     }
                     items(state.logEntries) { entry ->
-                        val lvl = entry.optString("level", "info")
-                        val ts = entry.optString("timestamp", "")
-                        val msg = entry.optString("message", "")
+                        val lvl = entry.optCleanString("level", "info")
+                        val ts = entry.optCleanString("timestamp", "")
+                        val msg = entry.optCleanString("message", "")
                         Text(
                             text = "${if (ts.isNotBlank()) "$ts " else ""}[${lvl.uppercase()}] $msg",
                             style = MaterialTheme.typography.bodySmall,

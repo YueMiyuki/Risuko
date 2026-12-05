@@ -94,6 +94,7 @@ fun ShareScreen(
     onConsumeCode: () -> Unit,
     onPickFiles: ((List<String>) -> Unit) -> Unit,
     onPickDirectory: ((String?) -> Unit) -> Unit,
+    onRequestStorageAccess: () -> Boolean,
     onOpenQrScanner: () -> Unit,
     onOpenLogin: () -> Unit,
 ) {
@@ -125,8 +126,8 @@ fun ShareScreen(
         }
     }
 
-    LaunchedEffect(initialCode) {
-        if (!initialCode.isNullOrBlank()) {
+    LaunchedEffect(initialCode, state.isLoggedIn) {
+        if (state.isLoggedIn && !initialCode.isNullOrBlank()) {
             mode = 1
             receiveCode = initialCode
             onConsumeCode()
@@ -303,8 +304,20 @@ fun ShareScreen(
                                     FilledTonalButton(
                                         enabled = !sendBusy,
                                         onClick = {
+                                            if (!onRequestStorageAccess()) {
+                                                viewModel.showToast(
+                                                    state.t("app.mobile.storage-access-required", "Please grant storage access to share a folder"),
+                                                )
+                                                return@FilledTonalButton
+                                            }
                                             onPickDirectory { dir ->
                                                 if (!dir.isNullOrBlank()) {
+                                                    if (dir.startsWith("content://")) {
+                                                        viewModel.showToast(
+                                                            state.t("app.mobile.folder-unmapped", "Selected folder cannot be mapped to a local storage path"),
+                                                        )
+                                                        return@onPickDirectory
+                                                    }
                                                     sendBusy = true
                                                     scope.launch {
                                                         val res = RisukoBridge.call(
@@ -434,13 +447,37 @@ fun ShareScreen(
                                                 singleLine = true,
                                                 label = { Text(state.t("task.task-dir", "Save to")) },
                                                 trailingIcon = {
-                                                    IconButton(onClick = { onPickDirectory { d -> if (!d.isNullOrBlank()) receiveDir = d } }) {
+                                                    IconButton(onClick = {
+                                                        onPickDirectory { d ->
+                                                            if (!d.isNullOrBlank()) {
+                                                                if (d.startsWith("content://")) {
+                                                                    viewModel.showToast(
+                                                                        state.t("app.mobile.folder-unmapped", "Selected folder cannot be mapped to a local storage path"),
+                                                                    )
+                                                                } else {
+                                                                    receiveDir = d
+                                                                }
+                                                            }
+                                                        }
+                                                    }) {
                                                         Icon(RisukoIcons.FolderOpen, contentDescription = state.t("app.browse", "Browse"))
                                                     }
                                                 },
                                             )
                                             Button(
                                                 onClick = {
+                                                    if (!onRequestStorageAccess()) {
+                                                        viewModel.showToast(
+                                                            state.t("app.mobile.storage-access-required", "Please grant storage access to save received files"),
+                                                        )
+                                                        return@Button
+                                                    }
+                                                    if (receiveDir.startsWith("content://")) {
+                                                        viewModel.showToast(
+                                                            state.t("app.mobile.folder-unmapped", "Selected folder cannot be mapped to a local storage path"),
+                                                        )
+                                                        return@Button
+                                                    }
                                                     receiveBusy = true
                                                     scope.launch {
                                                         val res = RisukoBridge.call(

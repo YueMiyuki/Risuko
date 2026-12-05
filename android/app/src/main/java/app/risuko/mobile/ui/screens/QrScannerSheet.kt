@@ -8,6 +8,7 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCase
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +49,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -128,6 +130,9 @@ private fun CameraQrPreview(
     val context = LocalContext.current
     val executor = remember { Executors.newSingleThreadExecutor() }
     val delivered = remember { AtomicBoolean(false) }
+    val disposed = remember { AtomicBoolean(false) }
+    val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+    val boundUseCasesRef = remember { AtomicReference<List<UseCase>>(emptyList()) }
     val reader = remember {
         MultiFormatReader().apply {
             setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
@@ -136,6 +141,15 @@ private fun CameraQrPreview(
 
     DisposableEffect(Unit) {
         onDispose {
+            disposed.set(true)
+            val provider = cameraProviderRef.getAndSet(null)
+            val useCases = boundUseCasesRef.getAndSet(emptyList())
+            if (provider != null && useCases.isNotEmpty()) {
+                try {
+                    provider.unbind(*useCases.toTypedArray())
+                } catch (_: Exception) {
+                }
+            }
             executor.shutdown()
         }
     }
@@ -148,7 +162,13 @@ private fun CameraQrPreview(
                 val providerFuture = ProcessCameraProvider.getInstance(ctx)
                 providerFuture.addListener(
                     {
-                        val provider = providerFuture.get()
+                        if (disposed.get()) return@addListener
+                        val provider = try {
+                            providerFuture.get()
+                        } catch (_: Exception) {
+                            return@addListener
+                        }
+                        if (disposed.get()) return@addListener
                         val preview = Preview.Builder().build().also {
                             it.surfaceProvider = previewView.surfaceProvider
                         }
@@ -156,12 +176,17 @@ private fun CameraQrPreview(
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .build()
                         analysis.setAnalyzer(executor) { image ->
-                            decodeQrFrame(image, reader)?.let { code ->
-                                if (delivered.compareAndSet(false, true)) {
-                                    previewView.post { onCodeDetected(code) }
+                            try {
+                                if (!disposed.get()) {
+                                    decodeQrFrame(image, reader)?.let { code ->
+                                        if (delivered.compareAndSet(false, true)) {
+                                            previewView.post { onCodeDetected(code) }
+                                        }
+                                    }
                                 }
+                            } finally {
+                                image.close()
                             }
-                            image.close()
                         }
                         try {
                             provider.unbindAll()
@@ -171,6 +196,13 @@ private fun CameraQrPreview(
                                 preview,
                                 analysis,
                             )
+                            cameraProviderRef.set(provider)
+                            boundUseCasesRef.set(listOf(preview, analysis))
+                            if (disposed.get()) {
+                                provider.unbind(preview, analysis)
+                                cameraProviderRef.set(null)
+                                boundUseCasesRef.set(emptyList())
+                            }
                         } catch (_: Exception) {
                         }
                     },

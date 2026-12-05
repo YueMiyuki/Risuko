@@ -37,7 +37,9 @@ import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoBridge
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
+import app.risuko.mobile.bridge.optCleanString
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
@@ -58,10 +60,17 @@ fun TaskDetailSheet(
     var ulLimit by remember { mutableStateOf("") }
     var split by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf<String?>(null) }
+    var noticeIsError by remember { mutableStateOf(false) }
 
     fun load() {
         scope.launch {
-            val res = RisukoBridge.call("task_detail", JSONObject().put("gid", gid)).getOrNull() as? JSONObject
+            val callRes = RisukoBridge.call("task_detail", JSONObject().put("gid", gid))
+            if (callRes.isFailure) {
+                notice = callRes.exceptionOrNull()?.message ?: "Failed to load task details"
+                noticeIsError = true
+                return@launch
+            }
+            val res = callRes.getOrNull() as? JSONObject
             if (res != null) {
                 detail = res
                 val files = res.optJSONObject("task")?.optJSONArray("files")
@@ -69,15 +78,15 @@ fun TaskDetailSheet(
                     val sel = mutableSetOf<Int>()
                     for (i in 0 until files.length()) {
                         val f = files.optJSONObject(i) ?: continue
-                        if (f.optString("selected", "true") == "true") sel.add(i + 1)
+                        if (f.optCleanString("selected", "true") == "true") sel.add(i + 1)
                     }
                     selectedFiles = sel
                 }
                 val opts = res.optJSONObject("options")
-                if (opts != null && dlLimit.isEmpty() && split.isEmpty()) {
-                    dlLimit = opts.optString("max-download-limit")
-                    ulLimit = opts.optString("max-upload-limit")
-                    split = opts.optString("split")
+                if (opts != null && dlLimit.isEmpty() && ulLimit.isEmpty() && split.isEmpty()) {
+                    dlLimit = opts.optCleanString("max-download-limit")
+                    ulLimit = opts.optCleanString("max-upload-limit")
+                    split = opts.optCleanString("split")
                 }
             }
         }
@@ -113,7 +122,11 @@ fun TaskDetailSheet(
 
             val snap = detail
             if (snap == null) {
-                Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(16.dp))
+                if (notice != null && noticeIsError) {
+                    Text(notice!!, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
+                } else {
+                    Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(16.dp))
+                }
             } else {
                 val task = snap.optJSONObject("task") ?: JSONObject()
                 Column(
@@ -161,8 +174,10 @@ fun TaskDetailSheet(
                                 }
                             }
 
+                            val numPieces = task.optCleanString("numPieces", "0").toIntOrNull()
+                                ?: task.optInt("numPieces", 0)
                             val grid = snap.optJSONArray("pieceGrid")
-                            if (grid != null && grid.length() > 0) {
+                            if (numPieces > 0 && grid != null && grid.length() > 0) {
                                 val heatColors = listOf(
                                     Color(0xFF2B292F),
                                     Color(0xFF3E3B8A),
@@ -219,12 +234,18 @@ fun TaskDetailSheet(
                                 if (selectedFiles.isNotEmpty()) {
                                     scope.launch {
                                         val spec = selectedFiles.sorted().joinToString(",")
-                                        RisukoBridge.call(
+                                        val res = RisukoBridge.call(
                                             "change_task_option",
                                             JSONObject().put("gid", gid).put("options", JSONObject().put("select-file", spec)),
                                         )
-                                        notice = state.t("task.edit-success", "Task updated")
-                                        onChanged()
+                                        if (res.isFailure) {
+                                            notice = res.exceptionOrNull()?.message ?: "Failed to update selection"
+                                            noticeIsError = true
+                                        } else {
+                                            notice = state.t("task.edit-success", "Task updated")
+                                            noticeIsError = false
+                                            onChanged()
+                                        }
                                     }
                                 }
                             }) { Text(state.t("app.save", "Save")) }
@@ -262,13 +283,22 @@ fun TaskDetailSheet(
                                     val u = trackerInput.trim()
                                     if (u.isNotEmpty()) {
                                         scope.launch {
-                                            RisukoBridge.call(
-                                                "change_task_option",
-                                                JSONObject().put("gid", gid).put("options", JSONObject().put("bt-tracker", u)),
+                                            val res = RisukoBridge.call(
+                                                "update_task",
+                                                JSONObject()
+                                                    .put("gid", gid)
+                                                    .put("patch", JSONObject().put("trackers", JSONArray(listOf(u)))),
                                             )
-                                            trackerInput = ""
-                                            notice = state.t("task.edit-success", "Task updated")
-                                            load()
+                                            if (res.isFailure) {
+                                                notice = res.exceptionOrNull()?.message ?: "Failed to add tracker"
+                                                noticeIsError = true
+                                            } else {
+                                                trackerInput = ""
+                                                notice = state.t("task.edit-success", "Task updated")
+                                                noticeIsError = false
+                                                load()
+                                                onChanged()
+                                            }
                                         }
                                     }
                                 }) { Text(state.t("task.edit-mirror-add", "Add")) }
@@ -311,14 +341,29 @@ fun TaskDetailSheet(
                                     if (dlLimit.isNotBlank()) opts.put("max-download-limit", dlLimit.trim())
                                     if (ulLimit.isNotBlank()) opts.put("max-upload-limit", ulLimit.trim())
                                     if (split.isNotBlank()) opts.put("split", split.trim())
-                                    RisukoBridge.call("change_task_option", JSONObject().put("gid", gid).put("options", opts))
-                                    notice = state.t("task.edit-success", "Task updated")
-                                    onChanged()
+                                    val res = RisukoBridge.call(
+                                        "change_task_option",
+                                        JSONObject().put("gid", gid).put("options", opts),
+                                    )
+                                    if (res.isFailure) {
+                                        notice = res.exceptionOrNull()?.message ?: "Failed to update options"
+                                        noticeIsError = true
+                                    } else {
+                                        notice = state.t("task.edit-success", "Task updated")
+                                        noticeIsError = false
+                                        onChanged()
+                                    }
                                 }
                             }) { Text(state.t("app.save", "Save")) }
                         }
                     }
-                    notice?.let { Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium) }
+                    notice?.let {
+                        Text(
+                            it,
+                            color = if (noticeIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
                 }
             }
         }

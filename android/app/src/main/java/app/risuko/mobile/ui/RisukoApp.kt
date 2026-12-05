@@ -31,6 +31,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import app.risuko.mobile.bridge.RisukoViewModel
@@ -61,7 +62,8 @@ fun RisukoApp(
     onFinishApp: () -> Unit,
 ) {
     val state by viewModel.state.collectAsState()
-    var currentTab by remember { mutableStateOf(MobileTab.Tasks) }
+    var currentTab by rememberSaveable { mutableStateOf(MobileTab.Tasks) }
+    var storagePrompted by rememberSaveable { mutableStateOf(false) }
     var showAddSheet by remember { mutableStateOf(false) }
     var detailGid by remember { mutableStateOf<String?>(null) }
     var editTask by remember { mutableStateOf<TaskItemModel?>(null) }
@@ -154,7 +156,10 @@ fun RisukoApp(
             if (!showHealth && currentTab == MobileTab.Tasks && state.selectedGids.isEmpty()) {
                 ExtendedFloatingActionButton(
                     onClick = {
-                        onRequestStorageAccess()
+                        if (!storagePrompted) {
+                            storagePrompted = true
+                            onRequestStorageAccess()
+                        }
                         showAddSheet = true
                     },
                     icon = { Icon(Icons.Default.Add, contentDescription = null) },
@@ -194,6 +199,7 @@ fun RisukoApp(
                             onConsumeCode = { scannedShareCode = null },
                             onPickFiles = { cb -> onPickFiles(listOf("*/*"), cb) },
                             onPickDirectory = onPickDirectory,
+                            onRequestStorageAccess = onRequestStorageAccess,
                             onOpenQrScanner = { showQrScanner = true },
                             onOpenLogin = { showLogin = true },
                         )
@@ -299,7 +305,7 @@ fun RisukoApp(
             state = state,
             onOpenExternalUrl = onOpenExternalUrl,
             onAccept = { viewModel.acceptLegal() },
-            onDecline = onFinishApp,
+            onDecline = { viewModel.stopEngine { onFinishApp() } },
         )
     }
 }

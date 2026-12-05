@@ -1,5 +1,6 @@
 package app.risuko.mobile.ui.screens
 
+import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -24,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import app.risuko.mobile.ui.RisukoIcons
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -43,6 +45,7 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -92,30 +95,66 @@ fun SettingsScreen(
     var searchHits by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var localeMenuExpanded by remember { mutableStateOf(false) }
 
+    val httpProxy = cfg.optJSONObject("proxy")?.optJSONObject("http")
+    val archiveLimitsObj = cfg.optJSONObject("usenet-archive-limits")
     var downloadDir by remember(cfg) { mutableStateOf(cfg.optCleanString("dir", "")) }
     var maxConcurrent by remember(cfg) { mutableStateOf(cfg.optCleanString("max-concurrent-downloads", "5")) }
     var split by remember(cfg) { mutableStateOf(cfg.optCleanString("split", "16")) }
     var dlLimit by remember(cfg) { mutableStateOf(cfg.optCleanString("max-overall-download-limit", "0")) }
     var ulLimit by remember(cfg) { mutableStateOf(cfg.optCleanString("max-overall-upload-limit", "0")) }
-    var proxyServer by remember(cfg) { mutableStateOf(cfg.optJSONObject("proxy")?.optCleanString("server", "") ?: "") }
-    var proxyBypass by remember(cfg) { mutableStateOf(cfg.optJSONObject("proxy")?.optCleanString("bypass", "") ?: "") }
+    var proxyServer by remember(cfg) { mutableStateOf(httpProxy?.optCleanString("server", "") ?: "") }
+    var proxyBypass by remember(cfg) { mutableStateOf(httpProxy?.optCleanString("bypass", "") ?: "") }
     var btTracker by remember(cfg) { mutableStateOf(cfg.optCleanString("bt-tracker", "")) }
     var listenPort by remember(cfg) { mutableStateOf(cfg.optCleanString("listen-port", "21301")) }
     var rpcPort by remember(cfg) { mutableStateOf(cfg.optCleanString("rpc-listen-port", "16800")) }
     var rpcSecret by remember(cfg) { mutableStateOf(cfg.optCleanString("rpc-secret", "")) }
     var userAgent by remember(cfg) { mutableStateOf(cfg.optCleanString("user-agent", "")) }
     var logLevel by remember(cfg) { mutableStateOf(cfg.optCleanString("log-level", "warn")) }
-    var archiveMaxFiles by remember(cfg) {
+    var archiveMaxEntries by remember(cfg) {
         mutableStateOf(
-            cfg.optJSONObject("usenet-archive-limits")?.optCleanString("maxEntries", "100000")
+            archiveLimitsObj?.optCleanString("maxEntries", "100000")?.ifBlank { "100000" }
                 ?: "100000",
         )
     }
-    var archiveMaxBytes by remember(cfg) {
+    var archiveMaxExpandedBytes by remember(cfg) {
+        val defaultVal = (256L * 1024L * 1024L * 1024L).toString()
         mutableStateOf(
-            cfg.optJSONObject("usenet-archive-limits")
-                ?.optCleanString("maxTotalBytes", (256L * 1024L * 1024L * 1024L).toString())
-                ?: (256L * 1024L * 1024L * 1024L).toString(),
+            archiveLimitsObj?.optCleanString("maxExpandedBytes")
+                ?.ifBlank { archiveLimitsObj.optCleanString("maxTotalBytes", defaultVal) }
+                ?.ifBlank { defaultVal }
+                ?: defaultVal,
+        )
+    }
+    var archiveMaxEntryBytes by remember(cfg) {
+        val defaultVal = (64L * 1024L * 1024L * 1024L).toString()
+        mutableStateOf(
+            archiveLimitsObj?.optCleanString("maxEntryBytes", defaultVal)?.ifBlank { defaultVal }
+                ?: defaultVal,
+        )
+    }
+    var archiveMaxCompressionRatio by remember(cfg) {
+        mutableStateOf(
+            archiveLimitsObj?.optCleanString("maxCompressionRatio")
+                ?.ifBlank { archiveLimitsObj.optCleanString("maxRatio", "1000") }
+                ?.ifBlank { "1000" }
+                ?: "1000",
+        )
+    }
+    var archiveFreeSpaceReserveBytes by remember(cfg) {
+        val defaultVal = (2L * 1024L * 1024L * 1024L).toString()
+        mutableStateOf(
+            archiveLimitsObj?.optCleanString("freeSpaceReserveBytes")
+                ?.ifBlank { archiveLimitsObj.optCleanString("minFreeBytes", defaultVal) }
+                ?.ifBlank { defaultVal }
+                ?: defaultVal,
+        )
+    }
+    var archiveMaxActiveSeconds by remember(cfg) {
+        mutableStateOf(
+            archiveLimitsObj?.optCleanString("maxActiveSeconds")
+                ?.ifBlank { archiveLimitsObj.optCleanString("maxActiveSecs", "7200") }
+                ?.ifBlank { "7200" }
+                ?: "7200",
         )
     }
 
@@ -129,6 +168,20 @@ fun SettingsScreen(
     var usenetTestBusy by remember { mutableStateOf(false) }
     var cloudSyncBusy by remember { mutableStateOf(false) }
     var engineRestartBusy by remember { mutableStateOf(false) }
+    var resetSessionBusy by remember { mutableStateOf(false) }
+    var confirmResetSession by remember { mutableStateOf(false) }
+
+    fun buildProxyPatch(enable: Boolean, server: String, bypass: String): JSONObject {
+        val existingProxy = cfg.optJSONObject("proxy")
+        val proxy = if (existingProxy != null) JSONObject(existingProxy.toString()) else JSONObject()
+        val existingHttp = proxy.optJSONObject("http")
+        val http = if (existingHttp != null) JSONObject(existingHttp.toString()) else JSONObject()
+        http.put("enable", enable)
+        http.put("server", server)
+        http.put("bypass", bypass)
+        proxy.put("http", http)
+        return proxy
+    }
 
     LaunchedEffect(searchQuery) {
         if (searchQuery.isBlank()) {
@@ -185,17 +238,26 @@ fun SettingsScreen(
                 }
                 items(searchHits.size) { idx ->
                     val hit = searchHits[idx]
-                    val targetTab = when (hit.optString("tab")) {
-                        "usenet" -> SettingsTab.Usenet
-                        "sync", "cloud-sinks" -> SettingsTab.Sync
-                        "advanced" -> {
-                            if (hit.optString("id").contains("bt") || hit.optString("id").contains("port")) {
-                                SettingsTab.BitTorrent
-                            } else {
-                                SettingsTab.Network
-                            }
+                    val hitId = hit.optString("id")
+                    val targetTab = when (hitId) {
+                        "keep-seeding", "bt-tracker", "listen-port" -> SettingsTab.BitTorrent
+                        "app-log-path" -> SettingsTab.Maintenance
+                        "rpc-listen-port",
+                        "rpc-allow-any-dir",
+                        "proxy",
+                        "doh-enable",
+                        "user-agent",
+                        "max-concurrent-downloads",
+                        "split",
+                        "max-overall-download-limit",
+                        "max-overall-upload-limit",
+                        -> SettingsTab.Network
+                        else -> when (hit.optString("tab")) {
+                            "usenet" -> SettingsTab.Usenet
+                            "sync", "cloud-sinks" -> SettingsTab.Sync
+                            "advanced" -> SettingsTab.Network
+                            else -> SettingsTab.Basic
                         }
-                        else -> SettingsTab.Basic
                     }
                     ElevatedCard(
                         modifier = Modifier
@@ -264,11 +326,13 @@ fun SettingsScreen(
                                     )
                                 }
                             }
-                            ToggleRow(
-                                label = state.t("app.mobile.dynamic-color", "Material You dynamic color"),
-                                checked = state.dynamicColor,
-                                onCheckedChange = { viewModel.setDynamicColor(it) },
-                            )
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                ToggleRow(
+                                    label = state.t("app.mobile.dynamic-color", "Material You dynamic color"),
+                                    checked = state.dynamicColor,
+                                    onCheckedChange = { viewModel.setDynamicColor(it) },
+                                )
+                            }
                             val autoLabel = state.t("preferences.theme-auto", "Auto")
                             val currentLocaleLabel = state.availableLocales.find { it.tag == state.locale }?.label ?: state.locale
                             val currentLabel = if (state.localePref.equals("auto", ignoreCase = true)) {
@@ -341,8 +405,9 @@ fun SettingsScreen(
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = {
-                                    viewModel.savePreference(JSONObject().put("dir", downloadDir))
-                                    viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    viewModel.savePreference(JSONObject().put("dir", downloadDir)) {
+                                        viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    }
                                 }) {
                                     Text(state.t("app.save", "Save"))
                                 }
@@ -422,8 +487,9 @@ fun SettingsScreen(
                                         .put("max-overall-download-limit", dlLimit)
                                         .put("max-overall-upload-limit", ulLimit)
                                         .put("user-agent", userAgent),
-                                )
-                                viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                ) {
+                                    viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                }
                             }) {
                                 Text(state.t("preferences.save", "Save & Apply"))
                             }
@@ -434,12 +500,9 @@ fun SettingsScreen(
                         SectionCard(state.t("preferences.proxy", "Proxy")) {
                             ToggleRow(
                                 label = state.t("preferences.enable-proxy", "Enable Proxy"),
-                                checked = cfg.optJSONObject("proxy")?.optBoolean("enable", false) ?: false,
+                                checked = httpProxy?.optBoolean("enable", false) ?: false,
                                 onCheckedChange = { enabled ->
-                                    val p = JSONObject()
-                                        .put("enable", enabled)
-                                        .put("server", proxyServer)
-                                        .put("bypass", proxyBypass)
+                                    val p = buildProxyPatch(enabled, proxyServer, proxyBypass)
                                     viewModel.savePreference(JSONObject().put("proxy", p))
                                 },
                             )
@@ -478,17 +541,19 @@ fun SettingsScreen(
                                 label = { Text(state.t("preferences.rpc-secret", "RPC Secret")) },
                             )
                             Button(onClick = {
-                                val p = JSONObject()
-                                    .put("enable", cfg.optJSONObject("proxy")?.optBoolean("enable", false) ?: false)
-                                    .put("server", proxyServer)
-                                    .put("bypass", proxyBypass)
+                                val p = buildProxyPatch(
+                                    httpProxy?.optBoolean("enable", false) ?: false,
+                                    proxyServer,
+                                    proxyBypass,
+                                )
                                 viewModel.savePreference(
                                     JSONObject()
                                         .put("proxy", p)
                                         .put("rpc-listen-port", rpcPort.toIntOrNull() ?: 16800)
                                         .put("rpc-secret", rpcSecret),
-                                )
-                                viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                ) {
+                                    viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                }
                             }) {
                                 Text(state.t("preferences.save", "Save & Apply"))
                             }
@@ -530,8 +595,9 @@ fun SettingsScreen(
                                         JSONObject()
                                             .put("listen-port", listenPort.toIntOrNull() ?: 21301)
                                             .put("bt-tracker", btTracker),
-                                    )
-                                    viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    ) {
+                                        viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    }
                                 }) {
                                     Text(state.t("app.save", "Save"))
                                 }
@@ -570,18 +636,46 @@ fun SettingsScreen(
                     item {
                         SectionCard(state.t("preferences.usenet-archive-safety", "Archive safety")) {
                             OutlinedTextField(
-                                value = archiveMaxFiles,
-                                onValueChange = { archiveMaxFiles = it },
+                                value = archiveMaxEntries,
+                                onValueChange = { archiveMaxEntries = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
                                 label = { Text(state.t("preferences.usenet-max-entries", "Maximum entries")) },
                             )
                             OutlinedTextField(
-                                value = archiveMaxBytes,
-                                onValueChange = { archiveMaxBytes = it },
+                                value = archiveMaxExpandedBytes,
+                                onValueChange = { archiveMaxExpandedBytes = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
                                 label = { Text(state.t("preferences.usenet-max-expanded", "Total expanded size")) },
+                            )
+                            OutlinedTextField(
+                                value = archiveMaxEntryBytes,
+                                onValueChange = { archiveMaxEntryBytes = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text(state.t("preferences.usenet-max-entry", "Single-entry size")) },
+                            )
+                            OutlinedTextField(
+                                value = archiveMaxCompressionRatio,
+                                onValueChange = { archiveMaxCompressionRatio = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text(state.t("preferences.usenet-max-ratio", "Compression ratio")) },
+                            )
+                            OutlinedTextField(
+                                value = archiveFreeSpaceReserveBytes,
+                                onValueChange = { archiveFreeSpaceReserveBytes = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text(state.t("preferences.usenet-free-space-reserve", "Free-space reserve")) },
+                            )
+                            OutlinedTextField(
+                                value = archiveMaxActiveSeconds,
+                                onValueChange = { archiveMaxActiveSeconds = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text(state.t("preferences.usenet-max-active-time", "Active processing time")) },
                             )
                             Button(onClick = {
                                 val existingLimits = cfg.optJSONObject("usenet-archive-limits")
@@ -590,13 +684,22 @@ fun SettingsScreen(
                                 } else {
                                     JSONObject()
                                 }
+                                limits.remove("maxTotalBytes")
+                                limits.remove("maxRatio")
+                                limits.remove("minFreeBytes")
+                                limits.remove("maxActiveSecs")
                                 limits
-                                    .put("maxEntries", archiveMaxFiles.toLongOrNull() ?: 100000L)
-                                    .put("maxTotalBytes", archiveMaxBytes.toLongOrNull() ?: (256L * 1024L * 1024L * 1024L))
+                                    .put("maxEntries", archiveMaxEntries.toLongOrNull() ?: 100000L)
+                                    .put("maxExpandedBytes", archiveMaxExpandedBytes.toLongOrNull() ?: (256L * 1024L * 1024L * 1024L))
+                                    .put("maxEntryBytes", archiveMaxEntryBytes.toLongOrNull() ?: (64L * 1024L * 1024L * 1024L))
+                                    .put("maxCompressionRatio", archiveMaxCompressionRatio.toLongOrNull() ?: 1000L)
+                                    .put("freeSpaceReserveBytes", archiveFreeSpaceReserveBytes.toLongOrNull() ?: (2L * 1024L * 1024L * 1024L))
+                                    .put("maxActiveSeconds", archiveMaxActiveSeconds.toLongOrNull() ?: 7200L)
                                 viewModel.savePreference(
                                     JSONObject().put("usenet-archive-limits", limits),
-                                )
-                                viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                ) {
+                                    viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                }
                             }) {
                                 Text(state.t("preferences.save", "Save & Apply"))
                             }
@@ -763,8 +866,9 @@ fun SettingsScreen(
                                     Text(state.t("health.title", "Health Checks"))
                                 }
                                 OutlinedButton(onClick = {
-                                    viewModel.savePreference(JSONObject().put("log-level", logLevel))
-                                    viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    viewModel.savePreference(JSONObject().put("log-level", logLevel)) {
+                                        viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                    }
                                 }) {
                                     Text(state.t("app.save", "Save"))
                                 }
@@ -780,9 +884,16 @@ fun SettingsScreen(
                                     onClick = {
                                         engineRestartBusy = true
                                         scope.launch {
-                                            RisukoBridge.call("restart_engine")
+                                            val res = RisukoBridge.call("restart_engine")
                                             engineRestartBusy = false
-                                            viewModel.showToast(state.t("app.mobile.engine-restarted", "Engine restarted"))
+                                            if (res.isFailure) {
+                                                viewModel.showToast(
+                                                    res.exceptionOrNull()?.message
+                                                        ?: state.t("preferences.save-fail-message", "Preferences failed to save"),
+                                                )
+                                            } else {
+                                                viewModel.showToast(state.t("app.mobile.engine-restarted", "Engine restarted"))
+                                            }
                                         }
                                     },
                                 ) {
@@ -792,13 +903,14 @@ fun SettingsScreen(
                                     }
                                     Text(state.t("health.fixes.restart-engine", "Restart engine"))
                                 }
-                                OutlinedButton(onClick = {
-                                    scope.launch {
-                                        RisukoBridge.call("reset_session")
-                                        viewModel.refreshTasks()
-                                        viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                                OutlinedButton(
+                                    enabled = !resetSessionBusy,
+                                    onClick = { confirmResetSession = true },
+                                ) {
+                                    if (resetSessionBusy) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(6.dp))
                                     }
-                                }) {
                                     Text(state.t("preferences.session-reset", "Reset download session"))
                                 }
                             }
@@ -812,6 +924,43 @@ fun SettingsScreen(
             }
         }
         }
+    }
+
+    if (confirmResetSession) {
+        AlertDialog(
+            onDismissRequest = { confirmResetSession = false },
+            title = { Text(state.t("preferences.session-reset", "Reset download session")) },
+            text = { Text(state.t("preferences.session-reset-confirm", "Are you sure you want to reset download session?")) },
+            confirmButton = {
+                TextButton(
+                    enabled = !resetSessionBusy,
+                    onClick = {
+                        confirmResetSession = false
+                        resetSessionBusy = true
+                        scope.launch {
+                            val res = RisukoBridge.call("reset_session")
+                            resetSessionBusy = false
+                            if (res.isFailure) {
+                                viewModel.showToast(
+                                    res.exceptionOrNull()?.message
+                                        ?: state.t("preferences.save-fail-message", "Preferences failed to save"),
+                                )
+                            } else {
+                                viewModel.refreshTasks()
+                                viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
+                            }
+                        }
+                    },
+                ) {
+                    Text(state.t("app.yes", "Yes"), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmResetSession = false }) {
+                    Text(state.t("app.cancel", "Cancel"))
+                }
+            },
+        )
     }
 }
 

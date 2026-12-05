@@ -133,21 +133,19 @@ fun StatsScreen(
         }
     }.distinct()
 
-    if (selectedProtocol !in protocols) {
-        selectedProtocol = "all"
-    }
+    val effectiveProtocol = if (selectedProtocol in protocols) selectedProtocol else "all"
 
     val volumeBuckets = buildList {
         for (i in 0 until bucketsArr.length()) {
             val b = bucketsArr.optJSONObject(i) ?: continue
             val label = b.optCleanString("label")
-            val bytes = if (selectedProtocol == "all") {
+            val bytes = if (effectiveProtocol == "all") {
                 b.optLong("total", 0L)
             } else {
                 val ps = b.optJSONArray("protocols") ?: JSONArray()
                 (0 until ps.length()).sumOf { idx ->
                     val p = ps.optJSONObject(idx)
-                    if (p?.optCleanString("protocol") == selectedProtocol) p.optLong("receivedBytes", 0L) else 0L
+                    if (p?.optCleanString("protocol") == effectiveProtocol) p.optLong("receivedBytes", 0L) else 0L
                 }
             }
             add(VolumeBucketPoint(label, bytes))
@@ -158,7 +156,7 @@ fun StatsScreen(
         for (i in 0 until speedArr.length()) {
             val pt = speedArr.optJSONObject(i) ?: continue
             val label = pt.optCleanString("label")
-            if (selectedProtocol == "all") {
+            if (effectiveProtocol == "all") {
                 add(SpeedSlotPoint(label, pt.optLong("downloadSpeed", 0L), pt.optLong("uploadSpeed", 0L)))
             } else {
                 val ps = pt.optJSONArray("protocols") ?: JSONArray()
@@ -166,7 +164,7 @@ fun StatsScreen(
                 var ul = 0L
                 for (j in 0 until ps.length()) {
                     val p = ps.optJSONObject(j) ?: continue
-                    if (p.optCleanString("protocol") == selectedProtocol) {
+                    if (p.optCleanString("protocol") == effectiveProtocol) {
                         dl += p.optLong("downloadSpeed", 0L)
                         ul += p.optLong("uploadSpeed", 0L)
                     }
@@ -178,12 +176,12 @@ fun StatsScreen(
 
     val totalDownloaded = volumeBuckets.sumOf { it.bytes }
     val maxBucketBytes = volumeBuckets.maxOfOrNull { it.bytes } ?: 0L
-    val peakDl = if (selectedProtocol == "all") {
+    val peakDl = if (effectiveProtocol == "all") {
         maxOf(stats?.optLong("peakDownloadSpeed", 0L) ?: 0L, speedSeries.maxOfOrNull { it.download } ?: 0L)
     } else {
         speedSeries.maxOfOrNull { it.download } ?: 0L
     }
-    val avgDl = if (selectedProtocol == "all") {
+    val avgDl = if (effectiveProtocol == "all") {
         stats?.optLong("avgDownloadSpeed", 0L) ?: 0L
     } else {
         val active = speedSeries.filter { it.download > 0L }
@@ -231,7 +229,7 @@ fun StatsScreen(
                     ) {
                         for (proto in protocols) {
                             FilterChip(
-                                selected = selectedProtocol == proto,
+                                selected = effectiveProtocol == proto,
                                 onClick = { selectedProtocol = proto },
                                 label = {
                                     Text(

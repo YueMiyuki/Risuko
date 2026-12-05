@@ -85,24 +85,39 @@ fun TasksScreen(
                 },
                 navigationIcon = {
                     IconButton(onClick = { viewModel.clearSelection() }) {
-                        Icon(Icons.Default.Close, contentDescription = null)
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = state.t("app.cancel", "Clear selection"),
+                        )
                     }
                 },
                 actions = {
                     IconButton(onClick = { viewModel.selectAllVisible() }) {
-                        Icon(RisukoIcons.SelectAll, contentDescription = null)
+                        Icon(
+                            RisukoIcons.SelectAll,
+                            contentDescription = state.t("task.select-all", "Select all"),
+                        )
                     }
                     IconButton(onClick = { viewModel.batchResumeSelected() }) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                        Icon(
+                            Icons.Default.PlayArrow,
+                            contentDescription = state.t("task.resume-selected", "Resume selected"),
+                        )
                     }
                     IconButton(onClick = { viewModel.batchPauseSelected() }) {
-                        Icon(RisukoIcons.Pause, contentDescription = null)
+                        Icon(
+                            RisukoIcons.Pause,
+                            contentDescription = state.t("task.pause-selected", "Pause selected"),
+                        )
                     }
                     IconButton(onClick = {
                         confirmDeleteGids = state.selectedGids.toList()
                         deleteFilesChecked = false
                     }) {
-                        Icon(Icons.Default.Delete, contentDescription = null)
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = state.t("task.delete-selected-tasks", "Delete selected tasks"),
+                        )
                     }
                 },
             )
@@ -125,13 +140,22 @@ fun TasksScreen(
                         leadingIcon = { Icon(RisukoIcons.Speed, contentDescription = null) },
                     )
                     IconButton(onClick = { showSearch = !showSearch }) {
-                        Icon(Icons.Default.Search, contentDescription = null)
+                        Icon(
+                            Icons.Default.Search,
+                            contentDescription = state.t("task.filter-placeholder", "Filter tasks"),
+                        )
                     }
                     IconButton(onClick = { viewModel.resumeAll() }) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null)
+                        Icon(
+                            Icons.Default.PlayArrow,
+                            contentDescription = state.t("task.resume-all-task", "Resume all"),
+                        )
                     }
                     IconButton(onClick = { viewModel.pauseAll() }) {
-                        Icon(RisukoIcons.Pause, contentDescription = null)
+                        Icon(
+                            RisukoIcons.Pause,
+                            contentDescription = state.t("task.pause-all-task", "Pause all"),
+                        )
                     }
                 },
             )
@@ -254,17 +278,21 @@ fun TasksScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        "${RisukoViewModel.formatBytes(task.completedLength)} / ${if (task.totalLength > 0) RisukoViewModel.formatBytes(task.totalLength) else "—"}  •  ${"%.1f".format(task.progress * 100f)}%",
+                                        "${RisukoViewModel.formatBytes(task.completedLength)} / ${if (task.totalLength > 0) RisukoViewModel.formatBytes(task.totalLength) else "—"}  •  ${"%.1f".format(java.util.Locale.US, task.progress * 100f)}%",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                     if (task.downloadSpeed > 0 || task.uploadSpeed > 0) {
                                         Text(
                                             "↓ ${RisukoViewModel.formatBytes(task.downloadSpeed)}/s  ↑ ${RisukoViewModel.formatBytes(task.uploadSpeed)}/s",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                     if (!task.errorMessage.isNullOrBlank()) {
@@ -278,37 +306,77 @@ fun TasksScreen(
                                     }
                                 }
                                 Row {
-                                    if (task.status == "complete" || task.status == "error") {
-                                        IconButton(onClick = { viewModel.restartTask(task.gid) }) {
-                                            Icon(Icons.Default.Refresh, contentDescription = null)
+                                    when (task.status) {
+                                        "error", "removed" -> {
+                                            IconButton(onClick = { viewModel.restartTask(task.gid) }) {
+                                                Icon(
+                                                    Icons.Default.Refresh,
+                                                    contentDescription = state.t("task.restart-task", "Restart"),
+                                                )
+                                            }
                                         }
-                                    } else {
-                                        IconButton(onClick = { viewModel.pauseOrResumeTask(task) }) {
-                                            Icon(
-                                                if (task.status == "active" || task.status == "waiting") RisukoIcons.Pause else Icons.Default.PlayArrow,
-                                                contentDescription = null,
-                                            )
+                                        "complete" -> {}
+                                        else -> {
+                                            val isRunning = task.status == "active" || task.status == "waiting"
+                                            IconButton(onClick = { viewModel.pauseOrResumeTask(task) }) {
+                                                Icon(
+                                                    if (isRunning) RisukoIcons.Pause else Icons.Default.PlayArrow,
+                                                    contentDescription = if (isRunning) {
+                                                        state.t("task.pause-task", "Pause")
+                                                    } else {
+                                                        state.t("task.resume-task", "Resume")
+                                                    },
+                                                )
+                                            }
                                         }
                                     }
                                     if (task.primaryPath != null) {
                                         IconButton(onClick = {
-                                            if (task.status == "complete") {
+                                            val outcome = if (task.status == "complete") {
                                                 MainActivity.openFile(task.primaryPath, "*/*")
                                             } else {
                                                 MainActivity.revealFolder(task.dir.ifBlank { task.primaryPath })
                                             }
+                                            if (outcome != "ok") {
+                                                viewModel.showToast(
+                                                    when (outcome) {
+                                                        "no_handler" -> state.t(
+                                                            "app.mobile.no-app-handler",
+                                                            "No app available to open this item",
+                                                        )
+                                                        "invalid_path", "empty_path" -> state.t(
+                                                            "app.mobile.invalid-path",
+                                                            "File or folder path is unavailable",
+                                                        )
+                                                        else -> outcome
+                                                    },
+                                                )
+                                            }
                                         }) {
-                                            Icon(RisukoIcons.FolderOpen, contentDescription = null)
+                                            Icon(
+                                                RisukoIcons.FolderOpen,
+                                                contentDescription = if (task.status == "complete") {
+                                                    state.t("task.open-file", "Open file")
+                                                } else {
+                                                    state.t("task.show-in-folder", "Show in folder")
+                                                },
+                                            )
                                         }
                                     }
                                     IconButton(onClick = { onEditTask(task) }) {
-                                        Icon(Icons.Default.Edit, contentDescription = null)
+                                        Icon(
+                                            Icons.Default.Edit,
+                                            contentDescription = state.t("task.edit-dialog-title", "Edit task"),
+                                        )
                                     }
                                     IconButton(onClick = {
                                         confirmDeleteGids = listOf(task.gid)
                                         deleteFilesChecked = false
                                     }) {
-                                        Icon(Icons.Default.Delete, contentDescription = null)
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = state.t("task.delete-task", "Delete task"),
+                                        )
                                     }
                                 }
                             }

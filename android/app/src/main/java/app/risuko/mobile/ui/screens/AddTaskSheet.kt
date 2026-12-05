@@ -103,6 +103,31 @@ fun AddTaskSheet(
         label = "advanced-chevron",
     )
 
+    LaunchedEffect(state.config) {
+        if (dir.isBlank()) {
+            val cfgDir = state.config.optCleanString("dir")
+            if (cfgDir.isNotBlank()) dir = cfgDir
+        }
+        if (split.isBlank()) {
+            val cfgSplit = state.config.optCleanString("split", "16")
+            if (cfgSplit.isNotBlank()) split = cfgSplit
+        }
+    }
+
+    LaunchedEffect(initialUri) {
+        if (!initialUri.isNullOrBlank()) {
+            urlsText = initialUri
+            tabIndex = 0
+        }
+    }
+
+    LaunchedEffect(initialFiles) {
+        if (initialFiles.isNotEmpty()) {
+            selectedFiles = initialFiles
+            tabIndex = 1
+        }
+    }
+
     LaunchedEffect(showAdvanced) {
         if (showAdvanced) {
             delay(140)
@@ -335,7 +360,7 @@ fun AddTaskSheet(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         OutlinedTextField(value = outName, onValueChange = { outName = it }, label = { Text(state.t("task.task-out", "File name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                        OutlinedTextField(value = renamePattern, onValueChange = { renamePattern = it }, label = { Text(state.t("app.mobile.rename-pattern", "Batch rename pattern (e.g. ep_(01,+1).mp4)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = renamePattern, onValueChange = { renamePattern = it }, label = { Text(state.t("app.mobile.rename-pattern", "Batch rename pattern (e.g. ep_(01+1).mp4)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         OutlinedTextField(value = split, onValueChange = { split = it }, label = { Text(state.t("task.task-split", "Splits")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         OutlinedTextField(value = userAgent, onValueChange = { userAgent = it }, label = { Text(state.t("task.task-user-agent", "User-Agent")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         OutlinedTextField(value = referer, onValueChange = { referer = it }, label = { Text(state.t("task.task-referer", "Referer")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -378,16 +403,22 @@ fun AddTaskSheet(
                                 statusMsg = state.t("task.new-task-file-required", "Please select a torrent or metalink file")
                             } else {
                                 submitBusy = true
-                                viewModel.addLocalMetadataFiles(selectedFiles, opts) {
+                                viewModel.addLocalMetadataFiles(selectedFiles, opts) { ok ->
                                     submitBusy = false
-                                    onDismiss()
+                                    if (ok) onDismiss()
                                 }
                             }
                         } else {
                             submitBusy = true
                             scope.launch {
-                                val parsedArr = RisukoBridge.call("parse_links", JSONObject().put("raw", urlsText))
-                                    .getOrNull() as? JSONArray
+                                val parsedRes = RisukoBridge.call("parse_links", JSONObject().put("raw", urlsText))
+                                if (parsedRes.isFailure) {
+                                    submitBusy = false
+                                    statusMsg = parsedRes.exceptionOrNull()?.message
+                                        ?: state.t("task.new-task-uris-required", "Please enter at least one valid resource url")
+                                    return@launch
+                                }
+                                val parsedArr = parsedRes.getOrNull() as? JSONArray
                                 val uris = mutableListOf<String>()
                                 val inlineOuts = mutableListOf<String>()
                                 if (parsedArr != null) {
@@ -405,22 +436,24 @@ fun AddTaskSheet(
                                     statusMsg = state.t("task.new-task-uris-required", "Please enter at least one valid resource url")
                                     return@launch
                                 }
-                                val finalOuts = if (renamePattern.isNotBlank() && !mirrorMode) {
-                                    val built = RisukoBridge.call(
-                                        "build_rename_outs",
-                                        JSONObject().put("count", uris.size).put("pattern", renamePattern.trim()),
-                                    ).getOrNull() as? JSONArray
-                                    buildList {
-                                        if (built != null) {
-                                            for (i in 0 until built.length()) add(built.optString(i).takeUnless { it == "null" }.orEmpty())
-                                        }
-                                    }.takeIf { it.isNotEmpty() }
-                                } else {
-                                    inlineOuts.takeIf { list -> list.any { it.isNotBlank() } }
+                                val finalOuts = when {
+                                    mirrorMode -> outName.trim().takeIf { it.isNotEmpty() }?.let { listOf(it) }
+                                    renamePattern.isNotBlank() -> {
+                                        val built = RisukoBridge.call(
+                                            "build_rename_outs",
+                                            JSONObject().put("count", uris.size).put("pattern", renamePattern.trim()),
+                                        ).getOrNull() as? JSONArray
+                                        buildList {
+                                            if (built != null) {
+                                                for (i in 0 until built.length()) add(built.optString(i).takeUnless { it == "null" }.orEmpty())
+                                            }
+                                        }.takeIf { it.isNotEmpty() }
+                                    }
+                                    else -> inlineOuts.takeIf { list -> list.any { it.isNotBlank() } }
                                 }
-                                viewModel.addUris(uris, finalOuts, opts) {
+                                viewModel.addUris(uris, finalOuts, opts, mirrorMode = mirrorMode) { ok ->
                                     submitBusy = false
-                                    onDismiss()
+                                    if (ok) onDismiss()
                                 }
                             }
                         }
