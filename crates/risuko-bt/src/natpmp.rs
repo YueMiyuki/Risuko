@@ -68,8 +68,16 @@ fn parse_proc_net_route(table: &str) -> Option<Ipv4Addr> {
     const RTF_GATEWAY: u32 = 0x2;
     for line in table.lines().skip(1) {
         let mut cols = line.split_whitespace();
-        let (_iface, dest, gw, flags) = (cols.next()?, cols.next()?, cols.next()?, cols.next()?);
-        if dest != "00000000" {
+        let (Some(_iface), Some(dest), Some(gw), Some(flags), Some(mask)) = (
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.next(),
+            cols.nth(3),
+        ) else {
+            continue;
+        };
+        if dest != "00000000" || mask != "00000000" {
             continue;
         }
         let Ok(flags) = u32::from_str_radix(flags, 16) else {
@@ -168,7 +176,7 @@ fn detect_default_gateway_ipv4() -> Option<Ipv4Addr> {
         for i in 0..count.min(max_rows) {
             // SAFETY: i < max_rows stays within the allocated buffer
             let row = unsafe { rows_ptr.add(i).read_unaligned() };
-            if row.dwForwardDest == 0 {
+            if row.dwForwardDest == 0 && row.dwForwardMask == 0 {
                 let ip = Ipv4Addr::from(row.dwForwardNextHop.to_ne_bytes());
                 if usable_gateway(&ip) {
                     return Some(ip);
@@ -968,5 +976,17 @@ mod tests {
             Some(Ipv4Addr::new(192, 168, 1, 1))
         );
         assert_eq!(parse_macos_route_output("gateway: 127.0.0.1\n"), None);
+    }
+
+    #[test]
+    fn proc_net_route_skips_vpn_half_routes_and_malformed_lines() {
+        let proc_table =
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             \n\
+             malformed short line\n\
+             tun0\t00000000\t0100000A\t0003\t0\t0\t50\t00000080\t0\t0\t0\n\
+             eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n";
+        let expected = Ipv4Addr::from(0x0101_A8C0u32.to_ne_bytes());
+        assert_eq!(parse_proc_net_route(proc_table), Some(expected));
     }
 }
