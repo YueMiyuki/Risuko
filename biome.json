@@ -7,7 +7,7 @@
 			"**/*.json",
 			"!!**/dist",
 			"!!**/node_modules",
-			"!!src-tauri",
+			"!!crates",
 			"!!android"
 		]
 	},
@@ -27,7 +27,7 @@
 			"!src/shared/locales/**",
 			"!node_modules/",
 			"!dist",
-			"!src-tauri/",
+			"!crates/",
 			"!android/"
 		]
 	},

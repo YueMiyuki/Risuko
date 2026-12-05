@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -11,10 +11,9 @@ const SYNC_CATEGORIES_JSON_FILE = join(
 	"shared",
 	"syncCategories.json",
 );
-const SYNC_CATEGORIES_FILE = join(ROOT, "src", "shared", "syncCategories.ts");
 const DEFAULTS_FILE = join(
 	ROOT,
-	"src-tauri",
+	"crates",
 	"risuko-engine",
 	"src",
 	"config",
@@ -157,10 +156,9 @@ async function main() {
 		startupOnly: startupOnlyKeys,
 	} = JSON.parse(readFileSync(CONFIG_KEYS_FILE, "utf8"));
 	const defaults = rustDefaultKeys(readFileSync(DEFAULTS_FILE, "utf8"));
-	const syncFile = existsSync(SYNC_CATEGORIES_JSON_FILE)
-		? SYNC_CATEGORIES_JSON_FILE
-		: SYNC_CATEGORIES_FILE;
-	const syncKeys = syncCategoryKeys(readFileSync(syncFile, "utf8"));
+	const syncKeys = syncCategoryKeys(
+		readFileSync(SYNC_CATEGORIES_JSON_FILE, "utf8"),
+	);
 	const exceptions = JSON.parse(readFileSync(EXCEPTIONS_FILE, "utf8"));
 
 	const failures = checkConfigKeys({

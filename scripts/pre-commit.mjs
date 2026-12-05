@@ -10,7 +10,7 @@ const KEY_CHECK_INPUTS = new Set([
 	"scripts/config-key-exceptions.json",
 	"src/shared/configKeys.json",
 	"src/shared/syncCategories.json",
-	"src-tauri/risuko-engine/src/config/defaults.rs",
+	"crates/risuko-engine/src/config/defaults.rs",
 ]);
 
 export function needsKeyCheck(staged) {

@@ -38,7 +38,7 @@ runs:
 
     - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
       with:
-        workspaces: src-tauri -> target
+        workspaces: crates -> target
         key: ${{ inputs.cache-key }}
         cache-targets: ${{ inputs.sccache-access-key-id == '' }}
 

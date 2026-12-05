@@ -48,12 +48,12 @@ export const FILE_ASSOCIATIONS = [
 ];
 
 export function readWorkspaceVersion(root = ROOT) {
-	const toml = readFileSync(join(root, "src-tauri", "Cargo.toml"), "utf8");
+	const toml = readFileSync(join(root, "crates", "Cargo.toml"), "utf8");
 	const section =
 		toml.match(/\[workspace\.package\][\s\S]*?(?=\n\[|$)/)?.[0] ?? toml;
 	const match = section.match(/^version\s*=\s*"([^"]+)"/m);
 	if (!match) {
-		throw new Error("Could not read version from src-tauri/Cargo.toml");
+		throw new Error("Could not read version from crates/Cargo.toml");
 	}
 	return match[1];
 }
@@ -63,7 +63,7 @@ export function resolveCargoTargetDir(root = ROOT) {
 	if (fromEnv) {
 		return resolve(fromEnv);
 	}
-	return join(root, "src-tauri", "target");
+	return join(root, "crates", "target");
 }
 
 function escapeXml(value) {
@@ -188,14 +188,121 @@ function hasCommand(cmd) {
 	return check.status === 0;
 }
 
-function runCommand(cmd, args) {
-	const res = spawnSync(cmd, args, { stdio: "inherit" });
+function runCommand(cmd, args, options = {}) {
+	const res = spawnSync(cmd, args, {
+		stdio: options.input !== undefined ? ["pipe", "inherit", "inherit"] : "inherit",
+		env: options.env ?? process.env,
+		input: options.input,
+	});
 	if (res.error) {
 		throw res.error;
 	}
 	if (res.status !== 0) {
 		throw new Error(`${cmd} exited with status ${res.status}`);
 	}
+}
+
+export function encodeMinisignSignature(rawSigText) {
+	const trimmed = String(rawSigText ?? "").trim();
+	const lines = trimmed.split(/\r?\n/);
+	if (
+		lines.length < 4 ||
+		!lines[0].startsWith("untrusted comment:") ||
+		!lines[2].startsWith("trusted comment: ")
+	) {
+		throw new Error("Invalid minisign signature format");
+	}
+	return `${Buffer.from(trimmed, "utf8").toString("base64")}\n`;
+}
+
+function signArtifactWithMinisign(filePath, canonicalName, version, options = {}) {
+	if (options.skipSystemTools) {
+		return "";
+	}
+	const keyPath = (
+		options.minisignKeyPath ??
+		process.env.RISUKO_MINISIGN_KEY_PATH ??
+		""
+	).trim();
+	if (!keyPath || !existsSync(keyPath) || !hasCommand("minisign")) {
+		return "";
+	}
+	const password = options.minisignPassword ?? process.env.MINISIGN_PASSWORD ?? "";
+	const rawSigPath = `${filePath}.raw.sig`;
+	const sigPath = `${filePath}.sig`;
+	rmSync(rawSigPath, { force: true });
+	rmSync(sigPath, { force: true });
+	try {
+		runCommand(
+			"minisign",
+			[
+				"-S",
+				"-s",
+				keyPath,
+				"-m",
+				filePath,
+				"-t",
+				`file:${canonicalName}\tversion:${version}`,
+				"-x",
+				rawSigPath,
+			],
+			{ input: `${password}\n` },
+		);
+		const raw = readFileSync(rawSigPath, "utf8");
+		writeFileSync(sigPath, encodeMinisignSignature(raw));
+	} finally {
+		rmSync(rawSigPath, { force: true });
+	}
+	return sigPath;
+}
+
+function escapeNsis(value) {
+	return String(value).replace(/\$/g, "$$").replace(/"/g, "$\\\"");
+}
+
+export function renderNsisScript({
+	version,
+	arch,
+	binaryPath,
+	outFile,
+	iconPath = "",
+}) {
+	const iconLines = iconPath
+		? `Icon "${escapeNsis(iconPath)}"\nUninstallIcon "${escapeNsis(iconPath)}"\n`
+		: "";
+	const uninstallKey =
+		"Software\\Microsoft\\CurrentVersion\\Uninstall\\app.risuko.Risuko";
+	return `Unicode True
+SetCompressor /SOLID lzma
+RequestExecutionLevel user
+Name "Risuko ${escapeNsis(version)}"
+OutFile "${escapeNsis(outFile)}"
+InstallDir "$LOCALAPPDATA\\Programs\\Risuko"
+${iconLines}
+Section "Install"
+  SetOutPath "$INSTDIR"
+  File "/oname=Risuko.exe" "${escapeNsis(binaryPath)}"
+  WriteUninstaller "$INSTDIR\\Uninstall.exe"
+  CreateShortcut "$SMPROGRAMS\\Risuko.lnk" "$INSTDIR\\Risuko.exe"
+  WriteRegStr HKCU "${uninstallKey}" "DisplayName" "Risuko"
+  WriteRegStr HKCU "${uninstallKey}" "DisplayVersion" "${escapeNsis(version)}"
+  WriteRegStr HKCU "${uninstallKey}" "Publisher" "YueMiyuki"
+  WriteRegStr HKCU "${uninstallKey}" "DisplayIcon" "$INSTDIR\\Risuko.exe"
+  WriteRegStr HKCU "${uninstallKey}" "UninstallString" "$\\"$INSTDIR\\Uninstall.exe$\\""
+  WriteRegStr HKCU "${uninstallKey}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${uninstallKey}" "Architecture" "${escapeNsis(arch)}"
+  WriteRegDWORD HKCU "${uninstallKey}" "NoModify" 1
+  WriteRegDWORD HKCU "${uninstallKey}" "NoRepair" 1
+SectionEnd
+
+Section "Uninstall"
+  Delete "$SMPROGRAMS\\Risuko.lnk"
+  Delete "$INSTDIR\\Risuko.exe"
+  Delete "$INSTDIR\\Uninstall.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKCU "${uninstallKey}"
+SectionEnd
+`;
 }
 
 export function bundleDesktop(options = {}) {
@@ -240,7 +347,7 @@ export function bundleDesktop(options = {}) {
 		copyFileSync(binaryPath, destBin);
 		chmodSync(destBin, 0o755);
 
-		const icnsSrc = join(root, "src-tauri", "icons", "icon.icns");
+		const icnsSrc = join(root, "crates", "icons", "icon.icns");
 		if (existsSync(icnsSrc)) {
 			copyFileSync(icnsSrc, join(resDir, "icon.icns"));
 		}
@@ -260,7 +367,15 @@ export function bundleDesktop(options = {}) {
 
 		const tarball = join(macosDir, "Risuko.app.tar.gz");
 		if (!skipSystemTools && hasCommand("tar")) {
-			runCommand("tar", ["-czf", tarball, "-C", macosDir, "Risuko.app"]);
+			runCommand("tar", ["-czf", tarball, "-C", macosDir, "Risuko.app"], {
+				env: { ...process.env, GZIP: "-9" },
+			});
+			signArtifactWithMinisign(
+				tarball,
+				`Risuko_${version}_darwin_${arch}.app.tar.gz`,
+				version,
+				options,
+			);
 		}
 
 		let dmgPath = "";
@@ -311,7 +426,7 @@ export function bundleDesktop(options = {}) {
 
 		const desktopFile = join(
 			root,
-			"src-tauri",
+			"crates",
 			"linux",
 			"app.risuko.Risuko.desktop",
 		);
@@ -329,7 +444,7 @@ export function bundleDesktop(options = {}) {
 		}
 		const metainfoFile = join(
 			root,
-			"src-tauri",
+			"crates",
 			"linux",
 			"app.risuko.Risuko.metainfo.xml",
 		);
@@ -345,7 +460,7 @@ export function bundleDesktop(options = {}) {
 				),
 			);
 		}
-		const iconFile = join(root, "src-tauri", "icons", "128x128.png");
+		const iconFile = join(root, "crates", "icons", "128x128.png");
 		if (existsSync(iconFile)) {
 			copyFileSync(
 				iconFile,
@@ -357,17 +472,134 @@ export function bundleDesktop(options = {}) {
 					"hicolor",
 					"128x128",
 					"apps",
-					"risuko.png",
+					"app.risuko.Risuko.png",
 				),
 			);
 		}
 
-		const tarball = join(linuxDir, `Risuko_${version}_linux_${arch}.tar.gz`);
-		if (!skipSystemTools && hasCommand("tar")) {
-			runCommand("tar", ["-czf", tarball, "-C", linuxDir, "Risuko"]);
+		const appDir = join(linuxDir, "AppDir");
+		rmSync(appDir, { recursive: true, force: true });
+		mkdirSync(join(appDir, "usr", "bin"), { recursive: true });
+		mkdirSync(join(appDir, "usr", "share", "applications"), {
+			recursive: true,
+		});
+		mkdirSync(join(appDir, "usr", "share", "metainfo"), { recursive: true });
+		mkdirSync(
+			join(appDir, "usr", "share", "icons", "hicolor", "128x128", "apps"),
+			{ recursive: true },
+		);
+		const appRunPath = join(appDir, "AppRun");
+		writeFileSync(
+			appRunPath,
+			'#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/risuko" "$@"\n',
+		);
+		chmodSync(appRunPath, 0o755);
+		copyFileSync(destBin, join(appDir, "usr", "bin", "risuko"));
+		chmodSync(join(appDir, "usr", "bin", "risuko"), 0o755);
+		if (existsSync(desktopFile)) {
+			copyFileSync(desktopFile, join(appDir, "app.risuko.Risuko.desktop"));
+			copyFileSync(
+				desktopFile,
+				join(
+					appDir,
+					"usr",
+					"share",
+					"applications",
+					"app.risuko.Risuko.desktop",
+				),
+			);
+		}
+		if (existsSync(metainfoFile)) {
+			copyFileSync(
+				metainfoFile,
+				join(
+					appDir,
+					"usr",
+					"share",
+					"metainfo",
+					"app.risuko.Risuko.metainfo.xml",
+				),
+			);
+		}
+		if (existsSync(iconFile)) {
+			copyFileSync(iconFile, join(appDir, "app.risuko.Risuko.png"));
+			copyFileSync(
+				iconFile,
+				join(
+					appDir,
+					"usr",
+					"share",
+					"icons",
+					"hicolor",
+					"128x128",
+					"apps",
+					"app.risuko.Risuko.png",
+				),
+			);
 		}
 
-		return { platform, version, bundleDir, stageDir, tarball };
+		let appImagePath = "";
+		if (!skipSystemTools && hasCommand("appimagetool")) {
+			const appImageDir = join(bundleDir, "appimage");
+			rmSync(appImageDir, { recursive: true, force: true });
+			mkdirSync(appImageDir, { recursive: true });
+			const canonicalAppImage = `Risuko_${version}_linux_${arch}.AppImage`;
+			appImagePath = join(appImageDir, canonicalAppImage);
+			runCommand("appimagetool", ["--no-appstream", appDir, appImagePath], {
+				env: {
+					...process.env,
+					ARCH: arch === "arm64" ? "aarch64" : "x86_64",
+					APPIMAGE_EXTRACT_AND_RUN: "1",
+				},
+			});
+			signArtifactWithMinisign(appImagePath, canonicalAppImage, version, options);
+		}
+
+		const nfpmConfig = join(root, "crates", "linux", "nfpm.yaml");
+		if (!skipSystemTools && hasCommand("nfpm") && existsSync(nfpmConfig)) {
+			const nfpmEnv = {
+				...process.env,
+				VERSION: version,
+				NFPM_ARCH: arch === "arm64" ? "arm64" : "amd64",
+				STAGE_DIR: stageDir,
+				ROOT_DIR: root,
+			};
+			for (const packager of ["deb", "rpm"]) {
+				const outDir = join(bundleDir, packager);
+				rmSync(outDir, { recursive: true, force: true });
+				mkdirSync(outDir, { recursive: true });
+				runCommand(
+					"nfpm",
+					[
+						"package",
+						"--config",
+						nfpmConfig,
+						"--packager",
+						packager,
+						"--target",
+						`${outDir}/`,
+					],
+					{ env: nfpmEnv },
+				);
+			}
+		}
+
+		const tarball = join(linuxDir, `Risuko_${version}_linux_${arch}.tar.gz`);
+		if (!skipSystemTools && hasCommand("tar")) {
+			runCommand("tar", ["-czf", tarball, "-C", linuxDir, "Risuko"], {
+				env: { ...process.env, GZIP: "-9" },
+			});
+		}
+
+		return {
+			platform,
+			version,
+			bundleDir,
+			stageDir,
+			appDir,
+			appImagePath,
+			tarball,
+		};
 	}
 
 	const portableDest = join(profileDir, "Risuko.exe");
@@ -377,9 +609,38 @@ export function bundleDesktop(options = {}) {
 	const nsisDir = join(bundleDir, "nsis");
 	mkdirSync(nsisDir, { recursive: true });
 	const setupFallback = join(nsisDir, `Risuko_${version}_${arch}-setup.exe`);
-	copyFileSync(binaryPath, setupFallback);
+	const iconIco = join(root, "crates", "icons", "icon.ico");
+	const nsisScriptPath = join(nsisDir, "installer.nsi");
+	writeFileSync(
+		nsisScriptPath,
+		renderNsisScript({
+			version,
+			arch,
+			binaryPath: portableDest,
+			outFile: setupFallback,
+			iconPath: existsSync(iconIco) ? iconIco : "",
+		}),
+	);
+	if (!skipSystemTools && hasCommand("makensis")) {
+		runCommand("makensis", [nsisScriptPath]);
+	} else {
+		copyFileSync(binaryPath, setupFallback);
+	}
+	signArtifactWithMinisign(
+		setupFallback,
+		`Risuko_${version}_win32_${arch}.setup.exe`,
+		version,
+		options,
+	);
 
-	return { platform, version, bundleDir, portableDest, setupFallback };
+	return {
+		platform,
+		version,
+		bundleDir,
+		portableDest,
+		setupFallback,
+		nsisScriptPath,
+	};
 }
 
 function parseArgs(argv) {

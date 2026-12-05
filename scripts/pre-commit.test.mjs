@@ -17,7 +17,7 @@ test("the key check runs when a commit touches a file it reads", () => {
 	assert.equal(needsKeyCheck(["src/shared/configKeys.json"]), true);
 	assert.equal(needsKeyCheck(["src/shared/syncCategories.json"]), true);
 	assert.equal(
-		needsKeyCheck(["src-tauri/risuko-engine/src/config/defaults.rs"]),
+		needsKeyCheck(["crates/risuko-engine/src/config/defaults.rs"]),
 		true,
 	);
 	assert.equal(needsKeyCheck(["scripts/config-key-exceptions.json"]), true);
@@ -31,9 +31,9 @@ test("the key check runs when a commit touches a file it reads", () => {
 test("the key check is skipped for unrelated files", () => {
 	assert.equal(needsKeyCheck(["README.md", "scripts/pre-commit.mjs"]), false);
 	assert.equal(
-		needsKeyCheck(["src-tauri/risuko-engine/src/config/mod.rs"]),
+		needsKeyCheck(["crates/risuko-engine/src/config/mod.rs"]),
 		false,
 	);
-	assert.equal(needsKeyCheck(["src-tauri/risuko-desktop/src/lib.rs"]), false);
+	assert.equal(needsKeyCheck(["crates/risuko-desktop/src/lib.rs"]), false);
 	assert.equal(needsKeyCheck([]), false);
 });

@@ -45,7 +45,7 @@ runs:
         if [[ "$INPUT_OPTIMIZE_SIZE" == "true" ]]; then
           extra_flags="$extra_flags -C force-unwind-tables=no -C llvm-args=-enable-machine-outliner=always"
           if [[ "$is_nightly" == "true" ]]; then
-            extra_flags="$extra_flags -Z merge-functions=aliases -Z fmt-debug=shallow"
+            extra_flags="$extra_flags -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none"
           fi
           if [[ "$target" == *apple-darwin ]]; then
             extra_flags="$extra_flags -C link-arg=-Wl,-dead_strip"

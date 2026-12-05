@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 
 import { normalizeVersion } from "./set-version.mjs";
 
-export const METAINFO = "src-tauri/linux/app.risuko.Risuko.metainfo.xml";
+export const METAINFO = "crates/linux/app.risuko.Risuko.metainfo.xml";
 
 function escapeXml(text) {
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

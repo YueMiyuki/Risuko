@@ -28,6 +28,7 @@ runs:
         SCCACHE_BASEDIRS: ${{ github.workspace }}
         SCCACHE_DIRECT: "true"
         SCCACHE_ALLOW_INCREMENTAL: "1"
+        SCCACHE_S3_READ_ONLY: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
         AWS_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
         AWS_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
       run: |
@@ -38,4 +39,5 @@ runs:
           echo "RUSTC_WRAPPER=sccache"
           echo "SCCACHE_ALLOW_INCREMENTAL=1"
           echo "SCCACHE_DIRECT=true"
+          echo "SCCACHE_S3_READ_ONLY=${SCCACHE_S3_READ_ONLY}"
         } >> "$GITHUB_ENV"

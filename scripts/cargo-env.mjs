@@ -286,6 +286,8 @@ export function mergeRustflags(existing, extraFlags) {
 					parts.some((p) => p.startsWith("merge-functions="))) ||
 				(prefix === "fmt-debug" &&
 					parts.some((p) => p.startsWith("fmt-debug="))) ||
+				(prefix === "location-detail" &&
+					parts.some((p) => p.startsWith("location-detail="))) ||
 				(extraFlags[i + 1].includes("-fuse-ld=") &&
 					parts.some((p) => p.includes("-fuse-ld=")));
 			if (!hasConflict) {
@@ -368,6 +370,8 @@ export function buildCargoEnv({
 					"merge-functions=aliases",
 					"-Z",
 					"fmt-debug=shallow",
+					"-Z",
+					"location-detail=none",
 				);
 			}
 			if (target.includes("apple-darwin")) {
@@ -414,7 +418,7 @@ function resolveTargetDirFromArgs(argv, env) {
 			);
 		}
 	}
-	return join(projectRoot, "src-tauri", "target");
+	return join(projectRoot, "crates", "target");
 }
 
 function main() {

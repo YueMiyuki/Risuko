@@ -75,7 +75,7 @@ jobs:
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
         with:
-          workspaces: "src-tauri -> target"
+          workspaces: "crates -> target"
           key: ci
           cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
 
@@ -102,15 +102,15 @@ jobs:
             pkg-config
 
       - name: Format
-        working-directory: src-tauri
+        working-directory: crates
         run: cargo fmt --all --check
 
       - name: Clippy
-        working-directory: src-tauri
+        working-directory: crates
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Tests
-        working-directory: src-tauri
+        working-directory: crates
         run: cargo test --workspace --exclude risuko-napi --lib --bins --tests --locked
 
   rust-desktop:
@@ -137,7 +137,7 @@ jobs:
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
         with:
-          workspaces: "src-tauri -> target"
+          workspaces: "crates -> target"
           key: ci-${{ matrix.os }}
           cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
 
@@ -152,7 +152,7 @@ jobs:
         uses: ./.github/actions/setup-fast-linker
 
       - name: Tests
-        working-directory: src-tauri
+        working-directory: crates
         run: cargo test -p risuko-util -p risuko-http -p risuko-bt -p risuko-ed2k -p risuko-engine -p risuko-core -p risuko-desktop --locked
 
   android:
@@ -215,7 +215,7 @@ jobs:
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
         with:
-          workspaces: "src-tauri -> target"
+          workspaces: "crates -> target"
           key: ci-android
           cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
 

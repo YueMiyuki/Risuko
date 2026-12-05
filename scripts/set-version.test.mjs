@@ -51,17 +51,17 @@ function fixture() {
 	);
 	write(
 		root,
-		"src-tauri/Cargo.toml",
+		"crates/Cargo.toml",
 		'[workspace]\nmembers = ["risuko-bt"]\n\n[workspace.package]\nauthors = ["A"]\nversion = "0.1.0"\n\n[workspace.dependencies]\nserde = { version = "1" }\n\n[package]\nname = "risuko"\nversion.workspace = true\n',
 	);
 	write(
 		root,
-		"src-tauri/risuko-bt/Cargo.toml",
+		"crates/risuko-bt/Cargo.toml",
 		'[package]\nname = "risuko-bt"\nversion.workspace = true\n',
 	);
 	write(
 		root,
-		"src-tauri/Cargo.lock",
+		"crates/Cargo.lock",
 		'[[package]]\nname = "risuko"\nversion = "0.1.0"\n\n[[package]]\nname = "risuko-bt"\nversion = "0.1.0"\n\n[[package]]\nname = "unrelated"\nversion = "0.1.0"\n',
 	);
 	return root;
@@ -117,13 +117,13 @@ test("setVersion rewrites every manifest and only workspace lock entries", () =>
 		assert.equal(cli.version, version);
 		assert.equal(cli.optionalDependencies["@risuko/cli-darwin-arm64"], version);
 		assert.equal(cli.optionalDependencies.other, "^1.0.0");
-		const toml = readFileSync(join(root, "src-tauri/Cargo.toml"), "utf8");
+		const toml = readFileSync(join(root, "crates/Cargo.toml"), "utf8");
 		assert.match(
 			toml,
 			/\[workspace\.package\]\nauthors = \["A"\]\nversion = "0\.2\.0-rc\.1"/,
 		);
 		assert.match(toml, /serde = \{ version = "1" \}/);
-		const lock = readFileSync(join(root, "src-tauri/Cargo.lock"), "utf8");
+		const lock = readFileSync(join(root, "crates/Cargo.lock"), "utf8");
 		assert.match(lock, /name = "risuko"\nversion = "0\.2\.0-rc\.1"/);
 		assert.match(lock, /name = "risuko-bt"\nversion = "0\.2\.0-rc\.1"/);
 		assert.match(lock, /name = "unrelated"\nversion = "0\.1\.0"/);
@@ -145,22 +145,22 @@ test("setVersion covers the real repository layout", () => {
 			recursive: true,
 			filter: (src) => !src.includes("node_modules"),
 		});
-		mkdirSync(join(root, "src-tauri"));
+		mkdirSync(join(root, "crates"));
 		for (const file of ["Cargo.toml", "Cargo.lock"]) {
-			cpSync(join(repoRoot, "src-tauri", file), join(root, "src-tauri", file));
+			cpSync(join(repoRoot, "crates", file), join(root, "crates", file));
 		}
-		const members = readFileSync(join(repoRoot, "src-tauri/Cargo.toml"), "utf8")
+		const members = readFileSync(join(repoRoot, "crates/Cargo.toml"), "utf8")
 			.match(/^members\s*=\s*\[([^\]]*)\]/m)[1]
 			.match(/"([^"]+)"/g)
 			.map((m) => m.slice(1, -1));
 		for (const member of members) {
 			cpSync(
-				join(repoRoot, "src-tauri", member, "Cargo.toml"),
-				join(root, "src-tauri", member, "Cargo.toml"),
+				join(repoRoot, "crates", member, "Cargo.toml"),
+				join(root, "crates", member, "Cargo.toml"),
 			);
 		}
 		setVersion(root, "99.0.0");
-		const lock = readFileSync(join(root, "src-tauri/Cargo.lock"), "utf8");
+		const lock = readFileSync(join(root, "crates/Cargo.lock"), "utf8");
 		for (const name of [
 			"risuko",
 			"risuko-core",

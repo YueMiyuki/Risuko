@@ -5,8 +5,8 @@ import { join, resolve } from "node:path";
 import { iterFiles } from "./walk-files.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
-const TAURI = join(ROOT, "src-tauri");
-const TARGET = join(TAURI, "target");
+const CRATES = join(ROOT, "crates");
+const TARGET = join(CRATES, "target");
 const ANDROID_DIR = join(ROOT, "android");
 
 const args = new Set(process.argv.slice(2));
@@ -89,7 +89,7 @@ function queueReleaseAndIncremental() {
 }
 
 function runCargoClean() {
-	const cargoArgs = ["clean", "--manifest-path", join(TAURI, "Cargo.toml")];
+	const cargoArgs = ["clean", "--manifest-path", join(CRATES, "Cargo.toml")];
 	if (!full) cargoArgs.push("--release");
 	console.log(`\n→ cargo ${cargoArgs.join(" ")}`);
 	if (dryRun) return;
@@ -109,7 +109,7 @@ function removeQueued() {
 	return total;
 }
 
-console.log("Risuko src-tauri cleanup");
+console.log("Risuko workspace cleanup");
 console.log(`  mode: ${full ? "full (cargo clean)" : "desktop-friendly"}`);
 if (dryRun) console.log("  dry-run: no files deleted\n");
 

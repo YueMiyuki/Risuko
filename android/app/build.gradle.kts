@@ -72,12 +72,12 @@ abstract class CargoAndroidBuildTask @Inject constructor(
     @TaskAction
     fun buildRustLibs() {
         val repoRoot = repoRootDir.get().asFile
-        val manifest = File(repoRoot, "src-tauri/Cargo.toml")
+        val manifest = File(repoRoot, "crates/Cargo.toml")
         val targetOverride = cargoTargetDirOverride.orNull?.trim().orEmpty()
         val targetRoot = if (targetOverride.isNotEmpty()) {
             File(targetOverride)
         } else {
-            File(repoRoot, "src-tauri/target")
+            File(repoRoot, "crates/target")
         }
         val outRoot = outputDir.get().asFile
         outRoot.mkdirs()
@@ -309,15 +309,15 @@ androidComponents {
             repoRootDir.set(repoRootLayoutDir)
             cargoTargetDirOverride.set(cargoTargetDirProp)
             rustInputs.from(
-                repoRootLayoutDir.file("src-tauri/Cargo.toml"),
-                repoRootLayoutDir.file("src-tauri/Cargo.lock"),
+                repoRootLayoutDir.file("crates/Cargo.toml"),
+                repoRootLayoutDir.file("crates/Cargo.lock"),
                 repoRootLayoutDir.file("src/shared/configKeys.json"),
                 repoRootLayoutDir.file("src/shared/syncCategories.json"),
                 fileTree(repoRootLayoutDir.dir("src/shared/locales")),
             )
             for (crate in mobileRustCrates) {
                 rustInputs.from(
-                    fileTree(repoRootLayoutDir.dir("src-tauri/$crate")) {
+                    fileTree(repoRootLayoutDir.dir("crates/$crate")) {
                         include("Cargo.toml", "build.rs", "src/**", "data/**")
                     },
                 )
@@ -355,7 +355,7 @@ abstract class RustlsPlatformVerifierVersion :
 }
 
 val rustlsPlatformVerifierVersion = providers.of(RustlsPlatformVerifierVersion::class.java) {
-    parameters.lockFile.set(rootProject.layout.projectDirectory.file("../src-tauri/Cargo.lock"))
+    parameters.lockFile.set(rootProject.layout.projectDirectory.file("../crates/Cargo.lock"))
 }
 
 dependencies {

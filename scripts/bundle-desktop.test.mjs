@@ -13,8 +13,10 @@ import test from "node:test";
 
 import {
 	bundleDesktop,
+	encodeMinisignSignature,
 	FILE_ASSOCIATIONS,
 	renderMacInfoPlist,
+	renderNsisScript,
 	URL_SCHEMES,
 } from "./bundle-desktop.mjs";
 
@@ -27,17 +29,17 @@ function withFixture(callback) {
 	const root = mkdtempSync(join(tmpdir(), "risuko-bundle-desktop-"));
 	try {
 		write(
-			join(root, "src-tauri", "Cargo.toml"),
+			join(root, "crates", "Cargo.toml"),
 			'[workspace]\nmembers = []\n\n[workspace.package]\nversion = "1.3.0"\n',
 		);
-		write(join(root, "src-tauri", "icons", "icon.icns"), "icns");
-		write(join(root, "src-tauri", "icons", "128x128.png"), "png");
+		write(join(root, "crates", "icons", "icon.icns"), "icns");
+		write(join(root, "crates", "icons", "128x128.png"), "png");
 		write(
-			join(root, "src-tauri", "linux", "app.risuko.Risuko.desktop"),
+			join(root, "crates", "linux", "app.risuko.Risuko.desktop"),
 			"[Desktop Entry]\n",
 		);
 		write(
-			join(root, "src-tauri", "linux", "app.risuko.Risuko.metainfo.xml"),
+			join(root, "crates", "linux", "app.risuko.Risuko.metainfo.xml"),
 			"<component/>\n",
 		);
 		return callback(root);
@@ -82,7 +84,7 @@ test("renderMacInfoPlist includes identifier, executable, all 11 schemes, and al
 
 test("bundleDesktop creates macOS Risuko.app with Info.plist, icon, and Risuko executable", () => {
 	withFixture((root) => {
-		const targetDir = join(root, "src-tauri", "target");
+		const targetDir = join(root, "crates", "target");
 		const bin = join(targetDir, "aarch64-apple-darwin", "release", "risuko");
 		write(bin, "#!/bin/sh\necho ok\n");
 
@@ -112,7 +114,7 @@ test("bundleDesktop creates macOS Risuko.app with Info.plist, icon, and Risuko e
 
 test("bundleDesktop creates Linux staging tree with binary, desktop file, metainfo, and icon", () => {
 	withFixture((root) => {
-		const targetDir = join(root, "src-tauri", "target");
+		const targetDir = join(root, "crates", "target");
 		const bin = join(
 			targetDir,
 			"x86_64-unknown-linux-gnu",
@@ -154,12 +156,29 @@ test("bundleDesktop creates Linux staging tree with binary, desktop file, metain
 			),
 			true,
 		);
+		assert.equal(
+			existsSync(
+				join(
+					res.stageDir,
+					"usr",
+					"share",
+					"icons",
+					"hicolor",
+					"128x128",
+					"apps",
+					"app.risuko.Risuko.png",
+				),
+			),
+			true,
+		);
+		assert.equal(existsSync(join(res.appDir, "AppRun")), true);
+		assert.equal(existsSync(join(res.appDir, "app.risuko.Risuko.png")), true);
 	});
 });
 
-test("bundleDesktop copies Windows executable to Risuko.exe and nsis setup fallback", () => {
+test("bundleDesktop copies Windows executable to Risuko.exe and writes NSIS installer script", () => {
 	withFixture((root) => {
-		const targetDir = join(root, "src-tauri", "target");
+		const targetDir = join(root, "crates", "target");
 		const bin = join(
 			targetDir,
 			"x86_64-pc-windows-msvc",
@@ -178,5 +197,34 @@ test("bundleDesktop copies Windows executable to Risuko.exe and nsis setup fallb
 		assert.equal(res.platform, "win32");
 		assert.equal(existsSync(res.portableDest), true);
 		assert.equal(existsSync(res.setupFallback), true);
+		assert.equal(existsSync(res.nsisScriptPath), true);
+		const nsi = readFileSync(res.nsisScriptPath, "utf8");
+		assert.match(nsi, /SetCompressor \/SOLID lzma/);
+		assert.match(nsi, /Uninstall\.exe/);
 	});
+});
+
+test("encodeMinisignSignature wraps raw 4-line minisign into single-line base64", () => {
+	const raw = [
+		"untrusted comment: signature from minisign secret key",
+		"RWT6M0g3AAAAAAAAAAAAAAAAAAAAAA==",
+		"trusted comment: file:Risuko_1.4.0_darwin_arm64.app.tar.gz\tversion:1.4.0",
+		"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB==",
+	].join("\n");
+	const encoded = encodeMinisignSignature(raw);
+	assert.equal(encoded.trim().includes("\n"), false);
+	assert.equal(Buffer.from(encoded.trim(), "base64").toString("utf8"), raw);
+	assert.throws(() => encodeMinisignSignature("not a signature"));
+});
+
+test("renderNsisScript escapes special characters and configures user install", () => {
+	const nsi = renderNsisScript({
+		version: "1.4.0",
+		arch: "x64",
+		binaryPath: "C:\\build\\Risuko.exe",
+		outFile: "C:\\out\\Risuko_1.4.0_x64-setup.exe",
+	});
+	assert.match(nsi, /Unicode True/);
+	assert.match(nsi, /RequestExecutionLevel user/);
+	assert.match(nsi, /DisplayVersion" "1\.4\.0"/);
 });

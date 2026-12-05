@@ -21,7 +21,7 @@ build/*.plist
 dist
 release
 
-src-tauri/target
+crates/target
 
 android/.gradle/
 android/build/

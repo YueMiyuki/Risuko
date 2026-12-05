@@ -35,7 +35,7 @@ runs:
         key: cargo-zigbuild-v0.24.0-${{ runner.os }}-${{ runner.arch }}
 
     - name: Build ${{ inputs.package }} (glibc 2.17)
-      working-directory: src-tauri
+      working-directory: crates
       shell: bash
       env:
         MATRIX_TARGET: ${{ inputs.target }}
@@ -59,7 +59,11 @@ runs:
           tar -xJf "$RUNNER_TEMP/zigbuild.tar.xz" -C "$cache_dir"
         fi
         export PATH="$cache_dir/$zigbuild_dir:$PATH"
-        cargo zigbuild --profile "$PROFILE" --locked --target "$MATRIX_TARGET.2.17" -p "$PACKAGE"
+        extra_build_args=()
+        if [[ "$PROFILE" == "release" ]]; then
+          extra_build_args=(-Z build-std=std,panic_abort -Z build-std-features=optimize_for_size)
+        fi
+        cargo zigbuild --profile "$PROFILE" --locked --target "$MATRIX_TARGET.2.17" -p "$PACKAGE" "${extra_build_args[@]}"
         glibc=$(objdump -T "target/$MATRIX_TARGET/$PROFILE/$ARTIFACT" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n1)
         if [[ "$(printf '%s\n' GLIBC_2.17 "$glibc" | sort -V | tail -n1)" != GLIBC_2.17 ]]; then
           echo "::error::$PACKAGE requires $glibc, above the glibc 2.17 floor"

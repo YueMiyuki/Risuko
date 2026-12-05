@@ -18,7 +18,7 @@ const ROOT = resolve(SCRIPT_DIR, "..");
 export function resolveCargoTargetDir(root = ROOT) {
 	const fromEnv = process.env.CARGO_TARGET_DIR?.trim();
 	if (fromEnv) return resolve(fromEnv);
-	return join(root, "src-tauri", "target");
+	return join(root, "crates", "target");
 }
 
 const PLATFORM_INFO = {
@@ -43,10 +43,10 @@ export function resolvePlatform(platform) {
 }
 
 function readVersion(root) {
-	const cargoToml = readFileSync(join(root, "src-tauri", "Cargo.toml"), "utf8");
+	const cargoToml = readFileSync(join(root, "crates", "Cargo.toml"), "utf8");
 	const match = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
 	if (!match) {
-		throw new Error("Could not read the app version from src-tauri/Cargo.toml");
+		throw new Error("Could not read the app version from crates/Cargo.toml");
 	}
 	return match[1];
 }

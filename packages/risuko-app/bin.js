@@ -336,9 +336,11 @@ function hashFile(filePath) {
 
 function verifySignature(blake2b, signatureText, assetName) {
 	const publicKey = Buffer.from(UPDATER_PUBKEY, "base64");
-	const lines = Buffer.from(signatureText.trim(), "base64")
-		.toString("utf8")
-		.split(/\r?\n/);
+	const trimmedSig = signatureText.trim();
+	const decodedSig = trimmedSig.startsWith("untrusted comment:")
+		? trimmedSig
+		: Buffer.from(trimmedSig, "base64").toString("utf8");
+	const lines = decodedSig.split(/\r?\n/);
 	const signature = Buffer.from(lines[1] ?? "", "base64");
 	const trustedLine = lines[2] ?? "";
 	const globalSignature = Buffer.from(lines[3] ?? "", "base64");
@@ -383,7 +385,7 @@ function verifySignature(blake2b, signatureText, assetName) {
 			return [field.slice(0, i), field.slice(i + 1)];
 		}),
 	);
-	if (meta.version ? meta.version !== version : meta.file !== assetName) {
+	if (meta.file !== assetName || (meta.version && meta.version !== version)) {
 		throw new Error(
 			`Signature for ${assetName} belongs to a different release (${trusted})`,
 		);

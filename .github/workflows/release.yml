@@ -7,7 +7,7 @@ on:
   pull_request:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -43,7 +43,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == "release" ]]; then
             tag="$RELEASE_TAG"
           else
-            tag="v$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+            tag="v$(grep -m1 '^version' crates/Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
           fi
           version="${tag#v}"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -103,6 +103,8 @@ jobs:
     name: Release (android/${{ matrix.label }})
     needs: meta
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     env:
       SCCACHE_ENABLED: ${{ secrets.R2_CACHE_ACCESS_KEY_ID != '' }}
     strategy:
@@ -166,7 +168,7 @@ jobs:
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
         with:
-          workspaces: "src-tauri -> target"
+          workspaces: "crates -> target"
           key: android-${{ matrix.abi }}
           cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
           save-if: ${{ github.event_name != 'release' }}
@@ -179,7 +181,7 @@ jobs:
           secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
 
       - name: Check that Cargo.lock matches the manifests
-        working-directory: src-tauri
+        working-directory: crates
         run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Build Android release APK
@@ -264,6 +266,8 @@ jobs:
     name: Release (${{ matrix.platform }})
     needs: meta
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     env:
       SCCACHE_ENABLED: ${{ secrets.R2_CACHE_ACCESS_KEY_ID != '' }}
     strategy:
@@ -300,7 +304,7 @@ jobs:
       - name: Cache cargo registry
         uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
         with:
-          workspaces: "src-tauri -> target"
+          workspaces: "crates -> target"
           key: ${{ matrix.target }}
           cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
           save-if: ${{ github.event_name != 'release' }}
@@ -329,32 +333,89 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libwayland-dev \
+            libfuse2 \
             pkg-config \
             xdg-utils \
             file
 
+      - name: Setup release packaging tools (Linux)
+        if: startsWith(matrix.os, 'ubuntu') && github.event_name == 'release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.platform }}" in
+            linux/x64)
+              nfpm_asset=nfpm_2.48.0_Linux_x86_64.tar.gz
+              nfpm_sha256=6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750
+              appimage_arch=x86_64
+              ;;
+            linux/arm64)
+              nfpm_asset=nfpm_2.48.0_Linux_arm64.tar.gz
+              nfpm_sha256=a9a75213763783b7669719e505474c748c5ad7dc66591a195619deb50f85c2f4
+              appimage_arch=aarch64
+              ;;
+            *)
+              echo "::error::Unsupported Linux platform ${{ matrix.platform }}"
+              exit 1
+              ;;
+          esac
+          tools_dir="$RUNNER_TEMP/release-tools"
+          mkdir -p "$tools_dir"
+          curl -fsSL -o "$RUNNER_TEMP/nfpm.tar.gz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v2.48.0/$nfpm_asset"
+          echo "$nfpm_sha256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$tools_dir" nfpm
+          curl -fsSL -o "$tools_dir/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-${appimage_arch}.AppImage"
+          chmod +x "$tools_dir/nfpm" "$tools_dir/appimagetool"
+          echo "$tools_dir" >> "$GITHUB_PATH"
+
+      - name: Setup minisign and signing key
+        if: github.event_name == 'release' && secrets.MINISIGN_PRIVATE_KEY != ''
+        shell: bash
+        env:
+          MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1; then
+            if [[ "$RUNNER_OS" == "macOS" ]]; then
+              brew install minisign
+            elif [[ "$RUNNER_OS" == "Linux" ]]; then
+              sudo apt-get install -y minisign
+            else
+              choco install minisign -y --no-progress
+            fi
+          fi
+          key_path="$RUNNER_TEMP/minisign.key"
+          umask 077
+          printf '%s\n' "$MINISIGN_PRIVATE_KEY" > "$key_path"
+          chmod 600 "$key_path" || true
+          echo "RISUKO_MINISIGN_KEY_PATH=$key_path" >> "$GITHUB_ENV"
+
       - name: Check that Cargo.lock matches the manifests
         shell: bash
-        working-directory: src-tauri
+        working-directory: crates
         run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Build native desktop binary
-        working-directory: src-tauri
+        working-directory: crates
         run: node ../scripts/cargo-env.mjs cargo build --profile ${{ needs.meta.outputs.cargo_profile }} --locked --target ${{ matrix.target }} --bin risuko
         env:
-          RISUKO_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          RISUKO_UPDATER_PUBKEY: ${{ secrets.RISUKO_UPDATER_PUBKEY }}
 
       - name: Bundle native desktop artifacts
         run: node scripts/bundle-desktop.mjs --target ${{ matrix.target }} --profile ${{ needs.meta.outputs.cargo_profile }} ${{ github.event_name == 'release' && runner.os == 'macOS' && '--dmg' || '' }}
+        env:
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
 
       - name: Verify local bundle output exists
         shell: bash
         run: |
           set -euo pipefail
-          bundle_dir="src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/bundle"
+          bundle_dir="crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/bundle"
           if [ ! -d "$bundle_dir" ]; then
             echo "::error::No bundle output found at $bundle_dir"
-            ls -la "src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}" || true
+            ls -la "crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}" || true
             exit 1
           fi
           find "$bundle_dir" -maxdepth 3 -type f | sed 's/^/built: /'
@@ -460,10 +521,20 @@ jobs:
       - name: Sign Windows portable exe
         if: runner.os == 'Windows' && github.event_name == 'release' && secrets.MINISIGN_PRIVATE_KEY != ''
         shell: bash
+        env:
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$PORTABLE_ASSET" -x "$PORTABLE_ASSET.sig"
+          printf '%s\n' "${MINISIGN_PASSWORD:-}" | minisign -S -s "$RUNNER_TEMP/minisign.key" -m "$PORTABLE_ASSET" -t "file:${PORTABLE_ASSET}	version:${VERSION}" -x "$PORTABLE_ASSET.raw.sig"
+          node -e 'const fs = require("node:fs"); const raw = fs.readFileSync(process.argv[1], "utf8").trim(); fs.writeFileSync(process.argv[2], Buffer.from(raw, "utf8").toString("base64") + "\n");' "$PORTABLE_ASSET.raw.sig" "$PORTABLE_ASSET.sig"
+          rm -f "$PORTABLE_ASSET.raw.sig"
           test -s "$PORTABLE_ASSET.sig"
+
+      - name: Clean up minisign key
+        if: always() && github.event_name == 'release'
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/minisign.key"
 
       - name: Upload Windows portable exe to GitHub Release
         if: runner.os == 'Windows' && github.event_name == 'release'
@@ -491,7 +562,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          dmg_dir="src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/bundle/dmg"
+          dmg_dir="crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/bundle/dmg"
           if [ -d "$dmg_dir" ]; then
             echo "== DMG bundle directory =="
             ls -la "$dmg_dir" || true
@@ -513,6 +584,8 @@ jobs:
     name: Release (cli ${{ matrix.platform }})
     needs: meta
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.meta.outputs.cli_matrix) }}
@@ -542,8 +615,8 @@ jobs:
 
       - name: Build risuko-cli binary
         if: runner.os != 'Linux'
-        working-directory: src-tauri
-        run: cargo build --profile ${{ needs.meta.outputs.cargo_profile }} --locked --target ${{ matrix.target }} -p risuko-cli
+        working-directory: crates
+        run: node ../scripts/cargo-env.mjs cargo build --profile ${{ needs.meta.outputs.cargo_profile }} --locked --target ${{ matrix.target }} -p risuko-cli
 
       - name: Build risuko-cli binary (glibc 2.17)
         if: runner.os == 'Linux'
@@ -557,7 +630,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bin="src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko"
+          bin="crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko"
           chmod +x "$bin"
           case "${{ matrix.platform }}" in
             darwin/arm64) label="darwin-arm64" ;;
@@ -566,7 +639,7 @@ jobs:
             linux/arm64)  label="linux-arm64" ;;
             *)            label="${{ matrix.target }}" ;;
           esac
-          tar czf "risuko-cli-${label}.tar.gz" -C "$(dirname "$bin")" risuko
+          GZIP=-9 tar czf "risuko-cli-${label}.tar.gz" -C "$(dirname "$bin")" risuko
           echo "CLI_ASSET=risuko-cli-${label}.tar.gz" >> "$GITHUB_ENV"
 
       - name: Cache nfpm
@@ -581,7 +654,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.meta.outputs.version }}
-          CLI_BINARY: src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko
+          CLI_BINARY: crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko
         run: |
           set -euo pipefail
           case "${{ matrix.platform }}" in
@@ -612,7 +685,7 @@ jobs:
           install -Dm755 "$CLI_BINARY" nfpm-staging/risuko-cli
           mkdir -p cli-packages
           for packager in deb rpm; do
-            "$cache_dir/nfpm" package --config src-tauri/risuko-cli/nfpm.yaml \
+            "$cache_dir/nfpm" package --config crates/risuko-cli/nfpm.yaml \
               --packager "$packager" --target cli-packages/
           done
 
@@ -628,7 +701,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $bin = "src-tauri/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko.exe"
+          $bin = "crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko.exe"
           $label = "win32-x64"
           if ("${{ matrix.target }}" -match "aarch64") { $label = "win32-arm64" }
           Compress-Archive -Path $bin -DestinationPath "risuko-cli-${label}.zip"
@@ -665,6 +738,8 @@ jobs:
     needs: [meta, release]
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

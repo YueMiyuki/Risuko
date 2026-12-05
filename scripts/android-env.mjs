@@ -196,7 +196,7 @@ if (prebuildTargets.length > 0) {
 	const cargoArgs = [
 		"build",
 		"--manifest-path",
-		join(projectRoot, "src-tauri", "Cargo.toml"),
+		join(projectRoot, "crates", "Cargo.toml"),
 		"--locked",
 		"-p",
 		"risuko-mobile",

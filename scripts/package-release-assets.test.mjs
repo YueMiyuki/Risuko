@@ -138,7 +138,7 @@ test("packages Windows signed setup and portable executables", () => {
 		write(join(bundleDir, "nsis", "Risuko-setup.exe"), "windows-setup");
 		write(join(bundleDir, "nsis", "Risuko-setup.exe.sig"), "windows-signature");
 		write(
-			join(root, "src-tauri", "target", "x86_64-pc-windows-msvc", "release", "Risuko.exe"),
+			join(root, "crates", "target", "x86_64-pc-windows-msvc", "release", "Risuko.exe"),
 			"windows-portable",
 		);
 
@@ -218,7 +218,7 @@ test("treats an explicitly manual tag ref as an unsigned Actions artifact build"
 
 test("supports packaging non-default Cargo profiles such as release-fast", () => {
 	withFixture((root) => {
-		const cargoTarget = join(root, "src-tauri", "target");
+		const cargoTarget = join(root, "crates", "target");
 		const outputDir = join(root, "out");
 		write(
 			join(

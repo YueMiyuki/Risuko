@@ -1,0 +1,29 @@
+name: risuko
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+section: net
+priority: optional
+maintainer: YueMiyuki
+description: A full-featured download manager
+vendor: YueMiyuki
+homepage: https://risuko.app
+license: MIT
+contents:
+  - src: ${STAGE_DIR}/usr/bin/risuko
+    dst: /usr/bin/risuko
+    file_info:
+      mode: 0755
+  - src: ${STAGE_DIR}/usr/share/applications/app.risuko.Risuko.desktop
+    dst: /usr/share/applications/app.risuko.Risuko.desktop
+  - src: ${STAGE_DIR}/usr/share/metainfo/app.risuko.Risuko.metainfo.xml
+    dst: /usr/share/metainfo/app.risuko.Risuko.metainfo.xml
+  - src: ${STAGE_DIR}/usr/share/icons/hicolor/128x128/apps/app.risuko.Risuko.png
+    dst: /usr/share/icons/hicolor/128x128/apps/app.risuko.Risuko.png
+  - src: ${ROOT_DIR}/LICENSE
+    dst: /usr/share/licenses/risuko/LICENSE
+    type: license
+    packager: rpm
+  - src: ${ROOT_DIR}/LICENSE
+    dst: /usr/share/doc/risuko/copyright
+    packager: deb

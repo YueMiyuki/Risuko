@@ -174,7 +174,7 @@ test("buildCargoEnv wires sccache, nightly threads, and target linker without cl
 	assert.equal(env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER, "clang");
 	assert.equal(
 		env.CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS,
-		"-Z threads=0 -C link-arg=-fuse-ld=mold -C force-unwind-tables=no -C llvm-args=-enable-machine-outliner=always -Z merge-functions=aliases -Z fmt-debug=shallow -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all",
+		"-Z threads=0 -C link-arg=-fuse-ld=mold -C force-unwind-tables=no -C llvm-args=-enable-machine-outliner=always -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none -C link-arg=-Wl,--gc-sections -C link-arg=-Wl,--icf=all",
 	);
 
 	const preserved = buildCargoEnv({
@@ -221,7 +221,7 @@ test("applies release size flags only on release and release-fast builds", () =>
 	});
 	assert.equal(
 		rel.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS,
-		"-Z threads=0 -C force-unwind-tables=no -C llvm-args=-enable-machine-outliner=always -Z merge-functions=aliases -Z fmt-debug=shallow -C link-arg=-Wl,-dead_strip",
+		"-Z threads=0 -C force-unwind-tables=no -C llvm-args=-enable-machine-outliner=always -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none -C link-arg=-Wl,-dead_strip",
 	);
 });
 

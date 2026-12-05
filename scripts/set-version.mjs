@@ -58,13 +58,13 @@ function tableBody(text, header) {
 	return [start, next ? start + next.index : text.length];
 }
 
-function workspaceCrates(tauriDir) {
-	const manifests = [join(tauriDir, "Cargo.toml")];
+function workspaceCrates(cratesDir) {
+	const manifests = [join(cratesDir, "Cargo.toml")];
 	const members = readFileSync(manifests[0], "utf8").match(
 		/^members\s*=\s*\[([^\]]*)\]/m,
 	);
 	for (const member of members?.[1].match(/"([^"]+)"/g) ?? []) {
-		manifests.push(join(tauriDir, member.slice(1, -1), "Cargo.toml"));
+		manifests.push(join(cratesDir, member.slice(1, -1), "Cargo.toml"));
 	}
 	const names = [];
 	for (const manifest of manifests) {
@@ -116,7 +116,7 @@ function updateCargoLock(path, crates, version, changes) {
 export function setVersion(root, rawVersion) {
 	const version = normalizeVersion(rawVersion);
 	const changes = [];
-	const tauriDir = join(root, "src-tauri");
+	const cratesDir = join(root, "crates");
 
 	updateJson(join(root, "package.json"), version, changes);
 	for (const dir of [
@@ -132,10 +132,10 @@ export function setVersion(root, rawVersion) {
 		}
 	}
 
-	setWorkspaceVersion(join(tauriDir, "Cargo.toml"), version, changes);
+	setWorkspaceVersion(join(cratesDir, "Cargo.toml"), version, changes);
 	updateCargoLock(
-		join(tauriDir, "Cargo.lock"),
-		workspaceCrates(tauriDir),
+		join(cratesDir, "Cargo.lock"),
+		workspaceCrates(cratesDir),
 		version,
 		changes,
 	);
