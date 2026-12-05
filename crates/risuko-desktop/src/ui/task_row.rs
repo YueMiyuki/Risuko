@@ -1,3 +1,5 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -57,7 +59,10 @@ fn action_icon_btn(
                 palette.text_1
             })
         })
-        .on_click(on_click)
+        .on_click(move |ev, window, cx| {
+            cx.stop_propagation();
+            on_click(ev, window, cx);
+        })
         .child(Icon::new(icon).size(px(13.5)))
 }
 
@@ -116,11 +121,11 @@ pub fn render_task_row(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let scheduled_at = task
-        .get("scheduledAt")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let scheduled_at = format_scheduled_start(task, now_secs);
 
     let eta = if status == "active" && dl_speed > 0 && total > completed {
         format_eta(total - completed, dl_speed)
@@ -364,6 +369,7 @@ pub fn render_task_row(
                             .opacity(0.0)
                             .group_hover(group_name.clone(), |s| s.opacity(0.55))
                             .on_click(move |ev, window, cx| {
+                                cx.stop_propagation();
                                 if ev.modifiers().shift {
                                     on_dn(gid_dn.clone(), window, cx);
                                 } else {
@@ -518,7 +524,10 @@ pub fn render_task_row(
                     .text_size(px(11.))
                     .text_color(palette.text_3)
                     .hover(|s| s.text_color(palette.text_2))
-                    .on_click(move |_, window, cx| on_files(gid_files.clone(), window, cx))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_files(gid_files.clone(), window, cx);
+                    })
                     .child(
                         Icon::new(if files_collapsed {
                             IconName::ChevronRight
@@ -626,4 +635,62 @@ pub fn render_task_row(
     }
 
     row
+}
+
+fn format_epoch_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02} UTC")
+}
+
+fn format_scheduled_start(task: &Value, now_secs: u64) -> Option<String> {
+    let start_at = task_u64(task, "startAt");
+    if start_at > 0 {
+        let formatted = format_epoch_utc(start_at);
+        if start_at > now_secs {
+            return Some(format!(
+                "{formatted} ({})",
+                format_eta(start_at - now_secs, 1)
+            ));
+        }
+        return Some(formatted);
+    }
+    task.get("scheduledAt")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn formats_start_at_epoch_seconds() {
+        assert_eq!(format_epoch_utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(format_epoch_utc(1_709_251_200), "2024-03-01 00:00 UTC");
+        assert_eq!(format_epoch_utc(1_709_164_800), "2024-02-29 00:00 UTC");
+        let task = json!({ "startAt": "1709251200" });
+        assert_eq!(
+            format_scheduled_start(&task, 1_709_247_600).as_deref(),
+            Some("2024-03-01 00:00 UTC (1h 0m)")
+        );
+        assert_eq!(
+            format_scheduled_start(&task, 1_709_251_200).as_deref(),
+            Some("2024-03-01 00:00 UTC")
+        );
+    }
 }

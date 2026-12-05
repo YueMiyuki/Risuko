@@ -1,4 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
@@ -17,7 +19,20 @@ use risuko_core::RisukoCore;
 
 use crate::ui::motion::segmented_pill_overlay;
 use crate::ui::theme::RisukoPalette;
-use crate::ui::{control_input, prompt_directory, prompt_files, run_on_core, BoxUiAction};
+use crate::ui::{
+    control_input, copy_to_clipboard, prompt_directory, prompt_files, run_on_core, BoxUiAction,
+};
+
+static NEXT_TORRENT_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_job_id() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = NEXT_TORRENT_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("tor-{now}-{seq}")
+}
 
 pub struct CreateTorrentView {
     core: Arc<RisukoCore>,
@@ -68,13 +83,9 @@ impl CreateTorrentView {
         let comment_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t.t("task.task-bittorrent-comment")));
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
         Self {
             core,
-            job_id: format!("tor-{now}"),
+            job_id: next_job_id(),
             source_input,
             output_dir_input,
             trackers_input,
@@ -111,6 +122,9 @@ impl CreateTorrentView {
     }
 
     fn start_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let path = self.source_input.read(cx).value().trim().to_string();
         let output_dir = self.output_dir_input.read(cx).value().trim().to_string();
         if path.is_empty() || output_dir.is_empty() {
@@ -140,6 +154,10 @@ impl CreateTorrentView {
             private: self.private,
             seed: self.seed,
         };
+        self.job_id = next_job_id();
+        if let Ok(mut slot) = self.progress.lock() {
+            *slot = (0, 0);
+        }
         self.busy = true;
         self.error = None;
         self.result = None;
@@ -155,6 +173,21 @@ impl CreateTorrentView {
             })
             .await
         });
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let keep_going = this
+                .update(cx, |v, cx| {
+                    cx.notify();
+                    v.busy
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |v, cx| {
@@ -442,6 +475,7 @@ impl Render for CreateTorrentView {
                     })
                     .when_some(self.result.clone(), |col, res| {
                         let mag = res.magnet.clone();
+                        let seed_err = res.seed_error.clone().filter(|s| !s.trim().is_empty());
                         col.child(
                             v_flex()
                                 .p(px(10.))
@@ -457,6 +491,14 @@ impl Render for CreateTorrentView {
                                         res.output
                                     ),
                                 ))
+                                .when_some(seed_err, |card, warn_msg| {
+                                    card.child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.warning)
+                                            .child(warn_msg),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .id("ctor-copy-magnet")
@@ -472,11 +514,9 @@ impl Render for CreateTorrentView {
                                         .cursor_pointer()
                                         .text_size(px(11.5))
                                         .text_color(palette.text_1)
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(
-                                                gpui_kit::ClipboardItem::new_string(mag.clone()),
-                                            );
-                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            copy_to_clipboard(&this.core, mag.clone(), cx);
+                                        }))
                                         .child(Icon::new(IconName::Copy).size(px(12.)))
                                         .child(t.t("task.create-torrent-magnet")),
                                 ),

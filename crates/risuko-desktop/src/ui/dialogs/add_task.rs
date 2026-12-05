@@ -50,6 +50,8 @@ struct QueuedBatchItem {
     kind: QueuedItemKind,
 }
 
+const MAX_PREVIEW_FILES_SHOWN: usize = 200;
+
 enum QueuedItemKind {
     Uri {
         uri: String,
@@ -64,6 +66,7 @@ enum QueuedItemKind {
         label: String,
         resolving: bool,
         files: Vec<(usize, String, u64)>,
+        total_file_count: usize,
         selected_indices: BTreeSet<usize>,
     },
     File {
@@ -71,6 +74,7 @@ enum QueuedItemKind {
         label: String,
         file_kind: FileBatchKind,
         files: Vec<(usize, String, u64)>,
+        total_file_count: usize,
         selected_indices: BTreeSet<usize>,
         preview_disabled: bool,
     },
@@ -317,6 +321,39 @@ impl AddTaskView {
         id
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn open_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let rx = prompt_files(true, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |v, cx| {
+                    let list: Vec<String> = paths
+                        .into_iter()
+                        .filter(|p| {
+                            p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                                matches!(
+                                    ext.to_ascii_lowercase().as_str(),
+                                    "torrent" | "nzb" | "meta4" | "metalink"
+                                )
+                            })
+                        })
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    if !list.is_empty() {
+                        v.set_local_files(list, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn set_local_files(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         let mut added = false;
         let mut pending_torrents: Vec<(u64, String)> = Vec::new();
@@ -347,6 +384,7 @@ impl AddTaskView {
                     label,
                     file_kind,
                     files: Vec::new(),
+                    total_file_count: 0,
                     selected_indices: BTreeSet::new(),
                     preview_disabled: false,
                 },
@@ -377,6 +415,7 @@ impl AddTaskView {
                         let QueuedItemKind::File {
                             label,
                             files,
+                            total_file_count,
                             selected_indices,
                             preview_disabled,
                             ..
@@ -385,6 +424,7 @@ impl AddTaskView {
                             return;
                         };
                         *preview_disabled = payload.preview_disabled;
+                        *total_file_count = payload.file_count;
                         if !payload.preview_disabled {
                             files.clear();
                             selected_indices.clear();
@@ -393,6 +433,9 @@ impl AddTaskView {
                                 let name = if f.path.is_empty() { f.name } else { f.path };
                                 files.push((idx, name, f.length.max(0) as u64));
                                 selected_indices.insert(idx);
+                            }
+                            if *total_file_count < files.len() {
+                                *total_file_count = files.len();
                             }
                             if files.len() == 1 {
                                 *label = files[0].1.clone();
@@ -434,6 +477,7 @@ impl AddTaskView {
                     };
                     let QueuedItemKind::File {
                         files,
+                        total_file_count,
                         selected_indices,
                         preview_disabled,
                         ..
@@ -443,11 +487,15 @@ impl AddTaskView {
                     };
                     files.clear();
                     selected_indices.clear();
+                    *total_file_count = payload.file_count;
                     for (i, f) in payload.files.into_iter().enumerate() {
                         let idx = i + 1;
                         let name = if f.path.is_empty() { f.name } else { f.path };
                         files.push((idx, name, f.length.max(0) as u64));
                         selected_indices.insert(idx);
+                    }
+                    if *total_file_count < files.len() {
+                        *total_file_count = files.len();
                     }
                     *preview_disabled = false;
                     cx.notify();
@@ -519,6 +567,7 @@ impl AddTaskView {
                         label,
                         resolving: false,
                         files: Vec::new(),
+                        total_file_count: 0,
                         selected_indices: BTreeSet::new(),
                     },
                 });
@@ -618,9 +667,11 @@ impl AddTaskView {
         *resolving = true;
         item.error = None;
         let magnet = uri.clone();
+        let resolve_opts = self.build_shared_options(cx);
+        let opts_val = (!resolve_opts.is_empty()).then_some(Value::Object(resolve_opts));
         cx.notify();
         let rx = run_on_core(&self.core, |core| async move {
-            core.resolve_magnet(&magnet, None).await
+            core.resolve_magnet(&magnet, opts_val).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
@@ -629,6 +680,7 @@ impl AddTaskView {
                     if let QueuedItemKind::Magnet {
                         resolving,
                         files,
+                        total_file_count,
                         selected_indices,
                         label,
                         ..
@@ -661,6 +713,12 @@ impl AddTaskView {
                                         }
                                     }
                                 }
+                                *total_file_count = val
+                                    .get("fileCount")
+                                    .and_then(Value::as_u64)
+                                    .map(|n| n as usize)
+                                    .unwrap_or(files.len())
+                                    .max(files.len());
                             }
                             Ok(Err(e)) => it.error = Some(e),
                             Err(_) => {}
@@ -719,7 +777,7 @@ impl AddTaskView {
                     return;
                 }
                 let opts = self.build_shared_options(cx);
-                let outs = (!form_out.is_empty()).then(|| vec![form_out]);
+                let out = (!form_out.is_empty()).then_some(form_out);
                 self.busy = true;
                 self.status_msg = None;
                 cx.notify();
@@ -727,7 +785,7 @@ impl AddTaskView {
                     if !dir.is_empty() {
                         let _ = core.record_history_directory(&dir).await;
                     }
-                    core.add_uri(parsed.uris, outs, Some(Value::Object(opts)))
+                    core.add_mirror_uri(parsed.uris, out, Some(Value::Object(opts)))
                         .await
                 });
                 cx.spawn_in(window, async move |this, cx| {
@@ -908,10 +966,21 @@ impl AddTaskView {
                                 if force_ytdlp {
                                     opts.insert("force-ytdlp".into(), Value::String("true".into()));
                                 }
-                                let outs = out.map(|o| vec![o]);
-                                match core.add_uri(uris, outs, Some(Value::Object(opts))).await {
-                                    Ok(_) => succeeded_ids.push(id),
-                                    Err(e) => failed.push((id, e)),
+                                if uris.len() > 1 && !force_ytdlp {
+                                    match core
+                                        .add_mirror_uri(uris, out, Some(Value::Object(opts)))
+                                        .await
+                                    {
+                                        Ok(_) => succeeded_ids.push(id),
+                                        Err(e) => failed.push((id, e)),
+                                    }
+                                } else {
+                                    let outs = out.map(|o| vec![o]);
+                                    match core.add_uri(uris, outs, Some(Value::Object(opts))).await
+                                    {
+                                        Ok(_) => succeeded_ids.push(id),
+                                        Err(e) => failed.push((id, e)),
+                                    }
                                 }
                             }
                             SubmitJob::File {
@@ -1396,6 +1465,7 @@ impl Render for AddTaskView {
                         uri,
                         resolving,
                         files,
+                        total_file_count,
                         selected_indices,
                         ..
                     } => {
@@ -1439,14 +1509,15 @@ impl Render for AddTaskView {
                                     }),
                             );
                         } else {
-                            let total_files = files.len();
+                            let total_files = (*total_file_count).max(files.len());
                             let sel_count = selected_indices.len();
+                            let shown_count = files.len().min(MAX_PREVIEW_FILES_SHOWN);
                             let mut list = v_flex()
                                 .id(SharedString::from(format!("add-magnet-files-{item_id}")))
                                 .gap(px(4.))
                                 .max_h(px(130.))
                                 .overflow_y_scroll();
-                            for (f_idx, name, len) in files.iter().take(40) {
+                            for (f_idx, name, len) in files.iter().take(MAX_PREVIEW_FILES_SHOWN) {
                                 let file_idx = *f_idx;
                                 let checked = selected_indices.contains(&file_idx);
                                 list = list.child(
@@ -1491,6 +1562,14 @@ impl Render for AddTaskView {
                                         ),
                                 );
                             }
+                            if total_files > shown_count {
+                                list = list.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_3)
+                                        .child(format!("{shown_count} / {total_files}")),
+                                );
+                            }
                             body = body
                                 .child(div().text_size(px(11.)).text_color(palette.text_3).child(
                                     t.t_args(
@@ -1509,6 +1588,7 @@ impl Render for AddTaskView {
                         path,
                         file_kind,
                         files,
+                        total_file_count,
                         selected_indices,
                         preview_disabled,
                         ..
@@ -1551,14 +1631,15 @@ impl Render for AddTaskView {
                                     .child(t.t("task.torrent-preview-anyway")),
                             );
                         } else if !files.is_empty() {
-                            let total_files = files.len();
+                            let total_files = (*total_file_count).max(files.len());
                             let sel_count = selected_indices.len();
+                            let shown_count = files.len().min(MAX_PREVIEW_FILES_SHOWN);
                             let mut list = v_flex()
                                 .id(SharedString::from(format!("add-torrent-files-{item_id}")))
                                 .gap(px(4.))
                                 .max_h(px(130.))
                                 .overflow_y_scroll();
-                            for (f_idx, name, len) in files.iter().take(40) {
+                            for (f_idx, name, len) in files.iter().take(MAX_PREVIEW_FILES_SHOWN) {
                                 let file_idx = *f_idx;
                                 let checked = selected_indices.contains(&file_idx);
                                 list = list.child(
@@ -1601,6 +1682,14 @@ impl Render for AddTaskView {
                                                 .text_color(palette.text_3)
                                                 .child(bytes_to_size(*len)),
                                         ),
+                                );
+                            }
+                            if total_files > shown_count {
+                                list = list.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(palette.text_3)
+                                        .child(format!("{shown_count} / {total_files}")),
                                 );
                             }
                             body = body
@@ -1809,38 +1898,7 @@ impl Render for AddTaskView {
                                 .text_size(px(11.))
                                 .text_color(palette.text_1)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.busy {
-                                        return;
-                                    }
-                                    let rx = prompt_files(true, cx);
-                                    cx.spawn_in(window, async move |this, cx| {
-                                        if let Ok(Ok(Some(paths))) = rx.await {
-                                            let _ = this.update(cx, |v, cx| {
-                                                let list: Vec<String> = paths
-                                                    .into_iter()
-                                                    .filter(|p| {
-                                                        p.extension()
-                                                            .and_then(|e| e.to_str())
-                                                            .is_some_and(|ext| {
-                                                                matches!(
-                                                                    ext.to_ascii_lowercase()
-                                                                        .as_str(),
-                                                                    "torrent"
-                                                                        | "nzb"
-                                                                        | "meta4"
-                                                                        | "metalink"
-                                                                )
-                                                            })
-                                                    })
-                                                    .map(|p| p.to_string_lossy().into_owned())
-                                                    .collect();
-                                                if !list.is_empty() {
-                                                    v.set_local_files(list, cx);
-                                                }
-                                            });
-                                        }
-                                    })
-                                    .detach();
+                                    this.open_file_picker(window, cx);
                                 }))
                                 .child(t.t("app.browse"))
                                 .test_support(),

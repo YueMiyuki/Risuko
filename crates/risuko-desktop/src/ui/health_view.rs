@@ -10,7 +10,7 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window,
 };
-use risuko_core::health::{HealthPlatformContext, HealthReport, HealthStatus};
+use risuko_core::health::{HealthCategory, HealthPlatformContext, HealthReport, HealthStatus};
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
@@ -129,13 +129,18 @@ impl HealthView {
         self.loading = true;
         self.notice = None;
         cx.notify();
-        let platform = HealthPlatformContext {
-            autostart_enabled: Some(os_services::is_autostart_enabled()),
-            sleep_inhibit_active: os_services::sleep_inhibit_active(),
-            vault_enabled: false,
-        };
+        let sleep_inhibit_active = os_services::sleep_inhibit_active();
+        let is_single = category.is_some();
         let cats = category.map(|c| vec![c]);
-        let rx = run_on_core(&self.core, |core| async move {
+        let rx = run_on_core(&self.core, move |core| async move {
+            let autostart_enabled = tokio::task::spawn_blocking(os_services::is_autostart_enabled)
+                .await
+                .ok();
+            let platform = HealthPlatformContext {
+                autostart_enabled,
+                sleep_inhibit_active,
+                vault_enabled: false,
+            };
             core.run_health_checks(cats.as_deref(), slow_probes, platform)
                 .await
         });
@@ -153,7 +158,15 @@ impl HealthView {
                         }
                         v.initialized_groups = true;
                     }
-                    v.report = Some(rep);
+                    if is_single {
+                        if let Some(existing) = v.report.as_mut() {
+                            merge_health_report(existing, rep);
+                        } else {
+                            v.report = Some(rep);
+                        }
+                    } else {
+                        v.report = Some(rep);
+                    }
                     v.last_run_at = Some(Instant::now());
                 }
                 cx.notify();
@@ -288,9 +301,9 @@ impl Render for HealthView {
                                     .text_size(px(12.))
                                     .text_color(palette.text_1)
                                     .hover(|s| s.bg(palette.surface_2))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_logs = true;
-                                        this.log_inspector.update(cx, |v, cx| v.reload(cx));
+                                        this.log_inspector.update(cx, |v, cx| v.reload(window, cx));
                                         cx.notify();
                                     }))
                                     .child(Icon::new(IconName::FileText).size(px(13.)))
@@ -664,5 +677,81 @@ fn status_color(status: HealthStatus, palette: RisukoPalette) -> gpui_kit::Hsla 
         HealthStatus::Warn => palette.warning,
         HealthStatus::Fail => palette.danger,
         HealthStatus::Skipped => palette.text_3,
+    }
+}
+
+fn status_rank(status: HealthStatus) -> u8 {
+    match status {
+        HealthStatus::Ok => 0,
+        HealthStatus::Skipped => 1,
+        HealthStatus::Warn => 2,
+        HealthStatus::Fail => 3,
+    }
+}
+
+fn compute_overall_status(categories: &[HealthCategory]) -> HealthStatus {
+    let mut overall = HealthStatus::Ok;
+    for cat in categories {
+        if status_rank(cat.status) > status_rank(overall) {
+            overall = cat.status;
+        }
+    }
+    overall
+}
+
+fn merge_health_report(existing: &mut HealthReport, incoming: HealthReport) {
+    for cat in incoming.categories {
+        if let Some(slot) = existing.categories.iter_mut().find(|c| c.id == cat.id) {
+            *slot = cat;
+        } else {
+            existing.categories.push(cat);
+        }
+    }
+    existing.generated_at_ms = incoming.generated_at_ms;
+    existing.engine_running = incoming.engine_running;
+    existing.overall_status = compute_overall_status(&existing.categories);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_single_category_and_recomputes_overall_status() {
+        let mut base = HealthReport {
+            generated_at_ms: 1,
+            engine_running: true,
+            overall_status: HealthStatus::Fail,
+            categories: vec![
+                HealthCategory {
+                    id: "general",
+                    status: HealthStatus::Ok,
+                    checks: Vec::new(),
+                },
+                HealthCategory {
+                    id: "network",
+                    status: HealthStatus::Fail,
+                    checks: Vec::new(),
+                },
+            ],
+            log_path: String::new(),
+        };
+        let incoming = HealthReport {
+            generated_at_ms: 2,
+            engine_running: true,
+            overall_status: HealthStatus::Warn,
+            categories: vec![HealthCategory {
+                id: "network",
+                status: HealthStatus::Warn,
+                checks: Vec::new(),
+            }],
+            log_path: String::new(),
+        };
+        merge_health_report(&mut base, incoming);
+        assert_eq!(base.categories.len(), 2);
+        assert_eq!(base.generated_at_ms, 2);
+        assert_eq!(base.overall_status, HealthStatus::Warn);
+        assert_eq!(base.categories[0].id, "general");
+        assert_eq!(base.categories[1].status, HealthStatus::Warn);
     }
 }

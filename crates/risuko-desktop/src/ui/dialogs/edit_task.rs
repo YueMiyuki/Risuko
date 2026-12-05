@@ -38,6 +38,15 @@ pub struct EditTaskView {
     split_input: Entity<InputState>,
     seed_ratio_input: Entity<InputState>,
     seed_time_input: Entity<InputState>,
+    initial_out: String,
+    initial_dir: String,
+    initial_uri: String,
+    initial_trackers: String,
+    initial_dl_limit: String,
+    initial_ul_limit: String,
+    initial_split: String,
+    initial_seed_ratio: String,
+    initial_seed_time: String,
     busy: bool,
     error: Option<String>,
     on_done: BoxUiAction,
@@ -88,6 +97,15 @@ impl EditTaskView {
             split_input,
             seed_ratio_input,
             seed_time_input,
+            initial_out: String::new(),
+            initial_dir: String::new(),
+            initial_uri: String::new(),
+            initial_trackers: String::new(),
+            initial_dl_limit: String::new(),
+            initial_ul_limit: String::new(),
+            initial_split: String::new(),
+            initial_seed_ratio: String::new(),
+            initial_seed_time: String::new(),
             busy: false,
             error: None,
             on_done: Box::new(on_done),
@@ -95,6 +113,10 @@ impl EditTaskView {
         };
         view.load_existing(window, cx);
         view
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
     }
 
     fn load_existing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -110,28 +132,39 @@ impl EditTaskView {
                     if v.is_bt {
                         v.tab = EditTab::Trackers;
                     }
-                    let set = |ent: &Entity<InputState>,
-                               key: &str,
-                               window: &mut Window,
-                               cx: &mut Context<Self>| {
-                        if let Some(val) = snap.options.get(key).or_else(|| snap.task.get(key)) {
-                            let txt = match val {
+                    let get_str = |key: &str| -> String {
+                        snap.options
+                            .get(key)
+                            .or_else(|| snap.task.get(key))
+                            .map(|val| match val {
                                 Value::String(s) => s.clone(),
                                 Value::Number(n) => n.to_string(),
                                 _ => String::new(),
-                            };
-                            if !txt.is_empty() {
-                                ent.update(cx, |s, cx| s.set_value(txt, window, cx));
-                            }
+                            })
+                            .unwrap_or_default()
+                    };
+                    let set = |ent: &Entity<InputState>,
+                               val: &str,
+                               window: &mut Window,
+                               cx: &mut Context<Self>| {
+                        if !val.is_empty() {
+                            ent.update(cx, |s, cx| s.set_value(val.to_string(), window, cx));
                         }
                     };
-                    set(&v.out_input, "out", window, cx);
-                    set(&v.dir_input, "dir", window, cx);
-                    set(&v.dl_limit_input, "max-download-limit", window, cx);
-                    set(&v.ul_limit_input, "max-upload-limit", window, cx);
-                    set(&v.split_input, "split", window, cx);
-                    set(&v.seed_ratio_input, "seed-ratio", window, cx);
-                    set(&v.seed_time_input, "seed-time", window, cx);
+                    v.initial_out = get_str("out");
+                    v.initial_dir = get_str("dir");
+                    v.initial_dl_limit = get_str("max-download-limit");
+                    v.initial_ul_limit = get_str("max-upload-limit");
+                    v.initial_split = get_str("split");
+                    v.initial_seed_ratio = get_str("seed-ratio");
+                    v.initial_seed_time = get_str("seed-time");
+                    set(&v.out_input, &v.initial_out, window, cx);
+                    set(&v.dir_input, &v.initial_dir, window, cx);
+                    set(&v.dl_limit_input, &v.initial_dl_limit, window, cx);
+                    set(&v.ul_limit_input, &v.initial_ul_limit, window, cx);
+                    set(&v.split_input, &v.initial_split, window, cx);
+                    set(&v.seed_ratio_input, &v.initial_seed_ratio, window, cx);
+                    set(&v.seed_time_input, &v.initial_seed_time, window, cx);
                     if let Some(uri) = snap
                         .task
                         .get("files")
@@ -143,8 +176,39 @@ impl EditTaskView {
                         .and_then(|u| u.get("uri"))
                         .and_then(Value::as_str)
                     {
+                        v.initial_uri = uri.trim().to_string();
                         v.uri_input
-                            .update(cx, |s, cx| s.set_value(uri.to_string(), window, cx));
+                            .update(cx, |s, cx| s.set_value(v.initial_uri.clone(), window, cx));
+                    }
+                    let existing_trackers: Vec<String> = snap
+                        .task
+                        .get("bittorrent")
+                        .and_then(|b| b.get("announceList"))
+                        .and_then(Value::as_array)
+                        .map(|tiers| {
+                            tiers
+                                .iter()
+                                .flat_map(|tier| tier.as_array().into_iter().flatten())
+                                .filter_map(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|list| !list.is_empty())
+                        .unwrap_or_else(|| {
+                            get_str("bt-tracker")
+                                .split([',', '\n'])
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        });
+                    if !existing_trackers.is_empty() {
+                        v.initial_trackers = existing_trackers.join("\n");
+                        v.trackers_input.update(cx, |s, cx| {
+                            s.set_value(v.initial_trackers.clone(), window, cx);
+                        });
                     }
                     cx.notify();
                 });
@@ -154,63 +218,83 @@ impl EditTaskView {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut opts = Map::new();
-        let pairs = [
-            (
-                "max-download-limit",
-                self.dl_limit_input.read(cx).value().trim().to_string(),
-            ),
-            (
-                "max-upload-limit",
-                self.ul_limit_input.read(cx).value().trim().to_string(),
-            ),
-            (
-                "split",
-                self.split_input.read(cx).value().trim().to_string(),
-            ),
-            (
-                "seed-ratio",
-                self.seed_ratio_input.read(cx).value().trim().to_string(),
-            ),
-            (
-                "seed-time",
-                self.seed_time_input.read(cx).value().trim().to_string(),
-            ),
-        ];
-        for (k, v) in pairs {
-            if !v.is_empty() {
-                opts.insert(k.to_string(), Value::String(v));
-            }
+        if self.busy {
+            return;
         }
-        let trackers_raw = self.trackers_input.read(cx).value().to_string();
-        let trackers_joined: String = trackers_raw
+        let mut opts = Map::new();
+        let dl_limit = self.dl_limit_input.read(cx).value().trim().to_string();
+        if dl_limit != self.initial_dl_limit {
+            let val = if dl_limit.is_empty() {
+                "0".to_string()
+            } else {
+                dl_limit
+            };
+            opts.insert("max-download-limit".into(), Value::String(val));
+        }
+        let ul_limit = self.ul_limit_input.read(cx).value().trim().to_string();
+        if ul_limit != self.initial_ul_limit {
+            let val = if ul_limit.is_empty() {
+                "0".to_string()
+            } else {
+                ul_limit
+            };
+            opts.insert("max-upload-limit".into(), Value::String(val));
+        }
+        let split = self.split_input.read(cx).value().trim().to_string();
+        if split != self.initial_split && !split.is_empty() {
+            opts.insert("split".into(), Value::String(split));
+        }
+        let seed_ratio = self.seed_ratio_input.read(cx).value().trim().to_string();
+        if seed_ratio != self.initial_seed_ratio && !seed_ratio.is_empty() {
+            opts.insert("seed-ratio".into(), Value::String(seed_ratio));
+        }
+        let seed_time = self.seed_time_input.read(cx).value().trim().to_string();
+        if seed_time != self.initial_seed_time && !seed_time.is_empty() {
+            opts.insert("seed-time".into(), Value::String(seed_time));
+        }
+
+        let mut patch = Map::new();
+        let out = self.out_input.read(cx).value().trim().to_string();
+        if !self.is_bt && out != self.initial_out && !out.is_empty() {
+            patch.insert("out".into(), json!(out));
+        }
+        let dir = self.dir_input.read(cx).value().trim().to_string();
+        if !self.is_bt && dir != self.initial_dir && !dir.is_empty() {
+            patch.insert("dir".into(), json!(dir));
+        }
+        let uri = self.uri_input.read(cx).value().trim().to_string();
+        if !self.is_bt && uri != self.initial_uri && !uri.is_empty() {
+            patch.insert("uris".into(), json!([uri]));
+        }
+        let trackers_lines: Vec<String> = self
+            .trackers_input
+            .read(cx)
+            .value()
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(",");
-        if !trackers_joined.is_empty() {
-            opts.insert("bt-tracker".into(), Value::String(trackers_joined));
+            .map(str::to_string)
+            .collect();
+        let trackers_norm = trackers_lines.join("\n");
+        if self.is_bt && trackers_norm != self.initial_trackers && !trackers_lines.is_empty() {
+            patch.insert("trackers".into(), json!(trackers_lines));
         }
 
-        let out = self.out_input.read(cx).value().trim().to_string();
-        let dir = self.dir_input.read(cx).value().trim().to_string();
+        if opts.is_empty() && patch.is_empty() {
+            (self.on_done)(window, cx);
+            return;
+        }
+
         let gid = self.gid.clone();
         self.busy = true;
+        self.error = None;
         cx.notify();
         let rx = run_on_core(&self.core, |core| async move {
             if !opts.is_empty() {
                 core.change_task_option(&gid, opts).await?;
             }
-            if !out.is_empty() || !dir.is_empty() {
-                let mut patch = Map::new();
-                if !out.is_empty() {
-                    patch.insert("out".into(), json!(out));
-                }
-                if !dir.is_empty() {
-                    patch.insert("dir".into(), json!(dir));
-                }
-                let _ = core.update_task(&gid, Value::Object(patch)).await;
+            if !patch.is_empty() {
+                core.update_task(&gid, Value::Object(patch)).await?;
             }
             Ok::<(), String>(())
         });
@@ -392,7 +476,9 @@ impl Render for EditTaskView {
                             .text_color(palette.text_3)
                             .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                (this.on_cancel)(window, cx);
+                                if !this.busy {
+                                    (this.on_cancel)(window, cx);
+                                }
                             }))
                             .child(Icon::new(IconName::X).size(px(14.))),
                     ),
@@ -442,7 +528,9 @@ impl Render for EditTaskView {
                             .text_size(px(12.5))
                             .text_color(palette.text_1)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                (this.on_cancel)(window, cx);
+                                if !this.busy {
+                                    (this.on_cancel)(window, cx);
+                                }
                             }))
                             .child(t.t("app.cancel")),
                     )

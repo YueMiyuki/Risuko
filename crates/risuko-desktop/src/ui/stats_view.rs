@@ -61,7 +61,9 @@ pub struct StatsView {
     speed_dir: SpeedDir,
     protocol_filter: Option<String>,
     timeline: Option<StatsTimelineView>,
+    error: Option<String>,
     loading: bool,
+    reload_seq: u64,
 }
 
 impl StatsView {
@@ -72,14 +74,19 @@ impl StatsView {
             speed_dir: SpeedDir::Both,
             protocol_filter: None,
             timeline: None,
+            error: None,
             loading: false,
+            reload_seq: 0,
         };
         s.reload(window, cx);
         s
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_seq = self.reload_seq.wrapping_add(1);
+        let seq = self.reload_seq;
         self.loading = true;
+        self.error = None;
         cx.notify();
         let preset = self.range;
         let rx = run_on_core(&self.core, move |core| async move {
@@ -88,8 +95,23 @@ impl StatsView {
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |v, cx| {
-                if let Ok(Ok(data)) = res {
-                    v.timeline = Some(data);
+                if v.reload_seq != seq {
+                    return;
+                }
+                match res {
+                    Ok(Ok(data)) => {
+                        if let Some(ref flt) = v.protocol_filter {
+                            if !data.protocol_totals.iter().any(|p| p.protocol == *flt) {
+                                v.protocol_filter = None;
+                            }
+                        }
+                        v.timeline = Some(data);
+                        v.error = None;
+                    }
+                    Ok(Err(e)) => {
+                        v.error = Some(e);
+                    }
+                    Err(_) => {}
                 }
                 v.loading = false;
                 cx.notify();
@@ -244,6 +266,21 @@ impl Render for StatsView {
             .px(px(36.))
             .py(px(20.))
             .gap(px(24.));
+
+        if let Some(err) = &self.error {
+            body_inner = body_inner.child(
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(palette.danger.opacity(0.10))
+                    .border_1()
+                    .border_color(palette.danger.opacity(0.35))
+                    .text_size(px(12.))
+                    .text_color(palette.danger)
+                    .child(err.clone()),
+            );
+        }
 
         if let Some(data) = &self.timeline {
             let proto_flt = self.protocol_filter.as_deref();
@@ -594,12 +631,16 @@ impl Render for StatsView {
                     }
                 })
                 .collect();
+            let dir_mode = self.speed_dir;
             let raw_max_s = speed_points
                 .iter()
-                .map(|p| p.1.max(p.2))
+                .map(|p| match dir_mode {
+                    SpeedDir::Down => p.1,
+                    SpeedDir::Up => p.2,
+                    SpeedDir::Both => p.1.max(p.2),
+                })
                 .fold(0.0_f64, f64::max);
             let scale_max_s = raw_max_s.max(1024.0);
-            let dir_mode = self.speed_dir;
             let dl_col: Hsla = rgb(0x14b8a6).into();
             let ul_col: Hsla = rgb(0xfb923c).into();
 

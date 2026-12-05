@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -16,8 +17,11 @@ use risuko_core::RisukoCore;
 use crate::shell::os_services;
 
 use super::motion::{mo_enter, EnterPreset};
+use super::run_on_core;
 use super::theme::RisukoPalette;
 use super::BoxUiAction;
+
+const MAX_RENDERED_LOG_ROWS: usize = 500;
 
 pub struct LogInspectorView {
     core: Arc<RisukoCore>,
@@ -27,6 +31,8 @@ pub struct LogInspectorView {
     search_input: Entity<InputState>,
     entries: Vec<LogEntry>,
     truncated: bool,
+    load_seq: u64,
+    search_seq: u64,
     on_close: Option<BoxUiAction>,
     _sub: Subscription,
 }
@@ -40,12 +46,28 @@ impl LogInspectorView {
     ) -> Self {
         let ph = core.i18n().t("health.logs-search-placeholder");
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-        let sub = cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.load_entries(cx);
-            }
-        });
-        let mut view = Self {
+        let sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.search_seq = this.search_seq.wrapping_add(1);
+                    let seq = this.search_seq;
+                    cx.spawn_in(window, async move |ent, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(200))
+                            .await;
+                        let _ = ent.update_in(cx, |v, window, cx| {
+                            if v.search_seq == seq {
+                                v.load_entries(window, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            },
+        );
+        Self {
             core,
             files: Vec::new(),
             selected_file: None,
@@ -53,38 +75,97 @@ impl LogInspectorView {
             search_input,
             entries: Vec::new(),
             truncated: false,
+            load_seq: 0,
+            search_seq: 0,
             on_close,
             _sub: sub,
-        };
-        view.reload(cx);
-        view
-    }
-
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.files = self.core.list_log_files().unwrap_or_default();
-        if self.selected_file.is_none() {
-            self.selected_file = self.files.first().map(|f| f.name.clone());
         }
-        self.load_entries(cx);
     }
 
-    fn load_entries(&mut self, cx: &mut Context<Self>) {
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_seq = self.load_seq.wrapping_add(1);
+        let seq = self.load_seq;
+        let preferred = self.selected_file.clone();
+        let levels: Option<Vec<String>> = self.level_filter.clone().map(|l| vec![l]);
+        let query = self.search_input.read(cx).value().to_string();
+        let rx = run_on_core(&self.core, move |core| async move {
+            tokio::task::spawn_blocking(move || {
+                let files = core.list_log_files().unwrap_or_default();
+                let selected = preferred
+                    .filter(|sel| files.iter().any(|f| f.name == *sel))
+                    .or_else(|| files.first().map(|f| f.name.clone()));
+                let read_res = selected.as_deref().map(|name| {
+                    let search_opt = (!query.trim().is_empty()).then_some(query.as_str());
+                    core.read_log_file(name, levels.as_deref(), search_opt)
+                });
+                (files, selected, read_res)
+            })
+            .await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok((files, selected, read_res))) = rx.await {
+                let _ = this.update(cx, |v, cx| {
+                    if v.load_seq != seq {
+                        return;
+                    }
+                    v.files = files;
+                    v.selected_file = selected;
+                    match read_res {
+                        Some(Ok(res)) => {
+                            v.entries = res.entries;
+                            v.truncated = res.truncated;
+                        }
+                        _ => {
+                            v.entries.clear();
+                            v.truncated = false;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_seq = self.load_seq.wrapping_add(1);
+        let seq = self.load_seq;
         let Some(name) = self.selected_file.clone() else {
             self.entries.clear();
+            self.truncated = false;
             cx.notify();
             return;
         };
         let query = self.search_input.read(cx).value().to_string();
-        let search_opt = (!query.trim().is_empty()).then_some(query.as_str());
         let levels: Option<Vec<String>> = self.level_filter.clone().map(|l| vec![l]);
-        if let Ok(res) = self
-            .core
-            .read_log_file(&name, levels.as_deref(), search_opt)
-        {
-            self.entries = res.entries;
-            self.truncated = res.truncated;
-        }
-        cx.notify();
+        let rx = run_on_core(&self.core, move |core| async move {
+            tokio::task::spawn_blocking(move || {
+                let search_opt = (!query.trim().is_empty()).then_some(query.as_str());
+                core.read_log_file(&name, levels.as_deref(), search_opt)
+            })
+            .await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(res)) = rx.await {
+                let _ = this.update(cx, |v, cx| {
+                    if v.load_seq != seq {
+                        return;
+                    }
+                    match res {
+                        Ok(data) => {
+                            v.entries = data.entries;
+                            v.truncated = data.truncated;
+                        }
+                        Err(_) => {
+                            v.entries.clear();
+                            v.truncated = false;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 }
 
@@ -94,11 +175,11 @@ impl Render for LogInspectorView {
         let t = self.core.i18n();
         let levels: &[(&str, &str, Option<&str>)] = &[
             ("all", "health.logs-all-levels", None),
-            ("error", "health.log-levels.error", Some("ERROR")),
-            ("warn", "health.log-levels.warn", Some("WARN")),
-            ("info", "health.log-levels.info", Some("INFO")),
-            ("debug", "health.log-levels.debug", Some("DEBUG")),
-            ("trace", "health.log-levels.trace", Some("TRACE")),
+            ("error", "health.log-levels.error", Some("error")),
+            ("warn", "health.log-levels.warn", Some("warn")),
+            ("info", "health.log-levels.info", Some("info")),
+            ("debug", "health.log-levels.debug", Some("debug")),
+            ("trace", "health.log-levels.trace", Some("trace")),
         ];
 
         let mut file_chips = h_flex().gap(px(5.)).flex_wrap();
@@ -124,9 +205,9 @@ impl Render for LogInspectorView {
                     } else {
                         palette.text_2
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.selected_file = Some(name.clone());
-                        this.load_entries(cx);
+                        this.load_entries(window, cx);
                     }))
                     .child(format!("{} ({})", f.name, bytes_to_size(f.size))),
             );
@@ -156,9 +237,9 @@ impl Render for LogInspectorView {
                         palette.text_2
                     })
                     .hover(|s| s.bg(palette.surface_2))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.level_filter = val_owned.clone();
-                        this.load_entries(cx);
+                        this.load_entries(window, cx);
                     }))
                     .child(t.t(key)),
             );
@@ -173,12 +254,14 @@ impl Render for LogInspectorView {
             .border_1()
             .border_color(palette.border);
 
-        for entry in &self.entries {
-            let lvl_col = match entry.level.as_str() {
-                "ERROR" => palette.danger,
-                "WARN" => palette.warning,
-                "INFO" => palette.primary,
-                "DEBUG" => palette.status_seeding,
+        let display_truncated = self.truncated || self.entries.len() > MAX_RENDERED_LOG_ROWS;
+        let start_idx = self.entries.len().saturating_sub(MAX_RENDERED_LOG_ROWS);
+        for entry in &self.entries[start_idx..] {
+            let lvl_col = match entry.level.to_ascii_lowercase().as_str() {
+                "error" => palette.danger,
+                "warn" | "warning" => palette.warning,
+                "info" => palette.primary,
+                "debug" => palette.status_seeding,
                 _ => palette.text_3,
             };
             rows = rows.child(
@@ -278,8 +361,8 @@ impl Render for LogInspectorView {
                                     .text_size(px(12.))
                                     .text_color(palette.text_1)
                                     .hover(|s| s.bg(palette.surface_2))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.reload(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reload(window, cx);
                                     }))
                                     .child(Icon::new(IconName::RefreshCw).size(px(12.)))
                                     .child(t.t("health.logs-refresh")),
@@ -358,7 +441,7 @@ impl Render for LogInspectorView {
                     ),
             )
             .child(file_chips)
-            .when(self.truncated, |col| {
+            .when(display_truncated, |col| {
                 col.child(
                     div()
                         .text_size(px(11.))

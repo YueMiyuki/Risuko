@@ -618,8 +618,23 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
 
         window.press("escape", cx);
         window.render_frame(cx);
+        assert!(
+            window.try_find("add-task-dialog").is_some(),
+            "Escape must not dismiss Add Task while submit is busy"
+        );
     })
     .expect("add task enter queue");
+
+    cx.executor().run_until_parked();
+    std::thread::sleep(Duration::from_millis(50));
+    cx.executor().run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .expect("dismiss add task after submit settles");
 
     cx.executor().advance_clock(Duration::from_millis(220));
 

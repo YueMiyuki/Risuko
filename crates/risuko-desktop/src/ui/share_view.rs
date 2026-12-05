@@ -6,13 +6,13 @@ use gpui_kit::component::input::{Enter as InputEnter, InputState};
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, rgb, App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    canvas, div, fill, point, px, rgb, size, App, AppContext as _, Bounds, Context, Entity, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::share_service::{
-    generate_qr_matrix, ResolvedShareSession, ShareDirection, ShareStatus, ShareTransfer,
+    generate_qr_matrix, QrMatrix, ResolvedShareSession, ShareDirection, ShareStatus, ShareTransfer,
 };
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
@@ -21,7 +21,9 @@ use crate::shell::os_services;
 
 use super::motion::{mo_enter, segmented_pill_overlay, spinning_icon, EnterPreset};
 use super::theme::RisukoPalette;
-use super::{control_input, prompt_directory, prompt_files, run_on_core, BoxUiAction};
+use super::{
+    control_input, copy_to_clipboard, prompt_directory, prompt_files, run_on_core, BoxUiAction,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShareTab {
@@ -44,6 +46,7 @@ pub struct ShareView {
     receive_input: Entity<InputState>,
     transfers: Vec<ShareTransfer>,
     resolved: Option<ResolvedShareSession>,
+    cached_qr: Option<(String, Arc<QrMatrix>)>,
     status_msg: Option<String>,
     busy: ShareBusy,
     on_open_login: BoxUiAction,
@@ -66,6 +69,7 @@ impl ShareView {
             receive_input,
             transfers,
             resolved: None,
+            cached_qr: None,
             status_msg: None,
             busy: ShareBusy::None,
             on_open_login: Box::new(on_open_login),
@@ -83,7 +87,12 @@ impl ShareView {
         self.receive_input.update(cx, |s, cx| {
             s.set_value(val, window, cx);
         });
-        self.lookup_receive(window, cx);
+        if self.core.auth_snapshot().is_logged_in {
+            self.lookup_receive(window, cx);
+        } else {
+            (self.on_open_login)(window, cx);
+            cx.notify();
+        }
     }
 
     fn pick_to_stage(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -173,6 +182,9 @@ impl ShareView {
         let Some(session) = self.resolved.clone() else {
             return;
         };
+        self.busy = ShareBusy::Receiving;
+        self.status_msg = None;
+        cx.notify();
         let core = self.core.clone();
         let paths_rx = prompt_directory(cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -181,13 +193,12 @@ impl ShareView {
                 _ => None,
             };
             let Some(chosen) = chosen else {
+                let _ = this.update(cx, |view, cx| {
+                    view.busy = ShareBusy::None;
+                    cx.notify();
+                });
                 return;
             };
-            let _ = this.update(cx, |view, cx| {
-                view.busy = ShareBusy::Receiving;
-                view.status_msg = None;
-                cx.notify();
-            });
             let rx = run_on_core(&core, |c| async move {
                 c.share_start_receive(session, chosen).await
             });
@@ -420,13 +431,14 @@ impl Render for ShareView {
             let active_send = self
                 .transfers
                 .iter()
-                .find(|tr| tr.direction == ShareDirection::Send && is_active_status(tr.status));
+                .find(|tr| tr.direction == ShareDirection::Send && is_active_status(tr.status))
+                .cloned();
 
-            let active_send_id = active_send.map(|tr| tr.id.clone());
+            let active_send_id = active_send.as_ref().map(|tr| tr.id.clone());
 
             let tab_body = match self.tab {
                 ShareTab::Send => {
-                    if let Some(tr) = active_send {
+                    if let Some(tr) = active_send.as_ref() {
                         let code = tr.device_code.clone().unwrap_or_default();
                         let url = tr.url.clone().unwrap_or_default();
                         let code_cp = code.clone();
@@ -438,30 +450,72 @@ impl Render for ShareView {
                             0.0
                         };
                         let badge = path_badge(&tr.path, &t, palette);
-                        let qr_box =
-                            (!url.is_empty())
-                                .then(|| generate_qr_matrix(&url).ok())
-                                .flatten()
-                                .map(|qr| {
-                                    let cell = (160.0 / qr.width.max(1) as f32).floor().max(2.0);
-                                    let mut rows = v_flex()
-                                        .p(px(10.))
-                                        .rounded(px(8.))
-                                        .bg(gpui_kit::white())
-                                        .border_1()
-                                        .border_color(palette.border);
-                                    for r in 0..qr.width {
-                                        let mut row = h_flex();
-                                        for c in 0..qr.width {
-                                            let dark = qr.modules[r * qr.width + c];
-                                            row = row.child(div().w(px(cell)).h(px(cell)).bg(
-                                                if dark { rgb(0x111111) } else { rgb(0xffffff) },
-                                            ));
-                                        }
-                                        rows = rows.child(row);
-                                    }
-                                    rows
-                                });
+                        let qr_matrix = if url.is_empty() {
+                            None
+                        } else {
+                            if self
+                                .cached_qr
+                                .as_ref()
+                                .is_none_or(|(cached_url, _)| cached_url != &url)
+                            {
+                                self.cached_qr = generate_qr_matrix(&url)
+                                    .ok()
+                                    .map(|qr| (url.clone(), Arc::new(qr)));
+                            }
+                            self.cached_qr.as_ref().map(|(_, qr)| qr.clone())
+                        };
+                        let qr_box = qr_matrix.map(|qr| {
+                            let side = qr.width.max(1);
+                            let cell = (160.0 / side as f32).floor().max(2.0);
+                            let total_px = cell * side as f32;
+                            div()
+                                .p(px(10.))
+                                .rounded(px(8.))
+                                .bg(gpui_kit::white())
+                                .border_1()
+                                .border_color(palette.border)
+                                .child(
+                                    div().w(px(total_px)).h(px(total_px)).child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |bounds, _, window, _| {
+                                                let dark_col: Hsla = rgb(0x111111).into();
+                                                let w = qr.width;
+                                                for r in 0..w {
+                                                    let row_off = r * w;
+                                                    let mut c = 0;
+                                                    while c < w {
+                                                        if !qr.modules[row_off + c] {
+                                                            c += 1;
+                                                            continue;
+                                                        }
+                                                        let start = c;
+                                                        while c < w && qr.modules[row_off + c] {
+                                                            c += 1;
+                                                        }
+                                                        window.paint_quad(fill(
+                                                            Bounds::new(
+                                                                point(
+                                                                    bounds.origin.x
+                                                                        + px(start as f32 * cell),
+                                                                    bounds.origin.y
+                                                                        + px(r as f32 * cell),
+                                                                ),
+                                                                size(
+                                                                    px((c - start) as f32 * cell),
+                                                                    px(cell),
+                                                                ),
+                                                            ),
+                                                            dark_col,
+                                                        ));
+                                                    }
+                                                }
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
+                        });
 
                         v_flex()
                             .p(px(20.))
@@ -511,14 +565,19 @@ impl Render for ShareView {
                                                             .hover(|s| s.bg(palette.surface_2))
                                                             .text_size(px(11.5))
                                                             .text_color(palette.text_1)
-                                                            .on_click(move |_, _, cx| {
-                                                                cx.write_to_clipboard(
-                                                                    gpui_kit::ClipboardItem::new_string(
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    copy_to_clipboard(
+                                                                        &this.core,
                                                                         code_cp.clone(),
-                                                                    ),
-                                                                );
-                                                            })
-                                                            .child(Icon::new(IconName::Copy).size(px(12.)))
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(IconName::Copy)
+                                                                    .size(px(12.)),
+                                                            )
                                                             .child(t.t("share.copy-code")),
                                                     ),
                                             )
@@ -543,36 +602,37 @@ impl Render for ShareView {
                                                                 .px(px(10.))
                                                                 .rounded(px(6.))
                                                                 .bg(palette.surface_2)
-                                                                .hover(|s| s.bg(palette.border_strong))
+                                                                .hover(|s| {
+                                                                    s.bg(palette.border_strong)
+                                                                })
                                                                 .items_center()
                                                                 .cursor_pointer()
                                                                 .text_size(px(11.5))
                                                                 .text_color(palette.text_1)
-                                                                .on_click(move |_, _, cx| {
-                                                                    cx.write_to_clipboard(
-                                                                        gpui_kit::ClipboardItem::new_string(
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        copy_to_clipboard(
+                                                                            &this.core,
                                                                             url_cp.clone(),
-                                                                        ),
-                                                                    );
-                                                                })
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
                                                                 .child(t.t("share.copy-url")),
                                                         ),
                                                 )
                                             })
                                             .child(
-                                                h_flex()
-                                                    .gap(px(8.))
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .px(px(7.))
-                                                            .py(px(2.))
-                                                            .rounded(px(4.))
-                                                            .bg(palette.primary_soft)
-                                                            .text_size(px(11.))
-                                                            .text_color(palette.primary)
-                                                            .child(t.t(status_key(tr.status))),
-                                                    ),
+                                                h_flex().gap(px(8.)).items_center().child(
+                                                    div()
+                                                        .px(px(7.))
+                                                        .py(px(2.))
+                                                        .rounded(px(4.))
+                                                        .bg(palette.primary_soft)
+                                                        .text_size(px(11.))
+                                                        .text_color(palette.primary)
+                                                        .child(t.t(status_key(tr.status))),
+                                                ),
                                             ),
                                     ),
                             )

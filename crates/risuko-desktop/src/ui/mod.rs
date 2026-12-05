@@ -92,6 +92,11 @@ pub fn control_input_sm(state: &Entity<InputState>) -> Input {
     input
 }
 
+pub fn copy_to_clipboard(core: &RisukoCore, text: String, cx: &mut App) {
+    core.mark_clipboard_self_write(text.clone());
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+}
+
 pub fn prompt_directory(
     cx: &mut App,
 ) -> futures_channel::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {

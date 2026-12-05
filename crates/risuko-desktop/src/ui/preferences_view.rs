@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,8 +21,10 @@ use risuko_core::engine::upload::{
 };
 use risuko_core::engine::usenet::UsenetProviderProfile;
 use risuko_core::i18n::{I18n, AVAILABLE_LOCALES};
-use risuko_core::preferences::TRACKER_SOURCE_OPTIONS;
+use risuko_core::preferences::{DOH_PROVIDERS, TRACKER_SOURCE_OPTIONS};
 use risuko_core::search_index::{PreferenceSearchEntry, PreferenceTab};
+use risuko_core::utils::format::build_rpc_url;
+use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::RisukoCore;
 use serde_json::{json, Map, Value};
 
@@ -33,7 +35,7 @@ use super::motion::{
     glide_pill, inline_presence, mo_enter, segmented_pill_overlay, spinning_icon, EnterPreset,
 };
 use super::theme::{apply_risuko_theme, font_family_for_pref, font_size_for_pref, RisukoPalette};
-use super::{control_input, prompt_directory, run_on_core, BoxUiAction};
+use super::{control_input, copy_to_clipboard, prompt_directory, run_on_core, BoxUiAction};
 
 const SYNC_CATEGORY_IDS: &[&str] = &[
     "appearance",
@@ -70,13 +72,23 @@ pub enum PrefTab {
 
 impl PrefTab {
     pub fn from_name(name: &str) -> Self {
-        match name.trim().to_ascii_lowercase().as_str() {
+        let lower = name.trim().to_ascii_lowercase();
+        match lower.as_str() {
             "appearance" | "theme" | "typography" | "list" | "window" => Self::Appearance,
             "advanced" | "proxy" | "doh" | "trackers" | "ed2k" | "ftp" | "rpc" | "ports"
-            | "protocols" | "http" | "script" | "developer" => Self::Advanced,
+            | "protocols" | "http" | "script" | "developer" | "rpc-listen-port"
+            | "rpc-allow-any-dir" => Self::Advanced,
             "usenet" => Self::Usenet,
             "cloud-sinks" | "cloudsinks" | "sinks" => Self::CloudSinks,
             "sync" | "cloud-sync" | "cloudsync" => Self::Sync,
+            s if s.starts_with("rpc-")
+                || s.starts_with("pbh-")
+                || s.starts_with("proxy")
+                || s.starts_with("doh")
+                || s.starts_with("completion-script") =>
+            {
+                Self::Advanced
+            }
             _ => Self::Basic,
         }
     }
@@ -123,6 +135,17 @@ enum SinkKindChoice {
     Ftp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefConfirmAction {
+    ResetSession,
+    FactoryReset,
+}
+
+struct CookieBrowser {
+    id: String,
+    name: String,
+}
+
 #[derive(Default)]
 struct PrefTabBounds {
     strip_origin: (f32, f32),
@@ -140,10 +163,13 @@ pub struct PreferencesView {
     proxy_input: Entity<InputState>,
     no_proxy_input: Entity<InputState>,
     p2p_proxy_input: Entity<InputState>,
+    p2p_no_proxy_input: Entity<InputState>,
     doh_url_input: Entity<InputState>,
     bt_tracker_input: Entity<InputState>,
     rpc_port_input: Entity<InputState>,
     rpc_secret_input: Entity<InputState>,
+    pbh_port_input: Entity<InputState>,
+    pbh_secret_input: Entity<InputState>,
     dl_limit_input: Entity<InputState>,
     ul_limit_input: Entity<InputState>,
     max_concurrent_input: Entity<InputState>,
@@ -154,6 +180,7 @@ pub struct PreferencesView {
     seed_ratio_input: Entity<InputState>,
     seed_time_input: Entity<InputState>,
     ua_input: Entity<InputState>,
+    cookie_url_input: Entity<InputState>,
     sync_server_input: Entity<InputState>,
     script_cmd_input: Entity<InputState>,
     script_args_input: Entity<InputState>,
@@ -171,12 +198,14 @@ pub struct PreferencesView {
     sink_bucket_input: Entity<InputState>,
     sink_user_input: Entity<InputState>,
     sink_pass_input: Entity<InputState>,
+    autostart_enabled: bool,
     protocols: DefaultProtocolClients,
-    cookie_browsers: Vec<String>,
+    cookie_browsers: Vec<CookieBrowser>,
     upload_sinks: Vec<UploadSinkRecord>,
     default_sink_id: Option<String>,
     upload_rules: Vec<UploadRule>,
     upload_jobs_count: usize,
+    confirm_action: Option<PrefConfirmAction>,
     status_notice: Option<String>,
     busy: bool,
     on_config_changed: BoxUiAction,
@@ -212,12 +241,66 @@ impl PreferencesView {
             })
         };
 
+        let mk_val = |ph: &str, val: String, window: &mut Window, cx: &mut Context<Self>| {
+            let ph_owned = ph.to_string();
+            cx.new(move |cx| {
+                let mut s = InputState::new(window, cx).placeholder(ph_owned);
+                if !val.is_empty() {
+                    s.set_value(val, window, cx);
+                }
+                s
+            })
+        };
+        let norm_proxy = risuko_engine::config::normalize_proxy_config(
+            config.get("proxy").unwrap_or(&Value::Null),
+        );
+        let profiles = risuko_engine::config::proxy_profiles(&norm_proxy);
+        let http_prof = profiles.http.unwrap_or_default();
+        let p2p_prof = profiles.p2p.unwrap_or_default();
+        let init_http_server = if http_prof.server.is_empty() {
+            config
+                .get("all-proxy")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            http_prof.server
+        };
+        let init_http_bypass = if http_prof.bypass.is_empty() {
+            config
+                .get("no-proxy")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            http_prof.bypass
+        };
+        let init_p2p_server = if p2p_prof.server.is_empty() {
+            config
+                .get("p2p-proxy")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            p2p_prof.server
+        };
+        let init_p2p_bypass = if p2p_prof.bypass.is_empty() {
+            config
+                .get("p2p-no-proxy")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        } else {
+            p2p_prof.bypass
+        };
+
         let search_ph = t.t("preferences.search-placeholder");
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(search_ph));
         let dir_input = mk("/Downloads", "dir", window, cx);
-        let proxy_input = mk("http://127.0.0.1:7890", "all-proxy", window, cx);
-        let no_proxy_input = mk("localhost, 127.0.0.1", "no-proxy", window, cx);
-        let p2p_proxy_input = mk("socks5://127.0.0.1:1080", "p2p-proxy", window, cx);
+        let proxy_input = mk_val("http://127.0.0.1:7890", init_http_server, window, cx);
+        let no_proxy_input = mk_val("localhost, 127.0.0.1", init_http_bypass, window, cx);
+        let p2p_proxy_input = mk_val("socks5://127.0.0.1:1080", init_p2p_server, window, cx);
+        let p2p_no_proxy_input = mk_val("localhost, 127.0.0.1", init_p2p_bypass, window, cx);
         let doh_url_input = mk(
             "https://cloudflare-dns.com/dns-query",
             "doh-url",
@@ -232,6 +315,8 @@ impl PreferencesView {
         );
         let rpc_port_input = mk("16800", "rpc-listen-port", window, cx);
         let rpc_secret_input = mk("", "rpc-secret", window, cx);
+        let pbh_port_input = mk("16801", "pbh-listen-port", window, cx);
+        let pbh_secret_input = mk("", "pbh-rpc-secret", window, cx);
         let dl_limit_input = mk("0", "max-overall-download-limit", window, cx);
         let ul_limit_input = mk("0", "max-overall-upload-limit", window, cx);
         let max_concurrent_input = mk("5", "max-concurrent-downloads", window, cx);
@@ -242,6 +327,8 @@ impl PreferencesView {
         let seed_ratio_input = mk("2.0", "seed-ratio", window, cx);
         let seed_time_input = mk("2880", "seed-time", window, cx);
         let ua_input = mk("Risuko", "user-agent", window, cx);
+        let cookie_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com"));
         let sync_server_input = mk(
             "https://api.risuko.app",
             "cloud-sync-server-url",
@@ -293,7 +380,14 @@ impl PreferencesView {
                 .masked(true)
         });
 
-        let protocols = protocol_handlers::query_default_clients();
+        let autostart_enabled = config
+            .get("open-at-login")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let protocols = DefaultProtocolClients {
+            supported: false,
+            groups: BTreeMap::new(),
+        };
         let mut view = Self {
             core,
             tab: PrefTab::Basic,
@@ -304,10 +398,13 @@ impl PreferencesView {
             proxy_input,
             no_proxy_input,
             p2p_proxy_input,
+            p2p_no_proxy_input,
             doh_url_input,
             bt_tracker_input,
             rpc_port_input,
             rpc_secret_input,
+            pbh_port_input,
+            pbh_secret_input,
             dl_limit_input,
             ul_limit_input,
             max_concurrent_input,
@@ -318,6 +415,7 @@ impl PreferencesView {
             seed_ratio_input,
             seed_time_input,
             ua_input,
+            cookie_url_input,
             sync_server_input,
             script_cmd_input,
             script_args_input,
@@ -335,12 +433,14 @@ impl PreferencesView {
             sink_bucket_input,
             sink_user_input,
             sink_pass_input,
+            autostart_enabled,
             protocols,
             cookie_browsers: Vec::new(),
             upload_sinks: Vec::new(),
             default_sink_id: None,
             upload_rules: Vec::new(),
             upload_jobs_count: 0,
+            confirm_action: None,
             status_notice: None,
             busy: false,
             on_config_changed: Box::new(on_config_changed),
@@ -355,9 +455,112 @@ impl PreferencesView {
         cx.notify();
     }
 
+    fn normalized_proxy(&self) -> Value {
+        risuko_engine::config::normalize_proxy_config(
+            self.config.get("proxy").unwrap_or(&Value::Null),
+        )
+    }
+
+    fn build_updated_proxy(
+        &self,
+        http_enable: Option<bool>,
+        p2p_enable: Option<bool>,
+        http_scope: Option<Vec<String>>,
+        cx: &App,
+    ) -> Value {
+        let mut root = match self.normalized_proxy() {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let mut http = root
+            .get("http")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(en) = http_enable {
+            http.insert("enable".into(), Value::Bool(en));
+        }
+        http.insert(
+            "server".into(),
+            Value::String(self.proxy_input.read(cx).value().trim().to_string()),
+        );
+        http.insert(
+            "bypass".into(),
+            Value::String(self.no_proxy_input.read(cx).value().trim().to_string()),
+        );
+        if let Some(scopes) = http_scope {
+            http.insert(
+                "scope".into(),
+                Value::Array(scopes.into_iter().map(Value::String).collect()),
+            );
+        }
+        root.insert("http".into(), Value::Object(http));
+
+        let mut p2p = root
+            .get("p2p")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(en) = p2p_enable {
+            p2p.insert("enable".into(), Value::Bool(en));
+        }
+        p2p.insert(
+            "server".into(),
+            Value::String(self.p2p_proxy_input.read(cx).value().trim().to_string()),
+        );
+        p2p.insert(
+            "bypass".into(),
+            Value::String(self.p2p_no_proxy_input.read(cx).value().trim().to_string()),
+        );
+        root.insert("p2p".into(), Value::Object(p2p));
+        Value::Object(root)
+    }
+
+    fn cfg_input_str(&self, key: &str) -> String {
+        self.config
+            .get(key)
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default()
+    }
+
+    fn clear_usenet_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.usenet_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.usenet_host_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.usenet_port_input
+            .update(cx, |s, cx| s.set_value("563", window, cx));
+        self.usenet_user_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.usenet_pass_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    fn clear_sink_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sink_label_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.sink_endpoint_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.sink_bucket_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.sink_user_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.sink_pass_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
     fn reload_inputs_from_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config = self.core.get_config().unwrap_or_else(|_| json!({}));
         let cfg = self.config.clone();
+        let norm_proxy =
+            risuko_engine::config::normalize_proxy_config(cfg.get("proxy").unwrap_or(&Value::Null));
+        let profiles = risuko_engine::config::proxy_profiles(&norm_proxy);
+        let http_prof = profiles.http.unwrap_or_default();
+        let p2p_prof = profiles.p2p.unwrap_or_default();
         let sync_field =
             |ent: &Entity<InputState>, key: &str, window: &mut Window, cx: &mut Context<Self>| {
                 let val = cfg
@@ -371,13 +574,20 @@ impl PreferencesView {
                 ent.update(cx, |s, cx| s.set_value(val, window, cx));
             };
         sync_field(&self.dir_input, "dir", window, cx);
-        sync_field(&self.proxy_input, "all-proxy", window, cx);
-        sync_field(&self.no_proxy_input, "no-proxy", window, cx);
-        sync_field(&self.p2p_proxy_input, "p2p-proxy", window, cx);
+        self.proxy_input
+            .update(cx, |s, cx| s.set_value(http_prof.server, window, cx));
+        self.no_proxy_input
+            .update(cx, |s, cx| s.set_value(http_prof.bypass, window, cx));
+        self.p2p_proxy_input
+            .update(cx, |s, cx| s.set_value(p2p_prof.server, window, cx));
+        self.p2p_no_proxy_input
+            .update(cx, |s, cx| s.set_value(p2p_prof.bypass, window, cx));
         sync_field(&self.doh_url_input, "doh-url", window, cx);
         sync_field(&self.bt_tracker_input, "bt-tracker", window, cx);
         sync_field(&self.rpc_port_input, "rpc-listen-port", window, cx);
         sync_field(&self.rpc_secret_input, "rpc-secret", window, cx);
+        sync_field(&self.pbh_port_input, "pbh-listen-port", window, cx);
+        sync_field(&self.pbh_secret_input, "pbh-rpc-secret", window, cx);
         sync_field(
             &self.dl_limit_input,
             "max-overall-download-limit",
@@ -415,11 +625,24 @@ impl PreferencesView {
 
     fn load_async_metadata(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = run_on_core(&self.core, |core| async move {
-            let browsers: Vec<String> = core
+            let autostart = tokio::task::spawn_blocking(os_services::is_autostart_enabled)
+                .await
+                .unwrap_or(false);
+            let protocols = tokio::task::spawn_blocking(protocol_handlers::query_default_clients)
+                .await
+                .unwrap_or_else(|_| DefaultProtocolClients {
+                    supported: false,
+                    groups: BTreeMap::new(),
+                });
+            let browsers: Vec<CookieBrowser> = core
                 .list_browsers()
                 .await
                 .into_iter()
-                .map(|b| b.name)
+                .filter(|b| b.available)
+                .map(|b| CookieBrowser {
+                    id: b.id,
+                    name: b.name,
+                })
                 .collect();
             let sinks = core.list_upload_sinks().await;
             let default_sink = core.get_default_upload_sink().await;
@@ -430,11 +653,23 @@ impl PreferencesView {
                 .as_array()
                 .map(Vec::len)
                 .unwrap_or(0);
-            (browsers, sinks, default_sink, rules, jobs_len)
+            (
+                autostart,
+                protocols,
+                browsers,
+                sinks,
+                default_sink,
+                rules,
+                jobs_len,
+            )
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok((browsers, sinks, default_sink, rules, jobs_len)) = rx.await {
+            if let Ok((autostart, protocols, browsers, sinks, default_sink, rules, jobs_len)) =
+                rx.await
+            {
                 let _ = this.update(cx, |v, cx| {
+                    v.autostart_enabled = autostart;
+                    v.protocols = protocols;
                     v.cookie_browsers = browsers;
                     v.upload_sinks = sinks;
                     v.default_sink_id = default_sink;
@@ -497,12 +732,6 @@ impl PreferencesView {
         let mut map = Map::new();
         let pairs = [
             ("dir", self.dir_input.read(cx).value().to_string()),
-            ("all-proxy", self.proxy_input.read(cx).value().to_string()),
-            ("no-proxy", self.no_proxy_input.read(cx).value().to_string()),
-            (
-                "p2p-proxy",
-                self.p2p_proxy_input.read(cx).value().to_string(),
-            ),
             ("doh-url", self.doh_url_input.read(cx).value().to_string()),
             (
                 "bt-tracker",
@@ -515,6 +744,14 @@ impl PreferencesView {
             (
                 "rpc-secret",
                 self.rpc_secret_input.read(cx).value().to_string(),
+            ),
+            (
+                "pbh-listen-port",
+                self.pbh_port_input.read(cx).value().to_string(),
+            ),
+            (
+                "pbh-rpc-secret",
+                self.pbh_secret_input.read(cx).value().to_string(),
             ),
             (
                 "max-overall-download-limit",
@@ -560,26 +797,36 @@ impl PreferencesView {
             ),
         ];
         for (k, val) in pairs {
-            map.insert(k.to_string(), Value::String(val));
+            if val != self.cfg_input_str(k) {
+                map.insert(k.to_string(), Value::String(val));
+            }
+        }
+
+        let current_proxy = self.normalized_proxy();
+        let next_proxy = risuko_engine::config::normalize_proxy_config(
+            &self.build_updated_proxy(None, None, None, cx),
+        );
+        if next_proxy != current_proxy {
+            map.insert("proxy".to_string(), next_proxy);
+        }
+
+        if map.is_empty() {
+            self.status_notice = Some(self.core.i18n().t("preferences.save-success-message"));
+            cx.notify();
+            return;
         }
         self.save_patch(Value::Object(map), window, cx);
     }
 
     fn random_port() -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(16800);
-        let port = 10000 + (nanos % 50000);
+        let hex = risuko_engine::config::generate_rpc_secret();
+        let n = u32::from_str_radix(&hex[..8], 16).unwrap_or(16800);
+        let port = 10000 + (n % 50000);
         port.to_string()
     }
 
     fn random_secret() -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("rsk_{:016x}", nanos)
+        risuko_engine::config::generate_rpc_secret()
     }
 
     fn render_theme_switcher(
@@ -1556,12 +1803,17 @@ impl Render for PreferencesView {
                         ));
                 }
                 PrefTab::Basic => {
-                    let autostart_on = os_services::is_autostart_enabled();
+                    let autostart_on = self.autostart_enabled;
                     let resume_launch = self.cfg_bool("resume-all-when-app-launched", false);
                     let purge_start = self.cfg_bool("purge-record-on-start", false);
                     let auto_rename = self.cfg_bool("auto-file-renaming", true);
                     let remote_time = self.cfg_bool("use-remote-file-time", false);
-                    let speed_limit_on = self.cfg_bool("speed-limit-enabled", false);
+                    let speed_limit_on = self
+                        .config
+                        .as_object()
+                        .map(EngineMode::from_config)
+                        .unwrap_or(EngineMode::Max)
+                        == EngineMode::Limit;
                     let bt_save_meta = self.cfg_bool("bt-save-metadata", true);
                     let bt_subfolder = self.cfg_bool("bt-create-subfolder", true);
                     let bt_enc = self.cfg_bool("bt-force-encryption", true);
@@ -1590,12 +1842,33 @@ impl Render for PreferencesView {
                                     autostart_on,
                                     palette,
                                     cx.listener(|this, val: &bool, window, cx| {
-                                        let _ = os_services::set_autostart(*val);
-                                        this.save_patch(
-                                            json!({ "open-at-login": *val }),
-                                            window,
-                                            cx,
-                                        );
+                                        let target = *val;
+                                        let rx = run_on_core(&this.core, |_| async move {
+                                            tokio::task::spawn_blocking(move || {
+                                                os_services::set_autostart(target)
+                                            })
+                                            .await
+                                            .map_err(|e| e.to_string())?
+                                        });
+                                        cx.spawn_in(window, async move |this, cx| {
+                                            let res = rx.await;
+                                            let _ = this.update_in(cx, |v, window, cx| match res {
+                                                Ok(Ok(())) => {
+                                                    v.autostart_enabled = target;
+                                                    v.save_patch(
+                                                        json!({ "open-at-login": target }),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                                Ok(Err(e)) => {
+                                                    v.status_notice = Some(e);
+                                                    cx.notify();
+                                                }
+                                                Err(_) => {}
+                                            });
+                                        })
+                                        .detach();
                                     }),
                                 ))
                                 .child(left_switch_row(
@@ -1735,8 +2008,13 @@ impl Render for PreferencesView {
                                     speed_limit_on,
                                     palette,
                                     cx.listener(|this, val: &bool, window, cx| {
+                                        let mode = if *val {
+                                            EngineMode::Limit
+                                        } else {
+                                            EngineMode::Max
+                                        };
                                         this.save_patch(
-                                            json!({ "speed-limit-enabled": *val }),
+                                            json!({ "engine-mode": mode.as_str() }),
                                             window,
                                             cx,
                                         );
@@ -1971,7 +2249,13 @@ impl Render for PreferencesView {
                         ));
                 }
                 PrefTab::Advanced => {
-                    let proxy_on = self.cfg_bool("enable-proxy", false);
+                    let norm_proxy = self.normalized_proxy();
+                    let proxy_profiles = risuko_engine::config::proxy_profiles(&norm_proxy);
+                    let http_prof = proxy_profiles.http.unwrap_or_default();
+                    let p2p_prof = proxy_profiles.p2p.unwrap_or_default();
+                    let proxy_on = http_prof.enabled;
+                    let p2p_proxy_on = p2p_prof.enabled;
+                    let http_scopes = http_prof.scope;
                     let doh_on = self.cfg_bool("doh-enable", false);
                     let doh_fallback = self.cfg_bool("doh-fallback", true);
                     let doh_provider = self.cfg_str("doh-provider", "cloudflare");
@@ -1979,6 +2263,14 @@ impl Render for PreferencesView {
                     let ed2k_kad = self.cfg_bool("ed2k-enable-kad", true);
                     let rpc_any_dir = self.cfg_bool("rpc-allow-any-dir", false);
                     let pbh_on = self.cfg_bool("pbh-enable", false);
+                    let pbh_port_display = {
+                        let v = self.pbh_port_input.read(cx).value().trim().to_string();
+                        if v.is_empty() {
+                            "16801".to_string()
+                        } else {
+                            v
+                        }
+                    };
                     let no_netrc = self.cfg_bool("no-netrc", false);
                     let script_on = self.cfg_bool("completion-script-enabled", false);
 
@@ -2001,22 +2293,48 @@ impl Render for PreferencesView {
                             None,
                             is_on,
                             palette,
-                            cx.listener(move |this, val: &bool, _, cx| {
-                                match protocol_handlers::set_default_client(&grp_name, *val) {
-                                    Ok(updated) => this.protocols = updated,
-                                    Err(e) => this.status_notice = Some(e),
-                                }
-                                cx.notify();
+                            cx.listener(move |this, val: &bool, window, cx| {
+                                let grp_req = grp_name.clone();
+                                let enable = *val;
+                                let rx = run_on_core(&this.core, |_| async move {
+                                    tokio::task::spawn_blocking(move || {
+                                        protocol_handlers::set_default_client(&grp_req, enable)
+                                    })
+                                    .await
+                                    .map_err(|e| e.to_string())?
+                                });
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let res = rx.await;
+                                    let _ = this.update(cx, |v, cx| {
+                                        match res {
+                                            Ok(Ok(updated)) => v.protocols = updated,
+                                            Ok(Err(e)) => {
+                                                let msg = if e
+                                                    == "preferences.protocols-no-other-client"
+                                                {
+                                                    v.core.i18n().t(&e)
+                                                } else {
+                                                    e
+                                                };
+                                                v.status_notice = Some(msg);
+                                            }
+                                            Err(_) => {}
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
                             }),
                         ));
                     }
 
                     let mut browsers_row = h_flex().gap(px(6.)).flex_wrap();
                     for b in &self.cookie_browsers {
-                        let b_name = b.clone();
+                        let b_id = b.id.clone();
+                        let b_name = b.name.clone();
                         browsers_row = browsers_row.child(
                             h_flex()
-                                .id(SharedString::from(format!("imp-cookie-{b_name}")))
+                                .id(SharedString::from(format!("imp-cookie-{b_id}")))
                                 .h(px(28.))
                                 .px(px(10.))
                                 .rounded(px(6.))
@@ -2028,12 +2346,27 @@ impl Render for PreferencesView {
                                 .text_color(palette.text_1)
                                 .hover(|s| s.bg(palette.surface_2))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    let browser = b_name.clone();
+                                    let raw_target =
+                                        this.cookie_url_input.read(cx).value().trim().to_string();
+                                    if raw_target.is_empty() {
+                                        this.status_notice = Some(this.core.i18n().t_args(
+                                            "task.task-cookie-import-failed",
+                                            &[("error", "URL required")],
+                                        ));
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let target_url = if raw_target.contains("://") {
+                                        raw_target
+                                    } else {
+                                        format!("https://{raw_target}")
+                                    };
+                                    let browser_id = b_id.clone();
                                     let browser_lbl = b_name.clone();
                                     let rx = run_on_core(&this.core, |core| async move {
                                         core.import_browser_cookies(
-                                            &browser,
-                                            "https://risuko.app",
+                                            &browser_id,
+                                            &target_url,
                                             true,
                                             None,
                                         )
@@ -2061,7 +2394,7 @@ impl Render for PreferencesView {
                                     })
                                     .detach();
                                 }))
-                                .child(b.clone()),
+                                .child(b.name.clone()),
                         );
                     }
                     if self.cookie_browsers.is_empty() {
@@ -2102,9 +2435,64 @@ impl Render for PreferencesView {
                                     palette.text_2
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.save_patch(json!({ "doh-provider": val }), window, cx);
+                                    let (preset_url, preset_boot) = DOH_PROVIDERS
+                                        .iter()
+                                        .find(|&&(id, _, _)| id.eq_ignore_ascii_case(val))
+                                        .map(|&(_, u, b)| (u, b))
+                                        .unwrap_or(("", ""));
+                                    let next_url = if val == "custom" {
+                                        this.doh_url_input.read(cx).value().trim().to_string()
+                                    } else {
+                                        this.doh_url_input.update(cx, |s, cx| {
+                                            s.set_value(preset_url.to_string(), window, cx);
+                                        });
+                                        preset_url.to_string()
+                                    };
+                                    this.save_patch(
+                                        json!({
+                                            "doh-provider": val,
+                                            "doh-url": next_url,
+                                            "doh-bootstrap": preset_boot,
+                                        }),
+                                        window,
+                                        cx,
+                                    );
                                 }))
                                 .child(lbl),
+                        );
+                    }
+
+                    let scope_opts = [
+                        ("download", t.t("preferences.proxy-scope-download")),
+                        ("update-app", t.t("preferences.proxy-scope-update-app")),
+                        (
+                            "update-trackers",
+                            t.t("preferences.proxy-scope-update-trackers"),
+                        ),
+                    ];
+                    let mut scope_row = h_flex().flex_wrap().gap(px(12.));
+                    for (scope_id, scope_lbl) in scope_opts {
+                        let checked = http_scopes.iter().any(|s| s == scope_id);
+                        scope_row = scope_row.child(
+                            Checkbox::new(SharedString::from(format!("proxy-scope-{scope_id}")))
+                                .checked(checked)
+                                .label(scope_lbl)
+                                .on_click(cx.listener(move |this, val: &bool, window, cx| {
+                                    let cur = risuko_engine::config::proxy_profiles(
+                                        &this.normalized_proxy(),
+                                    )
+                                    .http
+                                    .map(|h| h.scope)
+                                    .unwrap_or_default();
+                                    let mut next: Vec<String> =
+                                        cur.into_iter().filter(|s| s != scope_id).collect();
+                                    if *val {
+                                        next.push(scope_id.to_string());
+                                    }
+                                    let proxy_val =
+                                        this.build_updated_proxy(None, None, Some(next), cx);
+                                    this.save_patch(json!({ "proxy": proxy_val }), window, cx);
+                                })),
                         );
                     }
 
@@ -2126,28 +2514,48 @@ impl Render for PreferencesView {
                                     proxy_on,
                                     palette,
                                     cx.listener(|this, val: &bool, window, cx| {
-                                        this.save_patch(
-                                            json!({ "enable-proxy": *val }),
-                                            window,
-                                            cx,
-                                        );
+                                        let proxy_val =
+                                            this.build_updated_proxy(Some(*val), None, None, cx);
+                                        this.save_patch(json!({ "proxy": proxy_val }), window, cx);
                                     }),
                                 ))
-                                .child(input_row(
-                                    &t.t("preferences.proxy-http-profile"),
-                                    &self.proxy_input,
+                                .when(proxy_on, |col| {
+                                    col.child(input_row(
+                                        &t.t("preferences.proxy-http-profile"),
+                                        &self.proxy_input,
+                                        palette,
+                                    ))
+                                    .child(input_row(
+                                        &t.t("preferences.proxy-bypass-input-tips"),
+                                        &self.no_proxy_input,
+                                        palette,
+                                    ))
+                                    .child(scope_row)
+                                })
+                                .child(left_switch_row(
+                                    "sw-enable-p2p-proxy",
+                                    &t.t("preferences.enable-p2p-proxy"),
+                                    None,
+                                    p2p_proxy_on,
                                     palette,
+                                    cx.listener(|this, val: &bool, window, cx| {
+                                        let proxy_val =
+                                            this.build_updated_proxy(None, Some(*val), None, cx);
+                                        this.save_patch(json!({ "proxy": proxy_val }), window, cx);
+                                    }),
                                 ))
-                                .child(input_row(
-                                    &t.t("preferences.proxy-bypass-input-tips"),
-                                    &self.no_proxy_input,
-                                    palette,
-                                ))
-                                .child(input_row(
-                                    &t.t("preferences.proxy-p2p-profile"),
-                                    &self.p2p_proxy_input,
-                                    palette,
-                                )),
+                                .when(p2p_proxy_on, |col| {
+                                    col.child(input_row(
+                                        &t.t("preferences.proxy-p2p-profile"),
+                                        &self.p2p_proxy_input,
+                                        palette,
+                                    ))
+                                    .child(input_row(
+                                        &t.t("preferences.proxy-p2p-tcp-bypass"),
+                                        &self.p2p_no_proxy_input,
+                                        palette,
+                                    ))
+                                }),
                         ))
                         .child(settings_section(
                             IconName::ShieldAlert,
@@ -2232,13 +2640,36 @@ impl Render for PreferencesView {
                                                 .font_medium()
                                                 .text_color(gpui_kit::white())
                                                 .on_click(cx.listener(|this, _, window, cx| {
+                                                    if this.busy {
+                                                        return;
+                                                    }
                                                     this.busy = true;
                                                     cx.notify();
-                                                    let urls: Vec<String> = TRACKER_SOURCE_OPTIONS
-                                                        .iter()
-                                                        .take(2)
-                                                        .map(|o| o.url.to_string())
-                                                        .collect();
+                                                    let configured: Vec<String> = this
+                                                        .config
+                                                        .get("tracker-source")
+                                                        .and_then(Value::as_array)
+                                                        .map(|arr| {
+                                                            arr.iter()
+                                                                .filter_map(|v| {
+                                                                    v.as_str()
+                                                                        .map(str::trim)
+                                                                        .filter(|s| !s.is_empty())
+                                                                        .map(str::to_string)
+                                                                })
+                                                                .collect()
+                                                        })
+                                                        .unwrap_or_default();
+                                                    let urls: Vec<String> = if configured.is_empty()
+                                                    {
+                                                        TRACKER_SOURCE_OPTIONS
+                                                            .iter()
+                                                            .take(2)
+                                                            .map(|o| o.url.to_string())
+                                                            .collect()
+                                                    } else {
+                                                        configured
+                                                    };
                                                     let rx = run_on_core(&this.core, |core| async move {
                                                         core.sync_trackers(urls).await
                                                     });
@@ -2248,6 +2679,10 @@ impl Render for PreferencesView {
                                                             v.busy = false;
                                                             match res {
                                                                 Ok(Ok(merged)) => {
+                                                                    v.config = v
+                                                                        .core
+                                                                        .get_config()
+                                                                        .unwrap_or_else(|_| json!({}));
                                                                     v.bt_tracker_input.update(cx, |s, cx| {
                                                                         s.set_value(merged, window, cx);
                                                                     });
@@ -2404,9 +2839,21 @@ impl Render for PreferencesView {
                                                         .text_color(palette.text_1)
                                                         .hover(|s| s.bg(palette.surface_2))
                                                         .on_click(cx.listener(|this, _, _, cx| {
-                                                            let port = this.rpc_port_input.read(cx).value().to_string();
-                                                            let url = format!("http://127.0.0.1:{}/jsonrpc", if port.is_empty() { "16800" } else { &port });
-                                                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url));
+                                                            let host = this.cfg_str("rpc-host", "127.0.0.1");
+                                                            let port: u16 = this
+                                                                .rpc_port_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .trim()
+                                                                .parse()
+                                                                .unwrap_or(16800);
+                                                            let secret = this
+                                                                .rpc_secret_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            let url = build_rpc_url(&host, port, &secret);
+                                                            copy_to_clipboard(&this.core, url, cx);
                                                         }))
                                                         .child(Icon::new(IconName::Copy).size(px(12.)))
                                                         .child(t.t("preferences.copy-rpc-url")),
@@ -2434,9 +2881,99 @@ impl Render for PreferencesView {
                                     pbh_on,
                                     palette,
                                     cx.listener(|this, val: &bool, window, cx| {
+                                        if *val {
+                                            let cur_input = this
+                                                .pbh_secret_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            let cur_cfg = this.cfg_str("pbh-rpc-secret", "");
+                                            if cur_input.is_empty() && cur_cfg.trim().is_empty() {
+                                                let sec = Self::random_secret();
+                                                this.pbh_secret_input.update(cx, |s, cx| {
+                                                    s.set_value(sec.clone(), window, cx);
+                                                });
+                                                this.save_patch(
+                                                    json!({
+                                                        "pbh-enable": true,
+                                                        "pbh-rpc-secret": sec,
+                                                    }),
+                                                    window,
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                        }
                                         this.save_patch(json!({ "pbh-enable": *val }), window, cx);
                                     }),
-                                )),
+                                ))
+                                .child(port_with_dice(
+                                    "dice-pbh-port",
+                                    &t.t("preferences.pbh-listen-port"),
+                                    &self.pbh_port_input,
+                                    palette,
+                                    cx.listener(|this, _, window, cx| {
+                                        let p = Self::random_port();
+                                        this.pbh_port_input
+                                            .update(cx, |s, cx| s.set_value(p, window, cx));
+                                    }),
+                                ))
+                                .child(
+                                    v_flex()
+                                        .gap(px(4.))
+                                        .child(field_label(&t.t("preferences.pbh-rpc-secret"), palette))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .child(control_input(&self.pbh_secret_input)),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .id("dice-pbh-secret")
+                                                        .w(px(32.))
+                                                        .h(px(32.))
+                                                        .rounded(px(6.))
+                                                        .border_1()
+                                                        .border_color(palette.border_strong)
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .text_color(palette.text_2)
+                                                        .hover(|s| {
+                                                            s.bg(palette.surface_2)
+                                                                .text_color(palette.text_1)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                let sec = Self::random_secret();
+                                                                this.pbh_secret_input.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.set_value(
+                                                                            sec, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(Icon::new(IconName::Dices).size(px(14.))),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_3)
+                                                .child(t.t_args(
+                                                    "preferences.pbh-endpoint-hint",
+                                                    &[("port", &pbh_port_display)],
+                                                )),
+                                        ),
+                                ),
                         ))
                         .child(settings_section(
                             IconName::FileText,
@@ -2448,6 +2985,11 @@ impl Render for PreferencesView {
                                 .child(input_row(
                                     &t.t("preferences.user-agent"),
                                     &self.ua_input,
+                                    palette,
+                                ))
+                                .child(input_row(
+                                    &t.t("preferences.saved-cookies-host"),
+                                    &self.cookie_url_input,
                                     palette,
                                 ))
                                 .child(browsers_row)
@@ -2550,85 +3092,195 @@ impl Render for PreferencesView {
                                         ),
                                 )
                                 .child(
-                                    h_flex()
+                                    v_flex()
                                         .p(px(12.))
                                         .rounded(px(8.))
                                         .border_1()
                                         .border_color(palette.danger.opacity(0.45))
                                         .bg(palette.danger.opacity(0.05))
-                                        .gap(px(8.))
+                                        .gap(px(10.))
                                         .child(
                                             h_flex()
-                                                .id("pref-reset-session")
-                                                .h(px(30.))
-                                                .px(px(12.))
-                                                .rounded(px(6.))
-                                                .border_1()
-                                                .border_color(palette.border_strong)
-                                                .bg(palette.bg)
-                                                .hover(|s| s.bg(palette.surface_2))
-                                                .items_center()
-                                                .cursor_pointer()
-                                                .text_size(px(12.))
-                                                .text_color(palette.text_1)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    let rx = run_on_core(&this.core, |core| async move {
-                                                        core.reset_session().await
-                                                    });
-                                                    cx.spawn_in(window, async move |this, cx| {
-                                                        let _ = rx.await;
-                                                        let _ = this.update(cx, |v, cx| {
-                                                            v.status_notice = Some(
-                                                                v.core.i18n().t(
-                                                                    "preferences.save-success-message",
-                                                                ),
-                                                            );
+                                                .gap(px(8.))
+                                                .child(
+                                                    h_flex()
+                                                        .id("pref-reset-session")
+                                                        .h(px(30.))
+                                                        .px(px(12.))
+                                                        .rounded(px(6.))
+                                                        .border_1()
+                                                        .border_color(palette.border_strong)
+                                                        .bg(palette.bg)
+                                                        .hover(|s| s.bg(palette.surface_2))
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(12.))
+                                                        .text_color(palette.text_1)
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_action =
+                                                                Some(PrefConfirmAction::ResetSession);
                                                             cx.notify();
-                                                        });
-                                                    })
-                                                    .detach();
-                                                }))
-                                                .child(t.t("preferences.session-reset")),
+                                                        }))
+                                                        .child(t.t("preferences.session-reset")),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .id("pref-factory-reset")
+                                                        .h(px(30.))
+                                                        .px(px(12.))
+                                                        .rounded(px(6.))
+                                                        .bg(palette.danger)
+                                                        .hover(|s| {
+                                                            s.bg(palette.danger.opacity(0.88))
+                                                        })
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .text_size(px(12.))
+                                                        .font_medium()
+                                                        .text_color(gpui_kit::white())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_action =
+                                                                Some(PrefConfirmAction::FactoryReset);
+                                                            cx.notify();
+                                                        }))
+                                                        .child(t.t("preferences.factory-reset")),
+                                                ),
                                         )
-                                        .child(
-                                            h_flex()
-                                                .id("pref-factory-reset")
-                                                .h(px(30.))
-                                                .px(px(12.))
-                                                .rounded(px(6.))
-                                                .bg(palette.danger)
-                                                .hover(|s| s.bg(palette.danger.opacity(0.88)))
-                                                .items_center()
-                                                .cursor_pointer()
-                                                .text_size(px(12.))
-                                                .font_medium()
-                                                .text_color(gpui_kit::white())
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    let rx = run_on_core(&this.core, |core| async move {
-                                                        core.factory_reset().await
-                                                    });
-                                                    cx.spawn_in(window, async move |this, cx| {
-                                                        let _ = rx.await;
-                                                        let _ = this.update_in(cx, |v, window, cx| {
-                                                            v.reload_inputs_from_config(window, cx);
-                                                            apply_risuko_theme(
-                                                                &v.config,
-                                                                window.appearance(),
-                                                                cx,
-                                                            );
-                                                            (v.on_config_changed)(window, cx);
-                                                            v.status_notice = Some(
-                                                                v.core.i18n().t(
-                                                                    "preferences.save-success-message",
-                                                                ),
-                                                            );
-                                                            cx.notify();
-                                                        });
-                                                    })
-                                                    .detach();
-                                                }))
-                                                .child(t.t("preferences.factory-reset")),
-                                        ),
+                                        .when_some(self.confirm_action, |col, action| {
+                                            let prompt = match action {
+                                                PrefConfirmAction::ResetSession => {
+                                                    t.t("preferences.session-reset-confirm")
+                                                }
+                                                PrefConfirmAction::FactoryReset => {
+                                                    t.t("preferences.factory-reset-confirm")
+                                                }
+                                            };
+                                            col.child(
+                                                h_flex()
+                                                    .pt(px(8.))
+                                                    .border_t_1()
+                                                    .border_color(palette.danger.opacity(0.3))
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .text_size(px(12.))
+                                                            .text_color(palette.text_1)
+                                                            .child(prompt),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                h_flex()
+                                                                    .id("pref-confirm-cancel")
+                                                                    .h(px(26.))
+                                                                    .px(px(10.))
+                                                                    .rounded(px(6.))
+                                                                    .border_1()
+                                                                    .border_color(
+                                                                        palette.border_strong,
+                                                                    )
+                                                                    .bg(palette.bg)
+                                                                    .hover(|s| {
+                                                                        s.bg(palette.surface_2)
+                                                                    })
+                                                                    .items_center()
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(palette.text_1)
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.confirm_action =
+                                                                                None;
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(t.t("app.cancel")),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .id("pref-confirm-yes")
+                                                                    .h(px(26.))
+                                                                    .px(px(10.))
+                                                                    .rounded(px(6.))
+                                                                    .bg(palette.danger)
+                                                                    .hover(|s| {
+                                                                        s.bg(palette
+                                                                            .danger
+                                                                            .opacity(0.88))
+                                                                    })
+                                                                    .items_center()
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(11.5))
+                                                                    .font_medium()
+                                                                    .text_color(gpui_kit::white())
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            if this.busy {
+                                                                                return;
+                                                                            }
+                                                                            this.confirm_action =
+                                                                                None;
+                                                                            this.busy = true;
+                                                                            cx.notify();
+                                                                            match action {
+                                                                                PrefConfirmAction::ResetSession => {
+                                                                                    let rx = run_on_core(&this.core, |core| async move {
+                                                                                        core.reset_session().await
+                                                                                    });
+                                                                                    cx.spawn_in(window, async move |this, cx| {
+                                                                                        let res = rx.await;
+                                                                                        let _ = this.update_in(cx, |v, window, cx| {
+                                                                                            v.busy = false;
+                                                                                            match res {
+                                                                                                Ok(Ok(())) => {
+                                                                                                    v.load_async_metadata(window, cx);
+                                                                                                    (v.on_config_changed)(window, cx);
+                                                                                                    v.status_notice = Some(v.core.i18n().t("preferences.save-success-message"));
+                                                                                                }
+                                                                                                Ok(Err(e)) => v.status_notice = Some(e),
+                                                                                                Err(_) => {}
+                                                                                            }
+                                                                                            cx.notify();
+                                                                                        });
+                                                                                    })
+                                                                                    .detach();
+                                                                                }
+                                                                                PrefConfirmAction::FactoryReset => {
+                                                                                    let rx = run_on_core(&this.core, |core| async move {
+                                                                                        core.factory_reset().await
+                                                                                    });
+                                                                                    cx.spawn_in(window, async move |this, cx| {
+                                                                                        let res = rx.await;
+                                                                                        let _ = this.update_in(cx, |v, window, cx| {
+                                                                                            v.busy = false;
+                                                                                            match res {
+                                                                                                Ok(Ok(())) => {
+                                                                                                    v.reload_inputs_from_config(window, cx);
+                                                                                                    v.load_async_metadata(window, cx);
+                                                                                                    apply_risuko_theme(&v.config, window.appearance(), cx);
+                                                                                                    (v.on_config_changed)(window, cx);
+                                                                                                    v.status_notice = Some(v.core.i18n().t("preferences.save-success-message"));
+                                                                                                }
+                                                                                                Ok(Err(e)) => v.status_notice = Some(e),
+                                                                                                Err(_) => {}
+                                                                                            }
+                                                                                            cx.notify();
+                                                                                        });
+                                                                                    })
+                                                                                    .detach();
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                    ))
+                                                                    .child(t.t("app.yes")),
+                                                            ),
+                                                    ),
+                                            )
+                                        }),
                                 ),
                         ));
                 }
@@ -2923,17 +3575,22 @@ impl Render for PreferencesView {
                                                         deleted_at: None,
                                                         updated_at: None,
                                                     };
-                                                    let _ = this.core.usenet_save_credentials(
+                                                    if let Err(err) = this.core.usenet_save_credentials(
                                                         &id,
                                                         (!user.is_empty()).then_some(user),
                                                         (!pass.is_empty()).then_some(pass),
-                                                    );
+                                                    ) {
+                                                        this.status_notice = Some(err);
+                                                        cx.notify();
+                                                        return;
+                                                    }
                                                     let mut cur: Vec<UsenetProviderProfile> = this
                                                         .config
                                                         .get("usenet-profiles")
                                                         .and_then(|v| serde_json::from_value(v.clone()).ok())
                                                         .unwrap_or_default();
                                                     cur.push(profile);
+                                                    this.clear_usenet_form(window, cx);
                                                     this.show_usenet_form = false;
                                                     this.save_patch(json!({ "usenet-profiles": cur }), window, cx);
                                                 }))
@@ -2951,7 +3608,8 @@ impl Render for PreferencesView {
                                                 .cursor_pointer()
                                                 .text_size(px(12.))
                                                 .text_color(palette.text_2)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.clear_usenet_form(window, cx);
                                                     this.show_usenet_form = false;
                                                     cx.notify();
                                                 }))
@@ -3171,9 +3829,16 @@ impl Render for PreferencesView {
                                                                 core.set_default_upload_sink(Some(id)).await
                                                             });
                                                             cx.spawn_in(window, async move |this, cx| {
-                                                                let _ = rx.await;
+                                                                let res = rx.await;
                                                                 let _ = this.update_in(cx, |v, window, cx| {
-                                                                    v.load_async_metadata(window, cx);
+                                                                    match res {
+                                                                        Ok(Ok(())) => v.load_async_metadata(window, cx),
+                                                                        Ok(Err(e)) => {
+                                                                            v.status_notice = Some(e);
+                                                                            cx.notify();
+                                                                        }
+                                                                        Err(_) => {}
+                                                                    }
                                                                 });
                                                             })
                                                             .detach();
@@ -3199,9 +3864,16 @@ impl Render for PreferencesView {
                                                             core.remove_upload_sink(&id).await
                                                         });
                                                         cx.spawn_in(window, async move |this, cx| {
-                                                            let _ = rx.await;
+                                                            let res = rx.await;
                                                             let _ = this.update_in(cx, |v, window, cx| {
-                                                                v.load_async_metadata(window, cx);
+                                                                match res {
+                                                                    Ok(Ok(())) => v.load_async_metadata(window, cx),
+                                                                    Ok(Err(e)) => {
+                                                                        v.status_notice = Some(e);
+                                                                        cx.notify();
+                                                                    }
+                                                                    Err(_) => {}
+                                                                }
                                                             });
                                                         })
                                                         .detach();
@@ -3418,7 +4090,7 @@ impl Render for PreferencesView {
                                                         }
                                                     };
                                                     let record = UploadSinkRecord {
-                                                        id: format!("sink-{now}"),
+                                                        id: String::new(),
                                                         label,
                                                         config: cfg,
                                                         post_action: PostUploadAction::Keep,
@@ -3426,7 +4098,6 @@ impl Render for PreferencesView {
                                                         created_at: now,
                                                         last_used_at: None,
                                                     };
-                                                    this.show_sink_form = false;
                                                     let rx = run_on_core(
                                                         &this.core,
                                                         |core| async move {
@@ -3434,10 +4105,25 @@ impl Render for PreferencesView {
                                                         },
                                                     );
                                                     cx.spawn_in(window, async move |this, cx| {
-                                                        let _ = rx.await;
+                                                        let res = rx.await;
                                                         let _ =
                                                             this.update_in(cx, |v, window, cx| {
-                                                                v.load_async_metadata(window, cx);
+                                                                match res {
+                                                                    Ok(Ok(_)) => {
+                                                                        v.clear_sink_form(
+                                                                            window, cx,
+                                                                        );
+                                                                        v.show_sink_form = false;
+                                                                        v.load_async_metadata(
+                                                                            window, cx,
+                                                                        );
+                                                                    }
+                                                                    Ok(Err(e)) => {
+                                                                        v.status_notice = Some(e);
+                                                                        cx.notify();
+                                                                    }
+                                                                    Err(_) => {}
+                                                                }
                                                             });
                                                     })
                                                     .detach();
@@ -3456,7 +4142,8 @@ impl Render for PreferencesView {
                                                 .cursor_pointer()
                                                 .text_size(px(12.))
                                                 .text_color(palette.text_2)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.clear_sink_form(window, cx);
                                                     this.show_sink_form = false;
                                                     cx.notify();
                                                 }))
@@ -3558,7 +4245,6 @@ impl Render for PreferencesView {
                     for &cat_id in SYNC_CATEGORY_IDS {
                         let checked = enabled_cats.contains(cat_id);
                         let cat_owned = cat_id.to_string();
-                        let cur_cats = enabled_cats.clone();
                         let label = t.t(&format!("sync.category-{cat_id}"));
                         cat_grid = cat_grid.child(
                             div().w(px(195.)).child(
@@ -3566,13 +4252,30 @@ impl Render for PreferencesView {
                                     .checked(checked)
                                     .label(label)
                                     .on_click(cx.listener(move |this, val: &bool, window, cx| {
-                                        let mut next = cur_cats.clone();
+                                        let mut next: BTreeSet<String> = this
+                                            .config
+                                            .get("cloud-sync-categories")
+                                            .and_then(Value::as_array)
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_else(|| {
+                                                SYNC_CATEGORY_IDS
+                                                    .iter()
+                                                    .map(|s| (*s).to_string())
+                                                    .collect()
+                                            });
                                         if *val {
                                             next.insert(cat_owned.clone());
                                         } else {
                                             next.remove(&cat_owned);
                                         }
                                         let arr: Vec<String> = next.into_iter().collect();
+                                        if let Some(obj) = this.config.as_object_mut() {
+                                            obj.insert("cloud-sync-categories".into(), json!(arr));
+                                        }
                                         this.save_patch(
                                             json!({ "cloud-sync-categories": arr }),
                                             window,
@@ -3870,6 +4573,9 @@ impl Render for PreferencesView {
                                         .text_color(palette.text_1)
                                         .hover(|s| s.bg(palette.surface_2))
                                         .on_click(cx.listener(|this, _, window, cx| {
+                                            if this.busy {
+                                                return;
+                                            }
                                             this.busy = true;
                                             cx.notify();
                                             let rx = run_on_core(&this.core, |core| async move {

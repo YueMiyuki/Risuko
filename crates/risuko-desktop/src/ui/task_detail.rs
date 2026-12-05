@@ -20,9 +20,9 @@ use crate::shell::os_services;
 use super::motion::{mo_enter, segmented_pill_overlay, EnterPreset};
 use super::theme::RisukoPalette;
 use super::{
-    run_on_core, status_bar_color, status_dot_color, task_copy_uri, task_gid, task_is_bt,
-    task_is_seeding, task_name, task_primary_path, task_progress, task_status, task_u64,
-    BoxUiAction,
+    copy_to_clipboard, run_on_core, status_bar_color, status_dot_color, task_copy_uri, task_gid,
+    task_is_bt, task_is_seeding, task_name, task_primary_path, task_progress, task_status,
+    task_u64, BoxUiAction,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,8 +121,8 @@ impl TaskDetailPanel {
             &self.core,
             |core| async move { core.task_detail(&gid).await },
         );
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(snap)) = rx.await {
+        cx.spawn_in(window, async move |this, cx| match rx.await {
+            Ok(Ok(snap)) => {
                 let _ = this.update_in(cx, |panel, window, cx| {
                     if panel.snapshot.is_none() {
                         if let Some(files) = snap.task.get("files").and_then(Value::as_array) {
@@ -146,6 +146,15 @@ impl TaskDetailPanel {
                     cx.notify();
                 });
             }
+            Ok(Err(_)) => {
+                let _ = this.update_in(cx, |panel, window, cx| {
+                    panel.snapshot = None;
+                    panel.poll_running = false;
+                    (panel.on_close)(window, cx);
+                    cx.notify();
+                });
+            }
+            Err(_) => {}
         })
         .detach();
     }
@@ -687,13 +696,13 @@ impl Render for TaskDetailPanel {
                                                     s.bg(palette.surface_2)
                                                         .text_color(palette.text_1)
                                                 })
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        gpui_kit::ClipboardItem::new_string(
-                                                            hash_copy.clone(),
-                                                        ),
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    copy_to_clipboard(
+                                                        &this.core,
+                                                        hash_copy.clone(),
+                                                        cx,
                                                     );
-                                                })
+                                                }))
                                                 .child(Icon::new(IconName::Copy).size(px(12.))),
                                         )
                                     }),
@@ -920,13 +929,9 @@ impl Render for TaskDetailPanel {
                                             .text_size(px(11.))
                                             .text_color(palette.text_2)
                                             .hover(|s| s.text_color(palette.text_1))
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(
-                                                    gpui_kit::ClipboardItem::new_string(
-                                                        all_text.clone(),
-                                                    ),
-                                                );
-                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                copy_to_clipboard(&this.core, all_text.clone(), cx);
+                                            }))
                                             .child(Icon::new(IconName::Copy).size(px(11.)))
                                             .child(t.t("edit.copy")),
                                     )
@@ -951,7 +956,11 @@ impl Render for TaskDetailPanel {
                             let port = peer.get("port").and_then(Value::as_str).unwrap_or("");
                             let dl_p = task_u64(peer, "downloadSpeed");
                             let ul_p = task_u64(peer, "uploadSpeed");
-                            let client = peer.get("client").and_then(Value::as_str).unwrap_or("");
+                            let client = peer
+                                .get("peerClientName")
+                                .or_else(|| peer.get("client"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
                             let peer_pct = peer
                                 .get("progress")
                                 .and_then(Value::as_f64)
@@ -1347,10 +1356,9 @@ impl Render for TaskDetailPanel {
                                 let rx = run_on_core(&this.core, |c| async move {
                                     if seeding || st_c == "active" {
                                         c.pause_task(&gid).await
-                                    } else if st_c == "waiting"
-                                        || st_c == "paused"
-                                        || st_c == "scheduled"
-                                    {
+                                    } else if st_c == "scheduled" {
+                                        c.start_task_now(&gid).await.map(|_| String::new())
+                                    } else if st_c == "waiting" || st_c == "paused" {
                                         c.unpause_task(&gid).await
                                     } else {
                                         c.restart_task(&gid).await
@@ -1397,11 +1405,9 @@ impl Render for TaskDetailPanel {
                                 .cursor_pointer()
                                 .text_color(palette.text_2)
                                 .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                        u.clone(),
-                                    ));
-                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    copy_to_clipboard(&this.core, u.clone(), cx);
+                                }))
                                 .child(Icon::new(IconName::Link).size(px(14.))),
                         )
                     })
