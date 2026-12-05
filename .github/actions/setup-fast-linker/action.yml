@@ -59,7 +59,7 @@ runs:
             gcc_ld="$sysroot/lib/rustlib/$host/bin/gcc-ld"
             if [[ -x "$gcc_ld/ld.lld" && "$gcc_ld" != *[[:space:]]* ]]; then
               extra_flags="$extra_flags -C link-arg=-B$gcc_ld -C link-arg=-fuse-ld=lld"
-            elif command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
+            elif command -v ld.lld >/dev/null 2>&1; then
               extra_flags="$extra_flags -C link-arg=-fuse-ld=lld"
             fi
           elif [[ "$RUNNER_OS" == "Windows" && "$target" == *pc-windows-msvc && -z "${!linker_var:-}" ]]; then
@@ -80,7 +80,14 @@ runs:
           fi
         fi
 
-        merged=$(printf '%s %s' "$existing_flags" "$extra_flags" | xargs)
+        extra_flags="${extra_flags# }"
+        if [[ -n "$existing_flags" && -n "$extra_flags" ]]; then
+          merged="$existing_flags $extra_flags"
+        elif [[ -n "$existing_flags" ]]; then
+          merged="$existing_flags"
+        else
+          merged="$extra_flags"
+        fi
         if [[ -n "$merged" ]]; then
           echo "$flags_var=$merged" >> "$GITHUB_ENV"
           echo "Configured rustflags: $flags_var=$merged"

@@ -9,11 +9,19 @@ inputs:
     description: Key for the cargo cache
     required: true
   sccache-access-key-id:
-    description: Optional R2 access key id for sccache
+    description: Optional R2 access key id for read-write sccache access
     required: false
     default: ""
   sccache-secret-access-key:
-    description: Optional R2 secret access key for sccache
+    description: Optional R2 secret access key for read-write sccache access
+    required: false
+    default: ""
+  sccache-read-only-access-key-id:
+    description: Optional R2 access key id for read-only sccache access on pull requests
+    required: false
+    default: ""
+  sccache-read-only-secret-access-key:
+    description: Optional R2 secret access key for read-only sccache access on pull requests
     required: false
     default: ""
   use-zigbuild:
@@ -40,14 +48,16 @@ runs:
       with:
         workspaces: crates -> target
         key: ${{ inputs.cache-key }}
-        cache-targets: ${{ inputs.sccache-access-key-id == '' }}
+        cache-targets: ${{ !((github.event_name == 'pull_request' && inputs.sccache-read-only-access-key-id != '' && inputs.sccache-read-only-secret-access-key != '') || (github.event_name != 'pull_request' && inputs.sccache-access-key-id != '' && inputs.sccache-secret-access-key != '')) }}
 
     - name: Setup sccache on the R2 build cache
-      if: inputs.sccache-access-key-id != ''
+      if: (github.event_name == 'pull_request' && inputs.sccache-read-only-access-key-id != '' && inputs.sccache-read-only-secret-access-key != '') || (github.event_name != 'pull_request' && inputs.sccache-access-key-id != '' && inputs.sccache-secret-access-key != '')
       uses: ./.github/actions/setup-sccache
       with:
-        access-key-id: ${{ inputs.sccache-access-key-id }}
-        secret-access-key: ${{ inputs.sccache-secret-access-key }}
+        access-key-id: ${{ github.event_name != 'pull_request' && inputs.sccache-access-key-id || '' }}
+        secret-access-key: ${{ github.event_name != 'pull_request' && inputs.sccache-secret-access-key || '' }}
+        read-only-access-key-id: ${{ inputs.sccache-read-only-access-key-id }}
+        read-only-secret-access-key: ${{ inputs.sccache-read-only-secret-access-key }}
 
     - name: Setup fast linker and parallel rustc frontend
       uses: ./.github/actions/setup-fast-linker

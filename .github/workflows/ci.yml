@@ -59,7 +59,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
-      SCCACHE_ENABLED: ${{ secrets.R2_CACHE_ACCESS_KEY_ID != '' }}
+      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -83,8 +83,10 @@ jobs:
         if: env.SCCACHE_ENABLED == 'true'
         uses: ./.github/actions/setup-sccache
         with:
-          access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
+          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
+          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
 
       - name: Setup fast linker and parallel rustc frontend
         uses: ./.github/actions/setup-fast-linker
@@ -120,7 +122,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
-      SCCACHE_ENABLED: ${{ secrets.R2_CACHE_ACCESS_KEY_ID != '' }}
+      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     strategy:
       fail-fast: false
       matrix:
@@ -147,8 +149,10 @@ jobs:
         if: env.SCCACHE_ENABLED == 'true'
         uses: ./.github/actions/setup-sccache
         with:
-          access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
+          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
+          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
 
       - name: Setup fast linker and parallel rustc frontend
         uses: ./.github/actions/setup-fast-linker
@@ -162,7 +166,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
-      SCCACHE_ENABLED: ${{ secrets.R2_CACHE_ACCESS_KEY_ID != '' }}
+      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -225,8 +229,10 @@ jobs:
         if: env.SCCACHE_ENABLED == 'true'
         uses: ./.github/actions/setup-sccache
         with:
-          access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
+          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
+          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
 
       - name: Android unit tests and debug APK
         run: node scripts/android-env.mjs ./android/gradlew -p android :app:testArm64DebugUnitTest :app:assembleArm64Debug
