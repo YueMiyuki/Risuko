@@ -358,9 +358,13 @@ export function buildCargoEnv({
 
 		if (releaseBuild && env.RISUKO_NO_SIZE_FLAGS !== "1") {
 			if (!target.includes("windows")) {
-				extraFlags.push("-C", "force-unwind-tables=no");
+				extraFlags.push(
+					"-C",
+					"force-unwind-tables=no",
+					"-C",
+					"llvm-args=-enable-machine-outliner=always",
+				);
 			}
-			extraFlags.push("-C", "llvm-args=-enable-machine-outliner=always");
 			if (isNightly) {
 				extraFlags.push(
 					"-Z",

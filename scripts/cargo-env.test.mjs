@@ -257,7 +257,7 @@ test("applies release size flags only on release and release-fast builds", () =>
 	});
 	assert.equal(
 		winRel.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS,
-		"-Z threads=0 -C llvm-args=-enable-machine-outliner=always -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none",
+		"-Z threads=0 -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none",
 	);
 });
 
