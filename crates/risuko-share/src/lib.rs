@@ -3659,7 +3659,7 @@ mod tests {
             b"fallback-payload"
         );
 
-        // Dropping StagingDir cleans up the staging directory and any unpublished files.
+        // Dropping StagingDir cleans up the staging directory and any unpublished files
         let leftover = staging.file_path(next_idx);
         std::fs::write(&leftover, b"leftover").unwrap();
         assert!(leftover.exists());
@@ -3790,7 +3790,7 @@ mod tests {
         let receiving = tempfile::tempdir().unwrap();
         let src = sending.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
-        // Exceed iroh-blobs' 16 KiB inline threshold so TryReference moves owned blob files.
+        // Exceed iroh-blobs' 16 KiB inline threshold so TryReference moves owned blob files
         let identical = vec![0x42u8; 64 * 1024];
         let distinct = vec![0x24u8; 64 * 1024];
         std::fs::write(src.join("copy1.bin"), &identical).unwrap();
@@ -3849,7 +3849,7 @@ mod tests {
             assert_eq!(m3.nlink(), 1);
         }
 
-        // Mutating one copy in place must not mutate sibling copies (not hard-linked together).
+        // Mutating one copy in place must not mutate sibling copies (not hard-linked together)
         {
             use std::io::Write;
             let mut copy1 = std::fs::OpenOptions::new()

@@ -1404,7 +1404,7 @@ mod tests {
             self.write_calls += 1;
             if self.write_calls == 1 {
                 // Simulate a deferred async write failure: batch 1 is reported as
-                // accepted now, not persisted, and surfaces its error on the next write.
+                // accepted now, not persisted, and surfaces its error on the next write
                 self.fail_next_write = true;
                 return Poll::Ready(Ok(buf.len()));
             }

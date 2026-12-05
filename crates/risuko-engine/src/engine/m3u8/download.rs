@@ -2007,7 +2007,7 @@ mod tests {
     fn migrate_temp_dirs_reports_failed_rename_in_read_only_dir() {
         use std::os::unix::fs::PermissionsExt;
 
-        // Root bypasses directory write permission bits on Unix.
+        // Root bypasses directory write permission bits on Unix
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
