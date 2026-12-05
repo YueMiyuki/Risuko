@@ -42,7 +42,9 @@ pub fn has_configured_speed_limits(system_cfg: &Map<String, Value>) -> bool {
             _ => false,
         })
     };
-    non_zero("max-overall-download-limit") || non_zero("max-overall-upload-limit")
+    non_zero("max-overall-download-limit")
+        || non_zero("max-overall-upload-limit")
+        || non_zero("bt-upload-rate-limit")
 }
 
 pub fn effective_global_speed_options(
@@ -57,6 +59,7 @@ pub fn effective_global_speed_options(
                 Value::String("0".into()),
             );
             opts.insert("max-overall-upload-limit".into(), Value::String("0".into()));
+            opts.insert("bt-upload-rate-limit".into(), Value::String("0".into()));
         }
         EngineMode::Limit => {
             let dl = system_cfg
@@ -67,8 +70,13 @@ pub fn effective_global_speed_options(
                 .get("max-overall-upload-limit")
                 .cloned()
                 .unwrap_or_else(|| Value::String("0".into()));
+            let bt_ul = system_cfg
+                .get("bt-upload-rate-limit")
+                .cloned()
+                .unwrap_or_else(|| Value::String("0".into()));
             opts.insert("max-overall-download-limit".into(), dl);
             opts.insert("max-overall-upload-limit".into(), ul);
+            opts.insert("bt-upload-rate-limit".into(), bt_ul);
         }
     }
     opts
@@ -86,7 +94,21 @@ mod tests {
         assert!(has_configured_speed_limits(&sys));
         let max = effective_global_speed_options(EngineMode::Max, &sys);
         assert_eq!(max["max-overall-download-limit"], "0");
+        assert_eq!(max["bt-upload-rate-limit"], "0");
         let lim = effective_global_speed_options(EngineMode::Limit, &sys);
         assert_eq!(lim["max-overall-download-limit"], "10M");
+        assert_eq!(lim["bt-upload-rate-limit"], "0");
+
+        let mut bt_only = Map::new();
+        bt_only.insert("bt-upload-rate-limit".into(), json!("500K"));
+        assert!(has_configured_speed_limits(&bt_only));
+        assert_eq!(
+            effective_global_speed_options(EngineMode::Max, &bt_only)["bt-upload-rate-limit"],
+            "0"
+        );
+        assert_eq!(
+            effective_global_speed_options(EngineMode::Limit, &bt_only)["bt-upload-rate-limit"],
+            "500K"
+        );
     }
 }

@@ -11,10 +11,26 @@ pub struct TorrentTrashTargets {
     pub files: Vec<String>,
 }
 
+fn is_unc_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && (bytes[0] == b'\\' || bytes[0] == b'/')
+        && (bytes[1] == b'\\' || bytes[1] == b'/')
+        && bytes[2] != b'\\'
+        && bytes[2] != b'/'
+}
+
 fn normalize(path: &str) -> String {
+    let unc = is_unc_prefix(path);
     let mut out = String::with_capacity(path.len());
+    let rest = if unc {
+        out.push_str("//");
+        &path[2..]
+    } else {
+        path
+    };
     let mut prev_slash = false;
-    for ch in path.chars() {
+    for ch in rest.chars() {
         let mapped = if ch == '\\' { '/' } else { ch };
         if mapped == '/' {
             if !prev_slash {
@@ -26,7 +42,8 @@ fn normalize(path: &str) -> String {
             prev_slash = false;
         }
     }
-    while out.len() > 1 && out.ends_with('/') {
+    let min_len = if unc { 2 } else { 1 };
+    while out.len() > min_len && out.ends_with('/') {
         out.pop();
     }
     out
@@ -40,7 +57,7 @@ fn climbs(path: &str) -> bool {
     normalize(path).split('/').any(|segment| segment == "..")
 }
 
-fn is_inside_base(path: &str, base: &str) -> bool {
+fn is_inside_base_with_case(path: &str, base: &str, case_insensitive: bool) -> bool {
     if climbs(path) {
         return false;
     }
@@ -48,15 +65,25 @@ fn is_inside_base(path: &str, base: &str) -> bool {
     if base.is_empty() {
         return !norm.is_empty();
     }
-    if norm == base {
+    let base_norm = normalize(base);
+    let (norm_cmp, base_cmp) = if case_insensitive {
+        (norm.to_ascii_lowercase(), base_norm.to_ascii_lowercase())
+    } else {
+        (norm, base_norm)
+    };
+    if norm_cmp == base_cmp {
         return false;
     }
-    let prefix = if base == "/" {
+    let prefix = if base_cmp == "/" {
         "/".to_string()
     } else {
-        format!("{base}/")
+        format!("{base_cmp}/")
     };
-    norm.starts_with(&prefix)
+    norm_cmp.starts_with(&prefix)
+}
+
+fn is_inside_base(path: &str, base: &str) -> bool {
+    is_inside_base_with_case(path, base, cfg!(windows))
 }
 
 pub fn torrent_trash_targets(
@@ -83,12 +110,9 @@ pub fn torrent_trash_targets(
     } else {
         String::new()
     };
-    let prefix = format!("{folder}/");
     let all_inside = !folder.is_empty()
         && !files.is_empty()
-        && files
-            .iter()
-            .all(|path| normalize(path).starts_with(&prefix) && !climbs(path));
+        && files.iter().all(|path| is_inside_base(path, &folder));
 
     TorrentTrashTargets {
         folder: if all_inside { Some(folder) } else { None },
@@ -140,7 +164,7 @@ pub fn empty_subdirs_for_task(task: &Value) -> Vec<PathBuf> {
         let mut cur = Path::new(&target).parent();
         while let Some(parent) = cur {
             let norm = normalize(&parent.to_string_lossy());
-            if norm.is_empty() || norm == base_norm || !is_inside_base(&norm, &base_norm) {
+            if norm.is_empty() || !is_inside_base(&norm, &base_norm) {
                 break;
             }
             dirs.insert((std::cmp::Reverse(norm.len()), parent.to_path_buf()));
@@ -214,5 +238,39 @@ mod tests {
                 PathBuf::from("/downloads/Album"),
             ]
         );
+    }
+
+    #[test]
+    fn preserves_windows_unc_prefix_and_case_insensitive_base_checks() {
+        assert_eq!(
+            normalize(r"\\server\share\downloads\file.bin"),
+            "//server/share/downloads/file.bin"
+        );
+        assert_eq!(normalize(r"\\server\share\"), "//server/share");
+        assert_eq!(normalize("///downloads///a.bin"), "/downloads/a.bin");
+
+        let unc = torrent_trash_targets(
+            r"\\server\share\dl",
+            "Album",
+            &[r"\\server\share\dl\Album\01.flac".to_string()],
+        );
+        assert_eq!(unc.folder.as_deref(), Some("//server/share/dl/Album"));
+        assert_eq!(unc.files, vec![r"\\server\share\dl\Album\01.flac"]);
+
+        assert!(is_inside_base_with_case(
+            r"c:\downloads\Album\track.flac",
+            r"C:\Downloads",
+            true
+        ));
+        assert!(!is_inside_base_with_case(
+            r"c:\downloads",
+            r"C:\Downloads",
+            true
+        ));
+        assert!(!is_inside_base_with_case(
+            r"c:\downloads\Album\track.flac",
+            r"C:\Downloads",
+            false
+        ));
     }
 }

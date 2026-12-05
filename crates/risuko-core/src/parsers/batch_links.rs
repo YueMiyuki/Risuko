@@ -25,7 +25,7 @@ pub fn split_task_links_with_renames(raw: &str) -> Vec<ParsedTaskLink> {
         return Vec::new();
     }
     let normalized = join_curl_lines(trimmed);
-    if is_curl_command(&normalized) {
+    if !normalized.contains('\n') && is_curl_command(&normalized) {
         if let Some(parsed) = parse_curl_command(&normalized) {
             return vec![ParsedTaskLink {
                 uri: parsed.uri.clone(),
@@ -222,5 +222,29 @@ mod tests {
             "magnet:?xt=urn:btih:1234",
             &[]
         ));
+    }
+
+    #[test]
+    fn parses_multiple_pasted_curl_commands_without_leaking_headers() {
+        let input =
+            "curl 'https://a.example/one.zip' -H 'Cookie: a=1' -H 'Referer: https://a.example/'\n\
+                     curl 'https://b.example/two.zip' -H 'Cookie: b=2'";
+        let links = split_task_links_with_renames(input);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].uri, "https://a.example/one.zip");
+        assert_eq!(
+            links[0].curl.as_ref().unwrap().headers.cookie.as_deref(),
+            Some("a=1")
+        );
+        assert_eq!(
+            links[0].curl.as_ref().unwrap().headers.referer.as_deref(),
+            Some("https://a.example/")
+        );
+        assert_eq!(links[1].uri, "https://b.example/two.zip");
+        assert_eq!(
+            links[1].curl.as_ref().unwrap().headers.cookie.as_deref(),
+            Some("b=2")
+        );
+        assert_eq!(links[1].curl.as_ref().unwrap().headers.referer, None);
     }
 }

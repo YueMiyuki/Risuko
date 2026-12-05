@@ -78,10 +78,21 @@ mod tests {
     fn downsamples_dense_series_and_inserts_gap_zeros() {
         let pts: Vec<(f64, u64)> = (0..500).map(|i| (i as f64 * 60.0, i as u64)).collect();
         let out = bucket_by_time(&pts, 240, 60.0, |p| p.0);
-        assert!(out.len() <= 240);
+        assert_eq!(out.len(), 240);
+        let flattened: Vec<(f64, u64)> = out.iter().flat_map(|b| b.items.iter().copied()).collect();
+        assert_eq!(flattened, pts);
 
         let gapped = vec![(0.0, 10u64), (60.0, 20), (6000.0, 30)];
         let out_gap = bucket_by_time(&gapped, 240, 60.0, |p| p.0);
-        assert!(out_gap.iter().any(|b| b.items.is_empty()));
+        assert_eq!(out_gap.len(), 5);
+        assert!(out_gap[2].items.is_empty());
+        assert!(out_gap[3].items.is_empty());
+        assert_eq!(out_gap[2].time, 60.0 + 60.0);
+        assert_eq!(out_gap[3].time, 6000.0 - 60.0);
+        let flattened_gap: Vec<(f64, u64)> = out_gap
+            .iter()
+            .flat_map(|b| b.items.iter().copied())
+            .collect();
+        assert_eq!(flattened_gap, gapped);
     }
 }

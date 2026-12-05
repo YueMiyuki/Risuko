@@ -14,15 +14,26 @@ fn init_verbose_tracing() {
     init_tracing("debug,risuko_engine=trace");
 }
 
-fn init_tracing(default_filter: &str) {
+fn resolve_log_filter(
+    env_val: Option<&str>,
+    default_filter: &str,
+) -> tracing_subscriber::filter::Targets {
     use tracing_subscriber::filter::{LevelFilter, Targets};
+
+    env_val
+        .map(str::trim)
+        .filter(|spec| !spec.is_empty())
+        .and_then(|spec| spec.parse().ok())
+        .or_else(|| default_filter.parse().ok())
+        .unwrap_or_else(|| Targets::new().with_default(LevelFilter::INFO))
+}
+
+fn init_tracing(default_filter: &str) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let spec = std::env::var("RUST_LOG").unwrap_or_else(|_| default_filter.to_string());
-    let filter: Targets = spec
-        .parse()
-        .unwrap_or_else(|_| Targets::new().with_default(LevelFilter::INFO));
+    let env_val = std::env::var("RUST_LOG").ok();
+    let filter = resolve_log_filter(env_val.as_deref(), default_filter);
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(
@@ -139,5 +150,16 @@ mod tests {
         assert!(!is_cli_invocation(&v(&["risuko"])));
         assert!(!is_cli_invocation(&v(&["risuko", "--opened-at-login=1"])));
         assert!(is_opened_at_login(&v(&["risuko", "--opened-at-login=1"])));
+    }
+
+    #[test]
+    fn falls_back_to_default_filter_when_rust_log_is_invalid() {
+        let filter = resolve_log_filter(Some("foo=notalevel"), "warn,risuko_bt=debug");
+        let expected: tracing_subscriber::filter::Targets = "warn,risuko_bt=debug".parse().unwrap();
+        assert_eq!(filter.to_string(), expected.to_string());
+        let empty_env = resolve_log_filter(Some("  "), "warn,risuko_bt=debug");
+        assert_eq!(empty_env.to_string(), expected.to_string());
+        let fallback = resolve_log_filter(Some("foo=notalevel"), "bar=notalevel");
+        assert_eq!(fallback.to_string(), "info");
     }
 }

@@ -14,10 +14,30 @@ impl AppStorage {
     }
 
     fn path_for(&self, key: &str) -> Result<PathBuf, String> {
-        if key.is_empty() || key == "." || key == ".." || key.contains(['/', '\\', '\0']) {
+        if key.is_empty() || key == "." || key == ".." || key.contains(['/', '\\', '\0', ':']) {
             return Err(format!("invalid storage key: {key:?}"));
         }
-        Ok(self.dir.join(key))
+        let mut comps = std::path::Path::new(key).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => Ok(self.dir.join(key)),
+            _ => Err(format!("invalid storage key: {key:?}")),
+        }
+    }
+
+    fn move_corrupt_aside(&self, key: &str, path: &std::path::Path, reason: &str) {
+        let aside = self.dir.join(format!("{key}.corrupt-{}", unix_secs()));
+        match std::fs::rename(path, &aside) {
+            Ok(()) => tracing::warn!(
+                "{} could not be parsed ({reason}); moved it to {}",
+                path.display(),
+                aside.display()
+            ),
+            Err(rename_err) => tracing::warn!(
+                "{} could not be parsed ({reason}) and could not be moved to {}: {rename_err}",
+                path.display(),
+                aside.display()
+            ),
+        }
     }
 }
 
@@ -39,23 +59,20 @@ impl StorageBackend for AppStorage {
         let mut value: Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
             Err(e) => {
-                let aside = self.dir.join(format!("{key}.corrupt-{}", unix_secs()));
-                match std::fs::rename(&path, &aside) {
-                    Ok(()) => tracing::warn!(
-                        "{} could not be parsed ({e}); moved it to {}",
-                        path.display(),
-                        aside.display()
-                    ),
-                    Err(rename_err) => tracing::warn!(
-                        "{} could not be parsed ({e}) and could not be moved to {}: {rename_err}",
-                        path.display(),
-                        aside.display()
-                    ),
-                }
+                self.move_corrupt_aside(key, &path, &e.to_string());
                 return Err(format!("Failed to parse {}: {e}", path.display()));
             }
         };
-        Ok(value.get_mut("data").map(Value::take))
+        match value.get_mut("data").map(Value::take) {
+            Some(data) => Ok(Some(data)),
+            None => {
+                self.move_corrupt_aside(key, &path, "missing data envelope");
+                Err(format!(
+                    "Failed to parse {}: missing data envelope",
+                    path.display()
+                ))
+            }
+        }
     }
 
     fn save(&self, key: &str, value: &Value) -> Result<(), String> {
@@ -110,9 +127,30 @@ mod tests {
     fn rejects_path_traversal_keys() {
         let dir = tempfile::tempdir().unwrap();
         let storage = AppStorage::new(dir.path().to_path_buf());
-        for bad in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
-            assert!(storage.load(bad).is_err());
-            assert!(storage.save(bad, &json!(1)).is_err());
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\0b", "C:foo", "foo:bar"] {
+            assert!(storage.load(bad).is_err(), "{bad} should fail load");
+            assert!(
+                storage.save(bad, &json!(1)).is_err(),
+                "{bad} should fail save"
+            );
         }
+    }
+
+    #[test]
+    fn valid_json_missing_data_envelope_is_moved_aside_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::new(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("no_env"), br#"{"other": 1}"#).unwrap();
+        assert!(storage.load("no_env").is_err());
+        assert!(!dir.path().join("no_env").exists());
+        let moved = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("no_env.corrupt-")
+            });
+        assert!(moved);
     }
 }

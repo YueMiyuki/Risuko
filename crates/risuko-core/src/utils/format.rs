@@ -54,16 +54,28 @@ pub fn calc_progress(total: u64, completed: u64) -> f64 {
     ((completed as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
 }
 
+const RPC_SECRET_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 pub fn build_rpc_url(host: &str, port: u16, secret: &str) -> String {
-    let clean_host = if host.trim().is_empty() || host.trim() == "0.0.0.0" {
-        "127.0.0.1"
+    let trimmed = host.trim();
+    let unbracketed = trimmed.trim_start_matches('[').trim_end_matches(']');
+    let clean_host = if unbracketed.is_empty() || unbracketed == "0.0.0.0" || unbracketed == "::" {
+        "127.0.0.1".to_string()
+    } else if unbracketed.contains(':') {
+        format!("[{unbracketed}]")
     } else {
-        host.trim()
+        unbracketed.to_string()
     };
-    if secret.trim().is_empty() {
+    let trimmed_secret = secret.trim();
+    if trimmed_secret.is_empty() {
         format!("http://{clean_host}:{port}/jsonrpc")
     } else {
-        format!("http://token:{secret}@{clean_host}:{port}/jsonrpc")
+        let encoded = percent_encoding::utf8_percent_encode(trimmed_secret, RPC_SECRET_ENCODE_SET);
+        format!("http://token:{encoded}@{clean_host}:{port}/jsonrpc")
     }
 }
 
@@ -132,5 +144,29 @@ mod tests {
         );
         let grid = parse_bitfield_grid("f0", 8, 2);
         assert_eq!(grid, vec![4, 0]);
+    }
+
+    #[test]
+    fn builds_rpc_url_for_ipv6_and_special_secret_chars() {
+        assert_eq!(
+            build_rpc_url("::", 16800, ""),
+            "http://127.0.0.1:16800/jsonrpc"
+        );
+        assert_eq!(
+            build_rpc_url("[::]", 16800, "  "),
+            "http://127.0.0.1:16800/jsonrpc"
+        );
+        assert_eq!(
+            build_rpc_url("::1", 16800, " sec "),
+            "http://token:sec@[::1]:16800/jsonrpc"
+        );
+        let url = build_rpc_url("[::1]", 16800, "p@ss:w/rd#?%1-_.~");
+        assert_eq!(
+            url,
+            "http://token:p%40ss%3Aw%2Frd%23%3F%251-_.~@[::1]:16800/jsonrpc"
+        );
+        let parsed = risuko_http::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(), Some("[::1]"));
+        assert_eq!(parsed.password(), Some("p%40ss%3Aw%2Frd%23%3F%251-_.~"));
     }
 }

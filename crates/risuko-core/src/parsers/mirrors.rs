@@ -13,10 +13,7 @@ pub struct MirrorList {
 }
 
 pub fn is_mirror_url(candidate: &str) -> bool {
-    let Ok(parsed) = Url::parse(candidate.trim()) else {
-        return false;
-    };
-    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+    is_plain_file_url(candidate.trim())
 }
 
 fn is_plain_file_url(uri: &str) -> bool {
@@ -39,14 +36,24 @@ fn lower_scheme(uri: &str) -> String {
     }
 }
 
+fn dedupe_key(token: &str) -> String {
+    match Url::parse(token) {
+        Ok(parsed) => parsed.as_str().to_string(),
+        Err(_) => token.to_ascii_lowercase(),
+    }
+}
+
 pub fn parse_mirror_list(text: &str) -> MirrorList {
     let mut uris = Vec::new();
     let mut rejected = Vec::new();
     let mut seen = HashSet::new();
 
     for token in text.split_whitespace() {
-        let key = token.to_ascii_lowercase();
-        if token.is_empty() || !seen.insert(key) {
+        if token.is_empty() {
+            continue;
+        }
+        let key = dedupe_key(token);
+        if !seen.insert(key) {
             continue;
         }
         let uri = lower_scheme(token);
@@ -75,6 +82,27 @@ mod tests {
         assert_eq!(
             list.rejected,
             vec!["https://c.example/live.m3u8", "ftp://d.example/file.iso"]
+        );
+    }
+
+    #[test]
+    fn mirror_url_rejects_streams_and_dedupe_preserves_path_and_query_case() {
+        assert!(is_mirror_url("https://a.example/File.iso"));
+        assert!(!is_mirror_url("https://a.example/live.m3u8"));
+        assert!(!is_mirror_url("https://a.example/list.m3u"));
+        assert!(!is_mirror_url("https://a.example/post.nzb?a=1"));
+
+        let list = parse_mirror_list(
+            "HTTPS://A.EXAMPLE/File.iso https://a.example/File.iso https://a.example/file.iso https://a.example/File.iso?Tok=A https://a.example/File.iso?Tok=a",
+        );
+        assert_eq!(
+            list.uris,
+            vec![
+                "https://A.EXAMPLE/File.iso",
+                "https://a.example/file.iso",
+                "https://a.example/File.iso?Tok=A",
+                "https://a.example/File.iso?Tok=a",
+            ]
         );
     }
 }
