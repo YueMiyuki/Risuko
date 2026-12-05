@@ -157,10 +157,10 @@ Risuko 的安装包比原始版本小得多，空闲时占用的内存和 CPU �
   - ~71% 的内存使用量减少（~425MB -> 稳定 122.0MB）。改用原生 GPUI 渲染后，macOS 不再为窗口启动外部 WebKit 进程，因此 `psrecord` 统计的即为应用完整内存占用
   - ~98% 的峰值 CPU 使用率降低（~145% -> 峰值 2.6%，空闲平均 0.007%）
 
-| 原始版本 | Risuko v0.3.0 | Risuko v1.3.0 | Risuko v2.0.0 |
-| ------- | ----------- | ----------- | ----------- |
-| ![orignal_mem](./static/readme/Original_Memory.png) | ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![1.3.0_mem](./static/readme/v1.3.0_Memory.png) | ![2.0.0_mem](./static/readme/v2.0.0_Memory.png) |
-| ![original_appinfo](./static/readme/Original_AppInfo.png) | ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | 36.0 MB | ![2.0.0_appinfo](./static/readme/v2.0.0_AppInfo.png) |
+| Risuko v0.3.0 | Risuko v2.0.0 |
+| ----------- | ----------- |
+| ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![2.0.0_mem](./static/readme/v2.0.0_Memory.png) |
+| ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | ![2.0.0_appinfo](./static/readme/v2.0.0_AppInfo.png) |
 
 本数据通过 [psrecord](https://github.com/astrofrog/psrecord) 生成
 

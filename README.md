@@ -163,10 +163,10 @@ Compared to the original, Risuko v2.0.0 (measured on Apple Silicon in December 2
   - ~71% less memory usage (~425MB -> 122.0MB flat). With native GPUI rendering, macOS no longer spawns external WebKit helper processes, so `psrecord` captures the entire application footprint
   - ~98% less peak CPU usage (~145% -> 2.6% peak, 0.007% average while idle)
 
-| Original | Risuko v0.3.0 | Risuko v1.3.0 | Risuko v2.0.0 |
-| ------- | ----------- | ----------- | ----------- |
-| ![orignal_mem](./static/readme/Original_Memory.png) | ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![1.3.0_mem](./static/readme/v1.3.0_Memory.png) | ![2.0.0_mem](./static/readme/v2.0.0_Memory.png) |
-| ![original_appinfo](./static/readme/Original_AppInfo.png) | ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | 36.0 MB | ![2.0.0_appinfo](./static/readme/v2.0.0_AppInfo.png) |
+| Risuko v0.3.0 | Risuko v2.0.0 |
+| ----------- | ----------- |
+| ![0.3.0_mem](./static/readme/v0.3.0_Memory.png) | ![2.0.0_mem](./static/readme/v2.0.0_Memory.png) |
+| ![0.3.0_appinfo](./static/readme/v0.3.0_AppInfo.png) | ![2.0.0_appinfo](./static/readme/v2.0.0_AppInfo.png) |
 
 This is generated with [psrecord](https://github.com/astrofrog/psrecord)
 
