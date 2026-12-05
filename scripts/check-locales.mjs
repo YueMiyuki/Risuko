@@ -139,6 +139,14 @@ let importCount = 0;
 export async function loadLocaleObjects(dir) {
 	const entries = readdirSync(dir).sort();
 	const jsonFiles = entries.filter((file) => file.endsWith(".json"));
+	const tsFiles = entries.filter(
+		(file) => file.endsWith(".ts") && file !== "index.ts",
+	);
+	if (jsonFiles.length > 0 && tsFiles.length > 0) {
+		throw new Error(
+			`${dir}: mixed .json and .ts locale area files (${jsonFiles[0]}, ${tsFiles[0]})`,
+		);
+	}
 	if (jsonFiles.length > 0) {
 		return new Map(
 			jsonFiles.map((file) => [
@@ -147,11 +155,8 @@ export async function loadLocaleObjects(dir) {
 			]),
 		);
 	}
-	const files = entries.filter(
-		(file) => file.endsWith(".ts") && file !== "index.ts",
-	);
 	const loaded = await Promise.all(
-		files.map(async (file) => {
+		tsFiles.map(async (file) => {
 			importCount += 1;
 			const url = `${pathToFileURL(join(dir, file)).href}?load=${importCount}`;
 			const module = await import(url);

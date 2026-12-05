@@ -15,6 +15,7 @@ import {
 	applyLocale,
 	blankLineKeys,
 	exportLocale,
+	formatApplyWrittenMessage,
 	isPlainAreaSource,
 	missingTranslations,
 	parseAreaOrder,
@@ -421,5 +422,107 @@ test("validation reports every offending key against the reference texts", () =>
 			"app:a: placeholders differ (en-US: x, y; translation: x)",
 			"app:b: not a key in en-US",
 		],
+	);
+});
+
+const JSON_REFERENCE_FILES = {
+	"app.json": `${JSON.stringify(
+		{
+			yes: "Yes",
+			no: "No",
+			"quit-app": "Quit {{name}}",
+		},
+		null,
+		"\t",
+	)}\n`,
+	"share.json": `${JSON.stringify({ title: "Share" }, null, "\t")}\n`,
+	"task.json": `${JSON.stringify(
+		{
+			start: "Start",
+			status: { active: "Active", done: "Done" },
+			count: "{{count}} tasks",
+		},
+		null,
+		"\t",
+	)}\n`,
+};
+
+const JSON_FRENCH_FILES = {
+	"app.json": `${JSON.stringify({ no: "Non", yes: "Oui" }, null, "\t")}\n`,
+	"task.json": `${JSON.stringify(
+		{
+			status: { done: "Terminé" },
+			start: "Démarrer",
+		},
+		null,
+		"\t",
+	)}\n`,
+};
+
+test("JSON mode exports missing keys and applies translations without creating index.ts", async () => {
+	await withLocales(
+		{ "en-US": JSON_REFERENCE_FILES, fr: JSON_FRENCH_FILES },
+		async (root) => {
+			const missing = await exportLocale(root, "fr");
+			assert.deepEqual(missing, {
+				"app:quit-app": "Quit {{name}}",
+				"share:title": "Share",
+				"task:status.active": "Active",
+				"task:count": "{{count}} tasks",
+			});
+
+			const result = await applyLocale(root, "fr", {
+				"app:yes": "Ouais",
+				"app:quit-app": "Quitter {{name}}",
+				"share:title": "Partager",
+				"task:status.active": "Actif",
+				"task:count": "{{count}} tâches",
+			});
+			assert.deepEqual(result.problems, []);
+			assert.equal(result.jsonMode, true);
+			assert.equal(result.applied, 4);
+			assert.equal(result.kept, 1);
+			assert.equal(
+				formatApplyWrittenMessage("fr", result),
+				"fr: wrote 3 JSON area file(s); run pnpm fmt",
+			);
+
+			const dir = join(root, "fr");
+			assert.deepEqual(Object.keys(snapshot(dir)), [
+				"app.json",
+				"share.json",
+				"task.json",
+			]);
+			const objects = await objectsOf(dir);
+			assert.deepEqual(objects, {
+				app: { yes: "Oui", no: "Non", "quit-app": "Quitter {{name}}" },
+				share: { title: "Partager" },
+				task: {
+					start: "Démarrer",
+					status: { active: "Actif", done: "Terminé" },
+					count: "{{count}} tâches",
+				},
+			});
+			assert.deepEqual(Object.keys(objects.app), ["yes", "no", "quit-app"]);
+			assert.deepEqual(await exportLocale(root, "fr"), {});
+		},
+	);
+});
+
+test("JSON mode refuses unknown JSON area files without writing", async () => {
+	await withLocales(
+		{
+			"en-US": JSON_REFERENCE_FILES,
+			fr: { ...JSON_FRENCH_FILES, "extra.json": "{}\n" },
+		},
+		async (root) => {
+			const dir = join(root, "fr");
+			const before = snapshot(dir);
+			const result = await applyLocale(root, "fr", {
+				"share:title": "Partager",
+			});
+			assert.deepEqual(result.problems, ["fr/extra.json: not an en-US area"]);
+			assert.deepEqual(snapshot(dir), before);
+		},
 	);
 });

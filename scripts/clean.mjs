@@ -27,10 +27,14 @@ function dirSizeBytesRecursive(path) {
 }
 
 function dirSizeBytes(path) {
-	if (!existsSync(path)) return 0;
+	if (!existsSync(path)) {
+		return 0;
+	}
 	try {
 		const stat = statSync(path);
-		if (!stat.isDirectory()) return stat.size;
+		if (!stat.isDirectory()) {
+			return stat.size;
+		}
 		if (process.platform !== "win32") {
 			const out = spawnSync("du", ["-sk", path], { encoding: "utf8" });
 			if (out.status === 0 && out.stdout) {
@@ -38,7 +42,9 @@ function dirSizeBytes(path) {
 					out.stdout.trim().split(/\s+/)[0] ?? "0",
 					10,
 				);
-				if (Number.isFinite(kb)) return kb * 1024;
+				if (Number.isFinite(kb)) {
+					return kb * 1024;
+				}
 			}
 		}
 		return dirSizeBytesRecursive(path);
@@ -48,9 +54,15 @@ function dirSizeBytes(path) {
 }
 
 function formatBytes(bytes) {
-	if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-	if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-	if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+	if (bytes >= 1024 ** 3) {
+		return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+	}
+	if (bytes >= 1024 ** 2) {
+		return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+	}
+	if (bytes >= 1024) {
+		return `${(bytes / 1024).toFixed(1)} KB`;
+	}
 	return `${bytes} B`;
 }
 
@@ -90,11 +102,21 @@ function queueReleaseAndIncremental() {
 
 function runCargoClean() {
 	const cargoArgs = ["clean", "--manifest-path", join(CRATES, "Cargo.toml")];
-	if (!full) cargoArgs.push("--release");
+	if (!full) {
+		cargoArgs.push("--release");
+	}
 	console.log(`\n→ cargo ${cargoArgs.join(" ")}`);
-	if (dryRun) return;
+	if (dryRun) {
+		return;
+	}
 	const result = spawnSync("cargo", cargoArgs, { stdio: "inherit", cwd: ROOT });
-	if (result.status !== 0) process.exit(result.status ?? 1);
+	if (result.error) {
+		console.error(`Failed to run cargo: ${result.error.message}`);
+		process.exit(1);
+	}
+	if (result.status !== 0) {
+		process.exit(result.status ?? 1);
+	}
 }
 
 function removeQueued() {
@@ -104,22 +126,34 @@ function removeQueued() {
 		console.log(
 			`${dryRun ? "[dry-run] " : ""}remove ${label} (${formatBytes(size)})`,
 		);
-		if (!dryRun) rmSync(path, { recursive: true, force: true });
+		if (!dryRun) {
+			rmSync(path, { recursive: true, force: true });
+		}
 	}
 	return total;
 }
 
 console.log("Risuko workspace cleanup");
 console.log(`  mode: ${full ? "full (cargo clean)" : "desktop-friendly"}`);
-if (dryRun) console.log("  dry-run: no files deleted\n");
+if (dryRun) {
+	console.log("  dry-run: no files deleted\n");
+}
 
 if (full) {
+	if (dryRun) {
+		queue(TARGET, "crates/target");
+	}
 	runCargoClean();
-	if (!skipGradle) queueGradleArtifacts();
+	if (!skipGradle) {
+		queueGradleArtifacts();
+	}
 } else {
-	if (!skipGradle) queueGradleArtifacts();
-	if (withAndroidRust) queueCrossTargets();
-	else {
+	if (!skipGradle) {
+		queueGradleArtifacts();
+	}
+	if (withAndroidRust) {
+		queueCrossTargets();
+	} else {
 		queue(
 			join(TARGET, "x86_64-pc-windows-msvc"),
 			"target/x86_64-pc-windows-msvc",

@@ -144,6 +144,31 @@ test("a sync file without its markers is an error", () => {
 	});
 });
 
+test("syncCategoryKeys reads deviceLocalKeys and categories from JSON format", () => {
+	const jsonSource = JSON.stringify(
+		{
+			deviceLocalKeys: ["cloud-sync-auto", "legal-accepted"],
+			secretSyncKeys: ["rpc-secret"],
+			retiredSyncCategories: ["credentials"],
+			categories: [
+				{ id: "appearance", keys: ["theme", "font-size"] },
+				{ id: "language", keys: ["locale"] },
+				{ id: "stats", keys: [] },
+			],
+		},
+		null,
+		"\t",
+	);
+	assert.deepEqual(syncCategoryKeys(jsonSource), [
+		"cloud-sync-auto",
+		"legal-accepted",
+		"theme",
+		"font-size",
+		"locale",
+	]);
+	assert.throws(() => syncCategoryKeys("{ invalid json"), SyntaxError);
+});
+
 const agreeing = {
 	userKeys: ["theme", "locale"],
 	systemKeys: ["dir", "split"],

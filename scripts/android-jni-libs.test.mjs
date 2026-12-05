@@ -65,7 +65,9 @@ test("removes leftover jniLibs .so files including mixed symlink targets", () =>
 
 		cleanAndroidJniLibs(jni);
 
-		assert.throws(() => readlinkSync(join(jni, "armeabi-v7a", "librisuko_lib.so")));
+		assert.throws(() =>
+			readlinkSync(join(jni, "armeabi-v7a", "librisuko_lib.so")),
+		);
 		assert.throws(() => readlinkSync(join(jni, "x86", "librisuko_lib.so")));
 	});
 });

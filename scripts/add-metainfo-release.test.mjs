@@ -25,14 +25,22 @@ test("releaseNotes takes the PR titles from GitHub's generated notes", () => {
 		"",
 		"**Full Changelog**: https://github.com/YueMiyuki/Risuko/compare/v1.0.0...v1.0.1",
 	].join("\n");
-	assert.deepEqual(releaseNotes(body), ["fix: notification crash on linux", "build: split crates"]);
+	assert.deepEqual(releaseNotes(body), [
+		"fix: notification crash on linux",
+		"build: split crates",
+	]);
 });
 
 test("releaseNotes uses plain text as a single summary", () => {
 	assert.deepEqual(releaseNotes("Fixes a crash when showing notifications\n"), [
 		"Fixes a crash when showing notifications",
 	]);
-	assert.deepEqual(releaseNotes("**Full Changelog**: https://github.com/a/b/compare/v1...v2\n"), []);
+	assert.deepEqual(
+		releaseNotes(
+			"**Full Changelog**: https://github.com/a/b/compare/v1...v2\n",
+		),
+		[],
+	);
 	assert.deepEqual(releaseNotes(""), []);
 });
 
@@ -46,23 +54,35 @@ test("addRelease puts the newest release first", () => {
 
 test("addRelease lists several notes and escapes XML", () => {
 	const next = addRelease(xml, "1.0.2", "2026-11-01", ["a < b", "c & d"]);
-	assert.match(next, /<ul>\n {10}<li>a &lt; b<\/li>\n {10}<li>c &amp; d<\/li>\n {8}<\/ul>/);
+	assert.match(
+		next,
+		/<ul>\n {10}<li>a &lt; b<\/li>\n {10}<li>c &amp; d<\/li>\n {8}<\/ul>/,
+	);
 });
 
 test("addRelease writes a bare entry without notes and is idempotent", () => {
 	const next = addRelease(xml, "1.0.2", "2026-11-01");
-	assert.match(next, /<releases>\n {4}<release version="1\.0\.2" date="2026-11-01" \/>\n/);
+	assert.match(
+		next,
+		/<releases>\n {4}<release version="1\.0\.2" date="2026-11-01" \/>\n/,
+	);
 	assert.equal(addRelease(next, "1.0.2", "2026-12-01", ["later"]), next);
 });
 
 test("addRelease rejects bad input", () => {
 	assert.throws(() => addRelease(xml, "next", "2026-11-01"), /Invalid version/);
 	assert.throws(() => addRelease(xml, "1.0.2", "Nov 1"), /Invalid date/);
-	assert.throws(() => addRelease("<component />", "1.0.2", "2026-11-01"), /No <releases>/);
+	assert.throws(
+		() => addRelease("<component />", "1.0.2", "2026-11-01"),
+		/No <releases>/,
+	);
 });
 
 test("the real metainfo accepts a new release", () => {
-	const real = readFileSync(resolve(import.meta.dirname, "..", METAINFO), "utf8");
+	const real = readFileSync(
+		resolve(import.meta.dirname, "..", METAINFO),
+		"utf8",
+	);
 	const next = addRelease(real, "99.0.0", "2099-01-01", ["Test"]);
 	assert.ok(next.indexOf('version="99.0.0"') < next.indexOf('version="1.0.1"'));
 });

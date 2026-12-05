@@ -427,7 +427,9 @@ function main() {
 	const { host, isNightly, sysroot } = detectRustcInfo();
 	const hasRustSrc = Boolean(
 		sysroot &&
-			existsSync(join(sysroot, "lib", "rustlib", "src", "rust", "library", "Cargo.toml")),
+			existsSync(
+				join(sysroot, "lib", "rustlib", "src", "rust", "library", "Cargo.toml"),
+			),
 	);
 	const prepared = prepareCargoArgs({
 		argv: args,

@@ -17,7 +17,9 @@ const ROOT = resolve(SCRIPT_DIR, "..");
 
 export function resolveCargoTargetDir(root = ROOT) {
 	const fromEnv = process.env.CARGO_TARGET_DIR?.trim();
-	if (fromEnv) return resolve(fromEnv);
+	if (fromEnv) {
+		return resolve(fromEnv);
+	}
 	return join(root, "crates", "target");
 }
 
@@ -57,7 +59,9 @@ export function resolveVersion({
 	githubRefName,
 	root = ROOT,
 } = {}) {
-	if (version) return String(version).replace(/^v/i, "");
+	if (version) {
+		return String(version).replace(/^v/i, "");
+	}
 	if (githubRef?.startsWith("refs/tags/")) {
 		if (!githubRefName) {
 			throw new Error(
@@ -126,7 +130,9 @@ function createMacTarball(appBundle, outputPath) {
 		["-czf", outputPath, "-C", dirname(appBundle), "Risuko.app"],
 		{ stdio: "inherit" },
 	);
-	if (result.error) throw result.error;
+	if (result.error) {
+		throw result.error;
+	}
 	if (result.status !== 0) {
 		throw new Error(`tar failed while packaging ${appBundle}`);
 	}
@@ -163,8 +169,9 @@ export function packageReleaseAssets(options = {}) {
 		githubRefName,
 		root,
 	});
-	if (!target)
+	if (!target) {
 		throw new Error("MATRIX_TARGET is required for release packaging");
+	}
 
 	const cargoTargetDir = resolveCargoTargetDir(root);
 	const profile = options.profile ?? process.env.CARGO_PROFILE ?? "release";
@@ -339,7 +346,9 @@ export function writeGithubEnvironment(
 	result,
 	envFile = process.env.GITHUB_ENV,
 ) {
-	if (!envFile) return;
+	if (!envFile) {
+		return;
+	}
 
 	const values = {
 		APP_ASSET: result.appAsset,

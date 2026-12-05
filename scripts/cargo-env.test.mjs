@@ -84,7 +84,8 @@ test("detects fastest linker per OS without overriding incompatible cross target
 			platform: "linux",
 			target: "x86_64-unknown-linux-gnu",
 			host: "x86_64-unknown-linux-gnu",
-			which: (cmd) => (cmd === "clang" || cmd === "mold" ? `/usr/bin/${cmd}` : ""),
+			which: (cmd) =>
+				cmd === "clang" || cmd === "mold" ? `/usr/bin/${cmd}` : "",
 		}),
 		{ linker: "clang", flags: ["-C", "link-arg=-fuse-ld=mold"] },
 	);
@@ -163,7 +164,10 @@ test("detects fastest linker per OS without overriding incompatible cross target
 
 test("merges rustflags without duplicating linker or threads overrides", () => {
 	assert.equal(
-		mergeRustflags("-C link-arg=-Wl,-z,max-page-size=16384", ["-Z", "threads=0"]),
+		mergeRustflags("-C link-arg=-Wl,-z,max-page-size=16384", [
+			"-Z",
+			"threads=0",
+		]),
 		"-C link-arg=-Wl,-z,max-page-size=16384 -Z threads=0",
 	);
 	assert.equal(
@@ -171,7 +175,10 @@ test("merges rustflags without duplicating linker or threads overrides", () => {
 		"-Z threads=4",
 	);
 	assert.equal(
-		mergeRustflags("-C link-arg=-fuse-ld=mold", ["-C", "link-arg=-fuse-ld=lld"]),
+		mergeRustflags("-C link-arg=-fuse-ld=mold", [
+			"-C",
+			"link-arg=-fuse-ld=lld",
+		]),
 		"-C link-arg=-fuse-ld=mold",
 	);
 });
@@ -208,7 +215,10 @@ test("buildCargoEnv wires sccache, nightly threads, and target linker without cl
 		isNightly: true,
 		linkerResolver: () => null,
 	});
-	assert.equal(preserved.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS, undefined);
+	assert.equal(
+		preserved.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS,
+		undefined,
+	);
 	assert.equal(preserved.RUSTFLAGS, "-C target-cpu=native");
 });
 

@@ -90,7 +90,11 @@ if (!existsSync(llvmBin)) {
 cleanAndroidJniLibs(join(projectRoot, "android/app/src/main/jniLibs"));
 
 const sccache = detectSccache();
-if (!sccache && !process.env.RUSTC_WRAPPER && process.env.RISUKO_NO_SCCACHE !== "1") {
+if (
+	!sccache &&
+	!process.env.RUSTC_WRAPPER &&
+	process.env.RISUKO_NO_SCCACHE !== "1"
+) {
 	console.warn(
 		"[Risuko] sccache not found; install sccache and add it to PATH to speed up Rust rebuilds",
 	);
@@ -121,7 +125,9 @@ const isDebugInvocation =
 const { isNightly, sysroot } = detectRustcInfo();
 const hasRustSrc = Boolean(
 	sysroot &&
-		existsSync(join(sysroot, "lib", "rustlib", "src", "rust", "library", "Cargo.toml")),
+		existsSync(
+			join(sysroot, "lib", "rustlib", "src", "rust", "library", "Cargo.toml"),
+		),
 );
 const clangExt = process.platform === "win32" ? ".cmd" : "";
 const exeExt = process.platform === "win32" ? ".exe" : "";

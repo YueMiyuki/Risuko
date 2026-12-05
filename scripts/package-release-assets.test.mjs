@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -31,8 +37,14 @@ test("uses Node runtime architecture labels in canonical names", () => {
 		canonicalAssetName("0.6.0", "darwin", "arm64", "dmg"),
 		"Risuko_0.6.0_darwin_arm64.dmg",
 	);
-	assert.deepEqual(resolvePlatform("win32/ia32"), { os: "win32", arch: "ia32" });
-	assert.throws(() => resolvePlatform("linux/ppc64"), /Unsupported release platform/);
+	assert.deepEqual(resolvePlatform("win32/ia32"), {
+		os: "win32",
+		arch: "ia32",
+	});
+	assert.throws(
+		() => resolvePlatform("linux/ppc64"),
+		/Unsupported release platform/,
+	);
 });
 
 test("packages macOS updater and DMG under canonical names", () => {
@@ -60,8 +72,14 @@ test("packages macOS updater and DMG under canonical names", () => {
 			"Risuko_0.6.0_darwin_arm64.dmg.sha256",
 		]);
 		assert.equal(result.dmgAsset, "Risuko_0.6.0_darwin_arm64.dmg");
-		assert.equal(readFileSync(join(outputDir, result.appAsset), "utf8"), "mac-updater");
-		assert.equal(readFileSync(join(outputDir, result.updaterSignature), "utf8"), "mac-signature");
+		assert.equal(
+			readFileSync(join(outputDir, result.appAsset), "utf8"),
+			"mac-updater",
+		);
+		assert.equal(
+			readFileSync(join(outputDir, result.updaterSignature), "utf8"),
+			"mac-signature",
+		);
 	});
 });
 
@@ -70,7 +88,10 @@ test("does not list a duplicate plain AppImage when it is the updater payload", 
 		const bundleDir = join(root, "bundle");
 		const outputDir = join(root, "out");
 		write(join(bundleDir, "appimage", "Risuko.AppImage"), "linux-appimage");
-		write(join(bundleDir, "appimage", "Risuko.AppImage.sig"), "linux-signature");
+		write(
+			join(bundleDir, "appimage", "Risuko.AppImage.sig"),
+			"linux-signature",
+		);
 		write(join(bundleDir, "deb", "risuko.deb"), "linux-deb");
 		write(join(bundleDir, "deb", "risuko.deb.sig"), "deb-signature");
 		write(join(bundleDir, "rpm", "risuko.rpm"), "linux-rpm");
@@ -93,7 +114,10 @@ test("does not list a duplicate plain AppImage when it is the updater payload", 
 			"Risuko_0.6.0_linux_x64.deb",
 			"Risuko_0.6.0_linux_x64.rpm",
 		]);
-		assert.equal(readFileSync(join(outputDir, result.appAsset), "utf8"), "linux-appimage");
+		assert.equal(
+			readFileSync(join(outputDir, result.appAsset), "utf8"),
+			"linux-appimage",
+		);
 	});
 });
 
@@ -102,8 +126,14 @@ test("adds a distinct plain AppImage and checksum slot for tarball updater paylo
 		const bundleDir = join(root, "bundle");
 		const outputDir = join(root, "out");
 		write(join(bundleDir, "appimage", "Risuko.AppImage"), "plain-appimage");
-		write(join(bundleDir, "updater", "Risuko.AppImage.tar.gz"), "updater-tarball");
-		write(join(bundleDir, "updater", "Risuko.AppImage.tar.gz.sig"), "tarball-signature");
+		write(
+			join(bundleDir, "updater", "Risuko.AppImage.tar.gz"),
+			"updater-tarball",
+		);
+		write(
+			join(bundleDir, "updater", "Risuko.AppImage.tar.gz.sig"),
+			"tarball-signature",
+		);
 		write(join(bundleDir, "deb", "risuko.deb"), "linux-deb");
 		write(join(bundleDir, "rpm", "risuko.rpm"), "linux-rpm");
 
@@ -118,7 +148,10 @@ test("adds a distinct plain AppImage and checksum slot for tarball updater paylo
 		});
 
 		assert.equal(result.appAsset, "Risuko_0.6.0_linux_arm64.AppImage.tar.gz");
-		assert.equal(result.plainAppImageAsset, "Risuko_0.6.0_linux_arm64.AppImage");
+		assert.equal(
+			result.plainAppImageAsset,
+			"Risuko_0.6.0_linux_arm64.AppImage",
+		);
 		assert.deepEqual(result.extraAssets.slice(0, 2), [
 			"Risuko_0.6.0_linux_arm64.AppImage",
 			"Risuko_0.6.0_linux_arm64.AppImage.sha256",
@@ -126,8 +159,14 @@ test("adds a distinct plain AppImage and checksum slot for tarball updater paylo
 
 		const envFile = join(root, "github-env");
 		writeGithubEnvironment(result, envFile);
-		assert.match(readFileSync(envFile, "utf8"), /EXTRA_APP_ASSETS<<RISUKO_RELEASE_ASSETS/);
-		assert.match(readFileSync(envFile, "utf8"), /Risuko_0\.6\.0_linux_arm64\.AppImage\.sha256/);
+		assert.match(
+			readFileSync(envFile, "utf8"),
+			/EXTRA_APP_ASSETS<<RISUKO_RELEASE_ASSETS/,
+		);
+		assert.match(
+			readFileSync(envFile, "utf8"),
+			/Risuko_0\.6\.0_linux_arm64\.AppImage\.sha256/,
+		);
 	});
 });
 
@@ -138,7 +177,14 @@ test("packages Windows signed setup and portable executables", () => {
 		write(join(bundleDir, "nsis", "Risuko-setup.exe"), "windows-setup");
 		write(join(bundleDir, "nsis", "Risuko-setup.exe.sig"), "windows-signature");
 		write(
-			join(root, "crates", "target", "x86_64-pc-windows-msvc", "release", "Risuko.exe"),
+			join(
+				root,
+				"crates",
+				"target",
+				"x86_64-pc-windows-msvc",
+				"release",
+				"Risuko.exe",
+			),
 			"windows-portable",
 		);
 
@@ -154,7 +200,10 @@ test("packages Windows signed setup and portable executables", () => {
 
 		assert.equal(result.appAsset, "Risuko_0.6.0_win32_x64.setup.exe");
 		assert.equal(result.portableAsset, "Risuko_0.6.0_win32_x64.portable.exe");
-		assert.equal(readFileSync(join(outputDir, result.appAsset), "utf8"), "windows-setup");
+		assert.equal(
+			readFileSync(join(outputDir, result.appAsset), "utf8"),
+			"windows-setup",
+		);
 		assert.equal(
 			readFileSync(join(outputDir, result.portableAsset), "utf8"),
 			"windows-portable",
@@ -172,7 +221,10 @@ test("reads Windows portable exe from CARGO_TARGET_DIR when set", () => {
 			const bundleDir = join(root, "bundle");
 			const outputDir = join(root, "out");
 			write(join(bundleDir, "nsis", "Risuko-setup.exe"), "windows-setup");
-			write(join(cargoTarget, "x86_64-pc-windows-msvc", "release", "Risuko.exe"), "from-env");
+			write(
+				join(cargoTarget, "x86_64-pc-windows-msvc", "release", "Risuko.exe"),
+				"from-env",
+			);
 
 			const result = packageReleaseAssets({
 				root,
@@ -185,10 +237,16 @@ test("reads Windows portable exe from CARGO_TARGET_DIR when set", () => {
 			});
 
 			assert.equal(result.portableAsset, "Risuko_0.6.0_win32_x64.portable.exe");
-			assert.equal(readFileSync(join(outputDir, result.portableAsset), "utf8"), "from-env");
+			assert.equal(
+				readFileSync(join(outputDir, result.portableAsset), "utf8"),
+				"from-env",
+			);
 		} finally {
-			if (previous === undefined) delete process.env.CARGO_TARGET_DIR;
-			else process.env.CARGO_TARGET_DIR = previous;
+			if (previous === undefined) {
+				delete process.env.CARGO_TARGET_DIR;
+			} else {
+				process.env.CARGO_TARGET_DIR = previous;
+			}
 		}
 	});
 });

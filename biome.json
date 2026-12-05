@@ -4,6 +4,7 @@
 	"files": {
 		"includes": [
 			"**/*.js",
+			"**/*.mjs",
 			"**/*.json",
 			"!!**/dist",
 			"!!**/node_modules",
