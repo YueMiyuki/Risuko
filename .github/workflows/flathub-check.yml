@@ -1,0 +1,131 @@
+name: Flathub
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      flathub_ref:
+        description: Branch or commit of flathub/app.risuko.Risuko to test against
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  FLATHUB_REPO: flathub/app.risuko.Risuko
+
+concurrency:
+  group: flathub-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Prepare Flatpak sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out Risuko
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Check out Flathub manifest
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ env.FLATHUB_REPO }}
+          ref: ${{ inputs.flathub_ref }}
+          path: flathub
+          persist-credentials: false
+
+      - name: Check out flatpak-builder-tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: flatpak/flatpak-builder-tools
+          ref: 9d86d336a39b9af38b86f114b6ce5820fe260f91
+          path: flatpak-builder-tools
+          persist-credentials: false
+
+      - name: Generate offline Cargo sources
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet 'aiohttp>=3.9.5,<4.0.0' 'tomlkit>=0.13.3,<1.0'
+          "$RUNNER_TEMP/venv/bin/python" flatpak-builder-tools/cargo/flatpak-cargo-generator.py \
+            source/crates/Cargo.lock -o flathub/cargo-sources.json
+
+      - name: Archive PR source and point manifest to it
+        run: |
+          set -euo pipefail
+          git -C source archive --format=tar.gz --prefix=Risuko-pr/ HEAD -o "$PWD/flathub/risuko-pr.tar.gz"
+          SOURCE_SHA256=$(sha256sum flathub/risuko-pr.tar.gz | awk '{print $1}')
+          export SOURCE_SHA256
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          manifest = pathlib.Path("flathub/app.risuko.Risuko.yaml")
+          src = manifest.read_text()
+
+          pattern = re.compile(
+              r"(^[ \t]*)url: https://github\.com/\S+/archive/refs/tags/\S+\s*\n"
+              r"[ \t]*sha256: [0-9a-f]{64}",
+              re.MULTILINE,
+          )
+          new_src, n = pattern.subn(
+              lambda m: f"{m.group(1)}path: risuko-pr.tar.gz\n{m.group(1)}sha256: {os.environ['SOURCE_SHA256']}",
+              src,
+          )
+          if n != 1:
+              raise SystemExit(f"Expected one archive source in {manifest}, found {n}")
+          manifest.write_text(new_src)
+          PY
+
+      - name: Upload Flatpak build context
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: flathub-context
+          path: |
+            flathub/app.risuko.Risuko.yaml
+            flathub/cargo-sources.json
+            flathub/flathub.json
+            flathub/risuko-pr.tar.gz
+          retention-days: 1
+
+  build:
+    name: Build and lint Flatpak
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    steps:
+      - name: Download Flatpak build context
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: flathub-context
+          path: flathub
+
+      - name: Lint manifest
+        run: flatpak-builder-lint manifest flathub/app.risuko.Risuko.yaml
+
+      - name: Build Flatpak
+        uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3
+        with:
+          manifest-path: flathub/app.risuko.Risuko.yaml
+          build-bundle: false
+          upload-artifact: false
+          build-dir: builddir
+          repo-dir: repo
+          mirror-screenshots-url: https://dl.flathub.org/media
+          cache: true
+
+      - name: Lint built repository
+        run: |
+          set -euo pipefail
+          if ! ostree refs --repo=repo | grep -qx 'screenshots/x86_64' && [[ -d builddir/files/share/app-info/media ]]; then
+            ostree commit --repo=repo --canonical-permissions --branch=screenshots/x86_64 builddir/files/share/app-info/media
+          fi
+          flatpak-builder-lint repo repo

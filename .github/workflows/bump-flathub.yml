@@ -58,19 +58,9 @@ jobs:
             echo "::warning::app.risuko.Risuko.metainfo.xml at $TAG has no release entry for $VERSION"
           fi
 
-          pnpm=$(jq -r .packageManager source/package.json)
-          if [[ ! "$pnpm" =~ ^pnpm@([0-9][^+]*) ]]; then
-            echo "::error::Unexpected packageManager '$pnpm' in package.json"
-            exit 1
-          fi
-          pnpm_url="https://registry.npmjs.org/pnpm/-/pnpm-${BASH_REMATCH[1]}.tgz"
-          curl -fsSL --retry 3 -o pnpm.tgz "$pnpm_url"
-
           {
             echo "url=$url"
             echo "sha256=$(sha256sum source.tar.gz | awk '{print $1}')"
-            echo "pnpm_url=$pnpm_url"
-            echo "pnpm_sha256=$(sha256sum pnpm.tgz | awk '{print $1}')"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check out flatpak-builder-tools
@@ -85,11 +75,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet ./flatpak-builder-tools/node 'tomlkit>=0.13.3,<1.0'
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet 'aiohttp>=3.9.5,<4.0.0' 'tomlkit>=0.13.3,<1.0'
           "$RUNNER_TEMP/venv/bin/python" flatpak-builder-tools/cargo/flatpak-cargo-generator.py \
             source/crates/Cargo.lock -o cargo-sources.json
-          "$RUNNER_TEMP/venv/bin/flatpak-node-generator" pnpm source/pnpm-lock.yaml \
-            --pnpm-store-version v11 -o generated-sources.json
 
       - name: Check out the Flathub repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -102,8 +90,6 @@ jobs:
         env:
           SOURCE_URL: ${{ steps.source.outputs.url }}
           SOURCE_SHA256: ${{ steps.source.outputs.sha256 }}
-          PNPM_URL: ${{ steps.source.outputs.pnpm_url }}
-          PNPM_SHA256: ${{ steps.source.outputs.pnpm_sha256 }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -120,11 +106,10 @@ jobs:
               return new_src
 
           src = bump(src, r"https://github\.com/\S+/archive/refs/tags/\S+", os.environ["SOURCE_URL"], os.environ["SOURCE_SHA256"])
-          src = bump(src, r"https://registry\.npmjs\.org/pnpm/-/pnpm-\S+", os.environ["PNPM_URL"], os.environ["PNPM_SHA256"])
           manifest.write_text(src)
           PY
-          cp cargo-sources.json generated-sources.json flathub/
-          git -C flathub add app.risuko.Risuko.yaml cargo-sources.json generated-sources.json
+          cp cargo-sources.json flathub/
+          git -C flathub add app.risuko.Risuko.yaml cargo-sources.json
           git -C flathub diff --cached --stat
 
       - name: Open the pull request
