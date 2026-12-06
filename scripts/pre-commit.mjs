@@ -4,6 +4,11 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const KEY_CHECK_SCRIPT = resolve(import.meta.dirname, "check-config-keys.mjs");
+const LOCALE_CHECK_SCRIPT = resolve(import.meta.dirname, "check-locales.mjs");
+const INVARIANT_CHECK_SCRIPT = resolve(
+	import.meta.dirname,
+	"check-repo-invariants.mjs",
+);
 
 const KEY_CHECK_INPUTS = new Set([
 	"scripts/check-config-keys.mjs",
@@ -13,8 +18,39 @@ const KEY_CHECK_INPUTS = new Set([
 	"crates/risuko-engine/src/config/defaults.rs",
 ]);
 
+const LOCALE_CHECK_INPUTS = new Set([
+	"scripts/check-locales.mjs",
+	"scripts/locale-baseline.json",
+]);
+
+const INVARIANT_CHECK_INPUTS = new Set([
+	"crates/Cargo.toml",
+	"crates/risuko-core/src/i18n.rs",
+	"scripts/check-repo-invariants.mjs",
+	"AGENTS.md",
+	"README.md",
+	"README-CN.md",
+]);
+
 export function needsKeyCheck(staged) {
 	return staged.some((file) => KEY_CHECK_INPUTS.has(file));
+}
+
+export function needsLocaleCheck(staged) {
+	return staged.some(
+		(file) =>
+			LOCALE_CHECK_INPUTS.has(file) || file.startsWith("src/shared/locales/"),
+	);
+}
+
+export function needsInvariantCheck(staged) {
+	return staged.some(
+		(file) =>
+			INVARIANT_CHECK_INPUTS.has(file) ||
+			file.startsWith(".github/workflows/") ||
+			file.startsWith(".github/actions/") ||
+			file.startsWith("docs/"),
+	);
 }
 
 export function splitStaged(staged, unstaged) {
@@ -69,8 +105,15 @@ function main() {
 		}
 	}
 
-	if (needsKeyCheck(allStaged)) {
-		const result = spawnSync(process.execPath, [KEY_CHECK_SCRIPT], {
+	for (const [needed, script] of [
+		[needsKeyCheck(allStaged), KEY_CHECK_SCRIPT],
+		[needsLocaleCheck(allStaged), LOCALE_CHECK_SCRIPT],
+		[needsInvariantCheck(allStaged), INVARIANT_CHECK_SCRIPT],
+	]) {
+		if (!needed) {
+			continue;
+		}
+		const result = spawnSync(process.execPath, [script], {
 			stdio: "inherit",
 		});
 		if (result.status !== 0) {

@@ -133,6 +133,9 @@ pnpm android:build:debug
 
 # Release APKs (split per ABI), then sign
 pnpm android:build:signed
+
+# Standalone CLI binaries for all Android ABIs
+pnpm android:cli
 ```
 
 The standalone Material 3 Jetpack Compose project lives under `android/` and compiles `crates/risuko-mobile` into `librisuko_mobile.so` automatically via Gradle (`CargoAndroidBuildTask`) with 16 KB ELF page alignment.
@@ -207,8 +210,4 @@ Translations into versions for other languages are welcome 🧐! Please read the
 
 [MIT](https://opensource.org/licenses/MIT) Copyright (c) 2026-present YueMiyuki
 
-Original project from [agalwood](https://github.com/agalwood/Motrix)  
-Last update of the original project is already 3yrs ago, and I am a heavy user of Motrix  
-Thanks to that bro for open sourcing this great project  
-Wherever bro is, whatever bro is doing, I just hope bros doing well
-:D
+Original project from [agalwood](https://github.com/agalwood/Motrix)

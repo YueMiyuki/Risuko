@@ -97,6 +97,9 @@ jobs:
       - name: Config key lists
         run: pnpm check:config-keys
 
+      - name: Repo invariants
+        run: pnpm check:invariants
+
       - name: Script tests
         run: pnpm test
 
@@ -212,7 +215,7 @@ jobs:
         run: cargo test -p risuko-util -p risuko-http -p risuko-bt -p risuko-ed2k -p risuko-engine -p risuko-core -p risuko-desktop --locked
 
   android:
-    name: Android (unit tests, arm64 debug APK)
+    name: Android (unit tests, arm64 debug APK & CLI)
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-22.04
@@ -288,6 +291,12 @@ jobs:
 
       - name: Android unit tests and debug APK
         run: node scripts/android-env.mjs ./android/gradlew -p android :app:testArm64DebugUnitTest :app:assembleArm64Debug
+        env:
+          ANDROID_NDK_VERSION: 27.2.12479018
+          ANDROID_API_LEVEL: 24
+
+      - name: Build Android CLI (arm64)
+        run: node scripts/android-env.mjs cargo build --manifest-path crates/Cargo.toml --locked --target aarch64-linux-android -p risuko-cli
         env:
           ANDROID_NDK_VERSION: 27.2.12479018
           ANDROID_API_LEVEL: 24

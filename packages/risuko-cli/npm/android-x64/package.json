@@ -1,0 +1,23 @@
+{
+	"name": "@risuko/cli-android-x64",
+	"version": "2.0.0",
+	"description": "Risuko CLI binary for Android x64",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/YueMiyuki/Risuko.git",
+		"directory": "packages/risuko-cli/npm/android-x64"
+	},
+	"license": "MIT",
+	"os": [
+		"android"
+	],
+	"cpu": [
+		"x64"
+	],
+	"scripts": {
+		"prepack": "node ../../../../scripts/ensure-package-artifacts.mjs"
+	},
+	"files": [
+		"risuko"
+	]
+}
