@@ -559,7 +559,7 @@ async fn attempt_segment_download(
         let out_path = output_path.to_path_buf();
         let decrypt_cancel = cancel_token.clone();
         // Join the blocking decrypt/write task to completion so cancellation
-        // cannot leave a detached write racing with a resumed attempt.
+        // cannot leave a detached write racing with a resumed attempt
         bytes_written = tokio::task::spawn_blocking(move || -> Result<u64, AttemptError> {
             if decrypt_cancel.is_cancelled() {
                 return Err(AttemptError::Cancelled);

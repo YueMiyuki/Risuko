@@ -10,7 +10,7 @@ pub const ALLOW_ANY_DIR_KEY: &str = "rpc-allow-any-dir";
 const SFTP_KEY_OPTION: &str = "sftp-private-key";
 pub(crate) const FILE_OPTIONS: [&str; 4] =
     ["load-cookies", "netrc-path", "cookies", SFTP_KEY_OPTION];
-const FOLDER_SETTINGS: [&str; 3] = ["dir", "file-category-dirs", "task-routing-rules"];
+pub(crate) const FOLDER_SETTINGS: [&str; 3] = ["dir", "file-category-dirs", "task-routing-rules"];
 const SWITCH_HINT: &str =
     "Switch on \"Let RPC clients use any local path\" in the advanced settings to allow it.";
 

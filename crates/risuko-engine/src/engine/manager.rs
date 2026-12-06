@@ -12670,12 +12670,12 @@ mod tests {
         };
 
         let hash = "0123456789abcdef";
-        // Case 1: HTTP owner keeps "dup1", duplicate M3U8 migrates its resume dir.
+        // Case 1: HTTP owner keeps "dup1", duplicate M3U8 migrates its resume dir
         let case1_old = dir.path().join(format!(".m3u8_a.ts_dup1_{hash}"));
         std::fs::create_dir_all(&case1_old).unwrap();
         std::fs::write(case1_old.join("seg0"), b"c1").unwrap();
 
-        // Case 2: M3U8 owner with different filename keeps its dir, duplicate M3U8 migrates its own.
+        // Case 2: M3U8 owner with different filename keeps its dir, duplicate M3U8 migrates its own
         let case2_owner = dir.path().join(format!(".m3u8_first.ts_dup2_{hash}"));
         let case2_dup = dir.path().join(format!(".m3u8_second.ts_dup2_{hash}"));
         std::fs::create_dir_all(&case2_owner).unwrap();
@@ -12683,7 +12683,7 @@ mod tests {
         std::fs::write(case2_owner.join("seg0"), b"c2-owner").unwrap();
         std::fs::write(case2_dup.join("seg0"), b"c2-dup").unwrap();
 
-        // Case 3: M3U8 owner sharing the same dir + filename keeps its resume dir intact.
+        // Case 3: M3U8 owner sharing the same dir + filename keeps its resume dir intact
         let case3_shared = dir.path().join(format!(".m3u8_shared.ts_dup3_{hash}"));
         std::fs::create_dir_all(&case3_shared).unwrap();
         std::fs::write(case3_shared.join("seg0"), b"c3-owner").unwrap();

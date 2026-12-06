@@ -1705,7 +1705,7 @@ mod tests {
         cm.init_file().await.unwrap();
         assert!(cm.set_chunk_hashes(hashes));
 
-        // Mark part 0 as already verified (met_dirty = true) and part 1 as actively verifying.
+        // Mark part 0 as already verified (met_dirty = true) and part 1 as actively verifying
         cm.finish_verify(0, true);
         let part1_ranges = cm.assign_blocks(1, &[false, true], 100);
         assert!(!part1_ranges.is_empty());
@@ -1849,7 +1849,7 @@ mod tests {
             .unwrap());
         }
 
-        // Truncate the .part file so hashing part 1 fails with UnexpectedEof across platforms.
+        // Truncate the .part file so hashing part 1 fails with UnexpectedEof across platforms
         std::fs::OpenOptions::new()
             .write(true)
             .open(&part_path)

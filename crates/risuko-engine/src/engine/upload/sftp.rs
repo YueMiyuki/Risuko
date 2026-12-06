@@ -565,7 +565,7 @@ mod tests {
         );
         assert_eq!(encoded.len(), packet_len);
 
-        // Constrained packet limits <= 256 bytes are still bounded accurately.
+        // Constrained packet limits <= 256 bytes are still bounded accurately
         let small = max_write_len_for_handle(
             Limits {
                 packet_len: Some(200),

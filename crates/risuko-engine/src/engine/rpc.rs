@@ -4104,4 +4104,176 @@ mod tests {
         let opts2 = state.manager.get_option(&gid2).await.unwrap();
         assert_eq!(opts2["risuko-rpc-untrusted"], json!(true));
     }
+
+    #[tokio::test]
+    async fn standard_rpc_methods_match_audited_allowlist() {
+        let mut expected = vec![
+            "addUri",
+            "addMedia",
+            "addTorrent",
+            "addMetalink",
+            #[cfg(feature = "usenet")]
+            "addNzb",
+            "addEd2k",
+            "remove",
+            "forceRemove",
+            "pause",
+            "forcePause",
+            "pauseAll",
+            "forcePauseAll",
+            "unpause",
+            "unpauseAll",
+            "tellStatus",
+            "tellActive",
+            "tellWaiting",
+            "tellStopped",
+            "getGlobalStat",
+            "changeOption",
+            "updateTask",
+            "changeGlobalOption",
+            "getOption",
+            "getGlobalOption",
+            "changePosition",
+            "getPeers",
+            "setBtPeerBlocklist",
+            "getUris",
+            "getFiles",
+            "getServers",
+            "getSessionInfo",
+            "shutdown",
+            "forceShutdown",
+            "saveSession",
+            "purgeDownloadResult",
+            "removeDownloadResult",
+            "getVersion",
+            "listRoutingRules",
+            "addRoutingRule",
+            "updateRoutingRule",
+            "removeRoutingRule",
+            "resolveRouting",
+        ];
+        expected.sort_unstable();
+
+        let listed: Vec<String> = list_methods()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let mut listed_risuko: Vec<&str> = listed
+            .iter()
+            .filter_map(|m| m.strip_prefix("risuko."))
+            .collect();
+        listed_risuko.sort_unstable();
+        assert_eq!(listed_risuko, expected);
+
+        let src = include_str!("rpc.rs");
+        let dispatch_start = src.find("fn dispatch_method").unwrap();
+        let dispatch_end = src.find("fn enabled_features").unwrap();
+        let dispatch_body = &src[dispatch_start..dispatch_end];
+        let mut dispatched = std::collections::BTreeSet::new();
+        for line in dispatch_body.lines() {
+            let trimmed = line.trim();
+            if !trimmed.contains("=>") {
+                continue;
+            }
+            let head = trimmed.split("=>").next().unwrap();
+            for part in head.split('|') {
+                let token = part.trim();
+                if let Some(name) = token
+                    .strip_prefix("\"risuko.")
+                    .and_then(|s| s.strip_suffix('"'))
+                {
+                    dispatched.insert(name);
+                }
+            }
+        }
+        let expected_dispatched: std::collections::BTreeSet<&str> = expected
+            .iter()
+            .copied()
+            .chain(if cfg!(feature = "usenet") {
+                None
+            } else {
+                Some("addNzb")
+            })
+            .collect();
+        assert_eq!(dispatched, expected_dispatched);
+
+        let (state, _dir) = make_rpc_state("secret").await;
+        for forbidden in [
+            "risuko.createTorrent",
+            "aria2.createTorrent",
+            "risuko.registerShare",
+            "risuko.shareFile",
+            "risuko.runCompletionScript",
+        ] {
+            let resp = call(&state, forbidden, vec![]).await;
+            assert_eq!(
+                resp["error"]["code"],
+                json!(METHOD_NOT_FOUND),
+                "{forbidden}: {resp}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_keys_with_paths_scripts_or_secrets_are_classified_for_rpc() {
+        let registry: Value =
+            serde_json::from_str(include_str!("../../../../src/shared/configKeys.json")).unwrap();
+        let system_keys: Vec<&str> = registry["system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let sensitive_fragments = [
+            "dir", "path", "file", "cookie", "netrc", "script", "key", "passwd", "secret", "login",
+            "sink",
+        ];
+        let audited_non_path_system_keys = ["auto-file-renaming", "file-allocation", "no-netrc"];
+
+        for key in system_keys {
+            let looks_sensitive = key == "out"
+                || sensitive_fragments
+                    .iter()
+                    .any(|fragment| key.contains(fragment));
+            if !looks_sensitive {
+                continue;
+            }
+            let classified = key == "out"
+                || key == rpc_paths::ALLOW_ANY_DIR_KEY
+                || rpc_paths::FILE_OPTIONS.contains(&key)
+                || rpc_paths::FOLDER_SETTINGS.contains(&key)
+                || RPC_SECRET_OPTIONS.contains(&key)
+                || audited_non_path_system_keys.contains(&key);
+            assert!(
+                classified,
+                "system key `{key}` looks like a local path, script, or secret and must be classified in rpc_paths.rs or rpc.rs"
+            );
+        }
+
+        for key in rpc_paths::FILE_OPTIONS {
+            let opts = json!({ key: "/tmp/local-secret" });
+            assert!(
+                rpc_paths::check_file_options(opts.as_object().unwrap()).is_err(),
+                "{key}"
+            );
+            assert!(
+                rpc_paths::check_global_options(opts.as_object().unwrap(), false).is_err(),
+                "{key}"
+            );
+        }
+        for key in rpc_paths::FOLDER_SETTINGS {
+            let opts = json!({ key: "/tmp/outside" });
+            assert!(
+                rpc_paths::check_global_options(opts.as_object().unwrap(), false).is_err(),
+                "{key}"
+            );
+        }
+        let toggle = json!({ rpc_paths::ALLOW_ANY_DIR_KEY: true });
+        assert!(rpc_paths::check_global_options(toggle.as_object().unwrap(), true).is_err());
+        let login = json!({ crate::engine::saved_login::OPTION: "dest-1" });
+        assert!(refuse_saved_login(login.as_object().unwrap()).is_err());
+    }
 }

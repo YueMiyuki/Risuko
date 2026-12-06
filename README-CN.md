@@ -85,7 +85,7 @@ sudo dnf install risuko-cli
 
 ## 🖥 应用界面
 
-![motrix-screenshot-task-cn.png](./static/readme/UI.png)
+![risuko-screenshot-task-cn.png](./static/readme/UI.png)
 
 ## ⌨️ 本地开发
 
@@ -100,7 +100,7 @@ git clone https://github.com/YueMiyuki/Risuko
 需要 Node.js >= 22.18、pnpm，以及 Rust 1.95 或更新版本（CI 和发布构建使用 `nightly-2026-10-22`）。
 
 ```bash
-cd risuko
+cd Risuko
 pnpm install
 ```
 
@@ -127,14 +127,19 @@ pnpm run build
 需要 Android SDK 36、build-tools 35.0.0、NDK 27.2.12479018、JDK 17+，以及 Rust 的 Android 目标
 
 ```bash
-# Debug 包，单 ABI（快一些）
+# 单元测试
+pnpm android:test
+
+# Debug 包，单 ABI（arm64）
 pnpm android:build:debug
 
 # Release 拆 ABI 打包，并签名
 pnpm android:build:signed
 ```
 
-签名相关的环境变量在 `scripts/sign-android-apks.mjs`：`ANDROID_SIGNING_KEYSTORE_PATH`（CI 用 `ANDROID_SIGNING_KEYSTORE_BASE64`）、`ANDROID_SIGNING_KEYSTORE_PASSWORD`、`ANDROID_SIGNING_KEY_ALIAS`，可选 `ANDROID_SIGNING_KEY_PASSWORD`
+独立的 Material 3 Jetpack Compose 项目位于 `android/`，会通过 Gradle（`CargoAndroidBuildTask`）自动将 `crates/risuko-mobile` 编译为 `librisuko_mobile.so`（16 KB ELF 页对齐）。
+
+签名相关的环境变量在 `scripts/sign-android-apks.mjs`：`ANDROID_SIGNING_KEYSTORE_PATH`（CI 用 `ANDROID_SIGNING_KEYSTORE_BASE64`）、`ANDROID_SIGNING_KEYSTORE_PASSWORD`、`ANDROID_SIGNING_KEY_ALIAS`，可选 `ANDROID_SIGNING_KEY_PASSWORD`。
 
 ## 🛠 技术栈
 
