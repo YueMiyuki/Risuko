@@ -253,9 +253,9 @@ jobs:
         with:
           path: |
             ${{ env.ANDROID_HOME }}/platforms/android-36
-            ${{ env.ANDROID_HOME }}/build-tools/35.0.0
+            ${{ env.ANDROID_HOME }}/build-tools/36.0.0
             ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
-          key: android-sdk-${{ runner.os }}-p36-bt35.0.0-ndk27.2.12479018
+          key: android-sdk-${{ runner.os }}-p36-bt36.0.0-ndk27.2.12479018
 
       - name: Install Android SDK packages
         if: steps.android-sdk-cache.outputs.cache-hit != 'true'
@@ -264,7 +264,7 @@ jobs:
           set -euo pipefail
           sdkmanager \
             "platforms;android-36" \
-            "build-tools;35.0.0" \
+            "build-tools;36.0.0" \
             "ndk;27.2.12479018"
 
       - name: Setup Rust Android target
