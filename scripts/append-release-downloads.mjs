@@ -142,6 +142,14 @@ export function renderDownloadSection({ repo, tag, assets }) {
 		["**Windows**", "64-bit (x64)", /^risuko-cli-win32-x64\.zip$/],
 		["**Linux**", "x64 (x86_64)", /^risuko-cli-linux-x64\.tar\.gz$/],
 		["**Linux**", "ARM64 (aarch64)", /^risuko-cli-linux-arm64\.tar\.gz$/],
+		["**Android**", "ARM64 (arm64-v8a)", /^risuko-cli-android-arm64\.tar\.gz$/],
+		[
+			"**Android**",
+			"ARM 32-bit (armeabi-v7a)",
+			/^risuko-cli-android-arm\.tar\.gz$/,
+		],
+		["**Android**", "x86_64", /^risuko-cli-android-x64\.tar\.gz$/],
+		["**Android**", "x86", /^risuko-cli-android-x86\.tar\.gz$/],
 	];
 	const cliRows = [];
 	for (const [osLabel, archLabel, pattern] of cliSpecs) {

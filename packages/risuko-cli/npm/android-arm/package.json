@@ -1,0 +1,23 @@
+{
+	"name": "@risuko/cli-android-arm",
+	"version": "2.0.0",
+	"description": "Risuko CLI binary for Android ARM (32-bit)",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/YueMiyuki/Risuko.git",
+		"directory": "packages/risuko-cli/npm/android-arm"
+	},
+	"license": "MIT",
+	"os": [
+		"android"
+	],
+	"cpu": [
+		"arm"
+	],
+	"scripts": {
+		"prepack": "node ../../../../scripts/ensure-package-artifacts.mjs"
+	},
+	"files": [
+		"risuko"
+	]
+}

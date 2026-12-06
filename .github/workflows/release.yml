@@ -262,6 +262,45 @@ jobs:
             dist/android/*.apk
             dist/android/*.apk.sha256
 
+      - name: Build Android risuko-cli binary
+        shell: bash
+        run: node scripts/android-env.mjs cargo build --manifest-path crates/Cargo.toml --profile ${{ needs.meta.outputs.cargo_profile }} --locked --target ${{ matrix.rust_target }} -p risuko-cli
+        env:
+          ANDROID_NDK_VERSION: 27.2.12479018
+          ANDROID_API_LEVEL: 24
+
+      - name: Package Android risuko-cli binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="crates/target/${{ matrix.rust_target }}/${{ needs.meta.outputs.cargo_profile }}/risuko"
+          chmod +x "$bin"
+          mkdir -p dist/android-cli
+          asset="dist/android-cli/risuko-cli-android-${{ matrix.label }}.tar.gz"
+          GZIP=-9 tar czf "$asset" -C "$(dirname "$bin")" risuko
+          node scripts/write-sha256-sidecar.mjs "$asset"
+          echo "packaged: $asset"
+
+      - name: Upload Android risuko-cli for release
+        if: github.event_name == 'release'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-asset-cli-${{ matrix.rust_target }}
+          path: |
+            dist/android-cli/*.tar.gz
+            dist/android-cli/*.tar.gz.sha256
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload Android risuko-cli artifact (manual builds)
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: risuko-cli-${{ matrix.rust_target }}
+          path: |
+            dist/android-cli/*.tar.gz
+            dist/android-cli/*.tar.gz.sha256
+
   release:
     name: Release (${{ matrix.platform }})
     needs: meta

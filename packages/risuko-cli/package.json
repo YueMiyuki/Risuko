@@ -24,6 +24,10 @@
 		"bin.js"
 	],
 	"optionalDependencies": {
+		"@risuko/cli-android-arm": "2.0.0",
+		"@risuko/cli-android-arm64": "2.0.0",
+		"@risuko/cli-android-ia32": "2.0.0",
+		"@risuko/cli-android-x64": "2.0.0",
 		"@risuko/cli-darwin-arm64": "2.0.0",
 		"@risuko/cli-darwin-x64": "2.0.0",
 		"@risuko/cli-linux-arm64-gnu": "2.0.0",

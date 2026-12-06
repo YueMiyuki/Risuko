@@ -135,6 +135,9 @@ pnpm android:build:debug
 
 # Release 拆 ABI 打包，并签名
 pnpm android:build:signed
+
+# 编译全 ABI 的 Android 独立 CLI 二进制
+pnpm android:cli
 ```
 
 独立的 Material 3 Jetpack Compose 项目位于 `android/`，会通过 Gradle（`CargoAndroidBuildTask`）自动将 `crates/risuko-mobile` 编译为 `librisuko_mobile.so`（16 KB ELF 页对齐）。
@@ -210,6 +213,4 @@ Risuko 的安装包比原始版本小得多，空闲时占用的内存和 CPU �
 
 基于 [MIT license](https://opensource.org/licenses/MIT) 许可进行开源。
 
-原项目来自[agalwood](https://github.com/agalwood/Motrix)  
-原作者已经三年没更新了，我本人是 Motrix 重度使用者，十分感谢原作者开源项目  
-无论bro现在在哪里、在做什么，我都希望他还好 :D
+原项目来自[agalwood](https://github.com/agalwood/Motrix)

@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { needsKeyCheck, splitStaged } from "./pre-commit.mjs";
+import {
+	needsInvariantCheck,
+	needsKeyCheck,
+	needsLocaleCheck,
+	splitStaged,
+} from "./pre-commit.mjs";
 
 test("fully staged files are re-staged and partly staged ones are left alone", () => {
 	assert.deepEqual(
@@ -36,4 +41,21 @@ test("the key check is skipped for unrelated files", () => {
 	);
 	assert.equal(needsKeyCheck(["crates/risuko-desktop/src/lib.rs"]), false);
 	assert.equal(needsKeyCheck([]), false);
+});
+
+test("the locale check runs when locale files or baseline change", () => {
+	assert.equal(needsLocaleCheck(["src/shared/locales/en-US/task.json"]), true);
+	assert.equal(needsLocaleCheck(["scripts/locale-baseline.json"]), true);
+	assert.equal(needsLocaleCheck(["scripts/check-locales.mjs"]), true);
+	assert.equal(needsLocaleCheck(["README.md"]), false);
+});
+
+test("the invariant check runs when manifests, workflows, or docs change", () => {
+	assert.equal(needsInvariantCheck(["crates/Cargo.toml"]), true);
+	assert.equal(needsInvariantCheck([".github/workflows/ci.yml"]), true);
+	assert.equal(needsInvariantCheck(["docs/CONTRIBUTING.md"]), true);
+	assert.equal(
+		needsInvariantCheck(["crates/risuko-desktop/src/lib.rs"]),
+		false,
+	);
 });

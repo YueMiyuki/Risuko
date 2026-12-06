@@ -1,11 +1,18 @@
 #!/usr/bin/env node
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
 const os = require("node:os");
 const { join } = require("node:path");
 
 const { platform, arch } = process;
 
 const platformArchMap = {
+	android: {
+		arm: ["@risuko/cli-android-arm", "risuko"],
+		arm64: ["@risuko/cli-android-arm64", "risuko"],
+		ia32: ["@risuko/cli-android-ia32", "risuko"],
+		x64: ["@risuko/cli-android-x64", "risuko"],
+	},
 	darwin: {
 		arm64: ["@risuko/cli-darwin-arm64", "risuko"],
 		x64: ["@risuko/cli-darwin-x64", "risuko"],
@@ -20,30 +27,41 @@ const platformArchMap = {
 	},
 };
 
-function getBinaryPath() {
-	const platformPackages = platformArchMap[platform];
+function getBinaryPath(
+	targetPlatform = platform,
+	targetArch = arch,
+	{
+		resolvePackage = (specifier) => require.resolve(specifier),
+		existsSync = fs.existsSync,
+		baseDir = __dirname,
+	} = {},
+) {
+	const platformPackages = platformArchMap[targetPlatform];
 	if (!platformPackages) {
-		throw new Error(`Unsupported platform: ${platform}`);
+		throw new Error(`Unsupported platform: ${targetPlatform}`);
 	}
 
-	const entry = platformPackages[arch];
+	const entry = platformPackages[targetArch];
 	if (!entry) {
-		throw new Error(`Unsupported architecture: ${platform}-${arch}`);
+		throw new Error(
+			`Unsupported architecture: ${targetPlatform}-${targetArch}`,
+		);
 	}
 
 	const [packageName, binaryName] = entry;
 
 	try {
-		const packageDir = require.resolve(`${packageName}/package.json`);
+		const packageDir = resolvePackage(`${packageName}/package.json`);
 		return join(packageDir, "..", binaryName);
 	} catch {
-		const localPath = join(__dirname, "npm", `${platform}-${arch}`, binaryName);
-		if (require("node:fs").existsSync(localPath)) {
+		const npmDir = packageName.replace(/^@risuko\/cli-/, "");
+		const localPath = join(baseDir, "npm", npmDir, binaryName);
+		if (existsSync(localPath)) {
 			return localPath;
 		}
 
 		throw new Error(
-			`Failed to find binary for ${platform}-${arch}.\n` +
+			`Failed to find binary for ${targetPlatform}-${targetArch}.\n` +
 				`Package ${packageName} is not installed.\n` +
 				`Run: npm install ${packageName}`,
 		);
@@ -88,4 +106,8 @@ function main() {
 	});
 }
 
-main();
+if (require.main === module) {
+	main();
+} else {
+	module.exports = { getBinaryPath, platformArchMap };
+}

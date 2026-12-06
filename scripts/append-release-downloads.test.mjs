@@ -22,6 +22,10 @@ const SAMPLE_ASSETS = [
 	"Risuko_2.0.0_android_arm.apk",
 	"Risuko_2.0.0_android_x64.apk",
 	"Risuko_2.0.0_android_x86.apk",
+	"risuko-cli-android-arm.tar.gz",
+	"risuko-cli-android-arm64.tar.gz",
+	"risuko-cli-android-x64.tar.gz",
+	"risuko-cli-android-x86.tar.gz",
 	"risuko-cli-darwin-arm64.tar.gz",
 	"risuko-cli-darwin-x64.tar.gz",
 	"risuko-cli-linux-arm64.tar.gz",
@@ -53,6 +57,10 @@ test("renderDownloadSection builds desktop, android, and CLI tables without upda
 	);
 	assert.match(md, /Risuko_2\.0\.0_android_arm64\.apk/);
 	assert.match(md, /risuko-cli-darwin-arm64\.tar\.gz/);
+	assert.match(md, /risuko-cli-android-arm64\.tar\.gz/);
+	assert.match(md, /risuko-cli-android-arm\.tar\.gz/);
+	assert.match(md, /risuko-cli-android-x64\.tar\.gz/);
+	assert.match(md, /risuko-cli-android-x86\.tar\.gz/);
 	assert.doesNotMatch(md, /winget/i);
 	assert.doesNotMatch(md, /app\.tar\.gz/);
 	assert.doesNotMatch(md, /latest\.json/);

@@ -122,6 +122,26 @@ jobs:
             binary: risuko.exe
             npm_dir: win32-arm64-msvc
             release_asset: ""
+          - target: aarch64-linux-android
+            os: ubuntu-22.04
+            binary: risuko
+            npm_dir: android-arm64
+            release_asset: risuko-cli-android-arm64.tar.gz
+          - target: armv7-linux-androideabi
+            os: ubuntu-22.04
+            binary: risuko
+            npm_dir: android-arm
+            release_asset: risuko-cli-android-arm.tar.gz
+          - target: x86_64-linux-android
+            os: ubuntu-22.04
+            binary: risuko
+            npm_dir: android-x64
+            release_asset: risuko-cli-android-x64.tar.gz
+          - target: i686-linux-android
+            os: ubuntu-22.04
+            binary: risuko
+            npm_dir: android-ia32
+            release_asset: risuko-cli-android-x86.tar.gz
 
     steps:
       - name: Reuse prebuilt CLI binary from GitHub Release
@@ -152,6 +172,34 @@ jobs:
         if: github.event_name != 'workflow_run' || matrix.release_asset == ''
         run: node scripts/set-version.mjs "${{ needs.meta.outputs.version }}"
 
+      - name: Setup Java
+        if: (github.event_name != 'workflow_run' || matrix.release_asset == '') && contains(matrix.target, '-android')
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        if: (github.event_name != 'workflow_run' || matrix.release_asset == '') && contains(matrix.target, '-android')
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          packages: platform-tools
+
+      - name: Cache Android NDK
+        id: android-ndk-cache
+        if: (github.event_name != 'workflow_run' || matrix.release_asset == '') && contains(matrix.target, '-android')
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          key: android-ndk-${{ runner.os }}-27.2.12479018
+
+      - name: Install Android NDK
+        if: (github.event_name != 'workflow_run' || matrix.release_asset == '') && contains(matrix.target, '-android') && steps.android-ndk-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "ndk;27.2.12479018"
+
       - name: Setup Rust for ${{ matrix.target }}
         if: github.event_name != 'workflow_run' || matrix.release_asset == ''
         uses: ./.github/actions/setup-rust-target
@@ -160,7 +208,7 @@ jobs:
           cache-key: cli-${{ matrix.target }}
           sccache-access-key-id: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
           sccache-secret-access-key: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
-          use-zigbuild: ${{ runner.os == 'Linux' && 'true' || 'false' }}
+          use-zigbuild: ${{ runner.os == 'Linux' && !contains(matrix.target, '-android') && 'true' || 'false' }}
 
       - name: Build risuko-cli
         if: (github.event_name != 'workflow_run' || matrix.release_asset == '') && runner.os != 'Linux'
@@ -168,10 +216,17 @@ jobs:
         run: node ../scripts/cargo-env.mjs cargo build --release --locked --target ${{ matrix.target }} -p risuko-cli
 
       - name: Build risuko-cli (glibc 2.17)
-        if: (github.event_name != 'workflow_run' || matrix.release_asset == '') && runner.os == 'Linux'
+        if: (github.event_name != 'workflow_run' || matrix.release_asset == '') && runner.os == 'Linux' && !contains(matrix.target, '-android')
         uses: ./.github/actions/build-cli-glibc
         with:
           target: ${{ matrix.target }}
+
+      - name: Build risuko-cli (Android)
+        if: (github.event_name != 'workflow_run' || matrix.release_asset == '') && contains(matrix.target, '-android')
+        run: node scripts/android-env.mjs cargo build --manifest-path crates/Cargo.toml --release --locked --target ${{ matrix.target }} -p risuko-cli
+        env:
+          ANDROID_NDK_VERSION: 27.2.12479018
+          ANDROID_API_LEVEL: 24
 
       - name: Stage built CLI binary
         if: github.event_name != 'workflow_run' || matrix.release_asset == ''
