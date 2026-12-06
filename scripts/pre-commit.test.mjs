@@ -4,6 +4,7 @@ import {
 	needsInvariantCheck,
 	needsKeyCheck,
 	needsLocaleCheck,
+	needsRustFmtCheck,
 	splitStaged,
 } from "./pre-commit.mjs";
 
@@ -56,6 +57,14 @@ test("the invariant check runs when manifests, workflows, or docs change", () =>
 	assert.equal(needsInvariantCheck(["docs/CONTRIBUTING.md"]), true);
 	assert.equal(
 		needsInvariantCheck(["crates/risuko-desktop/src/lib.rs"]),
+		false,
+	);
+});
+
+test("the rustfmt check runs when Rust files change", () => {
+	assert.equal(needsRustFmtCheck(["crates/risuko-engine/src/lib.rs"]), true);
+	assert.equal(
+		needsRustFmtCheck(["README.md", "scripts/pre-commit.mjs"]),
 		false,
 	);
 });

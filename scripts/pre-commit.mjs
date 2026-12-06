@@ -53,6 +53,10 @@ export function needsInvariantCheck(staged) {
 	);
 }
 
+export function needsRustFmtCheck(staged) {
+	return staged.some((file) => file.endsWith(".rs"));
+}
+
 export function splitStaged(staged, unstaged) {
 	const partly = new Set(unstaged);
 	return {
@@ -116,6 +120,26 @@ function main() {
 		const result = spawnSync(process.execPath, [script], {
 			stdio: "inherit",
 		});
+		if (result.status !== 0) {
+			process.exitCode = result.status ?? 1;
+		}
+	}
+
+	if (needsRustFmtCheck(allStaged)) {
+		const cargoEnvScript = resolve(import.meta.dirname, "cargo-env.mjs");
+		const result = spawnSync(
+			process.execPath,
+			[
+				cargoEnvScript,
+				"cargo",
+				"fmt",
+				"--manifest-path",
+				"crates/Cargo.toml",
+				"--all",
+				"--check",
+			],
+			{ stdio: "inherit" },
+		);
 		if (result.status !== 0) {
 			process.exitCode = result.status ?? 1;
 		}
