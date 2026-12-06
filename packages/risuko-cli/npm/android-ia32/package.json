@@ -1,6 +1,6 @@
 {
 	"name": "@risuko/cli-android-ia32",
-	"version": "2.0.0",
+	"version": "2.0.1",
 	"description": "Risuko CLI binary for Android x86 (32-bit)",
 	"repository": {
 		"type": "git",
