@@ -135,6 +135,7 @@ pub struct WorkspaceView {
     legal_terms_focus: FocusHandle,
     legal_privacy_focus: FocusHandle,
     toasts: Entity<ToastHost>,
+    update_busy: bool,
     update_status: Option<String>,
     external_pauses: BTreeSet<String>,
     clipboard_notice_pending: bool,
@@ -349,6 +350,7 @@ impl WorkspaceView {
             legal_terms_focus,
             legal_privacy_focus,
             toasts: ToastHost::mount(window, cx),
+            update_busy: false,
             update_status: None,
             external_pauses: BTreeSet::new(),
             clipboard_notice_pending: cfg
@@ -1049,35 +1051,152 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn update_proxy(&self, url: &str) -> Result<Option<String>, String> {
+        let cfg = self.core.config.lock().map_err(|e| e.to_string())?;
+        risuko_core::preferences::resolve_proxy_for_scope(
+            cfg.get_user_config(),
+            cfg.get_system_config(),
+            "update-app",
+            &risuko_http::Url::parse(url).map_err(|e| e.to_string())?,
+        )
+    }
+
+    fn show_update_progress(
+        &mut self,
+        text: String,
+        finished: Option<Tone>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_status = Some(text.clone());
+        self.toasts
+            .update(cx, |host, cx| host.update_download(text, finished, cx));
+        cx.notify();
+    }
+
     fn run_update_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let proxy = self.core.config.lock().ok().and_then(|cfg| {
-            let target = risuko_http::Url::parse("https://risuko.app/api/update/").ok()?;
-            risuko_core::preferences::resolve_proxy_for_scope(
-                cfg.get_user_config(),
-                cfg.get_system_config(),
-                "update-app",
-                &target,
-            )
-            .ok()
-            .flatten()
-        });
+        if self.update_busy {
+            return;
+        }
+        let t = self.core.i18n();
+        if !updater::is_signed_updater_available() {
+            let (tone, status) = if os_services::updates_via_package_manager() {
+                (Tone::Info, t.t("app.update-unavailable"))
+            } else {
+                (Tone::Error, t.t("app.update-unsigned"))
+            };
+            tone.show(status.clone(), cx);
+            self.update_status = Some(status);
+            cx.notify();
+            return;
+        }
+        self.update_busy = true;
+        let checking = t.t("app.update-checking");
+        self.update_status = Some(checking.clone());
+        Tone::Info.show(checking, cx);
+        cx.notify();
+        let proxy = self.update_proxy("https://risuko.app/api/update/");
         let rx = run_on_core(&self.core, |_| async move {
-            updater::check_for_updates(proxy).await
+            updater::check_for_updates(proxy?).await
         });
         cx.spawn_in(window, async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update(cx, |ws, cx| {
-                let t = ws.core.i18n();
-                let status = match res {
-                    Ok(Ok(Some(info))) => {
-                        format!("{}: v{}", t.t("app.update-available"), info.version)
-                    }
-                    Ok(Ok(None)) => t.t("app.update-unavailable"),
-                    Ok(Err(e)) => format!("{}: {e}", t.t("app.update-error")),
-                    Err(_) => t.t("app.update-cancelled"),
+            let mut downloading = false;
+            let result: Result<_, String> = async {
+                let Some(info) = rx.await.map_err(|e| e.to_string())?? else {
+                    return Ok((Tone::Success, t.t("app.update-unavailable")));
                 };
-                ws.update_status = Some(status);
-                cx.notify();
+                if info
+                    .signature
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    return Ok((Tone::Error, t.t("app.update-unsigned")));
+                }
+                let available = format!(
+                    "{} (v{})",
+                    t.t("app.update-available"),
+                    info.version.trim_start_matches(['v', 'V'])
+                );
+                let confirm = this
+                    .update_in(cx, |ws, window, cx| {
+                        ws.update_status = Some(available.clone());
+                        cx.notify();
+                        window.prompt(
+                            gpui_kit::PromptLevel::Info,
+                            &available,
+                            None,
+                            &[
+                                gpui_kit::PromptButton::ok(t.t("task.clipboard-download-accept")),
+                                gpui_kit::PromptButton::cancel(t.t("app.cancel")),
+                            ],
+                            cx,
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
+                if confirm.await.ok() != Some(0) {
+                    return Ok((Tone::Info, t.t("app.update-cancelled")));
+                }
+                let picker = this
+                    .update(cx, |_, cx| super::prompt_directory(cx))
+                    .map_err(|e| e.to_string())?;
+                let Some(directory) = picker
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?
+                    .and_then(|paths| paths.into_iter().next())
+                else {
+                    return Ok((Tone::Info, t.t("app.update-cancelled")));
+                };
+                let (tx, percentages) = async_channel::unbounded();
+                let download = this
+                    .update(cx, |ws, cx| {
+                        downloading = true;
+                        ws.show_update_progress(t.t("app.update-download"), None, cx);
+                        let proxy = ws.update_proxy(&info.url);
+                        run_on_core(&ws.core, |_| async move {
+                            updater::download_update(info, &directory, proxy?.as_deref(), |n| {
+                                let _ = tx.try_send(n);
+                            })
+                            .await
+                        })
+                    })
+                    .map_err(|e| e.to_string())?;
+                while let Ok(percent) = percentages.recv().await {
+                    let text =
+                        t.t_args("app.update-progress", &[("progress", &percent.to_string())]);
+                    this.update(cx, |ws, cx| ws.show_update_progress(text, None, cx))
+                        .map_err(|e| e.to_string())?;
+                }
+                match download.await.map_err(|e| e.to_string())? {
+                    Ok(path) => Ok((
+                        Tone::Success,
+                        format!(
+                            "100% · {}: {}",
+                            t.t("task.create-torrent-saved-to"),
+                            path.display()
+                        ),
+                    )),
+                    Err(updater::DownloadError::Signature) => {
+                        Ok((Tone::Error, t.t("app.update-unsigned")))
+                    }
+                    Err(updater::DownloadError::Other(message)) => Err(message),
+                }
+            }
+            .await;
+            let (tone, status) = result.unwrap_or_else(|error| {
+                (
+                    Tone::Error,
+                    t.t_args("app.update-error", &[("error", &error)]),
+                )
+            });
+            let _ = this.update(cx, |ws, cx| {
+                ws.update_busy = false;
+                if downloading {
+                    ws.show_update_progress(status, Some(tone), cx);
+                } else {
+                    ws.update_status = Some(status.clone());
+                    tone.show(status, cx);
+                    cx.notify();
+                }
             });
         })
         .detach();
