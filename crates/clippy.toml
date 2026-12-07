@@ -1,0 +1,9 @@
+cognitive-complexity-threshold = 18
+too-many-lines-threshold = 110
+too-many-arguments-threshold = 7
+max-struct-bools = 3
+max-fn-params-bools = 2
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true

@@ -1,24 +1,43 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
     point, px, size, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, DisplayId, Global,
-    Pixels, Size, WeakEntity, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
+    Pixels, Size, WeakEntity, Window, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
 };
 use risuko_core::runtime_policies::CoreEvent;
 use risuko_core::RisukoCore;
-use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::shell::{os_services, tray, ShellBus, ShellCommand};
+use crate::shell::{os_services, single_instance, tray, ShellBus, ShellCommand};
 use crate::ui::clip_prompt_view::ClipPromptView;
 use crate::ui::flyout_view::FlyoutView;
+use crate::ui::model::{DesktopConfig, NotifyMode, SpeedometerMode};
+use crate::ui::toast;
 use crate::ui::workspace_view::WorkspaceView;
 use crate::ui::{run_on_core, spawn_on_core};
 
 const POPUP_MARGIN_X: f64 = 10.0;
 const POPUP_MARGIN_Y: f64 = 6.0;
 const FLYOUT_BLUR_DEBOUNCE: Duration = Duration::from_millis(250);
+
+pub struct AppLifecycle {
+    guard: Arc<Mutex<Option<single_instance::SingleInstanceGuard>>>,
+    restarting: Arc<AtomicBool>,
+}
+
+impl Global for AppLifecycle {}
+
+pub fn install_app_lifecycle(
+    guard: Arc<Mutex<Option<single_instance::SingleInstanceGuard>>>,
+    cx: &mut App,
+) {
+    cx.set_global(AppLifecycle {
+        guard,
+        restarting: Arc::new(AtomicBool::new(false)),
+    });
+}
 
 #[derive(Default)]
 pub struct WindowRegistry {
@@ -28,44 +47,98 @@ pub struct WindowRegistry {
     pub clip_prompt: Option<AnyWindowHandle>,
     pub last_flyout_blur: Option<Instant>,
     pub last_scale_factor: Option<f64>,
+    pub restart_requests: usize,
 }
 
 impl Global for WindowRegistry {}
 
-pub fn note_flyout_blur(cx: &mut App) {
+fn registry_mut(cx: &mut App) -> &mut WindowRegistry {
     if !cx.has_global::<WindowRegistry>() {
         cx.set_global(WindowRegistry::default());
     }
-    cx.global_mut::<WindowRegistry>().last_flyout_blur = Some(Instant::now());
+    cx.global_mut::<WindowRegistry>()
 }
 
-fn record_scale_factor(window: &gpui_kit::Window, cx: &mut App) {
+pub fn register_main_window(
+    handle: AnyWindowHandle,
+    view: WeakEntity<WorkspaceView>,
+    cx: &mut App,
+) {
+    let reg = registry_mut(cx);
+    reg.main = Some(handle);
+    reg.main_view = Some(view);
+}
+
+pub fn note_flyout_blur(cx: &mut App) {
+    registry_mut(cx).last_flyout_blur = Some(Instant::now());
+}
+
+fn record_scale_factor(window: &Window, cx: &mut App) {
     let scale = f64::from(window.scale_factor());
     if scale > 0.0 {
-        if !cx.has_global::<WindowRegistry>() {
-            cx.set_global(WindowRegistry::default());
-        }
-        cx.global_mut::<WindowRegistry>().last_scale_factor = Some(scale);
+        registry_mut(cx).last_scale_factor = Some(scale);
     }
 }
 
+pub fn close_main_window_direct(core: &Arc<RisukoCore>, window: &mut Window, cx: &mut App) {
+    let cfg = DesktopConfig::load(core);
+    let reg = registry_mut(cx);
+    reg.main = None;
+    reg.main_view = None;
+    window.remove_window();
+    os_services::set_macos_activation_policy(cfg.run_mode, false);
+}
+
 pub fn close_main_to_tray(core: &Arc<RisukoCore>, cx: &mut App) {
-    let run_mode = core
-        .get_config()
-        .ok()
-        .and_then(|c| c.get("run-mode").and_then(Value::as_i64))
-        .unwrap_or(os_services::RUN_MODE_STANDARD);
+    let cfg = DesktopConfig::load(core);
     if let Some(handle) = cx.try_global::<WindowRegistry>().and_then(|r| r.main) {
-        if cx.has_global::<WindowRegistry>() {
-            let reg = cx.global_mut::<WindowRegistry>();
-            reg.main = None;
-            reg.main_view = None;
-        }
+        let reg = registry_mut(cx);
+        reg.main = None;
+        reg.main_view = None;
         let _ = cx.update_window(handle, |_, window, _| {
             window.remove_window();
         });
     }
-    os_services::set_macos_activation_policy(run_mode, false);
+    os_services::set_macos_activation_policy(cfg.run_mode, false);
+}
+
+pub fn perform_app_restart(core: &Arc<RisukoCore>, cx: &mut App) {
+    registry_mut(cx).restart_requests += 1;
+    let Some(lifecycle) = cx.try_global::<AppLifecycle>() else {
+        return;
+    };
+    if lifecycle.restarting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let guard = lifecycle.guard.clone();
+    let restarting = lifecycle.restarting.clone();
+    let rx = run_on_core(core, |c| async move {
+        if let Err(err) = c.stop_engine().await {
+            tracing::warn!("Engine stop before restart reported error: {err}");
+        }
+    });
+    let core_retry = core.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let _ = rx.await;
+        if let Ok(mut slot) = guard.lock() {
+            if let Some(g) = slot.take() {
+                g.cleanup();
+            }
+        }
+        match os_services::relaunch_current_exe() {
+            Ok(()) => {
+                cx.update(|cx| cx.quit());
+            }
+            Err(err) => {
+                tracing::error!("Failed to relaunch Risuko executable: {err}");
+                restarting.store(false, Ordering::SeqCst);
+                spawn_on_core(&core_retry, |c| async move {
+                    let _ = c.start_engine().await;
+                });
+            }
+        }
+    })
+    .detach();
 }
 
 struct ShellRuntimeInstalled;
@@ -84,7 +157,7 @@ fn with_main_workspace(
     core: &Arc<RisukoCore>,
     open_if_closed: bool,
     cx: &mut App,
-    f: impl FnOnce(&mut WorkspaceView, &mut gpui_kit::Window, &mut gpui_kit::Context<WorkspaceView>),
+    f: impl FnOnce(&mut WorkspaceView, &mut Window, &mut gpui_kit::Context<WorkspaceView>),
 ) {
     let target = match main_window_if_alive(cx) {
         Some(pair) => Some(pair),
@@ -154,16 +227,17 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
         CoreEvent::GlobalStatUpdated {
             download_speed,
             upload_speed,
-            num_active,
             ..
         } => {
-            let show_speed = core
-                .get_config()
-                .ok()
-                .and_then(|c| c.get("tray-speedometer").and_then(Value::as_bool))
-                .unwrap_or(false);
+            let cfg = DesktopConfig::load(core);
             let t = core.i18n();
-            tray::update_tray_speed(cx, download_speed, upload_speed, num_active, show_speed, &t);
+            tray::update_tray_speed(
+                cx,
+                download_speed,
+                upload_speed,
+                cfg.tray_speedometer == SpeedometerMode::Visible,
+                &t,
+            );
             with_main_workspace(core, false, cx, |ws, window, cx| {
                 ws.handle_ui_core_event(ev, window, cx);
             });
@@ -171,12 +245,7 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
         CoreEvent::DownloadComplete {
             ref name, seeded, ..
         } => {
-            let notify = core
-                .get_config()
-                .ok()
-                .and_then(|c| c.get("task-notification").and_then(Value::as_bool))
-                .unwrap_or(true);
-            if notify {
+            if DesktopConfig::load(core).task_notification == NotifyMode::Enabled {
                 let t = core.i18n();
                 let (title, body) = if seeded {
                     (
@@ -200,26 +269,17 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
             will_retry,
             ..
         } => {
-            if !will_retry {
-                let notify = core
-                    .get_config()
-                    .ok()
-                    .and_then(|c| c.get("task-notification").and_then(Value::as_bool))
-                    .unwrap_or(true);
-                if notify {
-                    let t = core.i18n();
-                    let title = t
-                        .t("task.download-error-message")
-                        .replace("{{taskName}}", name);
-                    let body = if error_message.is_empty() {
-                        name.clone()
-                    } else {
-                        error_message.clone()
-                    };
-                    spawn_on_core(core, |_| async move {
-                        os_services::send_os_notification(title, body).await;
-                    });
-                }
+            if !will_retry && DesktopConfig::load(core).task_notification == NotifyMode::Enabled {
+                let t = core.i18n();
+                let title = t.t_args("task.download-error-message", &[("taskName", name)]);
+                let body = if error_message.is_empty() {
+                    name.clone()
+                } else {
+                    error_message.clone()
+                };
+                spawn_on_core(core, |_| async move {
+                    os_services::send_os_notification(title, body).await;
+                });
             }
             with_main_workspace(core, false, cx, |ws, window, cx| {
                 ws.handle_ui_core_event(ev, window, cx);
@@ -235,8 +295,12 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
         }
         CoreEvent::ShutdownTriggered => {
             spawn_on_core(core, |core| async move {
-                let _ = core.stop_engine().await;
-                let _ = os_services::shutdown_system().await;
+                if let Err(err) = core.stop_engine().await {
+                    tracing::warn!("Engine stop before shutdown failed: {err}");
+                }
+                if let Err(err) = os_services::shutdown_system().await {
+                    tracing::error!("System shutdown failed: {err}");
+                }
             });
         }
         CoreEvent::MissedSchedules { ref gids } if !gids.is_empty() => {
@@ -249,9 +313,15 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
                 ws.handle_ui_core_event(ev, window, cx);
             });
         }
-        other => {
+        CoreEvent::TaskListChanged
+        | CoreEvent::DownloadPaused { .. }
+        | CoreEvent::MissedSchedules { .. }
+        | CoreEvent::ShutdownCountdown { .. }
+        | CoreEvent::ShareUpdated
+        | CoreEvent::AuthChanged
+        | CoreEvent::UploadChanged { .. } => {
             with_main_workspace(core, false, cx, |ws, window, cx| {
-                ws.handle_ui_core_event(other, window, cx);
+                ws.handle_ui_core_event(ev, window, cx);
             });
         }
     }
@@ -259,44 +329,29 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
 
 fn handle_app_shell_command(core: &Arc<RisukoCore>, cmd: ShellCommand, cx: &mut App) {
     match cmd {
-        ShellCommand::ShowMain => {
-            open_or_focus_main(core.clone(), cx);
-        }
-        ShellCommand::HideMain => {
-            close_main_to_tray(core, cx);
-        }
+        ShellCommand::ShowMain => open_or_focus_main(core.clone(), cx),
+        ShellCommand::HideMain => close_main_to_tray(core, cx),
         ShellCommand::ToggleFlyout => toggle_flyout(core.clone(), cx),
         ShellCommand::HideFlyout => close_flyout(cx),
         ShellCommand::ShowClipPrompt(uri) => {
-            let accepted = core
-                .get_config()
-                .ok()
-                .and_then(|c| c.get("legal-accepted").and_then(Value::as_bool))
-                .unwrap_or(false);
-            if accepted {
+            if DesktopConfig::load(core).legal_accepted {
                 show_clip_prompt(core.clone(), uri, cx);
             }
         }
         ShellCommand::HideClipPrompt => close_clip_prompt(cx),
-        ShellCommand::PauseAll => {
+        ShellCommand::PauseAll | ShellCommand::ResumeAll => {
+            let pause = matches!(cmd, ShellCommand::PauseAll);
             if main_window_if_alive(cx).is_some() {
                 with_main_workspace(core, false, cx, |ws, window, cx| {
-                    ws.handle_shell_command(ShellCommand::PauseAll, window, cx);
+                    ws.handle_shell_command(cmd, window, cx);
                 });
             } else {
-                spawn_on_core(core, |c| async move {
-                    let _ = c.pause_all().await;
-                });
-            }
-        }
-        ShellCommand::ResumeAll => {
-            if main_window_if_alive(cx).is_some() {
-                with_main_workspace(core, false, cx, |ws, window, cx| {
-                    ws.handle_shell_command(ShellCommand::ResumeAll, window, cx);
-                });
-            } else {
-                spawn_on_core(core, |c| async move {
-                    let _ = c.unpause_all().await;
+                spawn_on_core(core, move |c| async move {
+                    let _ = if pause {
+                        c.pause_all().await
+                    } else {
+                        c.unpause_all().await
+                    };
                 });
             }
         }
@@ -309,6 +364,13 @@ fn handle_app_shell_command(core: &Arc<RisukoCore>, cmd: ShellCommand, cx: &mut 
                 cx.update(|cx| cx.quit());
             })
             .detach();
+        }
+        ShellCommand::RestartApp => {
+            let t = core.i18n();
+            with_main_workspace(core, false, cx, |_, window, cx| {
+                toast::info(t.t("app.update-relaunching"), window, cx);
+            });
+            perform_app_restart(core, cx);
         }
         ShellCommand::ClipPromptAccept(_)
         | ShellCommand::OpenNewTask(_)
@@ -378,8 +440,9 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
     let win_h = f64::from(f32::from(win_size.height));
 
     #[cfg(target_os = "macos")]
-    if let Some((cg_id, work, icon)) = super::tray::macos_popup_screen_and_anchor(cx) {
-        let target_id = (cg_id != 0).then(|| DisplayId::new(cg_id as u64));
+    if let Some(anchor) = tray::macos_popup_screen_and_anchor(cx) {
+        let target_id =
+            (anchor.display_id != 0).then(|| DisplayId::new(u64::from(anchor.display_id)));
         let display_id = target_id
             .and_then(|id| {
                 cx.displays()
@@ -388,7 +451,7 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
                     .map(|d| d.id())
             })
             .or_else(|| cx.primary_display().map(|d| d.id()));
-        let (x, y) = popup_origin(icon, work, (win_w, win_h), false);
+        let (x, y) = popup_origin(anchor.icon, anchor.work, (win_w, win_h), false);
         return (
             display_id,
             Bounds::new(point(px(x as f32), px(y as f32)), win_size),
@@ -411,7 +474,7 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
         .unwrap_or((0.0, 28.0, 1440.0, 872.0));
 
     #[cfg(not(target_os = "macos"))]
-    let icon = super::tray::last_tray_anchor(cx).and_then(|a| {
+    let icon = tray::last_tray_anchor(cx).and_then(|a| {
         if a.width <= 0.0 && a.height <= 0.0 {
             return None;
         }
@@ -442,21 +505,15 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
 }
 
 pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
-    let run_mode = core
-        .get_config()
-        .ok()
-        .and_then(|c| c.get("run-mode").and_then(|v| v.as_i64()))
-        .unwrap_or(1);
-    super::os_services::set_macos_activation_policy(run_mode, true);
+    let cfg = DesktopConfig::load(&core);
+    os_services::set_macos_activation_policy(cfg.run_mode, true);
     cx.activate(true);
 
     if let Some(handle) = cx.try_global::<WindowRegistry>().and_then(|r| r.main) {
-        let alive = cx
-            .update_window(handle, |_, window, _| {
-                window.activate_window();
-            })
-            .is_ok();
-        if alive {
+        if cx
+            .update_window(handle, |_, window, _| window.activate_window())
+            .is_ok()
+        {
             return;
         }
     }
@@ -473,70 +530,67 @@ pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
         ..Default::default()
     };
 
-    if let Ok((handle, view)) = gpui_kit::open_window(opts, cx, |window, cx| {
+    let (handle, view) = match gpui_kit::open_window(opts, cx, |window, cx| {
         cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
     }) {
-        if !cx.has_global::<WindowRegistry>() {
-            cx.set_global(WindowRegistry::default());
+        Ok(pair) => pair,
+        Err(err) => {
+            tracing::error!("Failed to open main window: {err}");
+            return;
         }
-        let reg = cx.global_mut::<WindowRegistry>();
-        reg.main = Some(handle);
-        reg.main_view = Some(view.downgrade());
-        let close_core = core.clone();
-        let close_view = view.downgrade();
-        let _ = cx.update_window(handle, |_, window, cx| {
-            record_scale_factor(window, cx);
-            window.on_window_should_close(cx, move |window, cx| {
-                let run_mode = close_core
-                    .get_config()
-                    .ok()
-                    .and_then(|c| c.get("run-mode").and_then(Value::as_i64))
-                    .unwrap_or(os_services::RUN_MODE_STANDARD);
-                if run_mode != os_services::RUN_MODE_STANDARD {
-                    if cx.has_global::<WindowRegistry>() {
-                        let reg = cx.global_mut::<WindowRegistry>();
-                        reg.main = None;
-                        reg.main_view = None;
-                    }
-                    os_services::set_macos_activation_policy(run_mode, false);
-                    true
-                } else {
-                    let legal_accepted = close_core
-                        .get_config()
-                        .ok()
-                        .and_then(|c| c.get("legal-accepted").and_then(Value::as_bool))
-                        .unwrap_or(false);
-                    if !legal_accepted {
-                        if let Some(bus) = cx.try_global::<ShellBus>() {
-                            bus.send(ShellCommand::QuitNow);
-                        }
-                    } else if let Some(view) = close_view.upgrade() {
-                        view.update(cx, |ws, cx| {
-                            ws.handle_shell_command(ShellCommand::ConfirmQuit, window, cx);
-                        });
-                    } else if let Some(bus) = cx.try_global::<ShellBus>() {
-                        bus.send(ShellCommand::QuitNow);
-                    }
-                    false
+    };
+    register_main_window(handle, view.downgrade(), cx);
+    let close_core = core.clone();
+    let close_view = view.downgrade();
+    let _ = cx.update_window(handle, |_, window, cx| {
+        record_scale_factor(window, cx);
+        window.on_window_should_close(cx, move |window, cx| {
+            let cfg = DesktopConfig::load(&close_core);
+            if cfg.run_mode != os_services::RUN_MODE_STANDARD {
+                let reg = registry_mut(cx);
+                reg.main = None;
+                reg.main_view = None;
+                os_services::set_macos_activation_policy(cfg.run_mode, false);
+                return true;
+            }
+            if !cfg.legal_accepted {
+                if let Some(bus) = cx.try_global::<ShellBus>() {
+                    bus.send(ShellCommand::QuitNow);
                 }
-            });
-            window.activate_window();
+            } else if let Some(v) = close_view.upgrade() {
+                v.update(cx, |ws, cx| {
+                    ws.handle_shell_command(ShellCommand::ConfirmQuit, window, cx);
+                });
+            } else if let Some(bus) = cx.try_global::<ShellBus>() {
+                bus.send(ShellCommand::QuitNow);
+            }
+            false
         });
+        window.activate_window();
+    });
+}
+
+fn popup_window_opts(win_size: Size<Pixels>, cx: &App) -> WindowOptions {
+    let (display_id, bounds) = popup_window_placement(win_size, cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        window_decorations: Some(WindowDecorations::Client),
+        kind: WindowKind::PopUp,
+        titlebar: None,
+        is_resizable: false,
+        ..Default::default()
     }
 }
 
 pub fn toggle_flyout(core: Arc<RisukoCore>, cx: &mut App) {
     if let Some(handle) = cx.try_global::<WindowRegistry>().and_then(|r| r.flyout) {
         let closed = cx
-            .update_window(handle, |_, window, _| {
-                window.remove_window();
-            })
+            .update_window(handle, |_, window, _| window.remove_window())
             .is_ok();
-        if cx.has_global::<WindowRegistry>() {
-            let reg = cx.global_mut::<WindowRegistry>();
-            reg.flyout = None;
-            reg.last_flyout_blur = None;
-        }
+        let reg = registry_mut(cx);
+        reg.flyout = None;
+        reg.last_flyout_blur = None;
         if closed {
             return;
         }
@@ -547,67 +601,40 @@ pub fn toggle_flyout(core: Arc<RisukoCore>, cx: &mut App) {
         .and_then(|r| r.last_flyout_blur)
     {
         if last_blur.elapsed() < FLYOUT_BLUR_DEBOUNCE {
-            if cx.has_global::<WindowRegistry>() {
-                cx.global_mut::<WindowRegistry>().last_flyout_blur = None;
-            }
+            registry_mut(cx).last_flyout_blur = None;
             return;
         }
     }
 
-    let (display_id, bounds) = popup_window_placement(size(px(376.), px(530.)), cx);
-    let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        display_id,
-        window_decorations: Some(WindowDecorations::Client),
-        kind: WindowKind::PopUp,
-        titlebar: None,
-        is_resizable: false,
-        ..Default::default()
-    };
-
-    if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, |window, cx| {
+    let opts = popup_window_opts(size(px(376.), px(530.)), cx);
+    match gpui_kit::open_window(opts, cx, |window, cx| {
         cx.new(|cx| FlyoutView::new(core.clone(), window, cx))
     }) {
-        if !cx.has_global::<WindowRegistry>() {
-            cx.set_global(WindowRegistry::default());
+        Ok((handle, _)) => {
+            let reg = registry_mut(cx);
+            reg.flyout = Some(handle);
+            reg.last_flyout_blur = None;
+            let _ = cx.update_window(handle, |_, window, cx| record_scale_factor(window, cx));
         }
-        let reg = cx.global_mut::<WindowRegistry>();
-        reg.flyout = Some(handle);
-        reg.last_flyout_blur = None;
-        let _ = cx.update_window(handle, |_, window, cx| {
-            record_scale_factor(window, cx);
-        });
+        Err(err) => tracing::warn!("Failed to open flyout window: {err}"),
     }
 }
 
 pub fn close_flyout(cx: &mut App) {
     if let Some(handle) = cx.try_global::<WindowRegistry>().and_then(|r| r.flyout) {
-        let _ = cx.update_window(handle, |_, window, _| {
-            window.remove_window();
-        });
-        cx.global_mut::<WindowRegistry>().flyout = None;
+        let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+        registry_mut(cx).flyout = None;
     }
 }
 
 pub fn show_clip_prompt(core: Arc<RisukoCore>, uri: String, cx: &mut App) {
     close_clip_prompt(cx);
-    let (display_id, bounds) = popup_window_placement(size(px(368.), px(136.)), cx);
-    let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        display_id,
-        window_decorations: Some(WindowDecorations::Client),
-        kind: WindowKind::PopUp,
-        titlebar: None,
-        is_resizable: false,
-        ..Default::default()
-    };
-    if let Ok((handle, _)) = gpui_kit::open_window(opts, cx, |window, cx| {
+    let opts = popup_window_opts(size(px(368.), px(136.)), cx);
+    match gpui_kit::open_window(opts, cx, |window, cx| {
         cx.new(|cx| ClipPromptView::new(core.clone(), uri.clone(), window, cx))
     }) {
-        if !cx.has_global::<WindowRegistry>() {
-            cx.set_global(WindowRegistry::default());
-        }
-        cx.global_mut::<WindowRegistry>().clip_prompt = Some(handle);
+        Ok((handle, _)) => registry_mut(cx).clip_prompt = Some(handle),
+        Err(err) => tracing::warn!("Failed to open clipboard prompt: {err}"),
     }
 }
 
@@ -616,10 +643,8 @@ pub fn close_clip_prompt(cx: &mut App) {
         .try_global::<WindowRegistry>()
         .and_then(|r| r.clip_prompt)
     {
-        let _ = cx.update_window(handle, |_, window, _| {
-            window.remove_window();
-        });
-        cx.global_mut::<WindowRegistry>().clip_prompt = None;
+        let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+        registry_mut(cx).clip_prompt = None;
     }
 }
 

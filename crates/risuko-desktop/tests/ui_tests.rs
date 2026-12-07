@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use gpui_kit::base::LayoutDirection;
 use gpui_kit::component::theme::Theme;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     point, px, size, AppContext as _, Bounds, ClipboardItem, TestAppContext, WindowBounds,
@@ -13,16 +14,18 @@ use gpui_kit::{
 use risuko_core::i18n::I18n;
 use risuko_core::paths::AppPaths;
 use risuko_core::RisukoCore;
+use risuko_desktop::shell::windows::WindowRegistry;
 use risuko_desktop::shell::ShellBus;
 use risuko_desktop::ui::clip_prompt_view::ClipPromptView;
 use risuko_desktop::ui::flyout_view::FlyoutView;
+use risuko_desktop::ui::toast::{LastToast, ToastKind};
 use risuko_desktop::ui::workspace_view::WorkspaceView;
 use serde_json::json;
 
-fn temp_core(accept_legal: bool) -> (tempfile::TempDir, Arc<RisukoCore>) {
-    let dir = tempfile::tempdir().expect("tempdir");
+fn temp_core(accept_legal: bool) -> Result<(tempfile::TempDir, Arc<RisukoCore>), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     let paths = AppPaths::with_root(dir.path().to_path_buf());
-    let core = RisukoCore::boot_with_paths(paths, false).expect("boot core");
+    let core = RisukoCore::boot_with_paths(paths, false).map_err(|e| format!("boot core: {e}"))?;
     if accept_legal {
         let c = core.clone();
         core.runtime_handle().block_on(async move {
@@ -31,7 +34,26 @@ fn temp_core(accept_legal: bool) -> (tempfile::TempDir, Arc<RisukoCore>) {
                 .await;
         });
     }
-    (dir, core)
+    Ok((dir, core))
+}
+
+fn open_workspace(
+    cx: &mut TestAppContext,
+    core: &Arc<RisukoCore>,
+    bus: ShellBus,
+    opts: WindowOptions,
+) -> Result<gpui_kit::AnyWindowHandle, String> {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(bus);
+        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
+        let core = core.clone();
+        gpui_kit::open_window(opts, cx, move |window, cx| {
+            cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
+        })
+        .map(|(h, _)| h)
+        .map_err(|e| format!("open window: {e}"))
+    })
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -146,16 +168,9 @@ fn legal_gate_accept_dismisses_overlay(cx: &mut TestAppContext) {
     assert!(!legal_src.contains("https://risuko.app/terms\""));
 
     cx.executor().allow_parking();
-    let (_tmp, core) = temp_core(false);
-    let (handle, _) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        cx.set_global(ShellBus::new());
-        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
-        })
-        .expect("open window")
-    });
+    let (_tmp, core) = temp_core(false).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), WindowOptions::default()).expect("open window");
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -189,45 +204,30 @@ fn legal_gate_accept_dismisses_overlay(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let (_tmp, core) = temp_core(true);
-    let (handle, _) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        cx.set_global(ShellBus::new());
-        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
-        })
-        .expect("open window")
-    });
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), WindowOptions::default()).expect("open window");
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("tasks-view").is_some());
-
-        window.click("nav-share", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("share-view").is_some());
-
-        window.click("nav-stats", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("stats-view").is_some());
-
-        window.click("nav-health", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("health-view").is_some());
-
-        window.click("nav-preferences", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("preferences-view").is_some());
+        for (nav, view) in [
+            ("nav-share", "share-view"),
+            ("nav-stats", "stats-view"),
+            ("nav-health", "health-view"),
+            ("nav-preferences", "preferences-view"),
+        ] {
+            window.click(nav, cx);
+            window.render_frame(cx);
+            assert!(window.try_find(view).is_some());
+        }
 
         window.click("sidebar-add-task", cx);
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_some());
-
         window.click("add-tab-mirrors", cx);
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_some());
-
         window.click_at("workspace-modal-backdrop", point(px(16.), px(16.)), cx);
         window.render_frame(cx);
     })
@@ -239,7 +239,6 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_none());
         assert!(window.try_find("workspace-modal-backdrop").is_none());
-
         window.click("nav-about", cx);
         window.render_frame(cx);
         assert!(window.try_find("about-dialog").is_some());
@@ -248,7 +247,6 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
     .expect("update window");
 
     cx.executor().advance_clock(Duration::from_millis(220));
-
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("about-dialog", cx);
@@ -257,21 +255,18 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
     .expect("update window");
 
     cx.executor().advance_clock(Duration::from_millis(220));
-
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
             window.try_find("about-dialog").is_some(),
             "clicking inside About dialog must keep it open"
         );
-
         window.click_at("workspace-modal-backdrop", point(px(16.), px(16.)), cx);
         window.render_frame(cx);
     })
     .expect("update window");
 
     cx.executor().advance_clock(Duration::from_millis(220));
-
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
@@ -279,7 +274,6 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
             "clicking outside About dialog must close it"
         );
         assert!(window.try_find("workspace-modal-backdrop").is_none());
-
         window.click("nav-about", cx);
         window.render_frame(cx);
         assert!(window.try_find("about-dialog").is_some());
@@ -289,14 +283,12 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
     .expect("update window");
 
     cx.executor().advance_clock(Duration::from_millis(220));
-
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
             window.try_find("about-dialog").is_none(),
             "pressing Escape must close About dialog"
         );
-
         for id in [
             "filter-active",
             "filter-waiting",
@@ -310,7 +302,6 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
             assert!(window.try_find("tasks-view").is_some());
             assert!(window.try_find("task-filter-title").is_some());
         }
-
         window.click("nav-preferences", cx);
         window.render_frame(cx);
         assert!(window.try_find("pref-page-title").is_some());
@@ -333,16 +324,9 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn preferences_rtl_language_switches_layout_direction(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let (_tmp, core) = temp_core(true);
-    let (handle, _) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        cx.set_global(ShellBus::new());
-        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
-        })
-        .expect("open window")
-    });
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), WindowOptions::default()).expect("open window");
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -370,7 +354,7 @@ fn preferences_rtl_language_switches_layout_direction(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn flyout_and_clip_prompt_render_cleanly(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let (_tmp, core) = temp_core(true);
+    let (_tmp, core) = temp_core(true).expect("temp core");
     let (fly_handle, clip_handle) = cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_global(ShellBus::new());
@@ -406,7 +390,7 @@ fn flyout_and_clip_prompt_render_cleanly(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn create_torrent_health_bounds_and_preferences_layout(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let (_tmp, core) = temp_core(true);
+    let (_tmp, core) = temp_core(true).expect("temp core");
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(0.), px(0.)),
@@ -517,6 +501,14 @@ fn create_torrent_health_bounds_and_preferences_layout(cx: &mut TestAppContext) 
     .expect("health and preferences assertions");
 }
 
+fn press_mod(window: &mut gpui_kit::Window, key: &str, cx: &mut gpui_kit::App) {
+    #[cfg(target_os = "macos")]
+    let combo = format!("cmd-{key}");
+    #[cfg(not(target_os = "macos"))]
+    let combo = format!("ctrl-{key}");
+    window.press(&combo, cx);
+}
+
 #[gpui_kit::test]
 fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) {
     let modals_src = fs::read_to_string(
@@ -529,76 +521,44 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
     );
 
     cx.executor().allow_parking();
-    let (_tmp, core) = temp_core(true);
-    let bus = ShellBus::new();
-    let (handle, _) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        cx.set_global(bus.clone());
-        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
-        })
-        .expect("open window")
-    });
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), WindowOptions::default()).expect("open window");
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click("sidebar-add-task", cx);
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_some());
-        assert!(
-            window.try_find("add-queue-empty").is_some(),
-            "empty queue placeholder must show when queue has no items"
-        );
+        assert!(window.try_find("add-queue-empty").is_some());
         assert!(window.try_find("add-queued-item-0").is_none());
 
         window.input("https://example.com/discard.zip", cx);
         window.render_frame(cx);
-        #[cfg(target_os = "macos")]
-        window.press("cmd-a", cx);
-        #[cfg(not(target_os = "macos"))]
-        window.press("ctrl-a", cx);
+        press_mod(window, "a", cx);
         window.press("backspace", cx);
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(
-            window.try_find("add-queued-item-0").is_none(),
-            "Cmd+A + Backspace must clear input inside Add Task so Enter queues nothing"
-        );
+        assert!(window.try_find("add-queued-item-0").is_none());
         assert!(window.try_find("add-queue-empty").is_some());
 
         cx.write_to_clipboard(ClipboardItem::new_string(
             "https://example.com/archive.zip".to_string(),
         ));
-        #[cfg(target_os = "macos")]
-        window.press("cmd-v", cx);
-        #[cfg(not(target_os = "macos"))]
-        window.press("ctrl-v", cx);
+        press_mod(window, "v", cx);
         window.render_frame(cx);
         window.render_frame(cx);
-        assert!(
-            window.try_find("add-queued-item-0").is_some(),
-            "pasting a link in Add Task must auto-stage it into the queue"
-        );
+        assert!(window.try_find("add-queued-item-0").is_some());
         assert!(window.try_find("add-queue-empty").is_none());
-        assert!(
-            window.try_find("add-task-dialog").is_some(),
-            "pasting a link must keep Add Task dialog open"
-        );
+        assert!(window.try_find("add-task-dialog").is_some());
 
         window.input("https://example.com/second.tar.gz", cx);
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(
-            window.try_find("add-queued-item-1").is_some(),
-            "hitting Enter in Add Task must append second staged task"
-        );
-        assert!(
-            window.try_find("add-task-dialog").is_some(),
-            "hitting Enter must keep Add Task dialog open"
-        );
+        assert!(window.try_find("add-queued-item-1").is_some());
+        assert!(window.try_find("add-task-dialog").is_some());
 
         window.click("add-rm-item-0", cx);
         window.render_frame(cx);
@@ -606,22 +566,13 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
 
         window.input("https://example.com/third.iso", cx);
         window.render_frame(cx);
-        #[cfg(target_os = "macos")]
-        window.press("cmd-enter", cx);
-        #[cfg(not(target_os = "macos"))]
-        window.press("ctrl-enter", cx);
+        press_mod(window, "enter", cx);
         window.render_frame(cx);
-        assert!(
-            window.try_find("add-queued-item-1").is_some(),
-            "Cmd+Enter must commit draft into batch and trigger submit"
-        );
+        assert!(window.try_find("add-queued-item-1").is_some());
 
         window.press("escape", cx);
         window.render_frame(cx);
-        assert!(
-            window.try_find("add-task-dialog").is_some(),
-            "Escape must not dismiss Add Task while submit is busy"
-        );
+        assert!(window.try_find("add-task-dialog").is_some());
     })
     .expect("add task enter queue");
 
@@ -637,37 +588,191 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
     .expect("dismiss add task after submit settles");
 
     cx.executor().advance_clock(Duration::from_millis(220));
-
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_none());
-
-        #[cfg(target_os = "macos")]
-        window.press("cmd-q", cx);
-        #[cfg(not(target_os = "macos"))]
-        window.press("ctrl-q", cx);
+        press_mod(window, "q", cx);
         window.render_frame(cx);
     })
     .expect("dispatch cmd-q");
 
     cx.executor().advance_clock(Duration::from_millis(60));
-
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(
-            window.try_find("confirm-quit-dialog").is_some(),
-            "Cmd+Q must open quit confirmation modal"
-        );
+        assert!(window.try_find("confirm-quit-dialog").is_some());
         window.click("quit-cancel", cx);
         window.render_frame(cx);
     })
     .expect("cancel confirm quit");
 
     cx.executor().advance_clock(Duration::from_millis(220));
-
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("confirm-quit-dialog").is_none());
     })
     .expect("quit dialog dismissed");
+}
+
+fn wait_for_toast(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    after_seq: u64,
+) -> LastToast {
+    for _ in 0..200 {
+        cx.executor().run_until_parked();
+        let ready = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let next = cx
+                    .try_global::<LastToast>()
+                    .filter(|t| t.seq > after_seq)
+                    .cloned();
+                next.filter(|_| !window.notifications(cx).is_empty())
+            })
+            .ok()
+            .flatten();
+        if let Some(toast) = ready {
+            return toast;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    LastToast {
+        seq: after_seq,
+        kind: ToastKind::Error,
+        message: "timed out waiting for toast".into(),
+    }
+}
+
+fn wait_for_restart_requests(cx: &mut TestAppContext, expected: usize) -> usize {
+    for _ in 0..40 {
+        cx.executor().run_until_parked();
+        let count = cx.read(|cx| {
+            cx.try_global::<WindowRegistry>()
+                .map_or(0, |r| r.restart_requests)
+        });
+        if count >= expected {
+            return count;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    cx.read(|cx| {
+        cx.try_global::<WindowRegistry>()
+            .map_or(0, |r| r.restart_requests)
+    })
+}
+
+fn tall_window_opts() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1100.), px(2400.)),
+        ))),
+        ..Default::default()
+    }
+}
+
+#[gpui_kit::test]
+fn actions_push_toast_notifications(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+    let t = core.i18n();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-about", cx);
+        window.render_frame(cx);
+        window.click("about-copy-info", cx);
+        window.render_frame(cx);
+        assert!(!window.notifications(cx).is_empty());
+        let last = cx.global::<LastToast>();
+        assert_eq!(last.kind, ToastKind::Success);
+        assert_eq!(last.message.as_ref(), t.t("about.copied"));
+
+        window.press("escape", cx);
+        window.render_frame(cx);
+    })
+    .expect("about copy toast");
+
+    cx.executor().advance_clock(Duration::from_millis(220));
+    let prev2 = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-preferences", cx);
+            window.render_frame(cx);
+            window.click("pref-tab-advanced", cx);
+            window.render_frame(cx);
+            let prev = cx.global::<LastToast>().seq;
+            window.click("copy-rpc-url", cx);
+            window.render_frame(cx);
+            let last = cx.global::<LastToast>();
+            assert!(last.seq > prev);
+            assert_eq!(last.kind, ToastKind::Success);
+            assert_eq!(last.message.as_ref(), t.t("share.copied"));
+
+            let prev2 = last.seq;
+            window.click("pref-save-all", cx);
+            prev2
+        })
+        .expect("preferences toasts");
+    let save_toast = wait_for_toast(cx, handle, prev2);
+    assert_eq!(
+        save_toast.message.as_ref(),
+        t.t("preferences.save-success-message")
+    );
+}
+
+#[gpui_kit::test]
+fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+    let t = core.i18n();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        window.click("pref-tab-advanced", cx);
+        window.render_frame(cx);
+        window.click("sw-doh-enable", cx);
+    })
+    .expect("toggle live pref");
+    let live_toast = wait_for_toast(cx, handle, 0);
+    assert_eq!(live_toast.kind, ToastKind::Success);
+    assert_eq!(
+        live_toast.message.as_ref(),
+        t.t("preferences.save-success-message")
+    );
+    assert_eq!(wait_for_restart_requests(cx, 0), 0);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("sw-ed2k-kad", cx);
+    })
+    .expect("toggle engine startup-only pref");
+    let engine_toast = wait_for_toast(cx, handle, live_toast.seq);
+    assert_eq!(engine_toast.kind, ToastKind::Success);
+    assert_eq!(
+        engine_toast.message.as_ref(),
+        t.t("app.mobile.engine-restarted")
+    );
+    assert_eq!(wait_for_restart_requests(cx, 0), 0);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        window.click("sw-hide-app-menu", cx);
+    })
+    .expect("toggle app-restart pref");
+    let app_toast = wait_for_toast(cx, handle, engine_toast.seq);
+    assert_eq!(app_toast.kind, ToastKind::Info);
+    assert_eq!(app_toast.message.as_ref(), t.t("app.update-relaunching"));
+    assert_eq!(wait_for_restart_requests(cx, 1), 1);
+
+    let c = core.clone();
+    core.runtime_handle().block_on(async move {
+        let _ = c.stop_engine().await;
+    });
 }

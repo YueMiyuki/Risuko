@@ -24,12 +24,18 @@ pub struct TrayAnchor {
     pub height: f64,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+pub struct MacPopupAnchor {
+    pub display_id: u32,
+    pub work: (f64, f64, f64, f64),
+    pub icon: Option<(f64, f64, f64, f64)>,
+}
+
 pub struct TrayGlobal {
     tray: TrayIcon,
     #[cfg(target_os = "macos")]
-    normal_icon: Icon,
-    #[cfg(target_os = "macos")]
-    active_icon: Icon,
+    base_icon: Icon,
     anchor: Arc<Mutex<Option<TrayAnchor>>>,
     last_tooltip: Mutex<String>,
     #[cfg(target_os = "macos")]
@@ -39,8 +45,8 @@ pub struct TrayGlobal {
 impl Global for TrayGlobal {}
 
 #[cfg(target_os = "macos")]
-fn decode_base_icon(active: bool) -> Result<Icon, String> {
-    let (rgba, w, h) = render_tray_template_rgba(active)?;
+fn decode_base_icon() -> Result<Icon, String> {
+    let (rgba, w, h) = render_tray_template_rgba()?;
     Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())
 }
 
@@ -53,7 +59,7 @@ fn decode_base_icon() -> Result<Icon, String> {
     Icon::from_rgba(img.into_raw(), w, h).map_err(|e| e.to_string())
 }
 
-fn build_tray_menu(t: &I18n) -> Result<Menu, String> {
+fn build_tray_menu(t: &I18n) -> Menu {
     let menu = Menu::new();
     let new_task = MenuItem::with_id("tray-new-task", t.t("task.new-task"), true, None);
     let new_bt_task = MenuItem::with_id("tray-new-bt-task", t.t("task.new-bt-task"), true, None);
@@ -90,46 +96,33 @@ fn build_tray_menu(t: &I18n) -> Result<Menu, String> {
         &PredefinedMenuItem::separator(),
         &quit,
     ]);
-    Ok(menu)
+    menu
 }
 
 pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
-    #[cfg(target_os = "macos")]
-    let (normal_icon, active_icon) = match (decode_base_icon(false), decode_base_icon(true)) {
-        (Ok(normal), Ok(active)) => (normal, active),
-        _ => {
-            tracing::warn!("Failed to decode tray icon PNG");
-            return;
-        }
-    };
-    #[cfg(not(target_os = "macos"))]
-    let Ok(normal_icon) = decode_base_icon() else {
-        tracing::warn!("Failed to decode tray icon PNG");
+    let Ok(base_icon) = decode_base_icon() else {
+        tracing::warn!("Failed to decode tray icon");
         return;
     };
-    let Ok(menu) = build_tray_menu(t) else {
-        return;
-    };
+    let menu = build_tray_menu(t);
     let anchor: Arc<Mutex<Option<TrayAnchor>>> = Arc::new(Mutex::new(None));
     let anchor_for_ev = anchor.clone();
     let bus_for_tray = bus.clone();
 
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        match &event {
-            TrayIconEvent::Click { rect, .. }
-            | TrayIconEvent::DoubleClick { rect, .. }
-            | TrayIconEvent::Enter { rect, .. }
-            | TrayIconEvent::Move { rect, .. } => {
-                if let Ok(mut slot) = anchor_for_ev.lock() {
-                    *slot = Some(TrayAnchor {
-                        x: rect.position.x,
-                        y: rect.position.y,
-                        width: rect.size.width as f64,
-                        height: rect.size.height as f64,
-                    });
-                }
+        if let TrayIconEvent::Click { rect, .. }
+        | TrayIconEvent::DoubleClick { rect, .. }
+        | TrayIconEvent::Enter { rect, .. }
+        | TrayIconEvent::Move { rect, .. } = &event
+        {
+            if let Ok(mut slot) = anchor_for_ev.lock() {
+                *slot = Some(TrayAnchor {
+                    x: rect.position.x,
+                    y: rect.position.y,
+                    width: f64::from(rect.size.width),
+                    height: f64::from(rect.size.height),
+                });
             }
-            _ => {}
         }
         if let TrayIconEvent::Click {
             button: MouseButton::Left,
@@ -160,7 +153,7 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
 
     let built = TrayIconBuilder::new()
         .with_id("main")
-        .with_icon(normal_icon.clone())
+        .with_icon(base_icon.clone())
         .with_menu(Box::new(menu))
         .with_tooltip("Risuko")
         .with_icon_as_template(cfg!(target_os = "macos"))
@@ -172,18 +165,14 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
             cx.set_global(TrayGlobal {
                 tray,
                 #[cfg(target_os = "macos")]
-                normal_icon,
-                #[cfg(target_os = "macos")]
-                active_icon,
+                base_icon,
                 anchor,
                 last_tooltip: Mutex::new("Risuko".to_string()),
                 #[cfg(target_os = "macos")]
                 last_icon_hash: Mutex::new(0),
             });
         }
-        Err(e) => {
-            tracing::warn!("Tray icon setup skipped: {e}");
-        }
+        Err(e) => tracing::warn!("Tray icon setup skipped: {e}"),
     }
 }
 
@@ -191,16 +180,13 @@ pub fn update_tray_labels(cx: &App, t: &I18n) {
     let Some(global) = cx.try_global::<TrayGlobal>() else {
         return;
     };
-    if let Ok(menu) = build_tray_menu(t) {
-        global.tray.set_menu(Some(Box::new(menu)));
-    }
+    global.tray.set_menu(Some(Box::new(build_tray_menu(t))));
 }
 
 pub fn update_tray_speed(
     cx: &App,
     download_speed: u64,
     upload_speed: u64,
-    num_active: u64,
     show_speedometer: bool,
     t: &I18n,
 ) {
@@ -228,9 +214,7 @@ pub fn update_tray_speed(
     #[cfg(target_os = "macos")]
     {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let active = num_active > 0;
         show_speedometer.hash(&mut hasher);
-        active.hash(&mut hasher);
         if show_speedometer {
             bytes_to_size(download_speed).hash(&mut hasher);
             bytes_to_size(upload_speed).hash(&mut hasher);
@@ -240,25 +224,17 @@ pub fn update_tray_speed(
             if *last_hash != hash {
                 *last_hash = hash;
                 if show_speedometer {
-                    let (rgba, w, h) =
-                        render_speedometer_rgba(download_speed, upload_speed, active);
+                    let (rgba, w, h) = render_speedometer_rgba(download_speed, upload_speed);
                     if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
                         let _ = global.tray.set_icon_with_as_template(Some(icon), true);
                     }
                 } else {
-                    let icon = if active {
-                        global.active_icon.clone()
-                    } else {
-                        global.normal_icon.clone()
-                    };
-                    let _ = global.tray.set_icon_with_as_template(Some(icon), true);
+                    let _ = global
+                        .tray
+                        .set_icon_with_as_template(Some(global.base_icon.clone()), true);
                 }
             }
         }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = num_active;
     }
 }
 
@@ -268,10 +244,7 @@ pub fn last_tray_anchor(cx: &App) -> Option<TrayAnchor> {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(clippy::type_complexity)]
-pub fn macos_popup_screen_and_anchor(
-    cx: &App,
-) -> Option<(u32, (f64, f64, f64, f64), Option<(f64, f64, f64, f64)>)> {
+pub fn macos_popup_screen_and_anchor(cx: &App) -> Option<MacPopupAnchor> {
     use objc2::encode::{Encode, Encoding};
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
@@ -387,6 +360,10 @@ pub fn macos_popup_screen_and_anchor(
             Some((ix, iy, f.size.width, f.size.height))
         });
 
-        Some((display_id, work, icon))
+        Some(MacPopupAnchor {
+            display_id,
+            work,
+            icon,
+        })
     }
 }

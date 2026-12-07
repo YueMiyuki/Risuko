@@ -2,28 +2,33 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Enter as InputEnter, InputState};
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    ParentElement as _, Render, SharedString, Styled as _, Window,
 };
 use risuko_core::RisukoCore;
 
-use crate::shell::os_services;
-use crate::ui::motion::{mo_enter, spinning_icon, EnterPreset};
+use crate::ui::motion::{mo_enter, EnterPreset};
 use crate::ui::theme::RisukoPalette;
-use crate::ui::{control_input, run_on_core, BoxUiAction};
+use crate::ui::toast::{self, spawn_core_result};
+use crate::ui::widgets::{field_box, status_banner, ModalFrame, UiBtn};
+use crate::ui::{control_input, BoxUiAction};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginStep {
+    Email { waiting_github: bool },
+    Otp { link_only: bool },
+}
 
 pub struct LoginDialogView {
     core: Arc<RisukoCore>,
     email_input: Entity<InputState>,
     code_input: Entity<InputState>,
-    otp_sent: bool,
-    link_only: bool,
+    step: LoginStep,
     busy: bool,
-    github_waiting: bool,
-    status_msg: Option<String>,
+    notice: Option<(bool, String)>,
     on_close: BoxUiAction,
 }
 
@@ -44,19 +49,21 @@ impl LoginDialogView {
             core,
             email_input,
             code_input,
-            otp_sent: false,
-            link_only: false,
+            step: LoginStep::Email {
+                waiting_github: false,
+            },
             busy: false,
-            github_waiting: false,
-            status_msg: None,
+            notice: None,
             on_close: Box::new(on_close),
         }
     }
 
     pub fn set_status(&mut self, msg: String, cx: &mut Context<Self>) {
         self.busy = false;
-        self.github_waiting = false;
-        self.status_msg = Some(msg);
+        if let LoginStep::Email { waiting_github } = &mut self.step {
+            *waiting_github = false;
+        }
+        self.notice = Some((true, msg));
         cx.notify();
     }
 
@@ -66,40 +73,44 @@ impl LoginDialogView {
         }
         let email = self.email_input.read(cx).value().trim().to_string();
         if email.is_empty() {
-            self.status_msg = Some(self.core.i18n().t("sync.login-invalid-email"));
+            let msg = self.core.i18n().t("sync.login-invalid-email");
+            toast::warning(msg.clone(), window, cx);
+            self.notice = Some((true, msg));
             cx.notify();
             return;
         }
         self.busy = true;
-        self.github_waiting = false;
-        self.status_msg = None;
+        self.step = LoginStep::Email {
+            waiting_github: false,
+        };
+        self.notice = None;
         cx.notify();
-        let rx = run_on_core(
+        spawn_core_result(
             &self.core,
-            |core| async move { core.request_otp(&email).await },
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update(cx, |v, cx| {
+            move |c| async move { c.request_otp(&email).await },
+            window,
+            cx,
+            |v, res, w, cx| {
                 v.busy = false;
                 match res {
-                    Ok(Ok(link_only)) => {
-                        v.otp_sent = true;
-                        v.link_only = link_only;
-                        let key = if link_only {
+                    Ok(link_only) => {
+                        v.step = LoginStep::Otp { link_only };
+                        let msg = v.core.i18n().t(if link_only {
                             "sync.login-link-only"
                         } else {
                             "sync.login-code-sent"
-                        };
-                        v.status_msg = Some(v.core.i18n().t(key));
+                        });
+                        toast::info(msg.clone(), w, cx);
+                        v.notice = Some((false, msg));
                     }
-                    Ok(Err(e)) => v.status_msg = Some(e),
-                    Err(_) => {}
+                    Err(e) => {
+                        toast::error(e.clone(), w, cx);
+                        v.notice = Some((true, e));
+                    }
                 }
                 cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn verify_otp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -109,30 +120,152 @@ impl LoginDialogView {
         let email = self.email_input.read(cx).value().trim().to_string();
         let code = self.code_input.read(cx).value().trim().to_string();
         if email.is_empty() || code.is_empty() {
-            self.status_msg = Some(self.core.i18n().t("sync.login-invalid-code"));
+            let msg = self.core.i18n().t("sync.login-invalid-code");
+            toast::warning(msg.clone(), window, cx);
+            self.notice = Some((true, msg));
             cx.notify();
             return;
         }
         self.busy = true;
         cx.notify();
-        let rx = run_on_core(&self.core, |core| async move {
-            core.verify_otp(&email, &code).await
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update_in(cx, |v, window, cx| {
+        spawn_core_result(
+            &self.core,
+            move |c| async move { c.verify_otp(&email, &code).await },
+            window,
+            cx,
+            |v, res, w, cx| {
                 v.busy = false;
                 match res {
-                    Ok(Ok(_)) => (v.on_close)(window, cx),
-                    Ok(Err(e)) => {
-                        v.status_msg = Some(e);
+                    Ok(_) => {
+                        toast::success(v.core.i18n().t("sync.login-verify-success"), w, cx);
+                        (v.on_close)(w, cx);
+                    }
+                    Err(e) => {
+                        toast::error(e.clone(), w, cx);
+                        v.notice = Some((true, e));
                         cx.notify();
                     }
-                    Err(_) => {}
                 }
-            });
-        })
-        .detach();
+            },
+        );
+    }
+
+    fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        spawn_core_result(
+            &self.core,
+            |c| async move { c.logout().await },
+            window,
+            cx,
+            |v, res, w, cx| {
+                v.busy = false;
+                match res {
+                    Ok(()) => {
+                        toast::info(v.core.i18n().t("sync.logout"), w, cx);
+                        (v.on_close)(w, cx);
+                    }
+                    Err(e) => {
+                        toast::error(e.clone(), w, cx);
+                        v.notice = Some((true, e));
+                        cx.notify();
+                    }
+                }
+            },
+        );
+    }
+    fn render_step(
+        &self,
+        t: &risuko_core::i18n::I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        match self.step {
+            LoginStep::Otp { link_only } => v_flex()
+                .gap(px(10.))
+                .when(!link_only, |col| {
+                    col.child(
+                        div()
+                            .on_action(cx.listener(|this, _: &InputEnter, w, cx| {
+                                this.verify_otp(w, cx);
+                            }))
+                            .child(control_input(&self.code_input)),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            UiBtn::new("login-back", t.t("app.cancel"))
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step = LoginStep::Email {
+                                        waiting_github: false,
+                                    };
+                                    this.notice = None;
+                                    cx.notify();
+                                }))
+                                .render(palette, cx),
+                        )
+                        .when(!link_only, |row| {
+                            row.child(
+                                UiBtn::new("login-verify-otp", t.t("sync.login-verify"))
+                                    .primary()
+                                    .loading(self.busy)
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.verify_otp(w, cx);
+                                    }))
+                                    .render(palette, cx),
+                            )
+                        }),
+                )
+                .into_any_element(),
+            LoginStep::Email { waiting_github } => {
+                let github_url = self.core.github_oauth_url();
+                let github_opt = (!github_url.trim().is_empty()).then_some(github_url);
+                v_flex()
+                    .gap(px(10.))
+                    .child(field_box(
+                        t.t("sync.login-email"),
+                        div()
+                            .on_action(cx.listener(|this, _: &InputEnter, w, cx| {
+                                this.send_otp(w, cx);
+                            }))
+                            .child(control_input(&self.email_input)),
+                        palette,
+                    ))
+                    .child(
+                        UiBtn::new("login-send-otp", t.t("sync.login-send-code"))
+                            .primary()
+                            .loading(self.busy)
+                            .on_click(cx.listener(|this, _, w, cx| this.send_otp(w, cx)))
+                            .render(palette, cx),
+                    )
+                    .when_some(github_opt, |col, url| {
+                        col.child(
+                            UiBtn::new("login-github", t.t("sync.login-github"))
+                                .icon(IconName::ExternalLink)
+                                .loading(waiting_github)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if toast::open_url(&url, &this.core.i18n(), w, cx) {
+                                        this.step = LoginStep::Email {
+                                            waiting_github: true,
+                                        };
+                                        this.notice = None;
+                                        cx.notify();
+                                    }
+                                }))
+                                .render(palette, cx),
+                        )
+                    })
+                    .into_any_element()
+            }
+        }
     }
 }
 
@@ -142,308 +275,56 @@ impl Render for LoginDialogView {
         let t = self.core.i18n();
         let auth = self.core.auth_snapshot();
 
-        v_flex()
-            .w(px(400.))
-            .rounded(px(8.))
-            .bg(palette.bg)
-            .border_1()
-            .border_color(palette.border_strong)
-            .shadow_xl()
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .px(px(20.))
-                    .py(px(14.))
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(14.5))
-                            .font_semibold()
-                            .text_color(palette.text_1)
-                            .child(t.t("sync.login-title")),
-                    )
-                    .child(
-                        h_flex()
-                            .id("login-close")
-                            .w(px(26.))
-                            .h(px(26.))
-                            .rounded_full()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(palette.text_3)
-                            .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                (this.on_close)(window, cx);
-                            }))
-                            .child(Icon::new(IconName::X).size(px(14.))),
-                    ),
-            )
-            .child(
+        let body = if auth.is_logged_in {
+            let user_label = auth
+                .user
+                .as_ref()
+                .map(|u| {
+                    u.email
+                        .clone()
+                        .or_else(|| u.github_username.clone())
+                        .unwrap_or_else(|| u.id.clone())
+                })
+                .unwrap_or_default();
+            v_flex()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(palette.text_1)
+                        .child(user_label),
+                )
+                .child(
+                    UiBtn::new("login-logout", t.t("sync.logout"))
+                        .danger()
+                        .loading(self.busy)
+                        .on_click(cx.listener(|this, _, w, cx| this.logout(w, cx)))
+                        .render(palette, cx),
+                )
+                .into_any_element()
+        } else {
+            mo_enter(
                 v_flex()
-                    .p(px(20.))
-                    .gap(px(12.))
-                    .when(auth.is_logged_in, |col| {
-                        let label = auth
-                            .user
-                            .as_ref()
-                            .and_then(|u| u.email.clone().or(u.github_username.clone()))
-                            .unwrap_or_default();
-                        col.child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(palette.text_1)
-                                .child(t.t_args("sync.login-logged-in-as", &[("email", &label)])),
-                        )
-                        .child(
-                            h_flex()
-                                .id("login-logout")
-                                .h(px(32.))
-                                .rounded(px(6.))
-                                .bg(palette.danger)
-                                .items_center()
-                                .justify_center()
-                                .gap(px(6.))
-                                .when(self.busy, |el| el.opacity(0.65))
-                                .when(!self.busy, |el| el.cursor_pointer())
-                                .text_size(px(12.5))
-                                .font_medium()
-                                .text_color(gpui_kit::white())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.busy {
-                                        return;
-                                    }
-                                    this.busy = true;
-                                    cx.notify();
-                                    let rx = run_on_core(&this.core, |core| async move {
-                                        core.logout().await
-                                    });
-                                    cx.spawn_in(window, async move |this, cx| {
-                                        let _ = rx.await;
-                                        let _ = this.update_in(cx, |v, window, cx| {
-                                            v.busy = false;
-                                            (v.on_close)(window, cx);
-                                        });
-                                    })
-                                    .detach();
-                                }))
-                                .when(self.busy, |el| {
-                                    el.child(spinning_icon(
-                                        IconName::RefreshCw,
-                                        px(13.),
-                                        gpui_kit::white(),
-                                        "login-logout-spin",
-                                        cx,
-                                    ))
-                                })
-                                .child(t.t("sync.logout")),
-                        )
-                    })
-                    .when(!auth.is_logged_in, |col| {
-                        let step_body = if self.otp_sent {
-                            v_flex()
-                                .gap(px(10.))
-                                .when(!self.link_only, |col| {
-                                    col.child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(palette.text_2)
-                                            .child(t.t("sync.login-verify-code")),
-                                    )
-                                    .child(
-                                        div()
-                                            .capture_action(cx.listener(
-                                                |this, ev: &InputEnter, window, cx| {
-                                                    if !ev.secondary && !ev.shift {
-                                                        cx.stop_propagation();
-                                                        this.verify_otp(window, cx);
-                                                    }
-                                                },
-                                            ))
-                                            .child(control_input(&self.code_input)),
-                                    )
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            h_flex()
-                                                .id("login-back")
-                                                .h(px(32.))
-                                                .px(px(12.))
-                                                .rounded(px(6.))
-                                                .border_1()
-                                                .border_color(palette.border_strong)
-                                                .items_center()
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(palette.surface_2))
-                                                .text_size(px(12.5))
-                                                .text_color(palette.text_1)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.otp_sent = false;
-                                                    this.link_only = false;
-                                                    this.status_msg = None;
-                                                    cx.notify();
-                                                }))
-                                                .child(t.t("sync.login-back")),
-                                        )
-                                        .when(!self.link_only, |row| {
-                                            row.child(
-                                                h_flex()
-                                                    .id("login-send-otp")
-                                                    .flex_1()
-                                                    .h(px(32.))
-                                                    .rounded(px(6.))
-                                                    .bg(palette.primary)
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .gap(px(6.))
-                                                    .when(self.busy, |el| el.opacity(0.65))
-                                                    .when(!self.busy, |el| {
-                                                        el.cursor_pointer()
-                                                            .hover(|s| s.bg(palette.primary_hover))
-                                                    })
-                                                    .text_size(px(12.5))
-                                                    .font_medium()
-                                                    .text_color(gpui_kit::white())
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.verify_otp(window, cx);
-                                                    }))
-                                                    .when(self.busy, |el| {
-                                                        el.child(spinning_icon(
-                                                            IconName::RefreshCw,
-                                                            px(13.),
-                                                            gpui_kit::white(),
-                                                            "login-verify-spin",
-                                                            cx,
-                                                        ))
-                                                    })
-                                                    .child(t.t("sync.login-verify")),
-                                            )
-                                        }),
-                                )
-                        } else {
-                            v_flex()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(palette.text_2)
-                                        .child(t.t("sync.login-email")),
-                                )
-                                .child(
-                                    div()
-                                        .capture_action(cx.listener(
-                                            |this, ev: &InputEnter, window, cx| {
-                                                if !ev.secondary && !ev.shift {
-                                                    cx.stop_propagation();
-                                                    this.send_otp(window, cx);
-                                                }
-                                            },
-                                        ))
-                                        .child(control_input(&self.email_input)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .id("login-send-otp")
-                                        .h(px(32.))
-                                        .rounded(px(6.))
-                                        .bg(palette.primary)
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(6.))
-                                        .when(self.busy, |el| el.opacity(0.65))
-                                        .when(!self.busy, |el| {
-                                            el.cursor_pointer()
-                                                .hover(|s| s.bg(palette.primary_hover))
-                                        })
-                                        .text_size(px(12.5))
-                                        .font_medium()
-                                        .text_color(gpui_kit::white())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.send_otp(window, cx);
-                                        }))
-                                        .when(self.busy, |el| {
-                                            el.child(spinning_icon(
-                                                IconName::RefreshCw,
-                                                px(13.),
-                                                gpui_kit::white(),
-                                                "login-otp-spin",
-                                                cx,
-                                            ))
-                                        })
-                                        .child(t.t("sync.login-send-code")),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(div().flex_1().h(px(1.)).bg(palette.border))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(palette.text_3)
-                                                .child(t.t("sync.login-or")),
-                                        )
-                                        .child(div().flex_1().h(px(1.)).bg(palette.border)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .id("login-github")
-                                        .h(px(32.))
-                                        .rounded(px(6.))
-                                        .border_1()
-                                        .border_color(palette.border_strong)
-                                        .bg(palette.bg)
-                                        .hover(|s| s.bg(palette.surface_2))
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(6.))
-                                        .cursor_pointer()
-                                        .text_size(px(12.5))
-                                        .font_medium()
-                                        .text_color(palette.text_1)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.github_waiting = true;
-                                            this.status_msg = None;
-                                            let url = this.core.github_oauth_url();
-                                            let _ = os_services::open_url(&url);
-                                            cx.notify();
-                                        }))
-                                        .when(self.github_waiting, |el| {
-                                            el.child(spinning_icon(
-                                                IconName::RefreshCw,
-                                                px(13.),
-                                                palette.primary,
-                                                "login-github-spin",
-                                                cx,
-                                            ))
-                                        })
-                                        .child(t.t("sync.login-github")),
-                                )
-                        };
-                        col.child(mo_enter(
-                            step_body,
-                            SharedString::from(format!("login-step-{}", self.otp_sent)),
-                            EnterPreset::TabEnter,
-                            cx,
-                        ))
-                    })
-                    .when_some(self.status_msg.clone(), |col, msg| {
-                        col.child(mo_enter(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(palette.primary)
-                                .child(msg),
-                            "login-status-msg",
-                            EnterPreset::Fade,
-                            cx,
-                        ))
+                    .gap(px(10.))
+                    .child(self.render_step(&t, palette, cx))
+                    .when_some(self.notice.clone(), |col, (is_err, msg)| {
+                        col.child(status_banner(msg, is_err, palette))
                     }),
+                SharedString::from(format!("login-step-{:?}", self.step)),
+                EnterPreset::TabEnter,
+                cx,
             )
+        };
+
+        ModalFrame::new("login-dialog", px(400.), t.t("sync.login-title"), body)
+            .closable(
+                "login-close",
+                cx.listener(|this, _, w, cx| {
+                    if !this.busy {
+                        (this.on_close)(w, cx);
+                    }
+                }),
+            )
+            .render(palette)
     }
 }
