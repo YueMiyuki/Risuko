@@ -1,54 +1,156 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{InputState, Textarea, TextareaState};
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{
+    h_flex, v_flex, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    div, px, AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window,
 };
 use risuko_bt::core::MetaVersion;
-use risuko_core::torrent_ops::{CreateTorrentRequest, CreateTorrentResult};
+use risuko_core::torrent_ops::{
+    CreateTorrentProgress, CreateTorrentRequest, CreateTorrentResult, TorrentSourceInfo,
+};
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
-use crate::ui::motion::segmented_pill_overlay;
-use crate::ui::theme::RisukoPalette;
+use crate::shell::os_services;
+use crate::ui::theme::{font_family_for_pref, RisukoPalette};
+use crate::ui::toast::Tone;
 use crate::ui::{
-    control_input, copy_to_clipboard, prompt_directory, prompt_files, run_on_core, BoxUiAction,
+    control_input, control_textarea, copy_to_clipboard, icon_button, prompt_directory,
+    prompt_files, run_on_core, BoxUiAction,
 };
 
-static NEXT_TORRENT_JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 
-fn next_job_id() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let seq = NEXT_TORRENT_JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("tor-{now}-{seq}")
+use crate::ui::Choice;
+
+struct Form {
+    path: Entity<InputState>,
+    output: Entity<InputState>,
+    trackers: Entity<TextareaState>,
+    web_seeds: Entity<TextareaState>,
+    comment: Entity<InputState>,
+    source_tag: Entity<InputState>,
+    format: Entity<SelectState<Vec<Choice<MetaVersion>>>>,
+    piece: Entity<SelectState<Vec<Choice<Option<u32>>>>>,
+    more: bool,
+    private: bool,
+    seed: bool,
+}
+
+impl Form {
+    fn new(core: &RisukoCore, window: &mut Window, cx: &mut Context<CreateTorrentView>) -> Self {
+        let t = core.i18n();
+        let mut sizes = vec![Choice(t.t("task.create-torrent-piece-auto"), None)];
+        sizes.extend((14..=25).map(|n| Choice(bytes_to_size(1 << n), Some(1 << n))));
+        let piece = cx.new(|cx| SelectState::new(sizes, Some(IndexPath::default()), window, cx));
+        let format = cx.new(|cx| {
+            SelectState::new(
+                vec![
+                    Choice(
+                        t.t("task.create-torrent-format-hybrid"),
+                        MetaVersion::Hybrid,
+                    ),
+                    Choice(t.t("task.create-torrent-format-v2"), MetaVersion::V2),
+                    Choice(t.t("task.create-torrent-format-v1"), MetaVersion::V1),
+                ],
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+        });
+        cx.observe(&piece, |_, _, cx| cx.notify()).detach();
+        cx.observe(&format, |_, _, cx| cx.notify()).detach();
+        Self {
+            path: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(t.t("task.create-torrent-no-source"))
+            }),
+            output: cx.new(|cx| InputState::new(window, cx)),
+            trackers: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(3)
+                    .placeholder(t.t("task.create-torrent-trackers-hint"))
+            }),
+            web_seeds: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(2)
+                    .placeholder(t.t("task.create-torrent-web-seeds-hint"))
+            }),
+            comment: cx.new(|cx| InputState::new(window, cx)),
+            source_tag: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(t.t("task.create-torrent-source-tag-hint"))
+            }),
+            format,
+            piece,
+            more: false,
+            private: false,
+            seed: true,
+        }
+    }
+
+    fn version(&self, cx: &App) -> MetaVersion {
+        self.format
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or(MetaVersion::Hybrid)
+    }
+    fn piece_length(&self, cx: &App) -> Option<u32> {
+        self.piece.read(cx).selected_value().copied().flatten()
+    }
+    fn request(&self, cx: &App) -> CreateTorrentRequest {
+        let text = self.trackers.read(cx).value();
+        let lines: Vec<_> = text.lines().map(str::trim).collect();
+        let trackers = lines
+            .split(|s| s.is_empty())
+            .filter(|tier| !tier.is_empty())
+            .map(|tier| tier.iter().map(|s| (*s).to_owned()).collect())
+            .collect();
+        let optional = |input: &Entity<InputState>| {
+            let value = input.read(cx).value().trim().to_owned();
+            (!value.is_empty()).then_some(value)
+        };
+        CreateTorrentRequest {
+            path: self.path.read(cx).value().to_string(),
+            output_dir: self.output.read(cx).value().to_string(),
+            version: self.version(cx),
+            piece_length: self.piece_length(cx),
+            trackers,
+            web_seeds: self
+                .web_seeds
+                .read(cx)
+                .value()
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            comment: optional(&self.comment),
+            source: optional(&self.source_tag),
+            private: self.private,
+            seed: self.seed,
+        }
+    }
 }
 
 pub struct CreateTorrentView {
     core: Arc<RisukoCore>,
-    job_id: String,
-    source_input: Entity<InputState>,
-    output_dir_input: Entity<InputState>,
-    trackers_input: Entity<TextareaState>,
-    comment_input: Entity<InputState>,
-    version: MetaVersion,
-    private: bool,
-    seed: bool,
-    source_size: Option<u64>,
-    progress: Arc<Mutex<(u64, u64)>>,
+    form: Form,
+    source_info: Option<TorrentSourceInfo>,
+    job: Option<String>,
+    progress: CreateTorrentProgress,
     result: Option<CreateTorrentResult>,
-    busy: bool,
-    error: Option<String>,
     on_close: BoxUiAction,
 }
 
@@ -59,533 +161,625 @@ impl CreateTorrentView {
         cx: &mut Context<Self>,
         on_close: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
-        let t = core.i18n();
-        let default_dir = core
-            .get_config()
-            .ok()
-            .and_then(|c| c.get("dir").and_then(|v| v.as_str()).map(str::to_string))
-            .unwrap_or_default();
-        let source_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t.t("task.create-torrent-no-source"))
-        });
-        let output_dir_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(t.t("task.create-torrent-save-to"));
-            if !default_dir.is_empty() {
-                s.set_value(default_dir, window, cx);
-            }
-            s
-        });
-        let trackers_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(3)
-                .placeholder(t.t("task.create-torrent-trackers-hint"))
-        });
-        let comment_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder(t.t("task.task-bittorrent-comment")));
-
         Self {
+            form: Form::new(&core, window, cx),
             core,
-            job_id: next_job_id(),
-            source_input,
-            output_dir_input,
-            trackers_input,
-            comment_input,
-            version: MetaVersion::Hybrid,
-            private: false,
-            seed: true,
-            source_size: None,
-            progress: Arc::new(Mutex::new((0, 0))),
+            source_info: None,
+            job: None,
+            progress: CreateTorrentProgress {
+                hashed: 0,
+                total: 0,
+            },
             result: None,
-            busy: false,
-            error: None,
             on_close: Box::new(on_close),
         }
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy
+        self.job.is_some()
     }
 
-    fn inspect_source(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = run_on_core(&self.core, |core| async move {
-            core.inspect_torrent_source(path).await
-        });
+    fn pick(&mut self, directory: bool, output: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = if directory {
+            prompt_directory(cx)
+        } else {
+            prompt_files(false, cx)
+        };
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(info)) = rx.await {
-                let _ = this.update(cx, |v, cx| {
-                    v.source_size = Some(info.total_length);
+            let paths = match rx.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |_, cx| Tone::Error.msg(e.to_string(), cx));
+                    return;
+                }
+                _ => return,
+            };
+            let Some(path) = paths.first() else {
+                return;
+            };
+            let value = path.to_string_lossy().into_owned();
+            let inspect = this.update_in(cx, |this, window, cx| {
+                if this.is_busy() || this.result.is_some() {
+                    return None;
+                }
+                if output {
+                    this.form
+                        .output
+                        .update(cx, |s, cx| s.set_value(value.clone(), window, cx));
                     cx.notify();
-                });
+                    return None;
+                }
+                this.form
+                    .path
+                    .update(cx, |s, cx| s.set_value(value.clone(), window, cx));
+                if this.form.output.read(cx).value().is_empty() {
+                    if let Some(parent) = path.parent() {
+                        this.form.output.update(cx, |s, cx| {
+                            s.set_value(parent.to_string_lossy().into_owned(), window, cx)
+                        });
+                    }
+                }
+                this.source_info = None;
+                cx.notify();
+                let path = value.clone();
+                Some(run_on_core(&this.core, |core| async move {
+                    core.inspect_torrent_source(path).await
+                }))
+            });
+            if let Ok(Some(inspect)) = inspect {
+                if let Ok(Ok(info)) = inspect.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.form.path.read(cx).value().as_str() == value {
+                            this.source_info = Some(info);
+                            cx.notify();
+                        }
+                    });
+                }
             }
         })
         .detach();
+    }
+
+    fn can_create(&self, cx: &App) -> bool {
+        !self.is_busy()
+            && self.result.is_none()
+            && !self.form.path.read(cx).value().is_empty()
+            && !self.form.output.read(cx).value().is_empty()
     }
 
     fn start_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if !self.can_create(cx) {
             return;
         }
-        let path = self.source_input.read(cx).value().trim().to_string();
-        let output_dir = self.output_dir_input.read(cx).value().trim().to_string();
-        if path.is_empty() || output_dir.is_empty() {
-            self.error = Some(self.core.i18n().t("task.create-torrent-no-source"));
-            cx.notify();
-            return;
-        }
-        let trackers: Vec<Vec<String>> = self
-            .trackers_input
-            .read(cx)
-            .value()
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(|l| vec![l.to_string()])
-            .collect();
-        let comment = self.comment_input.read(cx).value().trim().to_string();
-        let req = CreateTorrentRequest {
-            path,
-            output_dir,
-            version: self.version,
-            piece_length: None,
-            trackers,
-            web_seeds: Vec::new(),
-            comment: (!comment.is_empty()).then_some(comment),
-            source: None,
-            private: self.private,
-            seed: self.seed,
+        let req = self.form.request(cx);
+        let id = format!("desktop-tor-{}", NEXT_JOB.fetch_add(1, Ordering::Relaxed));
+        self.job = Some(id.clone());
+        self.progress = CreateTorrentProgress {
+            hashed: 0,
+            total: 0,
         };
-        self.job_id = next_job_id();
-        if let Ok(mut slot) = self.progress.lock() {
-            *slot = (0, 0);
-        }
-        self.busy = true;
-        self.error = None;
-        self.result = None;
         cx.notify();
-
-        let job_id = self.job_id.clone();
-        let prog = self.progress.clone();
+        let (progress_tx, progress_rx) = async_channel::unbounded();
         let rx = run_on_core(&self.core, |core| async move {
-            core.create_torrent(job_id, req, move |p| {
-                if let Ok(mut slot) = prog.lock() {
-                    *slot = (p.hashed, p.total);
-                }
-            })
-            .await
-        });
-        cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-            let keep_going = this
-                .update(cx, |v, cx| {
-                    cx.notify();
-                    v.busy
+            let dir = req.output_dir.clone();
+            let result = core
+                .create_torrent(id, req, move |p| {
+                    let _ = progress_tx.try_send(p);
                 })
-                .unwrap_or(false);
-            if !keep_going {
-                break;
+                .await;
+            if result.is_ok() {
+                let _ = core.record_history_directory(&dir).await;
             }
-        })
-        .detach();
+            result
+        });
         cx.spawn_in(window, async move |this, cx| {
+            while let Ok(progress) = progress_rx.recv().await {
+                if this
+                    .update(cx, |v, cx| {
+                        v.progress = progress;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
             let res = rx.await;
             let _ = this.update(cx, |v, cx| {
-                v.busy = false;
+                v.job = None;
                 match res {
-                    Ok(Ok(r)) => v.result = Some(r),
-                    Ok(Err(e)) => v.error = Some(e),
-                    Err(_) => {}
+                    Ok(Ok(result)) => v.result = Some(result),
+                    Ok(Err(e)) if e == "task.create-torrent-cancelled" => {
+                        Tone::Info.msg(v.core.i18n().t(&e), cx)
+                    }
+                    Ok(Err(e)) => Tone::Error.msg(e, cx),
+                    Err(e) => Tone::Error.msg(e.to_string(), cx),
                 }
                 cx.notify();
             });
         })
         .detach();
     }
+
+    fn render_form(&self, p: RisukoPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.core.i18n();
+        let form = &self.form;
+        let busy = self.is_busy();
+        let field = |key: &str, element: AnyElement| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.text_2)
+                        .child(t.t(key)),
+                )
+                .child(element)
+        };
+        let path = |state, key| control_input(state, p).readonly(true).aria_label(t.t(key));
+        let text = |state, key| control_input(state, p).disabled(busy).aria_label(t.t(key));
+        let textarea = |state, key| {
+            control_textarea(state, p)
+                .disabled(busy)
+                .aria_label(t.t(key))
+                .font_family(font_family_for_pref("mono"))
+        };
+        let padding = self.source_info.as_ref().and_then(|info| {
+            let size = form.piece_length(cx).unwrap_or(info.auto_piece_length);
+            let pad = *info.hybrid_padding.get(&size)?;
+            (form.version(cx) == MetaVersion::Hybrid && pad > info.total_length).then(|| {
+                t.t_args(
+                    "task.create-torrent-padding-warning",
+                    &[
+                        ("padding", &bytes_to_size(pad)),
+                        ("size", &bytes_to_size(info.total_length)),
+                    ],
+                )
+            })
+        });
+        let mut body = v_flex()
+            .gap(px(12.))
+            .child(field(
+                "task.create-torrent-source",
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(path(&form.path, "task.create-torrent-source")),
+                    )
+                    .child(
+                        Button::new("ctor-pick-file")
+                            .small()
+                            .label(t.t("task.create-torrent-pick-file"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, w, cx| v.pick(false, false, w, cx))),
+                    )
+                    .child(
+                        Button::new("ctor-pick-dir")
+                            .small()
+                            .label(t.t("task.create-torrent-pick-folder"))
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, w, cx| v.pick(true, false, w, cx))),
+                    )
+                    .into_any_element(),
+            ))
+            .child(field(
+                "task.create-torrent-save-to",
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(path(&form.output, "task.create-torrent-save-to")),
+                    )
+                    .child(
+                        icon_button("ctor-output", t.t("task.create-torrent-save-to"), 28.)
+                            .child(Icon::new(IconName::FolderOpen).size(px(14.)))
+                            .disabled(busy)
+                            .on_click(cx.listener(|v, _, w, cx| v.pick(true, true, w, cx))),
+                    )
+                    .into_any_element(),
+            ))
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .child(field(
+                        "task.create-torrent-format",
+                        Select::new(&form.format)
+                            .accessibility_label(t.t("task.create-torrent-format"))
+                            .disabled(busy)
+                            .into_any_element(),
+                    ))
+                    .child(field(
+                        "task.task-piece-length",
+                        Select::new(&form.piece)
+                            .accessibility_label(t.t("task.task-piece-length"))
+                            .disabled(busy)
+                            .into_any_element(),
+                    )),
+            )
+            .when_some(padding, |col, warning| {
+                col.child(
+                    h_flex()
+                        .gap(px(8.))
+                        .p(px(8.))
+                        .rounded(px(6.))
+                        .bg(p.warning.opacity(0.1))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.))
+                                .text_color(p.warning)
+                                .child(warning),
+                        )
+                        .child(
+                            Button::new("ctor-use-v2")
+                                .small()
+                                .label(t.t("task.create-torrent-use-v2"))
+                                .disabled(busy)
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.form.format.update(cx, |s, cx| {
+                                        s.set_selected_value(&MetaVersion::V2, w, cx)
+                                    })
+                                })),
+                        ),
+                )
+            })
+            .child(field(
+                "task.create-torrent-trackers",
+                textarea(&form.trackers, "task.create-torrent-trackers").into_any_element(),
+            ));
+        for (id, key, hint, value) in [
+            (
+                "ctor-seed",
+                "task.create-torrent-seed",
+                "task.create-torrent-seed-hint",
+                form.seed,
+            ),
+            (
+                "ctor-private",
+                "task.create-torrent-private",
+                "task.create-torrent-private-hint",
+                form.private,
+            ),
+        ] {
+            body = body.child(
+                h_flex()
+                    .gap(px(12.))
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .child(div().text_size(px(12.)).child(t.t(key)))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.text_2)
+                                    .child(t.t(hint)),
+                            ),
+                    )
+                    .child(
+                        Switch::new(id)
+                            .accessibility_label(t.t(key))
+                            .checked(value)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |v, value: &bool, _, cx| {
+                                if id == "ctor-seed" {
+                                    v.form.seed = *value
+                                } else {
+                                    v.form.private = *value
+                                };
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        body.child(
+            h_flex().child(
+                Button::new("ctor-more")
+                    .small()
+                    .ghost()
+                    .aria_expanded(form.more)
+                    .label(t.t("task.create-torrent-more-options"))
+                    .icon(if form.more {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.form.more = !v.form.more;
+                        cx.notify();
+                    })),
+            ),
+        )
+        .when(form.more, |col| {
+            col.child(field(
+                "task.create-torrent-web-seeds",
+                textarea(&form.web_seeds, "task.create-torrent-web-seeds").into_any_element(),
+            ))
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .child(field(
+                        "task.task-bittorrent-comment",
+                        text(&form.comment, "task.task-bittorrent-comment").into_any_element(),
+                    ))
+                    .child(field(
+                        "task.create-torrent-source-tag",
+                        text(&form.source_tag, "task.create-torrent-source-tag").into_any_element(),
+                    )),
+            )
+        })
+    }
+
+    fn render_result(
+        &self,
+        result: &CreateTorrentResult,
+        p: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.core.i18n();
+        let output = result.output.clone();
+        let magnet = result.magnet.clone();
+        let mut body = v_flex()
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        Icon::new(IconName::CircleCheck)
+                            .size(px(18.))
+                            .text_color(p.success),
+                    )
+                    .child(result.name.clone()),
+            )
+            .child(t.t_args(
+                "task.create-torrent-summary",
+                &[
+                    ("count", &result.file_count.to_string()),
+                    ("size", &bytes_to_size(result.total_length)),
+                ],
+            ))
+            .when(result.gid.is_some(), |col| {
+                col.child(t.t("task.create-torrent-seeding"))
+            })
+            .when_some(result.seed_error.as_ref(), |col, error| {
+                col.child(
+                    div()
+                        .text_color(p.danger)
+                        .child(t.t_args("task.create-torrent-seed-failed", &[("error", error)])),
+                )
+            });
+        for (key, value) in [
+            ("task.create-torrent-saved-to", Some(&output)),
+            (
+                "task.create-torrent-info-hash-v1",
+                result.info_hash.as_ref(),
+            ),
+            (
+                "task.create-torrent-info-hash-v2",
+                result.info_hash_v2.as_ref(),
+            ),
+            ("task.create-torrent-magnet", Some(&magnet)),
+        ] {
+            if let Some(value) = value {
+                let mut row = h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .p(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(font_family_for_pref("mono"))
+                            .child(value.clone()),
+                    );
+                if key == "task.create-torrent-saved-to" {
+                    let path = output.clone();
+                    row = row.child(
+                        icon_button("ctor-reveal", t.t("task.show-in-folder"), 24.)
+                            .child(Icon::new(IconName::FolderOpen).size(px(14.)))
+                            .on_click(move |_, _, cx| {
+                                if let Err(e) = os_services::reveal_in_folder(Path::new(&path)) {
+                                    Tone::Error.msg(e, cx);
+                                }
+                            }),
+                    );
+                } else if key == "task.create-torrent-magnet" {
+                    let magnet = magnet.clone();
+                    row = row.child(
+                        Button::new("ctor-copy-magnet")
+                            .small()
+                            .label(t.t("edit.copy"))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                copy_to_clipboard(&v.core, magnet.clone(), cx);
+                                Tone::Success
+                                    .msg(v.core.i18n().t("task.create-torrent-copied"), cx);
+                            })),
+                    );
+                }
+                body = body.child(
+                    v_flex()
+                        .gap(px(4.))
+                        .child(div().text_color(p.text_2).child(t.t(key)))
+                        .child(row),
+                );
+            }
+        }
+        body.text_size(px(12.))
+    }
 }
 
 impl Render for CreateTorrentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = RisukoPalette::current(cx);
+        let p = RisukoPalette::current(cx);
         let t = self.core.i18n();
-        let rtl = t.is_rtl();
-        let versions = [
-            (
-                MetaVersion::Hybrid,
-                t.t("task.create-torrent-format-hybrid"),
-            ),
-            (MetaVersion::V2, t.t("task.create-torrent-format-v2")),
-            (MetaVersion::V1, t.t("task.create-torrent-format-v1")),
-        ];
-        let active_idx = versions
-            .iter()
-            .position(|(v, _)| *v == self.version)
-            .unwrap_or(0);
-        let mut ver_inner = h_flex().relative().w_full().h(px(28.)).child(
-            segmented_pill_overlay(
-                "ctor-ver-pill",
-                active_idx,
-                versions.len(),
-                rtl,
-                palette.bg,
-                px(6.),
-                window,
-                cx,
-            )
-            .shadow_xs(),
-        );
-        for (v, lbl) in versions {
-            let active = self.version == v;
-            ver_inner = ver_inner.child(
-                h_flex()
-                    .id(SharedString::from(format!("tor-ver-{v:?}")))
-                    .relative()
-                    .flex_1()
-                    .h_full()
-                    .rounded(px(6.))
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .font_medium()
-                    .when(active, |el| el.text_color(palette.text_1))
-                    .when(!active, |el| {
-                        el.text_color(palette.text_2)
-                            .hover(|s| s.text_color(palette.text_1))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.version = v;
-                        cx.notify();
-                    }))
-                    .child(lbl),
-            );
-        }
-        let ver_row = h_flex()
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(palette.surface_2)
-            .child(ver_inner);
-
-        let (hashed, total) = self.progress.lock().map(|g| *g).unwrap_or((0, 0));
-        let pct = if total > 0 {
-            (hashed as f32 / total as f32).clamp(0.0, 1.0)
+        let busy = self.is_busy();
+        let result = self.result.is_some();
+        let size = window.viewport_size();
+        let body = if let Some(result) = &self.result {
+            self.render_result(result, p, cx).into_any_element()
         } else {
-            0.0
+            self.render_form(p, cx).into_any_element()
         };
-
         v_flex()
             .id("create-torrent-dialog")
-            .w(px(560.))
+            .w((size.width * 0.92).min(px(576.)))
+            .max_h(size.height * 0.85)
             .rounded(px(8.))
-            .bg(palette.bg)
+            .bg(p.bg)
             .border_1()
-            .border_color(palette.border_strong)
+            .border_color(p.border_strong)
             .shadow_xl()
             .overflow_hidden()
             .child(
                 h_flex()
-                    .px(px(20.))
-                    .py(px(14.))
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .justify_between()
+                    .flex_shrink_0()
                     .items_center()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        Icon::new(IconName::FilePlus)
+                            .size(px(16.))
+                            .text_color(p.success),
+                    )
                     .child(
                         div()
-                            .text_size(px(14.5))
-                            .font_semibold()
-                            .text_color(palette.text_1)
+                            .flex_1()
+                            .text_size(px(14.))
+                            .font_medium()
                             .child(t.t("task.create-torrent")),
                     )
                     .child(
-                        h_flex()
-                            .id("ctor-close")
-                            .w(px(26.))
-                            .h(px(26.))
-                            .rounded_full()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(palette.text_3)
-                            .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.core.cancel_create_torrent(&this.job_id);
-                                (this.on_close)(window, cx);
-                            }))
-                            .child(Icon::new(IconName::X).size(px(14.))),
+                        icon_button("ctor-close", t.t("window.close"), 26.)
+                            .child(Icon::new(IconName::X).size(px(14.)))
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                if let Some(id) = &v.job {
+                                    v.core.cancel_create_torrent(id);
+                                }
+                                (v.on_close)(w, cx);
+                            })),
                     ),
             )
             .child(
-                v_flex()
-                    .px(px(20.))
-                    .py(px(16.))
-                    .gap(px(12.))
-                    .child(
-                        v_flex()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(palette.text_2)
-                                    .child(t.t("task.create-torrent-source")),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(control_input(&self.source_input, palette)),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .id("ctor-pick-file")
-                                            .h(px(32.))
-                                            .px(px(10.))
-                                            .rounded(px(6.))
-                                            .border_1()
-                                            .border_color(palette.border_strong)
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .text_size(px(12.))
-                                            .text_color(palette.text_1)
-                                            .hover(|s| s.bg(palette.surface_2))
-                                            .on_click(cx.listener(|_this, _, window, cx| {
-                                                let rx = prompt_files(false, cx);
-                                                cx.spawn_in(window, async move |this, cx| {
-                                                    if let Ok(Ok(Some(list))) = rx.await {
-                                                        if let Some(first) = list.first() {
-                                                            let p = first
-                                                                .to_string_lossy()
-                                                                .into_owned();
-                                                            let _ = this.update_in(
-                                                                cx,
-                                                                |v, window, cx| {
-                                                                    v.source_input.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.set_value(
-                                                                                p.clone(),
-                                                                                window,
-                                                                                cx,
-                                                                            )
-                                                                        },
-                                                                    );
-                                                                    v.inspect_source(p, window, cx);
-                                                                },
-                                                            );
-                                                        }
-                                                    }
-                                                })
-                                                .detach();
-                                            }))
-                                            .child(t.t("task.create-torrent-pick-file")),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .id("ctor-pick-dir")
-                                            .h(px(32.))
-                                            .px(px(10.))
-                                            .rounded(px(6.))
-                                            .border_1()
-                                            .border_color(palette.border_strong)
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .text_size(px(12.))
-                                            .text_color(palette.text_1)
-                                            .hover(|s| s.bg(palette.surface_2))
-                                            .on_click(cx.listener(|_this, _, window, cx| {
-                                                let rx = prompt_directory(cx);
-                                                cx.spawn_in(window, async move |this, cx| {
-                                                    if let Ok(Ok(Some(mut list))) = rx.await {
-                                                        if let Some(dir) = list.pop() {
-                                                            let p =
-                                                                dir.to_string_lossy().into_owned();
-                                                            let _ = this.update_in(
-                                                                cx,
-                                                                |v, window, cx| {
-                                                                    v.source_input.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.set_value(
-                                                                                p.clone(),
-                                                                                window,
-                                                                                cx,
-                                                                            )
-                                                                        },
-                                                                    );
-                                                                    v.inspect_source(p, window, cx);
-                                                                },
-                                                            );
-                                                        }
-                                                    }
-                                                })
-                                                .detach();
-                                            }))
-                                            .child(t.t("task.create-torrent-pick-folder")),
-                                    ),
-                            ),
-                    )
-                    .when_some(self.source_size, |col, sz| {
-                        col.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(palette.text_3)
-                                .child(bytes_to_size(sz)),
-                        )
-                    })
-                    .child(control_input(&self.output_dir_input, palette))
-                    .child(ver_row)
-                    .child(Textarea::new(&self.trackers_input))
-                    .child(control_input(&self.comment_input, palette))
-                    .child(
-                        h_flex()
-                            .gap(px(16.))
-                            .child(
-                                Checkbox::new("ctor-private")
-                                    .checked(self.private)
-                                    .label(t.t("task.create-torrent-private"))
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.private = *v;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Checkbox::new("ctor-seed")
-                                    .checked(self.seed)
-                                    .label(t.t("task.create-torrent-seed"))
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        this.seed = *v;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when(self.busy, |col| {
-                        col.child(
-                            div()
-                                .w_full()
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(palette.surface_2)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(gpui_kit::relative(pct))
-                                        .bg(palette.primary),
-                                ),
-                        )
-                    })
-                    .when_some(self.result.clone(), |col, res| {
-                        let mag = res.magnet.clone();
-                        let seed_err = res.seed_error.clone().filter(|s| !s.trim().is_empty());
-                        col.child(
-                            v_flex()
-                                .p(px(10.))
-                                .rounded(px(8.))
-                                .bg(palette.surface_1)
-                                .border_1()
-                                .border_color(palette.border)
-                                .gap(px(6.))
-                                .child(div().text_size(px(12.)).text_color(palette.success).child(
-                                    format!(
-                                        "{}: {}",
-                                        t.t("task.create-torrent-saved-to"),
-                                        res.output
-                                    ),
-                                ))
-                                .when_some(seed_err, |card, warn_msg| {
-                                    card.child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(palette.warning)
-                                            .child(warn_msg),
-                                    )
-                                })
-                                .child(
-                                    h_flex()
-                                        .id("ctor-copy-magnet")
-                                        .h(px(28.))
-                                        .px(px(10.))
-                                        .w(px(150.))
-                                        .rounded(px(6.))
-                                        .border_1()
-                                        .border_color(palette.border_strong)
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(5.))
-                                        .cursor_pointer()
-                                        .text_size(px(11.5))
-                                        .text_color(palette.text_1)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            copy_to_clipboard(&this.core, mag.clone(), cx);
-                                        }))
-                                        .child(Icon::new(IconName::Copy).size(px(12.)))
-                                        .child(t.t("task.create-torrent-magnet")),
-                                ),
-                        )
-                    })
-                    .when_some(self.error.clone(), |col, err| {
-                        col.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(palette.danger)
-                                .child(err),
-                        )
-                    }),
+                div()
+                    .id("ctor-body")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .child(body),
             )
             .child(
                 h_flex()
-                    .px(px(20.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface_1)
+                    .flex_shrink_0()
+                    .items_center()
                     .justify_end()
                     .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .id("ctor-cancel")
-                            .h(px(30.))
-                            .px(px(12.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(palette.border_strong)
-                            .bg(palette.bg)
-                            .hover(|s| s.bg(palette.surface_2))
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.5))
-                            .text_color(palette.text_1)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.core.cancel_create_torrent(&this.job_id);
-                                (this.on_close)(window, cx);
-                            }))
-                            .child(if self.result.is_some() {
-                                t.t("task.create-torrent-done")
-                            } else {
-                                t.t("app.cancel")
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .id("ctor-submit")
-                            .h(px(30.))
-                            .px(px(16.))
-                            .rounded(px(6.))
-                            .bg(palette.primary)
-                            .hover(|s| s.bg(palette.primary_hover))
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.5))
-                            .font_medium()
-                            .text_color(gpui_kit::white())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_create(window, cx);
-                            }))
-                            .child(t.t("task.create-torrent-create")),
-                    ),
+                    .border_t_1()
+                    .border_color(p.border)
+                    .px(px(16.))
+                    .py(px(12.))
+                    .when(busy, |row| {
+                        let pc = if self.progress.total == 0 {
+                            0.
+                        } else {
+                            (self.progress.hashed as f64 / self.progress.total as f64).clamp(0., 1.)
+                        };
+                        row.child(
+                            v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(5.))
+                                        .rounded_full()
+                                        .bg(p.surface_2)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui_kit::relative(pc as f32))
+                                                .bg(p.primary),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(p.text_2)
+                                        .child(t.t_args(
+                                            "task.create-torrent-hashing",
+                                            &[
+                                                ("percent", &((pc * 100.) as u32).to_string()),
+                                                ("done", &bytes_to_size(self.progress.hashed)),
+                                                ("total", &bytes_to_size(self.progress.total)),
+                                            ],
+                                        )),
+                                ),
+                        )
+                    })
+                    .when(result, |row| {
+                        row.child(
+                            Button::new("ctor-another")
+                                .small()
+                                .ghost()
+                                .label(t.t("task.create-torrent-another"))
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.form = Form::new(&v.core, w, cx);
+                                    v.source_info = None;
+                                    v.result = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("ctor-done")
+                                .small()
+                                .primary()
+                                .label(t.t("task.create-torrent-done"))
+                                .on_click(cx.listener(|v, _, w, cx| (v.on_close)(w, cx))),
+                        )
+                    })
+                    .when(!result, |row| {
+                        row.child(
+                            Button::new("ctor-cancel")
+                                .small()
+                                .ghost()
+                                .label(t.t("app.cancel"))
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    if let Some(id) = &v.job {
+                                        v.core.cancel_create_torrent(id);
+                                    } else {
+                                        (v.on_close)(w, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("ctor-submit")
+                                .small()
+                                .primary()
+                                .loading(busy)
+                                .disabled(!self.can_create(cx))
+                                .label(t.t("task.create-torrent-create"))
+                                .on_click(cx.listener(|v, _, w, cx| v.start_create(w, cx))),
+                        )
+                    }),
             )
             .test_support()
     }
