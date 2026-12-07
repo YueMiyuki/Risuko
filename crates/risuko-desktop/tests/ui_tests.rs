@@ -192,6 +192,7 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
     let (_tmp, core) = temp_core(true);
     let (handle, _) = cx.update(|cx| {
         gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
         cx.set_global(ShellBus::new());
         risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
@@ -336,6 +337,7 @@ fn preferences_rtl_language_switches_layout_direction(cx: &mut TestAppContext) {
     let (_tmp, core) = temp_core(true);
     let (handle, _) = cx.update(|cx| {
         gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
         cx.set_global(ShellBus::new());
         risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
@@ -416,6 +418,7 @@ fn create_torrent_health_bounds_and_preferences_layout(cx: &mut TestAppContext) 
     };
     let (handle, _) = cx.update(|cx| {
         gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
         cx.set_global(ShellBus::new());
         risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
         risuko_desktop::ui::theme::apply_risuko_theme(
@@ -575,7 +578,10 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         window.press("cmd-v", cx);
         #[cfg(not(target_os = "macos"))]
         window.press("ctrl-v", cx);
-        window.render_frame(cx);
+    })
+    .expect("paste draft");
+    cx.executor().run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
             window.try_find("add-queued-item-0").is_some(),
