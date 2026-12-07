@@ -381,6 +381,91 @@ fn render_row_header(
     header
 }
 
+fn render_selected_mirrors(task: &TaskItem, t: &I18n, palette: RisukoPalette) -> Option<Div> {
+    if task.mirrors.len() <= 1 {
+        return None;
+    }
+    let mut sub = v_flex()
+        .mt(px(4.))
+        .pt(px(6.))
+        .border_t_1()
+        .border_color(palette.border)
+        .gap(px(3.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(palette.text_3)
+                .child(t.t_args(
+                    "task.mirror-sources",
+                    &[("count", &task.mirrors.len().to_string())],
+                )),
+        );
+    for m in task.mirrors.iter().take(6) {
+        let status = if m.status.is_empty() {
+            "waiting"
+        } else {
+            m.status.as_str()
+        };
+        let active = status.eq_ignore_ascii_case("used");
+        sub = sub.child(
+            h_flex()
+                .justify_between()
+                .gap(px(8.))
+                .text_size(px(11.))
+                .text_color(if active {
+                    palette.text_1
+                } else {
+                    palette.text_2
+                })
+                .child(div().flex_1().min_w_0().truncate().child(m.uri.clone()))
+                .child(
+                    div()
+                        .text_color(if active {
+                            palette.primary
+                        } else {
+                            palette.text_3
+                        })
+                        .child(status.to_string()),
+                ),
+        );
+    }
+    Some(sub)
+}
+
+fn dispatch_row_double_click(
+    dbl_action: RowDoubleClick,
+    gid: &str,
+    name: &str,
+    path: Option<&str>,
+    dispatch: &Dispatch,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    match dbl_action {
+        RowDoubleClick::OpenFile => {
+            if let Some(path) = path {
+                dispatch(
+                    WorkspaceAction::OpenFile {
+                        path: path.to_string(),
+                        name: name.to_string(),
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
+        RowDoubleClick::Toggle(op) => dispatch(
+            WorkspaceAction::ToggleTask {
+                gid: gid.to_string(),
+                name: name.to_string(),
+                op,
+            },
+            window,
+            cx,
+        ),
+    }
+}
+
 pub fn render_task_row(
     props: TaskRowProps<'_>,
     t: &I18n,
@@ -396,6 +481,21 @@ pub fn render_task_row(
     let path_click = task.primary_path.clone();
     let dbl_action = task.status.double_click_action();
     let d_click = dispatch.clone();
+
+    let bt_files = render_bt_files(
+        task,
+        props.files_collapsed,
+        t,
+        palette,
+        dispatch,
+        window,
+        cx,
+    );
+    let mirror_list = if bt_files.is_none() && props.selected {
+        render_selected_mirrors(task, t, palette)
+    } else {
+        None
+    };
 
     let body = v_flex()
         .gap(px(6.))
@@ -416,18 +516,8 @@ pub fn render_task_row(
             palette,
         ))
         .child(render_meta_line(task, t, palette))
-        .when_some(
-            render_bt_files(
-                task,
-                props.files_collapsed,
-                t,
-                palette,
-                dispatch,
-                window,
-                cx,
-            ),
-            |el, files| el.child(files),
-        );
+        .when_some(bt_files, |el, files| el.child(files))
+        .when_some(mirror_list, |el, mirrors| el.child(mirrors));
 
     let is_card = props.density == TaskDensity::Card;
     div()
@@ -462,29 +552,15 @@ pub fn render_task_row(
         })
         .on_click(move |ev, window, cx| {
             if ev.click_count() >= 2 {
-                match dbl_action {
-                    RowDoubleClick::OpenFile => {
-                        if let Some(path) = path_click.clone() {
-                            d_click(
-                                WorkspaceAction::OpenFile {
-                                    path,
-                                    name: name_click.clone(),
-                                },
-                                window,
-                                cx,
-                            );
-                        }
-                    }
-                    RowDoubleClick::Toggle(op) => d_click(
-                        WorkspaceAction::ToggleTask {
-                            gid: g_click.clone(),
-                            name: name_click.clone(),
-                            op,
-                        },
-                        window,
-                        cx,
-                    ),
-                }
+                dispatch_row_double_click(
+                    dbl_action,
+                    &g_click,
+                    &name_click,
+                    path_click.as_deref(),
+                    &d_click,
+                    window,
+                    cx,
+                );
             } else {
                 let mods = ev.modifiers();
                 d_click(

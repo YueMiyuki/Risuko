@@ -102,6 +102,16 @@ pub fn close_main_to_tray(core: &Arc<RisukoCore>, cx: &mut App) {
     os_services::set_macos_activation_policy(cfg.run_mode, false);
 }
 
+fn notify_restart_failure(core: &Arc<RisukoCore>, err: &str, cx: &mut AsyncApp) {
+    let msg = core.i18n().t_args("app.restart-failed", &[("error", err)]);
+    let core_ui = core.clone();
+    cx.update(|cx| {
+        with_main_workspace(&core_ui, false, cx, |_, window, cx| {
+            toast::error(msg, window, cx);
+        });
+    });
+}
+
 pub fn perform_app_restart(core: &Arc<RisukoCore>, cx: &mut App) {
     registry_mut(cx).restart_requests += 1;
     let Some(lifecycle) = cx.try_global::<AppLifecycle>() else {
@@ -112,18 +122,22 @@ pub fn perform_app_restart(core: &Arc<RisukoCore>, cx: &mut App) {
     }
     let guard = lifecycle.guard.clone();
     let restarting = lifecycle.restarting.clone();
-    let rx = run_on_core(core, |c| async move {
-        if let Err(err) = c.stop_engine().await {
-            tracing::warn!("Engine stop before restart reported error: {err}");
-        }
-    });
+    let rx = run_on_core(core, |c| async move { c.stop_engine().await });
     let core_retry = core.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let _ = rx.await;
-        if let Ok(mut slot) = guard.lock() {
-            if let Some(g) = slot.take() {
-                g.cleanup();
-            }
+        let stop_res = match rx.await {
+            Ok(res) => res,
+            Err(_) => Err("Engine stop cancelled".to_string()),
+        };
+        if let Err(err) = stop_res {
+            tracing::error!("Engine stop before restart failed: {err}");
+            restarting.store(false, Ordering::SeqCst);
+            notify_restart_failure(&core_retry, &err, cx);
+            return;
+        }
+        let taken_guard = guard.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(ref g) = taken_guard {
+            g.cleanup();
         }
         match os_services::relaunch_current_exe() {
             Ok(()) => {
@@ -131,7 +145,14 @@ pub fn perform_app_restart(core: &Arc<RisukoCore>, cx: &mut App) {
             }
             Err(err) => {
                 tracing::error!("Failed to relaunch Risuko executable: {err}");
+                if let Some(g) = taken_guard {
+                    g.restore();
+                    if let Ok(mut slot) = guard.lock() {
+                        *slot = Some(g);
+                    }
+                }
                 restarting.store(false, Ordering::SeqCst);
+                notify_restart_failure(&core_retry, &err, cx);
                 spawn_on_core(&core_retry, |c| async move {
                     let _ = c.start_engine().await;
                 });

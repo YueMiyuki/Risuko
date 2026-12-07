@@ -620,16 +620,42 @@ fn parse_name(v: &Value, files: &[TaskFile], gid: &str) -> String {
 }
 
 fn parse_mirrors(v: &Value) -> Vec<MirrorItem> {
-    let Some(arr) = v.get("mirrors").and_then(Value::as_array) else {
+    if let Some(arr) = v.get("mirrors").and_then(Value::as_array) {
+        let direct: Vec<MirrorItem> = arr
+            .iter()
+            .filter_map(|m| {
+                let uri = non_empty_str(m, "uri")?;
+                let status = val_str(m, "status").to_string();
+                Some(MirrorItem { uri, status })
+            })
+            .collect();
+        if !direct.is_empty() {
+            return direct;
+        }
+    }
+    let Some(uris) = v
+        .get("files")
+        .and_then(Value::as_array)
+        .and_then(|files| files.first())
+        .and_then(|first| first.get("uris"))
+        .and_then(Value::as_array)
+    else {
         return Vec::new();
     };
-    arr.iter()
-        .filter_map(|m| {
-            let uri = non_empty_str(m, "uri")?;
-            let status = val_str(m, "status").to_string();
-            Some(MirrorItem { uri, status })
-        })
-        .collect()
+    let mut out = Vec::new();
+    for entry in uris {
+        let Some(uri) = non_empty_str(entry, "uri") else {
+            continue;
+        };
+        if out.iter().any(|m: &MirrorItem| m.uri == uri) {
+            continue;
+        }
+        out.push(MirrorItem {
+            uri,
+            status: val_str(entry, "status").to_string(),
+        });
+    }
+    out
 }
 
 fn parse_trackers(bt: Option<&Value>) -> Vec<String> {
@@ -643,7 +669,8 @@ fn parse_trackers(bt: Option<&Value>) -> Vec<String> {
         .iter()
         .flat_map(|tier| tier.as_array().into_iter().flatten())
         .filter_map(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
 }

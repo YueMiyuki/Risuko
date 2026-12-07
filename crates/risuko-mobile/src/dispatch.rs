@@ -364,7 +364,7 @@ pub async fn dispatch_call(
             to_val(core.share_start_receive(session, dest).await?)
         }
         "share_cancel" => {
-            core.share_cancel(req_str(&params, "id")?).await;
+            core.share_cancel(req_str(&params, "id")?).await?;
             Ok(json!({ "ok": true }))
         }
         "share_remove" => {

@@ -144,13 +144,7 @@ impl LogInspectorView {
     fn fetch(&mut self, refresh_files: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.load_seq = self.load_seq.wrapping_add(1);
         let seq = self.load_seq;
-        if !refresh_files && self.selected_file.is_none() {
-            self.entries.clear();
-            self.truncated = false;
-            self.error = None;
-            cx.notify();
-            return;
-        }
+        let refresh_files = refresh_files || self.selected_file.is_none();
         let preferred = self.selected_file.clone();
         let levels = self.level_filter.map(|l| vec![l.as_str().to_string()]);
         let query = self.search_input.read(cx).value().to_string();
@@ -161,7 +155,7 @@ impl LogInspectorView {
         toast::spawn_core_result(
             &self.core,
             move |core| async move {
-                tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || -> Result<_, String> {
                     let files = if refresh_files {
                         Some(core.list_log_files()?)
                     } else {
@@ -173,13 +167,10 @@ impl LogInspectorView {
                             .or_else(|| list.first().map(|f| f.name.clone())),
                         None => preferred,
                     };
-                    let read = match selected.as_deref() {
-                        Some(name) => {
-                            let q = (!query.trim().is_empty()).then_some(query.as_str());
-                            Some(core.read_log_file(name, levels.as_deref(), q)?)
-                        }
-                        None => None,
-                    };
+                    let read = selected.as_deref().map(|name| {
+                        let q = (!query.trim().is_empty()).then_some(query.as_str());
+                        core.read_log_file(name, levels.as_deref(), q)
+                    });
                     Ok((files, selected, read))
                 })
                 .await
@@ -200,18 +191,28 @@ impl LogInspectorView {
                         }
                         v.selected_file = selected;
                         match read {
-                            Some(data) => {
+                            Some(Ok(data)) => {
                                 v.entries = data.entries;
                                 v.truncated = data.truncated;
+                                v.error = None;
+                            }
+                            Some(Err(e)) => {
+                                v.entries.clear();
+                                v.truncated = false;
+                                let msg = t.t_args("health.logs-error", &[("error", &e)]);
+                                toast::error(msg.clone(), window, cx);
+                                v.error = Some(msg);
                             }
                             None => {
                                 v.entries.clear();
                                 v.truncated = false;
+                                v.error = None;
                             }
                         }
-                        v.error = None;
                     }
                     Err(e) => {
+                        v.entries.clear();
+                        v.truncated = false;
                         let msg = t.t_args("health.logs-error", &[("error", &e)]);
                         toast::error(msg.clone(), window, cx);
                         v.error = Some(msg);

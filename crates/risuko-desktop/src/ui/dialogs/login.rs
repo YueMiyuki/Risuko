@@ -247,20 +247,43 @@ impl LoginDialogView {
                     )
                     .when_some(github_opt, |col, url| {
                         col.child(
-                            UiBtn::new("login-github", t.t("sync.login-github"))
-                                .icon(IconName::ExternalLink)
-                                .loading(waiting_github)
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    if toast::open_url(&url, &this.core.i18n(), w, cx) {
-                                        this.step = LoginStep::Email {
-                                            waiting_github: true,
-                                        };
-                                        this.notice = None;
-                                        cx.notify();
-                                    }
-                                }))
-                                .render(palette, cx),
+                            h_flex()
+                                .gap(px(8.))
+                                .child(
+                                    div().flex_1().child(
+                                        UiBtn::new("login-github", t.t("sync.login-github"))
+                                            .icon(if waiting_github {
+                                                IconName::RefreshCw
+                                            } else {
+                                                IconName::ExternalLink
+                                            })
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                                if toast::open_url(&url, &this.core.i18n(), w, cx) {
+                                                    this.step = LoginStep::Email {
+                                                        waiting_github: true,
+                                                    };
+                                                    this.notice = None;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .render(palette, cx),
+                                    ),
+                                )
+                                .when(waiting_github, |row| {
+                                    row.child(
+                                        UiBtn::new("login-github-cancel", t.t("app.cancel"))
+                                            .ghost()
+                                            .disabled(self.busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.step = LoginStep::Email {
+                                                    waiting_github: false,
+                                                };
+                                                cx.notify();
+                                            }))
+                                            .render(palette, cx),
+                                    )
+                                }),
                         )
                     })
                     .into_any_element()

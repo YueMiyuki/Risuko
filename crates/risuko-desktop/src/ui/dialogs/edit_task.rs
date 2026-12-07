@@ -159,7 +159,14 @@ impl EditTaskView {
                         v.uri.set_initial(u, w, cx);
                     }
                     let trackers = if !model.task.trackers.is_empty() {
-                        model.task.trackers.join("\n")
+                        model
+                            .task
+                            .trackers
+                            .iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     } else {
                         opt("bt-tracker")
                             .split([',', '\n'])

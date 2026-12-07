@@ -85,11 +85,20 @@ impl StatsView {
             loading: false,
             reload_seq: 0,
         };
-        s.reload(window, cx);
+        s.reload_inner(false, window, cx);
         s
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_inner(false, window, cx);
+    }
+
+    fn reload_inner(
+        &mut self,
+        notify_on_success: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.reload_seq = self.reload_seq.wrapping_add(1);
         let seq = self.reload_seq;
         self.loading = true;
@@ -115,6 +124,10 @@ impl StatsView {
                         }
                         v.timeline = Some(data);
                         v.error = None;
+                        if notify_on_success {
+                            let msg = v.core.i18n().t("stats.refreshed");
+                            toast::success(msg, window, cx);
+                        }
                     }
                     Err(e) => {
                         toast::error(e.clone(), window, cx);
@@ -145,7 +158,7 @@ impl StatsView {
                     t.t(r.i18n_key()),
                     cx.listener(move |this, _, window, cx| {
                         this.range = r;
-                        this.reload(window, cx);
+                        this.reload_inner(true, window, cx);
                     }),
                 )
             })
@@ -201,7 +214,7 @@ impl StatsView {
                 .into_any_element()
         } else {
             IconBtn::new("stats-refresh", IconName::RefreshCw)
-                .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.reload_inner(true, window, cx)))
                 .render(palette)
         };
 

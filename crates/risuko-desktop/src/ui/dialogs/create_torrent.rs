@@ -38,7 +38,10 @@ fn next_job_id() -> String {
 
 enum CreateState {
     Idle,
-    Hashing(Arc<Mutex<(u64, u64)>>),
+    Hashing {
+        progress: Arc<Mutex<(u64, u64)>>,
+        cancelling: bool,
+    },
     Done(CreateTorrentResult),
     Failed(String),
 }
@@ -102,7 +105,7 @@ impl CreateTorrentView {
     }
 
     pub fn is_busy(&self) -> bool {
-        matches!(self.state, CreateState::Hashing(_))
+        matches!(self.state, CreateState::Hashing { .. })
     }
 
     fn pick_source(&mut self, dir: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -182,7 +185,10 @@ impl CreateTorrentView {
         };
         let prog = Arc::new(Mutex::new((0u64, 0u64)));
         self.job_id = next_job_id();
-        self.state = CreateState::Hashing(prog.clone());
+        self.state = CreateState::Hashing {
+            progress: prog.clone(),
+            cancelling: false,
+        };
         cx.notify();
 
         let job_id = self.job_id.clone();
@@ -200,9 +206,9 @@ impl CreateTorrentView {
             window,
             cx,
             |v, res, w, cx| {
+                let t = v.core.i18n();
                 match res {
                     Ok(r) => {
-                        let t = v.core.i18n();
                         if let Some(se) = &r.seed_error {
                             toast::warning(
                                 t.t_args("task.create-torrent-seed-failed", &[("error", se)]),
@@ -213,6 +219,11 @@ impl CreateTorrentView {
                             toast::success(t.t("task.create-torrent-done"), w, cx);
                         }
                         v.state = CreateState::Done(r);
+                    }
+                    Err(e) if e == "task.create-torrent-cancelled" => {
+                        toast::info(t.t("task.create-torrent-cancelled"), w, cx);
+                        v.state = CreateState::Failed(t.t("task.create-torrent-cancelled"));
+                        (v.on_close)(w, cx);
                     }
                     Err(e) => {
                         toast::error(e.clone(), w, cx);
@@ -241,13 +252,13 @@ impl CreateTorrentView {
     }
 
     fn cancel_or_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() {
-            self.core.cancel_create_torrent(&self.job_id);
-            toast::info(
-                self.core.i18n().t("task.create-torrent-cancelled"),
-                window,
-                cx,
-            );
+        if let CreateState::Hashing { cancelling, .. } = &mut self.state {
+            if !*cancelling {
+                *cancelling = true;
+                self.core.cancel_create_torrent(&self.job_id);
+                cx.notify();
+            }
+            return;
         }
         (self.on_close)(window, cx);
     }
@@ -259,7 +270,7 @@ impl CreateTorrentView {
     ) -> Option<gpui_kit::AnyElement> {
         match &self.state {
             CreateState::Idle => None,
-            CreateState::Hashing(prog) => {
+            CreateState::Hashing { progress: prog, .. } => {
                 let (hashed, total) = prog.lock().map(|g| *g).unwrap_or((0, 0));
                 let frac = if total > 0 {
                     (hashed as f32 / total as f32).clamp(0.0, 1.0)

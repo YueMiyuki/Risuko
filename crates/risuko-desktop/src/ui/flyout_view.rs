@@ -32,7 +32,7 @@ enum FlyoutPoll {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QuickAddState {
     Closed,
-    Open { busy: bool, error: Option<String> },
+    Open { error: Option<String> },
 }
 
 pub struct FlyoutView {
@@ -41,6 +41,8 @@ pub struct FlyoutView {
     was_active: bool,
     filter: TaskViewFilter,
     quick_add: QuickAddState,
+    quick_add_req: Option<u64>,
+    quick_add_seq: u64,
     search_input: Entity<InputState>,
     quick_url: Entity<InputState>,
     tasks: Vec<TaskItem>,
@@ -93,6 +95,8 @@ impl FlyoutView {
             was_active: window.is_window_active(),
             filter: TaskViewFilter::All,
             quick_add: QuickAddState::Closed,
+            quick_add_req: None,
+            quick_add_seq: 0,
             search_input,
             quick_url,
             tasks: Vec::new(),
@@ -165,10 +169,7 @@ impl FlyoutView {
     fn toggle_add_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.quick_add {
             QuickAddState::Closed => {
-                self.quick_add = QuickAddState::Open {
-                    busy: false,
-                    error: None,
-                };
+                self.quick_add = QuickAddState::Open { error: None };
                 self.quick_url.update(cx, |s, cx| s.focus(window, cx));
             }
             QuickAddState::Open { .. } => self.quick_add = QuickAddState::Closed,
@@ -177,7 +178,7 @@ impl FlyoutView {
     }
 
     fn submit_quick_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.quick_add, QuickAddState::Open { busy: true, .. }) {
+        if self.quick_add_req.is_some() {
             return;
         }
         let uri = self.quick_url.read(cx).value().trim().to_string();
@@ -186,22 +187,35 @@ impl FlyoutView {
             toast::warning(t.t("task.new-task-uris-required"), window, cx);
             return;
         }
-        self.quick_add = QuickAddState::Open {
-            busy: true,
-            error: None,
-        };
+        self.quick_add_seq = self.quick_add_seq.wrapping_add(1);
+        let req_id = self.quick_add_seq;
+        let submitted_uri = uri.clone();
+        self.quick_add_req = Some(req_id);
+        self.quick_add = QuickAddState::Open { error: None };
         cx.notify();
         toast::spawn_core_result(
             &self.core,
             move |core| async move { core.add_uri(vec![uri], None, None).await },
             window,
             cx,
-            |v, res, window, cx| {
+            move |v, res, window, cx| {
+                let owns_req = v.quick_add_req == Some(req_id);
+                if owns_req {
+                    v.quick_add_req = None;
+                }
                 let t = v.core.i18n();
                 match res {
                     Ok(_) => {
-                        v.quick_url.update(cx, |s, cx| s.set_value("", window, cx));
-                        v.quick_add = QuickAddState::Closed;
+                        if owns_req {
+                            if v.quick_url.read(cx).value().trim() == submitted_uri {
+                                v.quick_url.update(cx, |s, cx| s.set_value("", window, cx));
+                            }
+                            if matches!(v.quick_add, QuickAddState::Open { .. })
+                                && v.quick_url.read(cx).value().trim().is_empty()
+                            {
+                                v.quick_add = QuickAddState::Closed;
+                            }
+                        }
                         toast::success(
                             t.t_args("task.batch-all-success", &[("count", "1")]),
                             window,
@@ -211,10 +225,9 @@ impl FlyoutView {
                     }
                     Err(e) => {
                         toast::error(e.clone(), window, cx);
-                        v.quick_add = QuickAddState::Open {
-                            busy: false,
-                            error: Some(e),
-                        };
+                        if owns_req && matches!(v.quick_add, QuickAddState::Open { .. }) {
+                            v.quick_add = QuickAddState::Open { error: Some(e) };
+                        }
                     }
                 }
                 cx.notify();
@@ -655,9 +668,10 @@ impl FlyoutView {
         if !sample.should_render() {
             return None;
         }
-        let (busy, err) = match &self.quick_add {
-            QuickAddState::Open { busy, error } => (*busy, error.clone()),
-            QuickAddState::Closed => (false, None),
+        let busy = self.quick_add_req.is_some();
+        let err = match &self.quick_add {
+            QuickAddState::Open { error } => error.clone(),
+            QuickAddState::Closed => None,
         };
         let p = sample.progress.clamp(0.0, 1.0);
         Some(

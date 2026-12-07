@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,13 +35,12 @@ enum ShareTab {
     Receive,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShareBusy {
     Idle,
     Sending,
     LookingUp,
     Receiving,
-    Cancelling(String),
 }
 
 pub struct ShareView {
@@ -52,6 +52,7 @@ pub struct ShareView {
     resolved: Option<ResolvedShareSession>,
     cached_qr: Option<(String, Arc<QrMatrix>)>,
     busy: ShareBusy,
+    cancelling_ids: BTreeSet<String>,
     on_open_login: BoxUiAction,
 }
 
@@ -74,6 +75,7 @@ impl ShareView {
             resolved: None,
             cached_qr: None,
             busy: ShareBusy::Idle,
+            cancelling_ids: BTreeSet::new(),
             on_open_login: Box::new(on_open_login),
         }
     }
@@ -231,24 +233,22 @@ impl ShareView {
     }
 
     fn cancel_transfer(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy != ShareBusy::Idle {
+        if !self.cancelling_ids.insert(id.clone()) {
             return;
         }
-        self.busy = ShareBusy::Cancelling(id.clone());
         cx.notify();
-        toast::spawn_core(
+        let id_core = id.clone();
+        toast::spawn_core_result(
             &self.core,
-            move |c| async move {
-                c.share_cancel(&id).await;
-            },
+            move |c| async move { c.share_cancel(&id_core).await },
             window,
             cx,
-            |view, res, window, cx| {
-                view.busy = ShareBusy::Idle;
+            move |view, res, window, cx| {
+                view.cancelling_ids.remove(&id);
                 let t = view.core.i18n();
                 match res {
                     Ok(()) => toast::info(t.t("share.cancelled-hint"), window, cx),
-                    Err(e) => toast::error(e, window, cx),
+                    Err(e) => toast::warning(e, window, cx),
                 }
                 view.refresh_transfers(cx);
             },
@@ -417,7 +417,7 @@ impl ShareView {
         let code = tr.device_code.clone().unwrap_or_default();
         let url = tr.url.clone().unwrap_or_default();
         let id_cancel = tr.id.clone();
-        let cancelling = matches!(&self.busy, ShareBusy::Cancelling(cid) if cid == &tr.id);
+        let cancelling = self.cancelling_ids.contains(&tr.id);
         let pct = transfer_pct(tr);
         let badge = path_badge(&tr.path, t, palette);
         let qr_box = self.qr_for_url(&url).map(|qr| render_qr_box(qr, palette));
@@ -697,6 +697,7 @@ impl ShareView {
     ) -> Div {
         let id_action = tr.id.clone();
         let active = is_active_status(tr.status);
+        let cancelling = active && self.cancelling_ids.contains(&tr.id);
         let pct = transfer_pct(tr);
         let badge = path_badge(&tr.path, t, palette);
         let dest_dir = tr.dest_dir.clone();
@@ -770,6 +771,7 @@ impl ShareView {
                                 )
                                 .size_px(24., 13.)
                                 .danger()
+                                .disabled(cancelling)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if active {
                                         this.cancel_transfer(id_action.clone(), window, cx);

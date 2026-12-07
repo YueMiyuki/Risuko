@@ -118,13 +118,45 @@ pub fn open_path(path: &str, task_name: &str, t: &I18n, window: &mut Window, cx:
 
 pub fn reveal_folder(path: &str, t: &I18n, window: &mut Window, cx: &mut App) {
     let p = Path::new(path);
-    if !p.exists() {
+    if !p.exists() && !p.parent().is_some_and(Path::exists) {
         error(t.t("task.file-not-exist"), window, cx);
         return;
     }
-    if let Err(e) = os_services::reveal_in_folder(p) {
-        error(e, window, cx);
+    match os_services::reveal_in_folder(p) {
+        Ok(()) => info(t.t("task.show-in-folder"), window, cx),
+        Err(e) => error(e, window, cx),
     }
+}
+
+pub enum CoreOutcome<T> {
+    Ok(T),
+    Err(String),
+    Cancelled,
+}
+
+pub fn spawn_core_outcome<V, T, F, Fut, H>(
+    core: &Arc<RisukoCore>,
+    work: F,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    on_done: H,
+) where
+    V: 'static,
+    T: Send + 'static,
+    F: FnOnce(Arc<RisukoCore>) -> Fut,
+    Fut: Future<Output = Result<T, String>> + Send + 'static,
+    H: FnOnce(&mut V, CoreOutcome<T>, &mut Window, &mut Context<V>) + 'static,
+{
+    let rx = run_on_core(core, work);
+    cx.spawn_in(window, async move |this, cx| {
+        let res = match rx.await {
+            Ok(Ok(val)) => CoreOutcome::Ok(val),
+            Ok(Err(err)) => CoreOutcome::Err(err),
+            Err(_) => CoreOutcome::Cancelled,
+        };
+        let _ = this.update_in(cx, |view, window, cx| on_done(view, res, window, cx));
+    })
+    .detach();
 }
 
 pub fn spawn_core<V, T, F, Fut, H>(

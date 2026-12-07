@@ -217,20 +217,10 @@ pub fn render_missed_schedules(
     let d_can = dispatch.clone();
     let d_ok = dispatch.clone();
     let list = gids.to_vec();
-    let body = v_flex()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(13.))
-                .text_color(palette.text_2)
-                .child(t.t("task.missed-schedule-hint")),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(palette.text_3)
-                .child(format!("{} task(s)", gids.len())),
-        );
+    let body = div()
+        .text_size(px(13.))
+        .text_color(palette.text_2)
+        .child(t.t("task.missed-schedule-hint"));
     let footer = h_flex()
         .gap(px(8.))
         .child(
@@ -255,7 +245,7 @@ pub fn render_missed_schedules(
     ModalFrame::new(
         "missed-schedules-dialog",
         px(420.),
-        t.t("task.missed-schedule-title"),
+        format!("{} ({})", t.t("task.missed-schedule-title"), gids.len()),
         body,
     )
     .footer(footer)
@@ -370,7 +360,16 @@ pub fn render_script_approval(
                 .border_color(palette.border)
                 .text_size(px(12.))
                 .text_color(palette.text_1)
-                .child(format!("{command} {args}").trim().to_string()),
+                .child({
+                    let (vis_cmd, vis_args) =
+                        risuko_core::completion_script::ScriptPair::new(command, args)
+                            .visible_summary();
+                    if vis_args.is_empty() {
+                        vis_cmd
+                    } else {
+                        format!("{vis_cmd} {vis_args}")
+                    }
+                }),
         );
     let footer = h_flex()
         .gap(px(8.))

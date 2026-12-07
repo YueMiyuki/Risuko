@@ -716,6 +716,7 @@ pub fn dropdown_menu(
             .left_0()
             .min_w(px(spec.min_w))
             .max_h(px(240.))
+            .overflow_y_scroll()
             .p(px(4.))
             .rounded(px(8.))
             .bg(palette.popover)

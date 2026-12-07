@@ -661,11 +661,24 @@ fn wait_for_restart_requests(cx: &mut TestAppContext, expected: usize) -> usize 
     })
 }
 
+fn assert_no_restart_requests(cx: &mut TestAppContext) {
+    for _ in 0..8 {
+        cx.executor().run_until_parked();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    cx.executor().run_until_parked();
+    let count = cx.read(|cx| {
+        cx.try_global::<WindowRegistry>()
+            .map_or(0, |r| r.restart_requests)
+    });
+    assert_eq!(count, 0);
+}
+
 fn tall_window_opts() -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(0.), px(0.)),
-            size(px(1100.), px(2400.)),
+            size(px(1100.), px(4800.)),
         ))),
         ..Default::default()
     }
@@ -707,19 +720,31 @@ fn actions_push_toast_notifications(cx: &mut TestAppContext) {
             window.click("copy-rpc-url", cx);
             window.render_frame(cx);
             let last = cx.global::<LastToast>();
-            assert!(last.seq > prev);
+            let prev2 = last.seq;
+            assert!(prev2 > prev);
             assert_eq!(last.kind, ToastKind::Success);
             assert_eq!(last.message.as_ref(), t.t("share.copied"));
 
-            let prev2 = last.seq;
+            window.click("pref-field-UserAgent", cx);
+            window.render_frame(cx);
+            press_mod(window, "a", cx);
+            window.input("RisukoTestAgent/1.0", cx);
+            window.render_frame(cx);
+
             window.click("pref-save-all", cx);
             prev2
         })
         .expect("preferences toasts");
     let save_toast = wait_for_toast(cx, handle, prev2);
+    assert_eq!(save_toast.kind, ToastKind::Success);
     assert_eq!(
         save_toast.message.as_ref(),
         t.t("preferences.save-success-message")
+    );
+    let saved = core.get_config().expect("saved config");
+    assert_eq!(
+        saved.get("user-agent").and_then(serde_json::Value::as_str),
+        Some("RisukoTestAgent/1.0")
     );
 }
 
@@ -746,7 +771,7 @@ fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
         live_toast.message.as_ref(),
         t.t("preferences.save-success-message")
     );
-    assert_eq!(wait_for_restart_requests(cx, 0), 0);
+    assert_no_restart_requests(cx);
 
     cx.update_window(handle, |_, window, cx| {
         window.click("sw-ed2k-kad", cx);
@@ -758,14 +783,12 @@ fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
         engine_toast.message.as_ref(),
         t.t("app.mobile.engine-restarted")
     );
-    assert_eq!(wait_for_restart_requests(cx, 0), 0);
+    assert_no_restart_requests(cx);
 
     cx.update_window(handle, |_, window, cx| {
-        window.click("pref-tab-appearance", cx);
-        window.render_frame(cx);
-        window.click("sw-hide-app-menu", cx);
+        window.click("pref-log-level-debug", cx);
     })
-    .expect("toggle app-restart pref");
+    .expect("change app-restart pref");
     let app_toast = wait_for_toast(cx, handle, engine_toast.seq);
     assert_eq!(app_toast.kind, ToastKind::Info);
     assert_eq!(app_toast.message.as_ref(), t.t("app.update-relaunching"));

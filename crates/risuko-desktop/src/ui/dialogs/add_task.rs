@@ -644,7 +644,8 @@ impl AddTaskView {
     }
 
     fn submit_mirrors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let parsed = parse_mirror_list(&self.mirrors_input.read(cx).value());
+        let submitted_raw = self.mirrors_input.read(cx).value().to_string();
+        let parsed = parse_mirror_list(&submitted_raw);
         if parsed.uris.is_empty() || !parsed.rejected.is_empty() {
             let msg = self.core.i18n().t("task.new-task-uris-required");
             toast::warning(msg.clone(), window, cx);
@@ -670,7 +671,7 @@ impl AddTaskView {
             },
             window,
             cx,
-            |v, res, w, cx| {
+            move |v, res, w, cx| {
                 v.busy = false;
                 let t = v.core.i18n();
                 match res {
@@ -680,8 +681,14 @@ impl AddTaskView {
                             w,
                             cx,
                         );
-                        v.mirrors_input.update(cx, |s, cx| s.set_value("", w, cx));
-                        if !v.items.is_empty() || !v.urls_input.read(cx).value().trim().is_empty() {
+                        if v.mirrors_input.read(cx).value().as_ref() == submitted_raw {
+                            v.mirrors_input.update(cx, |s, cx| s.set_value("", w, cx));
+                        }
+                        if !v.mirrors_input.read(cx).value().trim().is_empty() {
+                            cx.notify();
+                        } else if !v.items.is_empty()
+                            || !v.urls_input.read(cx).value().trim().is_empty()
+                        {
                             v.tab = AddTaskTab::Links;
                             cx.notify();
                         } else {
@@ -845,16 +852,19 @@ impl AddTaskView {
                     }
                 };
                 if failed.is_empty() {
+                    let ok_set: BTreeSet<u64> = ok_ids.into_iter().collect();
+                    v.items.retain(|it| !ok_set.contains(&it.id));
                     toast::success(
                         t.t_args(
                             "task.batch-all-success",
-                            &[("count", &ok_ids.len().to_string())],
+                            &[("count", &ok_set.len().to_string())],
                         ),
                         w,
                         cx,
                     );
-                    if !v.mirrors_input.read(cx).value().trim().is_empty() {
-                        v.items.clear();
+                    if !v.items.is_empty() || !v.urls_input.read(cx).value().trim().is_empty() {
+                        cx.notify();
+                    } else if !v.mirrors_input.read(cx).value().trim().is_empty() {
                         v.tab = AddTaskTab::Mirrors;
                         cx.notify();
                     } else {
@@ -1250,7 +1260,9 @@ impl AddTaskView {
                         ..
                     }
             )
-        });
+        }) || split_task_links_with_renames(&self.urls_input.read(cx).value())
+            .iter()
+            .any(|e| e.uri.to_ascii_lowercase().starts_with("magnet:"));
         let queue_area = if self.items.is_empty() {
             h_flex()
                 .id("add-queue-empty")

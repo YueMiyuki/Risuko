@@ -6,8 +6,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, px, App, AppContext as _, Context, Div, Entity, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    div, hsla, px, App, AppContext as _, Context, Div, Entity, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::health::{HealthCategory, HealthPlatformContext, HealthReport, HealthStatus};
@@ -71,7 +71,9 @@ pub struct HealthView {
     last_run_at: Option<Instant>,
     busy: HealthBusy,
     poll: PollState,
+    poll_gen: u64,
     show_logs: bool,
+    log_modal_focus: FocusHandle,
     log_inspector: Entity<LogInspectorView>,
     on_open_pref: BoxAppActionArg<String>,
 }
@@ -104,7 +106,9 @@ impl HealthView {
             last_run_at: None,
             busy: HealthBusy::Idle,
             poll: PollState::Hidden,
+            poll_gen: 0,
             show_logs: false,
+            log_modal_focus: cx.focus_handle(),
             log_inspector,
             on_open_pref: Box::new(on_open_pref),
         }
@@ -115,13 +119,14 @@ impl HealthView {
             return;
         }
         self.poll = PollState::VisiblePolling;
+        let gen = self.poll_gen;
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_secs(15))
                 .await;
             let keep_going = this
                 .update_in(cx, |v, window, cx| {
-                    if v.poll == PollState::Hidden {
+                    if v.poll_gen != gen || v.poll == PollState::Hidden {
                         return false;
                     }
                     if v.busy == HealthBusy::Idle && !v.show_logs {
@@ -139,6 +144,7 @@ impl HealthView {
 
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !visible {
+            self.poll_gen = self.poll_gen.wrapping_add(1);
             self.poll = PollState::Hidden;
             return;
         }
@@ -156,6 +162,7 @@ impl HealthView {
     }
 
     pub fn hide(&mut self) {
+        self.poll_gen = self.poll_gen.wrapping_add(1);
         self.poll = PollState::Hidden;
     }
 
@@ -166,6 +173,9 @@ impl HealthView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy != HealthBusy::Idle {
+            return;
+        }
         self.busy = match &category {
             Some(c) => HealthBusy::CheckingCategory(c.clone()),
             None => HealthBusy::CheckingAll,
@@ -271,7 +281,8 @@ impl HealthView {
         cx: &mut Context<Self>,
     ) -> Div {
         let overall = self.report.as_ref().map(|r| r.overall_status);
-        let checking = self.busy != HealthBusy::Idle;
+        let checking_all = self.busy == HealthBusy::CheckingAll;
+        let other_busy = self.busy != HealthBusy::Idle && !checking_all;
         #[cfg(not(target_os = "macos"))]
         let header_pr = px(128.);
         #[cfg(target_os = "macos")]
@@ -321,6 +332,7 @@ impl HealthView {
                                     .test_support()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_logs = true;
+                                        this.log_modal_focus.focus(window, cx);
                                         this.log_inspector.update(cx, |v, cx| v.reload(window, cx));
                                         cx.notify();
                                     }))
@@ -330,12 +342,11 @@ impl HealthView {
                                 UiBtn::new("health-full", t.t("health.run-all"))
                                     .primary()
                                     .icon(IconName::RefreshCw)
-                                    .loading(checking)
+                                    .loading(checking_all)
+                                    .disabled(other_busy)
                                     .test_support()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.busy == HealthBusy::Idle {
-                                            this.run_check(None, true, window, cx);
-                                        }
+                                        this.run_check(None, true, window, cx);
                                     }))
                                     .render(palette, cx),
                             ),
@@ -372,6 +383,7 @@ impl HealthView {
             .is_some_and(|set| set.contains(cat_id.as_str()));
         let cat_col = status_color(cat.status, palette);
         let group_busy = matches!(&self.busy, HealthBusy::CheckingCategory(c) if c == cat.id);
+        let other_busy = self.busy != HealthBusy::Idle && !group_busy;
 
         let mut card = card_box(palette).p(px(0.)).overflow_hidden().child(
             h_flex()
@@ -435,6 +447,7 @@ impl HealthView {
                             )
                             .size(BtnSize::Xs)
                             .loading(group_busy)
+                            .disabled(other_busy)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.run_check(Some(cat_id_run.clone()), true, window, cx);
@@ -526,13 +539,16 @@ impl HealthView {
                     )
                     .when_some(fix_opt, |row, fix| {
                         let lbl = t.t(fix.label_key());
-                        let is_restarting = matches!(fix, HealthFixKind::RestartEngine)
-                            && self.busy == HealthBusy::RestartingEngine;
+                        let is_restart = matches!(fix, HealthFixKind::RestartEngine);
+                        let is_restarting = is_restart && self.busy == HealthBusy::RestartingEngine;
+                        let restart_blocked =
+                            is_restart && self.busy != HealthBusy::Idle && !is_restarting;
                         row.child(
                             UiBtn::new(SharedString::from(format!("fix-{}", chk.id)), lbl)
                                 .soft()
                                 .size(BtnSize::Xs)
                                 .loading(is_restarting)
+                                .disabled(restart_blocked)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.apply_fix(fix.clone(), window, cx);
                                 }))
@@ -558,6 +574,7 @@ impl HealthView {
             let modal_h = (f32::from(win_size.height) * 0.80).max(360.0);
             div()
                 .id("log-modal-backdrop")
+                .track_focus(&self.log_modal_focus)
                 .absolute()
                 .inset_0()
                 .occlude()

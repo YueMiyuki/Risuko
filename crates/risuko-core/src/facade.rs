@@ -439,7 +439,7 @@ impl RisukoCore {
             Ok(res) => res.map_err(|e| e.to_string()),
             Err(_) => {
                 tracing::warn!("Timed out stopping engine");
-                Ok(())
+                Err("Timed out stopping engine".to_string())
             }
         }
     }
@@ -1435,24 +1435,42 @@ impl RisukoCore {
     }
 
     pub async fn batch_pause(&self, gids: &[String]) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
         for gid in gids {
-            let _ = self.pause_task(gid).await;
+            if let Err(e) = self.pause_task(gid).await {
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub async fn batch_resume(&self, gids: &[String]) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
         for gid in gids {
-            let _ = self.unpause_task(gid).await;
+            if let Err(e) = self.unpause_task(gid).await {
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub async fn batch_remove(&self, gids: &[String], delete_files: bool) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
         for gid in gids {
-            let _ = self.remove_task(gid, delete_files).await;
+            if let Err(e) = self.remove_task(gid, delete_files).await {
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub async fn pause_all(&self) -> Result<(), String> {
@@ -2243,9 +2261,10 @@ impl RisukoCore {
         Ok(t)
     }
 
-    pub async fn share_cancel(&self, id: &str) {
-        self.share.cancel(&self.auth, id).await;
+    pub async fn share_cancel(&self, id: &str) -> Result<(), String> {
+        let res = self.share.cancel(&self.auth, id).await;
         self.policies.emit(CoreEvent::ShareUpdated);
+        res
     }
 
     pub fn share_remove(&self, id: &str) {

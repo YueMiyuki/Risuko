@@ -878,7 +878,14 @@ impl PreferencesView {
         t: &I18n,
         palette: RisukoPalette,
     ) -> Div {
-        field_box(t.t(label_key), control_input(self.field(field)), palette)
+        field_box(
+            t.t(label_key),
+            div()
+                .id(SharedString::from(format!("pref-field-{field:?}")))
+                .child(control_input(self.field(field)))
+                .test_support(),
+            palette,
+        )
     }
 
     fn input_pair(
@@ -1409,73 +1416,75 @@ impl PreferencesView {
                 }),
             ),
         ];
+        let body = v_flex()
+            .gap(px(10.))
+            .child(field_box(
+                t.t("preferences.task-list-style"),
+                segmented_tabs(
+                    "pref-style-pill",
+                    style_idx,
+                    style_tabs,
+                    t.is_rtl(),
+                    palette,
+                    window,
+                    cx,
+                ),
+                palette,
+            ))
+            .child(self.toggle_row(
+                &toggle(
+                    "sw-sidebar-collapsed",
+                    "sidebar-collapsed",
+                    "preferences.sidebar-collapsed",
+                    Some("preferences.sidebar-collapsed-description"),
+                    false,
+                ),
+                t,
+                palette,
+                cx,
+            ))
+            .child(field_box(
+                t.t("preferences.run-mode"),
+                segmented_tabs(
+                    "pref-run-pill",
+                    usize::from(run_mode != 1),
+                    run_tabs,
+                    t.is_rtl(),
+                    palette,
+                    window,
+                    cx,
+                ),
+                palette,
+            ))
+            .child(self.toggle_row(
+                &toggle(
+                    "sw-tray-speed",
+                    "tray-speedometer",
+                    "preferences.tray-speedometer",
+                    None,
+                    false,
+                ),
+                t,
+                palette,
+                cx,
+            ));
+        #[cfg(not(target_os = "macos"))]
+        let body = body.child(self.toggle_row(
+            &toggle(
+                "sw-hide-app-menu",
+                "hide-app-menu",
+                "preferences.hide-app-menu",
+                None,
+                false,
+            ),
+            t,
+            palette,
+            cx,
+        ));
         section_card(
             IconName::LayoutGrid,
             t.t("preferences.appearance-window"),
-            v_flex()
-                .gap(px(10.))
-                .child(field_box(
-                    t.t("preferences.task-list-style"),
-                    segmented_tabs(
-                        "pref-style-pill",
-                        style_idx,
-                        style_tabs,
-                        t.is_rtl(),
-                        palette,
-                        window,
-                        cx,
-                    ),
-                    palette,
-                ))
-                .child(self.toggle_row(
-                    &toggle(
-                        "sw-sidebar-collapsed",
-                        "sidebar-collapsed",
-                        "preferences.sidebar-collapsed",
-                        Some("preferences.sidebar-collapsed-description"),
-                        false,
-                    ),
-                    t,
-                    palette,
-                    cx,
-                ))
-                .child(field_box(
-                    t.t("preferences.run-mode"),
-                    segmented_tabs(
-                        "pref-run-pill",
-                        usize::from(run_mode != 1),
-                        run_tabs,
-                        t.is_rtl(),
-                        palette,
-                        window,
-                        cx,
-                    ),
-                    palette,
-                ))
-                .child(self.toggle_row(
-                    &toggle(
-                        "sw-tray-speed",
-                        "tray-speedometer",
-                        "preferences.tray-speedometer",
-                        None,
-                        false,
-                    ),
-                    t,
-                    palette,
-                    cx,
-                ))
-                .child(self.toggle_row(
-                    &toggle(
-                        "sw-hide-app-menu",
-                        "hide-app-menu",
-                        "preferences.hide-app-menu",
-                        None,
-                        false,
-                    ),
-                    t,
-                    palette,
-                    cx,
-                )),
+            body,
             palette,
         )
     }
@@ -1760,6 +1769,56 @@ impl PreferencesView {
         );
     }
 
+    fn import_cookies_from_browser(
+        &mut self,
+        bid: String,
+        bname: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy != PrefBusy::Idle {
+            return;
+        }
+        let raw = self.field_val(PrefField::CookieUrl, cx).trim().to_string();
+        if raw.is_empty() {
+            toast::warning(
+                self.core.i18n().t("task.new-task-uris-required"),
+                window,
+                cx,
+            );
+            return;
+        }
+        let url = if raw.contains("://") {
+            raw
+        } else {
+            format!("https://{raw}")
+        };
+        self.busy = PrefBusy::ImportCookie(bid.clone());
+        cx.notify();
+        spawn_core_result(
+            &self.core,
+            move |c| async move { c.import_browser_cookies(&bid, &url, true, None).await },
+            window,
+            cx,
+            move |v, res, w, cx| {
+                v.busy = PrefBusy::Idle;
+                let t = v.core.i18n();
+                match res {
+                    Ok(imp) => toast::success(
+                        t.t_args(
+                            "task.task-cookie-import-success",
+                            &[("count", &imp.count.to_string()), ("browser", &bname)],
+                        ),
+                        w,
+                        cx,
+                    ),
+                    Err(e) => toast::error(e, w, cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+
     fn render_protocols_and_cookies(
         &self,
         t: &I18n,
@@ -1819,6 +1878,7 @@ impl PreferencesView {
                 let bid = b.id.clone();
                 let bname = b.name.clone();
                 let loading = self.busy == PrefBusy::ImportCookie(bid.clone());
+                let other_busy = self.busy != PrefBusy::Idle && !loading;
                 cookie_btns = cookie_btns.child(
                     UiBtn::new(
                         SharedString::from(format!("imp-cookie-{bid}")),
@@ -1826,48 +1886,9 @@ impl PreferencesView {
                     )
                     .size(BtnSize::Xs)
                     .loading(loading)
+                    .disabled(other_busy)
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        let url = this.field_val(PrefField::CookieUrl, cx).trim().to_string();
-                        if url.is_empty() {
-                            toast::warning(
-                                this.core.i18n().t("task.new-task-uris-required"),
-                                w,
-                                cx,
-                            );
-                            return;
-                        }
-                        this.busy = PrefBusy::ImportCookie(bid.clone());
-                        cx.notify();
-                        let browser_id = bid.clone();
-                        let browser_name = bname.clone();
-                        spawn_core_result(
-                            &this.core,
-                            move |c| async move {
-                                c.import_browser_cookies(&browser_id, &url, true, None)
-                                    .await
-                            },
-                            w,
-                            cx,
-                            move |v, res, w, cx| {
-                                v.busy = PrefBusy::Idle;
-                                let t = v.core.i18n();
-                                match res {
-                                    Ok(imp) => toast::success(
-                                        t.t_args(
-                                            "task.task-cookie-import-success",
-                                            &[
-                                                ("count", &imp.count.to_string()),
-                                                ("browser", &browser_name),
-                                            ],
-                                        ),
-                                        w,
-                                        cx,
-                                    ),
-                                    Err(e) => toast::error(e, w, cx),
-                                }
-                                cx.notify();
-                            },
-                        );
+                        this.import_cookies_from_browser(bid.clone(), bname.clone(), w, cx);
                     }))
                     .render(palette, cx),
                 );
@@ -1921,10 +1942,40 @@ impl PreferencesView {
                             .danger()
                             .size(BtnSize::Xs)
                             .loading(loading)
+                            .disabled(self.busy != PrefBusy::Idle && !loading)
                             .on_click(cx.listener(move |this, _, w, cx| this.run_reset(act, w, cx)))
                             .render(palette, cx),
                     ),
             )
+    }
+
+    fn render_log_level_row(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let cur = self.cfg_str("log-level", "info").to_ascii_lowercase();
+        let mut row = h_flex().flex_wrap().gap(px(6.));
+        for (lvl, key) in [
+            ("error", "health.log-levels.error"),
+            ("warn", "health.log-levels.warn"),
+            ("info", "health.log-levels.info"),
+            ("debug", "health.log-levels.debug"),
+            ("trace", "health.log-levels.trace"),
+        ] {
+            row = row.child(chip_btn(
+                SharedString::from(format!("pref-log-level-{lvl}")),
+                t.t(key),
+                cur == lvl,
+                true,
+                palette,
+                cx.listener(move |this, _, w, cx| {
+                    this.save_patch(json!({ "log-level": lvl }), w, cx);
+                }),
+            ));
+        }
+        field_box(t.t("app.mobile.log-level"), row, palette)
     }
 
     fn render_developer_card(
@@ -1943,6 +1994,7 @@ impl PreferencesView {
             v_flex()
                 .gap(px(10.))
                 .child(self.input_box(PrefField::UserAgent, "preferences.user-agent", t, palette))
+                .child(self.render_log_level_row(t, palette, cx))
                 .child(self.toggle_row(
                     &toggle(
                         "sw-no-netrc",
@@ -2203,6 +2255,7 @@ impl PreferencesView {
         if self.busy != PrefBusy::Idle {
             return;
         }
+        let prev = self.config.clone();
         self.busy = PrefBusy::Reset(act);
         cx.notify();
         spawn_core_result(
@@ -2215,17 +2268,31 @@ impl PreferencesView {
             },
             window,
             cx,
-            |v, res, w, cx| {
+            move |v, res, w, cx| {
                 v.busy = PrefBusy::Idle;
                 v.confirm_action = None;
+                let t = v.core.i18n();
                 match res {
                     Ok(()) => {
                         if let Ok(fresh) = v.core.get_config() {
                             v.config = fresh;
                         }
-                        v.sync_fields_from_config(w, cx);
+                        if act == PrefConfirmAction::FactoryReset {
+                            v.sync_fields_from_config(w, cx);
+                            v.load_async_metadata(w, cx);
+                        }
                         (v.on_config_changed)(w, cx);
-                        toast::success(v.core.i18n().t("preferences.save-success-message"), w, cx);
+                        let restart = act == PrefConfirmAction::FactoryReset
+                            && classify_preference_effect(&prev, &v.config, false)
+                                == PreferenceApplyEffect::AppRestartRequired;
+                        if restart {
+                            toast::info(t.t("app.update-relaunching"), w, cx);
+                            if let Some(bus) = cx.try_global::<ShellBus>() {
+                                bus.send(ShellCommand::RestartApp);
+                            }
+                        } else {
+                            toast::success(t.t("preferences.save-success-message"), w, cx);
+                        }
                     }
                     Err(e) => toast::error(e, w, cx),
                 }
@@ -2367,7 +2434,11 @@ impl PreferencesView {
                         )
                         .size(BtnSize::Xs)
                         .loading(testing)
+                        .disabled(self.busy != PrefBusy::Idle && !testing)
                         .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.busy != PrefBusy::Idle {
+                                return;
+                            }
                             this.busy = PrefBusy::TestUsenet(p_test.id.clone());
                             cx.notify();
                             let profile = p_test.clone();
@@ -2395,22 +2466,9 @@ impl PreferencesView {
                         )
                         .danger()
                         .size(BtnSize::Xs)
+                        .disabled(self.busy != PrefBusy::Idle)
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            if let Err(e) = this.core.usenet_remove_credentials(&pid_rm) {
-                                toast::error(e, w, cx);
-                            }
-                            let next: Vec<UsenetProviderProfile> = this
-                                .config
-                                .get("usenet-profiles")
-                                .and_then(|v| {
-                                    serde_json::from_value::<Vec<UsenetProviderProfile>>(v.clone())
-                                        .ok()
-                                })
-                                .unwrap_or_default()
-                                .into_iter()
-                                .filter(|p| p.id != pid_rm)
-                                .collect();
-                            this.save_patch(json!({ "usenet-profiles": next }), w, cx);
+                            this.remove_usenet_profile(pid_rm.clone(), w, cx);
                         }))
                         .render(palette, cx),
                     ),
@@ -2504,6 +2562,51 @@ impl PreferencesView {
             ))
     }
 
+    fn remove_usenet_profile(&mut self, pid: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy != PrefBusy::Idle {
+            return;
+        }
+        let next: Vec<UsenetProviderProfile> = self
+            .config
+            .get("usenet-profiles")
+            .and_then(|v| serde_json::from_value::<Vec<UsenetProviderProfile>>(v.clone()).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| p.id != pid)
+            .collect();
+        spawn_core_result(
+            &self.core,
+            move |c| async move {
+                c.save_preference(json!({ "usenet-profiles": next }), false)
+                    .await?;
+                Ok(c.usenet_remove_credentials(&pid).err())
+            },
+            window,
+            cx,
+            |v, res, w, cx| {
+                match res {
+                    Ok(cred_err) => {
+                        if let Ok(fresh) = v.core.get_config() {
+                            v.config = fresh;
+                        }
+                        (v.on_config_changed)(w, cx);
+                        if let Some(err) = cred_err {
+                            toast::warning(err, w, cx);
+                        } else {
+                            toast::success(
+                                v.core.i18n().t("preferences.save-success-message"),
+                                w,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => toast::error(e, w, cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+
     fn save_usenet_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.usenet_form else {
             return;
@@ -2543,7 +2646,7 @@ impl PreferencesView {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
         cur.push(UsenetProviderProfile {
-            id,
+            id: id.clone(),
             name,
             host,
             port,
@@ -2555,8 +2658,37 @@ impl PreferencesView {
             deleted_at: None,
             updated_at: None,
         });
-        self.usenet_form = None;
-        self.save_patch(json!({ "usenet-profiles": cur }), window, cx);
+        spawn_core_result(
+            &self.core,
+            move |c| async move {
+                match c
+                    .save_preference(json!({ "usenet-profiles": cur }), false)
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        let _ = c.usenet_remove_credentials(&id);
+                        Err(e)
+                    }
+                }
+            },
+            window,
+            cx,
+            |v, res, w, cx| {
+                match res {
+                    Ok(()) => {
+                        v.usenet_form = None;
+                        if let Ok(fresh) = v.core.get_config() {
+                            v.config = fresh;
+                        }
+                        (v.on_config_changed)(w, cx);
+                        toast::success(v.core.i18n().t("preferences.save-success-message"), w, cx);
+                    }
+                    Err(e) => toast::error(e, w, cx),
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn run_sink_mutation<F, Fut>(&mut self, op: F, window: &mut Window, cx: &mut Context<Self>)
@@ -2622,7 +2754,11 @@ impl PreferencesView {
                         )
                         .size(BtnSize::Xs)
                         .loading(testing)
+                        .disabled(self.busy != PrefBusy::Idle && !testing)
                         .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.busy != PrefBusy::Idle {
+                                return;
+                            }
                             this.busy = PrefBusy::TestSink(s_test.clone());
                             cx.notify();
                             let id = s_test.clone();

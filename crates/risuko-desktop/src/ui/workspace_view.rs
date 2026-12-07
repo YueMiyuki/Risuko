@@ -817,9 +817,9 @@ impl WorkspaceView {
                 }
             }
             ModalAction::ConfirmDelete => {
-                if let Some(ActiveModal::ConfirmDelete {
+                if let OverlaySlot::Open(ActiveModal::ConfirmDelete {
                     gids, delete_files, ..
-                }) = self.modal.value()
+                }) = &self.modal
                 {
                     let gids = gids.clone();
                     let df = *delete_files;

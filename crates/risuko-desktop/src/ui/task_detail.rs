@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use super::model::{TaskDetailModel, TaskItem, TaskToggleOp};
 use super::motion::{mo_enter, EnterPreset};
 use super::theme::RisukoPalette;
-use super::toast::{self, spawn_core_result};
+use super::toast::{self, spawn_core_outcome, spawn_core_result, CoreOutcome};
 use super::widgets::{
     card_box, pill_badge, progress_bar, segmented_tabs, speed_line_chart, status_banner, IconBtn,
     SegTabItem, UiBtn,
@@ -63,6 +63,9 @@ pub struct TaskDetailPanel {
     model: Option<TaskDetailModel>,
     initial_files: BTreeSet<usize>,
     selected_files: BTreeSet<usize>,
+    refresh_seq: u64,
+    save_seq: u64,
+    saving_files: Option<u64>,
     inline_mode: bool,
     poll_running: bool,
     on_close: BoxUiAction,
@@ -85,6 +88,9 @@ impl TaskDetailPanel {
             model: None,
             initial_files: BTreeSet::new(),
             selected_files: BTreeSet::new(),
+            refresh_seq: 0,
+            save_seq: 0,
+            saving_files: None,
             inline_mode: false,
             poll_running: false,
             on_close: Box::new(on_close),
@@ -132,35 +138,46 @@ impl TaskDetailPanel {
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_seq = self.refresh_seq.wrapping_add(1);
+        let seq = self.refresh_seq;
         let gid = self.gid.clone();
-        spawn_core_result(
+        spawn_core_outcome(
             &self.core,
             move |c| async move { c.task_detail(&gid).await },
             window,
             cx,
-            |p, res, w, cx| match res {
-                Ok(snap) => {
-                    let model = TaskDetailModel::from(snap);
-                    if p.model.is_none() {
-                        p.selected_files = model
-                            .task
-                            .files
-                            .iter()
-                            .filter(|f| f.selected)
-                            .map(|f| f.index)
-                            .collect();
-                        p.initial_files = p.selected_files.clone();
-                    }
-                    p.model = Some(model);
-                    p.ensure_active_poll(w, cx);
-                    cx.notify();
+            move |p, res, w, cx| {
+                if p.refresh_seq != seq {
+                    return;
                 }
-                Err(e) => {
-                    toast::error(e, w, cx);
-                    p.model = None;
-                    p.poll_running = false;
-                    (p.on_close)(w, cx);
-                    cx.notify();
+                match res {
+                    CoreOutcome::Ok(snap) => {
+                        let model = TaskDetailModel::from(snap);
+                        if p.model.is_none() {
+                            p.selected_files = model
+                                .task
+                                .files
+                                .iter()
+                                .filter(|f| f.selected)
+                                .map(|f| f.index)
+                                .collect();
+                            p.initial_files = p.selected_files.clone();
+                        }
+                        p.model = Some(model);
+                        p.ensure_active_poll(w, cx);
+                        cx.notify();
+                    }
+                    CoreOutcome::Cancelled => {
+                        p.poll_running = false;
+                        cx.notify();
+                    }
+                    CoreOutcome::Err(e) => {
+                        toast::error(e, w, cx);
+                        p.model = None;
+                        p.poll_running = false;
+                        (p.on_close)(w, cx);
+                        cx.notify();
+                    }
                 }
             },
         );
@@ -196,28 +213,39 @@ impl TaskDetailPanel {
     }
 
     fn apply_file_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving_files.is_some() {
+            return;
+        }
         if self.selected_files.is_empty() {
             toast::warning(self.core.i18n().t("task.select-at-least-one"), window, cx);
             return;
         }
-        let spec: String = self
-            .selected_files
+        let submitted = self.selected_files.clone();
+        let spec: String = submitted
             .iter()
             .map(usize::to_string)
             .collect::<Vec<_>>()
             .join(",");
         let mut map = Map::new();
         map.insert("select-file".into(), Value::String(spec));
+        self.save_seq = self.save_seq.wrapping_add(1);
+        let req_id = self.save_seq;
+        self.saving_files = Some(req_id);
+        cx.notify();
         let gid = self.gid.clone();
         spawn_core_result(
             &self.core,
             move |c| async move { c.change_task_option(&gid, map).await },
             window,
             cx,
-            |p, res, w, cx| {
+            move |p, res, w, cx| {
+                if p.saving_files != Some(req_id) {
+                    return;
+                }
+                p.saving_files = None;
                 match res {
                     Ok(()) => {
-                        p.initial_files = p.selected_files.clone();
+                        p.initial_files = submitted;
                         toast::success(p.core.i18n().t("task.edit-success"), w, cx);
                         p.refresh(w, cx);
                         (p.on_mutated)(w, cx);
@@ -415,6 +443,25 @@ impl TaskDetailPanel {
             .child(kv_row(
                 t.t("task.task-num-seeders"),
                 task.num_seeders.to_string(),
+                None,
+                palette,
+            ))
+            .child(kv_row(
+                t.t("task.task-upload-length"),
+                bytes_to_size(task.upload_length),
+                None,
+                palette,
+            ))
+            .child(kv_row(
+                t.t("task.task-ratio"),
+                if task.completed_length > 0 {
+                    format!(
+                        "{:.2}",
+                        task.upload_length as f64 / task.completed_length as f64
+                    )
+                } else {
+                    "0.00".to_string()
+                },
                 None,
                 palette,
             ));
@@ -631,6 +678,7 @@ impl TaskDetailPanel {
                 .child(
                     UiBtn::new("detail-files-save", t.t("app.save"))
                         .primary()
+                        .loading(self.saving_files.is_some())
                         .on_click(cx.listener(|this, _, w, cx| this.apply_file_selection(w, cx)))
                         .render(palette, cx),
                 );
