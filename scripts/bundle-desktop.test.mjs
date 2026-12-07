@@ -265,21 +265,38 @@ test("renderNsisScript escapes special characters, writes Windows uninstall key,
 	const regIdx = nsi.indexOf(
 		'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko" "InstallLocation"',
 	);
+	const clearAfterRegIdx = nsi.indexOf('StrCpy $StagedNewDir ""', regIdx);
+	const protocolCmdIdx = nsi.indexOf(
+		'WriteRegStr HKCU "Software\\Classes\\risuko\\shell\\open\\command"',
+	);
 	const retireCurrentIdx = nsi.indexOf('Delete "$CurrentDir\\Risuko.exe"');
 	const relocateLegacyMatch = nsi.match(
 		/\$\{AndIf\} \$INSTDIR != \$LegacyDir\r?\n\s+Call UninstallLegacy/,
+	);
+	const uninstallLegacyFn = nsi.slice(
+		nsi.indexOf("Function UninstallLegacy"),
+		nsi.indexOf("Function CheckWritable"),
 	);
 	assert.ok(
 		stageIdx > 0 && regIdx > stageIdx,
 		"registry must commit after staging files",
 	);
 	assert.ok(
-		retireCurrentIdx > regIdx,
-		"old 2.x install must be retired only after new install commits",
+		clearAfterRegIdx > regIdx && clearAfterRegIdx < protocolCmdIdx,
+		"staged rollback marker must clear once InstallLocation is published before protocol writes",
+	);
+	assert.ok(
+		retireCurrentIdx > protocolCmdIdx,
+		"old 2.x install must be retired only after all registration commits",
 	);
 	assert.ok(
 		relocateLegacyMatch && relocateLegacyMatch.index > stageIdx,
 		"legacy relocation must stage new files before running legacy uninstaller",
+	);
+	assert.match(
+		uninstallLegacyFn,
+		/IfFileExists "\$LegacyDir\\Risuko\.exe" fail\r?\n\s+StrCpy \$StagedNewDir ""\r?\n\s+Delete "\$LegacyDir\\Uninstall\.exe"\r?\n\s+RMDir "\$LegacyDir"/,
+		"post-retirement legacy Uninstall.exe cleanup must preserve staged replacement and stay best-effort",
 	);
 	assert.match(nsi, /Delete "\$StagedNewDir\\Risuko\.exe"/);
 	assert.match(nsi, /Delete "\$StagedNewDir\\Uninstall\.exe"/);

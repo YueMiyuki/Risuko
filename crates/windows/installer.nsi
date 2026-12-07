@@ -66,8 +66,11 @@ Section "Install"
   ${EndIf}
   ${If} $LegacyDir != ""
   ${AndIf} $LegacyDir != $CurrentDir
-    IfFileExists "$LegacyDir\Uninstall.exe" 0 failed
+    IfFileExists "$LegacyDir\Uninstall.exe" +2 0
+      IfFileExists "$LegacyDir\Risuko.exe" failed 0
     StrCpy $0 "$LegacyDir\Risuko.exe"
+    Call CheckWritable
+    StrCpy $0 "$LegacyDir\Uninstall.exe"
     Call CheckWritable
   ${EndIf}
   GetTempFileName $0 "$INSTDIR"
@@ -84,6 +87,7 @@ Section "Install"
   SetOutPath "$INSTDIR"
   IfErrors failed
   ${If} $INSTDIR != $CurrentDir
+  ${AndIf} $INSTDIR != $LegacyDir
     StrCpy $StagedNewDir "$INSTDIR"
   ${EndIf}
   File "/oname=Risuko.exe" "@BINARY@"
@@ -95,30 +99,33 @@ Section "Install"
     Call UninstallLegacy
     IfErrors failed
   ${EndIf}
-  ${If} $LegacyDir != ""
-    DeleteRegKey HKCU64 "@LEGACY_KEY@"
-    DeleteRegKey HKCU32 "@LEGACY_KEY@"
-    DeleteRegValue HKCU64 "Software\risuko\Risuko" ""
-    DeleteRegValue HKCU32 "Software\risuko\Risuko" ""
-  ${EndIf}
   ClearErrors
-  CreateShortcut "$SMPROGRAMS\Risuko.lnk" "$INSTDIR\Risuko.exe"
+  WriteRegStr HKCU "@UNINSTALL_KEY@" "InstallLocation" "$INSTDIR"
+  IfErrors failed
+  StrCpy $StagedNewDir ""
   WriteRegStr HKCU "@UNINSTALL_KEY@" "DisplayName" "Risuko"
   WriteRegStr HKCU "@UNINSTALL_KEY@" "DisplayVersion" "@VERSION@"
   WriteRegStr HKCU "@UNINSTALL_KEY@" "Publisher" "YueMiyuki"
   WriteRegStr HKCU "@UNINSTALL_KEY@" "DisplayIcon" "$INSTDIR\Risuko.exe"
   WriteRegStr HKCU "@UNINSTALL_KEY@" "UninstallString" "$\"$INSTDIR\Uninstall.exe$\""
   WriteRegStr HKCU "@UNINSTALL_KEY@" "QuietUninstallString" "$\"$INSTDIR\Uninstall.exe$\" /S"
-  WriteRegStr HKCU "@UNINSTALL_KEY@" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "@UNINSTALL_KEY@" "Architecture" "@ARCH@"
   WriteRegDWORD HKCU "@UNINSTALL_KEY@" "NoModify" 1
   WriteRegDWORD HKCU "@UNINSTALL_KEY@" "NoRepair" 1
+  IfErrors failed
+  ${If} $LegacyDir != ""
+    DeleteRegKey HKCU64 "@LEGACY_KEY@"
+    DeleteRegKey HKCU32 "@LEGACY_KEY@"
+    DeleteRegValue HKCU64 "Software\risuko\Risuko" ""
+    DeleteRegValue HKCU32 "Software\risuko\Risuko" ""
+    ClearErrors
+  ${EndIf}
+  CreateShortcut "$SMPROGRAMS\Risuko.lnk" "$INSTDIR\Risuko.exe"
   WriteRegStr HKCU "@PROTOCOL_KEY@" "" "URL:risuko Protocol"
   WriteRegStr HKCU "@PROTOCOL_KEY@" "URL Protocol" ""
   WriteRegStr HKCU "@PROTOCOL_KEY@\DefaultIcon" "" "$INSTDIR\Risuko.exe,0"
   WriteRegStr HKCU "@PROTOCOL_KEY@\shell\open\command" "" "$\"$INSTDIR\Risuko.exe$\" $\"%1$\""
   IfErrors failed
-  StrCpy $StagedNewDir ""
   ${If} $CurrentDir != ""
   ${AndIf} $CurrentDir != $INSTDIR
     ClearErrors
@@ -145,16 +152,21 @@ SectionEnd
 
 Function UninstallLegacy
   ClearErrors
+  IfFileExists "$LegacyDir\Uninstall.exe" 0 check_gone
   ; _?= waits for the uninstaller; silent mode leaves the data-removal checkbox off
   ExecWait '"$LegacyDir\Uninstall.exe" /S _?=$LegacyDir' $1
-  IfErrors fail
-  StrCmp $1 0 0 fail
   IfFileExists "$LegacyDir\Risuko.exe" fail
+  StrCpy $StagedNewDir ""
   Delete "$LegacyDir\Uninstall.exe"
-  IfErrors fail
   RMDir "$LegacyDir"
   ClearErrors
   Return
+  check_gone:
+    IfFileExists "$LegacyDir\Risuko.exe" fail
+    StrCpy $StagedNewDir ""
+    RMDir "$LegacyDir"
+    ClearErrors
+    Return
   fail:
     SetErrors
 FunctionEnd
