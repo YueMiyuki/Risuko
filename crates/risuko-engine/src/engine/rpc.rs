@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
+use tokio::sync::watch;
 #[cfg(feature = "ws-rpc")]
 use tokio_tungstenite::{tungstenite, WebSocketStream};
 
@@ -127,7 +128,7 @@ pub struct RpcServer {
     manager: Arc<TaskManager>,
     #[cfg(feature = "ws-rpc")]
     events: EventBroadcaster,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown_tx: Option<watch::Sender<()>>,
     rpc_shutdown_tx: tokio::sync::mpsc::Sender<()>,
     compat: RpcCompatMode,
 }
@@ -213,7 +214,7 @@ impl RpcServer {
             .local_addr()
             .map_err(|e| format!("Failed to inspect bound RPC address: {e}"))?;
 
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = watch::channel(());
         self.shutdown_tx = Some(tx);
 
         tracing::info!("RPC server listening on {}", addr);
@@ -221,24 +222,40 @@ impl RpcServer {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = &mut rx => break,
+                    biased;
+                    _ = rx.changed() => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else {
+                        let Ok((stream, peer)) = accepted else {
                             continue;
                         };
+                        let loopback = peer.ip().to_canonical().is_loopback()
+                            && stream.local_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback());
                         let state = state.clone();
+                        let mut stopped = rx.clone();
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req| {
+                            #[cfg(feature = "ws-rpc")]
+                            let ws_stopped = stopped.clone();
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                #[cfg(feature = "ws-rpc")]
+                                let req = {
+                                    let mut req = req;
+                                    if req.headers().contains_key(header::UPGRADE) {
+                                        req.extensions_mut().insert(ws_stopped.clone());
+                                    }
+                                    req
+                                };
                                 let state = state.clone();
-                                async move { Ok::<_, Infallible>(handle_http_request(state, req).await) }
+                                async move { Ok::<_, Infallible>(handle_http_request(state, req, loopback).await) }
                             });
                             let conn = http1::Builder::new().serve_connection(io, svc);
                             #[cfg(feature = "ws-rpc")]
-                            let res = conn.with_upgrades().await;
-                            #[cfg(not(feature = "ws-rpc"))]
-                            let res = conn.await;
-                            let _ = res;
+                            let conn = conn.with_upgrades();
+                            tokio::select! {
+                                biased;
+                                _ = stopped.changed() => {}
+                                _ = conn => {}
+                            }
                         });
                     }
                 }
@@ -249,9 +266,7 @@ impl RpcServer {
     }
 
     pub fn stop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        self.shutdown_tx = None;
     }
 }
 
@@ -263,11 +278,13 @@ fn text_response(status: StatusCode, body: impl Into<Bytes>) -> HttpResponse {
     resp
 }
 
-fn apply_cors_headers(resp: &mut HttpResponse, state: &RpcState, origin: Option<&HeaderValue>) {
+fn apply_cors_headers(
+    resp: &mut HttpResponse,
+    state: &RpcState,
+    allowed_origin: Option<HeaderValue>,
+) {
     let allow_origin = if state.secret.is_empty() {
-        origin
-            .filter(|v| v.to_str().is_ok_and(origin_allowed_without_secret))
-            .cloned()
+        allowed_origin
     } else {
         Some(HeaderValue::from_static("*"))
     };
@@ -280,8 +297,27 @@ fn apply_cors_headers(resp: &mut HttpResponse, state: &RpcState, origin: Option<
     }
 }
 
-async fn handle_http_request(state: RpcState, req: Request<Incoming>) -> HttpResponse {
-    let origin = req.headers().get(header::ORIGIN).cloned();
+async fn handle_http_request(
+    state: RpcState,
+    req: Request<Incoming>,
+    loopback: bool,
+) -> HttpResponse {
+    let headers = req.headers();
+    if let Some(host) = headers.get(header::HOST) {
+        if !host
+            .to_str()
+            .is_ok_and(|h| host_header_allowed(h, &state.bind_host))
+        {
+            return text_response(StatusCode::FORBIDDEN, "Forbidden: invalid Host header");
+        }
+    }
+    let origin = headers.get(header::ORIGIN);
+    let local_app = loopback
+        && origin
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(local_app_origin);
+    let blocked = state.secret.is_empty() && !local_app && browser_request_blocked(headers);
+    let allowed_origin = origin.filter(|_| !blocked).cloned();
 
     if req.method() == Method::OPTIONS {
         let mut resp = text_response(StatusCode::OK, Bytes::new());
@@ -300,30 +336,11 @@ async fn handle_http_request(state: RpcState, req: Request<Incoming>) -> HttpRes
             header::ACCESS_CONTROL_MAX_AGE,
             HeaderValue::from_static("1728000"),
         );
-        apply_cors_headers(&mut resp, &state, origin.as_ref());
+        apply_cors_headers(&mut resp, &state, allowed_origin);
         return resp;
     }
 
-    let mut resp = if let Some(raw) = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-    {
-        if !host_header_allowed(raw, &state.bind_host) {
-            tracing::warn!("Rejected RPC request with disallowed Host header: {raw:?}");
-            text_response(StatusCode::FORBIDDEN, "Forbidden: invalid Host header")
-        } else if state.secret.is_empty() && browser_request_blocked(req.headers()) {
-            tracing::warn!(
-                "Rejected cross-origin browser request to the RPC server without a secret"
-            );
-            text_response(
-                StatusCode::FORBIDDEN,
-                "Forbidden: cross-origin requests need an rpc-secret",
-            )
-        } else {
-            route_http_request(state.clone(), req).await
-        }
-    } else if state.secret.is_empty() && browser_request_blocked(req.headers()) {
+    let mut resp = if blocked {
         tracing::warn!("Rejected cross-origin browser request to the RPC server without a secret");
         text_response(
             StatusCode::FORBIDDEN,
@@ -333,7 +350,7 @@ async fn handle_http_request(state: RpcState, req: Request<Incoming>) -> HttpRes
         route_http_request(state.clone(), req).await
     };
 
-    apply_cors_headers(&mut resp, &state, origin.as_ref());
+    apply_cors_headers(&mut resp, &state, allowed_origin);
     resp
 }
 
@@ -351,6 +368,26 @@ async fn route_http_request(state: RpcState, req: Request<Incoming>) -> HttpResp
             text_response(StatusCode::METHOD_NOT_ALLOWED, "")
         }
         _ => text_response(StatusCode::NOT_FOUND, ""),
+    }
+}
+
+fn local_app_origin(origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    match url.scheme() {
+        "http" | "https" => url.host_str() == Some("tauri.localhost"),
+        "file" | "ftp" | "ws" | "wss" => false,
+        _ => true,
     }
 }
 
@@ -517,6 +554,10 @@ async fn handle_http_get_or_ws(state: RpcState, req: Request<Incoming>) -> HttpR
             let Ok(accept_val) = HeaderValue::from_str(&accept) else {
                 return text_response(StatusCode::INTERNAL_SERVER_ERROR, "");
             };
+            let mut req = req;
+            let Some(mut stopped) = req.extensions_mut().remove::<watch::Receiver<()>>() else {
+                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "");
+            };
             let upgrade_fut = hyper::upgrade::on(req);
             tokio::spawn(async move {
                 if let Ok(upgraded) = upgrade_fut.await {
@@ -526,7 +567,11 @@ async fn handle_http_get_or_ws(state: RpcState, req: Request<Incoming>) -> HttpR
                         None,
                     )
                     .await;
-                    handle_ws_connection(state, ws).await;
+                    tokio::select! {
+                        biased;
+                        _ = stopped.changed() => {}
+                        _ = handle_ws_connection(state, ws) => {}
+                    }
                 }
             });
             let mut resp = text_response(StatusCode::SWITCHING_PROTOCOLS, Bytes::new());
