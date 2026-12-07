@@ -26,6 +26,19 @@ use serde_json::Value;
 
 use crate::ui::theme::RisukoPalette;
 
+#[derive(Clone)]
+pub(super) struct Choice<T>(pub String, pub T);
+
+impl<T: Clone + PartialEq> gpui_kit::component::select::SelectItem for Choice<T> {
+    type Value = T;
+    fn title(&self) -> gpui_kit::SharedString {
+        self.0.clone().into()
+    }
+    fn value(&self) -> &T {
+        &self.1
+    }
+}
+
 pub type UiAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type BoxUiAction = Box<dyn Fn(&mut Window, &mut App)>;
 pub type UiActionArg<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;

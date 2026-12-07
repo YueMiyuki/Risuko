@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::{h_flex, v_flex, Icon, IndexPath, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     canvas, div, px, rgb, App, AppContext as _, Context, Entity, InteractiveElement as _,
@@ -35,7 +36,7 @@ use super::motion::{
     glide_pill, inline_presence, mo_enter, segmented_pill_overlay, spinning_icon, EnterPreset,
 };
 use super::theme::{apply_risuko_theme, font_family_for_pref, font_size_for_pref, RisukoPalette};
-use super::{control_input, copy_to_clipboard, prompt_directory, run_on_core, BoxUiAction};
+use super::{control_input, copy_to_clipboard, prompt_directory, run_on_core, BoxUiAction, Choice};
 
 const SYNC_CATEGORY_IDS: &[&str] = &[
     "appearance",
@@ -166,6 +167,7 @@ pub struct PreferencesView {
     p2p_no_proxy_input: Entity<InputState>,
     doh_url_input: Entity<InputState>,
     bt_tracker_input: Entity<InputState>,
+    rpc_host: Entity<SelectState<Vec<Choice<String>>>>,
     rpc_port_input: Entity<InputState>,
     rpc_secret_input: Entity<InputState>,
     pbh_port_input: Entity<InputState>,
@@ -313,6 +315,7 @@ impl PreferencesView {
             window,
             cx,
         );
+        let rpc_host = Self::rpc_host_select(&config, &t, window, cx);
         let rpc_port_input = mk("16800", "rpc-listen-port", window, cx);
         let rpc_secret_input = mk("", "rpc-secret", window, cx);
         let pbh_port_input = mk("16801", "pbh-listen-port", window, cx);
@@ -401,6 +404,7 @@ impl PreferencesView {
             p2p_no_proxy_input,
             doh_url_input,
             bt_tracker_input,
+            rpc_host,
             rpc_port_input,
             rpc_secret_input,
             pbh_port_input,
@@ -553,6 +557,33 @@ impl PreferencesView {
             .update(cx, |s, cx| s.set_value("", window, cx));
     }
 
+    fn rpc_host_select(
+        cfg: &Value,
+        t: &I18n,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SelectState<Vec<Choice<String>>>> {
+        let host = cfg["rpc-host"].as_str().unwrap_or("127.0.0.1");
+        let mut hosts = vec![
+            Choice(t.t("preferences.rpc-host-local"), "127.0.0.1".into()),
+            Choice(t.t("preferences.rpc-host-all"), "0.0.0.0".into()),
+        ];
+        let index = hosts
+            .iter()
+            .position(|choice| choice.1 == host)
+            .unwrap_or_else(|| {
+                hosts.push(Choice(
+                    t.t_args("preferences.rpc-host-custom", &[("host", host)]),
+                    host.to_owned(),
+                ));
+                hosts.len() - 1
+            });
+        let select =
+            cx.new(|cx| SelectState::new(hosts, Some(IndexPath::default().row(index)), window, cx));
+        cx.observe(&select, |_, _, cx| cx.notify()).detach();
+        select
+    }
+
     fn reload_inputs_from_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.config = self.core.get_config().unwrap_or_else(|_| json!({}));
         let cfg = self.config.clone();
@@ -584,6 +615,7 @@ impl PreferencesView {
             .update(cx, |s, cx| s.set_value(p2p_prof.bypass, window, cx));
         sync_field(&self.doh_url_input, "doh-url", window, cx);
         sync_field(&self.bt_tracker_input, "bt-tracker", window, cx);
+        self.rpc_host = Self::rpc_host_select(&cfg, &self.core.i18n(), window, cx);
         sync_field(&self.rpc_port_input, "rpc-listen-port", window, cx);
         sync_field(&self.rpc_secret_input, "rpc-secret", window, cx);
         sync_field(&self.pbh_port_input, "pbh-listen-port", window, cx);
@@ -802,6 +834,11 @@ impl PreferencesView {
             }
         }
 
+        if let Some(host) = self.rpc_host.read(cx).selected_value() {
+            if *host != self.cfg_str("rpc-host", "127.0.0.1") {
+                map.insert("rpc-host".into(), json!(host));
+            }
+        }
         let current_proxy = self.normalized_proxy();
         let next_proxy = risuko_engine::config::normalize_proxy_config(
             &self.build_updated_proxy(None, None, None, cx),
@@ -2779,6 +2816,10 @@ impl Render for PreferencesView {
                             palette,
                             v_flex()
                                 .gap(px(10.))
+                                .child(v_flex().gap(px(4.))
+                                    .child(field_label(&t.t("preferences.rpc-host"), palette))
+                                    .child(Select::new(&self.rpc_host).accessibility_label(t.t("preferences.rpc-host")))
+                                    .when(self.rpc_host.read(cx).selected_value().is_some_and(|h| !h.eq_ignore_ascii_case("localhost") && !h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())), |col| col.child(div().text_size(px(12.)).text_color(palette.warning).child(t.t("preferences.rpc-host-exposed-tips")))))
                                 .child(port_with_dice(
                                     "dice-rpc-port",
                                     &t.t("preferences.rpc-listen-port"),
