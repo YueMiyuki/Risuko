@@ -6622,6 +6622,9 @@ impl TaskManager {
 
         let mut normalized_uris: Option<Vec<String>> = None;
         if let Some(uris) = patch.uris.as_ref() {
+            if uris.iter().any(|u| u.trim().contains(['\r', '\n'])) {
+                return Err("URIs must not contain line breaks".to_string());
+            }
             let cleaned: Vec<String> = uris
                 .iter()
                 .map(|u| u.trim().to_string())
@@ -13664,6 +13667,36 @@ mod tests {
         let tasks = mgr.tasks.read().await;
         let t = tasks.iter().find(|t| t.gid == "http-magnet").unwrap();
         assert_eq!(t.kind, TaskKind::Http);
+        assert_eq!(t.uris, vec!["https://a.example/file.bin".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn update_task_rejects_multiline_uri() {
+        let mut task = DownloadTask::new_http(
+            "http-multiline".into(),
+            vec!["https://a.example/file.bin".into()],
+            "/dl".into(),
+            None,
+            Map::new(),
+        );
+        task.status = TaskStatus::Paused;
+        let mgr = make_test_manager(vec![task]);
+
+        let err = mgr
+            .update_task(
+                "http-multiline",
+                TaskPatch {
+                    uris: Some(vec![
+                        "https://a.example/one.bin\nhttps://b.example/two.bin".into()
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("multiline uri");
+        assert!(err.contains("line break"), "{err}");
+        let tasks = mgr.tasks.read().await;
+        let t = tasks.iter().find(|t| t.gid == "http-multiline").unwrap();
         assert_eq!(t.uris, vec!["https://a.example/file.bin".to_string()]);
     }
 

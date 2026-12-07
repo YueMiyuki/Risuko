@@ -60,6 +60,15 @@ enum SortDir {
     Desc,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskListCriteria {
+    filter: TaskViewFilter,
+    query: String,
+    tag: Option<String>,
+    sort_by: TaskSortBy,
+    sort_dir: SortDir,
+}
+
 enum OverlaySlot<T> {
     Hidden,
     Open(T),
@@ -155,7 +164,7 @@ pub struct WorkspaceView {
     section: NavSection,
     sidebar_layout: SidebarLayout,
     filter: TaskViewFilter,
-    tasks_filter: TaskViewFilter,
+    tasks_criteria: TaskListCriteria,
     refresh_seq: u64,
     last_top_pill_y: f32,
     last_bottom_pill_y: f32,
@@ -252,15 +261,41 @@ impl WorkspaceView {
         }
     }
 
+    fn current_criteria(&self, cx: &gpui_kit::App) -> TaskListCriteria {
+        TaskListCriteria {
+            filter: self.filter,
+            query: self.search_input.read(cx).value().to_string(),
+            tag: self.selected_tag.clone(),
+            sort_by: self.sort_by,
+            sort_dir: self.sort_dir,
+        }
+    }
+
     fn can_reorder(&self, cx: &gpui_kit::App) -> bool {
-        self.filter == self.tasks_filter
+        let criteria = self.current_criteria(cx);
+        self.tasks_criteria == criteria
             && !matches!(
                 self.filter,
                 TaskViewFilter::Completed | TaskViewFilter::Stopped
             )
             && self.sort_by == TaskSortBy::Default
             && self.selected_tag.is_none()
-            && self.search_input.read(cx).value().is_empty()
+            && criteria.query.is_empty()
+    }
+
+    fn maybe_show_clipboard_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.legal_accepted && std::mem::take(&mut self.clipboard_notice_pending) {
+            toast::info(
+                self.core.i18n().t("preferences.clipboard-watch-notice"),
+                window,
+                cx,
+            );
+            spawn_on_core(&self.core, |core| async move {
+                let _ = core
+                    .save_preference(json!({ "clipboard-watch-notice-seen": true }), false)
+                    .await;
+            });
+        }
     }
 
     fn is_update_busy(&self) -> bool {
@@ -312,7 +347,13 @@ impl WorkspaceView {
             section: NavSection::Tasks,
             sidebar_layout: cfg.sidebar_layout,
             filter: TaskViewFilter::All,
-            tasks_filter: TaskViewFilter::All,
+            tasks_criteria: TaskListCriteria {
+                filter: TaskViewFilter::All,
+                query: String::new(),
+                tag: None,
+                sort_by: TaskSortBy::Default,
+                sort_dir: SortDir::Asc,
+            },
             refresh_seq: 0,
             last_top_pill_y: 0.0,
             last_bottom_pill_y: 0.0,
@@ -354,6 +395,12 @@ impl WorkspaceView {
         windows::register_main_window(window.window_handle(), weak, cx);
         windows::install_shell_runtime(ws.core.clone(), cx);
         ws.focus_handle.focus(window, cx);
+        if ws.legal_accepted && ws.clipboard_notice_pending {
+            cx.spawn_in(window, async move |this, cx| {
+                let _ = this.update_in(cx, |ws, w, cx| ws.maybe_show_clipboard_notice(w, cx));
+            })
+            .detach();
+        }
         ws.refresh_tasks(window, cx);
         ws
     }
@@ -473,11 +520,12 @@ impl WorkspaceView {
     pub fn refresh_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let seq = self.refresh_seq;
-        let filter = self.filter;
-        let query = self.search_input.read(cx).value().to_string();
-        let tag = self.selected_tag.clone().unwrap_or_default();
-        let sort_by = self.sort_by;
-        let sort_desc = self.sort_dir == SortDir::Desc;
+        let criteria = self.current_criteria(cx);
+        let filter = criteria.filter;
+        let query = criteria.query.clone();
+        let tag = criteria.tag.clone().unwrap_or_default();
+        let sort_by = criteria.sort_by;
+        let sort_desc = criteria.sort_dir == SortDir::Desc;
 
         spawn_core_result(
             &self.core,
@@ -492,23 +540,8 @@ impl WorkspaceView {
                     return;
                 }
                 if let Ok(snap) = res {
-                    if ws.legal_accepted && std::mem::take(&mut ws.clipboard_notice_pending) {
-                        toast::info(
-                            ws.core.i18n().t("preferences.clipboard-watch-notice"),
-                            w,
-                            cx,
-                        );
-                        spawn_on_core(&ws.core, |core| async move {
-                            let _ = core
-                                .save_preference(
-                                    json!({ "clipboard-watch-notice-seen": true }),
-                                    false,
-                                )
-                                .await;
-                        });
-                    }
                     ws.tasks = snap.tasks.iter().map(TaskItem::from_value).collect();
-                    ws.tasks_filter = filter;
+                    ws.tasks_criteria = criteria;
                     ws.counts = snap.counts;
                     ws.tags = snap.tags;
                     ws.download_speed = snap.download_speed;
@@ -1152,6 +1185,8 @@ impl WorkspaceView {
                     ws.legal_accepted = false;
                     toast::error(ws.core.i18n().t("app.legal-save-failed"), w, cx);
                     cx.notify();
+                } else {
+                    ws.maybe_show_clipboard_notice(w, cx);
                 }
             },
         );
@@ -1435,8 +1470,18 @@ impl WorkspaceView {
 
     fn run_move_task(&mut self, mv: TaskMove, window: &mut Window, cx: &mut Context<Self>) {
         let page = page_tasks(&self.tasks, self.page, self.page_size);
-        let visible = |gid: &String| page.iter().any(|t| t.gid == *gid);
-        if !self.can_reorder(cx) || !visible(&mv.target) || !mv.gids.iter().all(visible) {
+        let group_of = |gid: &String| {
+            page.iter()
+                .find(|t| t.gid == *gid)
+                .and_then(|t| t.status.reorder_group())
+        };
+        let Some(target_group) = group_of(&mv.target) else {
+            return;
+        };
+        if !self.can_reorder(cx)
+            || mv.gids.is_empty()
+            || !mv.gids.iter().all(|g| group_of(g) == Some(target_group))
+        {
             return;
         }
         spawn_core_result(
@@ -2079,7 +2124,7 @@ impl WorkspaceView {
             NavSection::Tasks => render_tasks_view(
                 TasksViewProps {
                     filter: self.filter,
-                    tasks_filter: self.tasks_filter,
+                    tasks_filter: self.tasks_criteria.filter,
                     tasks: &self.tasks,
                     tags: &self.tags,
                     selected_tag: self.selected_tag.as_deref(),

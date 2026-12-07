@@ -49,7 +49,7 @@ impl LoginDialogView {
         let code_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t.t("sync.login-verify-code-placeholder"))
-                .validate(|value, _| value.chars().count() <= 6)
+                .validate(|value, _| value.trim().chars().count() <= 6)
         });
         if !core.auth_snapshot().is_logged_in {
             email_input.focus_handle(cx).focus(window, cx);

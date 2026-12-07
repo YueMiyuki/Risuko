@@ -121,6 +121,15 @@ impl TaskStatus {
         }
     }
 
+    pub fn reorder_group(&self) -> Option<u8> {
+        match self {
+            Self::Active { .. } => Some(0),
+            Self::Waiting | Self::Paused => Some(1),
+            Self::Scheduled { .. } => Some(2),
+            Self::Complete | Self::Error { .. } | Self::Removed => None,
+        }
+    }
+
     pub fn scheduled_start(&self) -> Option<u64> {
         match self {
             Self::Scheduled { start_at } => *start_at,

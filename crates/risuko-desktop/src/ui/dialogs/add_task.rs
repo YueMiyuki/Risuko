@@ -1438,14 +1438,7 @@ impl AddTaskView {
             ))
     }
 
-    fn render_options(
-        &self,
-        t: &I18n,
-        palette: RisukoPalette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let adv_sample = inline_presence("add-adv-panel", self.show_advanced, 160, 120, window, cx);
+    fn render_dir_history_chips(&self, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
         let mut hist_chips = h_flex().flex_wrap().gap(px(4.));
         for d in &self.dir_history {
             let owned = d.clone();
@@ -1462,6 +1455,17 @@ impl AddTaskView {
                 }),
             ));
         }
+        hist_chips
+    }
+
+    fn render_options(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let adv_sample = inline_presence("add-adv-panel", self.show_advanced, 160, 120, window, cx);
         v_flex()
             .gap(px(8.))
             .child(
@@ -1500,13 +1504,26 @@ impl AddTaskView {
                             palette,
                         )),
                     )
-                    .child(div().w(px(160.)).child(field_box(
-                        t.t("task.task-out"),
-                        control_input(&self.shared.out, palette).disabled(self.busy),
-                        palette,
-                    ))),
+                    .child(
+                        div().w(px(160.)).child(field_box(
+                            t.t("task.task-out"),
+                            div()
+                                .on_action(cx.listener(|this, ev: &InputEnter, w, cx| {
+                                    if ev.secondary && !ev.shift && !input_is_composing(w, cx) {
+                                        cx.stop_propagation();
+                                        this.submit(w, cx);
+                                    }
+                                }))
+                                .child(
+                                    control_input(&self.shared.out, palette).disabled(self.busy),
+                                ),
+                            palette,
+                        )),
+                    ),
             )
-            .when(!self.dir_history.is_empty(), |col| col.child(hist_chips))
+            .when(!self.dir_history.is_empty(), |col| {
+                col.child(self.render_dir_history_chips(palette, cx))
+            })
             .child(
                 h_flex()
                     .justify_between()

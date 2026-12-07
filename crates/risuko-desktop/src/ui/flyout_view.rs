@@ -214,13 +214,13 @@ impl FlyoutView {
         toast::spawn_core(
             &self.core,
             move |core| async move {
-                let mut errors = Vec::new();
+                let mut failed = Vec::new();
                 for uri in uris {
-                    if let Err(e) = core.add_uri(vec![uri], None, None).await {
-                        errors.push(e);
+                    if let Err(e) = core.add_uri(vec![uri.clone()], None, None).await {
+                        failed.push((uri, e));
                     }
                 }
-                errors
+                failed
             },
             window,
             cx,
@@ -231,7 +231,7 @@ impl FlyoutView {
                 }
                 let t = v.core.i18n();
                 match res {
-                    Ok(errors) if errors.is_empty() => {
+                    Ok(failed) if failed.is_empty() => {
                         if owns_req {
                             v.filter = TaskViewFilter::Active;
                             v.close_quick_add(window, cx);
@@ -241,19 +241,26 @@ impl FlyoutView {
                             window,
                             cx,
                         );
-                        if v.filter == v.displayed_filter {
-                            v.refresh(window, cx);
-                        }
+                        v.refresh(window, cx);
                     }
-                    Ok(errors) => {
-                        let msg = errors.join("; ");
+                    Ok(failed) => {
+                        let remaining = failed
+                            .iter()
+                            .map(|(u, _)| u.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let msg = failed
+                            .iter()
+                            .map(|(u, e)| format!("{u}: {e}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
                         toast::error(msg.clone(), window, cx);
                         if owns_req && matches!(v.quick_add, QuickAddState::Open { .. }) {
+                            v.quick_url
+                                .update(cx, |s, cx| s.set_value(remaining, window, cx));
                             v.quick_add = QuickAddState::Open { error: Some(msg) };
                         }
-                        if v.filter == v.displayed_filter {
-                            v.refresh(window, cx);
-                        }
+                        v.refresh(window, cx);
                     }
                     Err(e) => {
                         toast::error(e.clone(), window, cx);

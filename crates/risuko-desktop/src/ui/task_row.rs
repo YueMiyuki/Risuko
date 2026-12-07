@@ -23,42 +23,90 @@ use super::widgets::{pill_badge, progress_bar};
 use super::{icon_button, TaskDensity};
 
 #[derive(Clone)]
-pub(super) struct DraggedTasks(Rc<[String]>);
+pub(super) struct DraggedTasks {
+    gids: Rc<[String]>,
+    group: u8,
+}
 
 #[derive(Clone)]
 pub struct ReorderPage {
     gids: Rc<[String]>,
-    selected: Rc<[String]>,
+    groups: Rc<[Option<u8>]>,
+    selected: Rc<[(String, Option<u8>)]>,
 }
 
 impl ReorderPage {
     pub fn new(tasks: &[TaskItem], selected: &BTreeSet<String>) -> Self {
         let gids: Rc<[String]> = tasks.iter().map(|t| t.gid.clone()).collect();
-        let selected = gids
+        let groups: Rc<[Option<u8>]> = tasks.iter().map(|t| t.status.reorder_group()).collect();
+        let selected = tasks
             .iter()
-            .filter(|g| selected.contains(*g))
-            .cloned()
+            .filter(|t| selected.contains(&t.gid))
+            .map(|t| (t.gid.clone(), t.status.reorder_group()))
             .collect();
-        Self { gids, selected }
+        Self {
+            gids,
+            groups,
+            selected,
+        }
     }
 
-    fn drag(&self, index: usize, selected: bool) -> DraggedTasks {
-        DraggedTasks(if selected {
-            self.selected.clone()
+    fn group_at(&self, index: usize) -> Option<u8> {
+        self.groups.get(index).copied().flatten()
+    }
+
+    fn drag(&self, index: usize, selected: bool) -> Option<DraggedTasks> {
+        let group = self.group_at(index)?;
+        let gids: Rc<[String]> = if selected {
+            let same: Vec<String> = self
+                .selected
+                .iter()
+                .filter(|(_, g)| *g == Some(group))
+                .map(|(gid, _)| gid.clone())
+                .collect();
+            if same.is_empty() {
+                Rc::from([self.gids[index].clone()])
+            } else {
+                same.into()
+            }
         } else {
             Rc::from([self.gids[index].clone()])
-        })
+        };
+        Some(DraggedTasks { gids, group })
     }
 
     fn key_target(&self, index: usize, key: &str) -> Option<usize> {
+        let group = self.group_at(index)?;
+        let first = self.groups.iter().position(|g| *g == Some(group))?;
+        let last = self.groups.iter().rposition(|g| *g == Some(group))?;
         match key {
-            "up" | "left" => index.checked_sub(1),
-            "down" | "right" => Some(index + 1).filter(|i| *i < self.gids.len()),
-            "home" => Some(0),
-            "end" => self.gids.len().checked_sub(1),
+            "up" | "left" => index
+                .checked_sub(1)
+                .filter(|i| self.group_at(*i) == Some(group)),
+            "down" | "right" => Some(index + 1).filter(|i| self.group_at(*i) == Some(group)),
+            "home" => Some(first),
+            "end" => Some(last),
             _ => None,
         }
         .filter(|i| *i != index)
+    }
+
+    fn group_position(&self, index: usize) -> (usize, usize) {
+        let Some(group) = self.group_at(index) else {
+            return (1, 1);
+        };
+        let first = self
+            .groups
+            .iter()
+            .position(|g| *g == Some(group))
+            .unwrap_or(index);
+        let len = self
+            .groups
+            .iter()
+            .filter(|g| **g == Some(group))
+            .count()
+            .max(1);
+        (index.saturating_sub(first) + 1, len)
     }
 }
 
@@ -395,54 +443,58 @@ fn render_drag_handle(
     t: &I18n,
     palette: RisukoPalette,
     dispatch: &Dispatch,
-) -> impl IntoElement {
+) -> Option<AnyElement> {
     let task = props.task;
-    let drag = page.drag(index, props.selected);
-    let label = if drag.0.len() > 1 {
-        format!("{} ({})", task.name, drag.0.len())
+    let drag = page.drag(index, props.selected)?;
+    let (pos, total) = page.group_position(index);
+    let label = if drag.gids.len() > 1 {
+        format!("{} ({})", task.name, drag.gids.len())
     } else {
         task.name.clone()
     };
     let d_move = dispatch.clone();
-    h_flex()
-        .id(SharedString::from(format!("drag-{}", task.gid)))
-        .w(px(18.))
-        .h(px(18.))
-        .items_center()
-        .justify_center()
-        .text_color(palette.text_3)
-        .opacity(0.0)
-        .group_hover(group.clone(), |s| s.opacity(0.55))
-        .focusable()
-        .tab_stop(true)
-        .role(Role::Slider)
-        .aria_label(t.t("task.reorder-handle"))
-        .aria_orientation(Orientation::Vertical)
-        .aria_min_numeric_value(1.)
-        .aria_max_numeric_value(page.gids.len() as f64)
-        .aria_numeric_value((index + 1) as f64)
-        .cursor_grab()
-        .focus(move |s| s.opacity(1.).text_color(palette.primary))
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .on_drag(drag, move |_, _, _, cx| {
-            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(label.clone()))
-        })
-        .on_key_down(move |event, window, cx| {
-            if let Some(to) = page.key_target(index, &event.keystroke.key) {
-                d_move(
-                    WorkspaceAction::MoveTask(TaskMove {
-                        gids: vec![page.gids[index].clone()],
-                        target: page.gids[to].clone(),
-                        after: to > index,
-                    }),
-                    window,
-                    cx,
-                );
-                window.prevent_default();
-                cx.stop_propagation();
-            }
-        })
-        .child(Icon::new(IconName::GripVertical).size(px(14.)))
+    Some(
+        h_flex()
+            .id(SharedString::from(format!("drag-{}", task.gid)))
+            .w(px(18.))
+            .h(px(18.))
+            .items_center()
+            .justify_center()
+            .text_color(palette.text_3)
+            .opacity(0.0)
+            .group_hover(group.clone(), |s| s.opacity(0.55))
+            .focusable()
+            .tab_stop(true)
+            .role(Role::Slider)
+            .aria_label(t.t("task.reorder-handle"))
+            .aria_orientation(Orientation::Vertical)
+            .aria_min_numeric_value(1.)
+            .aria_max_numeric_value(total as f64)
+            .aria_numeric_value(pos as f64)
+            .cursor_grab()
+            .focus(move |s| s.opacity(1.).text_color(palette.primary))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_drag(drag, move |_, _, _, cx| {
+                cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(label.clone()))
+            })
+            .on_key_down(move |event, window, cx| {
+                if let Some(to) = page.key_target(index, &event.keystroke.key) {
+                    d_move(
+                        WorkspaceAction::MoveTask(TaskMove {
+                            gids: vec![page.gids[index].clone()],
+                            target: page.gids[to].clone(),
+                            after: to > index,
+                        }),
+                        window,
+                        cx,
+                    );
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            })
+            .child(Icon::new(IconName::GripVertical).size(px(14.)))
+            .into_any_element(),
+    )
 }
 
 fn render_row_header(
@@ -476,11 +528,12 @@ fn render_row_header(
                 .gap(px(7.))
                 .flex_1()
                 .min_w_0()
-                .when_some(props.reorder.clone(), |el, (page, index)| {
-                    el.child(render_drag_handle(
-                        props, page, index, group, t, palette, dispatch,
-                    ))
-                })
+                .when_some(
+                    props.reorder.clone().and_then(|(page, index)| {
+                        render_drag_handle(props, page, index, group, t, palette, dispatch)
+                    }),
+                    |el, handle| el.child(handle),
+                )
                 .child(dot)
                 .child(
                     div()
@@ -628,6 +681,7 @@ fn dispatch_row_double_click(
 fn attach_drop_handlers(
     row: Stateful<Div>,
     gid: &str,
+    target_group: u8,
     palette: RisukoPalette,
     dispatch: &Dispatch,
 ) -> Stateful<Div> {
@@ -640,9 +694,9 @@ fn attach_drop_handlers(
     row.relative()
         .on_prepaint(move |bounds, _, _| measure.set(bounds.center().y))
         .can_drop(move |value, _, _| {
-            value
-                .downcast_ref::<DraggedTasks>()
-                .is_some_and(|drag| !drag.0.contains(&check_target))
+            value.downcast_ref::<DraggedTasks>().is_some_and(|drag| {
+                drag.group == target_group && !drag.gids.contains(&check_target)
+            })
         })
         .drag_over::<DraggedTasks>(move |style, _, window, _| {
             if window.mouse_position().y > indicator.get() {
@@ -655,7 +709,7 @@ fn attach_drop_handlers(
         .on_drop(move |drag: &DraggedTasks, window, cx| {
             d_move(
                 WorkspaceAction::MoveTask(TaskMove {
-                    gids: drag.0.to_vec(),
+                    gids: drag.gids.to_vec(),
                     target: target.clone(),
                     after: window.mouse_position().y > midpoint.get(),
                 }),
@@ -799,7 +853,53 @@ pub fn render_task_row(
         },
     );
     if props.reorder.is_some() {
-        row = attach_drop_handlers(row, &task.gid, palette, dispatch);
+        if let Some(target_group) = task.status.reorder_group() {
+            row = attach_drop_handlers(row, &task.gid, target_group, palette, dispatch);
+        }
     }
     row.child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+
+    use super::ReorderPage;
+    use crate::ui::model::TaskItem;
+
+    fn task(gid: &str, status: &str) -> TaskItem {
+        TaskItem::from_value(&json!({
+            "gid": gid,
+            "status": status,
+            "files": [{ "path": format!("/dl/{gid}.bin"), "length": "10", "completedLength": "5" }]
+        }))
+    }
+
+    #[test]
+    fn reorder_page_keeps_drag_and_keyboard_within_status_group() {
+        let tasks = vec![
+            task("a1", "active"),
+            task("a2", "active"),
+            task("w1", "waiting"),
+            task("w2", "paused"),
+            task("c1", "complete"),
+        ];
+        let sel = BTreeSet::from(["a1".to_string(), "w1".to_string()]);
+        let page = ReorderPage::new(&tasks, &sel);
+
+        assert_eq!(page.key_target(0, "down"), Some(1));
+        assert_eq!(page.key_target(1, "down"), None);
+        assert_eq!(page.key_target(1, "end"), None);
+        assert_eq!(page.key_target(2, "up"), None);
+        assert_eq!(page.key_target(2, "down"), Some(3));
+        assert_eq!(page.key_target(3, "home"), Some(2));
+        assert_eq!(page.key_target(4, "up"), None);
+
+        let drag_a = page.drag(0, true).expect("active drag");
+        assert_eq!(drag_a.gids.as_ref(), &["a1".to_string()]);
+        assert_eq!(drag_a.group, 0);
+        assert!(page.drag(4, false).is_none());
+    }
 }

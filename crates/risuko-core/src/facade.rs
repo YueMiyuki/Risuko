@@ -1450,18 +1450,28 @@ impl RisukoCore {
                     Vec::new()
                 };
                 let task_clone = t.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                let cleanup_res = tokio::task::spawn_blocking(move || {
+                    let mut first_err: Option<String> = None;
                     for target in &targets {
-                        let _ = torrent_ops::trash_task_file(target, allow_clean, |p| {
+                        if let Err(e) = torrent_ops::trash_task_file(target, allow_clean, |p| {
                             busy_paths.contains(p) || engine::is_part_claimed(p)
-                        });
+                        }) {
+                            first_err.get_or_insert(e);
+                        }
                     }
                     if !empty_subdirs.is_empty() {
                         torrent_ops::prune_empty_dirs(&empty_subdirs);
                     }
                     let _ = torrent_ops::cleanup_torrent_sidecars_for_task(&task_clone);
+                    first_err
                 })
                 .await;
+                self.policies.emit(CoreEvent::TaskListChanged);
+                return match cleanup_res {
+                    Ok(Some(err)) => Err(err),
+                    Ok(None) => Ok(()),
+                    Err(err) => Err(err.to_string()),
+                };
             }
         }
         self.policies.emit(CoreEvent::TaskListChanged);

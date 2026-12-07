@@ -188,6 +188,15 @@ pub(crate) async fn download_update(
     verifier.finalize().map_err(|_| DownloadError::Signature)?;
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
+    #[cfg(target_os = "linux")]
+    if filename.ends_with(".AppImage") {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&temp)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(perms.mode() | 0o100);
+        std::fs::set_permissions(&temp, perms).map_err(|e| e.to_string())?;
+    }
     temp.persist_noclobber(&destination)
         .map_err(|e| e.to_string())?;
     Ok(destination)
