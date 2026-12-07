@@ -260,6 +260,29 @@ test("renderNsisScript escapes special characters, writes Windows uninstall key,
 		/WriteRegStr HKCU "Software\\Classes\\risuko\\shell\\open\\command" "" "\$\\"(\$INSTDIR)\\Risuko\.exe\$\\" \$\\"%1\$\\""/,
 	);
 	assert.match(nsi, /DeleteRegKey HKCU "Software\\Classes\\risuko"/);
+
+	const stageIdx = nsi.indexOf('File "/oname=Risuko.exe"');
+	const regIdx = nsi.indexOf(
+		'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko" "InstallLocation"',
+	);
+	const retireCurrentIdx = nsi.indexOf('Delete "$CurrentDir\\Risuko.exe"');
+	const relocateLegacyMatch = nsi.match(
+		/\$\{AndIf\} \$INSTDIR != \$LegacyDir\r?\n\s+Call UninstallLegacy/,
+	);
+	assert.ok(
+		stageIdx > 0 && regIdx > stageIdx,
+		"registry must commit after staging files",
+	);
+	assert.ok(
+		retireCurrentIdx > regIdx,
+		"old 2.x install must be retired only after new install commits",
+	);
+	assert.ok(
+		relocateLegacyMatch && relocateLegacyMatch.index > stageIdx,
+		"legacy relocation must stage new files before running legacy uninstaller",
+	);
+	assert.match(nsi, /Delete "\$StagedNewDir\\Risuko\.exe"/);
+	assert.match(nsi, /Delete "\$StagedNewDir\\Uninstall\.exe"/);
 });
 
 test("isSameFile checks file identity instead of lowercasing paths", () => {
