@@ -326,6 +326,21 @@ test("renderNsisScript escapes special characters, writes Windows uninstall key,
 		/IfFileExists "\$LegacyDir\\Risuko\.exe" fail\r?\n\s+StrCpy \$StagedNewDir ""\r?\n\s+Delete "\$LegacyDir\\Uninstall\.exe"\r?\n\s+RMDir "\$LegacyDir"/,
 		"post-retirement legacy Uninstall.exe cleanup must preserve staged replacement and stay best-effort",
 	);
+	assert.match(
+		onInitFn,
+		/IfFileExists "\$PrevDir\\Risuko\.exe" \+2 0\r?\n\s+StrCpy \$PrevDir ""/,
+		".onInit must ignore PreviousInstallLocation when Risuko.exe is no longer present there",
+	);
+	assert.match(
+		nsi,
+		/IfFileExists "\$CurrentDir\\Risuko\.exe" 0 skip_retire_current/,
+		"retiring CurrentDir must verify Risuko.exe exists before deleting Uninstall.exe",
+	);
+	assert.match(
+		nsi,
+		/IfFileExists "\$PrevDir\\Risuko\.exe" 0 skip_retire_prev/,
+		"retiring PrevDir must verify Risuko.exe exists before deleting Uninstall.exe",
+	);
 	assert.match(nsi, /Delete "\$StagedNewDir\\Risuko\.exe"/);
 	assert.match(nsi, /Delete "\$StagedNewDir\\Uninstall\.exe"/);
 });

@@ -40,6 +40,8 @@ Function .onInit
   ${EndIf}
   ${If} $PrevDir != ""
     GetFullPathName $PrevDir "$PrevDir"
+    IfFileExists "$PrevDir\Risuko.exe" +2 0
+      StrCpy $PrevDir ""
   ${EndIf}
   StrCmp $INSTDIR "" 0 done
   StrCpy $INSTDIR "$CurrentDir"
@@ -65,18 +67,22 @@ Section "Install"
   ${EndIf}
   ${If} $CurrentDir != ""
   ${AndIf} $CurrentDir != $INSTDIR
+    IfFileExists "$CurrentDir\Risuko.exe" 0 skip_check_current
     StrCpy $0 "$CurrentDir\Risuko.exe"
     Call CheckWritable
     StrCpy $0 "$CurrentDir\Uninstall.exe"
     Call CheckWritable
+    skip_check_current:
   ${EndIf}
   ${If} $PrevDir != ""
   ${AndIf} $PrevDir != $INSTDIR
   ${AndIf} $PrevDir != $CurrentDir
+    IfFileExists "$PrevDir\Risuko.exe" 0 skip_check_prev
     StrCpy $0 "$PrevDir\Risuko.exe"
     Call CheckWritable
     StrCpy $0 "$PrevDir\Uninstall.exe"
     Call CheckWritable
+    skip_check_prev:
   ${EndIf}
   ${If} $LegacyDir != ""
   ${AndIf} $LegacyDir != $CurrentDir
@@ -150,22 +156,26 @@ Section "Install"
   IfErrors failed
   ${If} $CurrentDir != ""
   ${AndIf} $CurrentDir != $INSTDIR
+    IfFileExists "$CurrentDir\Risuko.exe" 0 skip_retire_current
     ClearErrors
     Delete "$CurrentDir\Risuko.exe"
     IfErrors failed
     Delete "$CurrentDir\Uninstall.exe"
     IfErrors failed
     RMDir "$CurrentDir"
+    skip_retire_current:
   ${EndIf}
   ${If} $PrevDir != ""
   ${AndIf} $PrevDir != $INSTDIR
   ${AndIf} $PrevDir != $CurrentDir
+    IfFileExists "$PrevDir\Risuko.exe" 0 skip_retire_prev
     ClearErrors
     Delete "$PrevDir\Risuko.exe"
     IfErrors failed
     Delete "$PrevDir\Uninstall.exe"
     IfErrors failed
     RMDir "$PrevDir"
+    skip_retire_prev:
   ${EndIf}
   DeleteRegValue HKCU "@UNINSTALL_KEY@" "PreviousInstallLocation"
   ClearErrors

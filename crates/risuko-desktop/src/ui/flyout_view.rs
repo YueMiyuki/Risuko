@@ -908,6 +908,13 @@ fn starts_with_uri_scheme(s: &str) -> bool {
         "thunder://",
         "qqdl://",
         "flashget://",
+        "adc://",
+        "adcs://",
+        "dchub://",
+        "nmdc://",
+        "gnutella:",
+        "gnet:",
+        "g2:",
         "nzb://",
         "risuko://",
     ];
@@ -932,14 +939,23 @@ fn next_uri_boundary(line: &str) -> usize {
     line.len()
 }
 
-fn ed2k_token_len(rest: &str) -> usize {
-    let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
-    let line = &rest[..line_end];
-    let limit = next_uri_boundary(line);
-    let Some(first_end) = line[..limit].find("|/") else {
-        return limit;
+fn is_complete_ed2k_record(candidate: &str) -> bool {
+    let Some(body) = candidate
+        .get(..13)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ed2k://|file|"))
+        .then(|| candidate[13..].strip_suffix("|/"))
+        .flatten()
+    else {
+        return false;
     };
-    let mut end = first_end + 2;
+    let mut parts = body.split('|');
+    let (Some(_name), Some(size), Some(hash)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    size.parse::<u64>().is_ok() && hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn consume_ed2k_sources(line: &str, mut end: usize, limit: usize) -> usize {
     while line[end..limit]
         .get(..9)
         .is_some_and(|p| p.eq_ignore_ascii_case("|sources,"))
@@ -949,6 +965,21 @@ fn ed2k_token_len(rest: &str) -> usize {
         end += 9 + tail[..seg_end].find("|/").map_or(seg_end, |idx| idx + 2);
     }
     end
+}
+
+fn ed2k_token_len(rest: &str) -> usize {
+    let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+    let line = &rest[..line_end];
+    if let Some(first_end) = line.find("|/") {
+        if is_complete_ed2k_record(&line[..first_end + 2]) {
+            return consume_ed2k_sources(line, first_end + 2, line.len());
+        }
+    }
+    let limit = next_uri_boundary(line);
+    match line[..limit].find("|/") {
+        Some(first_end) => consume_ed2k_sources(line, first_end + 2, limit),
+        None => limit,
+    }
 }
 
 fn split_quick_add_uris(raw: &str) -> Vec<String> {
@@ -1118,6 +1149,22 @@ mod tests {
             vec![
                 "ed2k://|file|bad1".to_string(),
                 "ed2k://|file|bad2".to_string(),
+            ]
+        );
+        let scheme_word_in_name =
+            "ed2k://|file|Guide magnet: links.zip|123|0123456789abcdef0123456789abcdef|/";
+        assert_eq!(
+            split_quick_add_uris(&format!("{scheme_word_in_name} https://example.com/c.zip")),
+            vec![
+                scheme_word_in_name.to_string(),
+                "https://example.com/c.zip".to_string(),
+            ]
+        );
+        assert_eq!(
+            split_quick_add_uris("ed2k://|file|bad adc://hub.example:411/file"),
+            vec![
+                "ed2k://|file|bad".to_string(),
+                "adc://hub.example:411/file".to_string(),
             ]
         );
     }
