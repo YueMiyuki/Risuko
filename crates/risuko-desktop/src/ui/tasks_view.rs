@@ -6,9 +6,10 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, radians, Animation, AnimationExt as _, AnyElement, App, Div, DragMoveEvent, Entity,
-    Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    div, px, radians, Animation, AnimationExt as _, AnyElement, App, Bounds, Div, DragMoveEvent,
+    Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
@@ -561,6 +562,91 @@ fn render_pagination(
         )
 }
 
+#[derive(Default)]
+struct DragEdgeScroll {
+    bounds: Option<Bounds<Pixels>>,
+    running: bool,
+}
+
+fn drag_edge_step(bounds: Bounds<Pixels>, pos: gpui_kit::Point<Pixels>) -> f32 {
+    if !bounds.contains(&pos) {
+        return 0.0;
+    }
+    if pos.y < bounds.top() + px(44.) {
+        14.0
+    } else if pos.y > bounds.bottom() - px(44.) {
+        -14.0
+    } else {
+        0.0
+    }
+}
+
+fn step_drag_scroll(scroll: &ScrollHandle, step_y: f32) -> bool {
+    let mut offset = scroll.offset();
+    let prev_y = offset.y;
+    offset.y = (offset.y + px(step_y)).clamp(-scroll.max_offset().y, px(0.));
+    if offset.y == prev_y {
+        return false;
+    }
+    scroll.set_offset(offset);
+    true
+}
+
+fn handle_drag_edge_move(
+    ev: &DragMoveEvent<DraggedTasks>,
+    edge: &Entity<DragEdgeScroll>,
+    scroll: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let step_y = drag_edge_step(ev.bounds, ev.event.position);
+    let mut start_loop = false;
+    edge.update(cx, |state, _| {
+        state.bounds = Some(ev.bounds);
+        if step_y != 0.0 && !state.running {
+            state.running = true;
+            start_loop = true;
+        }
+    });
+    if !start_loop {
+        return;
+    }
+    if !step_drag_scroll(scroll, step_y) {
+        edge.update(cx, |state, _| state.running = false);
+        return;
+    }
+    let edge_loop = edge.clone();
+    let scroll_loop = scroll.clone();
+    window
+        .spawn(cx, async move |cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(32))
+                .await;
+            let keep = cx
+                .update(|window, cx| {
+                    let step = if cx.has_active_drag() {
+                        edge_loop
+                            .read(cx)
+                            .bounds
+                            .map_or(0.0, |b| drag_edge_step(b, window.mouse_position()))
+                    } else {
+                        0.0
+                    };
+                    if step == 0.0 || !step_drag_scroll(&scroll_loop, step) {
+                        edge_loop.update(cx, |s, _| s.running = false);
+                        return false;
+                    }
+                    window.refresh();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+}
+
 fn render_task_list(
     props: &TasksViewProps<'_>,
     current_page: &[TaskItem],
@@ -614,23 +700,17 @@ fn render_task_list(
         .use_state(cx, |_, _| ScrollHandle::new())
         .read(cx)
         .clone();
+    let edge = window.use_state(cx, |_, _| DragEdgeScroll::default());
     let mut rows = v_flex()
         .id("tasks-list-scroll")
         .flex_1()
         .overflow_y_scroll()
         .track_scroll(&scroll)
         .when(props.can_reorder, |el| {
-            el.on_drag_move(move |ev: &DragMoveEvent<DraggedTasks>, _, _| {
-                let p = ev.event.position;
-                if ev.bounds.contains(&p) {
-                    let mut offset = scroll.offset();
-                    if p.y < ev.bounds.top() + px(44.) {
-                        offset.y = (offset.y + px(14.)).min(px(0.));
-                    } else if p.y > ev.bounds.bottom() - px(44.) {
-                        offset.y = (offset.y - px(14.)).max(-scroll.max_offset().y);
-                    }
-                    scroll.set_offset(offset);
-                }
+            let edge = edge.clone();
+            let scroll = scroll.clone();
+            el.on_drag_move(move |ev: &DragMoveEvent<DraggedTasks>, window, cx| {
+                handle_drag_edge_move(ev, &edge, &scroll, window, cx);
             })
         })
         .px(mx)

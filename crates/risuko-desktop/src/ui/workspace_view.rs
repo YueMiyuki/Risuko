@@ -301,7 +301,9 @@ impl WorkspaceView {
     fn is_update_busy(&self) -> bool {
         matches!(
             self.update_state,
-            AboutUpdateState::Checking | AboutUpdateState::Downloading(_)
+            AboutUpdateState::Checking
+                | AboutUpdateState::Confirming { .. }
+                | AboutUpdateState::Downloading(_)
         )
     }
 
@@ -1753,7 +1755,10 @@ impl WorkspaceView {
             t.t("app.update-available"),
             info.version.trim_start_matches(['v', 'V'])
         );
-        self.update_state = available_state.clone();
+        self.update_state = AboutUpdateState::Confirming {
+            version: info.version.clone(),
+            url: info.url.clone(),
+        };
         cx.notify();
         let confirm = window.prompt(
             PromptLevel::Info,

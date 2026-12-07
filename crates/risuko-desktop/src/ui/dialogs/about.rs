@@ -19,6 +19,7 @@ use crate::ui::widgets::{pill_badge, status_banner, IconBtn, UiBtn};
 pub enum AboutUpdateState {
     Idle,
     Checking,
+    Confirming { version: String, url: String },
     Available { version: String, url: String },
     Downloading(String),
     Downloaded(String),
@@ -47,7 +48,8 @@ fn render_update_banner(
         AboutUpdateState::Failed(msg) => {
             Some(status_banner(msg.clone(), true, palette).into_any_element())
         }
-        AboutUpdateState::Available { version: v, url } => {
+        AboutUpdateState::Available { version: v, url }
+        | AboutUpdateState::Confirming { version: v, url } => {
             let d = dispatch.clone();
             let u = url.clone();
             Some(
@@ -249,7 +251,9 @@ pub fn render_about_dialog(
 
     let checking = matches!(
         update,
-        AboutUpdateState::Checking | AboutUpdateState::Downloading(_)
+        AboutUpdateState::Checking
+            | AboutUpdateState::Confirming { .. }
+            | AboutUpdateState::Downloading(_)
     );
     let update_banner = render_update_banner(t, palette, update, dispatch, cx);
     let d_upd = dispatch.clone();

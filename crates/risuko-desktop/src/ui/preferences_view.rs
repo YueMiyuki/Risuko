@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -541,6 +541,7 @@ pub struct PreferencesView {
     upload_jobs_count: usize,
     confirm_action: Option<PrefConfirmAction>,
     busy: PrefBusy,
+    pending_patches: VecDeque<Value>,
     on_config_changed: BoxUiAction,
     on_open_login: BoxUiAction,
 }
@@ -632,6 +633,7 @@ impl PreferencesView {
             upload_jobs_count: 0,
             confirm_action: None,
             busy: PrefBusy::Idle,
+            pending_patches: VecDeque::new(),
             on_config_changed: Box::new(on_config_changed),
             on_open_login: Box::new(on_open_login),
         };
@@ -865,6 +867,7 @@ impl PreferencesView {
 
     pub fn save_patch(&mut self, patch: Value, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy == PrefBusy::Saving {
+            self.pending_patches.push_back(patch);
             return;
         }
         let acquired_saving = self.busy == PrefBusy::Idle;
@@ -914,6 +917,9 @@ impl PreferencesView {
                         }
                     }
                     Err(e) => toast::error(e, w, cx),
+                }
+                if let Some(next) = v.pending_patches.pop_front() {
+                    v.save_patch(next, w, cx);
                 }
                 cx.notify();
             },

@@ -199,7 +199,7 @@ impl FlyoutView {
             return;
         }
         let raw = self.quick_url.read(cx).value().to_string();
-        let uris: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+        let uris = split_quick_add_uris(&raw);
         if uris.is_empty() {
             let t = self.core.i18n();
             toast::warning(t.t("task.new-task-uris-required"), window, cx);
@@ -896,6 +896,28 @@ fn status_icon(status: &TaskStatus) -> IconName {
     }
 }
 
+fn split_quick_add_uris(raw: &str) -> Vec<String> {
+    let mut uris = Vec::new();
+    let mut rest = raw.trim_start();
+    while !rest.is_empty() {
+        let len = if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ed2k://"))
+        {
+            let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+            rest[..line_end].find("|/").map_or(line_end, |idx| idx + 2)
+        } else {
+            rest.find(char::is_whitespace).unwrap_or(rest.len())
+        };
+        let token = rest[..len].trim();
+        if !token.is_empty() {
+            uris.push(token.to_owned());
+        }
+        rest = rest[len..].trim_start();
+    }
+    uris
+}
+
 fn toggle_icon(op: TaskToggleOp) -> IconName {
     match op {
         TaskToggleOp::StopSeeding => IconName::Square,
@@ -1007,4 +1029,31 @@ fn render_empty_state(search_q: &str, t: &I18n, palette: RisukoPalette) -> Div {
                 t.t("app.flyout-no-match")
             },
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_quick_add_uris;
+
+    #[test]
+    fn quick_add_splits_whitespace_while_preserving_ed2k_spaces() {
+        let ed2k = "ed2k://|file|My File Name.zip|12345|0123456789abcdef0123456789abcdef|/";
+        let input = format!("{ed2k} https://example.com/a.zip\nhttps://example.com/b.iso");
+        let parsed = split_quick_add_uris(&input);
+        assert_eq!(
+            parsed,
+            vec![
+                ed2k.to_string(),
+                "https://example.com/a.zip".to_string(),
+                "https://example.com/b.iso".to_string(),
+            ]
+        );
+        let rejoined = parsed.join(" ");
+        assert_eq!(split_quick_add_uris(&rejoined), parsed);
+        let with_broken_line = format!("ed2k://|file|incomplete\n{ed2k}");
+        assert_eq!(
+            split_quick_add_uris(&with_broken_line),
+            vec!["ed2k://|file|incomplete".to_string(), ed2k.to_string()]
+        );
+    }
 }

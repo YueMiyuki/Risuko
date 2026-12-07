@@ -1398,10 +1398,22 @@ impl AddTaskView {
             .child(queue_area)
     }
 
-    fn render_advanced_options(&self, opacity: f32, t: &I18n, palette: RisukoPalette) -> Div {
+    fn render_advanced_options(
+        &self,
+        opacity: f32,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         v_flex()
             .gap(px(6.))
             .opacity(opacity)
+            .on_action(cx.listener(|this, ev: &InputEnter, w, cx| {
+                if ev.secondary && !ev.shift && !input_is_composing(w, cx) {
+                    cx.stop_propagation();
+                    this.submit(w, cx);
+                }
+            }))
             .child(
                 h_flex()
                     .gap(px(8.))
@@ -1560,6 +1572,7 @@ impl AddTaskView {
                     adv_sample.progress.clamp(0.0, 1.0),
                     t,
                     palette,
+                    cx,
                 ))
             })
     }
