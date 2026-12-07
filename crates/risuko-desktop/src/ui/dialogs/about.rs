@@ -1,14 +1,17 @@
+use std::time::Duration;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, img, px, rgba, App, Div, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    div, img, px, rgba, Animation, AnimationExt as _, App, Div, InteractiveElement as _,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _,
 };
 use risuko_core::i18n::I18n;
 
 use crate::ui::action::{Dispatch, ModalAction, WorkspaceAction};
-use crate::ui::motion::{mo_enter, EnterPreset};
+use crate::ui::motion::risuko_ease_out;
 use crate::ui::theme::RisukoPalette;
 use crate::ui::widgets::{pill_badge, status_banner, IconBtn, UiBtn};
 
@@ -16,7 +19,10 @@ use crate::ui::widgets::{pill_badge, status_banner, IconBtn, UiBtn};
 pub enum AboutUpdateState {
     Idle,
     Checking,
+    Confirming { version: String, url: String },
     Available { version: String, url: String },
+    Downloading(String),
+    Downloaded(String),
     UpToDate,
     Failed(String),
 }
@@ -33,13 +39,17 @@ fn render_update_banner(
         AboutUpdateState::Checking => {
             Some(status_banner(t.t("app.update-checking"), false, palette).into_any_element())
         }
+        AboutUpdateState::Downloading(msg) | AboutUpdateState::Downloaded(msg) => {
+            Some(status_banner(msg.clone(), false, palette).into_any_element())
+        }
         AboutUpdateState::UpToDate => {
             Some(status_banner(t.t("app.update-unavailable"), false, palette).into_any_element())
         }
         AboutUpdateState::Failed(msg) => {
             Some(status_banner(msg.clone(), true, palette).into_any_element())
         }
-        AboutUpdateState::Available { version: v, url } => {
+        AboutUpdateState::Available { version: v, url }
+        | AboutUpdateState::Confirming { version: v, url } => {
             let d = dispatch.clone();
             let u = url.clone();
             Some(
@@ -129,22 +139,43 @@ fn render_about_header(
     dispatch: &Dispatch,
     cx: &App,
 ) -> Div {
-    let logo_box = mo_enter(
-        h_flex()
-            .w(px(60.))
-            .h(px(60.))
-            .rounded(px(16.))
-            .bg(palette.surface_1)
-            .border_1()
-            .border_color(palette.border_strong)
-            .shadow_md()
-            .items_center()
-            .justify_center()
-            .child(img("logo.svg").size(px(40.))),
-        "about-logo-pop",
-        EnterPreset::LogoPop,
-        cx,
-    );
+    let logo_box = h_flex()
+        .size(px(60.))
+        .items_center()
+        .justify_center()
+        .child(if cx.reduce_motion() {
+            h_flex()
+                .size(px(60.))
+                .rounded(px(16.))
+                .bg(palette.surface_1)
+                .border_1()
+                .border_color(palette.border_strong)
+                .shadow_md()
+                .items_center()
+                .justify_center()
+                .child(img("logo.svg").size(px(40.)))
+                .into_any_element()
+        } else {
+            h_flex()
+                .rounded(px(16.))
+                .bg(palette.surface_1)
+                .border_1()
+                .border_color(palette.border_strong)
+                .shadow_md()
+                .items_center()
+                .justify_center()
+                .with_animation(
+                    "about-logo-pop",
+                    Animation::new(Duration::from_millis(420)).with_easing(risuko_ease_out()),
+                    |el, p| {
+                        let scale = 0.86 + 0.14 * p;
+                        el.size(px(60. * scale))
+                            .opacity(p)
+                            .child(img("logo.svg").size(px(40. * scale)))
+                    },
+                )
+                .into_any_element()
+        });
     let d_cls = dispatch.clone();
     v_flex()
         .relative()
@@ -218,7 +249,12 @@ pub fn render_about_dialog(
         chips = chips.child(pill_badge(feat, palette.text_2, palette.surface_2));
     }
 
-    let checking = matches!(update, AboutUpdateState::Checking);
+    let checking = matches!(
+        update,
+        AboutUpdateState::Checking
+            | AboutUpdateState::Confirming { .. }
+            | AboutUpdateState::Downloading(_)
+    );
     let update_banner = render_update_banner(t, palette, update, dispatch, cx);
     let d_upd = dispatch.clone();
     let d_cp = dispatch.clone();

@@ -4,15 +4,14 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Enter as InputEnter, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter as InputEnter, InputEvent, InputState, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext as _, Context, Div, Entity, EntityInputHandler as _,
-    ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    Window,
+    div, px, AnyElement, App, AppContext as _, Context, Div, Entity, ExternalPaths, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::parsers::batch_links::split_task_links_with_renames;
@@ -25,12 +24,15 @@ use serde_json::{Map, Value};
 
 use crate::ui::model::DesktopConfig;
 use crate::ui::motion::{inline_presence, mo_enter, EnterPreset};
-use crate::ui::theme::RisukoPalette;
+use crate::ui::theme::{font_family_for_pref, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
 use crate::ui::widgets::{
     chip_btn, field_box, segmented_tabs, status_banner, BtnSize, IconBtn, SegTabItem, UiBtn,
 };
-use crate::ui::{control_input, control_input_sm, prompt_directory, prompt_files, BoxUiActionArg};
+use crate::ui::{
+    control_input, control_textarea, header_value, input_is_composing, prompt_directory,
+    prompt_files, BoxUiActionArg,
+};
 
 const MAX_PREVIEW_FILES_SHOWN: usize = 200;
 
@@ -152,10 +154,10 @@ struct SharedInputs {
     dir: Entity<InputState>,
     out: Entity<InputState>,
     split: Entity<InputState>,
-    ua: Entity<InputState>,
-    auth: Entity<InputState>,
-    referer: Entity<InputState>,
-    cookie: Entity<InputState>,
+    ua: Entity<TextareaState>,
+    auth: Entity<TextareaState>,
+    referer: Entity<TextareaState>,
+    cookie: Entity<TextareaState>,
     proxy: Entity<InputState>,
 }
 
@@ -171,14 +173,17 @@ impl SharedInputs {
                 s
             })
         };
+        let mk_area = |ph: String, w: &mut Window, cx: &mut App| {
+            cx.new(move |cx| TextareaState::new(w, cx).rows(2).placeholder(ph))
+        };
         Self {
             dir: mk(t.t("task.task-dir"), &cfg.dir, window, cx),
             out: mk(t.t("task.task-out-tips"), "", window, cx),
             split: mk("16".into(), &cfg.split, window, cx),
-            ua: mk(t.t("task.task-user-agent"), "", window, cx),
-            auth: mk(t.t("task.task-authorization"), "", window, cx),
-            referer: mk(t.t("task.task-referer"), "", window, cx),
-            cookie: mk(t.t("task.task-cookie"), "", window, cx),
+            ua: mk_area(t.t("task.task-user-agent"), window, cx),
+            auth: mk_area(t.t("task.task-authorization"), window, cx),
+            referer: mk_area(t.t("task.task-referer"), window, cx),
+            cookie: mk_area(t.t("task.task-cookie"), window, cx),
             proxy: mk(t.t("task.task-proxy-placeholder"), "", window, cx),
         }
     }
@@ -188,8 +193,6 @@ impl SharedInputs {
         for (k, ent) in [
             ("dir", &self.dir),
             ("split", &self.split),
-            ("user-agent", &self.ua),
-            ("referer", &self.referer),
             ("all-proxy", &self.proxy),
         ] {
             let val = ent.read(cx).value().trim().to_string();
@@ -197,14 +200,18 @@ impl SharedInputs {
                 opts.insert(k.to_string(), Value::String(val));
             }
         }
-        let mut headers = Vec::new();
-        let cookie = self.cookie.read(cx).value().trim().to_string();
-        if !cookie.is_empty() {
-            headers.push(Value::String(format!("Cookie: {cookie}")));
+        for (k, ent) in [("user-agent", &self.ua), ("referer", &self.referer)] {
+            let val = header_value(&ent.read(cx).value());
+            if !val.is_empty() {
+                opts.insert(k.to_string(), Value::String(val));
+            }
         }
-        let auth = self.auth.read(cx).value().trim().to_string();
-        if !auth.is_empty() {
-            headers.push(Value::String(format!("Authorization: {auth}")));
+        let mut headers = Vec::new();
+        for (k, ent) in [("Cookie", &self.cookie), ("Authorization", &self.auth)] {
+            let val = header_value(&ent.read(cx).value());
+            if !val.is_empty() {
+                headers.push(Value::String(format!("{k}: {val}")));
+            }
         }
         if !headers.is_empty() {
             opts.insert("header".into(), Value::Array(headers));
@@ -297,9 +304,17 @@ impl AddTaskView {
         });
         let mirrors_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .rows(5)
+                .rows(6)
                 .placeholder(t.t("task.mirror-list-placeholder"))
         });
+        for input in [&urls_input, &mirrors_input] {
+            cx.subscribe(input, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let shared = SharedInputs::new(&cfg, &t, window, cx);
         let mut view = Self {
             core,
@@ -321,8 +336,11 @@ impl AddTaskView {
         } else if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
             if clip.len() <= 4096 && clip.lines().next().is_some_and(is_likely_task_link) {
                 let trimmed = clip.trim().to_string();
-                view.urls_input
-                    .update(cx, |s, cx| s.set_value(trimmed, window, cx));
+                view.urls_input.update(cx, |s, cx| {
+                    let end = trimmed.len();
+                    s.set_value(trimmed, window, cx);
+                    s.set_selected_range(end..end, cx);
+                });
             }
         }
         match initial_tab {
@@ -461,12 +479,17 @@ impl AddTaskView {
                     (curl.headers.referer, &self.shared.referer),
                     (curl.headers.cookie, &self.shared.cookie),
                     (curl.headers.authorization, &self.shared.auth),
-                    (curl.proxy, &self.shared.proxy),
                 ] {
                     if let Some(v) = val {
                         ent.update(cx, |s, cx| s.set_value(v, window, cx));
                         applied_adv = true;
                     }
+                }
+                if let Some(v) = curl.proxy {
+                    self.shared
+                        .proxy
+                        .update(cx, |s, cx| s.set_value(v, window, cx));
+                    applied_adv = true;
                 }
             }
             let uri = entry.uri.trim().to_string();
@@ -489,11 +512,18 @@ impl AddTaskView {
                 }
             } else {
                 let ph = mirror_ph.clone();
+                let mirror_input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+                cx.subscribe(&mirror_input, |_, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+                .detach();
                 QueuedKind::Uri {
                     uri,
                     out: entry.out,
                     mirrors: Vec::new(),
-                    mirror_input: cx.new(|cx| InputState::new(window, cx).placeholder(ph)),
+                    mirror_input,
                     force_ytdlp: false,
                 }
             };
@@ -990,14 +1020,15 @@ impl AddTaskView {
     }
 
     fn render_queued_uri_body(
+        &self,
         item_id: u64,
         mirrors: &[String],
         mirror_input: &Entity<InputState>,
         force_ytdlp: bool,
-        t: &I18n,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let t = self.core.i18n();
         let mut col = v_flex().gap(px(6.)).pt(px(6.));
         for (m_idx, m) in mirrors.iter().enumerate() {
             col = col.child(
@@ -1033,10 +1064,18 @@ impl AddTaskView {
                 .child(
                     div()
                         .flex_1()
-                        .on_action(cx.listener(move |this, _: &InputEnter, w, cx| {
-                            this.add_mirror(item_id, w, cx);
+                        .on_action(cx.listener(move |this, ev: &InputEnter, w, cx| {
+                            if !ev.secondary && !ev.shift && !input_is_composing(w, cx) {
+                                cx.stop_propagation();
+                                this.add_mirror(item_id, w, cx);
+                            }
                         }))
-                        .child(control_input_sm(mirror_input)),
+                        .child(
+                            control_input(mirror_input, palette)
+                                .font_family(font_family_for_pref("mono"))
+                                .text_size(px(12.))
+                                .disabled(self.busy),
+                        ),
                 )
                 .child(
                     UiBtn::new(
@@ -1081,12 +1120,11 @@ impl AddTaskView {
                 mirror_input,
                 force_ytdlp,
                 ..
-            } => Self::render_queued_uri_body(
+            } => self.render_queued_uri_body(
                 item_id,
                 mirrors,
                 mirror_input,
                 *force_ytdlp,
-                t,
                 palette,
                 cx,
             ),
@@ -1210,9 +1248,10 @@ impl AddTaskView {
                 .danger()
                 .disabled(self.busy)
                 .test_support()
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, w, cx| {
                     if !this.busy {
                         this.items.retain(|it| it.id != item_id);
+                        this.urls_input.focus_handle(cx).focus(w, cx);
                         cx.notify();
                     }
                 }))
@@ -1295,31 +1334,29 @@ impl AddTaskView {
             .child(
                 div()
                     .id("add-task-urls")
-                    .capture_action(cx.listener(|this, ev: &InputEnter, w, cx| {
-                        if ev.secondary && !ev.shift {
-                            cx.stop_propagation();
-                            this.submit(w, cx);
-                        } else if !ev.secondary && !ev.shift {
-                            cx.stop_propagation();
-                            this.commit_uri_draft(w, cx);
+                    .on_action(cx.listener(|this, ev: &InputEnter, w, cx| {
+                        if !ev.shift && !this.urls_input.read(cx).is_composing() {
+                            if ev.secondary {
+                                this.submit(w, cx);
+                            } else {
+                                this.commit_uri_draft(w, cx);
+                            }
                         }
                     }))
                     .child(
-                        Textarea::new(&self.urls_input).on_paste(move |clip, w, cx| {
-                            let Some(text) = clip.text().filter(|s| !s.trim().is_empty()) else {
-                                return false;
-                            };
-                            let mut handled = false;
-                            let _ = weak_paste.update(cx, |this, cx| {
-                                if !this.busy {
-                                    this.urls_input.update(cx, |s, cx| {
-                                        s.replace_text_in_range(None, &text, w, cx);
+                        control_textarea(&self.urls_input, palette)
+                            .disabled(self.busy)
+                            .on_paste(move |clip, w, cx| {
+                                if clip.text().is_some_and(|s| !s.trim().is_empty()) {
+                                    let view = weak_paste.clone();
+                                    w.defer(cx, move |w, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.commit_uri_draft(w, cx);
+                                        });
                                     });
-                                    handled = this.commit_uri_draft(w, cx);
                                 }
-                            });
-                            handled
-                        }),
+                                false
+                            }),
                     )
                     .test_support(),
             )
@@ -1361,62 +1398,59 @@ impl AddTaskView {
             .child(queue_area)
     }
 
-    fn render_advanced_options(&self, opacity: f32, t: &I18n, palette: RisukoPalette) -> Div {
+    fn render_advanced_options(
+        &self,
+        opacity: f32,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         v_flex()
             .gap(px(6.))
             .opacity(opacity)
+            .on_action(cx.listener(|this, ev: &InputEnter, w, cx| {
+                if ev.secondary && !ev.shift && !input_is_composing(w, cx) {
+                    cx.stop_propagation();
+                    this.submit(w, cx);
+                }
+            }))
             .child(
                 h_flex()
                     .gap(px(8.))
                     .child(div().w(px(90.)).child(field_box(
                         t.t("task.task-split"),
-                        control_input_sm(&self.shared.split),
-                        palette,
-                    )))
-                    .child(div().flex_1().child(field_box(
-                        t.t("task.task-user-agent"),
-                        control_input_sm(&self.shared.ua),
-                        palette,
-                    ))),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(div().flex_1().child(field_box(
-                        t.t("task.task-referer"),
-                        control_input_sm(&self.shared.referer),
+                        control_input(&self.shared.split, palette),
                         palette,
                     )))
                     .child(div().flex_1().child(field_box(
                         t.t("task.task-proxy"),
-                        control_input_sm(&self.shared.proxy),
+                        control_input(&self.shared.proxy, palette),
                         palette,
                     ))),
             )
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(div().flex_1().child(field_box(
-                        t.t("task.task-cookie"),
-                        control_input_sm(&self.shared.cookie),
-                        palette,
-                    )))
-                    .child(div().flex_1().child(field_box(
-                        t.t("task.task-authorization"),
-                        control_input_sm(&self.shared.auth),
-                        palette,
-                    ))),
-            )
+            .child(field_box(
+                t.t("task.task-user-agent"),
+                control_textarea(&self.shared.ua, palette),
+                palette,
+            ))
+            .child(field_box(
+                t.t("task.task-authorization"),
+                control_textarea(&self.shared.auth, palette),
+                palette,
+            ))
+            .child(field_box(
+                t.t("task.task-referer"),
+                control_textarea(&self.shared.referer, palette),
+                palette,
+            ))
+            .child(field_box(
+                t.t("task.task-cookie"),
+                control_textarea(&self.shared.cookie, palette),
+                palette,
+            ))
     }
 
-    fn render_options(
-        &self,
-        t: &I18n,
-        palette: RisukoPalette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let adv_sample = inline_presence("add-adv-panel", self.show_advanced, 160, 120, window, cx);
+    fn render_dir_history_chips(&self, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
         let mut hist_chips = h_flex().flex_wrap().gap(px(4.));
         for d in &self.dir_history {
             let owned = d.clone();
@@ -1433,6 +1467,17 @@ impl AddTaskView {
                 }),
             ));
         }
+        hist_chips
+    }
+
+    fn render_options(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let adv_sample = inline_presence("add-adv-panel", self.show_advanced, 160, 120, window, cx);
         v_flex()
             .gap(px(8.))
             .child(
@@ -1444,10 +1489,9 @@ impl AddTaskView {
                             h_flex()
                                 .gap(px(6.))
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(control_input(&self.shared.dir)),
+                                    div().flex_1().min_w_0().child(
+                                        control_input(&self.shared.dir, palette).readonly(true),
+                                    ),
                                 )
                                 .child(
                                     UiBtn::new("add-browse-dir", t.t("app.browse"))
@@ -1472,13 +1516,26 @@ impl AddTaskView {
                             palette,
                         )),
                     )
-                    .child(div().w(px(160.)).child(field_box(
-                        t.t("task.task-out"),
-                        control_input(&self.shared.out),
-                        palette,
-                    ))),
+                    .child(
+                        div().w(px(160.)).child(field_box(
+                            t.t("task.task-out"),
+                            div()
+                                .on_action(cx.listener(|this, ev: &InputEnter, w, cx| {
+                                    if ev.secondary && !ev.shift && !input_is_composing(w, cx) {
+                                        cx.stop_propagation();
+                                        this.submit(w, cx);
+                                    }
+                                }))
+                                .child(
+                                    control_input(&self.shared.out, palette).disabled(self.busy),
+                                ),
+                            palette,
+                        )),
+                    ),
             )
-            .when(!self.dir_history.is_empty(), |col| col.child(hist_chips))
+            .when(!self.dir_history.is_empty(), |col| {
+                col.child(self.render_dir_history_chips(palette, cx))
+            })
             .child(
                 h_flex()
                     .justify_between()
@@ -1515,6 +1572,7 @@ impl AddTaskView {
                     adv_sample.progress.clamp(0.0, 1.0),
                     t,
                     palette,
+                    cx,
                 ))
             })
     }
@@ -1688,10 +1746,20 @@ impl AddTaskView {
         mirror_list: &risuko_core::parsers::mirrors::MirrorList,
         t: &I18n,
         palette: RisukoPalette,
+        cx: &mut Context<Self>,
     ) -> Div {
         v_flex()
             .gap(px(8.))
-            .child(Textarea::new(&self.mirrors_input))
+            .on_action(cx.listener(|this, ev: &InputEnter, w, cx| {
+                if ev.secondary && !ev.shift && !this.mirrors_input.read(cx).is_composing() {
+                    this.submit(w, cx);
+                }
+            }))
+            .child(
+                control_textarea(&self.mirrors_input, palette)
+                    .font_family(font_family_for_pref("mono"))
+                    .disabled(self.busy),
+            )
             .child(
                 div()
                     .text_size(px(11.5))
@@ -1761,7 +1829,7 @@ impl Render for AddTaskView {
 
         let tab_body = match self.tab {
             AddTaskTab::Links => self.render_links_tab(&t, palette, cx),
-            AddTaskTab::Mirrors => self.render_mirrors_tab(&mirror_list, &t, palette),
+            AddTaskTab::Mirrors => self.render_mirrors_tab(&mirror_list, &t, palette, cx),
         };
 
         let submit_count = match self.tab {
@@ -1779,12 +1847,6 @@ impl Render for AddTaskView {
 
         v_flex()
             .id("add-task-dialog")
-            .capture_action(cx.listener(|this, ev: &InputEnter, w, cx| {
-                if ev.secondary && !ev.shift {
-                    cx.stop_propagation();
-                    this.submit(w, cx);
-                }
-            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, w, cx| {
                 let before = this.items.len();
                 let list: Vec<String> = paths

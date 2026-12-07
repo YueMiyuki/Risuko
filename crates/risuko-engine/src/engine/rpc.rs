@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
+use tokio::sync::watch;
 #[cfg(feature = "ws-rpc")]
 use tokio_tungstenite::{tungstenite, WebSocketStream};
 
@@ -127,7 +128,7 @@ pub struct RpcServer {
     manager: Arc<TaskManager>,
     #[cfg(feature = "ws-rpc")]
     events: EventBroadcaster,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown_tx: Option<watch::Sender<()>>,
     rpc_shutdown_tx: tokio::sync::mpsc::Sender<()>,
     compat: RpcCompatMode,
 }
@@ -142,6 +143,17 @@ struct RpcState {
     bind_host: String,
     rpc_shutdown_tx: tokio::sync::mpsc::Sender<()>,
     compat: RpcCompatMode,
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 impl RpcServer {
@@ -190,6 +202,12 @@ impl RpcServer {
     }
 
     pub async fn start(&mut self) -> Result<(), String> {
+        if self.secret.trim().is_empty() && !is_loopback_host(&self.host) {
+            return Err(
+                "rpc-secret must be non-empty when rpc-host is not a loopback address".to_string(),
+            );
+        }
+
         let state = RpcState {
             manager: self.manager.clone(),
             #[cfg(feature = "ws-rpc")]
@@ -212,8 +230,13 @@ impl RpcServer {
         let addr = listener
             .local_addr()
             .map_err(|e| format!("Failed to inspect bound RPC address: {e}"))?;
+        if self.secret.trim().is_empty() && !addr.ip().to_canonical().is_loopback() {
+            return Err(
+                "rpc-secret must be non-empty when rpc-host is not a loopback address".to_string(),
+            );
+        }
 
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        let (tx, mut rx) = watch::channel(());
         self.shutdown_tx = Some(tx);
 
         tracing::info!("RPC server listening on {}", addr);
@@ -221,24 +244,40 @@ impl RpcServer {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = &mut rx => break,
+                    biased;
+                    _ = rx.changed() => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else {
+                        let Ok((stream, peer)) = accepted else {
                             continue;
                         };
+                        let loopback = peer.ip().to_canonical().is_loopback()
+                            && stream.local_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback());
                         let state = state.clone();
+                        let mut stopped = rx.clone();
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req| {
+                            #[cfg(feature = "ws-rpc")]
+                            let ws_stopped = stopped.clone();
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                #[cfg(feature = "ws-rpc")]
+                                let req = {
+                                    let mut req = req;
+                                    if req.headers().contains_key(header::UPGRADE) {
+                                        req.extensions_mut().insert(ws_stopped.clone());
+                                    }
+                                    req
+                                };
                                 let state = state.clone();
-                                async move { Ok::<_, Infallible>(handle_http_request(state, req).await) }
+                                async move { Ok::<_, Infallible>(handle_http_request(state, req, loopback).await) }
                             });
                             let conn = http1::Builder::new().serve_connection(io, svc);
                             #[cfg(feature = "ws-rpc")]
-                            let res = conn.with_upgrades().await;
-                            #[cfg(not(feature = "ws-rpc"))]
-                            let res = conn.await;
-                            let _ = res;
+                            let conn = conn.with_upgrades();
+                            tokio::select! {
+                                biased;
+                                _ = stopped.changed() => {}
+                                _ = conn => {}
+                            }
                         });
                     }
                 }
@@ -249,9 +288,7 @@ impl RpcServer {
     }
 
     pub fn stop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        self.shutdown_tx = None;
     }
 }
 
@@ -263,11 +300,13 @@ fn text_response(status: StatusCode, body: impl Into<Bytes>) -> HttpResponse {
     resp
 }
 
-fn apply_cors_headers(resp: &mut HttpResponse, state: &RpcState, origin: Option<&HeaderValue>) {
+fn apply_cors_headers(
+    resp: &mut HttpResponse,
+    state: &RpcState,
+    allowed_origin: Option<HeaderValue>,
+) {
     let allow_origin = if state.secret.is_empty() {
-        origin
-            .filter(|v| v.to_str().is_ok_and(origin_allowed_without_secret))
-            .cloned()
+        allowed_origin
     } else {
         Some(HeaderValue::from_static("*"))
     };
@@ -280,8 +319,27 @@ fn apply_cors_headers(resp: &mut HttpResponse, state: &RpcState, origin: Option<
     }
 }
 
-async fn handle_http_request(state: RpcState, req: Request<Incoming>) -> HttpResponse {
-    let origin = req.headers().get(header::ORIGIN).cloned();
+async fn handle_http_request(
+    state: RpcState,
+    req: Request<Incoming>,
+    loopback: bool,
+) -> HttpResponse {
+    let headers = req.headers();
+    if let Some(host) = headers.get(header::HOST) {
+        if !host
+            .to_str()
+            .is_ok_and(|h| host_header_allowed(h, &state.bind_host))
+        {
+            return text_response(StatusCode::FORBIDDEN, "Forbidden: invalid Host header");
+        }
+    }
+    let origin = headers.get(header::ORIGIN);
+    let local_app = loopback
+        && origin
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(local_app_origin);
+    let blocked = state.secret.is_empty() && !local_app && browser_request_blocked(headers);
+    let allowed_origin = origin.filter(|_| !blocked).cloned();
 
     if req.method() == Method::OPTIONS {
         let mut resp = text_response(StatusCode::OK, Bytes::new());
@@ -300,30 +358,11 @@ async fn handle_http_request(state: RpcState, req: Request<Incoming>) -> HttpRes
             header::ACCESS_CONTROL_MAX_AGE,
             HeaderValue::from_static("1728000"),
         );
-        apply_cors_headers(&mut resp, &state, origin.as_ref());
+        apply_cors_headers(&mut resp, &state, allowed_origin);
         return resp;
     }
 
-    let mut resp = if let Some(raw) = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-    {
-        if !host_header_allowed(raw, &state.bind_host) {
-            tracing::warn!("Rejected RPC request with disallowed Host header: {raw:?}");
-            text_response(StatusCode::FORBIDDEN, "Forbidden: invalid Host header")
-        } else if state.secret.is_empty() && browser_request_blocked(req.headers()) {
-            tracing::warn!(
-                "Rejected cross-origin browser request to the RPC server without a secret"
-            );
-            text_response(
-                StatusCode::FORBIDDEN,
-                "Forbidden: cross-origin requests need an rpc-secret",
-            )
-        } else {
-            route_http_request(state.clone(), req).await
-        }
-    } else if state.secret.is_empty() && browser_request_blocked(req.headers()) {
+    let mut resp = if blocked {
         tracing::warn!("Rejected cross-origin browser request to the RPC server without a secret");
         text_response(
             StatusCode::FORBIDDEN,
@@ -333,7 +372,7 @@ async fn handle_http_request(state: RpcState, req: Request<Incoming>) -> HttpRes
         route_http_request(state.clone(), req).await
     };
 
-    apply_cors_headers(&mut resp, &state, origin.as_ref());
+    apply_cors_headers(&mut resp, &state, allowed_origin);
     resp
 }
 
@@ -351,6 +390,34 @@ async fn route_http_request(state: RpcState, req: Request<Incoming>) -> HttpResp
             text_response(StatusCode::METHOD_NOT_ALLOWED, "")
         }
         _ => text_response(StatusCode::NOT_FOUND, ""),
+    }
+}
+
+fn local_app_origin(origin: &str) -> bool {
+    let Ok(url) = url::Url::parse(origin) else {
+        return false;
+    };
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    match url.scheme() {
+        "http" | "https" => url.host_str() == Some("tauri.localhost"),
+        "chrome-extension"
+        | "moz-extension"
+        | "safari-web-extension"
+        | "safari-extension"
+        | "extension"
+        | "ms-browser-extension"
+        | "tauri"
+        | "risuko"
+        | "app" => true,
+        _ => false,
     }
 }
 
@@ -517,6 +584,10 @@ async fn handle_http_get_or_ws(state: RpcState, req: Request<Incoming>) -> HttpR
             let Ok(accept_val) = HeaderValue::from_str(&accept) else {
                 return text_response(StatusCode::INTERNAL_SERVER_ERROR, "");
             };
+            let mut req = req;
+            let Some(mut stopped) = req.extensions_mut().remove::<watch::Receiver<()>>() else {
+                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "");
+            };
             let upgrade_fut = hyper::upgrade::on(req);
             tokio::spawn(async move {
                 if let Ok(upgraded) = upgrade_fut.await {
@@ -526,7 +597,11 @@ async fn handle_http_get_or_ws(state: RpcState, req: Request<Incoming>) -> HttpR
                         None,
                     )
                     .await;
-                    handle_ws_connection(state, ws).await;
+                    tokio::select! {
+                        biased;
+                        _ = stopped.changed() => {}
+                        _ = handle_ws_connection(state, ws) => {}
+                    }
                 }
             });
             let mut resp = text_response(StatusCode::SWITCHING_PROTOCOLS, Bytes::new());
@@ -2831,6 +2906,103 @@ mod tests {
         let (_, body) = http(port, "GET", &path, &[], "").await;
         assert!(!body.starts_with("cb("), "{body}");
         server.stop();
+    }
+
+    #[test]
+    fn loopback_host_and_local_app_origin_checks() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("::ffff:127.0.0.1"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("::"));
+        assert!(!is_loopback_host("192.168.1.5"));
+        assert!(!is_loopback_host("my-nas.local"));
+
+        assert!(local_app_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(local_app_origin("moz-extension://1234-5678"));
+        assert!(local_app_origin("safari-web-extension://1234-5678"));
+        assert!(local_app_origin("tauri://localhost"));
+        assert!(local_app_origin("http://tauri.localhost"));
+        assert!(local_app_origin("https://tauri.localhost"));
+        assert!(local_app_origin("risuko://localhost"));
+        assert!(!local_app_origin("evil-scheme://attacker"));
+        assert!(!local_app_origin("https://evil.example"));
+        assert!(!local_app_origin("file:///etc/passwd"));
+        assert!(!local_app_origin("http://user@tauri.localhost"));
+        assert!(!local_app_origin("chrome-extension://id/path"));
+        assert!(!local_app_origin("chrome-extension://id?q=1"));
+    }
+
+    #[tokio::test]
+    async fn non_loopback_rpc_requires_secret() {
+        let (state, _dir) = make_rpc_state("").await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut server = RpcServer::new(
+            "0.0.0.0".into(),
+            0,
+            String::new(),
+            state.manager.clone(),
+            state.events.clone(),
+            tx,
+        );
+        let err = server.start().await.unwrap_err();
+        assert!(err.contains("rpc-secret"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stop_closes_idle_keep_alive_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (state, _dir) = make_rpc_state("").await;
+        let (mut server, port) = serve_state(&state, "").await;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{}",
+            VERSION_POST.len(),
+            VERSION_POST
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 512];
+        let body_start = loop {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&raw[..body_start]);
+        let content_len: usize = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .expect("content-length header");
+        while raw.len() < body_start + content_len {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            raw.extend_from_slice(&buf[..n]);
+        }
+        server.stop();
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(eof, 0);
     }
 
     #[tokio::test]

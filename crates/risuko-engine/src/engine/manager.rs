@@ -267,6 +267,9 @@ fn unique_tracker_urls(tiers: &[Vec<String>]) -> Vec<String> {
 fn decode_thunder_http_uris(uris: Vec<String>) -> Result<Vec<String>, String> {
     uris.into_iter()
         .map(|uri| match torrent::decode_thunder_uri(&uri) {
+            Some(decoded) if decoded.contains(['\r', '\n']) => {
+                Err("URIs must not contain line breaks".to_string())
+            }
             Some(decoded)
                 if torrent::is_magnet_uri(&decoded)
                     || url::Url::parse(&decoded)
@@ -6085,18 +6088,38 @@ impl TaskManager {
         target_gid: &str,
         after: bool,
     ) -> Result<(), String> {
+        fn reorder_group(status: TaskStatus) -> Option<u8> {
+            match status {
+                TaskStatus::Active => Some(0),
+                TaskStatus::Waiting | TaskStatus::Paused => Some(1),
+                TaskStatus::Scheduled => Some(2),
+                TaskStatus::Complete | TaskStatus::Error | TaskStatus::Removed => None,
+            }
+        }
         {
             let mut guard = self.tasks.write().await;
             let move_set: std::collections::HashSet<&str> =
                 gids.iter().map(|s| s.as_str()).collect();
-            if !guard.iter().any(|t| move_set.contains(t.gid.as_str())) {
+            if move_set.is_empty() {
                 return Err("no matching tasks to move".to_string());
             }
-            if !guard
+            let target_task = guard
                 .iter()
-                .any(|t| t.gid == target_gid && !move_set.contains(t.gid.as_str()))
-            {
-                return Err(format!("target task {target_gid} not found"));
+                .find(|t| t.gid == target_gid && !move_set.contains(t.gid.as_str()))
+                .ok_or_else(|| format!("target task {target_gid} not found"))?;
+            let target_group = reorder_group(target_task.status)
+                .ok_or_else(|| format!("target task {target_gid} cannot be reordered"))?;
+            let mut matched = 0usize;
+            for t in guard.iter() {
+                if move_set.contains(t.gid.as_str()) {
+                    if reorder_group(t.status) != Some(target_group) {
+                        return Err("cannot reorder tasks across status groups".to_string());
+                    }
+                    matched += 1;
+                }
+            }
+            if matched != move_set.len() {
+                return Err("one or more tasks to move were not found".to_string());
             }
             let mut moved = Vec::new();
             let mut remaining = Vec::new();
@@ -6106,10 +6129,6 @@ impl TaskManager {
                 } else {
                     remaining.push(t);
                 }
-            }
-            if moved.is_empty() {
-                *guard = remaining;
-                return Err("no matching tasks to move".to_string());
             }
             let insert_at = remaining
                 .iter()
@@ -6622,6 +6641,9 @@ impl TaskManager {
 
         let mut normalized_uris: Option<Vec<String>> = None;
         if let Some(uris) = patch.uris.as_ref() {
+            if uris.iter().any(|u| u.trim().contains(['\r', '\n'])) {
+                return Err("URIs must not contain line breaks".to_string());
+            }
             let cleaned: Vec<String> = uris
                 .iter()
                 .map(|u| u.trim().to_string())
@@ -11534,6 +11556,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn move_tasks_rejects_missing_source_or_cross_group() {
+        let mgr = make_test_manager(vec![
+            make_task("a", TaskStatus::Paused),
+            make_task("b", TaskStatus::Waiting),
+            make_task("s", TaskStatus::Scheduled),
+            make_task("c", TaskStatus::Complete),
+        ]);
+
+        let missing = mgr
+            .move_tasks(&["a".into(), "gone".into()], "b", true)
+            .await
+            .unwrap_err();
+        assert!(missing.contains("not found"), "{missing}");
+
+        let cross = mgr.move_tasks(&["a".into()], "s", true).await.unwrap_err();
+        assert!(cross.contains("status groups"), "{cross}");
+
+        let stopped = mgr.move_tasks(&["a".into()], "c", true).await.unwrap_err();
+        assert!(stopped.contains("cannot be reordered"), "{stopped}");
+
+        let order: Vec<String> = mgr
+            .tasks
+            .read()
+            .await
+            .iter()
+            .map(|t| t.gid.clone())
+            .collect();
+        assert_eq!(order, vec!["a", "b", "s", "c"]);
+    }
+
+    #[tokio::test]
     async fn check_scheduled_promotes_due_and_flags_missed() {
         let now = crate::engine::util::now_secs();
         let mut due = make_task("due", TaskStatus::Scheduled);
@@ -13664,6 +13717,49 @@ mod tests {
         let tasks = mgr.tasks.read().await;
         let t = tasks.iter().find(|t| t.gid == "http-magnet").unwrap();
         assert_eq!(t.kind, TaskKind::Http);
+        assert_eq!(t.uris, vec!["https://a.example/file.bin".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn update_task_rejects_multiline_uri() {
+        let mut task = DownloadTask::new_http(
+            "http-multiline".into(),
+            vec!["https://a.example/file.bin".into()],
+            "/dl".into(),
+            None,
+            Map::new(),
+        );
+        task.status = TaskStatus::Paused;
+        let mgr = make_test_manager(vec![task]);
+
+        let err = mgr
+            .update_task(
+                "http-multiline",
+                TaskPatch {
+                    uris: Some(vec![
+                        "https://a.example/one.bin\nhttps://b.example/two.bin".into()
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("multiline uri");
+        assert!(err.contains("line break"), "{err}");
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode("AAhttps://a.example/one.bin\nhttps://b.example/two.binZZ");
+        let thunder_err = mgr
+            .update_task(
+                "http-multiline",
+                TaskPatch {
+                    uris: Some(vec![format!("thunder://{encoded}")]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("thunder multiline uri");
+        assert!(thunder_err.contains("line break"), "{thunder_err}");
+        let tasks = mgr.tasks.read().await;
+        let t = tasks.iter().find(|t| t.gid == "http-multiline").unwrap();
         assert_eq!(t.uris, vec!["https://a.example/file.bin".to_string()]);
     }
 

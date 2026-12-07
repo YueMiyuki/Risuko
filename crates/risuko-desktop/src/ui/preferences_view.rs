@@ -4,9 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{InputContentType, InputEvent, InputState, TextareaState};
+use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, Icon, IndexPath, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, rgb, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
@@ -30,14 +31,17 @@ use serde_json::{json, Map, Value};
 use crate::shell::protocol_handlers::{self, DefaultProtocolClients};
 use crate::shell::{os_services, ShellBus, ShellCommand};
 
-use super::motion::{mo_enter, EnterPreset};
+use super::motion::{mo_enter, page_swap, EnterPreset};
 use super::theme::{apply_risuko_theme, font_family_for_pref, font_size_for_pref, RisukoPalette};
 use super::toast::{self, spawn_core, spawn_core_result};
 use super::widgets::{
     card_box, chip_btn, field_box, field_label, page_header, pill_badge, segmented_tabs,
     status_banner, BtnSize, IconBtn, SegTabItem, UiBtn,
 };
-use super::{control_input, prompt_directory, BoxUiAction};
+use super::{
+    control_input, control_textarea, header_value, prompt_directory, search_input, BoxUiAction,
+    Choice,
+};
 
 const APP_RESTART_KEYS: &[&str] = &["log-dir-override", "log-level", "hide-app-menu"];
 
@@ -70,11 +74,8 @@ pub fn classify_preference_effect(
 enum PrefField {
     Dir,
     Proxy,
-    NoProxy,
     P2pProxy,
-    P2pNoProxy,
     DohUrl,
-    BtTracker,
     RpcPort,
     RpcSecret,
     PbhPort,
@@ -88,7 +89,6 @@ enum PrefField {
     Ed2kPort,
     SeedRatio,
     SeedTime,
-    UserAgent,
     CookieUrl,
     SyncServer,
     ScriptCmd,
@@ -98,9 +98,7 @@ enum PrefField {
 enum FieldSource {
     Key(&'static str),
     ProxyHttpServer,
-    ProxyHttpBypass,
     ProxyP2pServer,
-    ProxyP2pBypass,
     Ephemeral,
 }
 
@@ -125,33 +123,15 @@ const FIELD_SPECS: &[FieldSpec] = &[
         save_in_footer: false,
     },
     FieldSpec {
-        field: PrefField::NoProxy,
-        source: FieldSource::ProxyHttpBypass,
-        placeholder: "localhost, 127.0.0.1",
-        save_in_footer: false,
-    },
-    FieldSpec {
         field: PrefField::P2pProxy,
         source: FieldSource::ProxyP2pServer,
         placeholder: "socks5://127.0.0.1:1080",
         save_in_footer: false,
     },
     FieldSpec {
-        field: PrefField::P2pNoProxy,
-        source: FieldSource::ProxyP2pBypass,
-        placeholder: "localhost, 127.0.0.1",
-        save_in_footer: false,
-    },
-    FieldSpec {
         field: PrefField::DohUrl,
         source: FieldSource::Key("doh-url"),
         placeholder: "https://cloudflare-dns.com/dns-query",
-        save_in_footer: true,
-    },
-    FieldSpec {
-        field: PrefField::BtTracker,
-        source: FieldSource::Key("bt-tracker"),
-        placeholder: "udp://tracker.opentrackr.org:1337/announce",
         save_in_footer: true,
     },
     FieldSpec {
@@ -230,12 +210,6 @@ const FIELD_SPECS: &[FieldSpec] = &[
         field: PrefField::SeedTime,
         source: FieldSource::Key("seed-time"),
         placeholder: "2880",
-        save_in_footer: true,
-    },
-    FieldSpec {
-        field: PrefField::UserAgent,
-        source: FieldSource::Key("user-agent"),
-        placeholder: "Risuko",
         save_in_footer: true,
     },
     FieldSpec {
@@ -420,6 +394,7 @@ enum PrefConfirmAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PrefBusy {
     Idle,
+    Saving,
     SyncTrackers,
     Reset(PrefConfirmAction),
     CloudPush,
@@ -429,6 +404,176 @@ enum PrefBusy {
     RemoveUsenet(String),
     TestSink(String),
     ImportCookie(String),
+}
+
+struct ProxyTextSnapshot {
+    http_server: String,
+    http_bypass: String,
+    p2p_server: String,
+    p2p_bypass: String,
+}
+
+enum ProxyChange {
+    HttpEnable(bool),
+    P2pEnable(bool),
+    HttpScope { id: &'static str, enabled: bool },
+}
+
+enum PendingPatch {
+    Raw(Value),
+    Proxy {
+        change: ProxyChange,
+        text: ProxyTextSnapshot,
+    },
+    SyncCategory {
+        id: String,
+        enabled: bool,
+    },
+}
+
+struct PatchSaveOutcome {
+    patch: Value,
+    result: Result<PreferenceApplyEffect, String>,
+    relaunch_now: bool,
+}
+
+struct QueuedPatchRequest {
+    item: PendingPatch,
+    shell_bus: Option<ShellBus>,
+    reply: futures_channel::oneshot::Sender<PatchSaveOutcome>,
+}
+
+struct PrefSaveWorker {
+    tx: tokio::sync::mpsc::UnboundedSender<QueuedPatchRequest>,
+}
+
+impl gpui_kit::Global for PrefSaveWorker {}
+
+fn apply_proxy_change(config: &Value, change: ProxyChange, text: ProxyTextSnapshot) -> Value {
+    let mut root =
+        risuko_engine::config::normalize_proxy_config(config.get("proxy").unwrap_or(&Value::Null))
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+    let mut http = root
+        .get("http")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut p2p = root
+        .get("p2p")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    http.insert("server".into(), Value::String(text.http_server));
+    http.insert("bypass".into(), Value::String(text.http_bypass));
+    p2p.insert("server".into(), Value::String(text.p2p_server));
+    p2p.insert("bypass".into(), Value::String(text.p2p_bypass));
+    match change {
+        ProxyChange::HttpEnable(en) => {
+            http.insert("enable".into(), Value::Bool(en));
+        }
+        ProxyChange::P2pEnable(en) => {
+            p2p.insert("enable".into(), Value::Bool(en));
+        }
+        ProxyChange::HttpScope { id, enabled } => {
+            let mut scopes: BTreeSet<String> = http
+                .get("scope")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if enabled {
+                scopes.insert(id.to_string());
+            } else {
+                scopes.remove(id);
+            }
+            http.insert(
+                "scope".into(),
+                Value::Array(scopes.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+    root.insert("http".into(), Value::Object(http));
+    root.insert("p2p".into(), Value::Object(p2p));
+    json!({ "proxy": Value::Object(root) })
+}
+
+fn apply_sync_category_change(config: &Value, id: String, enabled: bool) -> Value {
+    let all_cats = all_sync_category_ids();
+    let mut selected: BTreeSet<String> = config
+        .get("cloud-sync-categories")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_else(|| all_cats.into_iter().collect());
+    if enabled {
+        selected.insert(id);
+    } else {
+        selected.remove(&id);
+    }
+    json!({ "cloud-sync-categories": selected.into_iter().collect::<Vec<_>>() })
+}
+
+fn resolve_patch_against_config(config: &Value, item: PendingPatch) -> Value {
+    match item {
+        PendingPatch::Raw(patch) => patch,
+        PendingPatch::Proxy { change, text } => apply_proxy_change(config, change, text),
+        PendingPatch::SyncCategory { id, enabled } => {
+            apply_sync_category_change(config, id, enabled)
+        }
+    }
+}
+
+fn spawn_pref_save_worker(
+    core: Arc<RisukoCore>,
+) -> tokio::sync::mpsc::UnboundedSender<QueuedPatchRequest> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<QueuedPatchRequest>();
+    core.runtime_handle().spawn(async move {
+        let mut restart_pending: Option<Option<ShellBus>> = None;
+        let mut next = rx.recv().await;
+        while let Some(req) = next {
+            let prev = core.get_config().unwrap_or_else(|_| json!({}));
+            let patch = resolve_patch_against_config(&prev, req.item);
+            let effect_res = core
+                .save_preference(patch.clone(), false)
+                .await
+                .map(|restarted| classify_preference_effect(&prev, &patch, restarted));
+            if matches!(effect_res, Ok(PreferenceApplyEffect::AppRestartRequired)) {
+                restart_pending = Some(req.shell_bus.clone());
+            }
+            next = rx.try_recv().ok();
+            let relaunch_bus = if next.is_none() {
+                restart_pending.take()
+            } else {
+                None
+            };
+            let relaunch_now = relaunch_bus.is_some();
+            if req
+                .reply
+                .send(PatchSaveOutcome {
+                    patch,
+                    result: effect_res,
+                    relaunch_now,
+                })
+                .is_err()
+            {
+                if let Some(Some(bus)) = relaunch_bus {
+                    bus.send(ShellCommand::RestartApp);
+                }
+            }
+            if next.is_none() {
+                next = rx.recv().await;
+            }
+        }
+    });
+    tx
 }
 
 struct UsenetForm {
@@ -549,6 +694,11 @@ pub struct PreferencesView {
     config: Value,
     search_input: Entity<InputState>,
     fields: Vec<(PrefField, Entity<InputState>)>,
+    no_proxy_input: Entity<TextareaState>,
+    p2p_no_proxy_input: Entity<TextareaState>,
+    bt_tracker_input: Entity<TextareaState>,
+    ua_input: Entity<TextareaState>,
+    rpc_host: Entity<SelectState<Vec<Choice<String>>>>,
     usenet_form: Option<UsenetForm>,
     usenet_form_seq: u64,
     sink_form: Option<SinkForm>,
@@ -561,6 +711,7 @@ pub struct PreferencesView {
     upload_jobs_count: usize,
     confirm_action: Option<PrefConfirmAction>,
     busy: PrefBusy,
+    in_flight_saves: usize,
     on_config_changed: BoxUiAction,
     on_open_login: BoxUiAction,
 }
@@ -578,14 +729,50 @@ impl PreferencesView {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t.t("preferences.search-placeholder"))
         });
+        cx.subscribe(&search_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let fields = FIELD_SPECS
             .iter()
             .map(|spec| {
                 let ph = spec.placeholder.to_string();
-                let ent = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+                let masked = matches!(spec.field, PrefField::RpcSecret | PrefField::PbhSecret);
+                let ent = cx.new(|cx| {
+                    let s = InputState::new(window, cx).placeholder(ph);
+                    if masked {
+                        s.masked(true)
+                    } else {
+                        s
+                    }
+                });
                 (spec.field, ent)
             })
             .collect();
+        let bypass_hint = t.t("preferences.proxy-bypass-input-tips");
+        let no_proxy_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(2)
+                .placeholder(bypass_hint.clone())
+        });
+        let p2p_no_proxy_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(2)
+                .placeholder(bypass_hint)
+        });
+        let bt_tracker_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .placeholder(t.t("preferences.bt-tracker-input-tips"))
+        });
+        let ua_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(2)
+                .placeholder("User-Agent")
+        });
+        let rpc_host = Self::rpc_host_select(&config, &t, window, cx);
         let autostart_enabled = config
             .get("open-at-login")
             .and_then(Value::as_bool)
@@ -596,6 +783,11 @@ impl PreferencesView {
             config,
             search_input,
             fields,
+            no_proxy_input,
+            p2p_no_proxy_input,
+            bt_tracker_input,
+            ua_input,
+            rpc_host,
             usenet_form: None,
             usenet_form_seq: 0,
             sink_form: None,
@@ -611,6 +803,7 @@ impl PreferencesView {
             upload_jobs_count: 0,
             confirm_action: None,
             busy: PrefBusy::Idle,
+            in_flight_saves: 0,
             on_config_changed: Box::new(on_config_changed),
             on_open_login: Box::new(on_open_login),
         };
@@ -697,7 +890,7 @@ impl PreferencesView {
         );
         http.insert(
             "bypass".into(),
-            Value::String(self.field_val(PrefField::NoProxy, cx).trim().to_string()),
+            Value::String(self.no_proxy_input.read(cx).value().trim().to_string()),
         );
         if let Some(scopes) = http_scope {
             http.insert(
@@ -721,10 +914,37 @@ impl PreferencesView {
         );
         p2p.insert(
             "bypass".into(),
-            Value::String(self.field_val(PrefField::P2pNoProxy, cx).trim().to_string()),
+            Value::String(self.p2p_no_proxy_input.read(cx).value().trim().to_string()),
         );
         root.insert("p2p".into(), Value::Object(p2p));
         Value::Object(root)
+    }
+
+    fn rpc_host_select(
+        cfg: &Value,
+        t: &I18n,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SelectState<Vec<Choice<String>>>> {
+        let host = cfg["rpc-host"].as_str().unwrap_or("127.0.0.1");
+        let mut hosts = vec![
+            Choice(t.t("preferences.rpc-host-local"), "127.0.0.1".into()),
+            Choice(t.t("preferences.rpc-host-all"), "0.0.0.0".into()),
+        ];
+        let index = hosts
+            .iter()
+            .position(|choice| choice.1 == host)
+            .unwrap_or_else(|| {
+                hosts.push(Choice(
+                    t.t_args("preferences.rpc-host-custom", &[("host", host)]),
+                    host.to_owned(),
+                ));
+                hosts.len() - 1
+            });
+        let select =
+            cx.new(|cx| SelectState::new(hosts, Some(IndexPath::default().row(index)), window, cx));
+        cx.observe(&select, |_, _, cx| cx.notify()).detach();
+        select
     }
 
     fn sync_fields_from_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -737,20 +957,27 @@ impl PreferencesView {
                 FieldSource::ProxyHttpServer => {
                     first_non_empty(http.server.clone(), self.cfg_input_str("all-proxy"))
                 }
-                FieldSource::ProxyHttpBypass => {
-                    first_non_empty(http.bypass.clone(), self.cfg_input_str("no-proxy"))
-                }
                 FieldSource::ProxyP2pServer => {
                     first_non_empty(p2p.server.clone(), self.cfg_input_str("p2p-proxy"))
-                }
-                FieldSource::ProxyP2pBypass => {
-                    first_non_empty(p2p.bypass.clone(), self.cfg_input_str("p2p-no-proxy"))
                 }
                 FieldSource::Ephemeral => continue,
             };
             self.field(spec.field)
                 .update(cx, |s, cx| s.set_value(val, window, cx));
         }
+        let http_bypass = first_non_empty(http.bypass, self.cfg_input_str("no-proxy"));
+        self.no_proxy_input
+            .update(cx, |s, cx| s.set_value(http_bypass, window, cx));
+        let p2p_bypass = first_non_empty(p2p.bypass, self.cfg_input_str("p2p-no-proxy"));
+        self.p2p_no_proxy_input
+            .update(cx, |s, cx| s.set_value(p2p_bypass, window, cx));
+        let trackers = self.cfg_input_str("bt-tracker").replace(',', "\n");
+        self.bt_tracker_input
+            .update(cx, |s, cx| s.set_value(trackers, window, cx));
+        let ua = self.cfg_input_str("user-agent");
+        self.ua_input
+            .update(cx, |s, cx| s.set_value(ua, window, cx));
+        self.rpc_host = Self::rpc_host_select(&self.config, &self.core.i18n(), window, cx);
     }
 
     fn load_async_metadata(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -808,46 +1035,140 @@ impl PreferencesView {
         );
     }
 
+    fn proxy_text_snapshot(&self, cx: &App) -> ProxyTextSnapshot {
+        ProxyTextSnapshot {
+            http_server: self.field_val(PrefField::Proxy, cx).trim().to_string(),
+            http_bypass: self.no_proxy_input.read(cx).value().trim().to_string(),
+            p2p_server: self.field_val(PrefField::P2pProxy, cx).trim().to_string(),
+            p2p_bypass: self.p2p_no_proxy_input.read(cx).value().trim().to_string(),
+        }
+    }
+
+    fn pref_save_tx(&self, cx: &mut App) -> tokio::sync::mpsc::UnboundedSender<QueuedPatchRequest> {
+        if let Some(worker) = cx.try_global::<PrefSaveWorker>() {
+            if !worker.tx.is_closed() {
+                return worker.tx.clone();
+            }
+        }
+        let tx = spawn_pref_save_worker(self.core.clone());
+        cx.set_global(PrefSaveWorker { tx: tx.clone() });
+        tx
+    }
+
     pub fn save_patch(&mut self, patch: Value, window: &mut Window, cx: &mut Context<Self>) {
-        let prev = self.config.clone();
-        let patch_check = patch.clone();
-        spawn_core_result(
-            &self.core,
-            move |core| async move { core.save_preference(patch, false).await },
-            window,
-            cx,
-            move |v, res, w, cx| {
-                let t = v.core.i18n();
-                match res {
-                    Ok(engine_restarted) => {
-                        if let Ok(fresh) = v.core.get_config() {
-                            v.config = fresh;
-                        }
-                        apply_risuko_theme(&v.config, w.appearance(), cx);
-                        (v.on_config_changed)(w, cx);
-                        match classify_preference_effect(&prev, &patch_check, engine_restarted) {
-                            PreferenceApplyEffect::AppRestartRequired => {
-                                toast::info(t.t("app.update-relaunching"), w, cx);
-                                if let Some(bus) = cx.try_global::<ShellBus>() {
-                                    bus.send(ShellCommand::RestartApp);
-                                }
-                            }
-                            PreferenceApplyEffect::EngineRestarted => {
-                                toast::success(t.t("app.mobile.engine-restarted"), w, cx);
-                            }
-                            PreferenceApplyEffect::Live => {
-                                toast::success(t.t("preferences.save-success-message"), w, cx);
-                            }
-                        }
+        self.save_pending_patch(PendingPatch::Raw(patch), window, cx);
+    }
+
+    fn save_proxy_change(
+        &mut self,
+        change: ProxyChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.proxy_text_snapshot(cx);
+        self.save_pending_patch(PendingPatch::Proxy { change, text }, window, cx);
+    }
+
+    fn save_pending_patch(
+        &mut self,
+        item: PendingPatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shell_bus = cx.try_global::<ShellBus>().cloned();
+        let tx = self.pref_save_tx(cx);
+        let (reply_tx, reply_rx) = futures_channel::oneshot::channel();
+        if tx
+            .send(QueuedPatchRequest {
+                item,
+                shell_bus: shell_bus.clone(),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            toast::error("Preference save queue unavailable", window, cx);
+            return;
+        }
+        self.in_flight_saves += 1;
+        if self.busy == PrefBusy::Idle {
+            self.busy = PrefBusy::Saving;
+            cx.notify();
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = reply_rx.await else {
+                let _ = this.update_in(cx, |v, _, cx| {
+                    v.in_flight_saves = v.in_flight_saves.saturating_sub(1);
+                    if v.in_flight_saves == 0 && v.busy == PrefBusy::Saving {
+                        v.busy = PrefBusy::Idle;
                     }
-                    Err(e) => toast::error(e, w, cx),
-                }
+                    cx.notify();
+                });
+                return;
+            };
+            let relaunch_now = outcome.relaunch_now;
+            let updated = this.update_in(cx, |v, w, cx| {
+                v.finish_save_patch(outcome, w, cx);
                 cx.notify();
-            },
-        );
+            });
+            if updated.is_err() && relaunch_now {
+                if let Some(bus) = shell_bus {
+                    bus.send(ShellCommand::RestartApp);
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finish_save_patch(
+        &mut self,
+        outcome: PatchSaveOutcome,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.in_flight_saves = self.in_flight_saves.saturating_sub(1);
+        if self.in_flight_saves == 0 && self.busy == PrefBusy::Saving {
+            self.busy = PrefBusy::Idle;
+        }
+        let t = self.core.i18n();
+        match outcome.result {
+            Ok(effect) => {
+                if let Ok(fresh) = self.core.get_config() {
+                    self.config = fresh;
+                }
+                if outcome
+                    .patch
+                    .as_object()
+                    .is_some_and(|m| m.contains_key("rpc-host") || m.contains_key("locale"))
+                {
+                    let t = self.core.i18n();
+                    self.rpc_host = Self::rpc_host_select(&self.config, &t, w, cx);
+                }
+                apply_risuko_theme(&self.config, w.appearance(), cx);
+                (self.on_config_changed)(w, cx);
+                match effect {
+                    PreferenceApplyEffect::AppRestartRequired => {}
+                    PreferenceApplyEffect::EngineRestarted => {
+                        toast::success(t.t("app.mobile.engine-restarted"), w, cx);
+                    }
+                    PreferenceApplyEffect::Live => {
+                        toast::success(t.t("preferences.save-success-message"), w, cx);
+                    }
+                }
+            }
+            Err(e) => toast::error(e, w, cx),
+        }
+        if outcome.relaunch_now {
+            toast::info(t.t("app.update-relaunching"), w, cx);
+            if let Some(bus) = cx.try_global::<ShellBus>() {
+                bus.send(ShellCommand::RestartApp);
+            }
+        }
     }
 
     fn save_form_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy != PrefBusy::Idle || self.in_flight_saves > 0 {
+            return;
+        }
         let mut map = Map::new();
         for spec in FIELD_SPECS {
             if !spec.save_in_footer {
@@ -858,6 +1179,22 @@ impl PreferencesView {
                 if val != self.cfg_input_str(key) {
                     map.insert(key.to_string(), Value::String(val));
                 }
+            }
+        }
+        let trackers =
+            risuko_bt::torrent::split_tracker_list(&self.bt_tracker_input.read(cx).value())
+                .collect::<Vec<_>>()
+                .join(",");
+        if trackers != self.cfg_input_str("bt-tracker") {
+            map.insert("bt-tracker".to_string(), Value::String(trackers));
+        }
+        let ua = header_value(&self.ua_input.read(cx).value());
+        if ua != self.cfg_input_str("user-agent") {
+            map.insert("user-agent".to_string(), Value::String(ua));
+        }
+        if let Some(host) = self.rpc_host.read(cx).selected_value() {
+            if *host != self.cfg_str("rpc-host", "127.0.0.1") {
+                map.insert("rpc-host".to_string(), Value::String(host.clone()));
             }
         }
         let next_proxy = risuko_engine::config::normalize_proxy_config(
@@ -884,11 +1221,12 @@ impl PreferencesView {
         t: &I18n,
         palette: RisukoPalette,
     ) -> Div {
+        let label = t.t(label_key);
         field_box(
-            t.t(label_key),
+            label.clone(),
             div()
                 .id(SharedString::from(format!("pref-field-{field:?}")))
-                .child(control_input(self.field(field)))
+                .child(control_input(self.field(field), palette).aria_label(label))
                 .test_support(),
             palette,
         )
@@ -937,16 +1275,17 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let input = control_input(self.field(field), palette).aria_label(label.clone());
+        let input = if secret {
+            input.content_type(InputContentType::Password).mask_toggle()
+        } else {
+            input
+        };
         field_box(
             label,
             h_flex()
                 .gap(px(6.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(control_input(self.field(field))),
-                )
+                .child(div().flex_1().min_w_0().child(input))
                 .child(
                     IconBtn::new(dice_id, IconName::Dices)
                         .size_px(30., 14.)
@@ -1044,10 +1383,11 @@ impl PreferencesView {
                     h_flex()
                         .gap(px(6.))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(control_input(self.field(PrefField::Dir))),
+                            div().flex_1().min_w_0().child(
+                                control_input(self.field(PrefField::Dir), palette)
+                                    .readonly(true)
+                                    .aria_label(t.t("preferences.default-dir")),
+                            ),
                         )
                         .child(
                             UiBtn::new("pref-pick-dir", t.t("app.browse"))
@@ -1150,20 +1490,26 @@ impl PreferencesView {
         bt_col = bt_col.child(
             h_flex()
                 .gap(px(10.))
-                .child(div().flex_1().child(field_box(
-                    t.t("preferences.seed-ratio"),
-                    control_input(self.field(PrefField::SeedRatio)),
-                    palette,
-                )))
-                .child(div().flex_1().child(field_box(
-                    format!(
-                        "{} ({})",
-                        t.t("preferences.seed-time"),
-                        t.t("preferences.seed-time-unit")
-                    ),
-                    control_input(self.field(PrefField::SeedTime)),
-                    palette,
-                ))),
+                .child(
+                    div().flex_1().child(field_box(
+                        t.t("preferences.seed-ratio"),
+                        control_input(self.field(PrefField::SeedRatio), palette)
+                            .aria_label(t.t("preferences.seed-ratio")),
+                        palette,
+                    )),
+                )
+                .child(
+                    div().flex_1().child(field_box(
+                        format!(
+                            "{} ({})",
+                            t.t("preferences.seed-time"),
+                            t.t("preferences.seed-time-unit")
+                        ),
+                        control_input(self.field(PrefField::SeedTime), palette)
+                            .aria_label(t.t("preferences.seed-time")),
+                        palette,
+                    )),
+                ),
         );
         let bt_sec = section_card(
             IconName::Magnet,
@@ -1547,25 +1893,19 @@ impl PreferencesView {
             ("update-app", "preferences.proxy-scope-update-app"),
             ("update-trackers", "preferences.proxy-scope-update-trackers"),
         ] {
-            let cur = scopes.clone();
             scope_row = scope_row.child(
                 Checkbox::new(SharedString::from(format!("proxy-scope-{sid}")))
                     .checked(scopes.contains(sid))
                     .label(t.t(key))
                     .on_click(cx.listener(move |this, val: &bool, w, cx| {
-                        let mut next = cur.clone();
-                        if *val {
-                            next.insert(sid.to_string());
-                        } else {
-                            next.remove(sid);
-                        }
-                        let p = this.build_updated_proxy(
-                            None,
-                            None,
-                            Some(next.into_iter().collect()),
+                        this.save_proxy_change(
+                            ProxyChange::HttpScope {
+                                id: sid,
+                                enabled: *val,
+                            },
+                            w,
                             cx,
                         );
-                        this.save_patch(json!({ "proxy": p }), w, cx);
                     })),
             );
         }
@@ -1581,16 +1921,25 @@ impl PreferencesView {
                     http_on,
                     palette,
                     cx.listener(|this, v: &bool, w, cx| {
-                        let p = this.build_updated_proxy(Some(*v), None, None, cx);
-                        this.save_patch(json!({ "proxy": p }), w, cx);
+                        this.save_proxy_change(ProxyChange::HttpEnable(*v), w, cx);
                     }),
                 ))
-                .child(self.input_pair(
-                    (PrefField::Proxy, "preferences.proxy-http-profile"),
-                    (PrefField::NoProxy, "preferences.proxy-bypass-input-tips"),
-                    t,
-                    palette,
-                ))
+                .child(
+                    h_flex()
+                        .items_start()
+                        .gap(px(10.))
+                        .child(div().flex_1().child(self.input_box(
+                            PrefField::Proxy,
+                            "preferences.proxy-http-profile",
+                            t,
+                            palette,
+                        )))
+                        .child(div().flex_1().child(textarea_box(
+                            t.t("preferences.proxy-bypass-input-tips"),
+                            &self.no_proxy_input,
+                            palette,
+                        ))),
+                )
                 .child(scope_row)
                 .child(switch_row(
                     "sw-enable-p2p-proxy",
@@ -1599,16 +1948,25 @@ impl PreferencesView {
                     p2p_on,
                     palette,
                     cx.listener(|this, v: &bool, w, cx| {
-                        let p = this.build_updated_proxy(None, Some(*v), None, cx);
-                        this.save_patch(json!({ "proxy": p }), w, cx);
+                        this.save_proxy_change(ProxyChange::P2pEnable(*v), w, cx);
                     }),
                 ))
-                .child(self.input_pair(
-                    (PrefField::P2pProxy, "preferences.proxy-p2p-profile"),
-                    (PrefField::P2pNoProxy, "preferences.proxy-p2p-tcp-bypass"),
-                    t,
-                    palette,
-                )),
+                .child(
+                    h_flex()
+                        .items_start()
+                        .gap(px(10.))
+                        .child(div().flex_1().child(self.input_box(
+                            PrefField::P2pProxy,
+                            "preferences.proxy-p2p-profile",
+                            t,
+                            palette,
+                        )))
+                        .child(div().flex_1().child(textarea_box(
+                            t.t("preferences.proxy-p2p-tcp-bypass"),
+                            &self.p2p_no_proxy_input,
+                            palette,
+                        ))),
+                ),
             palette,
         )
     }
@@ -1682,7 +2040,8 @@ impl PreferencesView {
                     .child(doh_chips)
                     .child(field_box(
                         t.t("preferences.doh-url"),
-                        control_input(self.field(PrefField::DohUrl)),
+                        control_input(self.field(PrefField::DohUrl), palette)
+                            .aria_label(t.t("preferences.doh-url")),
                         palette,
                     )),
                 palette,
@@ -1720,11 +2079,10 @@ impl PreferencesView {
                                 .render(palette, cx),
                             ),
                     )
-                    .child(field_box(
-                        t.t("preferences.bt-tracker-input-tips"),
-                        control_input(self.field(PrefField::BtTracker)),
-                        palette,
-                    )),
+                    .child(
+                        control_textarea(&self.bt_tracker_input, palette)
+                            .aria_label(t.t("preferences.bt-tracker")),
+                    ),
                 palette,
             ))
     }
@@ -1764,8 +2122,8 @@ impl PreferencesView {
                         if let Ok(fresh) = v.core.get_config() {
                             v.config = fresh;
                         }
-                        v.field(PrefField::BtTracker)
-                            .update(cx, |s, cx| s.set_value(merged, w, cx));
+                        v.bt_tracker_input
+                            .update(cx, |s, cx| s.set_value(merged.replace(',', "\n"), w, cx));
                         toast::success(v.core.i18n().t("preferences.save-success-message"), w, cx);
                     }
                     Err(e) => toast::error(e, w, cx),
@@ -1999,7 +2357,18 @@ impl PreferencesView {
             t.t("preferences.developer"),
             v_flex()
                 .gap(px(10.))
-                .child(self.input_box(PrefField::UserAgent, "preferences.user-agent", t, palette))
+                .child(field_box(
+                    t.t("preferences.user-agent"),
+                    div()
+                        .id("pref-field-UserAgent")
+                        .child(
+                            control_textarea(&self.ua_input, palette)
+                                .text_size(px(14.))
+                                .aria_label(t.t("preferences.user-agent")),
+                        )
+                        .test_support(),
+                    palette,
+                ))
                 .child(self.render_log_level_row(t, palette, cx))
                 .child(self.toggle_row(
                     &toggle(
@@ -2083,6 +2452,30 @@ impl PreferencesView {
         )
     }
 
+    fn render_rpc_host_field(&self, t: &I18n, palette: RisukoPalette, cx: &Context<Self>) -> Div {
+        let rpc_exposed = self
+            .rpc_host
+            .read(cx)
+            .selected_value()
+            .is_some_and(|h| !risuko_engine::engine::rpc::is_loopback_host(h));
+        v_flex()
+            .gap(px(4.))
+            .child(field_label(t.t("preferences.rpc-host"), palette))
+            .child(
+                Select::new(&self.rpc_host)
+                    .disabled(self.busy == PrefBusy::Saving)
+                    .accessibility_label(t.t("preferences.rpc-host")),
+            )
+            .when(rpc_exposed, |col| {
+                col.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(palette.warning)
+                        .child(t.t("preferences.rpc-host-exposed-tips")),
+                )
+            })
+    }
+
     fn render_rpc_card(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
         let rpc_url_btn = UiBtn::new("copy-rpc-url", t.t("preferences.copy-rpc-url"))
             .size(BtnSize::Xs)
@@ -2095,7 +2488,12 @@ impl PreferencesView {
                     .parse()
                     .unwrap_or(16800);
                 let secret = this.field_val(PrefField::RpcSecret, cx);
-                let host = this.cfg_str("rpc-host", "127.0.0.1");
+                let host = this
+                    .rpc_host
+                    .read(cx)
+                    .selected_value()
+                    .cloned()
+                    .unwrap_or_else(|| this.cfg_str("rpc-host", "127.0.0.1"));
                 let url = build_rpc_url(&host, port, &secret);
                 let ok = this.core.i18n().t("share.copied");
                 toast::copy_text(&this.core, url, ok, w, cx);
@@ -2106,6 +2504,7 @@ impl PreferencesView {
             t.t("preferences.rpc"),
             v_flex()
                 .gap(px(10.))
+                .child(self.render_rpc_host_field(t, palette, cx))
                 .child(
                     h_flex()
                         .gap(px(10.))
@@ -2339,36 +2738,53 @@ impl PreferencesView {
             .child(
                 h_flex()
                     .gap(px(8.))
-                    .child(div().flex_1().child(field_box(
-                        t.t("preferences.usenet-profile-name"),
-                        control_input(&form.name),
-                        palette,
-                    )))
-                    .child(div().flex_1().child(field_box(
-                        t.t("preferences.usenet-profile-host"),
-                        control_input(&form.host),
-                        palette,
-                    )))
-                    .child(div().w(px(84.)).child(field_box(
-                        t.t("preferences.usenet-profile-port"),
-                        control_input(&form.port),
-                        palette,
-                    ))),
+                    .child(
+                        div().flex_1().child(field_box(
+                            t.t("preferences.usenet-profile-name"),
+                            control_input(&form.name, palette)
+                                .aria_label(t.t("preferences.usenet-profile-name")),
+                            palette,
+                        )),
+                    )
+                    .child(
+                        div().flex_1().child(field_box(
+                            t.t("preferences.usenet-profile-host"),
+                            control_input(&form.host, palette)
+                                .aria_label(t.t("preferences.usenet-profile-host")),
+                            palette,
+                        )),
+                    )
+                    .child(
+                        div().w(px(84.)).child(field_box(
+                            t.t("preferences.usenet-profile-port"),
+                            control_input(&form.port, palette)
+                                .aria_label(t.t("preferences.usenet-profile-port")),
+                            palette,
+                        )),
+                    ),
             )
             .child(sec_chips)
             .child(
                 h_flex()
                     .gap(px(8.))
-                    .child(div().flex_1().child(field_box(
-                        t.t("preferences.usenet-username"),
-                        control_input(&form.user),
-                        palette,
-                    )))
-                    .child(div().flex_1().child(field_box(
-                        t.t("preferences.usenet-password"),
-                        control_input(&form.pass),
-                        palette,
-                    ))),
+                    .child(
+                        div().flex_1().child(field_box(
+                            t.t("preferences.usenet-username"),
+                            control_input(&form.user, palette)
+                                .aria_label(t.t("preferences.usenet-username")),
+                            palette,
+                        )),
+                    )
+                    .child(
+                        div().flex_1().child(field_box(
+                            t.t("preferences.usenet-password"),
+                            control_input(&form.pass, palette)
+                                .content_type(InputContentType::Password)
+                                .mask_toggle()
+                                .aria_label(t.t("preferences.usenet-password")),
+                            palette,
+                        )),
+                    ),
             )
             .child(
                 h_flex()
@@ -2890,19 +3306,22 @@ impl PreferencesView {
                     .gap(px(8.))
                     .child(div().flex_1().child(field_box(
                         t.t("cloudSinks.label"),
-                        control_input(&form.label),
+                        control_input(&form.label, palette).aria_label(t.t("cloudSinks.label")),
                         palette,
                     )))
-                    .child(div().flex_1().child(field_box(
-                        t.t("cloudSinks.endpoint"),
-                        control_input(&form.endpoint),
-                        palette,
-                    ))),
+                    .child(
+                        div().flex_1().child(field_box(
+                            t.t("cloudSinks.endpoint"),
+                            control_input(&form.endpoint, palette)
+                                .aria_label(t.t("cloudSinks.endpoint")),
+                            palette,
+                        )),
+                    ),
             )
             .when(form.kind == SinkKindChoice::S3, |c| {
                 c.child(field_box(
                     t.t("cloudSinks.s3Bucket"),
-                    control_input(&form.bucket),
+                    control_input(&form.bucket, palette).aria_label(t.t("cloudSinks.s3Bucket")),
                     palette,
                 ))
             })
@@ -2911,14 +3330,19 @@ impl PreferencesView {
                     .gap(px(8.))
                     .child(div().flex_1().child(field_box(
                         t.t("cloudSinks.username"),
-                        control_input(&form.user),
+                        control_input(&form.user, palette).aria_label(t.t("cloudSinks.username")),
                         palette,
                     )))
-                    .child(div().flex_1().child(field_box(
-                        t.t("cloudSinks.password"),
-                        control_input(&form.pass),
-                        palette,
-                    ))),
+                    .child(
+                        div().flex_1().child(field_box(
+                            t.t("cloudSinks.password"),
+                            control_input(&form.pass, palette)
+                                .content_type(InputContentType::Password)
+                                .mask_toggle()
+                                .aria_label(t.t("cloudSinks.password")),
+                            palette,
+                        )),
+                    ),
             )
             .child(
                 h_flex()
@@ -3270,20 +3694,16 @@ impl PreferencesView {
         let mut cat_grid = h_flex().flex_wrap().gap(px(8.));
         for cat in &all_cats {
             let c_id = cat.clone();
-            let cur = selected.clone();
             cat_grid = cat_grid.child(
                 Checkbox::new(SharedString::from(format!("sync-cat-{cat}")))
                     .checked(selected.contains(cat))
                     .label(t.t(&format!("sync.category-{cat}")))
                     .on_click(cx.listener(move |this, val: &bool, w, cx| {
-                        let mut next = cur.clone();
-                        if *val {
-                            next.insert(c_id.clone());
-                        } else {
-                            next.remove(&c_id);
-                        }
-                        this.save_patch(
-                            json!({ "cloud-sync-categories": next.into_iter().collect::<Vec<_>>() }),
+                        this.save_pending_patch(
+                            PendingPatch::SyncCategory {
+                                id: c_id.clone(),
+                                enabled: *val,
+                            },
                             w,
                             cx,
                         );
@@ -3445,6 +3865,16 @@ fn random_port() -> String {
     (10000 + (n % 50000)).to_string()
 }
 
+fn textarea_box(label: String, state: &Entity<TextareaState>, palette: RisukoPalette) -> Div {
+    field_box(
+        label.clone(),
+        control_textarea(state, palette)
+            .text_size(px(14.))
+            .aria_label(label),
+        palette,
+    )
+}
+
 fn first_non_empty(a: String, b: String) -> String {
     if a.is_empty() {
         b
@@ -3461,7 +3891,7 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
-        let hits = risuko_core::search_index::search_preferences(query, t, false);
+        let hits = risuko_core::search_index::search_preferences(query, t, true);
         let mut col = v_flex().id("pref-search-results").gap(px(6.));
         if hits.is_empty() {
             col = col.child(
@@ -3536,6 +3966,8 @@ impl PreferencesView {
             .child(
                 UiBtn::new("pref-save-all", t.t("preferences.save"))
                     .primary()
+                    .loading(self.busy == PrefBusy::Saving)
+                    .disabled(self.busy != PrefBusy::Idle && self.busy != PrefBusy::Saving)
                     .test_support()
                     .on_click(cx.listener(|this, _, w, cx| this.save_form_inputs(w, cx)))
                     .render(palette, cx),
@@ -3550,50 +3982,29 @@ impl Render for PreferencesView {
         let win_w = window.viewport_size().width;
         let mx = if win_w < px(568.) { px(16.) } else { px(36.) };
         let query = self.search_input.read(cx).value().trim().to_string();
+        let has_search = !query.is_empty();
+        let (body_tab, opacity, offset) = page_swap("pref-tab-content", self.tab, window, cx);
 
-        let search_box = h_flex()
+        let search_box = div()
             .id("pref-search-input")
-            .w(px(200.))
-            .h(px(28.))
-            .px(px(8.))
-            .gap(px(5.))
-            .rounded(px(6.))
-            .bg(palette.surface_1)
-            .border_1()
-            .border_color(palette.border)
-            .items_center()
-            .child(
-                Icon::new(IconName::Search)
-                    .size(px(12.))
-                    .text_color(palette.text_3),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.search_input).appearance(false)),
-            )
-            .when(!query.is_empty(), |row| {
-                row.child(
-                    IconBtn::new("pref-search-clear", IconName::X)
-                        .size_px(18., 11.)
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.search_input.update(cx, |s, cx| s.set_value("", w, cx));
-                            cx.notify();
-                        }))
-                        .render(palette),
-                )
-            })
+            .w(px(280.))
+            .max_w_full()
+            .child(search_input(&self.search_input, palette, 32.))
             .test_support()
             .into_any_element();
 
-        let header = page_header(
-            "pref-page-title",
-            t.t("subnav.preferences"),
-            None,
-            Some(search_box),
-            win_w,
-            palette,
+        let header = mo_enter(
+            page_header(
+                "pref-page-title",
+                t.t("subnav.preferences"),
+                None,
+                Some(search_box),
+                win_w,
+                palette,
+            ),
+            "preferences-header",
+            EnterPreset::HeaderEnter,
+            cx,
         );
 
         let mut tab_strip = h_flex().mx(mx).py(px(8.)).gap(px(4.)).flex_wrap();
@@ -3613,10 +4024,10 @@ impl Render for PreferencesView {
             ));
         }
 
-        let content = if !query.is_empty() {
+        let content = if has_search {
             self.render_search_results(&query, &t, palette, cx)
         } else {
-            let body = match self.tab {
+            let body = match body_tab {
                 PreferenceTab::Basic => self.render_basic(&t, palette, cx),
                 PreferenceTab::Appearance => self.render_appearance(&t, palette, window, cx),
                 PreferenceTab::Advanced => v_flex()
@@ -3627,12 +4038,7 @@ impl Render for PreferencesView {
                 PreferenceTab::CloudSinks => self.render_cloud_sinks(&t, palette, cx),
                 PreferenceTab::Sync => self.render_sync(&t, palette, cx),
             };
-            mo_enter(
-                body,
-                SharedString::from(format!("pref-body-{:?}", self.tab)),
-                EnterPreset::TabEnter,
-                cx,
-            )
+            body.into_any_element()
         };
 
         let show_footer = matches!(self.tab, PreferenceTab::Basic | PreferenceTab::Advanced);
@@ -3645,12 +4051,19 @@ impl Render for PreferencesView {
             .child(tab_strip)
             .child(
                 v_flex()
-                    .id("pref-scroll-body")
+                    .id(SharedString::from(format!(
+                        "pref-scroll-{body_tab:?}-{has_search}"
+                    )))
+                    .relative()
+                    .when(!has_search, |el| el.top(offset).opacity(opacity))
                     .flex_1()
                     .overflow_y_scroll()
                     .px(mx)
                     .pb(px(20.))
-                    .child(content),
+                    .child(content)
+                    .when(!has_search && body_tab != self.tab, |el| {
+                        el.child(div().absolute().inset_0().occlude())
+                    }),
             )
             .when(show_footer, |col| {
                 col.child(self.render_footer(mx, &t, palette, cx))

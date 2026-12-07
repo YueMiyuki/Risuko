@@ -6,27 +6,20 @@ use gpui_kit::base::motion::{transition, Presence, PresenceSample, Transition, T
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, pulsating_between, px, radians, relative, Animation, AnimationExt as _, App, Div,
-    ElementId, Hsla, IntoElement, Pixels, Styled, Window,
+    div, px, radians, relative, Animation, AnimationExt as _, App, Div, ElementId, Hsla,
+    IntoElement, Pixels, Styled, Window,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnterPreset {
-    PageEnter,
     TabEnter,
-    TitleSwap,
+    HeaderEnter,
     Fade,
-    LogoPop,
     PromptIn,
-    DialogEnter,
 }
 
 pub fn risuko_ease_out() -> impl Fn(f32) -> f32 + 'static {
     cubic_bezier(0.25, 1.0, 0.5, 1.0)
-}
-
-pub fn risuko_ease_logo() -> impl Fn(f32) -> f32 + 'static {
-    cubic_bezier(0.16, 1.0, 0.3, 1.0)
 }
 
 pub fn ease_transition(ms: u64) -> Transition {
@@ -42,36 +35,60 @@ pub fn mo_enter<E: IntoElement + Styled + 'static>(
     if cx.reduce_motion() {
         return el.into_any_element();
     }
-    let effect = match preset {
-        EnterPreset::PageEnter => EffectTransition::new(Duration::from_millis(160))
-            .ease(risuko_ease_out())
-            .fade(0.0, 1.0)
-            .slide_y(px(3.0), px(0.0)),
-        EnterPreset::TabEnter => EffectTransition::new(Duration::from_millis(140))
-            .ease(risuko_ease_out())
-            .fade(0.0, 1.0)
-            .slide_y(px(2.0), px(0.0)),
-        EnterPreset::TitleSwap => EffectTransition::new(Duration::from_millis(140))
-            .ease(risuko_ease_out())
-            .fade(0.0, 1.0)
-            .slide_y(px(2.0), px(0.0)),
-        EnterPreset::Fade => EffectTransition::new(Duration::from_millis(130))
-            .ease(risuko_ease_out())
-            .fade(0.0, 1.0),
-        EnterPreset::LogoPop => EffectTransition::new(Duration::from_millis(280))
-            .ease(risuko_ease_logo())
-            .fade(0.0, 1.0)
-            .slide_y(px(5.0), px(0.0)),
-        EnterPreset::PromptIn => EffectTransition::new(Duration::from_millis(160))
-            .ease(risuko_ease_out())
-            .fade(0.0, 1.0)
-            .slide_y(px(-4.0), px(0.0)),
-        EnterPreset::DialogEnter => EffectTransition::new(Duration::from_millis(160))
-            .ease(risuko_ease_out())
-            .fade(0.0, 1.0)
-            .slide_y(px(6.0), px(0.0)),
+    let (ms, y) = match preset {
+        EnterPreset::TabEnter => (200, 5.),
+        EnterPreset::HeaderEnter => (180, -5.),
+        EnterPreset::Fade => (150, 0.),
+        EnterPreset::PromptIn => (160, -6.),
     };
-    effect.apply(el.relative(), id).into_any_element()
+    EffectTransition::new(Duration::from_millis(ms))
+        .ease(risuko_ease_out())
+        .fade(0.0, 1.0)
+        .slide_y(px(y), px(0.))
+        .apply(el.relative(), id)
+        .into_any_element()
+}
+
+pub fn page_swap<T: Copy + Eq + 'static>(
+    id: &'static str,
+    target: T,
+    window: &mut Window,
+    cx: &mut App,
+) -> (T, f32, Pixels) {
+    let (shown, p) = swap_content(id, target, |_| ease_transition(150), window, cx);
+    (
+        shown,
+        p,
+        px((1. - p) * if shown == target { 5. } else { -4. }),
+    )
+}
+
+pub(super) fn swap_content<T: Copy + Eq + 'static>(
+    id: &'static str,
+    target: T,
+    timing: impl FnOnce(bool) -> Transition,
+    window: &mut Window,
+    cx: &mut App,
+) -> (T, f32) {
+    let state = window.use_keyed_state(id, cx, |_, _| target);
+    let shown = *state.read(cx);
+    let entering = shown == target;
+    let p = transition(
+        (id, "opacity"),
+        if entering { 1. } else { 0. },
+        timing(entering),
+        window,
+        cx,
+    );
+    if !entering && p == 0. {
+        state.update(cx, |s, _| *s = target);
+        if cx.reduce_motion() {
+            return (target, 1.);
+        }
+        window.request_animation_frame();
+        return (target, 0.);
+    }
+    (shown, p)
 }
 
 pub fn glide_pill(
@@ -136,6 +153,14 @@ pub fn smooth_f32(
     transition(id, target, ease_transition(ms), window, cx)
 }
 
+pub(super) fn presence_timing(open: bool, enter_ms: u64, exit_ms: u64) -> Transition {
+    if open {
+        ease_transition(enter_ms)
+    } else {
+        Transition::new(Duration::from_millis(exit_ms)).ease(cubic_bezier(0.4, 0., 0.6, 1.))
+    }
+}
+
 pub fn inline_presence(
     id: impl Into<TransitionId>,
     open: bool,
@@ -144,9 +169,8 @@ pub fn inline_presence(
     window: &mut Window,
     cx: &mut App,
 ) -> PresenceSample {
-    let ms = if open { enter_ms } else { exit_ms };
     Presence::new(id, open)
-        .transition(ease_transition(ms))
+        .transition(presence_timing(open, enter_ms, exit_ms))
         .sample(window, cx)
 }
 
@@ -156,7 +180,11 @@ pub fn popover_presence(
     window: &mut Window,
     cx: &mut App,
 ) -> PresenceSample {
-    inline_presence(id, open, 130, 90, window, cx)
+    inline_presence(id, open, 140, 100, window, cx)
+}
+
+pub fn overlay_opacity(id: &'static str, open: bool, window: &mut Window, cx: &mut App) -> f32 {
+    0.8 * inline_presence(id, open, 150, 120, window, cx).progress
 }
 
 pub fn modal_presence(
@@ -174,7 +202,7 @@ pub fn sheet_presence(
     window: &mut Window,
     cx: &mut App,
 ) -> PresenceSample {
-    inline_presence(id, open, 220, 150, window, cx)
+    inline_presence(id, open, 240, 160, window, cx)
 }
 
 pub fn pulsing_dot(
@@ -188,9 +216,12 @@ pub fn pulsing_dot(
     }
     dot.with_animation(
         id,
-        Animation::new(Duration::from_millis(1800))
+        Animation::new(Duration::from_secs(2))
             .repeat_synced()
-            .with_easing(pulsating_between(0.45, 1.0)),
+            .with_easing({
+                let ease = cubic_bezier(0.42, 0., 0.58, 1.);
+                move |p| 1. - 0.5 * ease(1. - (2. * p - 1.).abs())
+            }),
         |el, delta| el.opacity(delta),
     )
     .into_any_element()

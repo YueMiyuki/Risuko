@@ -291,6 +291,14 @@ const RAW_ENTRIES: &[RawEntry] = &[
         desktop_only: false,
     },
     RawEntry {
+        id: "rpc-host",
+        tab: PreferenceTab::Advanced,
+        section: "rpc",
+        label_key: "preferences.rpc-host",
+        keywords: &["rpc", "localhost", "network", "listen", "lan"],
+        desktop_only: true,
+    },
+    RawEntry {
         id: "rpc-allow-any-dir",
         tab: PreferenceTab::Advanced,
         section: "rpc",

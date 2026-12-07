@@ -35,6 +35,14 @@ pub enum CoreEvent {
         num_scheduled: u64,
         progress: f64,
     },
+    DownloadStarted {
+        gid: String,
+        name: String,
+    },
+    DownloadStopped {
+        gid: String,
+        name: String,
+    },
     DownloadComplete {
         gid: String,
         name: String,
@@ -564,6 +572,34 @@ impl RuntimePolicies {
                     } else {
                         self.clear_retry_state(&gid);
                     }
+                    let this = self.clone();
+                    rt.spawn(async move {
+                        let Some(mgr) = engine::get_manager().await else {
+                            return;
+                        };
+                        let Ok(task) = mgr
+                            .tell_status(
+                                &gid,
+                                &["files".into(), "bittorrent".into(), "seeder".into()],
+                            )
+                            .await
+                        else {
+                            return;
+                        };
+                        if task["seeder"].as_str() == Some("true") {
+                            return;
+                        }
+                        if task["bittorrent"].is_object()
+                            && mgr.get_option(&gid).await.ok().is_some_and(|opts| {
+                                opts["risuko-seed-in-place"] == true
+                                    || opts["risuko-seed-in-place"] == "true"
+                            })
+                        {
+                            return;
+                        }
+                        let name = task_display_name(&task, &gid);
+                        this.emit(CoreEvent::DownloadStarted { gid, name });
+                    });
                 }
                 self.ensure_active_sampler(rt);
                 self.emit(CoreEvent::TaskListChanged);
@@ -573,7 +609,9 @@ impl RuntimePolicies {
                 let this = self.clone();
                 let gid_clone = gid.clone();
                 rt.spawn(async move {
-                    let name = fetch_task_name(&gid_clone).await;
+                    let name = fetch_task_name(&gid_clone)
+                        .await
+                        .unwrap_or_else(|| gid_clone.clone());
                     this.emit(CoreEvent::DownloadPaused {
                         gid: gid_clone,
                         name,
@@ -585,6 +623,12 @@ impl RuntimePolicies {
             "engine:download-stop" => {
                 if !gid.is_empty() {
                     self.clear_retry_state(&gid);
+                    let this = self.clone();
+                    rt.spawn(async move {
+                        if let Some(name) = fetch_task_name(&gid).await {
+                            this.emit(CoreEvent::DownloadStopped { gid, name });
+                        }
+                    });
                 }
                 self.emit(CoreEvent::TaskListChanged);
             }
@@ -1003,17 +1047,13 @@ fn infer_task_kind(task: &Value) -> String {
     "http".to_string()
 }
 
-async fn fetch_task_name(gid: &str) -> String {
-    let Some(mgr) = engine::get_manager().await else {
-        return gid.to_string();
-    };
-    let Ok(task) = mgr
+async fn fetch_task_name(gid: &str) -> Option<String> {
+    let task = engine::get_manager()
+        .await?
         .tell_status(gid, &["bittorrent".into(), "files".into()])
         .await
-    else {
-        return gid.to_string();
-    };
-    task_display_name(&task, gid)
+        .ok()?;
+    Some(task_display_name(&task, gid))
 }
 
 async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, String) {

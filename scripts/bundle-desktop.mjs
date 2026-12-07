@@ -321,49 +321,23 @@ export function renderNsisScript({
 	outFile,
 	iconPath = "",
 }) {
-	const iconLines = iconPath
-		? `Icon "${escapeNsis(iconPath)}"\nUninstallIcon "${escapeNsis(iconPath)}"\n`
-		: "";
-	const uninstallKey =
-		"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko";
-	const protocolKey = "Software\\Classes\\risuko";
-	return `Unicode True
-SetCompressor /SOLID lzma
-RequestExecutionLevel user
-Name "Risuko ${escapeNsis(version)}"
-OutFile "${escapeNsis(outFile)}"
-InstallDir "$LOCALAPPDATA\\Programs\\Risuko"
-${iconLines}
-Section "Install"
-  SetOutPath "$INSTDIR"
-  File "/oname=Risuko.exe" "${escapeNsis(binaryPath)}"
-  WriteUninstaller "$INSTDIR\\Uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\\Risuko.lnk" "$INSTDIR\\Risuko.exe"
-  WriteRegStr HKCU "${uninstallKey}" "DisplayName" "Risuko"
-  WriteRegStr HKCU "${uninstallKey}" "DisplayVersion" "${escapeNsis(version)}"
-  WriteRegStr HKCU "${uninstallKey}" "Publisher" "YueMiyuki"
-  WriteRegStr HKCU "${uninstallKey}" "DisplayIcon" "$INSTDIR\\Risuko.exe"
-  WriteRegStr HKCU "${uninstallKey}" "UninstallString" "$\\"$INSTDIR\\Uninstall.exe$\\""
-  WriteRegStr HKCU "${uninstallKey}" "QuietUninstallString" "$\\"$INSTDIR\\Uninstall.exe$\\" /S"
-  WriteRegStr HKCU "${uninstallKey}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${uninstallKey}" "Architecture" "${escapeNsis(arch)}"
-  WriteRegDWORD HKCU "${uninstallKey}" "NoModify" 1
-  WriteRegDWORD HKCU "${uninstallKey}" "NoRepair" 1
-  WriteRegStr HKCU "${protocolKey}" "" "URL:risuko Protocol"
-  WriteRegStr HKCU "${protocolKey}" "URL Protocol" ""
-  WriteRegStr HKCU "${protocolKey}\\DefaultIcon" "" "$INSTDIR\\Risuko.exe,0"
-  WriteRegStr HKCU "${protocolKey}\\shell\\open\\command" "" "$\\"$INSTDIR\\Risuko.exe$\\" $\\"%1$\\""
-SectionEnd
-
-Section "Uninstall"
-  Delete "$SMPROGRAMS\\Risuko.lnk"
-  Delete "$INSTDIR\\Risuko.exe"
-  Delete "$INSTDIR\\Uninstall.exe"
-  RMDir "$INSTDIR"
-  DeleteRegKey HKCU "${uninstallKey}"
-  DeleteRegKey HKCU "${protocolKey}"
-SectionEnd
-`;
+	const uninstall = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+	const vars = {
+		ARCH: escapeNsis(arch),
+		BINARY: escapeNsis(binaryPath),
+		ICONS: iconPath
+			? `!define MUI_ICON "${escapeNsis(iconPath)}"\n!define MUI_UNICON "${escapeNsis(iconPath)}"`
+			: "",
+		LEGACY_KEY: `${uninstall}\\Risuko`,
+		OUTPUT: escapeNsis(outFile),
+		PROTOCOL_KEY: "Software\\Classes\\risuko",
+		UNINSTALL_KEY: `${uninstall}\\app.risuko.Risuko`,
+		VERSION: escapeNsis(version),
+	};
+	return readFileSync(
+		join(ROOT, "crates/windows/installer.nsi"),
+		"utf8",
+	).replace(/@([A-Z_]+)@/g, (_, key) => vars[key]);
 }
 
 export function bundleDesktop(options = {}) {

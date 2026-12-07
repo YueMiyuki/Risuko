@@ -22,11 +22,27 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{AnyInputState, Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::{Icon, WindowExt as _};
 use gpui_kit::{px, App, Entity, Hsla, PathPromptOptions, Styled, Window};
 use risuko_core::RisukoCore;
 
 use crate::ui::theme::RisukoPalette;
+
+#[derive(Clone)]
+pub(super) struct Choice<T>(pub String, pub T);
+
+impl<T: Clone + PartialEq> gpui_kit::component::select::SelectItem for Choice<T> {
+    type Value = T;
+    fn title(&self) -> gpui_kit::SharedString {
+        self.0.clone().into()
+    }
+    fn value(&self) -> &T {
+        &self.1
+    }
+}
 
 pub type BoxUiAction = Box<dyn Fn(&mut Window, &mut App)>;
 pub type BoxUiActionArg<T> = Box<dyn Fn(T, &mut Window, &mut App)>;
@@ -69,21 +85,74 @@ where
     core.runtime_handle().spawn(f(core.clone()));
 }
 
-fn styled_input(state: &Entity<InputState>, height: f32) -> Input {
-    let mut input = Input::new(state);
-    let style = Styled::style(&mut input);
-    style.size.height = Some(px(height).into());
-    style.padding.top = Some(px(0.).into());
-    style.padding.bottom = Some(px(0.).into());
-    input
+pub(super) fn header_value(text: &str) -> String {
+    text.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-pub fn control_input(state: &Entity<InputState>) -> Input {
-    styled_input(state, 32.0)
+fn field_surface(palette: RisukoPalette) -> Hsla {
+    if palette.is_dark {
+        palette.border_strong.opacity(0.3)
+    } else {
+        gpui_kit::transparent_black()
+    }
 }
 
-pub fn control_input_sm(state: &Entity<InputState>) -> Input {
-    styled_input(state, 28.0)
+pub fn control_input(state: &Entity<InputState>, palette: RisukoPalette) -> Input {
+    Styled::h(Input::new(state), px(34.))
+        .min_w_0()
+        .px(px(10.))
+        .py_0()
+        .bg(field_surface(palette))
+        .border_color(palette.border)
+        .text_size(px(13.))
+}
+
+pub fn control_textarea(state: &Entity<TextareaState>, palette: RisukoPalette) -> Textarea {
+    Textarea::new(state)
+        .min_w_0()
+        .min_h(px(64.))
+        .bg(field_surface(palette))
+        .text_size(px(12.))
+}
+
+pub fn search_input(state: &Entity<InputState>, palette: RisukoPalette, height: f32) -> Input {
+    Styled::h(Input::new(state), px(height))
+        .min_w_0()
+        .px(px(8.))
+        .py_0()
+        .text_size(px(12.))
+        .bg(palette.surface_1)
+        .border_color(palette.border)
+        .prefix(
+            Icon::new(IconName::Search)
+                .size(px(12.))
+                .text_color(palette.text_3),
+        )
+        .cleanable(true)
+}
+
+pub fn input_is_composing(window: &mut Window, cx: &mut App) -> bool {
+    match window.focused_input(cx) {
+        Some(AnyInputState::Input(s)) => s.read(cx).is_composing(),
+        Some(AnyInputState::Textarea(s)) => s.read(cx).is_composing(),
+        Some(AnyInputState::Editor(s)) => s.read(cx).is_composing(),
+        Some(AnyInputState::Otp(_)) | None => false,
+    }
+}
+
+pub(super) fn icon_button(id: impl Into<gpui_kit::ElementId>, label: String, size: f32) -> Button {
+    Button::new(id)
+        .ghost()
+        .p_0()
+        .size(px(size))
+        .rounded(px(6.))
+        .accessibility_label(label.clone())
+        .tooltip(label)
+        .tooltip_show_delay(std::time::Duration::from_millis(300))
 }
 
 pub fn prompt_directory(
