@@ -439,19 +439,29 @@ impl RisukoCore {
             Ok(res) => res.map_err(|e| e.to_string()),
             Err(_) => {
                 tracing::warn!("Timed out stopping engine");
-                Ok(())
+                Err("Timed out stopping engine".to_string())
             }
         }
     }
 
     pub async fn restart_engine(self: &Arc<Self>) -> Result<(), String> {
-        self.stop_engine().await?;
+        let stop_res = self.stop_engine().await;
         tokio::time::sleep(Duration::from_millis(500)).await;
-        self.start_engine().await
+        let start_res = self.start_engine().await;
+        match (stop_res, start_res) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(stop_err), Ok(())) => Err(stop_err),
+            (Ok(()), Err(start_err)) => Err(start_err),
+            (Err(stop_err), Err(start_err)) => Err(format!("{stop_err}; {start_err}")),
+        }
     }
 
     pub async fn reset_session(self: &Arc<Self>) -> Result<(), String> {
-        self.stop_engine().await?;
+        if let Err(err) = self.stop_engine().await {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = self.start_engine().await;
+            return Err(err);
+        }
         let _ = std::fs::remove_file(self.paths.config_dir.join(engine::SESSION_FILENAME));
         let _ = std::fs::remove_file(self.paths.config_dir.join(LEGACY_SESSION_FILENAME));
         let _ = std::fs::remove_dir_all(self.paths.config_dir.join("usenet-manifests"));
@@ -475,7 +485,11 @@ impl RisukoCore {
             })
             .unwrap_or_default();
 
-        self.stop_engine().await?;
+        if let Err(err) = self.stop_engine().await {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = self.start_engine().await;
+            return Err(err);
+        }
         {
             let mut cfg = self.config.lock().map_err(|e| e.to_string())?;
             cfg.reset().map_err(|e| e.to_string())?;
@@ -1435,24 +1449,42 @@ impl RisukoCore {
     }
 
     pub async fn batch_pause(&self, gids: &[String]) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
         for gid in gids {
-            let _ = self.pause_task(gid).await;
+            if let Err(e) = self.pause_task(gid).await {
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub async fn batch_resume(&self, gids: &[String]) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
         for gid in gids {
-            let _ = self.unpause_task(gid).await;
+            if let Err(e) = self.unpause_task(gid).await {
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub async fn batch_remove(&self, gids: &[String], delete_files: bool) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
         for gid in gids {
-            let _ = self.remove_task(gid, delete_files).await;
+            if let Err(e) = self.remove_task(gid, delete_files).await {
+                first_err.get_or_insert(e);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub async fn pause_all(&self) -> Result<(), String> {
@@ -2243,9 +2275,10 @@ impl RisukoCore {
         Ok(t)
     }
 
-    pub async fn share_cancel(&self, id: &str) {
-        self.share.cancel(&self.auth, id).await;
+    pub async fn share_cancel(&self, id: &str) -> Result<(), String> {
+        let res = self.share.cancel(&self.auth, id).await;
         self.policies.emit(CoreEvent::ShareUpdated);
+        res
     }
 
     pub fn share_remove(&self, id: &str) {

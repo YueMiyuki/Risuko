@@ -515,7 +515,11 @@ pub async fn start_engine(
 #[cfg(feature = "upload-sinks")]
 pub async fn stop_engine() -> Result<(), Box<dyn std::error::Error>> {
     let mut guard = ENGINE_INSTANCE.lock().await;
-    if let Some(mut instance) = guard.take() {
+    let instance = guard.take();
+    if let Ok(mut g) = ENGINE_STARTED_AT.lock() {
+        *g = None;
+    }
+    if let Some(mut instance) = instance {
         instance.progress_task.abort();
         instance.auto_save_task.abort();
         instance.event_bridge_task.abort();
@@ -529,10 +533,6 @@ pub async fn stop_engine() -> Result<(), Box<dyn std::error::Error>> {
         instance.manager.shutdown().await;
     }
     drop(guard);
-
-    if let Ok(mut g) = ENGINE_STARTED_AT.lock() {
-        *g = None;
-    }
 
     tracing::info!("Risuko engine stopped");
     Ok(())

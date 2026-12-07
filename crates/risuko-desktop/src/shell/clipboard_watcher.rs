@@ -232,7 +232,6 @@ mod prev_focus {
         objc2::rc::autoreleasepool(|_| {
             use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
             if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-                #[allow(deprecated)]
                 app.activateWithOptions(NSApplicationActivationOptions::empty());
             }
         });

@@ -1,19 +1,21 @@
 use std::sync::Arc;
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputState, Textarea, TextareaState};
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    px, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Window,
 };
 use risuko_core::RisukoCore;
 use serde_json::{json, Map, Value};
 
-use crate::ui::motion::{mo_enter, segmented_pill_overlay, EnterPreset};
+use crate::ui::model::TaskDetailModel;
+use crate::ui::motion::{mo_enter, EnterPreset};
 use crate::ui::theme::RisukoPalette;
-use crate::ui::{control_input, run_on_core, task_is_bt, BoxUiAction};
+use crate::ui::toast::{self, spawn_core_result};
+use crate::ui::widgets::{field_box, segmented_tabs, status_banner, ModalFrame, SegTabItem, UiBtn};
+use crate::ui::{control_input, BoxUiAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditTab {
@@ -24,29 +26,62 @@ enum EditTab {
     Seeding,
 }
 
+impl EditTab {
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::General => "task.edit-tab-general",
+            Self::Sources => "task.edit-tab-sources",
+            Self::Trackers => "task.edit-tab-trackers",
+            Self::Network => "task.edit-tab-network",
+            Self::Seeding => "task.edit-tab-seeding",
+        }
+    }
+}
+
+struct TrackedInput {
+    input: Entity<InputState>,
+    initial: String,
+}
+
+impl TrackedInput {
+    fn new(placeholder: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> Self {
+        let ph = placeholder.into();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+        Self {
+            input,
+            initial: String::new(),
+        }
+    }
+
+    fn set_initial(&mut self, val: String, window: &mut Window, cx: &mut App) {
+        if !val.is_empty() {
+            self.input
+                .update(cx, |s, cx| s.set_value(val.clone(), window, cx));
+        }
+        self.initial = val;
+    }
+
+    fn changed(&self, cx: &App) -> Option<String> {
+        let cur = self.input.read(cx).value().trim().to_string();
+        (cur != self.initial).then_some(cur)
+    }
+}
+
 pub struct EditTaskView {
     core: Arc<RisukoCore>,
     gid: String,
     is_bt: bool,
     tab: EditTab,
-    out_input: Entity<InputState>,
-    dir_input: Entity<InputState>,
-    uri_input: Entity<InputState>,
+    out: TrackedInput,
+    dir: TrackedInput,
+    uri: TrackedInput,
+    dl_limit: TrackedInput,
+    ul_limit: TrackedInput,
+    split: TrackedInput,
+    seed_ratio: TrackedInput,
+    seed_time: TrackedInput,
     trackers_input: Entity<TextareaState>,
-    dl_limit_input: Entity<InputState>,
-    ul_limit_input: Entity<InputState>,
-    split_input: Entity<InputState>,
-    seed_ratio_input: Entity<InputState>,
-    seed_time_input: Entity<InputState>,
-    initial_out: String,
-    initial_dir: String,
-    initial_uri: String,
     initial_trackers: String,
-    initial_dl_limit: String,
-    initial_ul_limit: String,
-    initial_split: String,
-    initial_seed_ratio: String,
-    initial_seed_time: String,
     busy: bool,
     error: Option<String>,
     on_done: BoxUiAction,
@@ -63,49 +98,27 @@ impl EditTaskView {
         on_cancel: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         let t = core.i18n();
-        let out_input = cx.new(|cx| InputState::new(window, cx).placeholder(t.t("task.task-out")));
-        let dir_input = cx.new(|cx| InputState::new(window, cx).placeholder(t.t("task.task-dir")));
-        let uri_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t.t("task.edit-primary-uri-placeholder"))
-        });
         let trackers_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(4)
                 .placeholder(t.t("task.edit-trackers-hint"))
         });
-        let dl_limit_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t.t("task.edit-speed-limit-placeholder"))
-        });
-        let ul_limit_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t.t("task.edit-speed-limit-placeholder"))
-        });
-        let split_input = cx.new(|cx| InputState::new(window, cx).placeholder("16"));
-        let seed_ratio_input = cx.new(|cx| InputState::new(window, cx).placeholder("2.0"));
-        let seed_time_input = cx.new(|cx| InputState::new(window, cx).placeholder("2880"));
-
+        let speed_ph = t.t("task.edit-speed-limit-placeholder");
         let mut view = Self {
             core,
             gid,
             is_bt: false,
             tab: EditTab::General,
-            out_input,
-            dir_input,
-            uri_input,
+            out: TrackedInput::new(t.t("task.task-out"), window, cx),
+            dir: TrackedInput::new(t.t("task.task-dir"), window, cx),
+            uri: TrackedInput::new(t.t("task.edit-primary-uri-placeholder"), window, cx),
+            dl_limit: TrackedInput::new(speed_ph.clone(), window, cx),
+            ul_limit: TrackedInput::new(speed_ph, window, cx),
+            split: TrackedInput::new("16", window, cx),
+            seed_ratio: TrackedInput::new("2.0", window, cx),
+            seed_time: TrackedInput::new("2880", window, cx),
             trackers_input,
-            dl_limit_input,
-            ul_limit_input,
-            split_input,
-            seed_ratio_input,
-            seed_time_input,
-            initial_out: String::new(),
-            initial_dir: String::new(),
-            initial_uri: String::new(),
             initial_trackers: String::new(),
-            initial_dl_limit: String::new(),
-            initial_ul_limit: String::new(),
-            initial_split: String::new(),
-            initial_seed_ratio: String::new(),
-            initial_seed_time: String::new(),
             busy: false,
             error: None,
             on_done: Box::new(on_done),
@@ -121,100 +134,61 @@ impl EditTaskView {
 
     fn load_existing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let gid = self.gid.clone();
-        let rx = run_on_core(
+        spawn_core_result(
             &self.core,
-            |core| async move { core.task_detail(&gid).await },
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(snap)) = rx.await {
-                let _ = this.update_in(cx, |v, window, cx| {
-                    v.is_bt = task_is_bt(&snap.task);
+            move |c| async move { c.task_detail(&gid).await },
+            window,
+            cx,
+            |v, res, w, cx| match res {
+                Ok(snap) => {
+                    let model = TaskDetailModel::from(snap);
+                    v.is_bt = model.task.is_bt;
                     if v.is_bt {
                         v.tab = EditTab::Trackers;
                     }
-                    let get_str = |key: &str| -> String {
-                        snap.options
-                            .get(key)
-                            .or_else(|| snap.task.get(key))
-                            .map(|val| match val {
-                                Value::String(s) => s.clone(),
-                                Value::Number(n) => n.to_string(),
-                                _ => String::new(),
-                            })
-                            .unwrap_or_default()
-                    };
-                    let set = |ent: &Entity<InputState>,
-                               val: &str,
-                               window: &mut Window,
-                               cx: &mut Context<Self>| {
-                        if !val.is_empty() {
-                            ent.update(cx, |s, cx| s.set_value(val.to_string(), window, cx));
-                        }
-                    };
-                    v.initial_out = get_str("out");
-                    v.initial_dir = get_str("dir");
-                    v.initial_dl_limit = get_str("max-download-limit");
-                    v.initial_ul_limit = get_str("max-upload-limit");
-                    v.initial_split = get_str("split");
-                    v.initial_seed_ratio = get_str("seed-ratio");
-                    v.initial_seed_time = get_str("seed-time");
-                    set(&v.out_input, &v.initial_out, window, cx);
-                    set(&v.dir_input, &v.initial_dir, window, cx);
-                    set(&v.dl_limit_input, &v.initial_dl_limit, window, cx);
-                    set(&v.ul_limit_input, &v.initial_ul_limit, window, cx);
-                    set(&v.split_input, &v.initial_split, window, cx);
-                    set(&v.seed_ratio_input, &v.initial_seed_ratio, window, cx);
-                    set(&v.seed_time_input, &v.initial_seed_time, window, cx);
-                    if let Some(uri) = snap
-                        .task
-                        .get("files")
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                        .and_then(|f| f.get("uris"))
-                        .and_then(Value::as_array)
-                        .and_then(|u| u.first())
-                        .and_then(|u| u.get("uri"))
-                        .and_then(Value::as_str)
-                    {
-                        v.initial_uri = uri.trim().to_string();
-                        v.uri_input
-                            .update(cx, |s, cx| s.set_value(v.initial_uri.clone(), window, cx));
+                    let opt = |k: &str| opt_str(&model.options, k);
+                    v.out.set_initial(opt("out"), w, cx);
+                    v.dir
+                        .set_initial(first_non_empty(opt("dir"), model.task.dir.clone()), w, cx);
+                    v.dl_limit.set_initial(opt("max-download-limit"), w, cx);
+                    v.ul_limit.set_initial(opt("max-upload-limit"), w, cx);
+                    v.split.set_initial(opt("split"), w, cx);
+                    v.seed_ratio.set_initial(opt("seed-ratio"), w, cx);
+                    v.seed_time.set_initial(opt("seed-time"), w, cx);
+                    if let Some(u) = model.task.copy_uri {
+                        v.uri.set_initial(u, w, cx);
                     }
-                    let existing_trackers: Vec<String> = snap
-                        .task
-                        .get("bittorrent")
-                        .and_then(|b| b.get("announceList"))
-                        .and_then(Value::as_array)
-                        .map(|tiers| {
-                            tiers
-                                .iter()
-                                .flat_map(|tier| tier.as_array().into_iter().flatten())
-                                .filter_map(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .collect::<Vec<_>>()
-                        })
-                        .filter(|list| !list.is_empty())
-                        .unwrap_or_else(|| {
-                            get_str("bt-tracker")
-                                .split([',', '\n'])
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .collect()
-                        });
-                    if !existing_trackers.is_empty() {
-                        v.initial_trackers = existing_trackers.join("\n");
-                        v.trackers_input.update(cx, |s, cx| {
-                            s.set_value(v.initial_trackers.clone(), window, cx);
-                        });
+                    let trackers = if !model.task.trackers.is_empty() {
+                        model
+                            .task
+                            .trackers
+                            .iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        opt("bt-tracker")
+                            .split([',', '\n'])
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    if !trackers.is_empty() {
+                        v.initial_trackers = trackers.clone();
+                        v.trackers_input
+                            .update(cx, |s, cx| s.set_value(trackers, w, cx));
                     }
                     cx.notify();
-                });
-            }
-        })
-        .detach();
+                }
+                Err(e) => {
+                    toast::error(e.clone(), w, cx);
+                    v.error = Some(e);
+                    cx.notify();
+                }
+            },
+        );
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -222,65 +196,56 @@ impl EditTaskView {
             return;
         }
         let mut opts = Map::new();
-        let dl_limit = self.dl_limit_input.read(cx).value().trim().to_string();
-        if dl_limit != self.initial_dl_limit {
-            let val = if dl_limit.is_empty() {
-                "0".to_string()
-            } else {
-                dl_limit
-            };
-            opts.insert("max-download-limit".into(), Value::String(val));
+        if let Some(v) = self.dl_limit.changed(cx) {
+            opts.insert(
+                "max-download-limit".into(),
+                Value::String(if v.is_empty() { "0".into() } else { v }),
+            );
         }
-        let ul_limit = self.ul_limit_input.read(cx).value().trim().to_string();
-        if ul_limit != self.initial_ul_limit {
-            let val = if ul_limit.is_empty() {
-                "0".to_string()
-            } else {
-                ul_limit
-            };
-            opts.insert("max-upload-limit".into(), Value::String(val));
+        if let Some(v) = self.ul_limit.changed(cx) {
+            opts.insert(
+                "max-upload-limit".into(),
+                Value::String(if v.is_empty() { "0".into() } else { v }),
+            );
         }
-        let split = self.split_input.read(cx).value().trim().to_string();
-        if split != self.initial_split && !split.is_empty() {
-            opts.insert("split".into(), Value::String(split));
-        }
-        let seed_ratio = self.seed_ratio_input.read(cx).value().trim().to_string();
-        if seed_ratio != self.initial_seed_ratio && !seed_ratio.is_empty() {
-            opts.insert("seed-ratio".into(), Value::String(seed_ratio));
-        }
-        let seed_time = self.seed_time_input.read(cx).value().trim().to_string();
-        if seed_time != self.initial_seed_time && !seed_time.is_empty() {
-            opts.insert("seed-time".into(), Value::String(seed_time));
+        for (key, field) in [
+            ("split", &self.split),
+            ("seed-ratio", &self.seed_ratio),
+            ("seed-time", &self.seed_time),
+        ] {
+            if let Some(v) = field.changed(cx).filter(|s| !s.is_empty()) {
+                opts.insert(key.into(), Value::String(v));
+            }
         }
 
         let mut patch = Map::new();
-        let out = self.out_input.read(cx).value().trim().to_string();
-        if !self.is_bt && out != self.initial_out && !out.is_empty() {
-            patch.insert("out".into(), json!(out));
-        }
-        let dir = self.dir_input.read(cx).value().trim().to_string();
-        if !self.is_bt && dir != self.initial_dir && !dir.is_empty() {
-            patch.insert("dir".into(), json!(dir));
-        }
-        let uri = self.uri_input.read(cx).value().trim().to_string();
-        if !self.is_bt && uri != self.initial_uri && !uri.is_empty() {
-            patch.insert("uris".into(), json!([uri]));
-        }
-        let trackers_lines: Vec<String> = self
-            .trackers_input
-            .read(cx)
-            .value()
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect();
-        let trackers_norm = trackers_lines.join("\n");
-        if self.is_bt && trackers_norm != self.initial_trackers && !trackers_lines.is_empty() {
-            patch.insert("trackers".into(), json!(trackers_lines));
+        if !self.is_bt {
+            if let Some(v) = self.out.changed(cx).filter(|s| !s.is_empty()) {
+                patch.insert("out".into(), json!(v));
+            }
+            if let Some(v) = self.dir.changed(cx).filter(|s| !s.is_empty()) {
+                patch.insert("dir".into(), json!(v));
+            }
+            if let Some(v) = self.uri.changed(cx).filter(|s| !s.is_empty()) {
+                patch.insert("uris".into(), json!([v]));
+            }
+        } else {
+            let lines: Vec<String> = self
+                .trackers_input
+                .read(cx)
+                .value()
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect();
+            if lines.join("\n") != self.initial_trackers && !lines.is_empty() {
+                patch.insert("trackers".into(), json!(lines));
+            }
         }
 
         if opts.is_empty() && patch.is_empty() {
+            toast::info(self.core.i18n().t("task.edit-no-changes"), window, cx);
             (self.on_done)(window, cx);
             return;
         }
@@ -289,30 +254,119 @@ impl EditTaskView {
         self.busy = true;
         self.error = None;
         cx.notify();
-        let rx = run_on_core(&self.core, |core| async move {
-            if !opts.is_empty() {
-                core.change_task_option(&gid, opts).await?;
-            }
-            if !patch.is_empty() {
-                core.update_task(&gid, Value::Object(patch)).await?;
-            }
-            Ok::<(), String>(())
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update_in(cx, |v, window, cx| {
+        spawn_core_result(
+            &self.core,
+            move |c| async move {
+                if !opts.is_empty() {
+                    c.change_task_option(&gid, opts).await?;
+                }
+                if !patch.is_empty() {
+                    c.update_task(&gid, Value::Object(patch)).await?;
+                }
+                Ok(())
+            },
+            window,
+            cx,
+            |v, res, w, cx| {
                 v.busy = false;
                 match res {
-                    Ok(Ok(())) => (v.on_done)(window, cx),
-                    Ok(Err(e)) => {
+                    Ok(()) => {
+                        toast::success(v.core.i18n().t("task.edit-success"), w, cx);
+                        (v.on_done)(w, cx);
+                    }
+                    Err(e) => {
+                        toast::error(e.clone(), w, cx);
                         v.error = Some(e);
                         cx.notify();
                     }
-                    Err(_) => {}
                 }
-            });
-        })
-        .detach();
+            },
+        );
+    }
+}
+
+fn opt_str(v: &Value, key: &str) -> String {
+    match v.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn first_non_empty(a: String, b: String) -> String {
+    if a.is_empty() {
+        b
+    } else {
+        a
+    }
+}
+
+impl EditTaskView {
+    fn render_tab_content(
+        &self,
+        t: &risuko_core::i18n::I18n,
+        palette: RisukoPalette,
+    ) -> gpui_kit::Div {
+        match self.tab {
+            EditTab::General => v_flex()
+                .gap(px(10.))
+                .child(field_box(
+                    t.t("task.task-out"),
+                    control_input(&self.out.input),
+                    palette,
+                ))
+                .child(field_box(
+                    t.t("task.task-dir"),
+                    control_input(&self.dir.input),
+                    palette,
+                )),
+            EditTab::Sources => v_flex()
+                .gap(px(10.))
+                .child(field_box(
+                    t.t("task.edit-primary-uri"),
+                    control_input(&self.uri.input),
+                    palette,
+                ))
+                .child(status_banner(
+                    t.t("task.edit-progress-warning"),
+                    false,
+                    palette,
+                )),
+            EditTab::Trackers => v_flex().gap(px(8.)).child(field_box(
+                t.t("task.edit-tab-trackers"),
+                Textarea::new(&self.trackers_input),
+                palette,
+            )),
+            EditTab::Network => v_flex()
+                .gap(px(10.))
+                .child(field_box(
+                    t.t("task.task-download-speed"),
+                    control_input(&self.dl_limit.input),
+                    palette,
+                ))
+                .child(field_box(
+                    t.t("task.task-upload-speed"),
+                    control_input(&self.ul_limit.input),
+                    palette,
+                ))
+                .child(field_box(
+                    t.t("task.task-split"),
+                    control_input(&self.split.input),
+                    palette,
+                )),
+            EditTab::Seeding => v_flex()
+                .gap(px(10.))
+                .child(field_box(
+                    t.t("task.task-ratio"),
+                    control_input(&self.seed_ratio.input),
+                    palette,
+                ))
+                .child(field_box(
+                    t.t("task.seeding-for"),
+                    control_input(&self.seed_time.input),
+                    palette,
+                )),
+        }
     }
 }
 
@@ -320,250 +374,86 @@ impl Render for EditTaskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
-        let rtl = t.is_rtl();
-
-        let tabs: Vec<(EditTab, String)> = if self.is_bt {
-            vec![
-                (EditTab::Trackers, t.t("task.edit-tab-trackers")),
-                (EditTab::Network, t.t("task.edit-tab-network")),
-                (EditTab::Seeding, t.t("task.edit-tab-seeding")),
-            ]
+        let tabs: &[EditTab] = if self.is_bt {
+            &[EditTab::Trackers, EditTab::Network, EditTab::Seeding]
         } else {
-            vec![
-                (EditTab::General, t.t("task.edit-tab-general")),
-                (EditTab::Sources, t.t("task.edit-tab-sources")),
-                (EditTab::Network, t.t("task.edit-tab-network")),
-            ]
+            &[EditTab::General, EditTab::Sources, EditTab::Network]
         };
-
-        let active_idx = tabs.iter().position(|(tb, _)| *tb == self.tab).unwrap_or(0);
-        let mut tab_inner = h_flex().relative().w_full().h_full().child(
-            segmented_pill_overlay(
-                "edit-tab-pill",
-                active_idx,
-                tabs.len(),
-                rtl,
-                palette.bg,
-                px(6.),
-                window,
-                cx,
-            )
-            .shadow_xs(),
-        );
-        for (tb, lbl) in tabs {
-            let active = self.tab == tb;
-            tab_inner = tab_inner.child(
-                h_flex()
-                    .id(SharedString::from(format!("edit-tab-{tb:?}")))
-                    .relative()
-                    .flex_1()
-                    .h_full()
-                    .rounded(px(6.))
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .font_medium()
-                    .when(active, |el| el.text_color(palette.text_1))
-                    .when(!active, |el| {
-                        el.text_color(palette.text_2)
-                            .hover(|s| s.text_color(palette.text_1))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+        if !tabs.contains(&self.tab) {
+            self.tab = tabs[0];
+        }
+        let active_idx = tabs.iter().position(|&tb| tb == self.tab).unwrap_or(0);
+        let tab_items: Vec<SegTabItem> = tabs
+            .iter()
+            .copied()
+            .map(|tb| {
+                SegTabItem::new(
+                    SharedString::from(format!("edit-tab-{tb:?}")),
+                    t.t(tb.label_key()),
+                    cx.listener(move |this, _, _, cx| {
                         this.tab = tb;
                         cx.notify();
-                    }))
-                    .child(lbl),
-            );
-        }
-        let tab_bar = h_flex()
-            .h(px(34.))
-            .p(px(3.))
-            .rounded(px(8.))
-            .bg(palette.surface_2)
-            .child(tab_inner);
-
-        let body = match self.tab {
-            EditTab::General => v_flex()
-                .gap(px(10.))
-                .child(field_box(&t.t("task.task-out"), &self.out_input, palette))
-                .child(field_box(&t.t("task.task-dir"), &self.dir_input, palette)),
-            EditTab::Sources => v_flex()
-                .gap(px(10.))
-                .child(field_box(
-                    &t.t("task.edit-primary-uri"),
-                    &self.uri_input,
-                    palette,
-                ))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(palette.text_3)
-                        .child(t.t("task.edit-progress-warning")),
-                ),
-            EditTab::Trackers => v_flex()
-                .gap(px(8.))
-                .child(Textarea::new(&self.trackers_input))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(palette.text_3)
-                        .child(t.t("task.edit-trackers-hint")),
-                ),
-            EditTab::Network => v_flex()
-                .gap(px(10.))
-                .child(field_box(
-                    &t.t("task.edit-speed-limit"),
-                    &self.dl_limit_input,
-                    palette,
-                ))
-                .child(field_box(
-                    &t.t("preferences.transfer-speed-upload"),
-                    &self.ul_limit_input,
-                    palette,
-                ))
-                .child(field_box(
-                    &t.t("task.task-split"),
-                    &self.split_input,
-                    palette,
-                )),
-            EditTab::Seeding => v_flex()
-                .gap(px(10.))
-                .child(field_box(
-                    &t.t("preferences.seed-ratio"),
-                    &self.seed_ratio_input,
-                    palette,
-                ))
-                .child(field_box(
-                    &t.t("preferences.seed-time"),
-                    &self.seed_time_input,
-                    palette,
-                )),
-        };
-
-        v_flex()
-            .w(px(576.))
-            .rounded(px(8.))
-            .bg(palette.bg)
-            .border_1()
-            .border_color(palette.border_strong)
-            .shadow_xl()
-            .overflow_hidden()
-            .child(
-                h_flex()
-                    .px(px(20.))
-                    .py(px(14.))
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(14.5))
-                            .font_semibold()
-                            .text_color(palette.text_1)
-                            .child(t.t("task.edit-dialog-title")),
-                    )
-                    .child(
-                        h_flex()
-                            .id("edit-close")
-                            .w(px(26.))
-                            .h(px(26.))
-                            .rounded_full()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(palette.text_3)
-                            .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.busy {
-                                    (this.on_cancel)(window, cx);
-                                }
-                            }))
-                            .child(Icon::new(IconName::X).size(px(14.))),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .px(px(20.))
-                    .py(px(16.))
-                    .gap(px(14.))
-                    .child(tab_bar)
-                    .child(mo_enter(
-                        v_flex().child(body),
-                        SharedString::from(format!("edit-tab-body-{:?}", self.tab)),
-                        EnterPreset::TabEnter,
-                        cx,
-                    ))
-                    .when_some(self.error.clone(), |col, e| {
-                        col.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(palette.danger)
-                                .child(e),
-                        )
                     }),
+                )
+            })
+            .collect();
+
+        let body = v_flex()
+            .gap(px(12.))
+            .child(segmented_tabs(
+                "edit-tab-pill",
+                active_idx,
+                tab_items,
+                t.is_rtl(),
+                palette,
+                window,
+                cx,
+            ))
+            .child(mo_enter(
+                self.render_tab_content(&t, palette),
+                SharedString::from(format!("edit-body-{:?}", self.tab)),
+                EnterPreset::TabEnter,
+                cx,
+            ))
+            .when_some(self.error.clone(), |col, err| {
+                col.child(status_banner(err, true, palette))
+            });
+
+        let footer = h_flex()
+            .gap(px(8.))
+            .child(
+                UiBtn::new("edit-cancel", t.t("app.cancel"))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        if !this.busy {
+                            (this.on_cancel)(w, cx);
+                        }
+                    }))
+                    .render(palette, cx),
             )
             .child(
-                h_flex()
-                    .px(px(20.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface_1)
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .id("edit-cancel")
-                            .h(px(30.))
-                            .px(px(12.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(palette.border_strong)
-                            .bg(palette.bg)
-                            .hover(|s| s.bg(palette.surface_2))
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.5))
-                            .text_color(palette.text_1)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if !this.busy {
-                                    (this.on_cancel)(window, cx);
-                                }
-                            }))
-                            .child(t.t("app.cancel")),
-                    )
-                    .child(
-                        h_flex()
-                            .id("edit-save")
-                            .h(px(30.))
-                            .px(px(16.))
-                            .rounded(px(6.))
-                            .bg(palette.primary)
-                            .hover(|s| s.bg(palette.primary_hover))
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.5))
-                            .font_medium()
-                            .text_color(gpui_kit::white())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save(window, cx);
-                            }))
-                            .child(t.t("task.edit-confirm")),
-                    ),
-            )
-    }
-}
+                UiBtn::new("edit-save", t.t("task.edit-confirm"))
+                    .primary()
+                    .loading(self.busy)
+                    .on_click(cx.listener(|this, _, w, cx| this.save(w, cx)))
+                    .render(palette, cx),
+            );
 
-fn field_box(label: &str, state: &Entity<InputState>, palette: RisukoPalette) -> impl IntoElement {
-    v_flex()
-        .gap(px(4.))
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(palette.text_2)
-                .child(label.to_string()),
+        ModalFrame::new(
+            "edit-task-dialog",
+            px(460.),
+            t.t("task.edit-dialog-title"),
+            body,
         )
-        .child(control_input(state))
+        .closable(
+            "edit-close",
+            cx.listener(|this, _, w, cx| {
+                if !this.busy {
+                    (this.on_cancel)(w, cx);
+                }
+            }),
+        )
+        .footer(footer)
+        .render(palette)
+    }
 }

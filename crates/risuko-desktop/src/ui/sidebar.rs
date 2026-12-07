@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, img, px, App, InteractiveElement as _, IntoElement, ParentElement as _,
+    div, img, px, App, Div, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
@@ -10,9 +10,11 @@ use risuko_core::utils::format::bytes_to_size;
 use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::{TaskCounts, TaskViewFilter};
 
+use super::action::{Dispatch, WorkspaceAction};
+use super::model::filter_title_key;
 use super::motion::{glide_pill, smooth_f32, smooth_px};
 use super::theme::RisukoPalette;
-use super::{BoxUiAction, BoxUiActionArg, NavSection};
+use super::NavSection;
 
 #[derive(Clone)]
 pub struct SidebarProps {
@@ -27,80 +29,10 @@ pub struct SidebarProps {
     pub engine_mode: EngineMode,
 }
 
-pub struct SidebarCallbacks {
-    pub on_add_task: BoxUiAction,
-    pub on_select_filter: BoxUiActionArg<TaskViewFilter>,
-    pub on_select_section: BoxUiActionArg<NavSection>,
-    pub on_toggle_engine_mode: BoxUiAction,
-    pub on_open_about: BoxUiAction,
-}
-
-pub fn render_sidebar(
-    props: &SidebarProps,
-    t: &I18n,
-    palette: RisukoPalette,
-    cb: SidebarCallbacks,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement {
-    let target_w = if props.collapsed { px(64.) } else { px(240.) };
-    let width = smooth_px("sidebar-width", target_w, 200, window, cx);
-    let rtl = t.is_rtl();
-
-    let on_add = std::rc::Rc::new(cb.on_add_task);
-    let on_filter = std::rc::Rc::new(cb.on_select_filter);
-    let on_section = std::rc::Rc::new(cb.on_select_section);
-    let on_engine_mode = std::rc::Rc::new(cb.on_toggle_engine_mode);
-    let on_about = std::rc::Rc::new(cb.on_open_about);
-
-    let filters: &[(TaskViewFilter, &str, &str, usize, IconName)] = &[
-        (
-            TaskViewFilter::All,
-            "filter-all",
-            "task.all",
-            props.counts.all,
-            IconName::LayoutList,
-        ),
-        (
-            TaskViewFilter::Active,
-            "filter-active",
-            "task.active",
-            props.counts.active,
-            IconName::Play,
-        ),
-        (
-            TaskViewFilter::Waiting,
-            "filter-waiting",
-            "task.waiting",
-            props.counts.waiting,
-            IconName::Pause,
-        ),
-        (
-            TaskViewFilter::Completed,
-            "filter-complete",
-            "task.completed",
-            props.counts.completed,
-            IconName::CircleCheck,
-        ),
-        (
-            TaskViewFilter::Stopped,
-            "filter-stopped",
-            "task.stopped",
-            props.counts.stopped,
-            IconName::Square,
-        ),
-        (
-            TaskViewFilter::Scheduled,
-            "filter-scheduled",
-            "task.scheduled",
-            props.counts.scheduled,
-            IconName::Clock,
-        ),
-    ];
-
-    let top_pill_target: Option<f32> = match props.section {
+pub fn top_pill_y(section: NavSection, filter: TaskViewFilter) -> Option<f32> {
+    match section {
         NavSection::Tasks => {
-            let idx = match props.filter {
+            let idx = match filter {
                 TaskViewFilter::All => 0,
                 TaskViewFilter::Active => 1,
                 TaskViewFilter::Waiting => 2,
@@ -112,111 +44,235 @@ pub fn render_sidebar(
         }
         NavSection::Share => Some(199.0),
         NavSection::Health => Some(230.0),
-        _ => None,
-    };
+        NavSection::Stats | NavSection::Preferences => None,
+    }
+}
 
-    let bottom_pill_target: Option<f32> = match props.section {
+pub fn bottom_pill_y(section: NavSection) -> Option<f32> {
+    match section {
         NavSection::Stats => Some(0.0),
         NavSection::Preferences => Some(31.0),
-        _ => None,
+        NavSection::Tasks | NavSection::Share | NavSection::Health => None,
+    }
+}
+
+struct NavRowSpec {
+    id: &'static str,
+    icon: IconName,
+    label: String,
+    count: usize,
+    active: bool,
+    action: WorkspaceAction,
+}
+
+fn nav_row(
+    spec: NavRowSpec,
+    collapsed: bool,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+) -> impl IntoElement {
+    let d = dispatch.clone();
+    let act = spec.action;
+    let icon_color = if spec.active {
+        palette.primary
+    } else {
+        palette.text_3
     };
-
-    let top_pill_y = glide_pill(
-        "sidebar-top-pill-y",
-        px(top_pill_target.unwrap_or(props.last_top_pill_y)),
-        window,
-        cx,
-    );
-    let top_pill_op = smooth_f32(
-        "sidebar-top-pill-op",
-        if top_pill_target.is_some() { 1.0 } else { 0.0 },
-        150,
-        window,
-        cx,
-    );
-    let bottom_pill_y = glide_pill(
-        "sidebar-bottom-pill-y",
-        px(bottom_pill_target.unwrap_or(props.last_bottom_pill_y)),
-        window,
-        cx,
-    );
-    let bottom_pill_op = smooth_f32(
-        "sidebar-bottom-pill-op",
-        if bottom_pill_target.is_some() {
-            1.0
-        } else {
-            0.0
-        },
-        150,
-        window,
-        cx,
-    );
-
-    let mut group1 = v_flex().gap(px(1.)).mb(px(14.));
-    for &(flt, id, key, count, icon) in filters {
-        let active = props.section == NavSection::Tasks && props.filter == flt;
-        let on_filter = on_filter.clone();
-        let label = t.t(key);
-        let icon_color = if active {
-            palette.primary
-        } else {
-            palette.text_3
-        };
-        let label_color = if active {
-            palette.text_1
-        } else {
-            palette.text_2
-        };
-
-        let mut item = h_flex()
-            .id(id)
-            .h(px(30.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .items_center()
-            .when(props.collapsed, |el| el.justify_center())
-            .when(!props.collapsed, |el| el.justify_between())
-            .when(!active, |el| {
-                el.hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-            })
-            .on_click(move |_, window, cx| on_filter(flt, window, cx))
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .items_center()
-                    .min_w_0()
-                    .child(
-                        Icon::new(icon)
-                            .size(px(15.))
-                            .text_color(icon_color)
-                            .flex_shrink_0(),
+    let label_color = if spec.active {
+        palette.text_1
+    } else {
+        palette.text_2
+    };
+    h_flex()
+        .id(spec.id)
+        .h(px(30.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .items_center()
+        .when(collapsed, |el| el.justify_center())
+        .when(!collapsed, |el| el.justify_between())
+        .when(!spec.active, |el| {
+            el.hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+        })
+        .on_click(move |_, window, cx| d(act.clone(), window, cx))
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .items_center()
+                .min_w_0()
+                .child(
+                    Icon::new(spec.icon)
+                        .size(px(15.))
+                        .text_color(icon_color)
+                        .flex_shrink_0(),
+                )
+                .when(!collapsed, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(label_color)
+                            .truncate()
+                            .child(spec.label),
                     )
-                    .when(!props.collapsed, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(13.))
-                                .font_normal()
-                                .text_color(label_color)
-                                .truncate()
-                                .child(label),
-                        )
-                    }),
-            );
-
-        if !props.collapsed && count > 0 {
-            item = item.child(
+                }),
+        )
+        .when(!collapsed && spec.count > 0, |el| {
+            el.child(
                 div()
                     .text_size(px(11.))
                     .text_color(palette.text_3)
                     .flex_shrink_0()
-                    .child(count.to_string()),
-            );
-        }
-        group1 = group1.child(item.test_support());
-    }
+                    .child(spec.count.to_string()),
+            )
+        })
+        .test_support()
+}
 
-    let group2_items: &[(NavSection, &str, &str, IconName)] = &[
+fn pill_bg(y: gpui_kit::Pixels, opacity: f32, palette: RisukoPalette) -> Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(y)
+        .h(px(30.))
+        .rounded(px(6.))
+        .bg(palette.primary_soft)
+        .opacity(opacity)
+}
+
+fn speed_stat(icon: IconName, bps: u64, palette: RisukoPalette) -> Div {
+    h_flex()
+        .items_center()
+        .gap(px(3.))
+        .text_size(px(11.))
+        .text_color(palette.text_2)
+        .child(Icon::new(icon).size(px(11.)).text_color(palette.text_3))
+        .child(format!("{}/s", bytes_to_size(bps)))
+}
+
+fn render_speed_footer(props: &SidebarProps, palette: RisukoPalette, dispatch: &Dispatch) -> Div {
+    let is_max = props.engine_mode == EngineMode::Max;
+    let d = dispatch.clone();
+    let mode_pill = h_flex()
+        .id("toggle-max-speed")
+        .h(px(22.))
+        .px(px(if props.collapsed { 6. } else { 8. }))
+        .rounded(px(5.))
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(10.5))
+        .font_semibold()
+        .border_1()
+        .when(is_max, |el| {
+            el.bg(palette.primary_soft)
+                .border_color(palette.primary_selected_border)
+                .text_color(palette.primary)
+        })
+        .when(!is_max, |el| {
+            el.bg(palette.surface_2)
+                .border_color(palette.border)
+                .text_color(palette.text_2)
+                .hover(|s| s.text_color(palette.text_1))
+        })
+        .on_click(move |_, window, cx| d(WorkspaceAction::ToggleEngineMode, window, cx))
+        .child(if is_max {
+            "MAX"
+        } else if props.collapsed {
+            "LIM"
+        } else {
+            "LIMIT"
+        });
+
+    if props.collapsed {
+        return v_flex().items_center().pt(px(8.)).child(mode_pill);
+    }
+    h_flex()
+        .pt(px(10.))
+        .mt(px(6.))
+        .border_t_1()
+        .border_color(palette.border)
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .child(
+            v_flex()
+                .gap(px(2.))
+                .child(speed_stat(
+                    IconName::ArrowDown,
+                    props.download_speed,
+                    palette,
+                ))
+                .child(speed_stat(IconName::ArrowUp, props.upload_speed, palette)),
+        )
+        .child(mode_pill)
+}
+
+fn render_nav_groups(
+    props: &SidebarProps,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    top_y: Pixels,
+    top_op: f32,
+) -> Div {
+    let filters = [
+        (
+            TaskViewFilter::All,
+            "filter-all",
+            props.counts.all,
+            IconName::LayoutList,
+        ),
+        (
+            TaskViewFilter::Active,
+            "filter-active",
+            props.counts.active,
+            IconName::Play,
+        ),
+        (
+            TaskViewFilter::Waiting,
+            "filter-waiting",
+            props.counts.waiting,
+            IconName::Pause,
+        ),
+        (
+            TaskViewFilter::Completed,
+            "filter-complete",
+            props.counts.completed,
+            IconName::CircleCheck,
+        ),
+        (
+            TaskViewFilter::Stopped,
+            "filter-stopped",
+            props.counts.stopped,
+            IconName::Square,
+        ),
+        (
+            TaskViewFilter::Scheduled,
+            "filter-scheduled",
+            props.counts.scheduled,
+            IconName::Clock,
+        ),
+    ];
+    let mut group1 = v_flex().gap(px(1.)).mb(px(14.));
+    for (flt, id, count, icon) in filters {
+        group1 = group1.child(nav_row(
+            NavRowSpec {
+                id,
+                icon,
+                label: t.t(filter_title_key(flt)),
+                count,
+                active: props.section == NavSection::Tasks && props.filter == flt,
+                action: WorkspaceAction::SelectFilter(flt),
+            },
+            props.collapsed,
+            palette,
+            dispatch,
+        ));
+    }
+    let mut group2 = v_flex().gap(px(1.));
+    for (sec, id, key, icon) in [
         (
             NavSection::Share,
             "nav-share",
@@ -229,302 +285,152 @@ pub fn render_sidebar(
             "app.nav-health",
             IconName::Activity,
         ),
-    ];
-
-    let mut group2 = v_flex().gap(px(1.)).mb(px(14.));
-    for &(sec, id, key, icon) in group2_items {
-        let active = props.section == sec;
-        let on_section = on_section.clone();
-        let label = t.t(key);
-        let icon_color = if active {
-            palette.primary
-        } else {
-            palette.text_3
-        };
-        let label_color = if active {
-            palette.text_1
-        } else {
-            palette.text_2
-        };
-
-        group2 = group2.child(
-            h_flex()
-                .id(id)
-                .h(px(30.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .items_center()
-                .gap(px(8.))
-                .when(props.collapsed, |el| el.justify_center())
-                .when(!active, |el| {
-                    el.hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-                })
-                .on_click(move |_, window, cx| on_section(sec, window, cx))
-                .child(
-                    Icon::new(icon)
-                        .size(px(15.))
-                        .text_color(icon_color)
-                        .flex_shrink_0(),
-                )
-                .when(!props.collapsed, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(13.))
-                            .font_normal()
-                            .text_color(label_color)
-                            .truncate()
-                            .child(label),
-                    )
-                })
-                .test_support(),
-        );
+    ] {
+        group2 = group2.child(nav_row(
+            NavRowSpec {
+                id,
+                icon,
+                label: t.t(key),
+                count: 0,
+                active: props.section == sec,
+                action: WorkspaceAction::SelectSection(sec),
+            },
+            props.collapsed,
+            palette,
+            dispatch,
+        ));
     }
+    v_flex()
+        .relative()
+        .child(pill_bg(top_y, top_op, palette))
+        .child(group1)
+        .child(group2)
+}
 
-    let bottom_nav_items: &[(NavSection, &str, &str, IconName)] = &[
+fn render_bottom_nav(
+    props: &SidebarProps,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    bot_y: Pixels,
+    bot_op: f32,
+) -> Div {
+    let mut bottom = v_flex()
+        .relative()
+        .gap(px(1.))
+        .child(pill_bg(bot_y, bot_op, palette));
+    for (sec, id, key, icon) in [
         (
             NavSection::Stats,
             "nav-stats",
             "app.nav-stats",
-            IconName::Activity,
+            IconName::ChartBar,
         ),
         (
             NavSection::Preferences,
             "nav-preferences",
-            "app.nav-settings",
-            IconName::Settings2,
+            "subnav.preferences",
+            IconName::Settings,
         ),
-    ];
-
-    let mut bottom_group = v_flex().relative().gap(px(1.));
-    if bottom_pill_op > 0.01 {
-        bottom_group = bottom_group.child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top(bottom_pill_y)
-                .h(px(30.))
-                .rounded(px(6.))
-                .bg(palette.primary_soft)
-                .opacity(bottom_pill_op.clamp(0.0, 1.0)),
-        );
+    ] {
+        bottom = bottom.child(nav_row(
+            NavRowSpec {
+                id,
+                icon,
+                label: t.t(key),
+                count: 0,
+                active: props.section == sec,
+                action: WorkspaceAction::SelectSection(sec),
+            },
+            props.collapsed,
+            palette,
+            dispatch,
+        ));
     }
+    bottom.child(nav_row(
+        NavRowSpec {
+            id: "nav-about",
+            icon: IconName::Info,
+            label: t.t("app.about"),
+            count: 0,
+            active: false,
+            action: WorkspaceAction::OpenAbout,
+        },
+        props.collapsed,
+        palette,
+        dispatch,
+    ))
+}
 
-    for &(sec, id, key, icon) in bottom_nav_items {
-        let active = props.section == sec;
-        let on_section = on_section.clone();
-        let label = t.t(key);
-        let icon_color = if active {
-            palette.primary
-        } else {
-            palette.text_3
-        };
-        let label_color = if active {
-            palette.text_1
-        } else {
-            palette.text_2
-        };
-
-        bottom_group = bottom_group.child(
-            h_flex()
-                .id(id)
-                .h(px(30.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .items_center()
-                .gap(px(8.))
-                .when(props.collapsed, |el| el.justify_center())
-                .when(!active, |el| {
-                    el.hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-                })
-                .on_click(move |_, window, cx| on_section(sec, window, cx))
-                .child(
-                    Icon::new(icon)
-                        .size(px(15.))
-                        .text_color(icon_color)
-                        .flex_shrink_0(),
-                )
-                .when(!props.collapsed, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(13.))
-                            .font_normal()
-                            .text_color(label_color)
-                            .truncate()
-                            .child(label),
-                    )
-                })
-                .test_support(),
-        );
-    }
-
-    let about_label = t.t("app.about");
-    bottom_group = bottom_group.child(
-        h_flex()
-            .id("nav-about")
-            .h(px(30.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .items_center()
-            .gap(px(8.))
-            .when(props.collapsed, |el| el.justify_center())
-            .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-            .on_click(move |_, window, cx| on_about(window, cx))
-            .child(
-                Icon::new(IconName::Info)
-                    .size(px(15.))
-                    .text_color(palette.text_3)
-                    .flex_shrink_0(),
-            )
-            .when(!props.collapsed, |el| {
-                el.child(
-                    div()
-                        .text_size(px(13.))
-                        .font_normal()
-                        .text_color(palette.text_2)
-                        .truncate()
-                        .child(about_label),
-                )
-            })
-            .test_support(),
+pub fn render_sidebar(
+    props: &SidebarProps,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let width = smooth_px(
+        "sidebar-width",
+        if props.collapsed { px(64.) } else { px(240.) },
+        200,
+        window,
+        cx,
+    );
+    let rtl = t.is_rtl();
+    let top_target = top_pill_y(props.section, props.filter);
+    let bot_target = bottom_pill_y(props.section);
+    let top_y = glide_pill(
+        "sidebar-top-pill-y",
+        px(top_target.unwrap_or(props.last_top_pill_y)),
+        window,
+        cx,
+    );
+    let top_op = smooth_f32(
+        "sidebar-top-pill-op",
+        if top_target.is_some() { 1.0 } else { 0.0 },
+        150,
+        window,
+        cx,
+    );
+    let bot_y = glide_pill(
+        "sidebar-bottom-pill-y",
+        px(bot_target.unwrap_or(props.last_bottom_pill_y)),
+        window,
+        cx,
+    );
+    let bot_op = smooth_f32(
+        "sidebar-bottom-pill-op",
+        if bot_target.is_some() { 1.0 } else { 0.0 },
+        150,
+        window,
+        cx,
     );
 
-    let is_limit = props.engine_mode == EngineMode::Limit;
-    let mode_text = if is_limit { "LIMIT" } else { "MAX" };
-    let transfer_box = if props.collapsed {
-        h_flex()
-            .id("toggle-max-speed")
-            .mb(px(10.))
-            .h(px(28.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(if is_limit {
-                palette.primary_soft
-            } else {
-                palette.bg
-            })
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .on_click(move |_, window, cx| on_engine_mode(window, cx))
-            .child(
-                div()
-                    .text_size(px(9.5))
-                    .font_semibold()
-                    .text_color(if is_limit {
-                        palette.primary
-                    } else {
-                        palette.text_3
-                    })
-                    .child(if is_limit { "LIM" } else { "MAX" }),
-            )
-    } else {
-        h_flex()
-            .id("sidebar-speed-meter")
-            .mb(px(10.))
-            .px(px(9.))
-            .py(px(7.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.bg)
-            .items_center()
-            .gap(px(8.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(3.))
-                    .child(
-                        Icon::new(IconName::ArrowDown)
-                            .size(px(12.))
-                            .text_color(palette.text_3),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(palette.text_2)
-                            .child(format!("{}/s", bytes_to_size(props.download_speed))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(3.))
-                    .child(
-                        Icon::new(IconName::ArrowUp)
-                            .size(px(12.))
-                            .text_color(palette.text_3),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(palette.text_2)
-                            .child(format!("{}/s", bytes_to_size(props.upload_speed))),
-                    ),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("toggle-max-speed")
-                    .min_w(px(44.))
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .bg(if is_limit {
-                        palette.primary_soft
-                    } else {
-                        palette.surface_2
-                    })
-                    .hover(|s| {
-                        s.bg(if is_limit {
-                            palette.primary_soft
-                        } else {
-                            palette.border_strong
-                        })
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(move |_, window, cx| on_engine_mode(window, cx))
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .font_semibold()
-                            .text_color(if is_limit {
-                                palette.primary
-                            } else {
-                                palette.text_3
-                            })
-                            .child(mode_text),
-                    ),
-            )
-    };
+    let d_add = dispatch.clone();
+    let add_btn = h_flex()
+        .id("sidebar-add-task")
+        .h(px(34.))
+        .px(px(if props.collapsed { 0. } else { 12. }))
+        .rounded(px(8.))
+        .bg(palette.primary)
+        .hover(|s| s.bg(palette.primary_hover))
+        .text_color(gpui_kit::white())
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .cursor_pointer()
+        .text_size(px(13.))
+        .font_medium()
+        .on_click(move |_, window, cx| d_add(WorkspaceAction::OpenAddTask, window, cx))
+        .child(Icon::new(IconName::Plus).size(px(15.)))
+        .when(!props.collapsed, |el| el.child(t.t("app.add-task")))
+        .test_support();
 
     #[cfg(target_os = "macos")]
-    let brand_pt = px(38.);
+    let top_pad = px(44.);
     #[cfg(not(target_os = "macos"))]
-    let brand_pt = px(14.);
-
-    let mut nav_container = v_flex().relative().flex_1().px(px(12.));
-    if top_pill_op > 0.01 {
-        nav_container = nav_container.child(
-            div()
-                .absolute()
-                .left(px(12.))
-                .right(px(12.))
-                .top(top_pill_y)
-                .h(px(30.))
-                .rounded(px(6.))
-                .bg(palette.primary_soft)
-                .opacity(top_pill_op.clamp(0.0, 1.0)),
-        );
-    }
-    nav_container = nav_container.child(group1).child(group2);
+    let top_pad = px(16.);
 
     v_flex()
         .id("sidebar")
@@ -532,68 +438,45 @@ pub fn render_sidebar(
         .h_full()
         .flex_shrink_0()
         .bg(palette.surface_1)
-        .when(!rtl, |el| el.border_r_1().border_color(palette.border))
-        .when(rtl, |el| el.border_l_1().border_color(palette.border))
-        .child(
-            h_flex()
-                .pt(brand_pt)
-                .px(px(16.))
-                .pb(px(10.))
-                .gap(px(8.))
-                .items_center()
-                .when(props.collapsed, |el| el.justify_center())
-                .child(img("logo.svg").size(px(20.)).flex_shrink_0())
-                .when(!props.collapsed, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(13.))
-                            .font_semibold()
-                            .text_color(palette.text_1)
-                            .child("Risuko"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(palette.text_3)
-                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
-                    )
-                }),
-        )
-        .child(
-            div().px(px(12.)).pt(px(4.)).pb(px(10.)).child(
-                h_flex()
-                    .id("sidebar-add-task")
-                    .w_full()
-                    .h(px(30.))
-                    .rounded(px(6.))
-                    .bg(palette.primary)
-                    .hover(|s| s.bg(palette.primary_hover))
-                    .active(|s| s.bg(palette.primary_active))
-                    .cursor_pointer()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .text_color(gpui_kit::white())
-                    .on_click(move |_, window, cx| on_add(window, cx))
-                    .child(Icon::new(IconName::Plus).size(px(15.)))
-                    .when(!props.collapsed, |el| {
-                        el.child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_semibold()
-                                .child(t.t("app.add-task")),
-                        )
-                    })
-                    .test_support(),
-            ),
-        )
-        .child(nav_container)
+        .when(!rtl, |el| el.border_r_1())
+        .when(rtl, |el| el.border_l_1())
+        .border_color(palette.border)
+        .px(px(if props.collapsed { 10. } else { 14. }))
+        .pt(top_pad)
+        .pb(px(14.))
+        .justify_between()
         .child(
             v_flex()
-                .px(px(12.))
-                .pb(px(10.))
-                .child(transfer_box)
-                .child(bottom_group),
+                .gap(px(14.))
+                .child(
+                    h_flex()
+                        .px(px(6.))
+                        .items_center()
+                        .gap(px(8.))
+                        .when(props.collapsed, |el| el.justify_center())
+                        .child(img("logo.svg").size(px(22.)))
+                        .when(!props.collapsed, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_bold()
+                                    .text_color(palette.text_1)
+                                    .child("Risuko"),
+                            )
+                        }),
+                )
+                .child(add_btn)
+                .child(render_nav_groups(
+                    props, t, palette, dispatch, top_y, top_op,
+                )),
+        )
+        .child(
+            v_flex()
+                .gap(px(4.))
+                .child(render_bottom_nav(
+                    props, t, palette, dispatch, bot_y, bot_op,
+                ))
+                .child(render_speed_footer(props, palette, dispatch)),
         )
         .test_support()
 }

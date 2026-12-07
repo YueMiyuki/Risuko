@@ -1,16 +1,18 @@
 use std::sync::Arc;
 
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window,
+    ParentElement as _, Render, Styled as _, Window,
 };
 use risuko_core::RisukoCore;
 
-use crate::shell::{clipboard_watcher, windows, ShellBus, ShellCommand};
+use crate::shell::{clipboard_watcher, ShellBus, ShellCommand};
 
 use super::motion::{mo_enter, EnterPreset};
 use super::theme::RisukoPalette;
+use super::widgets::{BtnSize, UiBtn};
 
 pub struct ClipPromptView {
     core: Arc<RisukoCore>,
@@ -43,12 +45,9 @@ impl ClipPromptView {
 
     fn accept(&self, cx: &mut Context<Self>) {
         clipboard_watcher::clear_prev_focus();
-        let uri = self.uri.clone();
-        let core = self.core.clone();
-        windows::open_or_focus_main(core, cx);
         if let Some(bus) = cx.try_global::<ShellBus>() {
             bus.send(ShellCommand::HideClipPrompt);
-            bus.send(ShellCommand::ClipPromptAccept(uri));
+            bus.send(ShellCommand::ClipPromptAccept(self.uri.clone()));
         }
     }
 }
@@ -64,18 +63,22 @@ impl Render for ClipPromptView {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
 
-        #[allow(unused_mut)]
-        let mut card = v_flex()
+        let card = v_flex()
             .id("clip-prompt-card")
             .track_focus(&self.focus_handle)
             .size_full()
             .p(px(16.))
             .justify_between()
             .bg(palette.bg)
+            .when(!cfg!(target_os = "macos"), |el| {
+                el.border_1()
+                    .border_color(palette.border_strong)
+                    .rounded(px(8.))
+            })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     this.dismiss(cx);
-                } else if ev.keystroke.key == "enter" {
+                } else if ev.keystroke.key.eq_ignore_ascii_case("enter") {
                     this.accept(cx);
                 }
             }))
@@ -102,50 +105,19 @@ impl Render for ClipPromptView {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        h_flex()
-                            .id("clip-dismiss")
-                            .h(px(30.))
-                            .px(px(12.))
-                            .rounded(px(6.))
-                            .bg(palette.surface_2)
-                            .hover(|s| s.bg(palette.border_strong))
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.5))
-                            .font_medium()
-                            .text_color(palette.text_1)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dismiss(cx);
-                            }))
-                            .child(t.t("task.clipboard-download-ignore")),
+                        UiBtn::new("clip-dismiss", t.t("task.clipboard-download-ignore"))
+                            .size(BtnSize::Md)
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx)))
+                            .render(palette, cx),
                     )
                     .child(
-                        h_flex()
-                            .id("clip-download-now")
-                            .h(px(30.))
-                            .px(px(14.))
-                            .rounded(px(6.))
-                            .bg(palette.primary)
-                            .hover(|s| s.bg(palette.primary_hover))
-                            .items_center()
-                            .cursor_pointer()
-                            .text_size(px(12.5))
-                            .font_medium()
-                            .text_color(gpui_kit::white())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.accept(cx);
-                            }))
-                            .child(t.t("task.clipboard-download-accept")),
+                        UiBtn::new("clip-download-now", t.t("task.clipboard-download-accept"))
+                            .primary()
+                            .size(BtnSize::Md)
+                            .on_click(cx.listener(|this, _, _, cx| this.accept(cx)))
+                            .render(palette, cx),
                     ),
             );
-
-        #[cfg(not(target_os = "macos"))]
-        {
-            card = card
-                .border_1()
-                .border_color(palette.border_strong)
-                .rounded(px(8.));
-        }
 
         mo_enter(card, "clip-prompt-in", EnterPreset::PromptIn, cx)
     }

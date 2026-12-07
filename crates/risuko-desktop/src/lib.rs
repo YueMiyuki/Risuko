@@ -12,6 +12,7 @@ use crate::shell::{
     app_menu, clipboard_watcher, os_services, protocol_handlers, single_instance, tray, windows,
     ShellBus, ShellCommand,
 };
+use crate::ui::model::DesktopConfig;
 use crate::ui::theme::apply_risuko_theme;
 
 const LOGO_SVG: &[u8] = include_bytes!("../../../static/logo.svg");
@@ -131,10 +132,7 @@ pub fn run() {
     });
 
     let cfg = core.get_config().unwrap_or(Value::Null);
-    let run_mode = cfg
-        .get("run-mode")
-        .and_then(Value::as_i64)
-        .unwrap_or(os_services::RUN_MODE_STANDARD);
+    let run_mode = DesktopConfig::from_value(&cfg).run_mode;
     let hide_on_boot =
         os_services::is_opened_at_login() && run_mode != os_services::RUN_MODE_STANDARD;
     let initial_args = args;
@@ -142,6 +140,7 @@ pub fn run() {
     let url_bus = bus.clone();
     let reopen_bus = bus.clone();
     let quit_guard = instance_guard.clone();
+    let lifecycle_guard = instance_guard;
     let app = gpui_kit::application()
         .with_quit_mode(gpui_kit::QuitMode::Explicit)
         .with_assets(RisukoAssets);
@@ -171,6 +170,7 @@ pub fn run() {
     app.run(move |cx| {
         gpui_kit::init(cx);
         cx.set_global(bus.clone());
+        windows::install_app_lifecycle(lifecycle_guard.clone(), cx);
         let quit_core = core.clone();
         cx.on_app_quit(move |_| {
             if let Ok(mut slot) = quit_guard.lock() {

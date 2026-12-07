@@ -375,7 +375,7 @@ impl ShareService {
         if outcome.is_err() {
             let _ = self.manager.cancel(&id).await;
             if let Some(sid) = share_id {
-                self.delete_remote_share(auth, &sid).await;
+                let _ = self.delete_remote_share(auth, &sid).await;
             }
         }
         outcome
@@ -519,7 +519,7 @@ impl ShareService {
         Ok(entry)
     }
 
-    pub async fn cancel(&self, auth: &CloudAuthClient, id: &str) {
+    pub async fn cancel(&self, auth: &CloudAuthClient, id: &str) -> Result<(), String> {
         let _ = self.manager.cancel(id).await;
         let share_id = {
             let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
@@ -539,24 +539,32 @@ impl ShareService {
             s.remove(id);
         }
         if let Some(sid) = share_id {
-            self.delete_remote_share(auth, &sid).await;
+            self.delete_remote_share(auth, &sid).await?;
         }
+        Ok(())
     }
 
-    async fn delete_remote_share(&self, auth: &CloudAuthClient, sid: &str) {
+    async fn delete_remote_share(&self, auth: &CloudAuthClient, sid: &str) -> Result<(), String> {
         let headers = auth.auth_headers();
-        if !headers.is_empty() {
-            let encoded = percent_encoding::utf8_percent_encode(
-                sid.trim(),
-                percent_encoding::NON_ALPHANUMERIC,
-            );
-            let mut req = self
-                .http
-                .delete(format!("{}/share/{encoded}", auth.server_url()));
-            for (k, v) in headers {
-                req = req.header(k, v);
-            }
-            let _ = req.send().await;
+        if headers.is_empty() {
+            return Err("Not signed in to revoke remote share".to_string());
+        }
+        let encoded =
+            percent_encoding::utf8_percent_encode(sid.trim(), percent_encoding::NON_ALPHANUMERIC);
+        let mut req = self
+            .http
+            .delete(format!("{}/share/{encoded}", auth.server_url()));
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        if resp.status().is_success() || resp.status() == risuko_http::StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!(
+                "Failed to revoke share (HTTP {})",
+                resp.status().as_u16()
+            ))
         }
     }
 

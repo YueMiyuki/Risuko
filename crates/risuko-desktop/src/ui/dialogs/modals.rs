@@ -1,97 +1,29 @@
-use std::rc::Rc;
-
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
-use gpui_kit::{
-    div, px, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::{div, px, App, Entity, IntoElement, ParentElement as _, SharedString, Styled as _};
 use risuko_core::i18n::I18n;
 
+use crate::ui::action::{Dispatch, ModalAction, WorkspaceAction};
+use crate::ui::control_input;
 use crate::ui::theme::RisukoPalette;
-use crate::ui::{control_input, UiAction, UiActionArg};
+use crate::ui::widgets::{chip_btn, ModalFrame, UiBtn};
 
-fn dialog_shell(width: f32, palette: RisukoPalette) -> gpui_kit::Div {
-    v_flex()
-        .w(px(width))
-        .p(px(20.))
-        .gap(px(14.))
-        .rounded(px(8.))
-        .bg(palette.bg)
-        .border_1()
-        .border_color(palette.border_strong)
-        .shadow_lg()
-}
-
-fn outline_btn(
-    id: &'static str,
-    label: String,
-    palette: RisukoPalette,
-    on_click: UiAction,
-) -> impl IntoElement {
-    h_flex()
-        .id(id)
-        .h(px(30.))
-        .px(px(12.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(palette.border_strong)
-        .bg(palette.bg)
-        .hover(|s| s.bg(palette.surface_2))
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.5))
-        .font_medium()
-        .text_color(palette.text_1)
-        .on_click(move |_, window, cx| on_click(window, cx))
-        .child(label)
-        .test_support()
-}
-
-fn solid_btn(
-    id: &'static str,
-    label: String,
-    bg: gpui_kit::Hsla,
-    hover_bg: gpui_kit::Hsla,
-    on_click: UiAction,
-) -> impl IntoElement {
-    h_flex()
-        .id(id)
-        .h(px(30.))
-        .px(px(14.))
-        .rounded(px(6.))
-        .bg(bg)
-        .hover(move |s| s.bg(hover_bg))
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.5))
-        .font_medium()
-        .text_color(gpui_kit::white())
-        .on_click(move |_, window, cx| on_click(window, cx))
-        .child(label)
-        .test_support()
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn render_confirm_delete(
     count: usize,
     task_name: &str,
     delete_files: bool,
     t: &I18n,
     palette: RisukoPalette,
-    on_toggle_files: UiActionArg<bool>,
-    on_confirm: UiAction,
-    on_cancel: UiAction,
+    dispatch: &Dispatch,
+    cx: &App,
 ) -> impl IntoElement {
     let title = if count <= 1 {
         t.t("task.delete-task")
     } else {
         t.t("task.delete-selected-tasks")
     };
-    let body = if count <= 1 {
+    let body_text = if count <= 1 {
         t.t_args("task.delete-task-confirm", &[("taskName", task_name)])
     } else {
         t.t_args(
@@ -99,56 +31,60 @@ pub fn render_confirm_delete(
             &[("count", &count.to_string())],
         )
     };
-    dialog_shell(410., palette)
-        .id("confirm-delete-dialog")
-        .child(
-            div()
-                .text_size(px(15.))
-                .font_semibold()
-                .text_color(palette.text_1)
-                .child(title),
-        )
+    let d_tog = dispatch.clone();
+    let d_can = dispatch.clone();
+    let d_ok = dispatch.clone();
+    let body = v_flex()
+        .gap(px(12.))
         .child(
             div()
                 .text_size(px(13.))
                 .text_color(palette.text_2)
-                .child(body),
+                .child(body_text),
         )
         .child(
             Checkbox::new("del-files-cb")
                 .checked(delete_files)
                 .label(t.t("task.delete-task-label"))
-                .on_click(move |v: &bool, window, cx| on_toggle_files(*v, window, cx)),
+                .on_click(move |v: &bool, w, cx| {
+                    d_tog(
+                        WorkspaceAction::Modal(ModalAction::ToggleDeleteFiles(*v)),
+                        w,
+                        cx,
+                    );
+                }),
+        );
+    let footer = h_flex()
+        .gap(px(8.))
+        .child(
+            UiBtn::new("del-cancel", t.t("app.cancel"))
+                .test_support()
+                .on_click(move |_, w, cx| d_can(WorkspaceAction::Modal(ModalAction::Close), w, cx))
+                .render(palette, cx),
         )
         .child(
-            h_flex()
-                .justify_end()
-                .gap(px(8.))
-                .child(outline_btn(
-                    "del-cancel",
-                    t.t("app.cancel"),
-                    palette,
-                    on_cancel,
-                ))
-                .child(solid_btn(
-                    "del-confirm",
-                    t.t("app.yes"),
-                    palette.danger,
-                    palette.danger.opacity(0.88),
-                    on_confirm,
-                )),
-        )
+            UiBtn::new("del-confirm", t.t("app.yes"))
+                .danger()
+                .test_support()
+                .on_click(move |_, w, cx| {
+                    d_ok(WorkspaceAction::Modal(ModalAction::ConfirmDelete), w, cx)
+                })
+                .render(palette, cx),
+        );
+    ModalFrame::new("confirm-delete-dialog", px(410.), title, body)
+        .footer(footer)
         .test_support()
+        .render(palette)
 }
 
 pub fn render_confirm_quit(
     active_count: usize,
     t: &I18n,
     palette: RisukoPalette,
-    on_quit: UiAction,
-    on_cancel: UiAction,
+    dispatch: &Dispatch,
+    cx: &App,
 ) -> impl IntoElement {
-    let body = if active_count > 0 {
+    let body_text = if active_count > 0 {
         t.t_args(
             "app.quit-confirm-active",
             &[("count", &active_count.to_string())],
@@ -160,111 +96,75 @@ pub fn render_confirm_quit(
     let shortcut = "⌘Q";
     #[cfg(not(target_os = "macos"))]
     let shortcut = "Ctrl+Q";
-    let shortcut_hint = t.t_args("app.quit-confirm-shortcut", &[("shortcut", shortcut)]);
-    dialog_shell(390., palette)
-        .id("confirm-quit-dialog")
+    let hint = t.t_args("app.quit-confirm-shortcut", &[("shortcut", shortcut)]);
+    let d_can = dispatch.clone();
+    let d_ok = dispatch.clone();
+    let body = v_flex()
+        .gap(px(5.))
         .child(
             div()
-                .text_size(px(15.))
-                .font_semibold()
-                .text_color(palette.text_1)
-                .child(t.t("app.quit")),
+                .text_size(px(13.))
+                .text_color(palette.text_2)
+                .child(body_text),
         )
         .child(
-            v_flex()
-                .gap(px(5.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(palette.text_2)
-                        .child(body),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(palette.text_3)
-                        .child(shortcut_hint),
-                ),
+            div()
+                .text_size(px(12.))
+                .text_color(palette.text_3)
+                .child(hint),
+        );
+    let footer = h_flex()
+        .gap(px(8.))
+        .child(
+            UiBtn::new("quit-cancel", t.t("app.no"))
+                .test_support()
+                .on_click(move |_, w, cx| d_can(WorkspaceAction::Modal(ModalAction::Close), w, cx))
+                .render(palette, cx),
         )
         .child(
-            h_flex()
-                .justify_end()
-                .gap(px(8.))
-                .child(outline_btn(
-                    "quit-cancel",
-                    t.t("app.no"),
-                    palette,
-                    on_cancel,
-                ))
-                .child(
-                    h_flex()
-                        .id("quit-confirm")
-                        .h(px(30.))
-                        .px(px(12.))
-                        .rounded(px(6.))
-                        .bg(palette.danger)
-                        .hover(move |s| s.bg(palette.danger.opacity(0.88)))
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .font_medium()
-                        .text_color(gpui_kit::white())
-                        .on_click(move |_, window, cx| on_quit(window, cx))
-                        .child(div().child(t.t("app.yes")))
-                        .child(
-                            div()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(gpui_kit::rgba(0xffffff2e))
-                                .text_size(px(11.))
-                                .child(shortcut),
-                        )
-                        .test_support(),
-                ),
-        )
+            UiBtn::new("quit-confirm", t.t("app.yes"))
+                .danger()
+                .badge(shortcut)
+                .test_support()
+                .on_click(move |_, w, cx| {
+                    d_ok(WorkspaceAction::Modal(ModalAction::ConfirmQuit), w, cx)
+                })
+                .render(palette, cx),
+        );
+    ModalFrame::new("confirm-quit-dialog", px(390.), t.t("app.quit"), body)
+        .footer(footer)
         .test_support()
+        .render(palette)
 }
 
 pub fn render_schedule_dialog(
+    gid: &str,
     minutes_input: &Entity<InputState>,
     t: &I18n,
     palette: RisukoPalette,
-    on_pick_preset: UiActionArg<u64>,
-    on_confirm: UiAction,
-    on_cancel: UiAction,
+    dispatch: &Dispatch,
+    cx: &App,
 ) -> impl IntoElement {
-    let presets = [(15u64, "15m"), (30, "30m"), (60, "1h"), (180, "3h")];
     let mut chips = h_flex().gap(px(6.));
-    for (mins, lbl) in presets {
-        let cb = on_pick_preset.clone();
-        chips = chips.child(
-            h_flex()
-                .id(gpui_kit::SharedString::from(format!("sched-preset-{mins}")))
-                .h(px(26.))
-                .px(px(10.))
-                .rounded(px(6.))
-                .bg(palette.surface_2)
-                .hover(|s| s.bg(palette.primary_soft).text_color(palette.primary))
-                .items_center()
-                .cursor_pointer()
-                .text_size(px(12.))
-                .text_color(palette.text_2)
-                .on_click(move |_, window, cx| cb(mins, window, cx))
-                .child(lbl),
-        );
+    for (mins, lbl) in [(15u64, "15m"), (30, "30m"), (60, "1h"), (180, "3h")] {
+        let d = dispatch.clone();
+        chips = chips.child(chip_btn(
+            SharedString::from(format!("sched-preset-{mins}")),
+            lbl,
+            false,
+            false,
+            palette,
+            move |_, w, cx| {
+                d(
+                    WorkspaceAction::Modal(ModalAction::SchedulePreset(mins)),
+                    w,
+                    cx,
+                )
+            },
+        ));
     }
-
-    dialog_shell(410., palette)
-        .child(
-            div()
-                .text_size(px(15.))
-                .font_semibold()
-                .text_color(palette.text_1)
-                .child(t.t("task.schedule-dialog-title")),
-        )
+    let body = v_flex()
+        .gap(px(10.))
         .child(
             div()
                 .text_size(px(12.5))
@@ -272,102 +172,105 @@ pub fn render_schedule_dialog(
                 .child(t.t("task.schedule-dialog-hint")),
         )
         .child(chips)
+        .child(control_input(minutes_input));
+    let d_can = dispatch.clone();
+    let d_ok = dispatch.clone();
+    let gid_owned = gid.to_string();
+    let footer = h_flex()
+        .gap(px(8.))
         .child(
-            v_flex()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(palette.text_2)
-                        .child(t.t("task.schedule-pick-time")),
-                )
-                .child(control_input(minutes_input)),
+            UiBtn::new("sched-cancel", t.t("app.cancel"))
+                .test_support()
+                .on_click(move |_, w, cx| d_can(WorkspaceAction::Modal(ModalAction::Close), w, cx))
+                .render(palette, cx),
         )
         .child(
-            h_flex()
-                .justify_end()
-                .gap(px(8.))
-                .child(outline_btn(
-                    "sched-cancel",
-                    t.t("app.cancel"),
-                    palette,
-                    on_cancel,
-                ))
-                .child(solid_btn(
-                    "sched-confirm",
-                    t.t("task.schedule-confirm"),
-                    palette.primary,
-                    palette.primary_hover,
-                    on_confirm,
-                )),
-        )
+            UiBtn::new("sched-confirm", t.t("task.schedule-confirm"))
+                .primary()
+                .test_support()
+                .on_click(move |_, w, cx| {
+                    d_ok(
+                        WorkspaceAction::Modal(ModalAction::ScheduleConfirm(gid_owned.clone())),
+                        w,
+                        cx,
+                    );
+                })
+                .render(palette, cx),
+        );
+    ModalFrame::new(
+        "schedule-dialog",
+        px(390.),
+        t.t("task.schedule-dialog-title"),
+        body,
+    )
+    .footer(footer)
+    .render(palette)
 }
 
 pub fn render_missed_schedules(
     gids: &[String],
     t: &I18n,
     palette: RisukoPalette,
-    on_start_all: UiAction,
-    on_dismiss: UiAction,
+    dispatch: &Dispatch,
+    cx: &App,
 ) -> impl IntoElement {
-    dialog_shell(440., palette)
+    let d_can = dispatch.clone();
+    let d_ok = dispatch.clone();
+    let list = gids.to_vec();
+    let body = div()
+        .text_size(px(13.))
+        .text_color(palette.text_2)
+        .child(t.t("task.missed-schedule-hint"));
+    let footer = h_flex()
+        .gap(px(8.))
         .child(
-            div()
-                .text_size(px(15.))
-                .font_semibold()
-                .text_color(palette.text_1)
-                .child(format!(
-                    "{} ({})",
-                    t.t("task.missed-schedule-title"),
-                    gids.len()
-                )),
+            UiBtn::new("missed-dismiss", t.t("task.missed-schedule-dismiss"))
+                .test_support()
+                .on_click(move |_, w, cx| d_can(WorkspaceAction::Modal(ModalAction::Close), w, cx))
+                .render(palette, cx),
         )
         .child(
-            div()
-                .text_size(px(13.))
-                .text_color(palette.text_2)
-                .child(t.t("task.missed-schedule-hint")),
-        )
-        .child(
-            h_flex()
-                .justify_end()
-                .gap(px(8.))
-                .child(outline_btn(
-                    "missed-dismiss",
-                    t.t("task.missed-schedule-dismiss"),
-                    palette,
-                    on_dismiss,
-                ))
-                .child(solid_btn(
-                    "missed-start-all",
-                    t.t("task.missed-schedule-start-all"),
-                    palette.primary,
-                    palette.primary_hover,
-                    on_start_all,
-                )),
-        )
+            UiBtn::new("missed-start-all", t.t("task.missed-schedule-start-all"))
+                .primary()
+                .test_support()
+                .on_click(move |_, w, cx| {
+                    d_ok(
+                        WorkspaceAction::Modal(ModalAction::StartMissedSchedules(list.clone())),
+                        w,
+                        cx,
+                    );
+                })
+                .render(palette, cx),
+        );
+    ModalFrame::new(
+        "missed-schedules-dialog",
+        px(420.),
+        format!("{} ({})", t.t("task.missed-schedule-title"), gids.len()),
+        body,
+    )
+    .footer(footer)
+    .render(palette)
 }
 
 pub fn render_cloudflare_modal(
+    gid: &str,
     host: &str,
     url: &str,
     t: &I18n,
     palette: RisukoPalette,
-    on_open_browser: UiAction,
-    on_retry: UiAction,
-    on_dismiss: UiAction,
+    dispatch: &Dispatch,
+    cx: &App,
 ) -> impl IntoElement {
-    dialog_shell(480., palette)
+    let d_dis = dispatch.clone();
+    let d_open = dispatch.clone();
+    let d_ret = dispatch.clone();
+    let url_owned = url.to_string();
+    let gid_owned = gid.to_string();
+    let body = v_flex()
+        .gap(px(8.))
         .child(
             div()
-                .text_size(px(15.))
-                .font_semibold()
-                .text_color(palette.text_1)
-                .child(format!("{} ({host})", t.t("task.task-cloudflare-title"))),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
+                .text_size(px(13.))
                 .text_color(palette.text_2)
                 .child(t.t("task.task-cloudflare-explain")),
         )
@@ -379,35 +282,51 @@ pub fn render_cloudflare_modal(
                 .bg(palette.surface_1)
                 .border_1()
                 .border_color(palette.border)
-                .text_size(px(11.5))
-                .text_color(palette.text_2)
-                .truncate()
-                .child(url.to_string()),
+                .text_size(px(12.))
+                .text_color(palette.text_1)
+                .child(host.to_string()),
+        );
+    let footer = h_flex()
+        .gap(px(8.))
+        .child(
+            UiBtn::new("cf-dismiss", t.t("task.task-cloudflare-cancel"))
+                .test_support()
+                .on_click(move |_, w, cx| d_dis(WorkspaceAction::Modal(ModalAction::Close), w, cx))
+                .render(palette, cx),
         )
         .child(
-            h_flex()
-                .justify_end()
-                .gap(px(8.))
-                .child(outline_btn(
-                    "cf-dismiss",
-                    t.t("task.task-cloudflare-cancel"),
-                    palette,
-                    on_dismiss,
-                ))
-                .child(outline_btn(
-                    "cf-open-browser",
-                    t.t("task.task-cloudflare-open-browser"),
-                    palette,
-                    on_open_browser,
-                ))
-                .child(solid_btn(
-                    "cf-retry",
-                    t.t("task.task-cloudflare-retry"),
-                    palette.primary,
-                    palette.primary_hover,
-                    on_retry,
-                )),
+            UiBtn::new("cf-open-browser", t.t("task.task-cloudflare-open-browser"))
+                .test_support()
+                .on_click(move |_, w, cx| {
+                    d_open(
+                        WorkspaceAction::Modal(ModalAction::OpenUrl(url_owned.clone())),
+                        w,
+                        cx,
+                    );
+                })
+                .render(palette, cx),
         )
+        .child(
+            UiBtn::new("cf-retry", t.t("task.task-cloudflare-retry"))
+                .primary()
+                .test_support()
+                .on_click(move |_, w, cx| {
+                    d_ret(
+                        WorkspaceAction::Modal(ModalAction::RetryCloudflare(gid_owned.clone())),
+                        w,
+                        cx,
+                    );
+                })
+                .render(palette, cx),
+        );
+    ModalFrame::new(
+        "cloudflare-dialog",
+        px(460.),
+        t.t("task.task-cloudflare-title"),
+        body,
+    )
+    .footer(footer)
+    .render(palette)
 }
 
 pub fn render_script_approval(
@@ -415,17 +334,22 @@ pub fn render_script_approval(
     args: &str,
     t: &I18n,
     palette: RisukoPalette,
-    on_approve: UiAction,
-    on_decline: UiAction,
+    dispatch: &Dispatch,
+    cx: &App,
 ) -> impl IntoElement {
-    dialog_shell(480., palette)
-        .border_color(palette.warning)
+    let cmd_a = command.to_string();
+    let args_a = args.to_string();
+    let cmd_d = command.to_string();
+    let args_d = args.to_string();
+    let d_no = dispatch.clone();
+    let d_ok = dispatch.clone();
+    let body = v_flex()
+        .gap(px(8.))
         .child(
             div()
-                .text_size(px(15.))
-                .font_semibold()
-                .text_color(palette.text_1)
-                .child(t.t("preferences.completion-script")),
+                .text_size(px(12.5))
+                .text_color(palette.text_2)
+                .child(t.t("preferences.completion-script-tips")),
         )
         .child(
             div()
@@ -446,64 +370,86 @@ pub fn render_script_approval(
                         format!("{vis_cmd} {vis_args}")
                     }
                 }),
+        );
+    let footer = h_flex()
+        .gap(px(8.))
+        .child(
+            UiBtn::new("script-decline", t.t("app.no"))
+                .test_support()
+                .on_click(move |_, w, cx| {
+                    d_no(
+                        WorkspaceAction::Modal(ModalAction::DeclineScript {
+                            command: cmd_d.clone(),
+                            args: args_d.clone(),
+                        }),
+                        w,
+                        cx,
+                    );
+                })
+                .render(palette, cx),
         )
         .child(
-            h_flex()
-                .justify_end()
-                .gap(px(8.))
-                .child(outline_btn(
-                    "script-decline",
-                    t.t("app.no"),
-                    palette,
-                    on_decline,
-                ))
-                .child(solid_btn(
-                    "script-approve",
-                    t.t("app.yes"),
-                    palette.primary,
-                    palette.primary_hover,
-                    on_approve,
-                )),
-        )
+            UiBtn::new("script-approve", t.t("app.yes"))
+                .primary()
+                .test_support()
+                .on_click(move |_, w, cx| {
+                    d_ok(
+                        WorkspaceAction::Modal(ModalAction::ApproveScript {
+                            command: cmd_a.clone(),
+                            args: args_a.clone(),
+                        }),
+                        w,
+                        cx,
+                    );
+                })
+                .render(palette, cx),
+        );
+    ModalFrame::new(
+        "script-approval-dialog",
+        px(460.),
+        t.t("preferences.completion-script"),
+        body,
+    )
+    .footer(footer)
+    .render(palette)
 }
 
 pub fn render_shutdown_banner(
     seconds_left: u32,
     t: &I18n,
     palette: RisukoPalette,
-    on_cancel: Rc<dyn Fn(&mut App)>,
+    dispatch: &Dispatch,
+    cx: &App,
 ) -> impl IntoElement {
+    let d = dispatch.clone();
     h_flex()
-        .w_full()
-        .px(px(16.))
-        .py(px(8.))
-        .bg(palette.warning)
+        .absolute()
+        .bottom(px(16.))
+        .right(px(16.))
+        .px(px(14.))
+        .py(px(10.))
+        .gap(px(12.))
+        .rounded(px(8.))
+        .bg(palette.popover)
+        .border_1()
+        .border_color(palette.warning)
+        .shadow_lg()
         .items_center()
-        .justify_between()
         .child(
             div()
-                .text_size(px(12.))
-                .font_semibold()
-                .text_color(gpui_kit::black())
+                .text_size(px(12.5))
+                .text_color(palette.text_1)
                 .child(t.t_args(
                     "preferences.shutdown-countdown-title",
                     &[("seconds", &seconds_left.to_string())],
                 )),
         )
         .child(
-            h_flex()
-                .id("cancel-shutdown")
-                .h(px(26.))
-                .px(px(10.))
-                .rounded(px(6.))
-                .bg(gpui_kit::black().opacity(0.15))
-                .hover(|s| s.bg(gpui_kit::black().opacity(0.25)))
-                .items_center()
-                .cursor_pointer()
-                .text_size(px(11.5))
-                .font_medium()
-                .text_color(gpui_kit::black())
-                .on_click(move |_, _, cx| on_cancel(cx))
-                .child(t.t("preferences.shutdown-countdown-cancel")),
+            UiBtn::new(
+                "cancel-shutdown",
+                t.t("preferences.shutdown-countdown-cancel"),
+            )
+            .on_click(move |_, w, cx| d(WorkspaceAction::Modal(ModalAction::CancelShutdown), w, cx))
+            .render(palette, cx),
         )
 }

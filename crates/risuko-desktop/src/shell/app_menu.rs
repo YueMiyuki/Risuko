@@ -25,32 +25,35 @@ actions!(
     ]
 );
 
+#[cfg(target_os = "macos")]
+macro_rules! mod_key {
+    ($suffix:literal) => {
+        concat!("cmd-", $suffix)
+    };
+}
+
+#[cfg(not(target_os = "macos"))]
+macro_rules! mod_key {
+    ($suffix:literal) => {
+        concat!("ctrl-", $suffix)
+    };
+}
+
 pub fn install_app_menus_and_keys(cx: &mut App, t: &I18n) {
-    #[cfg(target_os = "macos")]
-    let bindings = [
-        KeyBinding::new("cmd-n", NewTask, None),
-        KeyBinding::new("cmd-shift-n", NewBtTask, None),
-        KeyBinding::new("cmd-o", OpenTorrentFile, None),
-        KeyBinding::new("cmd-,", OpenPreferences, None),
-        KeyBinding::new("cmd-q", QuitApp, None),
-        KeyBinding::new("cmd-r", ReloadUi, None),
-        KeyBinding::new("cmd-f", FocusSearch, Some("!Input")),
-        KeyBinding::new("cmd-a", SelectAllTasks, Some("!Input")),
-        KeyBinding::new("delete", DeleteSelected, Some("!Input")),
-        KeyBinding::new("backspace", DeleteSelected, Some("!Input")),
-    ];
-    #[cfg(not(target_os = "macos"))]
-    let bindings = [
-        KeyBinding::new("ctrl-n", NewTask, None),
-        KeyBinding::new("ctrl-shift-n", NewBtTask, None),
-        KeyBinding::new("ctrl-o", OpenTorrentFile, None),
-        KeyBinding::new("ctrl-,", OpenPreferences, None),
-        KeyBinding::new("ctrl-q", QuitApp, None),
-        KeyBinding::new("ctrl-r", ReloadUi, None),
-        KeyBinding::new("ctrl-f", FocusSearch, Some("!Input")),
-        KeyBinding::new("ctrl-a", SelectAllTasks, Some("!Input")),
+    let mut bindings = vec![
+        KeyBinding::new(mod_key!("n"), NewTask, None),
+        KeyBinding::new(mod_key!("shift-n"), NewBtTask, None),
+        KeyBinding::new(mod_key!("o"), OpenTorrentFile, None),
+        KeyBinding::new(mod_key!(","), OpenPreferences, None),
+        KeyBinding::new(mod_key!("q"), QuitApp, None),
+        KeyBinding::new(mod_key!("r"), ReloadUi, None),
+        KeyBinding::new(mod_key!("f"), FocusSearch, Some("!Input")),
+        KeyBinding::new(mod_key!("a"), SelectAllTasks, Some("!Input")),
         KeyBinding::new("delete", DeleteSelected, Some("!Input")),
     ];
+    if cfg!(target_os = "macos") {
+        bindings.push(KeyBinding::new("backspace", DeleteSelected, Some("!Input")));
+    }
     cx.bind_keys(bindings);
 
     cx.on_action(|_: &NewTask, cx| emit(cx, ShellCommand::OpenNewTask(None)));
@@ -121,13 +124,6 @@ pub fn update_native_menus(cx: &mut App, t: &I18n) {
         ),
     ];
 
-    let window_items = vec![
-        MenuItem::action(t.t("window.reload"), ReloadUi),
-        MenuItem::action(t.t("app.quick-panel"), ShowQuickPanel),
-    ];
-
-    let help_items = vec![MenuItem::action(t.t("help.manual"), OpenDocs)];
-
     cx.set_menus(vec![
         Menu {
             name: "Risuko".into(),
@@ -146,12 +142,15 @@ pub fn update_native_menus(cx: &mut App, t: &I18n) {
         },
         Menu {
             name: t.t("menu.window").into(),
-            items: window_items,
+            items: vec![
+                MenuItem::action(t.t("window.reload"), ReloadUi),
+                MenuItem::action(t.t("app.quick-panel"), ShowQuickPanel),
+            ],
             disabled: false,
         },
         Menu {
             name: t.t("menu.help").into(),
-            items: help_items,
+            items: vec![MenuItem::action(t.t("help.manual"), OpenDocs)],
             disabled: false,
         },
     ]);
