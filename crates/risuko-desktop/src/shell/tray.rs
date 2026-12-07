@@ -151,9 +151,14 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
         _ => {}
     }));
 
+    #[cfg(target_os = "macos")]
+    let initial_icon = base_icon.clone();
+    #[cfg(not(target_os = "macos"))]
+    let initial_icon = base_icon;
+
     let built = TrayIconBuilder::new()
         .with_id("main")
-        .with_icon(base_icon.clone())
+        .with_icon(initial_icon)
         .with_menu(Box::new(menu))
         .with_tooltip("Risuko")
         .with_icon_as_template(cfg!(target_os = "macos"))

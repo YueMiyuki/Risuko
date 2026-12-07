@@ -330,36 +330,30 @@ fn ensure_macos_notification_app() {
 #[cfg(target_os = "linux")]
 static LINUX_NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(target_os = "linux")]
+async fn send_linux_notification(title: &str, body: &str) -> Result<(), String> {
+    if ashpd::is_sandboxed() {
+        use ashpd::desktop::notification::{Notification, NotificationProxy};
+        let proxy = NotificationProxy::new().await.map_err(|e| e.to_string())?;
+        let seq = LINUX_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("risuko-{}-{seq}", std::process::id());
+        return proxy
+            .add_notification(&id, Notification::new(title).body(body))
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let mut n = notify_rust::Notification::new();
+    n.appname("Risuko")
+        .icon("app.risuko.Risuko")
+        .summary(title)
+        .body(body);
+    n.show_async().await.map(|_| ()).map_err(|e| e.to_string())
+}
+
 pub async fn send_os_notification(title: String, body: String) {
     #[cfg(target_os = "linux")]
-    {
-        if ashpd::is_sandboxed() {
-            use ashpd::desktop::notification::{Notification, NotificationProxy};
-            match NotificationProxy::new().await {
-                Ok(proxy) => {
-                    let seq = LINUX_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let id = format!("risuko-{}-{seq}", std::process::id());
-                    if let Err(err) = proxy
-                        .add_notification(&id, Notification::new(&title).body(body.as_str()))
-                        .await
-                    {
-                        tracing::warn!("Flatpak notification failed: {err}");
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!("Flatpak notification proxy unavailable: {err}");
-                }
-            }
-            return;
-        }
-        let mut n = notify_rust::Notification::new();
-        n.appname("Risuko")
-            .icon("app.risuko.Risuko")
-            .summary(&title)
-            .body(&body);
-        if let Err(err) = n.show_async().await {
-            tracing::warn!("Desktop notification failed: {err}");
-        }
+    if let Err(err) = send_linux_notification(&title, &body).await {
+        tracing::warn!("Desktop notification failed: {err}");
     }
     #[cfg(target_os = "macos")]
     {
