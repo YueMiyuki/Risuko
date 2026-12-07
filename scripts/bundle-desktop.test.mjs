@@ -262,32 +262,60 @@ test("renderNsisScript escapes special characters, writes Windows uninstall key,
 	assert.match(nsi, /DeleteRegKey HKCU "Software\\Classes\\risuko"/);
 
 	const stageIdx = nsi.indexOf('File "/oname=Risuko.exe"');
+	const prevLocWriteIdx = nsi.indexOf(
+		'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko" "PreviousInstallLocation"',
+	);
 	const regIdx = nsi.indexOf(
 		'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko" "InstallLocation"',
 	);
 	const clearAfterRegIdx = nsi.indexOf('StrCpy $StagedNewDir ""', regIdx);
+	const deleteLegacyRegIdx = nsi.indexOf(
+		'DeleteRegKey HKCU64 "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Risuko"',
+	);
+	const displayNameIdx = nsi.indexOf(
+		'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko" "DisplayName"',
+	);
 	const protocolCmdIdx = nsi.indexOf(
 		'WriteRegStr HKCU "Software\\Classes\\risuko\\shell\\open\\command"',
 	);
 	const retireCurrentIdx = nsi.indexOf('Delete "$CurrentDir\\Risuko.exe"');
+	const retirePrevIdx = nsi.indexOf('Delete "$PrevDir\\Risuko.exe"');
+	const deletePrevLocIdx = nsi.indexOf(
+		'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko" "PreviousInstallLocation"',
+	);
 	const relocateLegacyMatch = nsi.match(
 		/\$\{AndIf\} \$INSTDIR != \$LegacyDir\r?\n\s+Call UninstallLegacy/,
+	);
+	const onInitFn = nsi.slice(
+		nsi.indexOf("Function .onInit"),
+		nsi.indexOf("FunctionEnd"),
 	);
 	const uninstallLegacyFn = nsi.slice(
 		nsi.indexOf("Function UninstallLegacy"),
 		nsi.indexOf("Function CheckWritable"),
 	);
 	assert.ok(
-		stageIdx > 0 && regIdx > stageIdx,
-		"registry must commit after staging files",
+		onInitFn.indexOf('StrCpy $INSTDIR "$CurrentDir"') > 0 &&
+			onInitFn.indexOf('StrCpy $INSTDIR "$CurrentDir"') <
+				onInitFn.indexOf('StrCpy $INSTDIR "$LegacyDir"'),
+		".onInit must prefer registered CurrentDir over LegacyDir",
 	);
 	assert.ok(
-		clearAfterRegIdx > regIdx && clearAfterRegIdx < protocolCmdIdx,
-		"staged rollback marker must clear once InstallLocation is published before protocol writes",
+		stageIdx > 0 && prevLocWriteIdx > stageIdx && regIdx > prevLocWriteIdx,
+		"PreviousInstallLocation and InstallLocation must commit after staging files",
 	);
 	assert.ok(
-		retireCurrentIdx > protocolCmdIdx,
-		"old 2.x install must be retired only after all registration commits",
+		clearAfterRegIdx > regIdx &&
+			deleteLegacyRegIdx > clearAfterRegIdx &&
+			deleteLegacyRegIdx < displayNameIdx &&
+			displayNameIdx < protocolCmdIdx,
+		"staged rollback marker and stale legacy registration must clear right after InstallLocation before metadata and protocol writes",
+	);
+	assert.ok(
+		retireCurrentIdx > protocolCmdIdx &&
+			retirePrevIdx > retireCurrentIdx &&
+			deletePrevLocIdx > retirePrevIdx,
+		"old 2.x installs and PreviousInstallLocation marker must be retired only after all registration commits",
 	);
 	assert.ok(
 		relocateLegacyMatch && relocateLegacyMatch.index > stageIdx,

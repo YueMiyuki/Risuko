@@ -406,6 +406,25 @@ enum PrefBusy {
     ImportCookie(String),
 }
 
+enum ProxyChange {
+    HttpEnable(bool),
+    P2pEnable(bool),
+    HttpScope { id: &'static str, enabled: bool },
+}
+
+enum PendingPatch {
+    Raw(Value),
+    Proxy(ProxyChange),
+    SyncCategory { id: String, enabled: bool },
+}
+
+#[derive(Default)]
+struct PatchSaveQueue {
+    in_flight: bool,
+    pending: VecDeque<PendingPatch>,
+    restart_after_drain: bool,
+}
+
 struct UsenetForm {
     gen: u64,
     name: Entity<InputState>,
@@ -541,7 +560,7 @@ pub struct PreferencesView {
     upload_jobs_count: usize,
     confirm_action: Option<PrefConfirmAction>,
     busy: PrefBusy,
-    pending_patches: VecDeque<Value>,
+    patch_queue: PatchSaveQueue,
     on_config_changed: BoxUiAction,
     on_open_login: BoxUiAction,
 }
@@ -633,7 +652,7 @@ impl PreferencesView {
             upload_jobs_count: 0,
             confirm_action: None,
             busy: PrefBusy::Idle,
-            pending_patches: VecDeque::new(),
+            patch_queue: PatchSaveQueue::default(),
             on_config_changed: Box::new(on_config_changed),
             on_open_login: Box::new(on_open_login),
         };
@@ -865,16 +884,81 @@ impl PreferencesView {
         );
     }
 
+    fn resolve_pending_patch(&self, item: PendingPatch, cx: &App) -> Value {
+        match item {
+            PendingPatch::Raw(patch) => patch,
+            PendingPatch::Proxy(change) => {
+                let p = match change {
+                    ProxyChange::HttpEnable(en) => {
+                        self.build_updated_proxy(Some(en), None, None, cx)
+                    }
+                    ProxyChange::P2pEnable(en) => {
+                        self.build_updated_proxy(None, Some(en), None, cx)
+                    }
+                    ProxyChange::HttpScope { id, enabled } => {
+                        let mut scopes: BTreeSet<String> = self
+                            .normalized_proxy()
+                            .pointer("/http/scope")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if enabled {
+                            scopes.insert(id.to_string());
+                        } else {
+                            scopes.remove(id);
+                        }
+                        self.build_updated_proxy(None, None, Some(scopes.into_iter().collect()), cx)
+                    }
+                };
+                json!({ "proxy": p })
+            }
+            PendingPatch::SyncCategory { id, enabled } => {
+                let all_cats = all_sync_category_ids();
+                let mut selected: BTreeSet<String> = self
+                    .config
+                    .get("cloud-sync-categories")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| all_cats.into_iter().collect());
+                if enabled {
+                    selected.insert(id);
+                } else {
+                    selected.remove(&id);
+                }
+                json!({ "cloud-sync-categories": selected.into_iter().collect::<Vec<_>>() })
+            }
+        }
+    }
+
     pub fn save_patch(&mut self, patch: Value, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy == PrefBusy::Saving {
-            self.pending_patches.push_back(patch);
+        self.save_pending_patch(PendingPatch::Raw(patch), window, cx);
+    }
+
+    fn save_pending_patch(
+        &mut self,
+        item: PendingPatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.patch_queue.in_flight {
+            self.patch_queue.pending.push_back(item);
             return;
         }
+        self.patch_queue.in_flight = true;
         let acquired_saving = self.busy == PrefBusy::Idle;
         if acquired_saving {
             self.busy = PrefBusy::Saving;
             cx.notify();
         }
+        let patch = self.resolve_pending_patch(item, cx);
         let prev = self.config.clone();
         let patch_check = patch.clone();
         spawn_core_result(
@@ -883,51 +967,66 @@ impl PreferencesView {
             window,
             cx,
             move |v, res, w, cx| {
+                v.patch_queue.in_flight = false;
                 if acquired_saving && v.busy == PrefBusy::Saving {
                     v.busy = PrefBusy::Idle;
                 }
-                let t = v.core.i18n();
-                match res {
-                    Ok(engine_restarted) => {
-                        if let Ok(fresh) = v.core.get_config() {
-                            v.config = fresh;
-                        }
-                        if patch_check
-                            .as_object()
-                            .is_some_and(|m| m.contains_key("rpc-host") || m.contains_key("locale"))
-                        {
-                            let t = v.core.i18n();
-                            v.rpc_host = Self::rpc_host_select(&v.config, &t, w, cx);
-                        }
-                        apply_risuko_theme(&v.config, w.appearance(), cx);
-                        (v.on_config_changed)(w, cx);
-                        match classify_preference_effect(&prev, &patch_check, engine_restarted) {
-                            PreferenceApplyEffect::AppRestartRequired => {
-                                toast::info(t.t("app.update-relaunching"), w, cx);
-                                if let Some(bus) = cx.try_global::<ShellBus>() {
-                                    bus.send(ShellCommand::RestartApp);
-                                }
-                            }
-                            PreferenceApplyEffect::EngineRestarted => {
-                                toast::success(t.t("app.mobile.engine-restarted"), w, cx);
-                            }
-                            PreferenceApplyEffect::Live => {
-                                toast::success(t.t("preferences.save-success-message"), w, cx);
-                            }
-                        }
-                    }
-                    Err(e) => toast::error(e, w, cx),
-                }
-                if let Some(next) = v.pending_patches.pop_front() {
-                    v.save_patch(next, w, cx);
-                }
+                v.finish_save_patch(res, &prev, &patch_check, w, cx);
                 cx.notify();
             },
         );
     }
 
+    fn finish_save_patch(
+        &mut self,
+        res: Result<bool, String>,
+        prev: &Value,
+        patch_check: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.core.i18n();
+        match res {
+            Ok(engine_restarted) => {
+                if let Ok(fresh) = self.core.get_config() {
+                    self.config = fresh;
+                }
+                if patch_check
+                    .as_object()
+                    .is_some_and(|m| m.contains_key("rpc-host") || m.contains_key("locale"))
+                {
+                    let t = self.core.i18n();
+                    self.rpc_host = Self::rpc_host_select(&self.config, &t, w, cx);
+                }
+                apply_risuko_theme(&self.config, w.appearance(), cx);
+                (self.on_config_changed)(w, cx);
+                match classify_preference_effect(prev, patch_check, engine_restarted) {
+                    PreferenceApplyEffect::AppRestartRequired => {
+                        self.patch_queue.restart_after_drain = true;
+                    }
+                    PreferenceApplyEffect::EngineRestarted => {
+                        toast::success(t.t("app.mobile.engine-restarted"), w, cx);
+                    }
+                    PreferenceApplyEffect::Live => {
+                        toast::success(t.t("preferences.save-success-message"), w, cx);
+                    }
+                }
+            }
+            Err(e) => toast::error(e, w, cx),
+        }
+        if let Some(next) = self.patch_queue.pending.pop_front() {
+            self.save_pending_patch(next, w, cx);
+        } else if self.patch_queue.restart_after_drain {
+            self.patch_queue.restart_after_drain = false;
+            toast::info(t.t("app.update-relaunching"), w, cx);
+            if let Some(bus) = cx.try_global::<ShellBus>() {
+                bus.send(ShellCommand::RestartApp);
+            }
+        }
+    }
+
     fn save_form_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy != PrefBusy::Idle {
+        if self.busy != PrefBusy::Idle || self.patch_queue.in_flight {
             return;
         }
         let mut map = Map::new();
@@ -1654,25 +1753,19 @@ impl PreferencesView {
             ("update-app", "preferences.proxy-scope-update-app"),
             ("update-trackers", "preferences.proxy-scope-update-trackers"),
         ] {
-            let cur = scopes.clone();
             scope_row = scope_row.child(
                 Checkbox::new(SharedString::from(format!("proxy-scope-{sid}")))
                     .checked(scopes.contains(sid))
                     .label(t.t(key))
                     .on_click(cx.listener(move |this, val: &bool, w, cx| {
-                        let mut next = cur.clone();
-                        if *val {
-                            next.insert(sid.to_string());
-                        } else {
-                            next.remove(sid);
-                        }
-                        let p = this.build_updated_proxy(
-                            None,
-                            None,
-                            Some(next.into_iter().collect()),
+                        this.save_pending_patch(
+                            PendingPatch::Proxy(ProxyChange::HttpScope {
+                                id: sid,
+                                enabled: *val,
+                            }),
+                            w,
                             cx,
                         );
-                        this.save_patch(json!({ "proxy": p }), w, cx);
                     })),
             );
         }
@@ -1688,8 +1781,11 @@ impl PreferencesView {
                     http_on,
                     palette,
                     cx.listener(|this, v: &bool, w, cx| {
-                        let p = this.build_updated_proxy(Some(*v), None, None, cx);
-                        this.save_patch(json!({ "proxy": p }), w, cx);
+                        this.save_pending_patch(
+                            PendingPatch::Proxy(ProxyChange::HttpEnable(*v)),
+                            w,
+                            cx,
+                        );
                     }),
                 ))
                 .child(
@@ -1716,8 +1812,11 @@ impl PreferencesView {
                     p2p_on,
                     palette,
                     cx.listener(|this, v: &bool, w, cx| {
-                        let p = this.build_updated_proxy(None, Some(*v), None, cx);
-                        this.save_patch(json!({ "proxy": p }), w, cx);
+                        this.save_pending_patch(
+                            PendingPatch::Proxy(ProxyChange::P2pEnable(*v)),
+                            w,
+                            cx,
+                        );
                     }),
                 ))
                 .child(
@@ -3463,20 +3562,16 @@ impl PreferencesView {
         let mut cat_grid = h_flex().flex_wrap().gap(px(8.));
         for cat in &all_cats {
             let c_id = cat.clone();
-            let cur = selected.clone();
             cat_grid = cat_grid.child(
                 Checkbox::new(SharedString::from(format!("sync-cat-{cat}")))
                     .checked(selected.contains(cat))
                     .label(t.t(&format!("sync.category-{cat}")))
                     .on_click(cx.listener(move |this, val: &bool, w, cx| {
-                        let mut next = cur.clone();
-                        if *val {
-                            next.insert(c_id.clone());
-                        } else {
-                            next.remove(&c_id);
-                        }
-                        this.save_patch(
-                            json!({ "cloud-sync-categories": next.into_iter().collect::<Vec<_>>() }),
+                        this.save_pending_patch(
+                            PendingPatch::SyncCategory {
+                                id: c_id.clone(),
+                                enabled: *val,
+                            },
                             w,
                             cx,
                         );

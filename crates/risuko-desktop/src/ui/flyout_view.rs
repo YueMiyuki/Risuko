@@ -896,6 +896,61 @@ fn status_icon(status: &TaskStatus) -> IconName {
     }
 }
 
+fn starts_with_uri_scheme(s: &str) -> bool {
+    const SCHEMES: &[&str] = &[
+        "ed2k://",
+        "http://",
+        "https://",
+        "ftp://",
+        "ftps://",
+        "sftp://",
+        "magnet:",
+        "thunder://",
+        "qqdl://",
+        "flashget://",
+        "nzb://",
+        "risuko://",
+    ];
+    SCHEMES.iter().any(|scheme| {
+        s.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    })
+}
+
+fn next_uri_boundary(line: &str) -> usize {
+    let mut prev_ws = false;
+    for (idx, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            prev_ws = true;
+        } else if prev_ws {
+            if starts_with_uri_scheme(&line[idx..]) {
+                return idx;
+            }
+            prev_ws = false;
+        }
+    }
+    line.len()
+}
+
+fn ed2k_token_len(rest: &str) -> usize {
+    let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+    let line = &rest[..line_end];
+    let limit = next_uri_boundary(line);
+    let Some(first_end) = line[..limit].find("|/") else {
+        return limit;
+    };
+    let mut end = first_end + 2;
+    while line[end..limit]
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("|sources,"))
+    {
+        let tail = &line[end + 9..limit];
+        let seg_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        end += 9 + tail[..seg_end].find("|/").map_or(seg_end, |idx| idx + 2);
+    }
+    end
+}
+
 fn split_quick_add_uris(raw: &str) -> Vec<String> {
     let mut uris = Vec::new();
     let mut rest = raw.trim_start();
@@ -904,8 +959,7 @@ fn split_quick_add_uris(raw: &str) -> Vec<String> {
             .get(..7)
             .is_some_and(|p| p.eq_ignore_ascii_case("ed2k://"))
         {
-            let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
-            rest[..line_end].find("|/").map_or(line_end, |idx| idx + 2)
+            ed2k_token_len(rest)
         } else {
             rest.find(char::is_whitespace).unwrap_or(rest.len())
         };
@@ -1038,12 +1092,15 @@ mod tests {
     #[test]
     fn quick_add_splits_whitespace_while_preserving_ed2k_spaces() {
         let ed2k = "ed2k://|file|My File Name.zip|12345|0123456789abcdef0123456789abcdef|/";
-        let input = format!("{ed2k} https://example.com/a.zip\nhttps://example.com/b.iso");
+        let ed2k_sources = "ed2k://|file|My Video.avi|14997504|965c013e991ee246d63d45ea71954c4d|/|sources,202.89.123.6:4662|/";
+        let input =
+            format!("{ed2k} {ed2k_sources} https://example.com/a.zip\nhttps://example.com/b.iso");
         let parsed = split_quick_add_uris(&input);
         assert_eq!(
             parsed,
             vec![
                 ed2k.to_string(),
+                ed2k_sources.to_string(),
                 "https://example.com/a.zip".to_string(),
                 "https://example.com/b.iso".to_string(),
             ]
@@ -1054,6 +1111,14 @@ mod tests {
         assert_eq!(
             split_quick_add_uris(&with_broken_line),
             vec!["ed2k://|file|incomplete".to_string(), ed2k.to_string()]
+        );
+        let space_joined_failed = "ed2k://|file|bad1 ed2k://|file|bad2";
+        assert_eq!(
+            split_quick_add_uris(space_joined_failed),
+            vec![
+                "ed2k://|file|bad1".to_string(),
+                "ed2k://|file|bad2".to_string(),
+            ]
         );
     }
 }

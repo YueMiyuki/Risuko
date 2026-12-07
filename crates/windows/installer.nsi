@@ -19,10 +19,12 @@ InstallDir ""
 
 Var CurrentDir
 Var LegacyDir
+Var PrevDir
 Var StagedNewDir
 
 Function .onInit
   ReadRegStr $CurrentDir HKCU "@UNINSTALL_KEY@" "InstallLocation"
+  ReadRegStr $PrevDir HKCU "@UNINSTALL_KEY@" "PreviousInstallLocation"
   ReadRegStr $LegacyDir HKCU64 "@LEGACY_KEY@" "InstallLocation"
   StrCmp $LegacyDir "" 0 +2
     ReadRegStr $LegacyDir HKCU32 "@LEGACY_KEY@" "InstallLocation"
@@ -36,10 +38,13 @@ Function .onInit
   ${If} $CurrentDir != ""
     GetFullPathName $CurrentDir "$CurrentDir"
   ${EndIf}
-  StrCmp $INSTDIR "" 0 done
-  StrCpy $INSTDIR "$LegacyDir"
+  ${If} $PrevDir != ""
+    GetFullPathName $PrevDir "$PrevDir"
+  ${EndIf}
   StrCmp $INSTDIR "" 0 done
   StrCpy $INSTDIR "$CurrentDir"
+  StrCmp $INSTDIR "" 0 done
+  StrCpy $INSTDIR "$LegacyDir"
   StrCmp $INSTDIR "" 0 done
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Risuko"
   done:
@@ -54,6 +59,7 @@ Section "Install"
   IfErrors failed
   ${If} $INSTDIR != $CurrentDir
   ${AndIf} $INSTDIR != $LegacyDir
+  ${AndIf} $INSTDIR != $PrevDir
     IfFileExists "$INSTDIR\Uninstall.exe" collision
     IfFileExists "$INSTDIR\Risuko.exe" collision
   ${EndIf}
@@ -62,6 +68,14 @@ Section "Install"
     StrCpy $0 "$CurrentDir\Risuko.exe"
     Call CheckWritable
     StrCpy $0 "$CurrentDir\Uninstall.exe"
+    Call CheckWritable
+  ${EndIf}
+  ${If} $PrevDir != ""
+  ${AndIf} $PrevDir != $INSTDIR
+  ${AndIf} $PrevDir != $CurrentDir
+    StrCpy $0 "$PrevDir\Risuko.exe"
+    Call CheckWritable
+    StrCpy $0 "$PrevDir\Uninstall.exe"
     Call CheckWritable
   ${EndIf}
   ${If} $LegacyDir != ""
@@ -88,6 +102,7 @@ Section "Install"
   IfErrors failed
   ${If} $INSTDIR != $CurrentDir
   ${AndIf} $INSTDIR != $LegacyDir
+  ${AndIf} $INSTDIR != $PrevDir
     StrCpy $StagedNewDir "$INSTDIR"
   ${EndIf}
   File "/oname=Risuko.exe" "@BINARY@"
@@ -100,9 +115,24 @@ Section "Install"
     IfErrors failed
   ${EndIf}
   ClearErrors
+  ${If} $CurrentDir != ""
+  ${AndIf} $CurrentDir != $INSTDIR
+    ${If} $PrevDir == ""
+    ${OrIf} $PrevDir == $INSTDIR
+      WriteRegStr HKCU "@UNINSTALL_KEY@" "PreviousInstallLocation" "$CurrentDir"
+      IfErrors failed
+    ${EndIf}
+  ${EndIf}
   WriteRegStr HKCU "@UNINSTALL_KEY@" "InstallLocation" "$INSTDIR"
-  IfErrors failed
+  IfErrors install_loc_failed
   StrCpy $StagedNewDir ""
+  ${If} $LegacyDir != ""
+    DeleteRegKey HKCU64 "@LEGACY_KEY@"
+    DeleteRegKey HKCU32 "@LEGACY_KEY@"
+    DeleteRegValue HKCU64 "Software\risuko\Risuko" ""
+    DeleteRegValue HKCU32 "Software\risuko\Risuko" ""
+    ClearErrors
+  ${EndIf}
   WriteRegStr HKCU "@UNINSTALL_KEY@" "DisplayName" "Risuko"
   WriteRegStr HKCU "@UNINSTALL_KEY@" "DisplayVersion" "@VERSION@"
   WriteRegStr HKCU "@UNINSTALL_KEY@" "Publisher" "YueMiyuki"
@@ -112,14 +142,6 @@ Section "Install"
   WriteRegStr HKCU "@UNINSTALL_KEY@" "Architecture" "@ARCH@"
   WriteRegDWORD HKCU "@UNINSTALL_KEY@" "NoModify" 1
   WriteRegDWORD HKCU "@UNINSTALL_KEY@" "NoRepair" 1
-  IfErrors failed
-  ${If} $LegacyDir != ""
-    DeleteRegKey HKCU64 "@LEGACY_KEY@"
-    DeleteRegKey HKCU32 "@LEGACY_KEY@"
-    DeleteRegValue HKCU64 "Software\risuko\Risuko" ""
-    DeleteRegValue HKCU32 "Software\risuko\Risuko" ""
-    ClearErrors
-  ${EndIf}
   CreateShortcut "$SMPROGRAMS\Risuko.lnk" "$INSTDIR\Risuko.exe"
   WriteRegStr HKCU "@PROTOCOL_KEY@" "" "URL:risuko Protocol"
   WriteRegStr HKCU "@PROTOCOL_KEY@" "URL Protocol" ""
@@ -135,7 +157,26 @@ Section "Install"
     IfErrors failed
     RMDir "$CurrentDir"
   ${EndIf}
+  ${If} $PrevDir != ""
+  ${AndIf} $PrevDir != $INSTDIR
+  ${AndIf} $PrevDir != $CurrentDir
+    ClearErrors
+    Delete "$PrevDir\Risuko.exe"
+    IfErrors failed
+    Delete "$PrevDir\Uninstall.exe"
+    IfErrors failed
+    RMDir "$PrevDir"
+  ${EndIf}
+  DeleteRegValue HKCU "@UNINSTALL_KEY@" "PreviousInstallLocation"
+  ClearErrors
   Goto done
+  install_loc_failed:
+    ${If} $PrevDir == ""
+      DeleteRegValue HKCU "@UNINSTALL_KEY@" "PreviousInstallLocation"
+    ${ElseIf} $PrevDir == $INSTDIR
+      WriteRegStr HKCU "@UNINSTALL_KEY@" "PreviousInstallLocation" "$PrevDir"
+    ${EndIf}
+    Goto failed
   collision:
     StrCpy $0 "$INSTDIR"
     MessageBox MB_ICONSTOP|MB_OK "$(^CantWrite)$0" /SD IDOK
