@@ -1,10 +1,8 @@
-use std::rc::Rc;
-
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::{
-    div, px, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    div, px, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 use risuko_core::i18n::I18n;
@@ -464,46 +462,5 @@ pub fn render_script_approval(
                     palette.primary_hover,
                     on_approve,
                 )),
-        )
-}
-
-pub fn render_shutdown_banner(
-    seconds_left: u32,
-    t: &I18n,
-    palette: RisukoPalette,
-    on_cancel: Rc<dyn Fn(&mut App)>,
-) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .px(px(16.))
-        .py(px(8.))
-        .bg(palette.warning)
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_semibold()
-                .text_color(gpui_kit::black())
-                .child(t.t_args(
-                    "preferences.shutdown-countdown-title",
-                    &[("seconds", &seconds_left.to_string())],
-                )),
-        )
-        .child(
-            h_flex()
-                .id("cancel-shutdown")
-                .h(px(26.))
-                .px(px(10.))
-                .rounded(px(6.))
-                .bg(gpui_kit::black().opacity(0.15))
-                .hover(|s| s.bg(gpui_kit::black().opacity(0.25)))
-                .items_center()
-                .cursor_pointer()
-                .text_size(px(11.5))
-                .font_medium()
-                .text_color(gpui_kit::black())
-                .on_click(move |_, _, cx| on_cancel(cx))
-                .child(t.t("preferences.shutdown-countdown-cancel")),
         )
 }

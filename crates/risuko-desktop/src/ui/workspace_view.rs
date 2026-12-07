@@ -32,7 +32,7 @@ use super::dialogs::legal_gate::render_legal_gate;
 use super::dialogs::login::LoginDialogView;
 use super::dialogs::modals::{
     render_cloudflare_modal, render_confirm_delete, render_confirm_quit, render_missed_schedules,
-    render_schedule_dialog, render_script_approval, render_shutdown_banner,
+    render_schedule_dialog, render_script_approval,
 };
 use super::health_view::HealthView;
 use super::motion::{inline_presence, mo_enter, modal_presence, sheet_presence, EnterPreset};
@@ -44,6 +44,7 @@ use super::task_detail::TaskDetailPanel;
 use super::task_row::TaskRowCallbacks;
 use super::tasks_view::{render_tasks_view, TaskToolbarMenu, TasksViewCallbacks, TasksViewProps};
 use super::theme::{apply_risuko_theme, RisukoPalette};
+use super::toast::{ToastHost, Tone};
 use super::{
     copy_to_clipboard, run_on_core, spawn_on_core, task_gid, task_primary_path, NavSection,
     TaskDensity,
@@ -129,7 +130,9 @@ pub struct WorkspaceView {
     legal_accepted: bool,
     legal_terms_focus: FocusHandle,
     legal_privacy_focus: FocusHandle,
-    shutdown_seconds: Option<u32>,
+    toasts: Entity<ToastHost>,
+    external_pauses: BTreeSet<String>,
+    clipboard_notice_pending: bool,
     search_input: Entity<InputState>,
     share_view: Entity<ShareView>,
     stats_view: Entity<StatsView>,
@@ -266,7 +269,16 @@ impl WorkspaceView {
             legal_accepted,
             legal_terms_focus,
             legal_privacy_focus,
-            shutdown_seconds: None,
+            toasts: ToastHost::mount(window, cx),
+            external_pauses: BTreeSet::new(),
+            clipboard_notice_pending: cfg
+                .get("clipboard-watch")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+                && !cfg
+                    .get("clipboard-watch-notice-seen")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             search_input,
             share_view,
             stats_view,
@@ -434,7 +446,188 @@ impl WorkspaceView {
                 self.upload_speed = upload_speed;
                 cx.notify();
             }
-            CoreEvent::DownloadComplete { .. } | CoreEvent::DownloadError { .. } => {
+            CoreEvent::DownloadStarted { name, .. } => {
+                Tone::Info.msg(
+                    self.core
+                        .i18n()
+                        .t_args("task.download-start-message", &[("taskName", &name)]),
+                    cx,
+                );
+            }
+            CoreEvent::DownloadStopped { name, .. } => {
+                Tone::Info.msg(
+                    self.core
+                        .i18n()
+                        .t_args("task.download-stop-message", &[("taskName", &name)]),
+                    cx,
+                );
+            }
+            CoreEvent::DownloadPaused {
+                gid,
+                user_initiated: false,
+                ..
+            } => {
+                let first = self.external_pauses.is_empty();
+                self.external_pauses.insert(gid);
+                if first {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(400))
+                            .await;
+                        let Ok(rx) = this.update(cx, |ws, _| {
+                            let gids = std::mem::take(&mut ws.external_pauses)
+                                .into_iter()
+                                .collect::<Vec<_>>();
+                            run_on_core(&ws.core, |_| async move {
+                                let manager = risuko_core::engine::get_manager().await?;
+                                let tasks = manager
+                                    .tell_statuses(
+                                        &gids,
+                                        &[
+                                            "gid".into(),
+                                            "status".into(),
+                                            "files".into(),
+                                            "bittorrent".into(),
+                                        ],
+                                    )
+                                    .await;
+                                Some(
+                                    tasks
+                                        .as_array()?
+                                        .iter()
+                                        .filter(|task| super::task_status(task) == "paused")
+                                        .map(super::task_name)
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                        }) else {
+                            return;
+                        };
+                        if let Ok(Some(names)) = rx.await {
+                            let _ = this.update(cx, |ws, cx| {
+                                let t = ws.core.i18n();
+                                match names.as_slice() {
+                                    [] => {}
+                                    [name] => Tone::Info.msg(
+                                        t.t_args(
+                                            "task.download-pause-message",
+                                            &[("taskName", name)],
+                                        ),
+                                        cx,
+                                    ),
+                                    names => Tone::Info.msg(
+                                        t.t_args(
+                                            "task.download-pause-count-message",
+                                            &[("count", &names.len().to_string())],
+                                        ),
+                                        cx,
+                                    ),
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
+            }
+            CoreEvent::DownloadComplete { name, seeded, .. } => {
+                let t = self.core.i18n();
+                let key = if seeded {
+                    "task.bt-download-complete-message"
+                } else {
+                    "task.download-complete-message"
+                };
+                let mut text = t.t_args(key, &[("taskName", &name)]);
+                if seeded {
+                    text.push('\n');
+                    text.push_str(&t.t("task.bt-download-complete-tips"));
+                }
+                Tone::Success.msg(text, cx);
+                self.refresh_tasks(window, cx);
+            }
+            CoreEvent::DownloadError {
+                gid,
+                name,
+                error_code,
+                error_message,
+                ..
+            } => {
+                if !(error_code == "315"
+                    && self.modal_open
+                    && matches!(&self.modal, Some(ActiveModal::Cloudflare {gid: challenged, ..}) if challenged == &gid))
+                {
+                    let tool_error = error_message.to_ascii_lowercase();
+                    let missing = error_code == "540"
+                        || tool_error.contains("yt-dlp is not available")
+                        || (tool_error.contains("yt-dlp")
+                            && tool_error.contains("command not found"));
+                    let key = match error_code.as_str() {
+                        _ if missing => "task.media-tool-required",
+                        "541" => "task.media-auth-required",
+                        "542" => "task.media-format-unavailable",
+                        _ => "task.download-error-message",
+                    };
+                    let t = self.core.i18n();
+                    let mut text = t.t_args(key, &[("taskName", &name)]);
+                    if !error_code.is_empty() {
+                        text.push_str(&format!(" ({error_code})"));
+                    }
+                    let action = (error_code.len() == 3
+                        && error_code != "000"
+                        && error_code.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| {
+                        let url =
+                            format!("https://risuko.app/docs/reference/error-codes#{error_code}");
+                        (
+                            t.t("task.open-error-code-reference"),
+                            Rc::new(move |_: &mut gpui_kit::App| {
+                                let _ = os_services::open_url(&url);
+                            }) as Rc<dyn Fn(&mut gpui_kit::App)>,
+                        )
+                    });
+                    if error_message.starts_with("PAR2 recovery is insufficient:") {
+                        let rx = run_on_core(&self.core, |_| async move {
+                            let manager = risuko_core::engine::get_manager().await?;
+                            let mut task = manager
+                                .tell_status(&gid, &["usenetRepairFailure".into()])
+                                .await
+                                .ok()?;
+                            serde_json::from_value::<risuko_core::engine::task::UsenetRepairFailure>(task["usenetRepairFailure"].take()).ok()
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let repair = rx.await.ok().flatten();
+                            let _ = this.update(cx, |ws, cx| {
+                                if let Some(failure) = repair {
+                                    let summary = t.t_args(
+                                        "task.usenet-repair-insufficient",
+                                        &[
+                                            ("neededBlocks", &failure.needed_blocks.to_string()),
+                                            (
+                                                "availableBlocks",
+                                                &failure.available_blocks.to_string(),
+                                            ),
+                                        ],
+                                    );
+                                    let next = t.t(if failure.partials_retained {
+                                        "task.usenet-repair-partials-retained"
+                                    } else {
+                                        "task.usenet-repair-partials-unavailable"
+                                    });
+                                    text = format!("{summary} {next}");
+                                    if !error_code.is_empty() {
+                                        text.push_str(&format!(" ({error_code})"));
+                                    }
+                                }
+                                ws.toasts
+                                    .update(cx, |host, cx| host.error_action(text, 9, action, cx));
+                            });
+                        })
+                        .detach();
+                    } else {
+                        self.toasts.update(cx, |host, cx| {
+                            host.error_action(text, if missing { 9 } else { 5 }, action, cx)
+                        });
+                    }
+                }
                 self.refresh_tasks(window, cx);
             }
             CoreEvent::ShareUpdated => {
@@ -461,8 +654,24 @@ impl WorkspaceView {
                 self.enqueue_script_approval(command, args, cx);
             }
             CoreEvent::ShutdownCountdown { seconds_left } => {
-                self.shutdown_seconds = seconds_left;
-                cx.notify();
+                let t = self.core.i18n();
+                let text = seconds_left.map(|s| {
+                    t.t_args(
+                        "preferences.shutdown-countdown-title",
+                        &[("seconds", &s.to_string())],
+                    )
+                });
+                let core = self.core.clone();
+                self.toasts.update(cx, |host, cx| {
+                    host.countdown(
+                        text,
+                        (
+                            t.t("preferences.shutdown-countdown-cancel"),
+                            Rc::new(move |_| core.policies.cancel_shutdown_countdown()),
+                        ),
+                        cx,
+                    )
+                });
             }
             _ => {}
         }
@@ -609,6 +818,82 @@ impl WorkspaceView {
                 }
             }
         }
+    }
+
+    fn task_message(&self, gid: &str, key: &str) -> String {
+        let name = self
+            .tasks
+            .iter()
+            .find(|task| task_gid(task) == gid)
+            .map(super::task_name)
+            .unwrap_or_else(|| gid.to_owned());
+        self.core.i18n().t_args(key, &[("taskName", &name)])
+    }
+
+    fn task_result<T: Send + 'static>(
+        &self,
+        rx: futures_channel::oneshot::Receiver<Result<T, String>>,
+        success: Option<String>,
+        failure: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        if let Some(text) = success {
+                            Tone::Success.msg(text, cx);
+                        }
+                    }
+                    Ok(Err(_)) => Tone::Error.msg(failure, cx),
+                    Err(_) => {}
+                }
+                ws.refresh_tasks(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn remove_with_feedback(
+        &self,
+        gids: Vec<String>,
+        files: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (ok, err) = if let [gid] = gids.as_slice() {
+            let record = self
+                .tasks
+                .iter()
+                .find(|task| task_gid(task) == gid)
+                .is_some_and(|task| {
+                    matches!(super::task_status(task), "complete" | "error" | "removed")
+                });
+            let (ok, err) = if record {
+                ("task.remove-record-success", "task.remove-record-fail")
+            } else {
+                ("task.delete-task-success", "task.delete-task-fail")
+            };
+            (self.task_message(gid, ok), self.task_message(gid, err))
+        } else {
+            let t = self.core.i18n();
+            (
+                t.t("task.batch-delete-task-success"),
+                t.t("task.batch-delete-task-fail"),
+            )
+        };
+        let rx = run_on_core(&self.core, |c| async move {
+            let mut result = Ok(());
+            for gid in gids {
+                if let Err(e) = c.remove_task(&gid, files).await {
+                    result = Err(e);
+                }
+            }
+            result
+        });
+        self.task_result(rx, Some(ok), err, window, cx);
     }
 
     fn open_confirm_delete(
@@ -767,6 +1052,21 @@ impl WorkspaceView {
                 let _ = this.update_in(cx, |ws, window, cx| {
                     if ws.refresh_seq != seq {
                         return;
+                    }
+                    if ws.legal_accepted && std::mem::take(&mut ws.clipboard_notice_pending) {
+                        Tone::Info.msg_for(
+                            ws.core.i18n().t("preferences.clipboard-watch-notice"),
+                            8,
+                            cx,
+                        );
+                        spawn_on_core(&ws.core, |core| async move {
+                            let _ = core
+                                .save_preference(
+                                    json!({"clipboard-watch-notice-seen": true}),
+                                    false,
+                                )
+                                .await;
+                        });
                     }
                     ws.tasks = snap.tasks;
                     ws.tasks_filter = filter;
@@ -1128,20 +1428,35 @@ impl Render for WorkspaceView {
                     }),
                     on_toggle_pause: Rc::new(move |gid, status, window, cx| {
                         let _ = w3.update(cx, |ws, cx| {
+                            let failure = ws.task_message(
+                                &gid,
+                                match status.as_str() {
+                                    "active" => "task.pause-task-fail",
+                                    "scheduled" => "task.start-now-fail",
+                                    _ => "task.resume-task-fail",
+                                },
+                            );
+                            if status == "active" {
+                                Tone::Info
+                                    .msg(ws.task_message(&gid, "task.download-pause-message"), cx);
+                            }
                             let rx = run_on_core(&ws.core, |c| async move {
-                                if status == "active" {
-                                    let _ = c.pause_task(&gid).await;
-                                } else if status == "scheduled" {
-                                    let _ = c.start_task_now(&gid).await;
-                                } else {
-                                    let _ = c.unpause_task(&gid).await;
+                                match status.as_str() {
+                                    "active" => c.pause_task(&gid).await.map(|_| ()),
+                                    "scheduled" => c.start_task_now(&gid).await,
+                                    _ => c.unpause_task(&gid).await.map(|_| ()),
                                 }
                             });
-                            ws.refresh_after(rx, window, cx);
+                            ws.task_result(rx, None, failure, window, cx);
                         });
                     }),
                     on_stop_seeding: Rc::new(move |gid, window, cx| {
                         let _ = w3b.update(cx, |ws, cx| {
+                            Tone::Info.msg_for(
+                                ws.core.i18n().t("task.bt-stopping-seeding-tip"),
+                                8,
+                                cx,
+                            );
                             let rx =
                                 run_on_core(&ws.core, |c| async move { c.pause_task(&gid).await });
                             ws.refresh_after(rx, window, cx);
@@ -1160,10 +1475,7 @@ impl Render for WorkspaceView {
                                     })
                                     .unwrap_or(false);
                             if no_confirm {
-                                let rx = run_on_core(&ws.core, |c| async move {
-                                    c.remove_task(&gid, false).await
-                                });
-                                ws.refresh_after(rx, window, cx);
+                                ws.remove_with_feedback(vec![gid], false, window, cx);
                             } else {
                                 ws.open_confirm_delete(vec![gid], false, cx);
                             }
@@ -1171,12 +1483,13 @@ impl Render for WorkspaceView {
                     }),
                     on_restart: Rc::new(move |gid, window, cx| {
                         let _ = w5.update(cx, |ws, cx| {
+                            let failure = ws.task_message(&gid, "task.resume-task-fail");
                             let rx =
                                 run_on_core(
                                     &ws.core,
                                     |c| async move { c.restart_task(&gid).await },
                                 );
-                            ws.refresh_after(rx, window, cx);
+                            ws.task_result(rx, None, failure, window, cx);
                         });
                     }),
                     on_open_file: Rc::new(move |gid, _, cx| {
@@ -1207,6 +1520,7 @@ impl Render for WorkspaceView {
                         let copy_core = self.core.clone();
                         Rc::new(move |uri, _, cx| {
                             copy_to_clipboard(&copy_core, uri, cx);
+                            Tone::Success.msg(copy_core.i18n().t("task.copy-link-success"), cx);
                         })
                     },
                     on_edit: Rc::new(move |gid, window, cx| {
@@ -1662,10 +1976,7 @@ impl Render for WorkspaceView {
                                     );
                                     ws.close_modal(cx);
                                     ws.selected_gids.clear();
-                                    let rx = run_on_core(&ws.core, |c| async move {
-                                        c.batch_remove(&gids_now, del_f).await
-                                    });
-                                    ws.refresh_after(rx, window, cx);
+                                    ws.remove_with_feedback(gids_now, del_f, window, cx);
                                 });
                             }),
                             Rc::new(move |_, cx| {
@@ -1931,7 +2242,6 @@ impl Render for WorkspaceView {
 
         let w_legal_ok = weak.clone();
         let w_legal_no = weak.clone();
-        let w_sd = weak.clone();
 
         let shell_row = h_flex()
             .flex_1()
@@ -1981,6 +2291,12 @@ impl Render for WorkspaceView {
                 if !this.legal_accepted {
                     return;
                 }
+                if this.toasts.update(cx, |host, cx| {
+                    host.key(&ev.keystroke.key, ev.keystroke.modifiers.alt, window, cx)
+                }) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if ev.keystroke.key.eq_ignore_ascii_case("escape") {
                     if this.modal_open {
                         this.dismiss_modal_outside(cx);
@@ -2005,21 +2321,6 @@ impl Render for WorkspaceView {
             .flex_col()
             .bg(palette.bg)
             .text_color(palette.text_1)
-            .when_some(self.shutdown_seconds, |col, secs| {
-                let w_sd = w_sd.clone();
-                col.child(render_shutdown_banner(
-                    secs,
-                    &t,
-                    palette,
-                    Rc::new(move |cx| {
-                        let _ = w_sd.update(cx, |ws, cx| {
-                            ws.core.policies.cancel_shutdown_countdown();
-                            ws.shutdown_seconds = None;
-                            cx.notify();
-                        });
-                    }),
-                ))
-            })
             .child(shell_row)
             .when_some(modal_overlay, |root, ov| root.child(ov))
             .when(!self.legal_accepted, |root| {
@@ -2044,6 +2345,7 @@ impl Render for WorkspaceView {
                     }),
                 ))
             })
+            .child(self.toasts.clone())
             .test_support()
     }
 }

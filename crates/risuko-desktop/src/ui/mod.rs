@@ -12,6 +12,7 @@ pub mod task_detail;
 pub mod task_row;
 pub mod tasks_view;
 pub mod theme;
+mod toast;
 pub mod workspace_view;
 
 use std::future::Future;

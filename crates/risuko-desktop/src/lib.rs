@@ -47,6 +47,7 @@ gpui_kit::assets::icon_assets!(
         Minimize,
         Minus,
         Network,
+        OctagonX,
         Palette,
         Pencil,
         Power,
