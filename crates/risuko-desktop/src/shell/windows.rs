@@ -133,6 +133,10 @@ pub fn perform_app_restart(core: &Arc<RisukoCore>, cx: &mut App) {
             tracing::error!("Engine stop before restart failed: {err}");
             restarting.store(false, Ordering::SeqCst);
             notify_restart_failure(&core_retry, &err, cx);
+            spawn_on_core(&core_retry, |c| async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = c.start_engine().await;
+            });
             return;
         }
         let taken_guard = guard.lock().ok().and_then(|mut slot| slot.take());

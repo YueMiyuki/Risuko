@@ -225,8 +225,7 @@ impl LoginDialogView {
                 )
                 .into_any_element(),
             LoginStep::Email { waiting_github } => {
-                let github_url = self.core.github_oauth_url();
-                let github_opt = (!github_url.trim().is_empty()).then_some(github_url);
+                let has_github = !self.core.github_oauth_url().trim().is_empty();
                 v_flex()
                     .gap(px(10.))
                     .child(field_box(
@@ -245,7 +244,7 @@ impl LoginDialogView {
                             .on_click(cx.listener(|this, _, w, cx| this.send_otp(w, cx)))
                             .render(palette, cx),
                     )
-                    .when_some(github_opt, |col, url| {
+                    .when(has_github, |col| {
                         col.child(
                             h_flex()
                                 .gap(px(8.))
@@ -258,7 +257,8 @@ impl LoginDialogView {
                                                 IconName::ExternalLink
                                             })
                                             .disabled(self.busy)
-                                            .on_click(cx.listener(move |this, _, w, cx| {
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                let url = this.core.github_oauth_url();
                                                 if toast::open_url(&url, &this.core.i18n(), w, cx) {
                                                     this.step = LoginStep::Email {
                                                         waiting_github: true,

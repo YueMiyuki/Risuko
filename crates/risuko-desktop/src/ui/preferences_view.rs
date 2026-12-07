@@ -425,11 +425,14 @@ enum PrefBusy {
     CloudPush,
     CloudPull,
     TestUsenet(String),
+    SaveUsenet,
+    RemoveUsenet(String),
     TestSink(String),
     ImportCookie(String),
 }
 
 struct UsenetForm {
+    gen: u64,
     name: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
@@ -439,13 +442,14 @@ struct UsenetForm {
 }
 
 impl UsenetForm {
-    fn new(t: &I18n, window: &mut Window, cx: &mut App) -> Self {
+    fn new(gen: u64, t: &I18n, window: &mut Window, cx: &mut App) -> Self {
         let port = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("563");
             s.set_value("563", window, cx);
             s
         });
         Self {
+            gen,
             name: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder(t.t("preferences.usenet-profile-name-placeholder"))
@@ -546,6 +550,7 @@ pub struct PreferencesView {
     search_input: Entity<InputState>,
     fields: Vec<(PrefField, Entity<InputState>)>,
     usenet_form: Option<UsenetForm>,
+    usenet_form_seq: u64,
     sink_form: Option<SinkForm>,
     autostart_enabled: bool,
     protocols: DefaultProtocolClients,
@@ -592,6 +597,7 @@ impl PreferencesView {
             search_input,
             fields,
             usenet_form: None,
+            usenet_form_seq: 0,
             sink_form: None,
             autostart_enabled,
             protocols: DefaultProtocolClients {
@@ -2370,6 +2376,10 @@ impl PreferencesView {
                     .child(
                         UiBtn::new("usenet-save-profile", t.t("app.save"))
                             .primary()
+                            .loading(self.busy == PrefBusy::SaveUsenet)
+                            .disabled(
+                                self.busy != PrefBusy::Idle && self.busy != PrefBusy::SaveUsenet,
+                            )
                             .on_click(cx.listener(|this, _, w, cx| this.save_usenet_form(w, cx)))
                             .render(palette, cx),
                     )
@@ -2466,7 +2476,11 @@ impl PreferencesView {
                         )
                         .danger()
                         .size(BtnSize::Xs)
-                        .disabled(self.busy != PrefBusy::Idle)
+                        .loading(self.busy == PrefBusy::RemoveUsenet(pid_rm.clone()))
+                        .disabled(
+                            self.busy != PrefBusy::Idle
+                                && self.busy != PrefBusy::RemoveUsenet(pid_rm.clone()),
+                        )
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.remove_usenet_profile(pid_rm.clone(), w, cx);
                         }))
@@ -2543,8 +2557,13 @@ impl PreferencesView {
                                 )
                                 .icon(IconName::Plus)
                                 .on_click(cx.listener(|this, _, w, cx| {
-                                    this.usenet_form =
-                                        Some(UsenetForm::new(&this.core.i18n(), w, cx));
+                                    this.usenet_form_seq = this.usenet_form_seq.wrapping_add(1);
+                                    this.usenet_form = Some(UsenetForm::new(
+                                        this.usenet_form_seq,
+                                        &this.core.i18n(),
+                                        w,
+                                        cx,
+                                    ));
                                     cx.notify();
                                 }))
                                 .render(palette, cx),
@@ -2566,6 +2585,8 @@ impl PreferencesView {
         if self.busy != PrefBusy::Idle {
             return;
         }
+        self.busy = PrefBusy::RemoveUsenet(pid.clone());
+        cx.notify();
         let next: Vec<UsenetProviderProfile> = self
             .config
             .get("usenet-profiles")
@@ -2584,6 +2605,7 @@ impl PreferencesView {
             window,
             cx,
             |v, res, w, cx| {
+                v.busy = PrefBusy::Idle;
                 match res {
                     Ok(cred_err) => {
                         if let Ok(fresh) = v.core.get_config() {
@@ -2608,9 +2630,13 @@ impl PreferencesView {
     }
 
     fn save_usenet_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy != PrefBusy::Idle {
+            return;
+        }
         let Some(form) = &self.usenet_form else {
             return;
         };
+        let form_gen = form.gen;
         let host = form.host.read(cx).value().trim().to_string();
         if host.is_empty() {
             toast::warning(
@@ -2658,6 +2684,8 @@ impl PreferencesView {
             deleted_at: None,
             updated_at: None,
         });
+        self.busy = PrefBusy::SaveUsenet;
+        cx.notify();
         spawn_core_result(
             &self.core,
             move |c| async move {
@@ -2674,10 +2702,13 @@ impl PreferencesView {
             },
             window,
             cx,
-            |v, res, w, cx| {
+            move |v, res, w, cx| {
+                v.busy = PrefBusy::Idle;
                 match res {
                     Ok(()) => {
-                        v.usenet_form = None;
+                        if v.usenet_form.as_ref().is_some_and(|f| f.gen == form_gen) {
+                            v.usenet_form = None;
+                        }
                         if let Ok(fresh) = v.core.get_config() {
                             v.config = fresh;
                         }

@@ -452,15 +452,25 @@ impl ConfigManager {
     }
 
     pub fn set_system_config_map(&mut self, map: &Map<String, Value>) -> Result<(), String> {
+        let prev = self.system_config.clone();
         for (k, v) in map {
             self.system_config.insert(k.clone(), v.clone());
         }
-        self.save_system()
+        if let Err(e) = self.save_system() {
+            self.system_config = prev;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn set_user_config_map(&mut self, map: &Map<String, Value>) -> Result<(), String> {
+        let prev = self.user_config.clone();
         self.user_config.extend(normalize_user_map(map));
-        self.save_user()
+        if let Err(e) = self.save_user() {
+            self.user_config = prev;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn remove_user_config_key(&mut self, key: &str) -> Result<Option<Value>, String> {

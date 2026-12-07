@@ -64,6 +64,7 @@ pub struct TaskDetailPanel {
     initial_files: BTreeSet<usize>,
     selected_files: BTreeSet<usize>,
     refresh_seq: u64,
+    pending_refresh: Option<u64>,
     save_seq: u64,
     saving_files: Option<u64>,
     inline_mode: bool,
@@ -89,6 +90,7 @@ impl TaskDetailPanel {
             initial_files: BTreeSet::new(),
             selected_files: BTreeSet::new(),
             refresh_seq: 0,
+            pending_refresh: None,
             save_seq: 0,
             saving_files: None,
             inline_mode: false,
@@ -122,7 +124,9 @@ impl TaskDetailPanel {
                         .as_ref()
                         .is_some_and(|m| m.task.status.is_active_or_waiting());
                     if active {
-                        p.refresh(w, cx);
+                        if p.pending_refresh.is_none() {
+                            p.refresh(w, cx);
+                        }
                         true
                     } else {
                         p.poll_running = false;
@@ -140,6 +144,7 @@ impl TaskDetailPanel {
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let seq = self.refresh_seq;
+        self.pending_refresh = Some(seq);
         let gid = self.gid.clone();
         spawn_core_outcome(
             &self.core,
@@ -150,6 +155,7 @@ impl TaskDetailPanel {
                 if p.refresh_seq != seq {
                     return;
                 }
+                p.pending_refresh = None;
                 match res {
                     CoreOutcome::Ok(snap) => {
                         let model = TaskDetailModel::from(snap);
@@ -168,13 +174,11 @@ impl TaskDetailPanel {
                         cx.notify();
                     }
                     CoreOutcome::Cancelled => {
-                        p.poll_running = false;
                         cx.notify();
                     }
                     CoreOutcome::Err(e) => {
                         toast::error(e, w, cx);
                         p.model = None;
-                        p.poll_running = false;
                         (p.on_close)(w, cx);
                         cx.notify();
                     }
