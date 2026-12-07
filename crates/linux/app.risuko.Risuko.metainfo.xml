@@ -56,6 +56,16 @@
   <url type="vcs-browser">https://github.com/YueMiyuki/Risuko</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="2.0.2" date="2026-12-07">
+      <description>
+        <ul>
+          <li>ci: validate Homebrew tap updates before pushing</li>
+          <li>refactor(desktop): restore action toasts, simplify GPUI architecture, and handle preference restarts</li>
+          <li>Restore desktop interactions, fix loopback RPC and preserve Windows install paths</li>
+          <li>chore(deps): bump the actions group across 1 directory with 2 updates</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.1" date="2026-12-06">
       <description>
         <ul>
