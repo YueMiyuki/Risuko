@@ -65,3 +65,30 @@ libc = "0.2"
 
 [dev-dependencies]
 gpui-kit = { version = "0.12.0", features = ["test-support"] }
+
+[lints.rust]
+linker_messages = "allow"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+struct_excessive_bools = "deny"
+fn_params_excessive_bools = "deny"
+wildcard_enum_match_arm = "deny"
+redundant_clone = "deny"
+needless_collect = "deny"
+manual_let_else = "deny"
+trivially_copy_pass_by_ref = "deny"
+cloned_instead_of_copied = "deny"
+explicit_iter_loop = "deny"
+flat_map_option = "deny"
+unnested_or_patterns = "deny"

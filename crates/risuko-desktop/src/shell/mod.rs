@@ -33,6 +33,7 @@ pub enum ShellCommand {
     ShowAbout,
     ConfirmQuit,
     QuitNow,
+    RestartApp,
     ReloadUi,
     FocusSearch,
     SelectAllTasks,

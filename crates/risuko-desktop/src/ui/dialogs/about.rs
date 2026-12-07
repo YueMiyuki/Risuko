@@ -1,32 +1,241 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, img, px, rgba, Animation, AnimationExt as _, App, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    div, img, px, rgba, Animation, AnimationExt as _, App, Div, InteractiveElement as _,
+    IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _,
 };
 use risuko_core::i18n::I18n;
 
-use crate::shell::os_services;
-use crate::ui::motion::{risuko_ease_out, spinning_icon};
+use crate::ui::action::{Dispatch, ModalAction, WorkspaceAction};
+use crate::ui::motion::risuko_ease_out;
 use crate::ui::theme::RisukoPalette;
-use crate::ui::UiAction;
+use crate::ui::widgets::{pill_badge, status_banner, IconBtn, UiBtn};
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AboutUpdateState {
+    Idle,
+    Checking,
+    Available { version: String, url: String },
+    Downloading(String),
+    Downloaded(String),
+    UpToDate,
+    Failed(String),
+}
+
+fn render_update_banner(
+    t: &I18n,
+    palette: RisukoPalette,
+    update: &AboutUpdateState,
+    dispatch: &Dispatch,
+    cx: &App,
+) -> Option<gpui_kit::AnyElement> {
+    match update {
+        AboutUpdateState::Idle => None,
+        AboutUpdateState::Checking => {
+            Some(status_banner(t.t("app.update-checking"), false, palette).into_any_element())
+        }
+        AboutUpdateState::Downloading(msg) | AboutUpdateState::Downloaded(msg) => {
+            Some(status_banner(msg.clone(), false, palette).into_any_element())
+        }
+        AboutUpdateState::UpToDate => {
+            Some(status_banner(t.t("app.update-unavailable"), false, palette).into_any_element())
+        }
+        AboutUpdateState::Failed(msg) => {
+            Some(status_banner(msg.clone(), true, palette).into_any_element())
+        }
+        AboutUpdateState::Available { version: v, url } => {
+            let d = dispatch.clone();
+            let u = url.clone();
+            Some(
+                h_flex()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(6.))
+                    .bg(palette.primary_soft)
+                    .border_1()
+                    .border_color(palette.primary_selected_border)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(palette.primary)
+                            .child(format!("{}: v{v}", t.t("app.update-available"))),
+                    )
+                    .child(
+                        UiBtn::new("about-open-update", t.t("app.update-download"))
+                            .primary()
+                            .on_click(move |_, w, cx| {
+                                d(
+                                    WorkspaceAction::Modal(ModalAction::OpenUpdateUrl(u.clone())),
+                                    w,
+                                    cx,
+                                );
+                            })
+                            .render(palette, cx),
+                    )
+                    .into_any_element(),
+            )
+        }
+    }
+}
+
+fn render_about_links(t: &I18n, palette: RisukoPalette, dispatch: &Dispatch) -> gpui_kit::Div {
+    let mut links = h_flex().justify_center().gap(px(14.)).pt(px(4.));
+    for (id, label, url) in [
+        (
+            "about-gh",
+            "GitHub".to_string(),
+            "https://github.com/YueMiyuki/Risuko",
+        ),
+        (
+            "about-rel",
+            t.t("about.release"),
+            "https://github.com/YueMiyuki/Risuko/releases",
+        ),
+        (
+            "about-sup",
+            t.t("about.support"),
+            "https://github.com/YueMiyuki/Risuko/issues",
+        ),
+        (
+            "about-lic",
+            t.t("about.license"),
+            "https://github.com/YueMiyuki/Risuko/blob/main/LICENSE",
+        ),
+    ] {
+        let d = dispatch.clone();
+        links = links.child(
+            div()
+                .id(id)
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .text_color(palette.text_3)
+                .hover(|s| s.text_color(palette.primary))
+                .on_click(move |_, w, cx| {
+                    d(
+                        WorkspaceAction::Modal(ModalAction::OpenUrl(url.to_string())),
+                        w,
+                        cx,
+                    )
+                })
+                .child(label),
+        );
+    }
+    links
+}
+
+fn render_about_header(
+    version: &str,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    cx: &App,
+) -> Div {
+    let logo_box = h_flex()
+        .size(px(60.))
+        .items_center()
+        .justify_center()
+        .child(if cx.reduce_motion() {
+            h_flex()
+                .size(px(60.))
+                .rounded(px(16.))
+                .bg(palette.surface_1)
+                .border_1()
+                .border_color(palette.border_strong)
+                .shadow_md()
+                .items_center()
+                .justify_center()
+                .child(img("logo.svg").size(px(40.)))
+                .into_any_element()
+        } else {
+            h_flex()
+                .rounded(px(16.))
+                .bg(palette.surface_1)
+                .border_1()
+                .border_color(palette.border_strong)
+                .shadow_md()
+                .items_center()
+                .justify_center()
+                .with_animation(
+                    "about-logo-pop",
+                    Animation::new(Duration::from_millis(420)).with_easing(risuko_ease_out()),
+                    |el, p| {
+                        let scale = 0.86 + 0.14 * p;
+                        el.size(px(60. * scale))
+                            .opacity(p)
+                            .child(img("logo.svg").size(px(40. * scale)))
+                    },
+                )
+                .into_any_element()
+        });
+    let d_cls = dispatch.clone();
+    v_flex()
+        .relative()
+        .pt(px(24.))
+        .pb(px(18.))
+        .px(px(24.))
+        .items_center()
+        .gap(px(8.))
+        .bg(if palette.is_dark {
+            rgba(0x818cf814)
+        } else {
+            rgba(0x818cf810)
+        })
+        .border_b_1()
+        .border_color(palette.border)
+        .child(
+            div().absolute().top(px(12.)).right(px(12.)).child(
+                IconBtn::new("about-close-x", IconName::X)
+                    .on_click(move |_, w, cx| {
+                        d_cls(WorkspaceAction::Modal(ModalAction::Close), w, cx);
+                    })
+                    .render(palette),
+            ),
+        )
+        .child(logo_box)
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(8.))
+                .mt(px(4.))
+                .child(
+                    div()
+                        .text_size(px(21.))
+                        .font_bold()
+                        .text_color(palette.text_1)
+                        .child("Risuko"),
+                )
+                .child(pill_badge(
+                    format!("v{version}"),
+                    palette.text_2,
+                    palette.surface_2,
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(palette.text_2)
+                .child(t.t("about.tagline")),
+        )
+}
+
 pub fn render_about_dialog(
     t: &I18n,
     palette: RisukoPalette,
-    update_status: Option<String>,
+    update: &AboutUpdateState,
     copied: bool,
-    on_check_updates: UiAction,
-    on_copy_info: UiAction,
-    on_close: UiAction,
+    dispatch: &Dispatch,
     cx: &App,
 ) -> impl IntoElement {
     let version = env!("CARGO_PKG_VERSION");
-    let features = [
+    let mut chips = h_flex().flex_wrap().gap(px(5.)).justify_center();
+    for feat in [
         "HTTP/2",
         "BitTorrent v1/v2",
         "eD2K/Kad",
@@ -34,42 +243,18 @@ pub fn render_about_dialog(
         "Usenet/PAR2",
         "HLS/M3U8",
         "P2P Share",
-    ];
-    let mut chips = h_flex().flex_wrap().gap(px(5.)).justify_center();
-    for feat in features {
-        chips = chips.child(
-            div()
-                .px(px(7.))
-                .py(px(2.))
-                .rounded(px(4.))
-                .bg(palette.surface_2)
-                .text_size(px(10.5))
-                .text_color(palette.text_2)
-                .child(feat),
-        );
+    ] {
+        chips = chips.child(pill_badge(feat, palette.text_2, palette.surface_2));
     }
 
-    let logo_box = h_flex().size(px(60.)).justify_center().child(
-        h_flex()
-            .rounded(px(16.))
-            .bg(palette.surface_1)
-            .border_1()
-            .border_color(palette.border_strong)
-            .shadow_md()
-            .justify_center()
-            .with_animation(
-                "about-logo-pop",
-                Animation::new(Duration::from_millis(420)).with_easing(risuko_ease_out()),
-                |el, p| {
-                    let scale = 0.86 + 0.14 * p;
-                    el.size(px(60. * scale))
-                        .opacity(p)
-                        .child(img("logo.svg").size(px(40. * scale)))
-                },
-            ),
+    let checking = matches!(
+        update,
+        AboutUpdateState::Checking | AboutUpdateState::Downloading(_)
     );
+    let update_banner = render_update_banner(t, palette, update, dispatch, cx);
+    let d_upd = dispatch.clone();
+    let d_cp = dispatch.clone();
 
-    let checking = update_status.as_deref() == Some(t.t("app.update-checking").as_str());
     v_flex()
         .id("about-dialog")
         .w(px(420.))
@@ -79,70 +264,7 @@ pub fn render_about_dialog(
         .border_color(palette.border_strong)
         .shadow_lg()
         .overflow_hidden()
-        .child(
-            v_flex()
-                .relative()
-                .pt(px(24.))
-                .pb(px(18.))
-                .px(px(24.))
-                .items_center()
-                .gap(px(8.))
-                .bg(if palette.is_dark {
-                    rgba(0x818cf814)
-                } else {
-                    rgba(0x818cf810)
-                })
-                .border_b_1()
-                .border_color(palette.border)
-                .child(
-                    h_flex()
-                        .id("about-close-x")
-                        .absolute()
-                        .top(px(12.))
-                        .right(px(12.))
-                        .w(px(26.))
-                        .h(px(26.))
-                        .rounded_full()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_color(palette.text_3)
-                        .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-                        .on_click(move |_, window, cx| on_close(window, cx))
-                        .child(Icon::new(IconName::X).size(px(14.))),
-                )
-                .child(logo_box)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .mt(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(21.))
-                                .font_bold()
-                                .text_color(palette.text_1)
-                                .child("Risuko"),
-                        )
-                        .child(
-                            div()
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(px(5.))
-                                .bg(palette.surface_2)
-                                .text_size(px(11.))
-                                .font_medium()
-                                .text_color(palette.text_2)
-                                .child(format!("v{version}")),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(palette.text_2)
-                        .child(t.t("about.tagline")),
-                ),
-        )
+        .child(render_about_header(version, t, palette, dispatch, cx))
         .child(
             v_flex()
                 .px(px(24.))
@@ -168,159 +290,46 @@ pub fn render_about_dialog(
                             div()
                                 .font_medium()
                                 .text_color(palette.text_1)
-                                .child(format!("risuko-engine v{version}")),
+                                .child(format!("v{version}")),
                         ),
                 )
-                .child(
-                    v_flex()
-                        .gap(px(6.))
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_medium()
-                                .text_color(palette.text_3)
-                                .child(t.t("about.features")),
-                        )
-                        .child(chips),
-                )
+                .child(chips)
+                .when_some(update_banner, |el, b| el.child(b))
                 .child(
                     h_flex()
                         .gap(px(8.))
-                        .mt(px(4.))
+                        .justify_center()
                         .child(
-                            h_flex()
-                                .id("about-updates")
-                                .flex_1()
-                                .h(px(32.))
-                                .rounded(px(6.))
-                                .bg(palette.primary)
-                                .hover(|s| s.bg(palette.primary_hover))
-                                .items_center()
-                                .justify_center()
-                                .gap(px(6.))
-                                .cursor_pointer()
-                                .text_size(px(12.5))
-                                .font_medium()
-                                .text_color(gpui_kit::white())
-                                .on_click(move |_, window, cx| on_check_updates(window, cx))
-                                .child(if checking {
-                                    spinning_icon(
-                                        IconName::RefreshCw,
-                                        px(13.),
-                                        gpui_kit::white(),
-                                        "about-upd-spin",
-                                        cx,
-                                    )
-                                } else {
-                                    Icon::new(IconName::RefreshCw)
-                                        .size(px(13.))
-                                        .into_any_element()
+                            UiBtn::new("about-updates", t.t("about.check-updates"))
+                                .icon(IconName::RefreshCw)
+                                .loading(checking)
+                                .on_click(move |_, w, cx| {
+                                    d_upd(WorkspaceAction::Modal(ModalAction::CheckUpdates), w, cx);
                                 })
-                                .child(t.t("about.check-updates")),
+                                .render(palette, cx),
                         )
                         .child(
-                            h_flex()
-                                .id("about-copy-info")
-                                .flex_1()
-                                .h(px(32.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(palette.border_strong)
-                                .bg(palette.bg)
-                                .hover(|s| s.bg(palette.surface_2))
-                                .items_center()
-                                .justify_center()
-                                .gap(px(6.))
-                                .cursor_pointer()
-                                .text_size(px(12.5))
-                                .font_medium()
-                                .text_color(palette.text_1)
-                                .on_click(move |_, window, cx| on_copy_info(window, cx))
-                                .child(
-                                    Icon::new(if copied {
-                                        IconName::Check
-                                    } else {
-                                        IconName::Copy
-                                    })
-                                    .size(px(13.)),
-                                )
-                                .child(if copied {
-                                    t.t("about.copied")
+                            UiBtn::new(
+                                "about-copy-info",
+                                t.t(if copied {
+                                    "about.copied"
                                 } else {
-                                    t.t("about.copy-info")
+                                    "about.copy-info"
                                 }),
+                            )
+                            .icon(if copied {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            })
+                            .test_support()
+                            .on_click(move |_, w, cx| {
+                                d_cp(WorkspaceAction::Modal(ModalAction::CopyAboutInfo), w, cx);
+                            })
+                            .render(palette, cx),
                         ),
                 )
-                .when_some(update_status, |col, st| {
-                    col.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(palette.primary)
-                            .text_center()
-                            .child(st),
-                    )
-                }),
-        )
-        .child(
-            h_flex()
-                .px(px(20.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(palette.border)
-                .bg(palette.surface_1)
-                .items_center()
-                .justify_between()
-                .text_size(px(11.))
-                .text_color(palette.text_3)
-                .child("© 2026 Risuko")
-                .child(
-                    h_flex()
-                        .gap(px(8.))
-                        .child(footer_link(
-                            "about-gh",
-                            "GitHub",
-                            "https://github.com/YueMiyuki/Risuko",
-                            palette,
-                        ))
-                        .child("·")
-                        .child(footer_link(
-                            "about-rel",
-                            &t.t("about.release"),
-                            "https://github.com/YueMiyuki/Risuko/releases",
-                            palette,
-                        ))
-                        .child("·")
-                        .child(footer_link(
-                            "about-sup",
-                            &t.t("about.support"),
-                            "https://github.com/YueMiyuki/Risuko/issues",
-                            palette,
-                        ))
-                        .child("·")
-                        .child(footer_link(
-                            "about-lic",
-                            &t.t("about.license"),
-                            "https://github.com/YueMiyuki/Risuko/blob/dev/LICENSE",
-                            palette,
-                        )),
-                ),
+                .child(render_about_links(t, palette, dispatch)),
         )
         .test_support()
-}
-
-fn footer_link(
-    id: &'static str,
-    label: &str,
-    url: &'static str,
-    palette: RisukoPalette,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .hover(|s| s.text_color(palette.text_1))
-        .on_click(move |_, _, _| {
-            let _ = os_services::open_url(url);
-        })
-        .child(label.to_string())
 }

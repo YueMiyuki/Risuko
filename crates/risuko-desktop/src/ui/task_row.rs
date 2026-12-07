@@ -1,49 +1,26 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{motion::MotionReveal, ElementExt as _};
+use gpui_kit::base::motion::MotionReveal;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, AppContext as _, InteractiveElement as _, IntoElement, Modifiers, Orientation,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px, AnyElement, App, AppContext as _, Div, FocusHandle, InteractiveElement as _,
+    IntoElement, Orientation, ParentElement as _, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::{bytes_to_size, format_eta};
-use serde_json::Value;
 
+use super::action::{Dispatch, TaskMove, WorkspaceAction};
+use super::model::{format_scheduled_start, RowDoubleClick, TaskItem, TaskStatus, TaskToggleOp};
 use super::motion::{inline_presence, pulsing_dot, smooth_f32};
 use super::theme::RisukoPalette;
-use super::{
-    status_bar_color, status_dot_color, task_copy_uri, task_gid, task_is_bt, task_is_seeding,
-    task_name, task_primary_path, task_progress, task_status, task_tag, task_u64, TaskDensity,
-    UiActionArg, UiActionArg2,
-};
-
-pub struct TaskRowCallbacks {
-    pub on_select: UiActionArg2<String, Modifiers>,
-    pub on_open_detail: UiActionArg<String>,
-    pub on_toggle_pause: UiActionArg2<String, String>,
-    pub on_stop_seeding: UiActionArg<String>,
-    pub on_delete: UiActionArg2<String, bool>,
-    pub on_restart: UiActionArg<String>,
-    pub on_open_file: UiActionArg<String>,
-    pub on_reveal_folder: UiActionArg<String>,
-    pub on_copy_link: UiActionArg<String>,
-    pub on_edit: UiActionArg<String>,
-    pub on_schedule: UiActionArg<String>,
-    pub on_toggle_files: UiActionArg<String>,
-    pub on_move: UiActionArg<TaskMove>,
-}
-
-pub struct TaskMove {
-    pub gids: Vec<String>,
-    pub target: String,
-    pub after: bool,
-}
+use super::widgets::{pill_badge, progress_bar};
+use super::{icon_button, TaskDensity};
 
 #[derive(Clone)]
 pub(super) struct DraggedTasks(Rc<[String]>);
@@ -55,8 +32,8 @@ pub struct ReorderPage {
 }
 
 impl ReorderPage {
-    pub fn new(tasks: &[Value], selected: &BTreeSet<String>) -> Self {
-        let gids: Rc<[String]> = tasks.iter().map(|t| task_gid(t).to_owned()).collect();
+    pub fn new(tasks: &[TaskItem], selected: &BTreeSet<String>) -> Self {
+        let gids: Rc<[String]> = tasks.iter().map(|t| t.gid.clone()).collect();
         let selected = gids
             .iter()
             .filter(|g| selected.contains(*g))
@@ -85,772 +62,744 @@ impl ReorderPage {
     }
 }
 
-fn action_icon_btn(
-    id: SharedString,
+pub struct TaskRowProps<'a> {
+    pub task: &'a TaskItem,
+    pub selected: bool,
+    pub files_collapsed: bool,
+    pub density: TaskDensity,
+    pub reorder: Option<(ReorderPage, usize)>,
+}
+
+fn toggle_icon(op: TaskToggleOp) -> IconName {
+    match op {
+        TaskToggleOp::StopSeeding => IconName::Square,
+        TaskToggleOp::Pause => IconName::Pause,
+        TaskToggleOp::StartNow | TaskToggleOp::Resume => IconName::Play,
+        TaskToggleOp::Restart => IconName::RotateCcw,
+    }
+}
+
+fn toggle_label_key(op: TaskToggleOp) -> &'static str {
+    match op {
+        TaskToggleOp::StopSeeding => "task.stop-seeding",
+        TaskToggleOp::Pause => "task.pause-task",
+        TaskToggleOp::StartNow => "task.start-now",
+        TaskToggleOp::Resume => "task.resume-task",
+        TaskToggleOp::Restart => "task.restart-task",
+    }
+}
+
+fn row_action_btn(
+    prefix: &str,
+    gid: &str,
     label: String,
     icon: IconName,
     palette: RisukoPalette,
-    danger: bool,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    super::icon_button(id, label, 24.)
-        .text_color(if danger {
-            palette.danger
-        } else {
-            palette.text_2
-        })
-        .on_click(move |ev, window, cx| {
+    dispatch: &Dispatch,
+    build: impl Fn() -> WorkspaceAction + 'static,
+) -> AnyElement {
+    let d = dispatch.clone();
+    icon_button(SharedString::from(format!("{prefix}-{gid}")), label, 24.)
+        .text_color(palette.text_2)
+        .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            on_click(ev, window, cx);
+            d(build(), window, cx);
         })
-        .child(Icon::new(icon).size(px(13.5)))
+        .child(Icon::new(icon).size(px(13.)))
+        .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_task_row(
-    task: &Value,
-    selected: bool,
-    files_collapsed: bool,
-    reorder: Option<(ReorderPage, usize)>,
-    density: TaskDensity,
+fn render_delete_action_btn(
+    task: &TaskItem,
     t: &I18n,
     palette: RisukoPalette,
-    cb: &TaskRowCallbacks,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement + gpui_kit::Styled + 'static {
-    let gid = task_gid(task).to_string();
-    let status = task_status(task).to_string();
-    let name = task_name(task);
-    let total = task_u64(task, "totalLength");
-    let completed = task_u64(task, "completedLength");
-    let dl_speed = task_u64(task, "downloadSpeed");
-    let ul_speed = task_u64(task, "uploadSpeed");
-    let connections = task_u64(task, "connections");
-    let seeders = task_u64(task, "numSeeders");
-    let is_bt = task_is_bt(task);
-    let is_seeding = task_is_seeding(task);
-    let progress = task_progress(task);
-    let anim_progress = smooth_f32(
-        SharedString::from(format!("prog-{gid}")),
-        progress,
-        200,
-        window,
-        cx,
+    dispatch: &Dispatch,
+) -> impl IntoElement {
+    let g_del = task.gid.clone();
+    let d_del = dispatch.clone();
+    let del_key = if matches!(
+        task.status,
+        TaskStatus::Complete | TaskStatus::Error { .. } | TaskStatus::Removed
+    ) {
+        "task.remove-record"
+    } else {
+        "task.delete-task"
+    };
+    icon_button(
+        SharedString::from(format!("delete-{}", task.gid)),
+        t.t(del_key),
+        24.,
     )
-    .clamp(0.0, 1.0);
+    .text_color(palette.danger)
+    .on_click(move |ev, window, cx| {
+        cx.stop_propagation();
+        d_del(
+            WorkspaceAction::DeleteTask {
+                gid: g_del.clone(),
+                skip_confirm: ev.modifiers().shift,
+            },
+            window,
+            cx,
+        );
+    })
+    .child(Icon::new(IconName::Trash).size(px(13.)))
+}
 
-    let dot_color = status_dot_color(task, &palette);
-    let bar_color = status_bar_color(task, &palette);
-    let tag = task_tag(task).map(str::to_string);
-    let has_path = task_primary_path(task).is_some();
-    let copy_uri = task_copy_uri(task);
-    let files = task
-        .get("files")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mirrors = files
-        .first()
-        .and_then(|f| f.get("uris"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let error_msg = task
-        .get("errorMessage")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let scheduled_at = format_scheduled_start(task, now_secs);
-
-    let eta = if status == "active" && dl_speed > 0 && total > completed {
-        format_eta(total - completed, dl_speed)
-    } else {
-        String::new()
-    };
-
-    let group_name = SharedString::from(format!("task-grp-{gid}"));
-    let gid_sel = gid.clone();
-    let on_sel = cb.on_select.clone();
-    let gid_dbl = gid.clone();
-    let status_dbl = status.clone();
-    let on_open_dbl = cb.on_open_file.clone();
-    let on_toggle_dbl = cb.on_toggle_pause.clone();
-    let gid_det = gid.clone();
-    let on_det = cb.on_open_detail.clone();
-    let gid_pause = gid.clone();
-    let status_pause = status.clone();
-    let on_pause = cb.on_toggle_pause.clone();
-    let gid_seed = gid.clone();
-    let on_stop_seed = cb.on_stop_seeding.clone();
-    let gid_del = gid.clone();
-    let on_del = cb.on_delete.clone();
-    let gid_rst = gid.clone();
-    let on_rst = cb.on_restart.clone();
-    let gid_rev = gid.clone();
-    let on_rev = cb.on_reveal_folder.clone();
-    let gid_copy = copy_uri.clone();
-    let on_copy = cb.on_copy_link.clone();
-    let gid_edit = gid.clone();
-    let on_edit = cb.on_edit.clone();
-    let gid_sched = gid.clone();
-    let on_sched = cb.on_schedule.clone();
-    let gid_files = gid.clone();
-    let on_files = cb.on_toggle_files.clone();
-    let can_reorder = reorder.is_some();
-
-    let is_active = status == "active";
-    let is_waiting_or_paused = status == "waiting" || status == "paused";
-    let is_scheduled = status == "scheduled";
-    let is_finished = status == "complete" || status == "error" || status == "removed";
-    let pct_text = if total == 0 && status != "complete" {
-        "0%".to_string()
-    } else {
-        format!("{:.1}%", (progress * 100.0).clamp(0.0, 100.0))
-    };
-
-    let dot = pulsing_dot(
-        div()
-            .w(px(8.))
-            .h(px(8.))
-            .rounded_full()
-            .bg(dot_color)
-            .flex_shrink_0(),
-        SharedString::from(format!("dot-{gid}")),
-        is_active && (dl_speed > 0 || ul_speed > 0),
-        cx,
-    );
-
-    let interaction = window.use_keyed_state(
-        SharedString::from(format!("row-interaction-{gid}")),
-        cx,
-        |_, cx| (cx.focus_handle(), false),
-    );
-    let (actions_focus, hovered) = interaction.read(cx).clone();
-    let show_actions = hovered || actions_focus.contains_focused(window, cx);
-    let actions_opacity = smooth_f32(
-        SharedString::from(format!("actions-opacity-{gid}")),
-        if show_actions { 1. } else { 0. },
-        120,
-        window,
-        cx,
-    );
-    let mut actions = h_flex()
-        .id(SharedString::from(format!("actions-{gid}")))
-        .track_focus(&actions_focus)
+fn render_row_actions(
+    task: &TaskItem,
+    actions_focus: &FocusHandle,
+    opacity: f32,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+) -> Stateful<Div> {
+    let op = task.status.primary_toggle_op();
+    let (gid_t, name_t) = (task.gid.clone(), task.name.clone());
+    let mut row = h_flex()
+        .id(SharedString::from(format!("actions-{}", task.gid)))
+        .track_focus(actions_focus)
         .h(px(18.))
         .items_center()
         .gap(px(1.))
         .flex_shrink_0()
-        .opacity(actions_opacity);
+        .opacity(opacity)
+        .child(row_action_btn(
+            "toggle",
+            &task.gid,
+            t.t(toggle_label_key(op)),
+            toggle_icon(op),
+            palette,
+            dispatch,
+            move || WorkspaceAction::ToggleTask {
+                gid: gid_t.clone(),
+                name: name_t.clone(),
+                op,
+            },
+        ));
 
-    if is_seeding {
-        actions = actions.child(action_icon_btn(
-            SharedString::from(format!("stop-seed-{gid}")),
-            t.t("task.stop-seeding"),
-            IconName::Square,
-            palette,
-            false,
-            move |_, window, cx| on_stop_seed(gid_seed.clone(), window, cx),
-        ));
-    } else if is_active {
-        let g = gid_pause.clone();
-        let st = status_pause.clone();
-        let cb_p = on_pause.clone();
-        actions = actions.child(action_icon_btn(
-            SharedString::from(format!("pause-{gid}")),
-            t.t("task.pause-task"),
-            IconName::Pause,
-            palette,
-            false,
-            move |_, window, cx| cb_p(g.clone(), st.clone(), window, cx),
-        ));
-    } else if is_waiting_or_paused || is_scheduled {
-        actions = actions.child(action_icon_btn(
-            SharedString::from(format!("resume-{gid}")),
-            t.t(if is_scheduled {
-                "task.start-now"
-            } else {
-                "task.resume-task"
-            }),
-            IconName::Play,
-            palette,
-            false,
-            move |_, window, cx| on_pause(gid_pause.clone(), status_pause.clone(), window, cx),
-        ));
-    } else if is_finished {
-        actions = actions.child(action_icon_btn(
-            SharedString::from(format!("restart-{gid}")),
-            t.t("task.restart-task"),
-            IconName::RotateCcw,
-            palette,
-            false,
-            move |_, window, cx| on_rst(gid_rst.clone(), window, cx),
-        ));
-    }
-
-    if is_active || is_waiting_or_paused {
-        actions = actions.child(action_icon_btn(
-            SharedString::from(format!("edit-{gid}")),
+    if task.status.can_edit() {
+        let g = task.gid.clone();
+        row = row.child(row_action_btn(
+            "edit",
+            &task.gid,
             t.t("task.edit-task"),
             IconName::Pencil,
             palette,
-            false,
-            move |_, window, cx| on_edit(gid_edit.clone(), window, cx),
+            dispatch,
+            move || WorkspaceAction::EditTask(g.clone()),
         ));
     }
-
-    if (is_waiting_or_paused || is_scheduled) && !is_bt {
-        actions = actions.child(action_icon_btn(
-            SharedString::from(format!("sched-{gid}")),
-            t.t(if is_scheduled {
-                "task.reschedule-task"
-            } else {
-                "task.schedule-task"
-            }),
+    if task.status.can_schedule() && !task.is_bt {
+        let g = task.gid.clone();
+        let sched_key = if matches!(task.status, TaskStatus::Scheduled { .. }) {
+            "task.reschedule-task"
+        } else {
+            "task.schedule-task"
+        };
+        row = row.child(row_action_btn(
+            "sched",
+            &task.gid,
+            t.t(sched_key),
             IconName::Clock,
             palette,
-            false,
-            move |_, window, cx| on_sched(gid_sched.clone(), window, cx),
+            dispatch,
+            move || WorkspaceAction::ScheduleTask(g.clone()),
         ));
     }
-
-    actions = actions.child(action_icon_btn(
-        SharedString::from(format!("delete-{gid}")),
-        t.t(if is_finished {
-            "task.remove-record"
-        } else {
-            "task.delete-task"
-        }),
-        IconName::Trash,
-        palette,
-        true,
-        move |ev, window, cx| on_del(gid_del.clone(), ev.modifiers().shift, window, cx),
-    ));
-
-    if has_path {
-        actions = actions.child(action_icon_btn(
-            SharedString::from(format!("folder-{gid}")),
+    if let Some(path) = task.primary_path.clone() {
+        row = row.child(row_action_btn(
+            "folder",
+            &task.gid,
             t.t("task.show-in-folder"),
             IconName::Folder,
             palette,
-            false,
-            move |_, window, cx| on_rev(gid_rev.clone(), window, cx),
+            dispatch,
+            move || WorkspaceAction::RevealFolder(path.clone()),
         ));
     }
-
-    if let Some(uri) = gid_copy {
-        actions = actions.child(action_icon_btn(
-            SharedString::from(format!("copy-{gid}")),
+    if let Some(uri) = task.copy_uri.clone() {
+        row = row.child(row_action_btn(
+            "copy",
+            &task.gid,
             t.t("task.copy-link"),
             IconName::Link,
             palette,
-            false,
-            move |_, window, cx| on_copy(uri.clone(), window, cx),
+            dispatch,
+            move || WorkspaceAction::CopyLink(uri.clone()),
         ));
     }
 
-    actions = actions.child(action_icon_btn(
-        SharedString::from(format!("detail-{gid}")),
+    let g_det = task.gid.clone();
+    row.child(row_action_btn(
+        "detail",
+        &task.gid,
         t.t("task.task-detail-title"),
         IconName::Info,
         palette,
-        false,
-        move |_, window, cx| on_det(gid_det.clone(), window, cx),
-    ));
+        dispatch,
+        move || WorkspaceAction::OpenDetail(g_det.clone()),
+    ))
+    .child(render_delete_action_btn(task, t, palette, dispatch))
+}
 
-    let progress_indent = if can_reorder { px(24.) } else { px(18.) };
-
-    let mut row = v_flex()
-        .id(SharedString::from(format!("task-row-{gid}")))
-        .on_hover(move |hovered, _, cx| {
-            interaction.update(cx, |s, cx| {
-                s.1 = *hovered;
-                cx.notify();
-            })
-        })
-        .group(group_name.clone())
-        .w_full()
-        .flex_shrink_0()
-        .cursor_pointer()
-        .on_click(move |ev, window, cx| {
-            if cx.has_active_drag() {
-                return;
-            }
-            match ev.click_count() {
-                1 => on_sel(gid_sel.clone(), ev.modifiers(), window, cx),
-                2 if status_dbl == "complete" => on_open_dbl(gid_dbl.clone(), window, cx),
-                2 if matches!(status_dbl.as_str(), "waiting" | "paused") => {
-                    on_toggle_dbl(gid_dbl.clone(), status_dbl.clone(), window, cx);
-                }
-                _ => {}
-            }
-        });
-
-    row = match density {
-        TaskDensity::Compact => row
-            .py(px(10.))
-            .px(px(8.))
-            .mx(px(-8.))
-            .mb(px(8.))
-            .border_b_1()
-            .border_color(palette.border)
-            .bg(if selected {
-                palette.primary_soft
-            } else {
-                gpui_kit::transparent_black()
-            })
-            .when(selected, |el| el.rounded(px(6.)))
-            .when(!selected, |el| {
-                el.hover(|s| s.bg(palette.surface_1).rounded(px(6.)))
-            }),
-        TaskDensity::Card => row
-            .px(px(14.))
-            .py(px(12.))
-            .mb(px(8.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if selected {
-                palette.primary_selected_border
-            } else {
-                palette.border
-            })
-            .bg(if selected {
-                palette.primary_soft
-            } else {
-                palette.surface_1
-            })
-            .when(!selected, |el| {
-                el.hover(|s| s.border_color(palette.border_strong))
-            }),
+fn render_meta_line(task: &TaskItem, t: &I18n, palette: RisukoPalette) -> Div {
+    let size_text = if task.total_length > 0 {
+        format!(
+            "{} / {}",
+            bytes_to_size(task.completed_length),
+            bytes_to_size(task.total_length)
+        )
+    } else if task.completed_length > 0 {
+        bytes_to_size(task.completed_length)
+    } else {
+        String::new()
     };
+    let sched = format_scheduled_start(task.status.scheduled_start());
+    let mut meta = h_flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .text_size(px(11.5))
+        .text_color(palette.text_3);
+    if !size_text.is_empty() {
+        meta = meta.child(size_text);
+    }
+    if task.download_speed > 0 {
+        meta = meta.child(
+            div()
+                .text_color(palette.status_active)
+                .child(format!("↓ {}/s", bytes_to_size(task.download_speed))),
+        );
+    }
+    if task.upload_speed > 0 {
+        meta = meta.child(
+            div()
+                .text_color(palette.status_seeding)
+                .child(format!("↑ {}/s", bytes_to_size(task.upload_speed))),
+        );
+    }
+    if task.download_speed > 0 && task.total_length > task.completed_length {
+        let eta = format_eta(
+            task.total_length - task.completed_length,
+            task.download_speed,
+        );
+        meta = meta.child(format!("{} {eta}", t.t("task.remaining-prefix")));
+    }
+    if let Some(when) = sched {
+        meta = meta.child(div().text_color(palette.status_scheduled).child(when));
+    }
+    if let Some(err) = task.status.error_message() {
+        meta = meta.child(
+            div()
+                .text_color(palette.danger)
+                .truncate()
+                .child(err.to_string()),
+        );
+    }
+    meta
+}
 
-    if can_reorder {
-        let midpoint = Rc::new(Cell::new(px(0.)));
-        let measure = midpoint.clone();
-        let indicator = midpoint.clone();
-        let target = gid.clone();
-        let check_target = gid.clone();
-        let on_move = cb.on_move.clone();
-        row = row
-            .relative()
-            .on_prepaint(move |bounds, _, _| measure.set(bounds.center().y))
-            .can_drop(move |value, _, _| {
-                value
-                    .downcast_ref::<DraggedTasks>()
-                    .is_some_and(|drag| !drag.0.contains(&check_target))
+fn render_bt_files(
+    task: &TaskItem,
+    collapsed: bool,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Div> {
+    if !task.is_bt || task.files.len() <= 1 {
+        return None;
+    }
+    let gid = task.gid.clone();
+    let d = dispatch.clone();
+    let open = !collapsed;
+    let sample = inline_presence(
+        SharedString::from(format!("bt-files-{}", task.gid)),
+        open,
+        150,
+        110,
+        window,
+        cx,
+    );
+    let label = t.t_args(
+        "task.bt-files-count",
+        &[("count", &task.files.len().to_string())],
+    );
+    let mut wrap = v_flex().mt(px(4.)).gap(px(4.)).child(
+        h_flex()
+            .id(SharedString::from(format!("bt-files-toggle-{}", task.gid)))
+            .items_center()
+            .gap(px(4.))
+            .cursor_pointer()
+            .text_size(px(11.))
+            .text_color(palette.text_3)
+            .hover(|s| s.text_color(palette.text_1))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                d(WorkspaceAction::ToggleFiles(gid.clone()), window, cx);
             })
-            .drag_over::<DraggedTasks>(move |style, _, window, _| {
-                if window.mouse_position().y > indicator.get() {
-                    style.border_b_2()
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
                 } else {
-                    style.border_t_2()
-                }
-                .border_color(palette.primary)
-            })
-            .on_drop(move |drag: &DraggedTasks, window, cx| {
-                on_move(
-                    TaskMove {
-                        gids: drag.0.to_vec(),
-                        target: target.clone(),
-                        after: window.mouse_position().y > midpoint.get(),
-                    },
+                    IconName::ChevronRight
+                })
+                .size(px(11.)),
+            )
+            .child(label),
+    );
+    if sample.should_render() {
+        let mut list = v_flex()
+            .pl(px(14.))
+            .gap(px(3.))
+            .opacity(sample.progress.clamp(0.0, 1.0));
+        for f in task.files.iter().take(12) {
+            let frac = if f.length > 0 {
+                (f.completed_length as f32 / f.length as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            list = list.child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .text_size(px(11.))
+                    .text_color(palette.text_2)
+                    .child(div().flex_1().min_w_0().truncate().child(f.name.clone()))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .child(progress_bar(frac, palette.primary, 3., palette)),
+                    )
+                    .child(
+                        div()
+                            .w(px(58.))
+                            .text_right()
+                            .text_color(palette.text_3)
+                            .child(bytes_to_size(f.length)),
+                    ),
+            );
+        }
+        wrap = wrap.child(list);
+    }
+    Some(wrap)
+}
+
+fn render_drag_handle(
+    props: &TaskRowProps<'_>,
+    page: ReorderPage,
+    index: usize,
+    group: &SharedString,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+) -> impl IntoElement {
+    let task = props.task;
+    let drag = page.drag(index, props.selected);
+    let label = if drag.0.len() > 1 {
+        format!("{} ({})", task.name, drag.0.len())
+    } else {
+        task.name.clone()
+    };
+    let d_move = dispatch.clone();
+    h_flex()
+        .id(SharedString::from(format!("drag-{}", task.gid)))
+        .w(px(18.))
+        .h(px(18.))
+        .items_center()
+        .justify_center()
+        .text_color(palette.text_3)
+        .opacity(0.0)
+        .group_hover(group.clone(), |s| s.opacity(0.55))
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Slider)
+        .aria_label(t.t("task.reorder-handle"))
+        .aria_orientation(Orientation::Vertical)
+        .aria_min_numeric_value(1.)
+        .aria_max_numeric_value(page.gids.len() as f64)
+        .aria_numeric_value((index + 1) as f64)
+        .cursor_grab()
+        .focus(move |s| s.opacity(1.).text_color(palette.primary))
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .on_drag(drag, move |_, _, _, cx| {
+            cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(label.clone()))
+        })
+        .on_key_down(move |event, window, cx| {
+            if let Some(to) = page.key_target(index, &event.keystroke.key) {
+                d_move(
+                    WorkspaceAction::MoveTask(TaskMove {
+                        gids: vec![page.gids[index].clone()],
+                        target: page.gids[to].clone(),
+                        after: to > index,
+                    }),
                     window,
                     cx,
                 );
-            });
-    }
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
+        .child(Icon::new(IconName::GripVertical).size(px(14.)))
+}
 
-    row = row
+fn render_row_header(
+    props: &TaskRowProps<'_>,
+    group: &SharedString,
+    actions: Stateful<Div>,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    cx: &App,
+) -> Div {
+    let task = props.task;
+    let dot = pulsing_dot(
+        div()
+            .w(px(7.))
+            .h(px(7.))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(task.status.dot_color(&palette)),
+        SharedString::from(format!("dot-{}", task.gid)),
+        matches!(task.status, TaskStatus::Active { .. }),
+        cx,
+    );
+    let mut header = h_flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
         .child(
             h_flex()
-                .h(px(18.))
                 .items_center()
-                .gap(px(10.))
-                .when_some(reorder, |el, (page, index)| {
-                    let on_move = cb.on_move.clone();
-                    let drag = page.drag(index, selected);
-                    let label = if drag.0.len() > 1 {
-                        format!("{name} ({})", drag.0.len())
-                    } else {
-                        name.clone()
-                    };
-                    el.child(
-                        h_flex()
-                            .id(SharedString::from(format!("drag-{gid}")))
-                            .w(px(14.))
-                            .items_center()
-                            .justify_center()
-                            .text_color(palette.text_3)
-                            .opacity(0.0)
-                            .group_hover(group_name.clone(), |s| s.opacity(0.55))
-                            .focusable()
-                            .tab_stop(true)
-                            .role(Role::Slider)
-                            .aria_label(t.t("task.reorder-handle"))
-                            .aria_orientation(Orientation::Vertical)
-                            .aria_min_numeric_value(1.)
-                            .aria_max_numeric_value(page.gids.len() as f64)
-                            .aria_numeric_value((index + 1) as f64)
-                            .cursor_grab()
-                            .focus(|s| s.opacity(1.).text_color(palette.primary))
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .on_drag(drag, move |_, _, _, cx| {
-                                cx.new(|_| {
-                                    gpui_kit::component::tooltip::Tooltip::new(label.clone())
-                                })
-                            })
-                            .on_key_down(move |event, window, cx| {
-                                if let Some(to) = page.key_target(index, &event.keystroke.key) {
-                                    on_move(
-                                        TaskMove {
-                                            gids: vec![page.gids[index].clone()],
-                                            target: page.gids[to].clone(),
-                                            after: to > index,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                }
-                            })
-                            .child(Icon::new(IconName::GripVertical).size(px(14.))),
-                    )
+                .gap(px(7.))
+                .flex_1()
+                .min_w_0()
+                .when_some(props.reorder.clone(), |el, (page, index)| {
+                    el.child(render_drag_handle(
+                        props, page, index, group, t, palette, dispatch,
+                    ))
                 })
                 .child(dot)
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .truncate()
                         .text_size(px(13.))
                         .font_medium()
                         .text_color(palette.text_1)
-                        .truncate()
-                        .child(name),
+                        .child(task.name.clone()),
                 )
-                .when_some(tag, |el, tag_label| {
-                    el.child(
-                        div()
-                            .h(px(18.))
-                            .px(px(6.))
-                            .rounded(px(4.))
-                            .bg(palette.primary_soft)
-                            .flex()
-                            .items_center()
-                            .text_size(px(10.5))
-                            .text_color(palette.primary)
-                            .child(tag_label),
-                    )
-                })
-                .child(actions),
+                .child(pill_badge(
+                    task.protocol.label(),
+                    palette.text_2,
+                    palette.surface_2,
+                ))
+                .when_some(task.tag.clone(), |el, tag| {
+                    el.child(pill_badge(tag, palette.primary, palette.primary_soft))
+                }),
         )
+        .child(actions);
+
+    if task.mirrors.len() > 1 {
+        let count_lbl = t.t_args(
+            "task.mirror-sources",
+            &[("count", &task.mirrors.len().to_string())],
+        );
+        header = header.child(pill_badge(count_lbl, palette.text_2, palette.surface_2));
+    }
+    header
+}
+
+fn render_selected_mirrors(
+    task: &TaskItem,
+    selected: bool,
+    t: &I18n,
+    palette: RisukoPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    if task.mirrors.len() <= 1 {
+        return None;
+    }
+    let panel = inline_presence(
+        SharedString::from(format!("mirrors-{}", task.gid)),
+        selected,
+        200,
+        200,
+        window,
+        cx,
+    );
+    if !panel.should_render() {
+        return None;
+    }
+    let mut sub = v_flex()
+        .id(SharedString::from(format!("mirror-list-{}", task.gid)))
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .mt(px(4.))
+        .pt(px(6.))
+        .border_t_1()
+        .border_color(palette.border)
+        .gap(px(3.))
         .child(
-            v_flex()
-                .pl(progress_indent)
-                .mt(px(7.))
-                .gap(px(7.))
+            div()
+                .text_size(px(11.))
+                .text_color(palette.text_3)
+                .child(t.t_args(
+                    "task.mirror-sources",
+                    &[("count", &task.mirrors.len().to_string())],
+                )),
+        );
+    for m in task.mirrors.iter().take(6) {
+        let status = if m.status.is_empty() {
+            "waiting"
+        } else {
+            m.status.as_str()
+        };
+        let active = status.eq_ignore_ascii_case("used");
+        sub = sub.child(
+            h_flex()
+                .justify_between()
+                .gap(px(8.))
+                .text_size(px(11.))
+                .text_color(if active {
+                    palette.text_1
+                } else {
+                    palette.text_2
+                })
+                .child(div().flex_1().min_w_0().truncate().child(m.uri.clone()))
                 .child(
                     div()
-                        .w_full()
-                        .h(px(4.))
-                        .rounded_full()
-                        .bg(palette.surface_2)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .w(gpui_kit::relative(anim_progress))
-                                .bg(bar_color),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .h(px(16.))
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .text_size(px(11.5))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .font_semibold()
-                                        .text_color(palette.text_2)
-                                        .child(pct_text),
-                                )
-                                .child(div().text_color(palette.text_3).child(format!(
-                                    "{} / {}",
-                                    bytes_to_size(completed),
-                                    if total > 0 {
-                                        bytes_to_size(total)
-                                    } else {
-                                        "—".to_string()
-                                    }
-                                )))
-                                .when_some(scheduled_at, |el, when| {
-                                    el.when(is_scheduled, |el| {
-                                        el.child(
-                                            div().text_color(palette.status_scheduled).child(when),
-                                        )
-                                    })
-                                })
-                                .when_some(error_msg, |el, msg| {
-                                    el.child(div().text_color(palette.danger).truncate().child(msg))
-                                }),
-                        )
-                        .when(is_active, |el| {
-                            el.child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .text_color(palette.text_2)
-                                    .flex_shrink_0()
-                                    .when(ul_speed > 0 || is_bt, |r| {
-                                        r.child(format!("↑ {}/s", bytes_to_size(ul_speed)))
-                                    })
-                                    .child(format!("↓ {}/s", bytes_to_size(dl_speed)))
-                                    .when(!eta.is_empty(), |r| {
-                                        r.child(format!("{} {eta}", t.t("task.remaining-prefix")))
-                                    })
-                                    .when(is_bt, |r| {
-                                        r.child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap(px(3.))
-                                                .child(
-                                                    Icon::new(IconName::Magnet)
-                                                        .size(px(11.))
-                                                        .text_color(palette.text_3),
-                                                )
-                                                .child(seeders.to_string()),
-                                        )
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(3.))
-                                            .child(
-                                                Icon::new(IconName::Network)
-                                                    .size(px(11.))
-                                                    .text_color(palette.text_3),
-                                            )
-                                            .child(connections.to_string()),
-                                    ),
-                            )
-                        }),
+                        .text_color(if active {
+                            palette.primary
+                        } else {
+                            palette.text_3
+                        })
+                        .child(status.to_string()),
                 ),
         );
-
-    if files.len() > 1 {
-        let mut sub = v_flex()
-            .pl(progress_indent)
-            .mt(px(8.))
-            .pt(px(6.))
-            .border_t_1()
-            .border_color(palette.border)
-            .gap(px(4.))
-            .child(
-                h_flex()
-                    .id(SharedString::from(format!("bt-files-toggle-{gid}")))
-                    .items_center()
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .text_size(px(11.))
-                    .text_color(palette.text_3)
-                    .hover(|s| s.text_color(palette.text_2))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_files(gid_files.clone(), window, cx);
-                    })
-                    .child(
-                        Icon::new(if files_collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .size(px(12.)),
-                    )
-                    .child(t.t_args(
-                        "task.bt-files-count",
-                        &[("count", &files.len().to_string())],
-                    )),
-            );
-        let files_sample = inline_presence(
-            SharedString::from(format!("bt-files-{gid}")),
-            !files_collapsed,
-            150,
-            110,
-            window,
-            cx,
-        );
-        if files_sample.should_render() {
-            let p = files_sample.progress.clamp(0.0, 1.0);
-            let mut list_col = v_flex()
-                .relative()
-                .top(px((1.0 - p) * -2.0))
-                .opacity(p)
-                .gap(px(4.));
-            for f in files.iter().take(12) {
-                let fp = f.get("path").and_then(Value::as_str).unwrap_or("");
-                let len = task_u64(f, "length");
-                let done = task_u64(f, "completedLength");
-                let f_pct = if len > 0 {
-                    (done as f32 / len as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                list_col = list_col.child(
-                    v_flex()
-                        .gap(px(2.))
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .gap(px(8.))
-                                .text_size(px(11.))
-                                .text_color(palette.text_2)
-                                .child(
-                                    div().flex_1().min_w_0().truncate().child(
-                                        std::path::Path::new(fp)
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or(fp)
-                                            .to_string(),
-                                    ),
-                                )
-                                .child(div().text_color(palette.text_3).flex_shrink_0().child(
-                                    format!("{} / {}", bytes_to_size(done), bytes_to_size(len)),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(2.))
-                                .rounded_full()
-                                .bg(palette.surface_2)
-                                .overflow_hidden()
-                                .child(div().h_full().w(gpui_kit::relative(f_pct)).bg(bar_color)),
-                        ),
-                );
-            }
-            sub = sub.child(list_col);
-        }
-        row = row.child(sub);
-    } else if mirrors.len() > 1 {
-        let panel = inline_presence(
-            SharedString::from(format!("mirrors-{gid}")),
-            selected,
-            200,
-            200,
-            window,
-            cx,
-        );
-        if !panel.should_render() {
-            return row;
-        }
-        let mut sub = v_flex()
-            .id(SharedString::from(format!("mirror-list-{gid}")))
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .pl(progress_indent)
-            .mt(px(8.))
-            .pt(px(6.))
-            .border_t_1()
-            .border_color(palette.border)
-            .gap(px(3.))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(palette.text_3)
-                    .child(t.t_args(
-                        "task.mirror-sources",
-                        &[("count", &mirrors.len().to_string())],
-                    )),
-            );
-        for u in mirrors.iter().take(6) {
-            let uri = u.get("uri").and_then(Value::as_str).unwrap_or("");
-            let st = u.get("status").and_then(Value::as_str).unwrap_or("waiting");
-            sub = sub.child(
-                h_flex()
-                    .justify_between()
-                    .gap(px(8.))
-                    .text_size(px(11.))
-                    .text_color(palette.text_2)
-                    .child(div().flex_1().min_w_0().truncate().child(uri.to_string()))
-                    .child(div().text_color(palette.text_3).child(st.to_string())),
-            );
-        }
-        row = row.child(MotionReveal::new(
-            SharedString::from(format!("mirror-height-{gid}")),
+    }
+    Some(
+        MotionReveal::new(
+            SharedString::from(format!("mirror-height-{}", task.gid)),
             panel.progress,
             sub.into_any_element(),
-        ));
-    }
-
-    row
+        )
+        .into_any_element(),
+    )
 }
 
-fn format_epoch_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02} UTC")
-}
-
-fn format_scheduled_start(task: &Value, now_secs: u64) -> Option<String> {
-    let start_at = task_u64(task, "startAt");
-    if start_at > 0 {
-        let formatted = format_epoch_utc(start_at);
-        if start_at > now_secs {
-            return Some(format!(
-                "{formatted} ({})",
-                format_eta(start_at - now_secs, 1)
-            ));
+fn dispatch_row_double_click(
+    dbl_action: RowDoubleClick,
+    gid: &str,
+    name: &str,
+    path: Option<&str>,
+    dispatch: &Dispatch,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    match dbl_action {
+        RowDoubleClick::OpenFile => {
+            if let Some(path) = path {
+                dispatch(
+                    WorkspaceAction::OpenFile {
+                        path: path.to_string(),
+                        name: name.to_string(),
+                    },
+                    window,
+                    cx,
+                );
+            }
         }
-        return Some(formatted);
+        RowDoubleClick::Toggle(op) => dispatch(
+            WorkspaceAction::ToggleTask {
+                gid: gid.to_string(),
+                name: name.to_string(),
+                op,
+            },
+            window,
+            cx,
+        ),
     }
-    task.get("scheduledAt")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
+fn attach_drop_handlers(
+    row: Stateful<Div>,
+    gid: &str,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+) -> Stateful<Div> {
+    let midpoint = Rc::new(Cell::new(px(0.)));
+    let measure = midpoint.clone();
+    let indicator = midpoint.clone();
+    let target = gid.to_owned();
+    let check_target = gid.to_owned();
+    let d_move = dispatch.clone();
+    row.relative()
+        .on_prepaint(move |bounds, _, _| measure.set(bounds.center().y))
+        .can_drop(move |value, _, _| {
+            value
+                .downcast_ref::<DraggedTasks>()
+                .is_some_and(|drag| !drag.0.contains(&check_target))
+        })
+        .drag_over::<DraggedTasks>(move |style, _, window, _| {
+            if window.mouse_position().y > indicator.get() {
+                style.border_b_2()
+            } else {
+                style.border_t_2()
+            }
+            .border_color(palette.primary)
+        })
+        .on_drop(move |drag: &DraggedTasks, window, cx| {
+            d_move(
+                WorkspaceAction::MoveTask(TaskMove {
+                    gids: drag.0.to_vec(),
+                    target: target.clone(),
+                    after: window.mouse_position().y > midpoint.get(),
+                }),
+                window,
+                cx,
+            );
+        })
+}
 
-    #[test]
-    fn formats_start_at_epoch_seconds() {
-        assert_eq!(format_epoch_utc(0), "1970-01-01 00:00 UTC");
-        assert_eq!(format_epoch_utc(1_709_251_200), "2024-03-01 00:00 UTC");
-        assert_eq!(format_epoch_utc(1_709_164_800), "2024-02-29 00:00 UTC");
-        let task = json!({ "startAt": "1709251200" });
-        assert_eq!(
-            format_scheduled_start(&task, 1_709_247_600).as_deref(),
-            Some("2024-03-01 00:00 UTC (1h 0m)")
-        );
-        assert_eq!(
-            format_scheduled_start(&task, 1_709_251_200).as_deref(),
-            Some("2024-03-01 00:00 UTC")
-        );
+fn style_row_surface(
+    row: Stateful<Div>,
+    density: TaskDensity,
+    selected: bool,
+    palette: RisukoPalette,
+) -> Stateful<Div> {
+    if density == TaskDensity::Card {
+        row.px(px(14.))
+            .py(px(11.))
+            .rounded(px(8.))
+            .border_1()
+            .bg(if selected {
+                palette.primary_soft
+            } else {
+                palette.surface_1
+            })
+            .border_color(if selected {
+                palette.primary_selected_border
+            } else {
+                palette.border
+            })
+    } else {
+        row.px(px(12.))
+            .py(px(9.))
+            .rounded(px(6.))
+            .border_b_1()
+            .border_color(palette.border)
+            .when(selected, |el| el.bg(palette.primary_soft))
+            .when(!selected, |el| el.hover(|s| s.bg(palette.surface_1)))
     }
+}
+
+pub fn render_task_row(
+    props: TaskRowProps<'_>,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + Styled + 'static {
+    let task = props.task;
+    let group = SharedString::from(format!("row-{}", task.gid));
+    let interaction = window.use_keyed_state(
+        SharedString::from(format!("row-interaction-{}", task.gid)),
+        cx,
+        |_, cx| (cx.focus_handle(), false),
+    );
+    let (actions_focus, hovered) = interaction.read(cx).clone();
+    let show_actions = hovered || actions_focus.contains_focused(window, cx);
+    let actions_opacity = smooth_f32(
+        SharedString::from(format!("actions-opacity-{}", task.gid)),
+        if show_actions { 1. } else { 0. },
+        120,
+        window,
+        cx,
+    );
+    let actions = render_row_actions(task, &actions_focus, actions_opacity, t, palette, dispatch);
+
+    let bt_files = render_bt_files(
+        task,
+        props.files_collapsed,
+        t,
+        palette,
+        dispatch,
+        window,
+        cx,
+    );
+    let mirror_list = if bt_files.is_none() {
+        render_selected_mirrors(task, props.selected, t, palette, window, cx)
+    } else {
+        None
+    };
+
+    let body = v_flex()
+        .gap(px(6.))
+        .w_full()
+        .child(render_row_header(
+            &props, &group, actions, t, palette, dispatch, cx,
+        ))
+        .child(progress_bar(
+            task.progress(),
+            task.status.bar_color(&palette),
+            3.5,
+            palette,
+        ))
+        .child(render_meta_line(task, t, palette))
+        .when_some(bt_files, |el, files| el.child(files))
+        .when_some(mirror_list, |el, mirrors| el.child(mirrors));
+
+    let g_click = task.gid.clone();
+    let name_click = task.name.clone();
+    let path_click = task.primary_path.clone();
+    let dbl_action = task.status.double_click_action();
+    let d_click = dispatch.clone();
+    let base = div()
+        .id(SharedString::from(format!("task-row-{}", task.gid)))
+        .on_hover(move |hovered, _, cx| {
+            interaction.update(cx, |s, cx| {
+                s.1 = *hovered;
+                cx.notify();
+            });
+        })
+        .group(group)
+        .w_full()
+        .flex_shrink_0()
+        .cursor_pointer();
+    let mut row = style_row_surface(base, props.density, props.selected, palette).on_click(
+        move |ev, window, cx| {
+            if cx.has_active_drag() {
+                return;
+            }
+            match ev.click_count() {
+                1 => d_click(
+                    WorkspaceAction::SelectTask {
+                        gid: g_click.clone(),
+                        modifiers: ev.modifiers(),
+                    },
+                    window,
+                    cx,
+                ),
+                2 => dispatch_row_double_click(
+                    dbl_action,
+                    &g_click,
+                    &name_click,
+                    path_click.as_deref(),
+                    &d_click,
+                    window,
+                    cx,
+                ),
+                _ => {}
+            }
+        },
+    );
+    if props.reorder.is_some() {
+        row = attach_drop_handlers(row, &task.gid, palette, dispatch);
+    }
+    row.child(body)
 }

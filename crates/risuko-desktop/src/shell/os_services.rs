@@ -54,7 +54,7 @@ fn clear_inhibit_child(slot: &mut Option<std::process::Child>) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn apply_sleep_inhibit_inner(active: bool) -> bool {
     let Ok(mut slot) = inhibit_child_slot().lock() else {
         return false;
@@ -69,10 +69,7 @@ fn apply_sleep_inhibit_inner(active: bool) -> bool {
         }
         *slot = None;
     }
-    match std::process::Command::new("caffeinate")
-        .args(["-ims", "-w", &std::process::id().to_string()])
-        .spawn()
-    {
+    match spawn_inhibit_child() {
         Ok(child) => {
             *slot = Some(child);
             true
@@ -81,25 +78,19 @@ fn apply_sleep_inhibit_inner(active: bool) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn spawn_inhibit_child() -> std::io::Result<std::process::Child> {
+    std::process::Command::new("caffeinate")
+        .args(["-ims", "-w", &std::process::id().to_string()])
+        .spawn()
+}
+
 #[cfg(target_os = "linux")]
-fn apply_sleep_inhibit_inner(active: bool) -> bool {
+fn spawn_inhibit_child() -> std::io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let Ok(mut slot) = inhibit_child_slot().lock() else {
-        return false;
-    };
-    if !active {
-        clear_inhibit_child(&mut slot);
-        return false;
-    }
-    if let Some(child) = slot.as_mut() {
-        if matches!(child.try_wait(), Ok(None)) {
-            return true;
-        }
-        *slot = None;
-    }
-    match Command::new("systemd-inhibit")
+    Command::new("systemd-inhibit")
         .args([
             "--what=sleep:idle",
             "--who=Risuko",
@@ -115,13 +106,6 @@ fn apply_sleep_inhibit_inner(active: bool) -> bool {
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-    {
-        Ok(child) => {
-            *slot = Some(child);
-            true
-        }
-        Err(_) => false,
-    }
 }
 
 #[cfg(target_os = "windows")]
@@ -163,16 +147,32 @@ pub fn set_macos_activation_policy(run_mode: i64, main_visible: bool) {
     }
 }
 
-fn autostart_app_path() -> Result<String, String> {
+fn current_app_executable() -> Result<std::path::PathBuf, String> {
     #[cfg(target_os = "linux")]
     if let Ok(appimage) = std::env::var("APPIMAGE") {
         let trimmed = appimage.trim();
         if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+            return Ok(std::path::PathBuf::from(trimmed));
         }
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe_str = exe.to_string_lossy().to_string();
+    std::env::current_exe().map_err(|e| e.to_string())
+}
+
+pub fn relaunch_current_exe() -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let exe = current_app_executable()?;
+    Command::new(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn autostart_app_path() -> Result<String, String> {
+    let exe_str = current_app_executable()?.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
     if exe_str.contains(' ') && !exe_str.starts_with('"') {
         return Ok(format!("\"{exe_str}\""));
@@ -212,20 +212,6 @@ pub fn is_autostart_enabled() -> bool {
 
 pub fn is_opened_at_login() -> bool {
     std::env::args_os().any(|arg| arg == "--opened-at-login=1")
-}
-
-pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        use clipboard_rs::Clipboard as _;
-        let cb = clipboard_rs::ClipboardContext::new().map_err(|e| e.to_string())?;
-        cb.set_text(text.to_string()).map_err(|e| e.to_string())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-        cb.set_text(text.to_string()).map_err(|e| e.to_string())
-    }
 }
 
 pub fn read_clipboard_text() -> Option<String> {
@@ -344,36 +330,30 @@ fn ensure_macos_notification_app() {
 #[cfg(target_os = "linux")]
 static LINUX_NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(target_os = "linux")]
+async fn send_linux_notification(title: &str, body: &str) -> Result<(), String> {
+    if ashpd::is_sandboxed() {
+        use ashpd::desktop::notification::{Notification, NotificationProxy};
+        let proxy = NotificationProxy::new().await.map_err(|e| e.to_string())?;
+        let seq = LINUX_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("risuko-{}-{seq}", std::process::id());
+        return proxy
+            .add_notification(&id, Notification::new(title).body(body))
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let mut n = notify_rust::Notification::new();
+    n.appname("Risuko")
+        .icon("app.risuko.Risuko")
+        .summary(title)
+        .body(body);
+    n.show_async().await.map(|_| ()).map_err(|e| e.to_string())
+}
+
 pub async fn send_os_notification(title: String, body: String) {
     #[cfg(target_os = "linux")]
-    {
-        if ashpd::is_sandboxed() {
-            use ashpd::desktop::notification::{Notification, NotificationProxy};
-            match NotificationProxy::new().await {
-                Ok(proxy) => {
-                    let seq = LINUX_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let id = format!("risuko-{}-{seq}", std::process::id());
-                    if let Err(err) = proxy
-                        .add_notification(&id, Notification::new(&title).body(body.as_str()))
-                        .await
-                    {
-                        tracing::warn!("Flatpak notification failed: {err}");
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!("Flatpak notification proxy unavailable: {err}");
-                }
-            }
-            return;
-        }
-        let mut n = notify_rust::Notification::new();
-        n.appname("Risuko")
-            .icon("app.risuko.Risuko")
-            .summary(&title)
-            .body(&body);
-        if let Err(err) = n.show_async().await {
-            tracing::warn!("Desktop notification failed: {err}");
-        }
+    if let Err(err) = send_linux_notification(&title, &body).await {
+        tracing::warn!("Desktop notification failed: {err}");
     }
     #[cfg(target_os = "macos")]
     {
@@ -415,9 +395,9 @@ pub async fn send_os_notification(title: String, body: String) {
 }
 
 pub async fn shutdown_system() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let status = tokio::task::spawn_blocking(move || {
+    let status = tokio::task::spawn_blocking(|| {
+        #[cfg(target_os = "linux")]
+        {
             match std::process::Command::new("systemctl")
                 .arg("poweroff")
                 .status()
@@ -427,36 +407,27 @@ pub async fn shutdown_system() -> Result<(), String> {
                     .args(["-h", "now"])
                     .status(),
             }
-        })
-        .await
-        .map_err(|e| format!("shutdown failed: {e}"))?
-        .map_err(|e| format!("shutdown failed: {e}"))?;
-        if !status.success() {
-            return Err(format!("shutdown command failed: {status:?}"));
         }
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
         #[cfg(target_os = "windows")]
-        let (program, args) = ("shutdown", ["/s", "/t", "0"].as_slice());
-        #[cfg(target_os = "macos")]
-        let (program, args) = (
-            "osascript",
-            ["-e", "tell application \"System Events\" to shut down"].as_slice(),
-        );
-
-        let status = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(program).args(args).status()
-        })
-        .await
-        .map_err(|e| format!("shutdown failed: {e}"))?
-        .map_err(|e| format!("shutdown failed: {e}"))?;
-        if !status.success() {
-            return Err(format!("shutdown command failed: {status:?}"));
+        {
+            std::process::Command::new("shutdown")
+                .args(["/s", "/t", "0"])
+                .status()
         }
-        Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("osascript")
+                .args(["-e", "tell application \"System Events\" to shut down"])
+                .status()
+        }
+    })
+    .await
+    .map_err(|e| format!("shutdown failed: {e}"))?
+    .map_err(|e| format!("shutdown failed: {e}"))?;
+    if !status.success() {
+        return Err(format!("shutdown command failed: {status:?}"));
     }
+    Ok(())
 }
 
 pub fn updates_via_package_manager() -> bool {

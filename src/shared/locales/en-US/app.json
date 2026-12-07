@@ -23,6 +23,7 @@
 	"update-install": "Installing update…",
 	"update-relaunch": "Restart Risuko to complete the update?",
 	"update-relaunching": "Restarting Risuko…",
+	"restart-failed": "Failed to restart Risuko: {{error}}",
 	"update-progress": "Downloading update: {{progress}}%",
 	"update-error": "Update failed: {{error}}",
 	"update-unsigned": "Updates are unavailable in unsigned development builds.",

@@ -29,5 +29,6 @@
 	"protocol-media": "媒体",
 	"protocol-unknown": "未知",
 	"protocol-other": "其他",
-	"load-failed": "统计数据加载失败"
+	"load-failed": "统计数据加载失败",
+	"refreshed": "统计数据已刷新"
 }

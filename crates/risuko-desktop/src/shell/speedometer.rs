@@ -13,24 +13,11 @@ fn font_db() -> Arc<fontdb::Database> {
     static DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = fontdb::Database::new();
-        #[cfg(target_os = "macos")]
-        let candidates = [
+        for path in [
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/System/Library/Fonts/Helvetica.ttc",
             "/System/Library/Fonts/SFNS.ttf",
-        ];
-        #[cfg(target_os = "windows")]
-        let candidates = [
-            r"C:\Windows\Fonts\arial.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
-        ];
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let candidates = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        ];
-        for path in candidates {
+        ] {
             let _ = db.load_font_file(path);
         }
         if db.faces().next().is_none() {
@@ -95,7 +82,7 @@ fn measure_speed_text_width(ul: &str, dl: &str) -> u32 {
     clamped.div_ceil(6) * 6
 }
 
-pub fn render_tray_template_rgba(_active: bool) -> Result<(Vec<u8>, u32, u32), String> {
+pub fn render_tray_template_rgba() -> Result<(Vec<u8>, u32, u32), String> {
     let svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><svg x="1" y="3" width="36" height="30" viewBox="2.4 4.6 28.6 23.0">{glyph}</svg></svg>"#,
         w = TRAY_ICON_WIDTH,
@@ -106,11 +93,7 @@ pub fn render_tray_template_rgba(_active: bool) -> Result<(Vec<u8>, u32, u32), S
     Ok((rgba, TRAY_ICON_WIDTH, TRAY_HEIGHT))
 }
 
-pub fn render_speedometer_rgba(
-    download_speed: u64,
-    upload_speed: u64,
-    _active: bool,
-) -> (Vec<u8>, u32, u32) {
+pub fn render_speedometer_rgba(download_speed: u64, upload_speed: u64) -> (Vec<u8>, u32, u32) {
     let ul = format!("{}/s", bytes_to_size(upload_speed));
     let dl = format!("{}/s", bytes_to_size(download_speed));
     let icon_w: u32 = 36;
@@ -136,46 +119,44 @@ mod tests {
 
     #[test]
     fn renders_transparent_corner_tray_template() {
-        for active in [false, true] {
-            let (rgba, w, h) = render_tray_template_rgba(active).expect("render tray template");
-            assert_eq!((w, h), (TRAY_ICON_WIDTH, TRAY_HEIGHT));
-            assert_eq!(rgba.len(), (w * h * 4) as usize);
-            assert_eq!(rgba[3], 0, "top-left corner must be transparent");
-            let br_alpha = rgba[((h - 1) * w + (w - 1)) as usize * 4 + 3];
-            assert_eq!(br_alpha, 0, "bottom-right corner must be transparent");
-            let mut min_y = h;
-            let mut max_y = 0;
-            let mut opaque_count = 0usize;
-            let mut aa_count = 0usize;
-            for y in 0..h {
-                for x in 0..w {
-                    let a = rgba[(y * w + x) as usize * 4 + 3];
-                    if a > 200 {
-                        opaque_count += 1;
-                    }
-                    if a > 0 && a < 255 {
-                        aa_count += 1;
-                    }
-                    if a > 128 {
-                        min_y = min_y.min(y);
-                        max_y = max_y.max(y);
-                    }
+        let (rgba, w, h) = render_tray_template_rgba().expect("render tray template");
+        assert_eq!((w, h), (TRAY_ICON_WIDTH, TRAY_HEIGHT));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert_eq!(rgba[3], 0, "top-left corner must be transparent");
+        let br_alpha = rgba[((h - 1) * w + (w - 1)) as usize * 4 + 3];
+        assert_eq!(br_alpha, 0, "bottom-right corner must be transparent");
+        let mut min_y = h;
+        let mut max_y = 0;
+        let mut opaque_count = 0usize;
+        let mut aa_count = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let a = rgba[(y * w + x) as usize * 4 + 3];
+                if a > 200 {
+                    opaque_count += 1;
+                }
+                if a > 0 && a < 255 {
+                    aa_count += 1;
+                }
+                if a > 128 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
                 }
             }
-            assert!(opaque_count > 60, "squirrel silhouette must be visible");
-            assert!(aa_count > 20, "squirrel silhouette must be anti-aliased");
-            assert!(
-                max_y >= min_y && (max_y - min_y + 1) >= 26,
-                "squirrel icon height must fill menu bar cleanly: {}..={}",
-                min_y,
-                max_y
-            );
         }
+        assert!(opaque_count > 60, "squirrel silhouette must be visible");
+        assert!(aa_count > 20, "squirrel silhouette must be anti-aliased");
+        assert!(
+            max_y >= min_y && (max_y - min_y + 1) >= 26,
+            "squirrel icon height must fill menu bar cleanly: {}..={}",
+            min_y,
+            max_y
+        );
     }
 
     #[test]
     fn renders_compact_speedometer_with_tight_gap() {
-        let (idle_rgba, idle_w, idle_h) = render_speedometer_rgba(0, 0, false);
+        let (idle_rgba, idle_w, idle_h) = render_speedometer_rgba(0, 0);
         assert_eq!(idle_h, TRAY_HEIGHT);
         assert_eq!(idle_rgba.len(), (idle_w * idle_h * 4) as usize);
         assert!(
@@ -203,8 +184,7 @@ mod tests {
             "gap between squirrel and speed text must be tight: icon_right={icon_right}, text_left={text_left}"
         );
 
-        let (fast_rgba, fast_w, fast_h) =
-            render_speedometer_rgba(52 * 1024 * 1024, 512 * 1024, true);
+        let (fast_rgba, fast_w, fast_h) = render_speedometer_rgba(52 * 1024 * 1024, 512 * 1024);
         assert_eq!(fast_h, TRAY_HEIGHT);
         assert_eq!(fast_rgba.len(), (fast_w * fast_h * 4) as usize);
         assert!(

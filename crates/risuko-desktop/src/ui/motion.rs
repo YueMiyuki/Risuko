@@ -112,14 +112,12 @@ pub fn smooth_segment_frac(
     smooth_f32(id, target, 160, window, cx)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn segmented_pill_overlay(
     id: impl Into<TransitionId>,
     active_index: usize,
     count: usize,
     rtl: bool,
     bg_color: Hsla,
-    radius: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
@@ -132,7 +130,6 @@ pub fn segmented_pill_overlay(
         .w(relative(1.0 / n as f32))
         .when(!rtl, |el| el.left(relative(frac)))
         .when(rtl, |el| el.right(relative(frac)))
-        .rounded(radius)
         .bg(bg_color)
 }
 

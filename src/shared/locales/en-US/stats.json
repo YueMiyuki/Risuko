@@ -29,5 +29,6 @@
 	"protocol-media": "Media",
 	"protocol-unknown": "Unknown",
 	"protocol-other": "Other",
-	"load-failed": "Failed to load stats"
+	"load-failed": "Failed to load stats",
+	"refreshed": "Stats refreshed"
 }

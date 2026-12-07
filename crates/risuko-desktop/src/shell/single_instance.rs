@@ -31,11 +31,30 @@ struct ForwardPayload {
 
 pub struct SingleInstanceGuard {
     lock_path: PathBuf,
+    port: u16,
     token: String,
     pid: u32,
 }
 
 impl SingleInstanceGuard {
+    pub fn restore(&self) {
+        if let Some(parent) = self.lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let lock = InstanceLock {
+            port: self.port,
+            token: self.token.clone(),
+            pid: self.pid,
+        };
+        if let Ok(json) = serde_json::to_string(&lock) {
+            let _ = risuko_engine::traits::write_file_atomically_with(
+                &self.lock_path,
+                json.as_bytes(),
+                set_owner_only_permissions,
+            );
+        }
+    }
+
     pub fn cleanup(&self) {
         let Ok(raw) = std::fs::read_to_string(&self.lock_path) else {
             return;
@@ -188,22 +207,15 @@ pub fn start_listener(config_dir: &Path, bus: ShellBus) -> Option<SingleInstance
     let port = listener.local_addr().ok()?.port();
     let token = random_token();
     let pid = std::process::id();
-    let lock = InstanceLock {
+    let guard = SingleInstanceGuard {
+        lock_path: lock_file_path(config_dir),
         port,
         token: token.clone(),
         pid,
     };
-    let _ = std::fs::create_dir_all(config_dir);
-    let lock_path = lock_file_path(config_dir);
-    if let Ok(json) = serde_json::to_string(&lock) {
-        let _ = risuko_engine::traits::write_file_atomically_with(
-            &lock_path,
-            json.as_bytes(),
-            set_owner_only_permissions,
-        );
-    }
+    guard.restore();
 
-    let listener_token = Arc::new(token.clone());
+    let listener_token = Arc::new(token);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let _ = std::thread::Builder::new()
         .name("risuko-single-instance".into())
@@ -224,11 +236,7 @@ pub fn start_listener(config_dir: &Path, bus: ShellBus) -> Option<SingleInstance
             }
         });
 
-    Some(SingleInstanceGuard {
-        lock_path,
-        token,
-        pid,
-    })
+    Some(guard)
 }
 
 fn collect_arg_commands(args: &[String]) -> Vec<ShellCommand> {
