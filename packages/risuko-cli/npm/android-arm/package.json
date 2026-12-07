@@ -1,6 +1,6 @@
 {
 	"name": "@risuko/cli-android-arm",
-	"version": "2.0.1",
+	"version": "2.0.2",
 	"description": "Risuko CLI binary for Android ARM (32-bit)",
 	"repository": {
 		"type": "git",

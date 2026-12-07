@@ -1,6 +1,6 @@
 {
 	"name": "@risuko/cli-android-x64",
-	"version": "2.0.1",
+	"version": "2.0.2",
 	"description": "Risuko CLI binary for Android x64",
 	"repository": {
 		"type": "git",
