@@ -580,6 +580,26 @@ impl RisukoCore {
             let mut cfg = self.config.lock().map_err(|e| e.to_string())?;
             let prev_sys = cfg.get_system_config().clone();
             let prev_usr = cfg.get_user_config().clone();
+            if user_updates.contains_key("rpc-host") || system_updates.contains_key("rpc-secret") {
+                let effective_host = user_updates
+                    .get("rpc-host")
+                    .or_else(|| prev_usr.get("rpc-host"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("127.0.0.1");
+                let effective_secret = system_updates
+                    .get("rpc-secret")
+                    .or_else(|| prev_sys.get("rpc-secret"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !risuko_engine::engine::rpc::is_loopback_host(effective_host)
+                    && effective_secret.trim().is_empty()
+                {
+                    return Err(
+                        "rpc-secret must be non-empty when rpc-host is not a loopback address"
+                            .to_string(),
+                    );
+                }
+            }
             let prev_p2p = p2p_profile_value(&prev_sys, &prev_usr);
 
             let server_url_changed = if user_updates.contains_key("cloud-sync-server-url") {
@@ -3050,6 +3070,41 @@ mod tests {
         assert_eq!(
             cfg["cloud-sync-category-timestamps"]["stats"],
             json!(1_700_000_200u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn save_preference_requires_secret_for_non_loopback_rpc_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
+                .unwrap();
+        core.save_preference(json!({ "rpc-secret": "" }), true)
+            .await
+            .unwrap();
+        let err = core
+            .save_preference(json!({ "rpc-host": "0.0.0.0" }), true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("rpc-secret"), "{err}");
+        assert_eq!(core.get_config().unwrap()["rpc-host"], json!("127.0.0.1"));
+
+        core.save_preference(
+            json!({ "rpc-host": "0.0.0.0", "rpc-secret": "lan-secret" }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(core.get_config().unwrap()["rpc-host"], json!("0.0.0.0"));
+
+        let err = core
+            .save_preference(json!({ "rpc-secret": "" }), true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("rpc-secret"), "{err}");
+        assert_eq!(
+            core.get_config().unwrap()["rpc-secret"],
+            json!("lan-secret")
         );
     }
 }

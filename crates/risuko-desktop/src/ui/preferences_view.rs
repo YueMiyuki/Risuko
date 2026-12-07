@@ -394,6 +394,7 @@ enum PrefConfirmAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PrefBusy {
     Idle,
+    Saving,
     SyncTrackers,
     Reset(PrefConfirmAction),
     CloudPush,
@@ -863,6 +864,14 @@ impl PreferencesView {
     }
 
     pub fn save_patch(&mut self, patch: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy == PrefBusy::Saving {
+            return;
+        }
+        let acquired_saving = self.busy == PrefBusy::Idle;
+        if acquired_saving {
+            self.busy = PrefBusy::Saving;
+            cx.notify();
+        }
         let prev = self.config.clone();
         let patch_check = patch.clone();
         spawn_core_result(
@@ -871,6 +880,9 @@ impl PreferencesView {
             window,
             cx,
             move |v, res, w, cx| {
+                if acquired_saving && v.busy == PrefBusy::Saving {
+                    v.busy = PrefBusy::Idle;
+                }
                 let t = v.core.i18n();
                 match res {
                     Ok(engine_restarted) => {
@@ -909,6 +921,9 @@ impl PreferencesView {
     }
 
     fn save_form_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy != PrefBusy::Idle {
+            return;
+        }
         let mut map = Map::new();
         for spec in FIELD_SPECS {
             if !spec.save_in_footer {
@@ -2201,17 +2216,19 @@ impl PreferencesView {
     }
 
     fn render_rpc_host_field(&self, t: &I18n, palette: RisukoPalette, cx: &Context<Self>) -> Div {
-        let rpc_exposed = self.rpc_host.read(cx).selected_value().is_some_and(|h| {
-            !h.eq_ignore_ascii_case("localhost")
-                && !h
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
+        let rpc_exposed = self
+            .rpc_host
+            .read(cx)
+            .selected_value()
+            .is_some_and(|h| !risuko_engine::engine::rpc::is_loopback_host(h));
         v_flex()
             .gap(px(4.))
             .child(field_label(t.t("preferences.rpc-host"), palette))
-            .child(Select::new(&self.rpc_host).accessibility_label(t.t("preferences.rpc-host")))
+            .child(
+                Select::new(&self.rpc_host)
+                    .disabled(self.busy == PrefBusy::Saving)
+                    .accessibility_label(t.t("preferences.rpc-host")),
+            )
             .when(rpc_exposed, |col| {
                 col.child(
                     div()
@@ -3716,6 +3733,8 @@ impl PreferencesView {
             .child(
                 UiBtn::new("pref-save-all", t.t("preferences.save"))
                     .primary()
+                    .loading(self.busy == PrefBusy::Saving)
+                    .disabled(self.busy != PrefBusy::Idle && self.busy != PrefBusy::Saving)
                     .test_support()
                     .on_click(cx.listener(|this, _, w, cx| this.save_form_inputs(w, cx)))
                     .render(palette, cx),

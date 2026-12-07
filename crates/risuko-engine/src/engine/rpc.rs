@@ -145,6 +145,17 @@ struct RpcState {
     compat: RpcCompatMode,
 }
 
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
 impl RpcServer {
     pub fn new(
         host: String,
@@ -191,6 +202,12 @@ impl RpcServer {
     }
 
     pub async fn start(&mut self) -> Result<(), String> {
+        if self.secret.trim().is_empty() && !is_loopback_host(&self.host) {
+            return Err(
+                "rpc-secret must be non-empty when rpc-host is not a loopback address".to_string(),
+            );
+        }
+
         let state = RpcState {
             manager: self.manager.clone(),
             #[cfg(feature = "ws-rpc")]
@@ -213,6 +230,11 @@ impl RpcServer {
         let addr = listener
             .local_addr()
             .map_err(|e| format!("Failed to inspect bound RPC address: {e}"))?;
+        if self.secret.trim().is_empty() && !addr.ip().to_canonical().is_loopback() {
+            return Err(
+                "rpc-secret must be non-empty when rpc-host is not a loopback address".to_string(),
+            );
+        }
 
         let (tx, mut rx) = watch::channel(());
         self.shutdown_tx = Some(tx);
@@ -386,8 +408,16 @@ fn local_app_origin(origin: &str) -> bool {
     }
     match url.scheme() {
         "http" | "https" => url.host_str() == Some("tauri.localhost"),
-        "file" | "ftp" | "ws" | "wss" => false,
-        _ => true,
+        "chrome-extension"
+        | "moz-extension"
+        | "safari-web-extension"
+        | "safari-extension"
+        | "extension"
+        | "ms-browser-extension"
+        | "tauri"
+        | "risuko"
+        | "app" => true,
+        _ => false,
     }
 }
 
@@ -2876,6 +2906,78 @@ mod tests {
         let (_, body) = http(port, "GET", &path, &[], "").await;
         assert!(!body.starts_with("cb("), "{body}");
         server.stop();
+    }
+
+    #[test]
+    fn loopback_host_and_local_app_origin_checks() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("::ffff:127.0.0.1"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("::"));
+        assert!(!is_loopback_host("192.168.1.5"));
+        assert!(!is_loopback_host("my-nas.local"));
+
+        assert!(local_app_origin("chrome-extension://abcdefghijklmnop"));
+        assert!(local_app_origin("moz-extension://1234-5678"));
+        assert!(local_app_origin("safari-web-extension://1234-5678"));
+        assert!(local_app_origin("tauri://localhost"));
+        assert!(local_app_origin("http://tauri.localhost"));
+        assert!(local_app_origin("https://tauri.localhost"));
+        assert!(local_app_origin("risuko://localhost"));
+        assert!(!local_app_origin("evil-scheme://attacker"));
+        assert!(!local_app_origin("https://evil.example"));
+        assert!(!local_app_origin("file:///etc/passwd"));
+        assert!(!local_app_origin("http://user@tauri.localhost"));
+        assert!(!local_app_origin("chrome-extension://id/path"));
+        assert!(!local_app_origin("chrome-extension://id?q=1"));
+    }
+
+    #[tokio::test]
+    async fn non_loopback_rpc_requires_secret() {
+        let (state, _dir) = make_rpc_state("").await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut server = RpcServer::new(
+            "0.0.0.0".into(),
+            0,
+            String::new(),
+            state.manager.clone(),
+            state.events.clone(),
+            tx,
+        );
+        let err = server.start().await.unwrap_err();
+        assert!(err.contains("rpc-secret"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stop_closes_idle_keep_alive_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (state, _dir) = make_rpc_state("").await;
+        let (mut server, port) = serve_state(&state, "").await;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "POST /jsonrpc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{}",
+            VERSION_POST.len(),
+            VERSION_POST
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        server.stop();
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(eof, 0);
     }
 
     #[tokio::test]
