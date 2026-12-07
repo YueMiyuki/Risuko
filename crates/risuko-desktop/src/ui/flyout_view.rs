@@ -3,13 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Enter as InputEnter, Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::input::{Enter as InputEnter, InputEvent, InputState};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    div, px, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
@@ -18,12 +18,13 @@ use serde_json::Value;
 use crate::shell::{os_services, ShellBus, ShellCommand};
 
 use super::motion::{
-    inline_presence, mo_enter, segmented_pill_overlay, smooth_f32, smooth_px, EnterPreset,
+    inline_presence, mo_enter, presence_timing, segmented_pill_overlay, smooth_f32, smooth_px,
+    swap_content, EnterPreset,
 };
 use super::theme::RisukoPalette;
 use super::{
-    control_input, run_on_core, status_bar_color, status_dot_color, task_gid, task_name,
-    task_primary_path, task_progress, task_status, task_u64,
+    control_input, input_is_composing, run_on_core, search_input, status_bar_color,
+    status_dot_color, task_gid, task_name, task_primary_path, task_progress, task_status, task_u64,
 };
 
 pub struct FlyoutView {
@@ -31,7 +32,9 @@ pub struct FlyoutView {
     focus_handle: FocusHandle,
     was_active: bool,
     filter: TaskViewFilter,
+    displayed_filter: TaskViewFilter,
     show_add_bar: bool,
+    adding: bool,
     quick_error: Option<String>,
     search_input: Entity<InputState>,
     quick_url: Entity<InputState>,
@@ -59,6 +62,8 @@ impl FlyoutView {
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.refresh(window, cx);
+                } else if matches!(ev, InputEvent::Focus | InputEvent::Blur) {
+                    cx.notify();
                 }
             },
         );
@@ -85,7 +90,9 @@ impl FlyoutView {
             focus_handle,
             was_active: window.is_window_active(),
             filter: TaskViewFilter::All,
+            displayed_filter: TaskViewFilter::All,
             show_add_bar: false,
+            adding: false,
             quick_error: None,
             search_input,
             quick_url,
@@ -105,7 +112,7 @@ impl FlyoutView {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let seq = self.refresh_seq;
-        let filter = self.filter;
+        let filter = self.displayed_filter;
         let query = self.search_input.read(cx).value().to_string();
         let rx = run_on_core(&self.core, |c| async move {
             c.list_tasks(filter, &query, "", TaskSortBy::Default, false)
@@ -159,31 +166,49 @@ impl FlyoutView {
         .detach();
     }
 
+    fn close_quick_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_add_bar = false;
+        self.quick_error = None;
+        self.quick_url
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
     fn quick_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.quick_url.read(cx).value().to_string();
-        let uri = raw.trim().to_string();
-        if uri.is_empty() {
+        if self.adding || !self.show_add_bar {
             return;
         }
+        let raw = self.quick_url.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
+        self.adding = true;
         self.quick_error = None;
         cx.notify();
         let rx = run_on_core(&self.core, |core| async move {
-            core.add_uri(vec![uri], None, None).await
+            let mut errors = Vec::new();
+            for uri in raw.split_whitespace() {
+                if let Err(e) = core.add_uri(vec![uri.to_owned()], None, None).await {
+                    errors.push(e);
+                }
+            }
+            errors
         });
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
             let _ = this.update_in(cx, |v, window, cx| {
-                match res {
-                    Ok(Ok(_)) => {
-                        v.quick_url.update(cx, |s, cx| s.set_value("", window, cx));
-                        v.show_add_bar = false;
-                        v.quick_error = None;
+                v.adding = false;
+                if let Ok(errors) = res {
+                    if errors.is_empty() {
+                        v.filter = TaskViewFilter::Active;
+                        v.close_quick_add(window, cx);
+                    } else {
+                        v.quick_error = Some(errors.join("; "));
+                    }
+                    if v.filter == v.displayed_filter {
                         v.refresh(window, cx);
                     }
-                    Ok(Err(e)) => {
-                        v.quick_error = Some(e);
-                    }
-                    Err(_) => {}
                 }
                 cx.notify();
             });
@@ -209,6 +234,18 @@ impl Render for FlyoutView {
         let t = self.core.i18n();
         let rtl = t.is_rtl();
         let search_q = self.search_input.read(cx).value().to_string();
+        let (shown, opacity) = swap_content(
+            "fly-list",
+            self.filter,
+            |entering| presence_timing(entering, 120, 100),
+            window,
+            cx,
+        );
+        if shown != self.displayed_filter {
+            self.displayed_filter = shown;
+            self.tasks.clear();
+            self.refresh(window, cx);
+        }
 
         let tabs: &[(TaskViewFilter, &str, IconName, usize)] = &[
             (
@@ -275,9 +312,9 @@ impl Render for FlyoutView {
                     .gap(px(4.))
                     .cursor_pointer()
                     .when(!active, |el| el.hover(|s| s.bg(palette.surface_2)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.filter = flt;
-                        this.refresh(window, cx);
+                        cx.notify();
                     }))
                     .child(Icon::new(icon).size(px(13.)).text_color(if active {
                         palette.primary
@@ -305,7 +342,7 @@ impl Render for FlyoutView {
             .border_color(palette.border)
             .child(tab_inner);
         let add_bar_sample =
-            inline_presence("flyout-quick-add", self.show_add_bar, 140, 100, window, cx);
+            inline_presence("flyout-quick-add", self.show_add_bar, 120, 100, window, cx);
 
         let mut list = v_flex()
             .id("flyout-tasks")
@@ -614,13 +651,18 @@ impl Render for FlyoutView {
             v_flex()
                 .id("flyout-root")
                 .track_focus(&self.focus_handle)
-                .on_key_down(|ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key.eq_ignore_ascii_case("escape") {
-                        if let Some(bus) = cx.try_global::<ShellBus>() {
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                        && !input_is_composing(window, cx)
+                    {
+                        if this.show_add_bar && this.quick_url.focus_handle(cx).is_focused(window) {
+                            this.close_quick_add(window, cx);
+                        } else if let Some(bus) = cx.try_global::<ShellBus>() {
                             bus.send(ShellCommand::HideFlyout);
                         }
+                        cx.stop_propagation();
                     }
-                })
+                }))
                 .size_full()
                 .bg(palette.bg)
                 .border_1()
@@ -667,24 +709,16 @@ impl Render for FlyoutView {
                 .child(tab_bar)
                 .child(
                     div().px(px(10.)).pt(px(8.)).pb(px(4.)).child(
-                        h_flex()
-                            .h(px(30.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .bg(palette.surface_2)
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .size(px(12.))
-                                    .text_color(palette.text_3),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(11.5))
-                                    .child(Input::new(&self.search_input).appearance(false)),
+                        search_input(&self.search_input, palette, 30.)
+                            .text_size(px(12.5))
+                            .bg(gpui_kit::transparent_black())
+                            .focus_bordered(false)
+                            .border_color(
+                                if self.search_input.focus_handle(cx).is_focused(window) {
+                                    palette.border_strong
+                                } else {
+                                    palette.border
+                                },
                             ),
                     ),
                 )
@@ -708,30 +742,45 @@ impl Render for FlyoutView {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .capture_action(cx.listener(
+                                            .on_action(cx.listener(
                                                 |this, ev: &InputEnter, window, cx| {
-                                                    if !ev.secondary && !ev.shift {
+                                                    if !ev.secondary
+                                                        && !ev.shift
+                                                        && !this.quick_url.read(cx).is_composing()
+                                                    {
                                                         cx.stop_propagation();
                                                         this.quick_add(window, cx);
                                                     }
                                                 },
                                             ))
-                                            .child(control_input(&self.quick_url)),
+                                            .child(
+                                                gpui_kit::Styled::h(
+                                                    control_input(&self.quick_url, palette),
+                                                    px(30.),
+                                                )
+                                                .disabled(self.adding || !self.show_add_bar)
+                                                .aria_label(t.t("app.add-task"))
+                                                .px(px(9.))
+                                                .text_size(px(12.5))
+                                                .when(self.quick_error.is_some(), |el| {
+                                                    el.focus_bordered(false)
+                                                        .border_color(palette.danger)
+                                                }),
+                                            ),
                                     )
                                     .child(
-                                        h_flex()
-                                            .id("flyout-add-submit")
-                                            .h(px(32.))
-                                            .px(px(10.))
-                                            .rounded(px(6.))
-                                            .bg(palette.primary)
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .text_color(gpui_kit::white())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.quick_add(window, cx);
-                                            }))
-                                            .child(Icon::new(IconName::Plus).size(px(14.))),
+                                        super::icon_button(
+                                            "flyout-add-submit",
+                                            t.t("app.add-task"),
+                                            30.,
+                                        )
+                                        .disabled(self.adding || !self.show_add_bar)
+                                        .bg(palette.primary)
+                                        .text_color(gpui_kit::white())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.quick_add(window, cx);
+                                        }))
+                                        .child(Icon::new(IconName::Plus).size(px(14.))),
                                     ),
                             )
                             .when_some(self.quick_error.clone(), |bar, err| {
@@ -744,16 +793,18 @@ impl Render for FlyoutView {
                             }),
                     )
                 })
-                .child(mo_enter(
-                    v_flex().flex_1().min_h_0().child(list),
-                    SharedString::from(format!(
-                        "fly-list-{:?}-{}",
-                        self.filter,
-                        self.tasks.is_empty()
-                    )),
-                    EnterPreset::TabEnter,
-                    cx,
-                ))
+                .child(
+                    v_flex()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .opacity(opacity)
+                        .when(shown == self.filter, |el| el.top(px(4. * (1. - opacity))))
+                        .child(list)
+                        .when(shown != self.filter, |el| {
+                            el.child(div().absolute().inset_0().occlude())
+                        }),
+                )
                 .child(
                     h_flex()
                         .px(px(10.))
@@ -768,6 +819,7 @@ impl Render for FlyoutView {
                                 .gap(px(4.))
                                 .child(flyout_icon_btn(
                                     "flyout-pause",
+                                    t.t("task.pause-all-task"),
                                     IconName::Pause,
                                     palette,
                                     false,
@@ -784,6 +836,7 @@ impl Render for FlyoutView {
                                 ))
                                 .child(flyout_icon_btn(
                                     "flyout-resume",
+                                    t.t("task.resume-all-task"),
                                     IconName::Play,
                                     palette,
                                     false,
@@ -800,14 +853,18 @@ impl Render for FlyoutView {
                                 ))
                                 .child(flyout_icon_btn(
                                     "flyout-toggle-add",
+                                    t.t("task.new-task"),
                                     IconName::Plus,
                                     palette,
                                     false,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(|this, _, window, cx| {
                                         this.show_add_bar = !this.show_add_bar;
-                                        if !this.show_add_bar {
-                                            this.quick_error = None;
+                                        if this.show_add_bar {
+                                            this.quick_url.focus_handle(cx).focus(window, cx);
+                                        } else {
+                                            this.focus_handle.focus(window, cx);
                                         }
+                                        this.quick_error = None;
                                         cx.notify();
                                     }),
                                 )),
@@ -817,6 +874,7 @@ impl Render for FlyoutView {
                                 .gap(px(4.))
                                 .child(flyout_icon_btn(
                                     "flyout-open-main",
+                                    t.t("app.show"),
                                     IconName::ExternalLink,
                                     palette,
                                     false,
@@ -829,6 +887,7 @@ impl Render for FlyoutView {
                                 ))
                                 .child(flyout_icon_btn(
                                     "flyout-settings",
+                                    t.t("app.preferences"),
                                     IconName::Settings,
                                     palette,
                                     false,
@@ -842,6 +901,7 @@ impl Render for FlyoutView {
                                 ))
                                 .child(flyout_icon_btn(
                                     "flyout-quit",
+                                    t.t("app.quit"),
                                     IconName::Power,
                                     palette,
                                     true,
@@ -863,30 +923,18 @@ impl Render for FlyoutView {
 
 fn flyout_icon_btn(
     id: &'static str,
+    label: String,
     icon: IconName,
     palette: RisukoPalette,
     danger: bool,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-    h_flex()
-        .id(id)
-        .w(px(28.))
-        .h(px(28.))
-        .rounded(px(6.))
-        .items_center()
-        .justify_center()
+    super::icon_button(id, label, 28.)
         .cursor_pointer()
         .text_color(if danger {
             palette.danger
         } else {
             palette.text_2
-        })
-        .hover(move |s| {
-            s.bg(palette.surface_2).text_color(if danger {
-                palette.danger
-            } else {
-                palette.text_1
-            })
         })
         .on_click(on_click)
         .child(Icon::new(icon).size(px(14.)))

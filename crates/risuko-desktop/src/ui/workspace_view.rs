@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{InputEvent, InputState, SelectAll as InputSelectAll};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::component::Icon;
@@ -13,7 +14,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, hsla, px, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
     WindowControlArea,
 };
@@ -35,7 +36,7 @@ use super::dialogs::modals::{
     render_schedule_dialog, render_script_approval,
 };
 use super::health_view::HealthView;
-use super::motion::{inline_presence, mo_enter, modal_presence, sheet_presence, EnterPreset};
+use super::motion::{inline_presence, modal_presence, overlay_opacity, page_swap, sheet_presence};
 use super::preferences_view::PreferencesView;
 use super::share_view::ShareView;
 use super::sidebar::{render_sidebar, SidebarCallbacks, SidebarProps};
@@ -62,7 +63,6 @@ enum ActiveModal {
         minutes_input: Entity<InputState>,
     },
     About {
-        update_status: Option<String>,
         copied: bool,
     },
     ConfirmQuit,
@@ -106,6 +106,7 @@ impl ActiveModal {
 pub struct WorkspaceView {
     core: Arc<RisukoCore>,
     focus_handle: FocusHandle,
+    modal_focus: FocusHandle,
     section: NavSection,
     sidebar_collapsed: bool,
     filter: TaskViewFilter,
@@ -134,6 +135,7 @@ pub struct WorkspaceView {
     legal_terms_focus: FocusHandle,
     legal_privacy_focus: FocusHandle,
     toasts: Entity<ToastHost>,
+    update_status: Option<String>,
     external_pauses: BTreeSet<String>,
     clipboard_notice_pending: bool,
     search_input: Entity<InputState>,
@@ -318,6 +320,7 @@ impl WorkspaceView {
         let mut ws = Self {
             core,
             focus_handle: cx.focus_handle(),
+            modal_focus: cx.focus_handle(),
             section: NavSection::Tasks,
             sidebar_collapsed,
             filter: TaskViewFilter::All,
@@ -346,6 +349,7 @@ impl WorkspaceView {
             legal_terms_focus,
             legal_privacy_focus,
             toasts: ToastHost::mount(window, cx),
+            update_status: None,
             external_pauses: BTreeSet::new(),
             clipboard_notice_pending: cfg
                 .get("clipboard-watch")
@@ -841,24 +845,11 @@ impl WorkspaceView {
                 self.refresh_after(rx, window, cx);
             }
             ShellCommand::CheckForUpdates => {
-                let t = self.core.i18n();
-                self.open_modal(
-                    ActiveModal::About {
-                        update_status: Some(t.t("app.update-checking")),
-                        copied: false,
-                    },
-                    cx,
-                );
+                self.open_modal(ActiveModal::About { copied: false }, cx);
                 self.run_update_check(window, cx);
             }
             ShellCommand::ShowAbout => {
-                self.open_modal(
-                    ActiveModal::About {
-                        update_status: None,
-                        copied: false,
-                    },
-                    cx,
-                );
+                self.open_modal(ActiveModal::About { copied: false }, cx);
             }
             ShellCommand::ConfirmQuit => {
                 if self.modal_open && matches!(self.modal, Some(ActiveModal::ConfirmQuit)) {
@@ -1085,12 +1076,8 @@ impl WorkspaceView {
                     Ok(Err(e)) => format!("{}: {e}", t.t("app.update-error")),
                     Err(_) => t.t("app.update-cancelled"),
                 };
-                if ws.modal_open {
-                    if let Some(ActiveModal::About { update_status, .. }) = &mut ws.modal {
-                        *update_status = Some(status);
-                        cx.notify();
-                    }
-                }
+                ws.update_status = Some(status);
+                cx.notify();
             });
         })
         .detach();
@@ -1221,7 +1208,7 @@ impl WorkspaceView {
                 });
             })
         });
-        self.focus_handle.focus(window, cx);
+        self.modal_focus.focus(window, cx);
         self.open_modal(ActiveModal::CreateTorrent(view), cx);
     }
 
@@ -1249,7 +1236,7 @@ impl WorkspaceView {
                 },
             )
         });
-        self.focus_handle.focus(window, cx);
+        self.modal_focus.focus(window, cx);
         self.open_modal(ActiveModal::EditTask(view), cx);
     }
 
@@ -1259,7 +1246,7 @@ impl WorkspaceView {
             s.set_value("30", window, cx);
             s
         });
-        self.focus_handle.focus(window, cx);
+        input.focus_handle(cx).focus(window, cx);
         self.open_modal(
             ActiveModal::Schedule {
                 gid,
@@ -1271,6 +1258,7 @@ impl WorkspaceView {
 
     fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
+        self.modal_focus.focus(window, cx);
         let view = cx.new(|cx| {
             LoginDialogView::new(self.core.clone(), window, cx, move |window, cx| {
                 let _ = weak.update(cx, |ws, cx| {
@@ -1279,7 +1267,6 @@ impl WorkspaceView {
                 });
             })
         });
-        self.focus_handle.focus(window, cx);
         self.open_modal(ActiveModal::Login(view), cx);
     }
 
@@ -1412,13 +1399,7 @@ impl Render for WorkspaceView {
                 }),
                 on_open_about: Box::new(move |_, cx| {
                     let _ = w_about.update(cx, |ws, cx| {
-                        ws.open_modal(
-                            ActiveModal::About {
-                                update_status: None,
-                                copied: false,
-                            },
-                            cx,
-                        );
+                        ws.open_modal(ActiveModal::About { copied: false }, cx);
                     });
                 }),
             },
@@ -1452,7 +1433,8 @@ impl Render for WorkspaceView {
             None
         };
 
-        let main_pane = match self.section {
+        let (page, opacity, offset) = page_swap("workspace-page", self.section, window, cx);
+        let main_pane = match page {
             NavSection::Tasks => {
                 let w1 = weak.clone();
                 let w2 = weak.clone();
@@ -1793,6 +1775,7 @@ impl Render for WorkspaceView {
         let sheet_should_open =
             !inline_detail_mode && self.detail_open && self.detail_panel.is_some();
         let sheet_sample = sheet_presence("task-detail-sheet", sheet_should_open, window, cx);
+        let sheet_shade = overlay_opacity("sheet-backdrop", sheet_should_open, window, cx);
         if !self.detail_open
             && !sheet_sample.should_render()
             && !inline_detail_sample.should_render()
@@ -1809,7 +1792,7 @@ impl Render for WorkspaceView {
                     .id("task-detail-sheet-overlay")
                     .absolute()
                     .inset_0()
-                    .bg(hsla(0.0, 0.0, 0.0, 0.80 * p))
+                    .bg(hsla(0.0, 0.0, 0.0, sheet_shade))
                     .when(self.detail_open, |el| {
                         el.occlude()
                             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -1827,6 +1810,7 @@ impl Render for WorkspaceView {
                             .top_0()
                             .bottom_0()
                             .w(px(drawer_w))
+                            .opacity(p)
                             .when(!rtl, |el| el.right(-offset))
                             .when(rtl, |el| el.left(-offset))
                             .shadow_xl()
@@ -1838,8 +1822,11 @@ impl Render for WorkspaceView {
             None
         };
 
+        let modal_shade = overlay_opacity("modal-backdrop", self.modal_open, window, cx);
         let modal_sample = modal_presence(
-            "workspace-modal",
+            self.modal
+                .as_ref()
+                .map_or("no-modal", ActiveModal::kind_key),
             self.modal_open && self.modal.is_some(),
             window,
             cx,
@@ -1850,7 +1837,6 @@ impl Render for WorkspaceView {
         let modal_overlay = if modal_sample.should_render() {
             self.modal.as_ref().map(|m| {
                 let p = modal_sample.progress.clamp(0.0, 1.0);
-                let kind_key = m.kind_key();
                 let content = match m {
                     ActiveModal::AddTask(v) => v.clone().into_any_element(),
                     ActiveModal::CreateTorrent(v) => v.clone().into_any_element(),
@@ -1913,17 +1899,14 @@ impl Render for WorkspaceView {
                         )
                         .into_any_element()
                     }
-                    ActiveModal::About {
-                        update_status,
-                        copied,
-                    } => {
+                    ActiveModal::About { copied } => {
                         let w_upd = weak.clone();
                         let w_cp = weak.clone();
                         let w_cls = weak.clone();
                         render_about_dialog(
                             &t,
                             palette,
-                            update_status.clone(),
+                            self.update_status.clone(),
                             *copied,
                             Rc::new(move |window, cx| {
                                 let _ = w_upd.update(cx, |ws, cx| {
@@ -2176,14 +2159,16 @@ impl Render for WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(hsla(0.0, 0.0, 0.0, 0.45 * p))
+                    .bg(hsla(0.0, 0.0, 0.0, modal_shade))
                     .when(self.modal_open, |el| {
                         el.occlude()
                             .on_scroll(|_, _, cx| cx.stop_propagation())
                             .on_click(move |_, window, cx| {
                                 let _ = w_backdrop.update(cx, |ws, cx| {
                                     ws.dismiss_modal_outside(cx);
-                                    ws.focus_handle.focus(window, cx);
+                                    if !ws.modal_open {
+                                        ws.focus_handle.focus(window, cx);
+                                    }
                                 });
                             })
                     })
@@ -2192,16 +2177,11 @@ impl Render for WorkspaceView {
                         div()
                             .id("workspace-modal-card")
                             .relative()
-                            .when(!self.modal_open, |el| {
-                                el.top(px((1.0 - p) * 6.0)).opacity(p)
-                            })
+                            .top(px((1. - p) * if self.modal_open { 4. } else { 2. }))
+                            .opacity(p)
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(mo_enter(
-                                div().child(content),
-                                SharedString::from(format!("workspace-modal-kind-{kind_key}")),
-                                EnterPreset::DialogEnter,
-                                cx,
-                            )),
+                            .child(content)
+                            .focus_trap("modal-input-focus", &self.modal_focus),
                     )
             })
         } else {
@@ -2317,17 +2297,19 @@ impl Render for WorkspaceView {
                     .overflow_hidden()
                     .bg(palette.bg)
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .pt(px(36.))
-                            .child(mo_enter(
-                                v_flex().flex_1().min_h_0().w_full().child(main_pane),
-                                SharedString::from(format!("workspace-page-{:?}", self.section)),
-                                EnterPreset::PageEnter,
-                                cx,
-                            )),
+                        v_flex().flex_1().min_h_0().w_full().pt(px(36.)).child(
+                            v_flex()
+                                .relative()
+                                .top(offset)
+                                .opacity(opacity)
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(main_pane)
+                                .when(page != self.section, |el| {
+                                    el.child(div().absolute().inset_0().occlude())
+                                }),
+                        ),
                     )
                     .child(content_topbar)
                     .when_some(sheet_overlay, |el, ov| el.child(ov)),
@@ -2349,16 +2331,22 @@ impl Render for WorkspaceView {
                 if !this.legal_accepted {
                     return;
                 }
-                if this.toasts.update(cx, |host, cx| {
-                    host.key(&ev.keystroke.key, ev.keystroke.modifiers.alt, window, cx)
-                }) {
+                if !super::input_is_composing(window, cx)
+                    && this.toasts.update(cx, |host, cx| {
+                        host.key(&ev.keystroke.key, ev.keystroke.modifiers.alt, window, cx)
+                    })
+                {
                     cx.stop_propagation();
                     return;
                 }
-                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                    && !super::input_is_composing(window, cx)
+                {
                     if this.modal_open {
                         this.dismiss_modal_outside(cx);
-                        this.focus_handle.focus(window, cx);
+                        if !this.modal_open {
+                            this.focus_handle.focus(window, cx);
+                        }
                     } else if this.open_toolbar_menu.is_some() {
                         this.open_toolbar_menu = None;
                         cx.notify();

@@ -906,7 +906,7 @@ pub fn render_tasks_view(
         .child(mo_enter(
             header,
             "tasks-header",
-            EnterPreset::TitleSwap,
+            EnterPreset::HeaderEnter,
             cx,
         ))
         .child(sub_toolbar)

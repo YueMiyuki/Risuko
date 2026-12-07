@@ -279,7 +279,7 @@ pub fn render_schedule_dialog(
                         .text_color(palette.text_2)
                         .child(t.t("task.schedule-pick-time")),
                 )
-                .child(control_input(minutes_input)),
+                .child(control_input(minutes_input, palette)),
         )
         .child(
             h_flex()

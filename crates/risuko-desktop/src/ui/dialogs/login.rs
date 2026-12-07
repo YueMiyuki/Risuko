@@ -1,17 +1,22 @@
 use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::base::animation::cubic_bezier;
+use gpui_kit::base::motion::Transition;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Enter as InputEnter, InputState};
+use gpui_kit::component::input::{Enter as InputEnter, InputContentType, InputState};
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px, relative, App, AppContext as _, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
-use crate::ui::motion::{mo_enter, spinning_icon, EnterPreset};
+use crate::ui::motion::{mo_enter, spinning_icon, swap_content, EnterPreset};
 use crate::ui::theme::RisukoPalette;
 use crate::ui::{control_input, run_on_core, BoxUiAction};
 
@@ -20,6 +25,7 @@ pub struct LoginDialogView {
     email_input: Entity<InputState>,
     code_input: Entity<InputState>,
     otp_sent: bool,
+    focus_on_step: bool,
     link_only: bool,
     busy: bool,
     github_waiting: bool,
@@ -38,13 +44,19 @@ impl LoginDialogView {
         let email_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t.t("sync.login-email-placeholder")));
         let code_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t.t("sync.login-verify-code-placeholder"))
+            InputState::new(window, cx)
+                .placeholder(t.t("sync.login-verify-code-placeholder"))
+                .validate(|value, _| value.chars().count() <= 6)
         });
+        if !core.auth_snapshot().is_logged_in {
+            email_input.focus_handle(cx).focus(window, cx);
+        }
         Self {
             core,
             email_input,
             code_input,
             otp_sent: false,
+            focus_on_step: false,
             link_only: false,
             busy: false,
             github_waiting: false,
@@ -61,7 +73,7 @@ impl LoginDialogView {
     }
 
     fn send_otp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.otp_sent {
             return;
         }
         let email = self.email_input.read(cx).value().trim().to_string();
@@ -86,6 +98,7 @@ impl LoginDialogView {
                     Ok(Ok(link_only)) => {
                         v.otp_sent = true;
                         v.link_only = link_only;
+                        v.focus_on_step = !link_only;
                         let key = if link_only {
                             "sync.login-link-only"
                         } else {
@@ -103,7 +116,7 @@ impl LoginDialogView {
     }
 
     fn verify_otp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || !self.otp_sent || self.link_only {
             return;
         }
         let email = self.email_input.read(cx).value().trim().to_string();
@@ -137,7 +150,7 @@ impl LoginDialogView {
 }
 
 impl Render for LoginDialogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
         let auth = self.core.auth_snapshot();
@@ -243,7 +256,26 @@ impl Render for LoginDialogView {
                         )
                     })
                     .when(!auth.is_logged_in, |col| {
-                        let step_body = if self.otp_sent {
+                        let (code_step, opacity) = swap_content(
+                            "login-step",
+                            self.otp_sent,
+                            |_| {
+                                Transition::new(Duration::from_millis(250))
+                                    .ease(cubic_bezier(0.25, 0.1, 0.25, 1.))
+                            },
+                            window,
+                            cx,
+                        );
+                        let entering = code_step == self.otp_sent;
+                        if entering && std::mem::take(&mut self.focus_on_step) {
+                            let input = if code_step {
+                                &self.code_input
+                            } else {
+                                &self.email_input
+                            };
+                            input.focus_handle(cx).focus(window, cx);
+                        }
+                        let step_body = if code_step {
                             v_flex()
                                 .gap(px(10.))
                                 .when(!self.link_only, |col| {
@@ -255,15 +287,23 @@ impl Render for LoginDialogView {
                                     )
                                     .child(
                                         div()
-                                            .capture_action(cx.listener(
+                                            .on_action(cx.listener(
                                                 |this, ev: &InputEnter, window, cx| {
-                                                    if !ev.secondary && !ev.shift {
+                                                    if !ev.secondary
+                                                        && !ev.shift
+                                                        && !this.code_input.read(cx).is_composing()
+                                                    {
                                                         cx.stop_propagation();
                                                         this.verify_otp(window, cx);
                                                     }
                                                 },
                                             ))
-                                            .child(control_input(&self.code_input)),
+                                            .child(
+                                                control_input(&self.code_input, palette)
+                                                    .text_center()
+                                                    .text_size(px(18.))
+                                                    .content_type(InputContentType::OneTimeCode),
+                                            ),
                                     )
                                 })
                                 .child(
@@ -285,6 +325,7 @@ impl Render for LoginDialogView {
                                                 .text_color(palette.text_1)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.otp_sent = false;
+                                                    this.focus_on_step = true;
                                                     this.link_only = false;
                                                     this.status_msg = None;
                                                     cx.notify();
@@ -337,15 +378,21 @@ impl Render for LoginDialogView {
                                 )
                                 .child(
                                     div()
-                                        .capture_action(cx.listener(
+                                        .on_action(cx.listener(
                                             |this, ev: &InputEnter, window, cx| {
-                                                if !ev.secondary && !ev.shift {
+                                                if !ev.secondary
+                                                    && !ev.shift
+                                                    && !this.email_input.read(cx).is_composing()
+                                                {
                                                     cx.stop_propagation();
                                                     this.send_otp(window, cx);
                                                 }
                                             },
                                         ))
-                                        .child(control_input(&self.email_input)),
+                                        .child(
+                                            control_input(&self.email_input, palette)
+                                                .content_type(InputContentType::EmailAddress),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
@@ -426,12 +473,23 @@ impl Render for LoginDialogView {
                                         .child(t.t("sync.login-github")),
                                 )
                         };
-                        col.child(mo_enter(
-                            step_body,
-                            SharedString::from(format!("login-step-{}", self.otp_sent)),
-                            EnterPreset::TabEnter,
-                            cx,
-                        ))
+                        let direction = if code_step != t.is_rtl() { 1. } else { -1. };
+                        col.child(
+                            div()
+                                .relative()
+                                .min_h(px(220.))
+                                .overflow_hidden()
+                                .child(
+                                    step_body
+                                        .relative()
+                                        .w_full()
+                                        .left(relative(direction * (1. - opacity)))
+                                        .opacity(opacity),
+                                )
+                                .when(!entering, |el| {
+                                    el.child(div().absolute().inset_0().occlude())
+                                }),
+                        )
                     })
                     .when_some(self.status_msg.clone(), |col, msg| {
                         col.child(mo_enter(

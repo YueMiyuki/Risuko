@@ -16,7 +16,9 @@ use risuko_core::RisukoCore;
 use crate::shell::os_services;
 
 use super::log_inspector::LogInspectorView;
-use super::motion::{inline_presence, modal_presence, spinning_icon};
+use super::motion::{
+    inline_presence, mo_enter, modal_presence, overlay_opacity, spinning_icon, EnterPreset,
+};
 use super::run_on_core;
 use super::theme::RisukoPalette;
 use super::BoxAppActionArg;
@@ -604,6 +606,7 @@ impl Render for HealthView {
         }
 
         let log_sample = modal_presence("log-inspector-modal", self.show_logs, window, cx);
+        let shade = overlay_opacity("log-backdrop", self.show_logs, window, cx);
         let log_modal = log_sample.should_render().then(|| {
             let p = log_sample.progress.clamp(0.0, 1.0);
             let win_size = window.viewport_size();
@@ -618,7 +621,7 @@ impl Render for HealthView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(hsla(0.0, 0.0, 0.0, 0.50 * p))
+                .bg(hsla(0.0, 0.0, 0.0, shade))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.show_logs = false;
                     cx.notify();
@@ -627,7 +630,7 @@ impl Render for HealthView {
                     div()
                         .id("log-modal-card")
                         .relative()
-                        .top(px((1.0 - p) * 6.0))
+                        .top(px((1. - p) * if self.show_logs { 4. } else { 2. }))
                         .opacity(p)
                         .w(px(modal_w))
                         .h(px(modal_h))
@@ -648,7 +651,12 @@ impl Render for HealthView {
             .h_full()
             .min_w_0()
             .bg(palette.bg)
-            .child(header)
+            .child(mo_enter(
+                header,
+                "health-header",
+                EnterPreset::HeaderEnter,
+                cx,
+            ))
             .when_some(self.notice.clone(), |col, msg| {
                 col.child(
                     div()

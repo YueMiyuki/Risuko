@@ -1,7 +1,8 @@
+use crate::ui::toast::Tone;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -13,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::ui::motion::{mo_enter, segmented_pill_overlay, EnterPreset};
 use crate::ui::theme::RisukoPalette;
-use crate::ui::{control_input, run_on_core, task_is_bt, BoxUiAction};
+use crate::ui::{control_input, control_textarea, run_on_core, task_is_bt, BoxUiAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditTab {
@@ -31,7 +32,7 @@ pub struct EditTaskView {
     tab: EditTab,
     out_input: Entity<InputState>,
     dir_input: Entity<InputState>,
-    uri_input: Entity<InputState>,
+    uri_input: Entity<TextareaState>,
     trackers_input: Entity<TextareaState>,
     dl_limit_input: Entity<InputState>,
     ul_limit_input: Entity<InputState>,
@@ -48,7 +49,7 @@ pub struct EditTaskView {
     initial_seed_ratio: String,
     initial_seed_time: String,
     busy: bool,
-    error: Option<String>,
+
     on_done: BoxUiAction,
     on_cancel: BoxUiAction,
 }
@@ -66,11 +67,13 @@ impl EditTaskView {
         let out_input = cx.new(|cx| InputState::new(window, cx).placeholder(t.t("task.task-out")));
         let dir_input = cx.new(|cx| InputState::new(window, cx).placeholder(t.t("task.task-dir")));
         let uri_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t.t("task.edit-primary-uri-placeholder"))
+            TextareaState::new(window, cx)
+                .rows(2)
+                .placeholder(t.t("task.edit-primary-uri-placeholder"))
         });
         let trackers_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .rows(4)
+                .rows(5)
                 .placeholder(t.t("task.edit-trackers-hint"))
         });
         let dl_limit_input = cx.new(|cx| {
@@ -107,7 +110,7 @@ impl EditTaskView {
             initial_seed_ratio: String::new(),
             initial_seed_time: String::new(),
             busy: false,
-            error: None,
+
             on_done: Box::new(on_done),
             on_cancel: Box::new(on_cancel),
         };
@@ -281,13 +284,14 @@ impl EditTaskView {
         }
 
         if opts.is_empty() && patch.is_empty() {
+            Tone::Info.msg(self.core.i18n().t("task.edit-no-changes"), cx);
             (self.on_done)(window, cx);
             return;
         }
 
         let gid = self.gid.clone();
         self.busy = true;
-        self.error = None;
+
         cx.notify();
         let rx = run_on_core(&self.core, |core| async move {
             if !opts.is_empty() {
@@ -303,9 +307,12 @@ impl EditTaskView {
             let _ = this.update_in(cx, |v, window, cx| {
                 v.busy = false;
                 match res {
-                    Ok(Ok(())) => (v.on_done)(window, cx),
+                    Ok(Ok(())) => {
+                        Tone::Success.msg(v.core.i18n().t("task.edit-success"), cx);
+                        (v.on_done)(window, cx);
+                    }
                     Ok(Err(e)) => {
-                        v.error = Some(e);
+                        Tone::Error.msg(e, cx);
                         cx.notify();
                     }
                     Err(_) => {}
@@ -390,11 +397,17 @@ impl Render for EditTaskView {
                 .child(field_box(&t.t("task.task-dir"), &self.dir_input, palette)),
             EditTab::Sources => v_flex()
                 .gap(px(10.))
-                .child(field_box(
-                    &t.t("task.edit-primary-uri"),
-                    &self.uri_input,
-                    palette,
-                ))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_2)
+                        .child(t.t("task.edit-primary-uri")),
+                )
+                .child(
+                    control_textarea(&self.uri_input, palette)
+                        .aria_label(t.t("task.edit-primary-uri"))
+                        .font_family(crate::ui::theme::font_family_for_pref("mono")),
+                )
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -403,7 +416,10 @@ impl Render for EditTaskView {
                 ),
             EditTab::Trackers => v_flex()
                 .gap(px(8.))
-                .child(Textarea::new(&self.trackers_input))
+                .child(
+                    control_textarea(&self.trackers_input, palette)
+                        .font_family(crate::ui::theme::font_family_for_pref("mono")),
+                )
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -494,15 +510,7 @@ impl Render for EditTaskView {
                         SharedString::from(format!("edit-tab-body-{:?}", self.tab)),
                         EnterPreset::TabEnter,
                         cx,
-                    ))
-                    .when_some(self.error.clone(), |col, e| {
-                        col.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(palette.danger)
-                                .child(e),
-                        )
-                    }),
+                    )),
             )
             .child(
                 h_flex()
@@ -565,5 +573,5 @@ fn field_box(label: &str, state: &Entity<InputState>, palette: RisukoPalette) ->
                 .text_color(palette.text_2)
                 .child(label.to_string()),
         )
-        .child(control_input(state))
+        .child(control_input(state, palette).aria_label(label.to_owned()))
 }

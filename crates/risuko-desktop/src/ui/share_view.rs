@@ -1,3 +1,4 @@
+use crate::ui::toast::Tone;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,7 +48,7 @@ pub struct ShareView {
     transfers: Vec<ShareTransfer>,
     resolved: Option<ResolvedShareSession>,
     cached_qr: Option<(String, Arc<QrMatrix>)>,
-    status_msg: Option<String>,
+
     busy: ShareBusy,
     on_open_login: BoxUiAction,
 }
@@ -70,7 +71,7 @@ impl ShareView {
             transfers,
             resolved: None,
             cached_qr: None,
-            status_msg: None,
+
             busy: ShareBusy::None,
             on_open_login: Box::new(on_open_login),
         }
@@ -122,7 +123,7 @@ impl ShareView {
         }
         let paths = self.staged_paths.clone();
         self.busy = ShareBusy::Sending;
-        self.status_msg = None;
+
         cx.notify();
         let rx = run_on_core(&self.core, |core| async move {
             core.share_start_send(paths).await
@@ -136,7 +137,7 @@ impl ShareView {
                         view.staged_paths.clear();
                         view.transfers = view.core.share_list();
                     }
-                    Ok(Err(e)) => view.status_msg = Some(e),
+                    Ok(Err(e)) => Tone::Error.msg(e, cx),
                     Err(_) => {}
                 }
                 cx.notify();
@@ -154,7 +155,7 @@ impl ShareView {
             return;
         }
         self.busy = ShareBusy::LookingUp;
-        self.status_msg = None;
+
         self.resolved = None;
         cx.notify();
         let rx = run_on_core(&self.core, |core| async move {
@@ -166,7 +167,7 @@ impl ShareView {
                 view.busy = ShareBusy::None;
                 match res {
                     Ok(Ok(session)) => view.resolved = Some(session),
-                    Ok(Err(e)) => view.status_msg = Some(e),
+                    Ok(Err(e)) => Tone::Error.msg(e, cx),
                     Err(_) => {}
                 }
                 cx.notify();
@@ -183,7 +184,7 @@ impl ShareView {
             return;
         };
         self.busy = ShareBusy::Receiving;
-        self.status_msg = None;
+
         cx.notify();
         let core = self.core.clone();
         let paths_rx = prompt_directory(cx);
@@ -213,7 +214,7 @@ impl ShareView {
                         });
                         view.transfers = view.core.share_list();
                     }
-                    Ok(Err(e)) => view.status_msg = Some(e),
+                    Ok(Err(e)) => Tone::Error.msg(e, cx),
                     Err(_) => {}
                 }
                 cx.notify();
@@ -572,6 +573,12 @@ impl Render for ShareView {
                                                                         code_cp.clone(),
                                                                         cx,
                                                                     );
+                                                                    Tone::Success.msg(
+                                                                        this.core
+                                                                            .i18n()
+                                                                            .t("share.copied"),
+                                                                        cx,
+                                                                    );
                                                                 },
                                                             ))
                                                             .child(
@@ -614,6 +621,12 @@ impl Render for ShareView {
                                                                         copy_to_clipboard(
                                                                             &this.core,
                                                                             url_cp.clone(),
+                                                                            cx,
+                                                                        );
+                                                                        Tone::Success.msg(
+                                                                            this.core
+                                                                                .i18n()
+                                                                                .t("share.copied"),
                                                                             cx,
                                                                         );
                                                                     },
@@ -911,15 +924,18 @@ impl Render for ShareView {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .capture_action(cx.listener(
+                                        .on_action(cx.listener(
                                             |this, ev: &InputEnter, window, cx| {
-                                                if !ev.secondary && !ev.shift {
+                                                if !ev.secondary
+                                                    && !ev.shift
+                                                    && !this.receive_input.read(cx).is_composing()
+                                                {
                                                     cx.stop_propagation();
                                                     this.lookup_receive(window, cx);
                                                 }
                                             },
                                         ))
-                                        .child(control_input(&self.receive_input)),
+                                        .child(control_input(&self.receive_input, palette)),
                                 )
                                 .child(
                                     h_flex()
@@ -1326,25 +1342,18 @@ impl Render for ShareView {
             }
         }
 
-        if let Some(msg) = &self.status_msg {
-            center = center.child(mo_enter(
-                div()
-                    .text_size(px(12.))
-                    .text_color(palette.danger)
-                    .child(msg.clone()),
-                "share-status-msg",
-                EnterPreset::Fade,
-                cx,
-            ));
-        }
-
         v_flex()
             .id("share-view")
             .flex_1()
             .h_full()
             .min_w_0()
             .bg(palette.bg)
-            .child(header)
+            .child(mo_enter(
+                header,
+                "share-header",
+                EnterPreset::HeaderEnter,
+                cx,
+            ))
             .child(
                 v_flex()
                     .id("share-scroll")

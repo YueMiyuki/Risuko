@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::Icon;
+use gpui_kit::component::input::{AnyInputState, Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::{Icon, WindowExt as _};
 use gpui_kit::{px, App, Entity, Hsla, PathPromptOptions, Styled, Window};
 use risuko_core::RisukoCore;
 use serde_json::Value;
@@ -91,22 +91,38 @@ where
     core.runtime_handle().spawn(fut);
 }
 
-pub fn control_input(state: &Entity<InputState>) -> Input {
-    let mut input = Input::new(state);
-    let style = Styled::style(&mut input);
-    style.size.height = Some(px(32.).into());
-    style.padding.top = Some(px(0.).into());
-    style.padding.bottom = Some(px(0.).into());
-    input
+fn header_value(text: &str) -> String {
+    text.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-pub fn control_input_sm(state: &Entity<InputState>) -> Input {
-    let mut input = Input::new(state);
-    let style = Styled::style(&mut input);
-    style.size.height = Some(px(28.).into());
-    style.padding.top = Some(px(0.).into());
-    style.padding.bottom = Some(px(0.).into());
-    input
+fn field_surface(palette: RisukoPalette) -> Hsla {
+    if palette.is_dark {
+        palette.border_strong.opacity(0.3)
+    } else {
+        gpui_kit::transparent_black()
+    }
+}
+
+pub fn control_input(state: &Entity<InputState>, palette: RisukoPalette) -> Input {
+    Styled::h(Input::new(state), px(36.))
+        .min_w_0()
+        .px(px(12.))
+        .py_0()
+        .bg(field_surface(palette))
+        .border_color(palette.border)
+        .text_size(px(14.))
+}
+
+pub fn control_textarea(state: &Entity<TextareaState>, palette: RisukoPalette) -> Textarea {
+    Textarea::new(state)
+        .min_w_0()
+        .min_h(px(64.))
+        .bg(field_surface(palette))
+        .text_size(px(12.))
 }
 
 pub fn search_input(state: &Entity<InputState>, palette: RisukoPalette, height: f32) -> Input {
@@ -123,6 +139,14 @@ pub fn search_input(state: &Entity<InputState>, palette: RisukoPalette, height: 
                 .text_color(palette.text_3),
         )
         .cleanable(true)
+}
+
+pub fn input_is_composing(window: &mut Window, cx: &mut App) -> bool {
+    match window.focused_input(cx) {
+        Some(AnyInputState::Input(s)) => s.read(cx).is_composing(),
+        Some(AnyInputState::Textarea(s)) => s.read(cx).is_composing(),
+        _ => false,
+    }
 }
 
 pub(super) fn icon_button(id: impl Into<gpui_kit::ElementId>, label: String, size: f32) -> Button {

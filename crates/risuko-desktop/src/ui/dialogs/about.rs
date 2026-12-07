@@ -1,14 +1,16 @@
+use std::time::Duration;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, img, px, rgba, App, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    div, img, px, rgba, Animation, AnimationExt as _, App, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 use risuko_core::i18n::I18n;
 
 use crate::shell::os_services;
-use crate::ui::motion::{mo_enter, spinning_icon, EnterPreset};
+use crate::ui::motion::{risuko_ease_out, spinning_icon};
 use crate::ui::theme::RisukoPalette;
 use crate::ui::UiAction;
 
@@ -47,21 +49,24 @@ pub fn render_about_dialog(
         );
     }
 
-    let logo_box = mo_enter(
+    let logo_box = h_flex().size(px(60.)).justify_center().child(
         h_flex()
-            .w(px(60.))
-            .h(px(60.))
             .rounded(px(16.))
             .bg(palette.surface_1)
             .border_1()
             .border_color(palette.border_strong)
             .shadow_md()
-            .items_center()
             .justify_center()
-            .child(img("logo.svg").size(px(40.))),
-        "about-logo-pop",
-        EnterPreset::LogoPop,
-        cx,
+            .with_animation(
+                "about-logo-pop",
+                Animation::new(Duration::from_millis(420)).with_easing(risuko_ease_out()),
+                |el, p| {
+                    let scale = 0.86 + 0.14 * p;
+                    el.size(px(60. * scale))
+                        .opacity(p)
+                        .child(img("logo.svg").size(px(40. * scale)))
+                },
+            ),
     );
 
     let checking = update_status.as_deref() == Some(t.t("app.update-checking").as_str());

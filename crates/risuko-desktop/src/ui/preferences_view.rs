@@ -1,3 +1,4 @@
+use crate::ui::toast::Tone;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -7,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{InputContentType, InputEvent, InputState, TextareaState};
 use gpui_kit::component::select::{Select, SelectState};
 use gpui_kit::component::{h_flex, v_flex, Icon, IndexPath, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -33,10 +34,14 @@ use crate::shell::os_services;
 use crate::shell::protocol_handlers::{self, DefaultProtocolClients};
 
 use super::motion::{
-    glide_pill, inline_presence, mo_enter, segmented_pill_overlay, spinning_icon, EnterPreset,
+    glide_pill, inline_presence, mo_enter, page_swap, segmented_pill_overlay, spinning_icon,
+    EnterPreset,
 };
 use super::theme::{apply_risuko_theme, font_family_for_pref, font_size_for_pref, RisukoPalette};
-use super::{control_input, copy_to_clipboard, prompt_directory, run_on_core, BoxUiAction, Choice};
+use super::{
+    control_input, control_textarea, copy_to_clipboard, prompt_directory, run_on_core,
+    search_input, BoxUiAction, Choice,
+};
 
 const SYNC_CATEGORY_IDS: &[&str] = &[
     "appearance",
@@ -162,11 +167,11 @@ pub struct PreferencesView {
     search_input: Entity<InputState>,
     dir_input: Entity<InputState>,
     proxy_input: Entity<InputState>,
-    no_proxy_input: Entity<InputState>,
+    no_proxy_input: Entity<TextareaState>,
     p2p_proxy_input: Entity<InputState>,
-    p2p_no_proxy_input: Entity<InputState>,
+    p2p_no_proxy_input: Entity<TextareaState>,
     doh_url_input: Entity<InputState>,
-    bt_tracker_input: Entity<InputState>,
+    bt_tracker_input: Entity<TextareaState>,
     rpc_host: Entity<SelectState<Vec<Choice<String>>>>,
     rpc_port_input: Entity<InputState>,
     rpc_secret_input: Entity<InputState>,
@@ -181,7 +186,7 @@ pub struct PreferencesView {
     ed2k_port_input: Entity<InputState>,
     seed_ratio_input: Entity<InputState>,
     seed_time_input: Entity<InputState>,
-    ua_input: Entity<InputState>,
+    ua_input: Entity<TextareaState>,
     cookie_url_input: Entity<InputState>,
     sync_server_input: Entity<InputState>,
     script_cmd_input: Entity<InputState>,
@@ -208,7 +213,7 @@ pub struct PreferencesView {
     upload_rules: Vec<UploadRule>,
     upload_jobs_count: usize,
     confirm_action: Option<PrefConfirmAction>,
-    status_notice: Option<String>,
+
     busy: bool,
     on_config_changed: BoxUiAction,
     on_open_login: BoxUiAction,
@@ -298,28 +303,51 @@ impl PreferencesView {
 
         let search_ph = t.t("preferences.search-placeholder");
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder(search_ph));
+        cx.subscribe(&search_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let dir_input = mk("/Downloads", "dir", window, cx);
         let proxy_input = mk_val("http://127.0.0.1:7890", init_http_server, window, cx);
-        let no_proxy_input = mk_val("localhost, 127.0.0.1", init_http_bypass, window, cx);
+        let multiline = |ph: String, val: String, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(2)
+                    .placeholder(ph)
+                    .default_value(val)
+            })
+        };
+        let bypass_hint = t.t("preferences.proxy-bypass-input-tips");
+        let no_proxy_input = multiline(bypass_hint.clone(), init_http_bypass, window, cx);
         let p2p_proxy_input = mk_val("socks5://127.0.0.1:1080", init_p2p_server, window, cx);
-        let p2p_no_proxy_input = mk_val("localhost, 127.0.0.1", init_p2p_bypass, window, cx);
+        let p2p_no_proxy_input = multiline(bypass_hint, init_p2p_bypass, window, cx);
         let doh_url_input = mk(
             "https://cloudflare-dns.com/dns-query",
             "doh-url",
             window,
             cx,
         );
-        let bt_tracker_input = mk(
-            "udp://tracker.opentrackr.org:1337/announce",
-            "bt-tracker",
-            window,
-            cx,
-        );
+        let bt_tracker_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .placeholder(t.t("preferences.bt-tracker-input-tips"))
+                .default_value(
+                    config
+                        .get("bt-tracker")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .replace(',', "\n"),
+                )
+        });
         let rpc_host = Self::rpc_host_select(&config, &t, window, cx);
         let rpc_port_input = mk("16800", "rpc-listen-port", window, cx);
         let rpc_secret_input = mk("", "rpc-secret", window, cx);
+        rpc_secret_input.update(cx, |s, cx| s.set_masked(true, window, cx));
         let pbh_port_input = mk("16801", "pbh-listen-port", window, cx);
         let pbh_secret_input = mk("", "pbh-rpc-secret", window, cx);
+        pbh_secret_input.update(cx, |s, cx| s.set_masked(true, window, cx));
         let dl_limit_input = mk("0", "max-overall-download-limit", window, cx);
         let ul_limit_input = mk("0", "max-overall-upload-limit", window, cx);
         let max_concurrent_input = mk("5", "max-concurrent-downloads", window, cx);
@@ -329,7 +357,12 @@ impl PreferencesView {
         let ed2k_port_input = mk("4662", "ed2k-port", window, cx);
         let seed_ratio_input = mk("2.0", "seed-ratio", window, cx);
         let seed_time_input = mk("2880", "seed-time", window, cx);
-        let ua_input = mk("Risuko", "user-agent", window, cx);
+        let ua_input = multiline(
+            "User-Agent".into(),
+            config["user-agent"].as_str().unwrap_or_default().to_owned(),
+            window,
+            cx,
+        );
         let cookie_url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com"));
         let sync_server_input = mk(
@@ -445,7 +478,7 @@ impl PreferencesView {
             upload_rules: Vec::new(),
             upload_jobs_count: 0,
             confirm_action: None,
-            status_notice: None,
+
             busy: false,
             on_config_changed: Box::new(on_config_changed),
             on_open_login: Box::new(on_open_login),
@@ -614,7 +647,16 @@ impl PreferencesView {
         self.p2p_no_proxy_input
             .update(cx, |s, cx| s.set_value(p2p_prof.bypass, window, cx));
         sync_field(&self.doh_url_input, "doh-url", window, cx);
-        sync_field(&self.bt_tracker_input, "bt-tracker", window, cx);
+        self.bt_tracker_input.update(cx, |s, cx| {
+            s.set_value(
+                cfg.get("bt-tracker")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace(',', "\n"),
+                window,
+                cx,
+            );
+        });
         self.rpc_host = Self::rpc_host_select(&cfg, &self.core.i18n(), window, cx);
         sync_field(&self.rpc_port_input, "rpc-listen-port", window, cx);
         sync_field(&self.rpc_secret_input, "rpc-secret", window, cx);
@@ -639,7 +681,13 @@ impl PreferencesView {
         sync_field(&self.ed2k_port_input, "ed2k-port", window, cx);
         sync_field(&self.seed_ratio_input, "seed-ratio", window, cx);
         sync_field(&self.seed_time_input, "seed-time", window, cx);
-        sync_field(&self.ua_input, "user-agent", window, cx);
+        self.ua_input.update(cx, |s, cx| {
+            s.set_value(
+                cfg["user-agent"].as_str().unwrap_or_default().to_owned(),
+                window,
+                cx,
+            )
+        });
         sync_field(&self.sync_server_input, "cloud-sync-server-url", window, cx);
         sync_field(
             &self.script_cmd_input,
@@ -749,9 +797,9 @@ impl PreferencesView {
                         v.config = v.core.get_config().unwrap_or_else(|_| json!({}));
                         apply_risuko_theme(&v.config, window.appearance(), cx);
                         (v.on_config_changed)(window, cx);
-                        v.status_notice = Some(t.t("preferences.save-success-message"));
+                        Tone::Success.msg(t.t("preferences.save-success-message"), cx);
                     }
-                    Ok(Err(e)) => v.status_notice = Some(e),
+                    Ok(Err(e)) => Tone::Error.show(e, cx),
                     Err(_) => {}
                 }
                 cx.notify();
@@ -767,7 +815,9 @@ impl PreferencesView {
             ("doh-url", self.doh_url_input.read(cx).value().to_string()),
             (
                 "bt-tracker",
-                self.bt_tracker_input.read(cx).value().to_string(),
+                risuko_bt::torrent::split_tracker_list(&self.bt_tracker_input.read(cx).value())
+                    .collect::<Vec<_>>()
+                    .join(","),
             ),
             (
                 "rpc-listen-port",
@@ -818,7 +868,10 @@ impl PreferencesView {
                 "seed-time",
                 self.seed_time_input.read(cx).value().to_string(),
             ),
-            ("user-agent", self.ua_input.read(cx).value().to_string()),
+            (
+                "user-agent",
+                super::header_value(&self.ua_input.read(cx).value()),
+            ),
             (
                 "completion-script-command",
                 self.script_cmd_input.read(cx).value().to_string(),
@@ -848,7 +901,7 @@ impl PreferencesView {
         }
 
         if map.is_empty() {
-            self.status_notice = Some(self.core.i18n().t("preferences.save-success-message"));
+            Tone::Success.msg(self.core.i18n().t("preferences.save-success-message"), cx);
             cx.notify();
             return;
         }
@@ -1079,6 +1132,7 @@ impl Render for PreferencesView {
         let rtl = t.is_rtl();
         let search_q = self.search_input.read(cx).value().to_string();
         let has_search = !search_q.trim().is_empty();
+        let (body_tab, opacity, offset) = page_swap("pref-tab-content", self.tab, window, cx);
         let search_hits: Vec<PreferenceSearchEntry> = if has_search {
             self.core.search_preferences(&search_q, true)
         } else {
@@ -1306,42 +1360,11 @@ impl Render for PreferencesView {
                     .test_support(),
             )
             .child(
-                h_flex()
+                div()
                     .id("pref-search-input")
                     .w(px(280.))
-                    .h(px(32.))
-                    .px(px(10.))
-                    .rounded(px(6.))
-                    .bg(palette.surface_2)
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        Icon::new(IconName::Search)
-                            .size(px(13.))
-                            .text_color(palette.text_3),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .child(Input::new(&self.search_input).appearance(false)),
-                    )
-                    .when(has_search, |el| {
-                        el.child(
-                            div()
-                                .id("pref-search-clear")
-                                .cursor_pointer()
-                                .text_color(palette.text_3)
-                                .hover(|s| s.text_color(palette.text_1))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.search_input
-                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                    cx.notify();
-                                }))
-                                .child(Icon::new(IconName::X).size(px(12.))),
-                        )
-                    })
+                    .max_w_full()
+                    .child(search_input(&self.search_input, palette, 32.))
                     .test_support(),
             );
 
@@ -1445,7 +1468,7 @@ impl Render for PreferencesView {
                 form_inner = form_inner.child(hits_col.test_support());
             }
         } else {
-            match self.tab {
+            match body_tab {
                 PrefTab::Appearance => {
                     let current_locale = self.cfg_str("locale", "en-US");
                     let current_font = self.cfg_str("font-family", "system");
@@ -1899,7 +1922,7 @@ impl Render for PreferencesView {
                                                     );
                                                 }
                                                 Ok(Err(e)) => {
-                                                    v.status_notice = Some(e);
+                                                    Tone::Error.show(e, cx);
                                                     cx.notify();
                                                 }
                                                 Err(_) => {}
@@ -1948,7 +1971,9 @@ impl Render for PreferencesView {
                                     h_flex()
                                         .items_center()
                                         .gap(px(8.))
-                                        .child(div().flex_1().child(control_input(&self.dir_input)))
+                                        .child(div().flex_1().child(
+                                            control_input(&self.dir_input, palette).readonly(true),
+                                        ))
                                         .child(
                                             h_flex()
                                                 .id("pref-pick-dir")
@@ -2353,7 +2378,7 @@ impl Render for PreferencesView {
                                                 } else {
                                                     e
                                                 };
-                                                v.status_notice = Some(msg);
+                                                Tone::Error.show(msg, cx);
                                             }
                                             Err(_) => {}
                                         }
@@ -2386,10 +2411,13 @@ impl Render for PreferencesView {
                                     let raw_target =
                                         this.cookie_url_input.read(cx).value().trim().to_string();
                                     if raw_target.is_empty() {
-                                        this.status_notice = Some(this.core.i18n().t_args(
-                                            "task.task-cookie-import-failed",
-                                            &[("error", "URL required")],
-                                        ));
+                                        Tone::Error.show(
+                                            this.core.i18n().t_args(
+                                                "task.task-cookie-import-failed",
+                                                &[("error", "URL required")],
+                                            ),
+                                            cx,
+                                        );
                                         cx.notify();
                                         return;
                                     }
@@ -2415,15 +2443,21 @@ impl Render for PreferencesView {
                                             let t = v.core.i18n();
                                             match res {
                                                 Ok(Ok(summary)) => {
-                                                    v.status_notice = Some(t.t_args(
-                                                        "task.task-cookie-import-success",
-                                                        &[
-                                                            ("count", &summary.count.to_string()),
-                                                            ("browser", &browser_lbl),
-                                                        ],
-                                                    ));
+                                                    Tone::Success.show(
+                                                        t.t_args(
+                                                            "task.task-cookie-import-success",
+                                                            &[
+                                                                (
+                                                                    "count",
+                                                                    &summary.count.to_string(),
+                                                                ),
+                                                                ("browser", &browser_lbl),
+                                                            ],
+                                                        ),
+                                                        cx,
+                                                    );
                                                 }
-                                                Ok(Err(e)) => v.status_notice = Some(e),
+                                                Ok(Err(e)) => Tone::Error.show(e, cx),
                                                 Err(_) => {}
                                             }
                                             cx.notify();
@@ -2562,7 +2596,7 @@ impl Render for PreferencesView {
                                         &self.proxy_input,
                                         palette,
                                     ))
-                                    .child(input_row(
+                                    .child(textarea_row(
                                         &t.t("preferences.proxy-bypass-input-tips"),
                                         &self.no_proxy_input,
                                         palette,
@@ -2587,7 +2621,7 @@ impl Render for PreferencesView {
                                         &self.p2p_proxy_input,
                                         palette,
                                     ))
-                                    .child(input_row(
+                                    .child(textarea_row(
                                         &t.t("preferences.proxy-p2p-tcp-bypass"),
                                         &self.p2p_no_proxy_input,
                                         palette,
@@ -2639,11 +2673,8 @@ impl Render for PreferencesView {
                             palette,
                             v_flex()
                                 .gap(px(10.))
-                                .child(input_row(
-                                    &t.t("preferences.bt-tracker-input-tips"),
-                                    &self.bt_tracker_input,
-                                    palette,
-                                ))
+                                .child(control_textarea(&self.bt_tracker_input, palette)
+                                    .aria_label(t.t("preferences.bt-tracker")))
                                 .child(
                                     h_flex()
                                         .items_center()
@@ -2721,15 +2752,13 @@ impl Render for PreferencesView {
                                                                         .get_config()
                                                                         .unwrap_or_else(|_| json!({}));
                                                                     v.bt_tracker_input.update(cx, |s, cx| {
-                                                                        s.set_value(merged, window, cx);
+                                                                        s.set_value(merged.replace(',', "\n"), window, cx);
                                                                     });
-                                                                    v.status_notice = Some(
-                                                                        v.core.i18n().t(
+                                                                    Tone::Success.msg(v.core.i18n().t(
                                                                             "preferences.save-success-message",
-                                                                        ),
-                                                                    );
+                                                                        ), cx);
                                                                 }
-                                                                Ok(Err(e)) => v.status_notice = Some(e),
+                                                                Ok(Err(e)) => Tone::Error.show(e, cx),
                                                                 Err(_) => {}
                                                             }
                                                             cx.notify();
@@ -2842,7 +2871,7 @@ impl Render for PreferencesView {
                                                 .child(
                                                     div()
                                                         .flex_1()
-                                                        .child(control_input(&self.rpc_secret_input)),
+                                                        .child(control_input(&self.rpc_secret_input, palette).content_type(InputContentType::Password).mask_toggle().aria_label(t.t("preferences.rpc-secret"))),
                                                 )
                                                 .child(
                                                     h_flex()
@@ -2971,7 +3000,7 @@ impl Render for PreferencesView {
                                                 .child(
                                                     div()
                                                         .flex_1()
-                                                        .child(control_input(&self.pbh_secret_input)),
+                                                        .child(control_input(&self.pbh_secret_input, palette).content_type(InputContentType::Password).mask_toggle().aria_label(t.t("preferences.pbh-rpc-secret"))),
                                                 )
                                                 .child(
                                                     h_flex()
@@ -3023,7 +3052,7 @@ impl Render for PreferencesView {
                             palette,
                             v_flex()
                                 .gap(px(10.))
-                                .child(input_row(
+                                .child(textarea_row(
                                     &t.t("preferences.user-agent"),
                                     &self.ua_input,
                                     palette,
@@ -3280,9 +3309,9 @@ impl Render for PreferencesView {
                                                                                                 Ok(Ok(())) => {
                                                                                                     v.load_async_metadata(window, cx);
                                                                                                     (v.on_config_changed)(window, cx);
-                                                                                                    v.status_notice = Some(v.core.i18n().t("preferences.save-success-message"));
+                                                                                                    Tone::Success.msg(v.core.i18n().t("preferences.save-success-message"), cx);
                                                                                                 }
-                                                                                                Ok(Err(e)) => v.status_notice = Some(e),
+                                                                                                Ok(Err(e)) => Tone::Error.show(e, cx),
                                                                                                 Err(_) => {}
                                                                                             }
                                                                                             cx.notify();
@@ -3304,9 +3333,9 @@ impl Render for PreferencesView {
                                                                                                     v.load_async_metadata(window, cx);
                                                                                                     apply_risuko_theme(&v.config, window.appearance(), cx);
                                                                                                     (v.on_config_changed)(window, cx);
-                                                                                                    v.status_notice = Some(v.core.i18n().t("preferences.save-success-message"));
+                                                                                                    Tone::Success.msg(v.core.i18n().t("preferences.save-success-message"), cx);
                                                                                                 }
-                                                                                                Ok(Err(e)) => v.status_notice = Some(e),
+                                                                                                Ok(Err(e)) => Tone::Error.show(e, cx),
                                                                                                 Err(_) => {}
                                                                                             }
                                                                                             cx.notify();
@@ -3396,7 +3425,9 @@ impl Render for PreferencesView {
                                             .gap(px(6.))
                                             .child(
                                                 h_flex()
-                                                    .id(SharedString::from(format!("usenet-test-{pid}")))
+                                                    .id(SharedString::from(format!(
+                                                        "usenet-test-{pid}"
+                                                    )))
                                                     .h(px(26.))
                                                     .px(px(10.))
                                                     .rounded(px(6.))
@@ -3407,30 +3438,49 @@ impl Render for PreferencesView {
                                                     .text_size(px(11.5))
                                                     .text_color(palette.text_1)
                                                     .hover(|s| s.bg(palette.surface_2))
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        let prof = p_for_test.clone();
-                                                        let rx = run_on_core(&this.core, |core| async move {
-                                                            core.usenet_test_profile(prof, None)
-                                                                .await
-                                                        });
-                                                        cx.spawn_in(window, async move |this, cx| {
-                                                            let res = rx.await;
-                                                            let _ = this.update(cx, |v, cx| {
-                                                                match res {
-                                                                    Ok(Ok(m)) => v.status_notice = Some(m),
-                                                                    Ok(Err(e)) => v.status_notice = Some(e),
-                                                                    Err(_) => {}
-                                                                }
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                        .detach();
-                                                    }))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let prof = p_for_test.clone();
+                                                            let rx = run_on_core(
+                                                                &this.core,
+                                                                |core| async move {
+                                                                    core.usenet_test_profile(
+                                                                        prof, None,
+                                                                    )
+                                                                    .await
+                                                                },
+                                                            );
+                                                            cx.spawn_in(
+                                                                window,
+                                                                async move |this, cx| {
+                                                                    let res = rx.await;
+                                                                    let _ =
+                                                                        this.update(cx, |_, cx| {
+                                                                            match res {
+                                                                                Ok(Ok(m)) => {
+                                                                                    Tone::Success
+                                                                                        .show(m, cx)
+                                                                                }
+                                                                                Ok(Err(e)) => {
+                                                                                    Tone::Error
+                                                                                        .show(e, cx)
+                                                                                }
+                                                                                Err(_) => {}
+                                                                            }
+                                                                            cx.notify();
+                                                                        });
+                                                                },
+                                                            )
+                                                            .detach();
+                                                        },
+                                                    ))
                                                     .child(t.t("preferences.usenet-test")),
                                             )
                                             .child(
                                                 h_flex()
-                                                    .id(SharedString::from(format!("usenet-rm-{pid}")))
+                                                    .id(SharedString::from(format!(
+                                                        "usenet-rm-{pid}"
+                                                    )))
                                                     .h(px(26.))
                                                     .px(px(10.))
                                                     .rounded(px(6.))
@@ -3440,20 +3490,31 @@ impl Render for PreferencesView {
                                                     .cursor_pointer()
                                                     .text_size(px(11.5))
                                                     .text_color(palette.danger)
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        let mut cur: Vec<UsenetProviderProfile> = this
-                                                            .config
-                                                            .get("usenet-profiles")
-                                                            .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                                            .unwrap_or_default();
-                                                        cur.retain(|x| x.id != pid);
-                                                        let _ = this.core.usenet_remove_credentials(&pid);
-                                                        this.save_patch(
-                                                            json!({ "usenet-profiles": cur }),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let mut cur: Vec<
+                                                                UsenetProviderProfile,
+                                                            > = this
+                                                                .config
+                                                                .get("usenet-profiles")
+                                                                .and_then(|v| {
+                                                                    serde_json::from_value(
+                                                                        v.clone(),
+                                                                    )
+                                                                    .ok()
+                                                                })
+                                                                .unwrap_or_default();
+                                                            cur.retain(|x| x.id != pid);
+                                                            let _ = this
+                                                                .core
+                                                                .usenet_remove_credentials(&pid);
+                                                            this.save_patch(
+                                                                json!({ "usenet-profiles": cur }),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
                                                     .child(t.t("preferences.usenet-remove")),
                                             ),
                                     ),
@@ -3585,7 +3646,7 @@ impl Render for PreferencesView {
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     let host = this.usenet_host_input.read(cx).value().trim().to_string();
                                                     if host.is_empty() {
-                                                        this.status_notice = Some(this.core.i18n().t("preferences.usenet-validation-host"));
+                                                        Tone::Error.show(this.core.i18n().t("preferences.usenet-validation-host"), cx);
                                                         cx.notify();
                                                         return;
                                                     }
@@ -3621,7 +3682,7 @@ impl Render for PreferencesView {
                                                         (!user.is_empty()).then_some(user),
                                                         (!pass.is_empty()).then_some(pass),
                                                     ) {
-                                                        this.status_notice = Some(err);
+                                                        Tone::Error.show(err, cx);
                                                         cx.notify();
                                                         return;
                                                     }
@@ -3839,11 +3900,11 @@ impl Render for PreferencesView {
                                                             let res = rx.await;
                                                             let _ = this.update(cx, |v, cx| {
                                                                 let t = v.core.i18n();
-                                                                v.status_notice = Some(match res {
-                                                                    Ok(Ok(())) => t.t("cloudSinks.testOk"),
-                                                                    Ok(Err(e)) => e,
-                                                                    Err(_) => t.t("cloudSinks.testFail"),
-                                                                });
+                                                                match res {
+                                                                    Ok(Ok(_)) => Tone::Success.show(t.t("cloudSinks.testOk"), cx),
+                                                                    Ok(Err(e)) => Tone::Error.show(e, cx),
+                                                                    Err(_) => Tone::Error.show(t.t("cloudSinks.testFail"), cx),
+                                                                }
                                                                 cx.notify();
                                                             });
                                                         })
@@ -3875,7 +3936,7 @@ impl Render for PreferencesView {
                                                                     match res {
                                                                         Ok(Ok(())) => v.load_async_metadata(window, cx),
                                                                         Ok(Err(e)) => {
-                                                                            v.status_notice = Some(e);
+                                                                            Tone::Error.show(e, cx);
                                                                             cx.notify();
                                                                         }
                                                                         Err(_) => {}
@@ -3910,7 +3971,7 @@ impl Render for PreferencesView {
                                                                 match res {
                                                                     Ok(Ok(())) => v.load_async_metadata(window, cx),
                                                                     Ok(Err(e)) => {
-                                                                        v.status_notice = Some(e);
+                                                                        Tone::Error.show(e, cx);
                                                                         cx.notify();
                                                                     }
                                                                     Err(_) => {}
@@ -4075,10 +4136,11 @@ impl Render for PreferencesView {
                                                         .trim()
                                                         .to_string();
                                                     if label.is_empty() || ep.is_empty() {
-                                                        this.status_notice = Some(
+                                                        Tone::Error.show(
                                                             this.core
                                                                 .i18n()
                                                                 .t("cloudSinks.errLabelRequired"),
+                                                            cx,
                                                         );
                                                         cx.notify();
                                                         return;
@@ -4160,7 +4222,7 @@ impl Render for PreferencesView {
                                                                         );
                                                                     }
                                                                     Ok(Err(e)) => {
-                                                                        v.status_notice = Some(e);
+                                                                        Tone::Error.show(e, cx);
                                                                         cx.notify();
                                                                     }
                                                                     Err(_) => {}
@@ -4578,11 +4640,15 @@ impl Render for PreferencesView {
                                                 let _ = this.update(cx, |v, cx| {
                                                     v.busy = false;
                                                     let t = v.core.i18n();
-                                                    v.status_notice = Some(match res {
-                                                        Ok(Ok(_)) => t.t("sync.cloud-sync-success"),
-                                                        Ok(Err(e)) => e,
-                                                        Err(_) => t.t("sync.cloud-sync-fail"),
-                                                    });
+                                                    match res {
+                                                        Ok(Ok(_)) => Tone::Success.show(
+                                                            t.t("sync.cloud-sync-success"),
+                                                            cx,
+                                                        ),
+                                                        Ok(Err(e)) => Tone::Error.show(e, cx),
+                                                        Err(_) => Tone::Error
+                                                            .show(t.t("sync.cloud-sync-fail"), cx),
+                                                    }
                                                     cx.notify();
                                                 });
                                             })
@@ -4636,11 +4702,11 @@ impl Render for PreferencesView {
                                                                 cx,
                                                             );
                                                             (v.on_config_changed)(window, cx);
-                                                            v.status_notice = Some(t.t(
+                                                            Tone::Success.msg(t.t(
                                                                 "sync.cloud-sync-restore-success",
-                                                            ));
+                                                            ), cx);
                                                         }
-                                                        Ok(Err(e)) => v.status_notice = Some(e),
+                                                        Ok(Err(e)) => Tone::Error.show(e, cx),
                                                         Err(_) => {}
                                                     }
                                                     cx.notify();
@@ -4660,16 +4726,18 @@ impl Render for PreferencesView {
         let sticky_save_sample =
             inline_presence("pref-sticky-save", show_sticky_save, 150, 110, window, cx);
 
-        let body_animated = mo_enter(
-            v_flex()
-                .id("pref-scroll-body")
-                .flex_1()
-                .overflow_y_scroll()
-                .child(form_inner),
-            SharedString::from(format!("pref-body-{:?}-{has_search}", self.tab)),
-            EnterPreset::TabEnter,
-            cx,
-        );
+        let body_animated = v_flex()
+            .id(SharedString::from(format!(
+                "pref-scroll-{body_tab:?}-{has_search}"
+            )))
+            .relative()
+            .when(!has_search, |el| el.top(offset).opacity(opacity))
+            .flex_1()
+            .overflow_y_scroll()
+            .child(form_inner)
+            .when(!has_search && body_tab != self.tab, |el| {
+                el.child(div().absolute().inset_0().occlude())
+            });
 
         v_flex()
             .id("preferences-view")
@@ -4678,7 +4746,12 @@ impl Render for PreferencesView {
             .h_full()
             .min_w_0()
             .bg(palette.bg)
-            .child(header)
+            .child(mo_enter(
+                header,
+                "preferences-header",
+                EnterPreset::HeaderEnter,
+                cx,
+            ))
             .child(
                 h_flex()
                     .px(side_px)
@@ -4687,16 +4760,6 @@ impl Render for PreferencesView {
                     .border_color(palette.border)
                     .child(tab_strip),
             )
-            .when_some(self.status_notice.clone(), |col, msg| {
-                col.child(
-                    div()
-                        .px(side_px)
-                        .pt(px(8.))
-                        .text_size(px(12.))
-                        .text_color(palette.primary)
-                        .child(msg),
-                )
-            })
             .child(body_animated)
             .when(sticky_save_sample.should_render(), |col| {
                 let p = sticky_save_sample.progress.clamp(0.0, 1.0);
@@ -4729,7 +4792,7 @@ impl Render for PreferencesView {
                                 .hover(|s| s.bg(palette.surface_2))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.reload_inputs_from_config(window, cx);
-                                    this.status_notice = None;
+
                                     cx.notify();
                                 }))
                                 .child(t.t("preferences.discard")),
@@ -4812,7 +4875,22 @@ fn input_row(label: &str, state: &Entity<InputState>, palette: RisukoPalette) ->
     v_flex()
         .gap(px(4.))
         .child(field_label(label, palette))
-        .child(control_input(state))
+        .child(control_input(state, palette).aria_label(label.to_owned()))
+}
+
+fn textarea_row(
+    label: &str,
+    state: &Entity<TextareaState>,
+    palette: RisukoPalette,
+) -> impl IntoElement {
+    v_flex()
+        .gap(px(4.))
+        .child(field_label(label, palette))
+        .child(
+            control_textarea(state, palette)
+                .text_size(px(14.))
+                .aria_label(label.to_owned()),
+        )
 }
 
 fn port_with_dice(
@@ -4829,7 +4907,11 @@ fn port_with_dice(
             h_flex()
                 .items_center()
                 .gap(px(6.))
-                .child(div().flex_1().child(control_input(state)))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(control_input(state, palette).aria_label(label.to_owned())),
+                )
                 .child(
                     h_flex()
                         .id(dice_id)

@@ -1,3 +1,4 @@
+use crate::ui::toast::Tone;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -41,7 +42,7 @@ pub struct TaskDetailPanel {
     snapshot: Option<TaskDetailSnapshot>,
     initial_file_indices: BTreeSet<usize>,
     selected_file_indices: BTreeSet<usize>,
-    status_notice: Option<String>,
+
     inline_mode: bool,
     poll_running: bool,
     on_close: BoxUiAction,
@@ -64,7 +65,7 @@ impl TaskDetailPanel {
             snapshot: None,
             initial_file_indices: BTreeSet::new(),
             selected_file_indices: BTreeSet::new(),
-            status_notice: None,
+
             inline_mode: false,
             poll_running: false,
             on_close: Box::new(on_close),
@@ -205,7 +206,7 @@ impl TaskDetailPanel {
 
     fn apply_file_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_file_indices.is_empty() {
-            self.status_notice = Some(self.core.i18n().t("task.select-at-least-one"));
+            Tone::Warning.msg(self.core.i18n().t("task.select-at-least-one"), cx);
             cx.notify();
             return;
         }
@@ -227,11 +228,11 @@ impl TaskDetailPanel {
                 match res {
                     Ok(Ok(())) => {
                         panel.initial_file_indices = panel.selected_file_indices.clone();
-                        panel.status_notice = Some(panel.core.i18n().t("task.edit-success"));
+                        Tone::Success.msg(panel.core.i18n().t("task.edit-success"), cx);
                         panel.refresh(window, cx);
                         (panel.on_mutated)(window, cx);
                     }
-                    Ok(Err(e)) => panel.status_notice = Some(e),
+                    Ok(Err(e)) => Tone::Error.msg(e, cx),
                     Err(_) => {}
                 }
                 cx.notify();
@@ -1256,15 +1257,6 @@ impl Render for TaskDetailPanel {
             );
         }
 
-        if let Some(notice) = &self.status_notice {
-            body_inner = body_inner.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(palette.primary)
-                    .child(notice.clone()),
-            );
-        }
-
         let body_animated = mo_enter(
             v_flex().flex_1().min_h_0().child(body_inner),
             SharedString::from(format!("detail-body-{}-{:?}", self.gid, self.tab)),
@@ -1407,6 +1399,8 @@ impl Render for TaskDetailPanel {
                                 .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     copy_to_clipboard(&this.core, u.clone(), cx);
+                                    Tone::Success
+                                        .msg(this.core.i18n().t("task.copy-link-success"), cx);
                                 }))
                                 .child(Icon::new(IconName::Link).size(px(14.))),
                         )

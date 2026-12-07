@@ -333,7 +333,11 @@ impl Render for CreateTorrentView {
                                 h_flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .child(div().flex_1().child(control_input(&self.source_input)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(control_input(&self.source_input, palette)),
+                                    )
                                     .child(
                                         h_flex()
                                             .id("ctor-pick-file")
@@ -431,10 +435,10 @@ impl Render for CreateTorrentView {
                                 .child(bytes_to_size(sz)),
                         )
                     })
-                    .child(control_input(&self.output_dir_input))
+                    .child(control_input(&self.output_dir_input, palette))
                     .child(ver_row)
                     .child(Textarea::new(&self.trackers_input))
-                    .child(control_input(&self.comment_input))
+                    .child(control_input(&self.comment_input, palette))
                     .child(
                         h_flex()
                             .gap(px(16.))
