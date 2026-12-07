@@ -2,13 +2,13 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, radians, AnyElement, App, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    div, px, radians, Animation, AnimationExt as _, AnyElement, App, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
@@ -16,11 +16,12 @@ use risuko_core::{TaskSortBy, TaskViewFilter};
 use serde_json::Value;
 
 use super::motion::{
-    inline_presence, mo_enter, popover_presence, smooth_f32, smooth_px, EnterPreset,
+    inline_presence, mo_enter, popover_presence, risuko_ease_out, smooth_f32, smooth_px,
+    EnterPreset,
 };
-use super::task_row::{render_task_row, TaskRowCallbacks};
+use super::task_row::{render_task_row, DraggedTasks, ReorderPage, TaskRowCallbacks};
 use super::theme::RisukoPalette;
-use super::{task_gid, task_u64, TaskDensity, UiAction, UiActionArg};
+use super::{search_input, task_gid, task_u64, TaskDensity, UiAction, UiActionArg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskToolbarMenu {
@@ -43,7 +44,7 @@ pub struct TasksViewProps<'a> {
     pub page_size: usize,
     pub density: TaskDensity,
     pub search_input: &'a Entity<InputState>,
-    pub search_query: &'a str,
+    pub can_reorder: bool,
     pub open_menu: Option<TaskToolbarMenu>,
     pub refresh_spin_at: Option<Instant>,
     pub inline_detail: Option<AnyElement>,
@@ -57,7 +58,6 @@ pub struct TasksViewCallbacks {
     pub on_change_page_size: UiActionArg<usize>,
     pub on_change_page: UiActionArg<usize>,
     pub on_toggle_menu: UiActionArg<Option<TaskToolbarMenu>>,
-    pub on_clear_search: UiAction,
     pub on_refresh: UiAction,
     pub on_resume_action: UiAction,
     pub on_pause_action: UiAction,
@@ -69,6 +69,7 @@ pub struct TasksViewCallbacks {
 
 fn header_icon_btn(
     id: &'static str,
+    label: String,
     icon: IconName,
     disabled: bool,
     rotate_rad: Option<f32>,
@@ -79,20 +80,10 @@ fn header_icon_btn(
     if let Some(rad) = rotate_rad {
         ic = ic.rotate(radians(rad));
     }
-    h_flex()
-        .id(id)
-        .w(px(28.))
-        .h(px(28.))
-        .rounded(px(6.))
-        .items_center()
-        .justify_center()
+    super::icon_button(id, label, 28.)
         .text_color(palette.text_2)
-        .when(disabled, |el| el.opacity(0.3))
-        .when(!disabled, |el| {
-            el.cursor_pointer()
-                .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
-                .on_click(on_click)
-        })
+        .disabled(disabled)
+        .on_click(on_click)
         .child(ic)
 }
 
@@ -116,6 +107,13 @@ fn sort_label_key(sort: TaskSortBy) -> &'static str {
     }
 }
 
+pub(super) fn page_tasks(tasks: &[Value], page: usize, page_size: usize) -> &[Value] {
+    let size = page_size.max(1);
+    let page = page.clamp(1, tasks.len().div_ceil(size).max(1));
+    let start = (page - 1) * size;
+    &tasks[start..start.saturating_add(size).min(tasks.len())]
+}
+
 pub fn render_tasks_view(
     props: TasksViewProps<'_>,
     t: &I18n,
@@ -129,11 +127,7 @@ pub fn render_tasks_view(
     let search_focused = props.search_input.focus_handle(cx).is_focused(window);
     let search_w = smooth_px(
         "task-search-width",
-        if search_focused || !props.search_query.is_empty() {
-            px(210.)
-        } else {
-            px(180.)
-        },
+        if search_focused { px(210.) } else { px(180.) },
         160,
         window,
         cx,
@@ -158,9 +152,7 @@ pub fn render_tasks_view(
     let page_size = props.page_size.max(1);
     let total_pages = total_tasks.div_ceil(page_size).max(1);
     let page = props.page.clamp(1, total_pages);
-    let start = (page - 1) * page_size;
-    let end = (start + page_size).min(total_tasks);
-    let page_tasks = &props.tasks[start..end];
+    let page_tasks = page_tasks(props.tasks, page, page_size);
 
     let show_total_progress = !matches!(
         props.filter,
@@ -178,9 +170,9 @@ pub fn render_tasks_view(
         0.0
     };
 
-    let can_reorder = props.sort_by == TaskSortBy::Default
-        && props.search_query.is_empty()
-        && props.selected_tag.is_none();
+    let reorder = props
+        .can_reorder
+        .then(|| ReorderPage::new(page_tasks, props.selected));
 
     let on_sel_all = cb.on_toggle_select_all.clone();
     let on_batch_del = cb.on_batch_delete.clone();
@@ -189,7 +181,6 @@ pub fn render_tasks_view(
     let on_pause = cb.on_pause_action.clone();
     let on_purge = cb.on_purge_completed.clone();
     let on_add = cb.on_add_task.clone();
-    let on_clear_search = cb.on_clear_search.clone();
     let on_toggle_menu = cb.on_toggle_menu.clone();
     let on_sort_dir = cb.on_toggle_sort_dir.clone();
     let on_page_prev = cb.on_change_page.clone();
@@ -248,7 +239,7 @@ pub fn render_tasks_view(
         .items_center()
         .justify_between()
         .gap(px(12.))
-        .child(mo_enter(
+        .child(
             div()
                 .id("task-filter-title")
                 .text_size(px(15.))
@@ -256,10 +247,7 @@ pub fn render_tasks_view(
                 .text_color(palette.text_1)
                 .child(t.t(filter_title_key(props.filter)))
                 .test_support(),
-            SharedString::from(format!("task-filter-title-{:?}", props.filter)),
-            EnterPreset::TitleSwap,
-            cx,
-        ))
+        )
         .child(
             h_flex()
                 .items_center()
@@ -291,6 +279,17 @@ pub fn render_tasks_view(
                 })
                 .child(header_icon_btn(
                     "hdr-select-all",
+                    t.t(
+                        if !page_tasks.is_empty()
+                            && page_tasks
+                                .iter()
+                                .all(|task| props.selected.contains(task_gid(task)))
+                        {
+                            "task.deselect-all-task"
+                        } else {
+                            "task.select-all-task"
+                        },
+                    ),
                     IconName::ListChecks,
                     total_tasks == 0,
                     None,
@@ -306,6 +305,7 @@ pub fn render_tasks_view(
                             .opacity(del_slot_op.clamp(0.0, 1.0))
                             .child(header_icon_btn(
                                 "hdr-delete-selected",
+                                t.t("task.delete-selected-tasks"),
                                 IconName::Trash,
                                 is_stopped || props.selected.is_empty(),
                                 None,
@@ -318,6 +318,7 @@ pub fn render_tasks_view(
                 })
                 .child(header_icon_btn(
                     "hdr-refresh",
+                    t.t("task.refresh-list"),
                     IconName::RefreshCw,
                     false,
                     spin_angle,
@@ -326,6 +327,11 @@ pub fn render_tasks_view(
                 ))
                 .child(header_icon_btn(
                     "btn-resume-all",
+                    t.t(if props.selected.is_empty() {
+                        "task.resume-all-task"
+                    } else {
+                        "task.resume-selected-tasks"
+                    }),
                     IconName::Play,
                     false,
                     None,
@@ -334,6 +340,11 @@ pub fn render_tasks_view(
                 ))
                 .child(header_icon_btn(
                     "btn-pause-all",
+                    t.t(if props.selected.is_empty() {
+                        "task.pause-all-task"
+                    } else {
+                        "task.pause-selected-tasks"
+                    }),
                     IconName::Pause,
                     false,
                     None,
@@ -349,6 +360,7 @@ pub fn render_tasks_view(
                             .opacity(purge_slot_op.clamp(0.0, 1.0))
                             .child(header_icon_btn(
                                 "btn-purge",
+                                t.t("task.purge-record"),
                                 IconName::Eraser,
                                 !is_stopped,
                                 None,
@@ -686,44 +698,17 @@ pub fn render_tasks_view(
         .justify_between()
         .gap(px(8.))
         .child(
-            h_flex()
+            search_input(props.search_input, palette, 24.)
                 .w(search_w)
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(px(6.))
                 .bg(palette.surface_2)
-                .border_1()
-                .border_color(if search_focused {
-                    palette.primary
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .items_center()
-                .gap(px(5.))
-                .child(
-                    Icon::new(IconName::Search)
-                        .size(px(12.))
-                        .text_color(palette.text_3)
-                        .flex_shrink_0(),
+                .focus_bordered(false)
+                .border_color(
+                    palette
+                        .primary
+                        .opacity(if search_focused { 0.4 } else { 0. }),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11.))
-                        .child(Input::new(props.search_input).appearance(false)),
-                )
-                .when(!props.search_query.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .id("task-search-clear")
-                            .cursor_pointer()
-                            .text_color(palette.text_3)
-                            .hover(|s| s.text_color(palette.text_1))
-                            .on_click(move |_, window, cx| on_clear_search(window, cx))
-                            .child(Icon::new(IconName::X).size(px(12.))),
-                    )
-                }),
+                .text_size(px(11.))
+                .font_medium(),
         )
         .child(right_controls);
 
@@ -774,41 +759,70 @@ pub fn render_tasks_view(
                         .child(Icon::new(IconName::Plus).size(px(14.)))
                         .child(t.t("app.add-task")),
                 ),
-            SharedString::from(format!("task-list-{:?}-{page}-empty", props.tasks_filter)),
-            EnterPreset::TabEnter,
+            "tasks-empty",
+            EnterPreset::Fade,
             cx,
         )
     } else {
+        let scroll = window
+            .use_state(cx, |_, _| gpui_kit::ScrollHandle::new())
+            .read(cx)
+            .clone();
         let mut rows = v_flex()
             .id("tasks-list-scroll")
             .flex_1()
             .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .when(props.can_reorder, |el| {
+                el.on_drag_move(move |ev: &gpui_kit::DragMoveEvent<DraggedTasks>, _, _| {
+                    let p = ev.event.position;
+                    if ev.bounds.contains(&p) {
+                        let mut offset = scroll.offset();
+                        if p.y < ev.bounds.top() + px(44.) {
+                            offset.y = (offset.y + px(14.)).min(px(0.));
+                        } else if p.y > ev.bounds.bottom() - px(44.) {
+                            offset.y = (offset.y - px(14.)).max(-scroll.max_offset().y);
+                        }
+                        scroll.set_offset(offset);
+                    }
+                })
+            })
             .px(header_mx)
             .pt(px(4.))
             .pb(px(16.));
-        for task in page_tasks {
+        for (index, task) in page_tasks.iter().enumerate() {
             let gid = task_gid(task);
             let sel = props.selected.contains(gid);
             let files_collapsed = props.collapsed_files.contains(gid);
-            rows = rows.child(render_task_row(
+            let row = render_task_row(
                 task,
                 sel,
                 files_collapsed,
-                can_reorder,
+                reorder.clone().map(|page| (page, index)),
                 props.density,
                 t,
                 palette,
                 &cb.row,
                 window,
                 cx,
-            ));
+            );
+            rows = if cx.reduce_motion() || page_tasks.len() >= 120 {
+                rows.child(row)
+            } else {
+                rows.child(row.relative().with_animations(
+                    SharedString::from(format!("task-enter-{gid}")),
+                    vec![
+                        Animation::new(Duration::from_millis(30 * (index as u64 + 1).min(20))),
+                        Animation::new(Duration::from_millis(400)).with_easing(risuko_ease_out()),
+                    ],
+                    |el, phase, p| {
+                        let p = if phase == 0 { 0. } else { p };
+                        el.top(px(5. * (1. - p))).opacity(p)
+                    },
+                ))
+            };
         }
-        mo_enter(
-            v_flex().flex_1().min_h_0().child(rows),
-            SharedString::from(format!("task-list-{:?}-{page}-rows", props.tasks_filter)),
-            EnterPreset::TabEnter,
-            cx,
-        )
+        rows.into_any_element()
     };
 
     let pagination = (total_tasks > 0).then(|| {
@@ -889,7 +903,12 @@ pub fn render_tasks_view(
         .when(menu_open.is_some(), |el| {
             el.on_click(move |_, window, cx| on_menu_dismiss(None, window, cx))
         })
-        .child(header)
+        .child(mo_enter(
+            header,
+            "tasks-header",
+            EnterPreset::TitleSwap,
+            cx,
+        ))
         .child(sub_toolbar)
         .child(
             h_flex()

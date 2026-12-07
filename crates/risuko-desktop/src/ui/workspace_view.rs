@@ -42,7 +42,9 @@ use super::sidebar::{render_sidebar, SidebarCallbacks, SidebarProps};
 use super::stats_view::StatsView;
 use super::task_detail::TaskDetailPanel;
 use super::task_row::TaskRowCallbacks;
-use super::tasks_view::{render_tasks_view, TaskToolbarMenu, TasksViewCallbacks, TasksViewProps};
+use super::tasks_view::{
+    page_tasks, render_tasks_view, TaskToolbarMenu, TasksViewCallbacks, TasksViewProps,
+};
 use super::theme::{apply_risuko_theme, RisukoPalette};
 use super::toast::{ToastHost, Tone};
 use super::{
@@ -123,6 +125,7 @@ pub struct WorkspaceView {
     counts: TaskCounts,
     tags: Vec<String>,
     selected_gids: BTreeSet<String>,
+    selection_anchor: Option<String>,
     collapsed_files_gids: BTreeSet<String>,
     download_speed: u64,
     upload_speed: u64,
@@ -147,7 +150,77 @@ pub struct WorkspaceView {
     _subscriptions: Vec<Subscription>,
 }
 
+fn select_row(
+    selected: &mut BTreeSet<String>,
+    anchor: &mut Option<String>,
+    page: &[Value],
+    gid: String,
+    modifiers: gpui_kit::Modifiers,
+) {
+    let Some(index) = page.iter().position(|t| task_gid(t) == gid) else {
+        return;
+    };
+    let multi = modifiers.control || modifiers.platform;
+    if modifiers.shift {
+        if let Some(anchor_gid) = anchor.as_deref() {
+            if let Some(start) = page.iter().position(|t| task_gid(t) == anchor_gid) {
+                if !multi {
+                    selected.clear();
+                }
+                selected.extend(
+                    page[start.min(index)..=start.max(index)]
+                        .iter()
+                        .map(|t| task_gid(t).to_owned()),
+                );
+            } else {
+                *selected = BTreeSet::from([gid]);
+            }
+            return;
+        }
+    } else {
+        *anchor = Some(gid.clone());
+    }
+    if multi {
+        if !selected.remove(&gid) {
+            selected.insert(gid);
+        }
+    } else if selected.len() == 1 && selected.contains(&gid) {
+        selected.clear();
+    } else {
+        *selected = BTreeSet::from([gid]);
+    }
+}
+
 impl WorkspaceView {
+    fn clear_task_selection(&mut self) {
+        self.selected_gids.clear();
+        self.selection_anchor = None;
+    }
+
+    fn select_page(&mut self, toggle: bool) {
+        let tasks = page_tasks(&self.tasks, self.page, self.page_size);
+        if toggle
+            && tasks
+                .iter()
+                .all(|t| self.selected_gids.contains(task_gid(t)))
+        {
+            self.clear_task_selection();
+        } else {
+            self.selected_gids = tasks.iter().map(|t| task_gid(t).to_owned()).collect();
+        }
+    }
+
+    fn can_reorder(&self, cx: &gpui_kit::App) -> bool {
+        self.filter == self.tasks_filter
+            && !matches!(
+                self.filter,
+                TaskViewFilter::Completed | TaskViewFilter::Stopped
+            )
+            && self.sort_by == TaskSortBy::Default
+            && self.selected_tag.is_none()
+            && self.search_input.read(cx).value().is_empty()
+    }
+
     pub fn new(core: Arc<RisukoCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = core.get_config().unwrap_or_else(|_| json!({}));
         apply_risuko_theme(&cfg, window.appearance(), cx);
@@ -224,9 +297,11 @@ impl WorkspaceView {
             window,
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.selected_gids.clear();
+                    this.clear_task_selection();
                     this.page = 1;
                     this.refresh_tasks(window, cx);
+                } else if matches!(ev, InputEvent::Focus | InputEvent::Blur) {
+                    cx.notify();
                 }
             },
         ));
@@ -262,6 +337,7 @@ impl WorkspaceView {
             counts: TaskCounts::default(),
             tags: Vec::new(),
             selected_gids: BTreeSet::new(),
+            selection_anchor: None,
             collapsed_files_gids: BTreeSet::new(),
             download_speed: 0,
             upload_speed: 0,
@@ -806,8 +882,7 @@ impl WorkspaceView {
             }
             ShellCommand::SelectAllTasks => {
                 if !self.modal_open && !self.detail_open && self.section == NavSection::Tasks {
-                    self.selected_gids =
-                        self.tasks.iter().map(|t| task_gid(t).to_string()).collect();
+                    self.select_page(false);
                     cx.notify();
                 }
             }
@@ -1074,12 +1149,15 @@ impl WorkspaceView {
                     ws.tags = snap.tags;
                     ws.download_speed = snap.download_speed;
                     ws.upload_speed = snap.upload_speed;
-                    ws.selected_gids
-                        .retain(|g| ws.tasks.iter().any(|t| task_gid(t) == g.as_str()));
                     let total_pages = ws.tasks.len().div_ceil(ws.page_size.max(1)).max(1);
                     if ws.page > total_pages {
                         ws.page = total_pages;
                     }
+                    let page = page_tasks(&ws.tasks, ws.page, ws.page_size);
+                    ws.selected_gids
+                        .retain(|g| page.iter().any(|t| task_gid(t) == g));
+                    ws.selection_anchor
+                        .take_if(|g| !page.iter().any(|t| task_gid(t) == g));
                     ws.ensure_active_poll(window, cx);
                     cx.notify();
                 });
@@ -1296,7 +1374,7 @@ impl Render for WorkspaceView {
                     let _ = w_flt.update(cx, |ws, cx| {
                         ws.set_section(NavSection::Tasks, window, cx);
                         ws.filter = flt;
-                        ws.selected_gids.clear();
+                        ws.clear_task_selection();
                         ws.page = 1;
                         ws.open_toolbar_menu = None;
                         ws.refresh_tasks(window, cx);
@@ -1374,8 +1452,6 @@ impl Render for WorkspaceView {
             None
         };
 
-        let search_query = self.search_input.read(cx).value().to_string();
-
         let main_pane = match self.section {
             NavSection::Tasks => {
                 let w1 = weak.clone();
@@ -1390,14 +1466,12 @@ impl Render for WorkspaceView {
                 let w8b = weak.clone();
                 let w9 = weak.clone();
                 let w10 = weak.clone();
-                let w11 = weak.clone();
                 let w12 = weak.clone();
                 let w13 = weak.clone();
                 let w14 = weak.clone();
                 let w15 = weak.clone();
                 let w16 = weak.clone();
                 let w17 = weak.clone();
-                let w18 = weak.clone();
                 let w19 = weak.clone();
                 let w20 = weak.clone();
                 let w21 = weak.clone();
@@ -1406,20 +1480,16 @@ impl Render for WorkspaceView {
                 let w24 = weak.clone();
 
                 let row_cb = TaskRowCallbacks {
-                    on_select: Rc::new(move |gid, multi, _, cx| {
+                    on_select: Rc::new(move |gid, modifiers, _, cx| {
                         let _ = w1.update(cx, |ws, cx| {
                             ws.open_toolbar_menu = None;
-                            if multi {
-                                if !ws.selected_gids.insert(gid.clone()) {
-                                    ws.selected_gids.remove(&gid);
-                                }
-                            } else if ws.selected_gids.len() == 1 && ws.selected_gids.contains(&gid)
-                            {
-                                ws.selected_gids.clear();
-                            } else {
-                                ws.selected_gids.clear();
-                                ws.selected_gids.insert(gid);
-                            }
+                            select_row(
+                                &mut ws.selected_gids,
+                                &mut ws.selection_anchor,
+                                page_tasks(&ws.tasks, ws.page, ws.page_size),
+                                gid,
+                                modifiers,
+                            );
                             cx.notify();
                         });
                     }),
@@ -1537,29 +1607,18 @@ impl Render for WorkspaceView {
                             cx.notify();
                         });
                     }),
-                    on_move_up: Rc::new(move |gid, window, cx| {
+                    on_move: Rc::new(move |mv, window, cx| {
                         let _ = w10.update(cx, |ws, cx| {
-                            if let Some(idx) = ws.tasks.iter().position(|t| task_gid(t) == gid) {
-                                if idx > 0 {
-                                    let target = task_gid(&ws.tasks[idx - 1]).to_string();
-                                    let rx = run_on_core(&ws.core, |c| async move {
-                                        c.reorder_tasks(vec![gid], target, false).await
-                                    });
-                                    ws.refresh_after(rx, window, cx);
-                                }
-                            }
-                        });
-                    }),
-                    on_move_down: Rc::new(move |gid, window, cx| {
-                        let _ = w11.update(cx, |ws, cx| {
-                            if let Some(idx) = ws.tasks.iter().position(|t| task_gid(t) == gid) {
-                                if idx + 1 < ws.tasks.len() {
-                                    let target = task_gid(&ws.tasks[idx + 1]).to_string();
-                                    let rx = run_on_core(&ws.core, |c| async move {
-                                        c.reorder_tasks(vec![gid], target, true).await
-                                    });
-                                    ws.refresh_after(rx, window, cx);
-                                }
+                            let page = page_tasks(&ws.tasks, ws.page, ws.page_size);
+                            let visible = |gid: &String| page.iter().any(|t| task_gid(t) == gid);
+                            if ws.can_reorder(cx)
+                                && visible(&mv.target)
+                                && mv.gids.iter().all(visible)
+                            {
+                                let rx = run_on_core(&ws.core, |c| async move {
+                                    c.reorder_tasks(mv.gids, mv.target, mv.after).await
+                                });
+                                ws.refresh_after(rx, window, cx);
                             }
                         });
                     }),
@@ -1580,7 +1639,7 @@ impl Render for WorkspaceView {
                         page_size: self.page_size,
                         density: self.density,
                         search_input: &self.search_input,
-                        search_query: &search_query,
+                        can_reorder: self.can_reorder(cx),
                         open_menu: self.open_toolbar_menu,
                         refresh_spin_at: self.refresh_spin_at,
                         inline_detail,
@@ -1592,7 +1651,7 @@ impl Render for WorkspaceView {
                         on_select_tag: Rc::new(move |tag, window, cx| {
                             let _ = w12.update(cx, |ws, cx| {
                                 ws.selected_tag = tag;
-                                ws.selected_gids.clear();
+                                ws.clear_task_selection();
                                 ws.page = 1;
                                 ws.open_toolbar_menu = None;
                                 ws.refresh_tasks(window, cx);
@@ -1615,6 +1674,7 @@ impl Render for WorkspaceView {
                             let _ = w15.update(cx, |ws, cx| {
                                 ws.page_size = ps;
                                 ws.page = 1;
+                                ws.clear_task_selection();
                                 ws.open_toolbar_menu = None;
                                 cx.notify();
                             });
@@ -1622,6 +1682,7 @@ impl Render for WorkspaceView {
                         on_change_page: Rc::new(move |pg, _, cx| {
                             let _ = w16.update(cx, |ws, cx| {
                                 ws.page = pg.max(1);
+                                ws.clear_task_selection();
                                 cx.notify();
                             });
                         }),
@@ -1629,15 +1690,6 @@ impl Render for WorkspaceView {
                             let _ = w17.update(cx, |ws, cx| {
                                 ws.open_toolbar_menu = menu;
                                 cx.notify();
-                            });
-                        }),
-                        on_clear_search: Rc::new(move |window, cx| {
-                            let _ = w18.update(cx, |ws, cx| {
-                                ws.search_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                ws.selected_gids.clear();
-                                ws.page = 1;
-                                ws.refresh_tasks(window, cx);
                             });
                         }),
                         on_refresh: Rc::new(move |window, cx| {
@@ -1688,18 +1740,25 @@ impl Render for WorkspaceView {
                                 let rx = run_on_core(&ws.core, |c| async move {
                                     c.purge_download_result().await
                                 });
-                                ws.refresh_after(rx, window, cx);
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let result = rx.await;
+                                    let _ = this.update_in(cx, |ws, window, cx| {
+                                        let t = ws.core.i18n();
+                                        if matches!(result, Ok(Ok(()))) {
+                                            Tone::Success
+                                                .show(t.t("task.purge-record-success"), cx);
+                                        } else {
+                                            Tone::Error.show(t.t("task.purge-record-fail"), cx);
+                                        }
+                                        ws.refresh_tasks(window, cx);
+                                    });
+                                })
+                                .detach();
                             });
                         }),
                         on_toggle_select_all: Rc::new(move |_, cx| {
                             let _ = w23.update(cx, |ws, cx| {
-                                if !ws.tasks.is_empty() && ws.selected_gids.len() >= ws.tasks.len()
-                                {
-                                    ws.selected_gids.clear();
-                                } else {
-                                    ws.selected_gids =
-                                        ws.tasks.iter().map(|t| task_gid(t).to_string()).collect();
-                                }
+                                ws.select_page(true);
                                 cx.notify();
                             });
                         }),
@@ -1975,7 +2034,7 @@ impl Render for WorkspaceView {
                                         })
                                     );
                                     ws.close_modal(cx);
-                                    ws.selected_gids.clear();
+                                    ws.clear_task_selection();
                                     ws.remove_with_feedback(gids_now, del_f, window, cx);
                                 });
                             }),
@@ -2282,8 +2341,7 @@ impl Render for WorkspaceView {
                     return;
                 }
                 if !this.modal_open && !this.detail_open && this.section == NavSection::Tasks {
-                    this.selected_gids =
-                        this.tasks.iter().map(|t| task_gid(t).to_string()).collect();
+                    this.select_page(false);
                     cx.notify();
                 }
             }))

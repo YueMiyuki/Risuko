@@ -1,11 +1,15 @@
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{motion::MotionReveal, ElementExt as _};
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    div, px, App, AppContext as _, InteractiveElement as _, IntoElement, Modifiers, Orientation,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::{bytes_to_size, format_eta};
@@ -20,7 +24,7 @@ use super::{
 };
 
 pub struct TaskRowCallbacks {
-    pub on_select: UiActionArg2<String, bool>,
+    pub on_select: UiActionArg2<String, Modifiers>,
     pub on_open_detail: UiActionArg<String>,
     pub on_toggle_pause: UiActionArg2<String, String>,
     pub on_stop_seeding: UiActionArg<String>,
@@ -32,32 +36,68 @@ pub struct TaskRowCallbacks {
     pub on_edit: UiActionArg<String>,
     pub on_schedule: UiActionArg<String>,
     pub on_toggle_files: UiActionArg<String>,
-    pub on_move_up: UiActionArg<String>,
-    pub on_move_down: UiActionArg<String>,
+    pub on_move: UiActionArg<TaskMove>,
+}
+
+pub struct TaskMove {
+    pub gids: Vec<String>,
+    pub target: String,
+    pub after: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct DraggedTasks(Rc<[String]>);
+
+#[derive(Clone)]
+pub struct ReorderPage {
+    gids: Rc<[String]>,
+    selected: Rc<[String]>,
+}
+
+impl ReorderPage {
+    pub fn new(tasks: &[Value], selected: &BTreeSet<String>) -> Self {
+        let gids: Rc<[String]> = tasks.iter().map(|t| task_gid(t).to_owned()).collect();
+        let selected = gids
+            .iter()
+            .filter(|g| selected.contains(*g))
+            .cloned()
+            .collect();
+        Self { gids, selected }
+    }
+
+    fn drag(&self, index: usize, selected: bool) -> DraggedTasks {
+        DraggedTasks(if selected {
+            self.selected.clone()
+        } else {
+            Rc::from([self.gids[index].clone()])
+        })
+    }
+
+    fn key_target(&self, index: usize, key: &str) -> Option<usize> {
+        match key {
+            "up" | "left" => index.checked_sub(1),
+            "down" | "right" => Some(index + 1).filter(|i| *i < self.gids.len()),
+            "home" => Some(0),
+            "end" => self.gids.len().checked_sub(1),
+            _ => None,
+        }
+        .filter(|i| *i != index)
+    }
 }
 
 fn action_icon_btn(
     id: SharedString,
+    label: String,
     icon: IconName,
     palette: RisukoPalette,
     danger: bool,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    h_flex()
-        .id(id)
-        .w(px(24.))
-        .h(px(24.))
-        .rounded(px(6.))
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_color(palette.text_2)
-        .hover(move |s| {
-            s.bg(palette.surface_2).text_color(if danger {
-                palette.danger
-            } else {
-                palette.text_1
-            })
+    super::icon_button(id, label, 24.)
+        .text_color(if danger {
+            palette.danger
+        } else {
+            palette.text_2
         })
         .on_click(move |ev, window, cx| {
             cx.stop_propagation();
@@ -71,14 +111,14 @@ pub fn render_task_row(
     task: &Value,
     selected: bool,
     files_collapsed: bool,
-    can_reorder: bool,
+    reorder: Option<(ReorderPage, usize)>,
     density: TaskDensity,
     t: &I18n,
     palette: RisukoPalette,
     cb: &TaskRowCallbacks,
     window: &mut Window,
     cx: &mut App,
-) -> impl IntoElement {
+) -> impl IntoElement + gpui_kit::Styled + 'static {
     let gid = task_gid(task).to_string();
     let status = task_status(task).to_string();
     let name = task_name(task);
@@ -161,10 +201,7 @@ pub fn render_task_row(
     let on_sched = cb.on_schedule.clone();
     let gid_files = gid.clone();
     let on_files = cb.on_toggle_files.clone();
-    let gid_up = gid.clone();
-    let on_up = cb.on_move_up.clone();
-    let gid_dn = gid.clone();
-    let on_dn = cb.on_move_down.clone();
+    let can_reorder = reorder.is_some();
 
     let is_active = status == "active";
     let is_waiting_or_paused = status == "waiting" || status == "paused";
@@ -188,17 +225,33 @@ pub fn render_task_row(
         cx,
     );
 
+    let interaction = window.use_keyed_state(
+        SharedString::from(format!("row-interaction-{gid}")),
+        cx,
+        |_, cx| (cx.focus_handle(), false),
+    );
+    let (actions_focus, hovered) = interaction.read(cx).clone();
+    let show_actions = hovered || actions_focus.contains_focused(window, cx);
+    let actions_opacity = smooth_f32(
+        SharedString::from(format!("actions-opacity-{gid}")),
+        if show_actions { 1. } else { 0. },
+        120,
+        window,
+        cx,
+    );
     let mut actions = h_flex()
+        .id(SharedString::from(format!("actions-{gid}")))
+        .track_focus(&actions_focus)
         .h(px(18.))
         .items_center()
         .gap(px(1.))
         .flex_shrink_0()
-        .opacity(0.0)
-        .group_hover(group_name.clone(), |s| s.opacity(1.0));
+        .opacity(actions_opacity);
 
     if is_seeding {
         actions = actions.child(action_icon_btn(
             SharedString::from(format!("stop-seed-{gid}")),
+            t.t("task.stop-seeding"),
             IconName::Square,
             palette,
             false,
@@ -210,6 +263,7 @@ pub fn render_task_row(
         let cb_p = on_pause.clone();
         actions = actions.child(action_icon_btn(
             SharedString::from(format!("pause-{gid}")),
+            t.t("task.pause-task"),
             IconName::Pause,
             palette,
             false,
@@ -218,6 +272,11 @@ pub fn render_task_row(
     } else if is_waiting_or_paused || is_scheduled {
         actions = actions.child(action_icon_btn(
             SharedString::from(format!("resume-{gid}")),
+            t.t(if is_scheduled {
+                "task.start-now"
+            } else {
+                "task.resume-task"
+            }),
             IconName::Play,
             palette,
             false,
@@ -226,6 +285,7 @@ pub fn render_task_row(
     } else if is_finished {
         actions = actions.child(action_icon_btn(
             SharedString::from(format!("restart-{gid}")),
+            t.t("task.restart-task"),
             IconName::RotateCcw,
             palette,
             false,
@@ -236,6 +296,7 @@ pub fn render_task_row(
     if is_active || is_waiting_or_paused {
         actions = actions.child(action_icon_btn(
             SharedString::from(format!("edit-{gid}")),
+            t.t("task.edit-task"),
             IconName::Pencil,
             palette,
             false,
@@ -246,6 +307,11 @@ pub fn render_task_row(
     if (is_waiting_or_paused || is_scheduled) && !is_bt {
         actions = actions.child(action_icon_btn(
             SharedString::from(format!("sched-{gid}")),
+            t.t(if is_scheduled {
+                "task.reschedule-task"
+            } else {
+                "task.schedule-task"
+            }),
             IconName::Clock,
             palette,
             false,
@@ -255,6 +321,11 @@ pub fn render_task_row(
 
     actions = actions.child(action_icon_btn(
         SharedString::from(format!("delete-{gid}")),
+        t.t(if is_finished {
+            "task.remove-record"
+        } else {
+            "task.delete-task"
+        }),
         IconName::Trash,
         palette,
         true,
@@ -264,6 +335,7 @@ pub fn render_task_row(
     if has_path {
         actions = actions.child(action_icon_btn(
             SharedString::from(format!("folder-{gid}")),
+            t.t("task.show-in-folder"),
             IconName::Folder,
             palette,
             false,
@@ -274,6 +346,7 @@ pub fn render_task_row(
     if let Some(uri) = gid_copy {
         actions = actions.child(action_icon_btn(
             SharedString::from(format!("copy-{gid}")),
+            t.t("task.copy-link"),
             IconName::Link,
             palette,
             false,
@@ -283,6 +356,7 @@ pub fn render_task_row(
 
     actions = actions.child(action_icon_btn(
         SharedString::from(format!("detail-{gid}")),
+        t.t("task.task-detail-title"),
         IconName::Info,
         palette,
         false,
@@ -293,24 +367,27 @@ pub fn render_task_row(
 
     let mut row = v_flex()
         .id(SharedString::from(format!("task-row-{gid}")))
+        .on_hover(move |hovered, _, cx| {
+            interaction.update(cx, |s, cx| {
+                s.1 = *hovered;
+                cx.notify();
+            })
+        })
         .group(group_name.clone())
         .w_full()
         .flex_shrink_0()
         .cursor_pointer()
         .on_click(move |ev, window, cx| {
-            if ev.click_count() >= 2 {
-                if status_dbl == "complete" {
-                    on_open_dbl(gid_dbl.clone(), window, cx);
-                } else {
+            if cx.has_active_drag() {
+                return;
+            }
+            match ev.click_count() {
+                1 => on_sel(gid_sel.clone(), ev.modifiers(), window, cx),
+                2 if status_dbl == "complete" => on_open_dbl(gid_dbl.clone(), window, cx),
+                2 if matches!(status_dbl.as_str(), "waiting" | "paused") => {
                     on_toggle_dbl(gid_dbl.clone(), status_dbl.clone(), window, cx);
                 }
-            } else {
-                on_sel(
-                    gid_sel.clone(),
-                    ev.modifiers().shift || ev.modifiers().platform || ev.modifiers().control,
-                    window,
-                    cx,
-                );
+                _ => {}
             }
         });
 
@@ -352,13 +429,56 @@ pub fn render_task_row(
             }),
     };
 
+    if can_reorder {
+        let midpoint = Rc::new(Cell::new(px(0.)));
+        let measure = midpoint.clone();
+        let indicator = midpoint.clone();
+        let target = gid.clone();
+        let check_target = gid.clone();
+        let on_move = cb.on_move.clone();
+        row = row
+            .relative()
+            .on_prepaint(move |bounds, _, _| measure.set(bounds.center().y))
+            .can_drop(move |value, _, _| {
+                value
+                    .downcast_ref::<DraggedTasks>()
+                    .is_some_and(|drag| !drag.0.contains(&check_target))
+            })
+            .drag_over::<DraggedTasks>(move |style, _, window, _| {
+                if window.mouse_position().y > indicator.get() {
+                    style.border_b_2()
+                } else {
+                    style.border_t_2()
+                }
+                .border_color(palette.primary)
+            })
+            .on_drop(move |drag: &DraggedTasks, window, cx| {
+                on_move(
+                    TaskMove {
+                        gids: drag.0.to_vec(),
+                        target: target.clone(),
+                        after: window.mouse_position().y > midpoint.get(),
+                    },
+                    window,
+                    cx,
+                );
+            });
+    }
+
     row = row
         .child(
             h_flex()
                 .h(px(18.))
                 .items_center()
                 .gap(px(10.))
-                .when(can_reorder, |el| {
+                .when_some(reorder, |el, (page, index)| {
+                    let on_move = cb.on_move.clone();
+                    let drag = page.drag(index, selected);
+                    let label = if drag.0.len() > 1 {
+                        format!("{name} ({})", drag.0.len())
+                    } else {
+                        name.clone()
+                    };
                     el.child(
                         h_flex()
                             .id(SharedString::from(format!("drag-{gid}")))
@@ -368,12 +488,35 @@ pub fn render_task_row(
                             .text_color(palette.text_3)
                             .opacity(0.0)
                             .group_hover(group_name.clone(), |s| s.opacity(0.55))
-                            .on_click(move |ev, window, cx| {
-                                cx.stop_propagation();
-                                if ev.modifiers().shift {
-                                    on_dn(gid_dn.clone(), window, cx);
-                                } else {
-                                    on_up(gid_up.clone(), window, cx);
+                            .focusable()
+                            .tab_stop(true)
+                            .role(Role::Slider)
+                            .aria_label(t.t("task.reorder-handle"))
+                            .aria_orientation(Orientation::Vertical)
+                            .aria_min_numeric_value(1.)
+                            .aria_max_numeric_value(page.gids.len() as f64)
+                            .aria_numeric_value((index + 1) as f64)
+                            .cursor_grab()
+                            .focus(|s| s.opacity(1.).text_color(palette.primary))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .on_drag(drag, move |_, _, _, cx| {
+                                cx.new(|_| {
+                                    gpui_kit::component::tooltip::Tooltip::new(label.clone())
+                                })
+                            })
+                            .on_key_down(move |event, window, cx| {
+                                if let Some(to) = page.key_target(index, &event.keystroke.key) {
+                                    on_move(
+                                        TaskMove {
+                                            gids: vec![page.gids[index].clone()],
+                                            target: page.gids[to].clone(),
+                                            after: to > index,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                    window.prevent_default();
+                                    cx.stop_propagation();
                                 }
                             })
                             .child(Icon::new(IconName::GripVertical).size(px(14.))),
@@ -601,8 +744,21 @@ pub fn render_task_row(
             sub = sub.child(list_col);
         }
         row = row.child(sub);
-    } else if selected && mirrors.len() > 1 {
+    } else if mirrors.len() > 1 {
+        let panel = inline_presence(
+            SharedString::from(format!("mirrors-{gid}")),
+            selected,
+            200,
+            200,
+            window,
+            cx,
+        );
+        if !panel.should_render() {
+            return row;
+        }
         let mut sub = v_flex()
+            .id(SharedString::from(format!("mirror-list-{gid}")))
+            .on_click(|_, _, cx| cx.stop_propagation())
             .pl(progress_indent)
             .mt(px(8.))
             .pt(px(6.))
@@ -631,7 +787,11 @@ pub fn render_task_row(
                     .child(div().text_color(palette.text_3).child(st.to_string())),
             );
         }
-        row = row.child(sub);
+        row = row.child(MotionReveal::new(
+            SharedString::from(format!("mirror-height-{gid}")),
+            panel.progress,
+            sub.into_any_element(),
+        ));
     }
 
     row

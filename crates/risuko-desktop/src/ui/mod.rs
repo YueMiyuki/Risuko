@@ -20,7 +20,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::Icon;
 use gpui_kit::{px, App, Entity, Hsla, PathPromptOptions, Styled, Window};
 use risuko_core::RisukoCore;
 use serde_json::Value;
@@ -104,6 +107,33 @@ pub fn control_input_sm(state: &Entity<InputState>) -> Input {
     style.padding.top = Some(px(0.).into());
     style.padding.bottom = Some(px(0.).into());
     input
+}
+
+pub fn search_input(state: &Entity<InputState>, palette: RisukoPalette, height: f32) -> Input {
+    Styled::h(Input::new(state), px(height))
+        .min_w_0()
+        .px(px(8.))
+        .py_0()
+        .text_size(px(12.))
+        .bg(palette.surface_1)
+        .border_color(palette.border)
+        .prefix(
+            Icon::new(IconName::Search)
+                .size(px(12.))
+                .text_color(palette.text_3),
+        )
+        .cleanable(true)
+}
+
+pub(super) fn icon_button(id: impl Into<gpui_kit::ElementId>, label: String, size: f32) -> Button {
+    Button::new(id)
+        .ghost()
+        .p_0()
+        .size(px(size))
+        .rounded(px(6.))
+        .accessibility_label(label.clone())
+        .tooltip(label)
+        .tooltip_show_delay(std::time::Duration::from_millis(300))
 }
 
 pub fn copy_to_clipboard(core: &RisukoCore, text: String, cx: &mut App) {
