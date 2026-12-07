@@ -2966,12 +2966,37 @@ mod tests {
             VERSION_POST
         );
         stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
         let mut buf = [0u8; 512];
-        let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(n > 0);
+        let body_start = loop {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&raw[..body_start]);
+        let content_len: usize = headers
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())
+                    .flatten()
+            })
+            .expect("content-length header");
+        while raw.len() < body_start + content_len {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            raw.extend_from_slice(&buf[..n]);
+        }
         server.stop();
         let eof = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
             .await
