@@ -1,6 +1,5 @@
 use base64::Engine as _;
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
 use http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -12,12 +11,12 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::watch;
-use tokio_tungstenite::{tungstenite, WebSocketStream};
 
 use super::events::EventBroadcaster;
 use super::manager::{uri_kind, TaskManager, UriKind};
 use super::options::EngineOptions;
 use super::rpc_paths;
+use super::ws::{ServerWebSocket, WsMessage};
 
 const ENGINE_VERSION: &str = concat!("risuko-engine/", env!("CARGO_PKG_VERSION"));
 const ARIA2NEXT_PRODUCT: &str = "aria2-next";
@@ -181,7 +180,7 @@ impl RpcServer {
         rpc_shutdown_tx: tokio::sync::mpsc::Sender<()>,
         compat: RpcCompatMode,
     ) -> Self {
-        let session_id = uuid::Uuid::new_v4().simple().to_string();
+        let session_id = risuko_util::format_uuid_v4_simple(rand::random());
 
         Self {
             host,
@@ -580,12 +579,7 @@ async fn handle_http_get_or_ws(state: RpcState, req: Request<Incoming>) -> HttpR
         let upgrade_fut = hyper::upgrade::on(req);
         tokio::spawn(async move {
             if let Ok(upgraded) = upgrade_fut.await {
-                let ws = WebSocketStream::from_raw_socket(
-                    TokioIo::new(upgraded),
-                    tungstenite::protocol::Role::Server,
-                    None,
-                )
-                .await;
+                let ws = ServerWebSocket::new(TokioIo::new(upgraded));
                 tokio::select! {
                     biased;
                     _ = stopped.changed() => {}
@@ -729,14 +723,11 @@ fn uses_aria2_namespace(request: &Value) -> bool {
     }
 }
 
-type WsStream = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+type WsStream = ServerWebSocket<TokioIo<hyper::upgrade::Upgraded>>;
 
 async fn ws_send_json(socket: &mut WsStream, value: &Value) -> bool {
     let text = serde_json::to_string(value).unwrap_or_default();
-    socket
-        .send(tungstenite::Message::Text(text.into()))
-        .await
-        .is_ok()
+    socket.send_text(&text).await.is_ok()
 }
 
 fn request_passes_auth(secret: &str, value: &Value) -> bool {
@@ -780,9 +771,9 @@ async fn handle_ws_connection(state: RpcState, mut socket: WsStream) {
 
     loop {
         tokio::select! {
-            msg = socket.next() => {
+            msg = socket.next_message() => {
                 match msg {
-                    Some(Ok(tungstenite::Message::Text(text))) => {
+                    Some(Ok(WsMessage::Text(text))) => {
                         let response = match serde_json::from_str::<Value>(&text) {
                             Ok(parsed) => {
                                 aria2_namespace = aria2_namespace || uses_aria2_namespace(&parsed);
@@ -799,12 +790,12 @@ async fn handle_ws_connection(state: RpcState, mut socket: WsStream) {
                             }
                         }
                     }
-                    Some(Ok(tungstenite::Message::Ping(payload))) => {
-                        if socket.send(tungstenite::Message::Pong(payload)).await.is_err() {
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        if socket.send_pong(&payload).await.is_err() {
                             break;
                         }
                     }
-                    Some(Ok(tungstenite::Message::Close(_))) | None => break,
+                    Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}
                 }
             }

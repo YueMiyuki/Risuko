@@ -285,7 +285,7 @@ pub async fn run_ftp_ftps_download(
     cancel_token: CancellationToken,
     global_limiter: Arc<SpeedLimiter>,
     task_limiter: Arc<SpeedLimiter>,
-    adopted_filename: Arc<parking_lot::Mutex<Option<String>>>,
+    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
 ) -> Result<PathBuf, String> {
     tracing::info!(
         "Starting FTP{} download: host={}, path={}",
@@ -571,7 +571,7 @@ pub(super) async fn claim_output(
     out: &str,
     options: &Map<String, Value>,
     cancel_token: &CancellationToken,
-    adopted_filename: &parking_lot::Mutex<Option<String>>,
+    adopted_filename: &risuko_util::sync::Mutex<Option<String>>,
 ) -> Result<ClaimedOutput, String> {
     let mut filename = output_filename(remote_path, out);
     let mut part_path = part_path_for(dir_path, &filename);
@@ -898,7 +898,7 @@ mod tests {
             serde_json::json!([theirs.to_string_lossy()]),
         );
         let cancel = CancellationToken::new();
-        let adopted = parking_lot::Mutex::new(None);
+        let adopted = risuko_util::sync::Mutex::new(None);
 
         let output = claim_output(dir.path(), "/pub/file.bin", "", &options, &cancel, &adopted)
             .await
@@ -921,7 +921,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("file.bin.part"), b"mine").unwrap();
         let cancel = CancellationToken::new();
-        let adopted = parking_lot::Mutex::new(None);
+        let adopted = risuko_util::sync::Mutex::new(None);
         let none = Map::new();
 
         let first = claim_output(dir.path(), "/pub/file.bin", "", &none, &cancel, &adopted)

@@ -22,8 +22,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -342,7 +340,7 @@ fun AddTaskSheet(
                             )
                         }
                         Icon(
-                            imageVector = Icons.Default.KeyboardArrowDown,
+                            imageVector = RisukoIcons.KeyboardArrowDown,
                             contentDescription = null,
                             modifier = Modifier.rotate(chevronRotation),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -37,7 +37,7 @@ pub struct WriteTicket {
     part: usize,
     offset: u64,
     end: u64,
-    in_flight: Arc<parking_lot::Mutex<Vec<(u64, u64)>>>,
+    in_flight: Arc<risuko_util::sync::Mutex<Vec<(u64, u64)>>>,
 }
 
 impl Drop for WriteTicket {
@@ -96,7 +96,7 @@ pub struct ChunkManager {
     part_sources: Vec<Vec<u64>>,
     strikes: HashMap<u64, u32>,
     retest_owner: HashMap<usize, Option<u64>>,
-    in_flight: Arc<parking_lot::Mutex<Vec<(u64, u64)>>>,
+    in_flight: Arc<risuko_util::sync::Mutex<Vec<(u64, u64)>>>,
     met_path: Option<PathBuf>,
     met_dirty: bool,
     met_save_lock: Arc<Mutex<()>>,
@@ -188,7 +188,7 @@ impl ChunkManager {
             part_sources: vec![Vec::new(); count as usize],
             strikes: HashMap::new(),
             retest_owner: HashMap::new(),
-            in_flight: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            in_flight: Arc::new(risuko_util::sync::Mutex::new(Vec::new())),
             met_path: None,
             met_dirty: false,
             met_save_lock: Arc::new(Mutex::new(())),

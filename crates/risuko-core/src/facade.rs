@@ -155,7 +155,7 @@ pub struct RisukoCore {
     runtime: Option<tokio::runtime::Runtime>,
     pub paths: AppPaths,
     pub log_dir: PathBuf,
-    _log_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
+    _log_guard: Option<crate::logging::LogGuard>,
     pub config: Arc<Mutex<ConfigManager>>,
     pub stats: Arc<DownloadStatsManager>,
     pub upload_sinks: Arc<UploadSinkManager>,
@@ -2195,7 +2195,7 @@ impl RisukoCore {
         self.torrent_create.cancel(id);
     }
 
-    pub async fn list_browsers(&self) -> Vec<risuko_cookies::BrowserInfo> {
+    pub async fn list_browsers(&self) -> Vec<crate::cookie_ops::BrowserInfo> {
         cookie_ops::available_browsers().await
     }
 

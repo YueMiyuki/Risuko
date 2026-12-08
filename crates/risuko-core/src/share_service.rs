@@ -267,7 +267,7 @@ impl ShareService {
         if headers.is_empty() {
             return Err("Login required".to_string());
         }
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = risuko_util::format_uuid_v4(rand::random());
         let initial = ShareTransfer {
             id: id.clone(),
             direction: ShareDirection::Send,
@@ -491,7 +491,7 @@ impl ShareService {
             }
         }
         let ticket = ticket.ok_or("Timed out waiting for the sender")?;
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = risuko_util::format_uuid_v4(rand::random());
         let total: u64 = files
             .iter()
             .try_fold(0u64, |acc, f| acc.checked_add(f.size))

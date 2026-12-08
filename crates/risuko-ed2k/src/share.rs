@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
-use parking_lot::{Condvar, Mutex, RwLock};
+use risuko_util::sync::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -647,7 +647,7 @@ impl HashPool {
                     continue;
                 }
                 while st.active_workers > 0 {
-                    job.done.wait(&mut st);
+                    st = job.done.wait(st);
                 }
                 st.file = None;
                 break;
@@ -656,7 +656,7 @@ impl HashPool {
                 st.file = None;
                 break;
             }
-            job.done.wait_for(&mut st, Duration::from_millis(25));
+            (st, _) = job.done.wait_timeout(st, Duration::from_millis(25));
         }
 
         let mut st = job.state.lock();
@@ -680,7 +680,7 @@ fn hash_pool_worker(inner: Arc<HashPoolInner>) {
             let mut queue = inner.queue.lock();
             loop {
                 let Some(front) = queue.front() else {
-                    inner.available.wait(&mut queue);
+                    queue = inner.available.wait(queue);
                     continue;
                 };
                 let claim = {

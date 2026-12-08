@@ -315,6 +315,7 @@ pub fn install_shell_runtime(core: Arc<RisukoCore>, cx: &mut App) {
         return;
     }
     cx.set_global(ShellRuntimeInstalled);
+    os_services::install_notification_handler(cx);
 
     let mut core_rx = core.subscribe();
     let (ev_tx, ev_rx) = async_channel::unbounded::<CoreEvent>();
@@ -376,6 +377,7 @@ fn handle_download_complete_shell(
     name: &str,
     folder_path: Option<&String>,
     seeded: bool,
+    cx: &mut App,
 ) {
     if let Some(path) = folder_path {
         os_services::add_recent_document(std::path::Path::new(path));
@@ -392,10 +394,7 @@ fn handle_download_complete_shell(
     } else {
         (t.t("task.download-complete-notify"), name.to_string())
     };
-    let reveal_path = folder_path.cloned();
-    spawn_on_core(core, |_| async move {
-        os_services::send_os_notification(title, body, reveal_path).await;
-    });
+    os_services::show_os_notification(core, title, body, folder_path.cloned(), cx);
 }
 
 fn handle_shutdown_triggered(core: &Arc<RisukoCore>, cx: &mut App) {
@@ -455,7 +454,7 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
             seeded,
             ..
         } => {
-            handle_download_complete_shell(core, name, folder_path.as_ref(), seeded);
+            handle_download_complete_shell(core, name, folder_path.as_ref(), seeded, cx);
             with_main_workspace(core, false, cx, |ws, window, cx| {
                 ws.handle_ui_core_event(ev, window, cx);
             });
@@ -468,12 +467,7 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
             notify_flyout_refresh(cx);
         }
         CoreEvent::DownloadActivityChanged { downloading } => {
-            spawn_on_core(core, |_| async move {
-                let _ = tokio::task::spawn_blocking(move || {
-                    os_services::set_sleep_inhibit(downloading);
-                })
-                .await;
-            });
+            os_services::set_sleep_inhibit(downloading, cx);
         }
         CoreEvent::ShutdownTriggered => handle_shutdown_triggered(core, cx),
         CoreEvent::MissedSchedules { ref gids, .. } if !gids.is_empty() => {
@@ -779,7 +773,8 @@ pub fn open_or_focus_main(core: Arc<RisukoCore>, cx: &mut App) {
         if cfg!(target_os = "linux") {
             let bus = cx.try_global::<ShellBus>().cloned();
             if let Some(bus) = bus {
-                clipboard_watcher::check_on_focus(&focus_core, &bus);
+                let gpui_text = cx.read_from_clipboard().and_then(|item| item.text());
+                clipboard_watcher::check_on_focus(&focus_core, &bus, gpui_text);
             }
         }
         window.activate_window();

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures_util::{stream, StreamExt};
+use rand::RngExt as _;
 use risuko_engine::config::parse_keep_seeding_option;
 use risuko_engine::engine::options::{json_bool, EngineOptions};
 use risuko_http::{NoProxy, Url};
@@ -280,19 +280,17 @@ pub fn reduce_tracker_string(raw: &str) -> String {
 }
 
 pub fn new_uuid_v4() -> String {
-    uuid::Uuid::new_v4().to_string()
+    risuko_util::format_uuid_v4(rand::random())
 }
 
 pub fn random_secret_token() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
+    risuko_util::format_uuid_v4_simple(rand::random())
 }
 
 pub fn random_port_in_range(min: u16, max: u16) -> u16 {
     let low = min.min(max);
     let high = min.max(max);
-    let span = u128::from(high - low) + 1;
-    let offset = (uuid::Uuid::new_v4().as_u128() % span) as u16;
-    low + offset
+    rand::rng().random_range(low..=high)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -820,17 +818,33 @@ async fn fetch_targets(targets: Vec<(Url, Option<String>, String)>) -> Result<Ve
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let mut indexed: Vec<(usize, Result<String, String>)> =
-        stream::iter(targets.into_iter().enumerate())
-            .map(|(idx, (url, proxy, bypass))| async move {
+    let mut pending = targets.into_iter().enumerate();
+    let mut join_set = tokio::task::JoinSet::new();
+    for _ in 0..MAX_TRACKER_SOURCE_CONCURRENCY {
+        let Some((idx, (url, proxy, bypass))) = pending.next() else {
+            break;
+        };
+        join_set.spawn(async move {
+            (
+                idx,
+                fetch_one_tracker_source(url, proxy, bypass, cache_bust).await,
+            )
+        });
+    }
+    let mut indexed: Vec<(usize, Result<String, String>)> = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(item) = joined {
+            indexed.push(item);
+        }
+        if let Some((idx, (url, proxy, bypass))) = pending.next() {
+            join_set.spawn(async move {
                 (
                     idx,
                     fetch_one_tracker_source(url, proxy, bypass, cache_bust).await,
                 )
-            })
-            .buffer_unordered(MAX_TRACKER_SOURCE_CONCURRENCY)
-            .collect()
-            .await;
+            });
+        }
+    }
     indexed.sort_by_key(|(idx, _)| *idx);
 
     let mut results = Vec::new();

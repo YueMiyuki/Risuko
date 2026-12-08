@@ -36,6 +36,7 @@ pub(crate) mod usenet_pipeline;
 pub mod usenet_transport;
 pub mod usenet_worker;
 pub(crate) mod util;
+pub(crate) mod ws;
 
 pub(crate) mod adc;
 pub(crate) mod archive_pipeline;
@@ -111,50 +112,47 @@ impl FileUsenetCredentialResolver {
     }
 }
 
-#[async_trait::async_trait]
 impl usenet::UsenetCredentialResolver for FileUsenetCredentialResolver {
-    async fn resolve(&self, profile_id: &str) -> Result<Option<usenet::UsenetCredentials>, String> {
-        let path = self.path.clone();
-        let text = match tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
-            .await
-            .map_err(|error| format!("Failed to read Usenet credentials: {error}"))?
-        {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("Failed to read Usenet credentials: {error}")),
-        };
-        let root: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|error| format!("Failed to parse Usenet credentials: {error}"))?;
-        let Some(entry) = root.get(profile_id).and_then(serde_json::Value::as_object) else {
-            return Ok(None);
-        };
-        let username = entry
-            .get("username")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        let password = entry
-            .get("password")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        if username.is_none() && password.is_none() {
-            Ok(None)
-        } else {
-            Ok(Some(usenet::UsenetCredentials { username, password }))
-        }
+    fn resolve<'a>(&'a self, profile_id: &'a str) -> usenet::ResolveFuture<'a> {
+        Box::pin(async move {
+            let path = self.path.clone();
+            let text = match tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+                .await
+                .map_err(|error| format!("Failed to read Usenet credentials: {error}"))?
+            {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(format!("Failed to read Usenet credentials: {error}")),
+            };
+            let root: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| format!("Failed to parse Usenet credentials: {error}"))?;
+            let Some(entry) = root.get(profile_id).and_then(serde_json::Value::as_object) else {
+                return Ok(None);
+            };
+            let username = entry
+                .get("username")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let password = entry
+                .get("password")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            if username.is_none() && password.is_none() {
+                Ok(None)
+            } else {
+                Ok(Some(usenet::UsenetCredentials { username, password }))
+            }
+        })
     }
 }
 
 pub(crate) struct EmptyUsenetCredentialResolver;
 
-#[async_trait::async_trait]
 impl usenet::UsenetCredentialResolver for EmptyUsenetCredentialResolver {
-    async fn resolve(
-        &self,
-        _profile_id: &str,
-    ) -> Result<Option<usenet::UsenetCredentials>, String> {
-        Ok(None)
+    fn resolve<'a>(&'a self, _profile_id: &'a str) -> usenet::ResolveFuture<'a> {
+        Box::pin(async { Ok(None) })
     }
 }
 

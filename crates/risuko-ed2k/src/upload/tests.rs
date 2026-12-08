@@ -397,7 +397,7 @@ async fn a_download_shares_its_partial_and_returns_the_hashset() {
         0,
         None,
         None,
-        Arc::new(parking_lot::Mutex::new(None)),
+        Arc::new(risuko_util::sync::Mutex::new(None)),
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicU64::new(0)),

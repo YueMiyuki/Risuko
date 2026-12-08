@@ -2,7 +2,6 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use fs4::FileExt;
 use risuko_engine::config::ConfigManager;
 use risuko_engine::engine::options::EngineOptions;
 use risuko_engine::engine::usenet::{
@@ -31,30 +30,34 @@ impl VaultCredentialResolver {
     }
 }
 
-#[async_trait::async_trait]
 impl UsenetCredentialResolver for VaultCredentialResolver {
-    async fn resolve(&self, profile_id: &str) -> Result<Option<UsenetCredentials>, String> {
-        let fallback = self.fallback.resolve(profile_id).await;
-        if let Ok(Some(credentials)) = fallback {
-            return Ok(Some(credentials));
-        }
-        let lookup = {
-            let vault = self.vault.clone();
-            let key = credential_key(profile_id);
-            tokio::task::spawn_blocking(move || vault.enabled().then(|| vault.get(&key))).await
-        };
-        if let Ok(Some(Ok(Some(value)))) = lookup {
-            let username = value
-                .get("username")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let password = value
-                .get("password")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            return Ok(Some(UsenetCredentials { username, password }));
-        }
-        fallback
+    fn resolve<'a>(
+        &'a self,
+        profile_id: &'a str,
+    ) -> risuko_engine::engine::usenet::ResolveFuture<'a> {
+        Box::pin(async move {
+            let fallback = self.fallback.resolve(profile_id).await;
+            if let Ok(Some(credentials)) = fallback {
+                return Ok(Some(credentials));
+            }
+            let lookup = {
+                let vault = self.vault.clone();
+                let key = credential_key(profile_id);
+                tokio::task::spawn_blocking(move || vault.enabled().then(|| vault.get(&key))).await
+            };
+            if let Ok(Some(Ok(Some(value)))) = lookup {
+                let username = value
+                    .get("username")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let password = value
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                return Ok(Some(UsenetCredentials { username, password }));
+            }
+            fallback
+        })
     }
 }
 
@@ -88,9 +91,9 @@ fn with_fallback_lock<T>(path: &Path, op: impl FnOnce() -> Result<T, String>) ->
         .write(true)
         .open(&lock_path)
         .map_err(|e| e.to_string())?;
-    FileExt::lock(&lock_file).map_err(|e| e.to_string())?;
+    lock_file.lock().map_err(|e| e.to_string())?;
     let res = op();
-    let _ = FileExt::unlock(&lock_file);
+    let _ = lock_file.unlock();
     res
 }
 

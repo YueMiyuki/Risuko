@@ -1,7 +1,6 @@
 use crate::utils::host::cookie_covers_host;
 use crate::utils::{paths, time};
 use crate::Cookie;
-use eyre::{bail, Result};
 
 pub fn is_available() -> bool {
     find_cookie_file().is_some()
@@ -14,14 +13,13 @@ fn find_cookie_file() -> Option<std::path::PathBuf> {
     ])
 }
 
-pub fn extract_cookies(host: &str) -> Result<Vec<Cookie>> {
-    let cookie_db = match find_cookie_file() {
-        Some(p) => p,
-        None => bail!("safari cookie file not found"),
+pub fn extract_cookies(host: &str) -> Result<Vec<Cookie>, String> {
+    let Some(cookie_db) = find_cookie_file() else {
+        return Err("safari cookie file not found".to_string());
     };
     tracing::debug!(target: "risuko_cookies", "safari: using db path {}", cookie_db.display());
 
-    let data = std::fs::read(&cookie_db)?;
+    let data = std::fs::read(&cookie_db).map_err(|e| e.to_string())?;
     let raw_cookies = parse_binary_cookies(&data)?;
 
     tracing::debug!(target: "risuko_cookies", "safari: total cookies parsed = {}", raw_cookies.len());
@@ -47,13 +45,13 @@ pub fn extract_cookies(host: &str) -> Result<Vec<Cookie>> {
     Ok(cookies)
 }
 
-fn parse_binary_cookies(data: &[u8]) -> Result<Vec<Cookie>> {
+fn parse_binary_cookies(data: &[u8]) -> Result<Vec<Cookie>, String> {
     if data.len() < 8 {
-        bail!("binary cookies file too short");
+        return Err("binary cookies file too short".to_string());
     }
 
     if &data[..4] != b"cook" {
-        bail!("invalid binary cookies magic");
+        return Err("invalid binary cookies magic".to_string());
     }
 
     let num_pages = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
@@ -65,11 +63,11 @@ fn parse_binary_cookies(data: &[u8]) -> Result<Vec<Cookie>> {
         .checked_add(
             num_pages
                 .checked_mul(4)
-                .ok_or_else(|| eyre::eyre!("page count overflow"))?,
+                .ok_or_else(|| "page count overflow".to_string())?,
         )
-        .ok_or_else(|| eyre::eyre!("header size overflow"))?;
+        .ok_or_else(|| "header size overflow".to_string())?;
     if data.len() < header_size {
-        bail!("binary cookies header truncated");
+        return Err("binary cookies header truncated".to_string());
     }
 
     let mut cookies = Vec::new();
@@ -79,9 +77,9 @@ fn parse_binary_cookies(data: &[u8]) -> Result<Vec<Cookie>> {
         let page_size = u32::from_be_bytes(data[off..off + 4].try_into().unwrap()) as usize;
         let page_end = page_offset
             .checked_add(page_size)
-            .ok_or_else(|| eyre::eyre!("page end overflow"))?;
+            .ok_or_else(|| "page end overflow".to_string())?;
         if page_end > data.len() {
-            bail!("page out of bounds");
+            return Err("page out of bounds".to_string());
         }
         parse_page(&data[page_offset..page_end], &mut cookies)?;
         page_offset = page_end;
@@ -90,12 +88,12 @@ fn parse_binary_cookies(data: &[u8]) -> Result<Vec<Cookie>> {
     Ok(cookies)
 }
 
-fn parse_page(page: &[u8], cookies: &mut Vec<Cookie>) -> Result<()> {
+fn parse_page(page: &[u8], cookies: &mut Vec<Cookie>) -> Result<(), String> {
     if page.len() < 8 {
-        bail!("page too short");
+        return Err("page too short".to_string());
     }
     if &page[0..4] != b"\x00\x00\x01\x00" {
-        bail!("invalid page header magic");
+        return Err("invalid page header magic".to_string());
     }
 
     let num_cookies = u32::from_le_bytes(page[4..8].try_into().unwrap()) as usize;
@@ -107,11 +105,11 @@ fn parse_page(page: &[u8], cookies: &mut Vec<Cookie>) -> Result<()> {
         .checked_add(
             num_cookies
                 .checked_mul(4)
-                .ok_or_else(|| eyre::eyre!("cookie count overflow"))?,
+                .ok_or_else(|| "cookie count overflow".to_string())?,
         )
-        .ok_or_else(|| eyre::eyre!("page header size overflow"))?;
+        .ok_or_else(|| "page header size overflow".to_string())?;
     if page.len() < header_size {
-        bail!("page header truncated");
+        return Err("page header truncated".to_string());
     }
 
     for i in 0..num_cookies {
@@ -128,9 +126,9 @@ fn parse_page(page: &[u8], cookies: &mut Vec<Cookie>) -> Result<()> {
     Ok(())
 }
 
-fn parse_cookie(cookie: &[u8], cookies: &mut Vec<Cookie>) -> Result<()> {
+fn parse_cookie(cookie: &[u8], cookies: &mut Vec<Cookie>) -> Result<(), String> {
     if cookie.len() < 56 {
-        bail!("cookie record too short");
+        return Err("cookie record too short".to_string());
     }
 
     let record_size = u32::from_le_bytes(cookie[0..4].try_into().unwrap()) as usize;
@@ -167,9 +165,9 @@ fn parse_cookie(cookie: &[u8], cookies: &mut Vec<Cookie>) -> Result<()> {
     Ok(())
 }
 
-fn read_cstr(data: &[u8], offset: usize) -> Result<String> {
+fn read_cstr(data: &[u8], offset: usize) -> Result<String, String> {
     if offset >= data.len() {
-        bail!("string offset out of bounds");
+        return Err("string offset out of bounds".to_string());
     }
     let end = data[offset..]
         .iter()

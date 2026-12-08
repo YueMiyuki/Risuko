@@ -138,7 +138,7 @@ impl CookieSource {
         }
     }
 
-    fn extract(&self, host: &str) -> eyre::Result<Vec<Cookie>> {
+    fn extract(&self, host: &str) -> Result<Vec<Cookie>, String> {
         match self {
             Self::Chromium(config) => browser::chromium::extract_cookies(&config(), host),
             Self::Firefox(config) => browser::firefox::extract_cookies(&config(), host),
@@ -184,11 +184,10 @@ fn cookies_for_host_sync(browser: &str, host: &str) -> Result<Vec<Cookie>, Strin
     let result = match BROWSERS.iter().find(|known| known.id == browser) {
         Some(known) => known.source.extract(host),
         None if matches!(browser, "arc" | "safari") => {
-            Err(eyre::eyre!("{browser} only available on macos"))
+            Err(format!("{browser} only available on macos"))
         }
-        None => Err(eyre::eyre!("unsupported browser: {}", browser)),
-    }
-    .map_err(|e| e.to_string());
+        None => Err(format!("unsupported browser: {}", browser)),
+    };
 
     match &result {
         Ok(cookies) => {

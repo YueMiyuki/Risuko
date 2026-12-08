@@ -63,13 +63,13 @@ pub enum TaskDensity {
     Card,
 }
 
-pub fn run_on_core<T, F, Fut>(core: &Arc<RisukoCore>, f: F) -> futures_channel::oneshot::Receiver<T>
+pub fn run_on_core<T, F, Fut>(core: &Arc<RisukoCore>, f: F) -> tokio::sync::oneshot::Receiver<T>
 where
     T: Send + 'static,
     F: FnOnce(Arc<RisukoCore>) -> Fut,
     Fut: Future<Output = T> + Send + 'static,
 {
-    let (tx, rx) = futures_channel::oneshot::channel();
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let fut = f(core.clone());
     core.runtime_handle().spawn(async move {
         let _ = tx.send(fut.await);
@@ -163,27 +163,49 @@ pub(super) fn icon_button(id: impl Into<gpui_kit::ElementId>, label: String, siz
         .tooltip_show_delay(std::time::Duration::from_millis(300))
 }
 
+fn forward_prompt(
+    opts: PathPromptOptions,
+    cx: &mut App,
+) -> tokio::sync::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
+    let gpui_rx = cx.prompt_for_paths(opts);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    cx.background_executor()
+        .spawn(async move {
+            if let Ok(result) = gpui_rx.await {
+                let _ = tx.send(result);
+            }
+        })
+        .detach();
+    rx
+}
+
 pub fn prompt_directory(
     cx: &mut App,
-) -> futures_channel::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
-    cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: None,
-    })
+) -> tokio::sync::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
+    forward_prompt(
+        PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        },
+        cx,
+    )
 }
 
 pub fn prompt_files(
     multiple: bool,
     cx: &mut App,
-) -> futures_channel::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
-    cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple,
-        prompt: None,
-    })
+) -> tokio::sync::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
+    forward_prompt(
+        PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple,
+            prompt: None,
+        },
+        cx,
+    )
 }
 
 pub fn piece_heat_color(level: u8, dark: bool) -> Hsla {

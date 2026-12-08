@@ -1,7 +1,7 @@
 use crate::engine::usenet::{UsenetCredentials, UsenetProviderProfile};
-use parking_lot::Mutex;
 use risuko_bt::limiter::Throttle;
 use risuko_http::BoxedIo;
+use risuko_util::sync::Mutex;
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use std::collections::{BTreeMap, HashMap};

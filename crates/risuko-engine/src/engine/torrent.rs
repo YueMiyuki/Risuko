@@ -326,7 +326,7 @@ pub struct TorrentEngine {
     output_dir: PathBuf,
     magnet_cache: MagnetMetaCache,
     p2p_route_lock: Arc<Mutex<()>>,
-    file_details_cache: Arc<parking_lot::Mutex<HashMap<usize, FileDetailsEntry>>>,
+    file_details_cache: Arc<risuko_util::sync::Mutex<HashMap<usize, FileDetailsEntry>>>,
 }
 
 impl TorrentEngine {
@@ -371,7 +371,7 @@ impl TorrentEngine {
             output_dir: output_dir.to_path_buf(),
             magnet_cache: MagnetMetaCache::default(),
             p2p_route_lock: Arc::new(Mutex::new(())),
-            file_details_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            file_details_cache: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -1682,8 +1682,8 @@ pub(crate) fn p2p_proxy_from_options(
 }
 
 #[cfg(test)]
-pub(crate) static FORCED_ERRORS: parking_lot::Mutex<Vec<(PathBuf, String, bool)>> =
-    parking_lot::Mutex::new(Vec::new());
+pub(crate) static FORCED_ERRORS: risuko_util::sync::Mutex<Vec<(PathBuf, String, bool)>> =
+    risuko_util::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn with_forced_error(mut stats: bt::TorrentStats, root: &Path) -> bt::TorrentStats {

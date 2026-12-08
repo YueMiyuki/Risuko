@@ -1,291 +1,67 @@
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use std::sync::OnceLock;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use gpui_kit::WindowAppearance;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use gpui_kit::SystemNotification;
+use gpui_kit::{ActivityGuard, App};
 
 pub const RUN_MODE_STANDARD: i64 = 1;
 pub const RUN_MODE_TRAY: i64 = 2;
 pub const RUN_MODE_HIDE_TRAY: i64 = 3;
 
+const AUTOSTART_APP_NAME: &str = "Risuko";
+const AUTOSTART_LOGIN_ARG: &str = "--opened-at-login=1";
+
 static SLEEP_INHIBIT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SLEEP_INHIBIT_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn sleep_guard_slot() -> &'static Mutex<Option<ActivityGuard>> {
+    static SLOT: OnceLock<Mutex<Option<ActivityGuard>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
 
 pub fn sleep_inhibit_active() -> bool {
     SLEEP_INHIBIT_ACTIVE.load(Ordering::Relaxed)
 }
 
-pub fn set_sleep_inhibit(active: bool) {
-    static DESIRED: AtomicBool = AtomicBool::new(false);
-    static APPLY: Mutex<()> = Mutex::new(());
-    DESIRED.store(active, Ordering::SeqCst);
-    let _guard = APPLY.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        let want = DESIRED.load(Ordering::SeqCst);
-        let applied = apply_sleep_inhibit_inner(want);
-        SLEEP_INHIBIT_ACTIVE.store(applied, Ordering::Relaxed);
-        if DESIRED.load(Ordering::SeqCst) == want {
-            break;
-        }
+pub fn set_sleep_inhibit(active: bool, cx: &mut App) {
+    if !active {
+        cleanup_download_inhibit();
+        return;
     }
+    if SLEEP_INHIBIT_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let gen = SLEEP_INHIBIT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let task = cx.prevent_idle_sleep("Downloading active tasks");
+    cx.spawn(async move |_cx: &mut gpui_kit::AsyncApp| match task.await {
+        Ok(guard) => {
+            if SLEEP_INHIBIT_GEN.load(Ordering::SeqCst) != gen {
+                drop(guard);
+                return;
+            }
+            if let Ok(mut slot) = sleep_guard_slot().lock() {
+                if SLEEP_INHIBIT_GEN.load(Ordering::SeqCst) == gen {
+                    *slot = Some(guard);
+                    SLEEP_INHIBIT_ACTIVE.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!("Idle sleep prevention unavailable: {err}");
+        }
+    })
+    .detach();
 }
 
 pub fn cleanup_download_inhibit() {
-    set_sleep_inhibit(false);
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn inhibit_child_slot() -> &'static Mutex<Option<std::process::Child>> {
-    static SLOT: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn clear_inhibit_child(slot: &mut Option<std::process::Child>) {
-    if let Some(mut child) = slot.take() {
-        if matches!(child.try_wait(), Ok(None)) {
-            #[cfg(target_os = "linux")]
-            {
-                // SAFETY: SIGTERM to child process group still alive and spawned by us
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGTERM);
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn apply_sleep_inhibit_inner(active: bool) -> bool {
-    let Ok(mut slot) = inhibit_child_slot().lock() else {
-        return false;
-    };
-    if !active {
-        clear_inhibit_child(&mut slot);
-        return false;
-    }
-    if let Some(child) = slot.as_mut() {
-        if matches!(child.try_wait(), Ok(None)) {
-            return true;
-        }
-        *slot = None;
-    }
-    match std::process::Command::new("caffeinate")
-        .args(["-ims", "-w", &std::process::id().to_string()])
-        .spawn()
-    {
-        Ok(child) => {
-            *slot = Some(child);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_inhibit_cookie_slot() -> &'static Mutex<Option<u32>> {
-    static SLOT: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
-}
-
-#[cfg(target_os = "linux")]
-fn screensaver_dbus_args(method: &str, extra: &[String]) -> Vec<String> {
-    let mut args = vec![
-        "--session".to_string(),
-        "--dest=org.freedesktop.ScreenSaver".to_string(),
-        "--type=method_call".to_string(),
-        "--print-reply".to_string(),
-        "--reply-timeout=3000".to_string(),
-        "/org/freedesktop/ScreenSaver".to_string(),
-        format!("org.freedesktop.ScreenSaver.{method}"),
-    ];
-    args.extend_from_slice(extra);
-    args
-}
-
-#[cfg(target_os = "linux")]
-fn spawn_logind_inhibit() -> Option<std::process::Child> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new("systemd-inhibit")
-        .args([
-            "--what=sleep:idle",
-            "--who=Risuko",
-            "--why=Downloading active tasks",
-            "--mode=block",
-            "sh",
-            "-c",
-            "while kill -0 \"$0\" 2>/dev/null; do sleep 2; done",
-            &std::process::id().to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    matches!(child.try_wait(), Ok(None)).then_some(child)
-}
-
-#[cfg(target_os = "linux")]
-fn apply_sleep_inhibit_inner(active: bool) -> bool {
-    let (Ok(mut slot), Ok(mut cookie_guard)) = (
-        inhibit_child_slot().lock(),
-        linux_inhibit_cookie_slot().lock(),
-    ) else {
-        return false;
-    };
-    if !active {
-        clear_inhibit_child(&mut slot);
-        if let Some(cookie) = cookie_guard.take() {
-            let _ = std::process::Command::new("dbus-send")
-                .args(screensaver_dbus_args(
-                    "UnInhibit",
-                    &[format!("uint32:{cookie}")],
-                ))
-                .output();
-        }
-        return false;
-    }
-    if slot
-        .as_mut()
-        .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
-        || cookie_guard.is_some()
-    {
-        return true;
-    }
-    *slot = None;
-    if let Some(child) = spawn_logind_inhibit() {
-        *slot = Some(child);
-        return true;
-    }
-    let extra = [
-        "string:Risuko".to_string(),
-        "string:Downloading active tasks".to_string(),
-    ];
-    let ok = std::process::Command::new("dbus-send")
-        .args(screensaver_dbus_args("Inhibit", &extra))
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .split_whitespace()
-                .find_map(|tok| tok.parse::<u32>().ok())
-        });
-    if let Some(cookie) = ok {
-        *cookie_guard = Some(cookie);
-        return true;
-    }
-    false
-}
-
-#[cfg(target_os = "windows")]
-fn windows_inhibit_tx() -> &'static std::sync::mpsc::Sender<bool> {
-    static TX: OnceLock<std::sync::mpsc::Sender<bool>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
-        let _ = std::thread::Builder::new()
-            .name("risuko-sleep-inhibit".into())
-            .spawn(move || {
-                use windows_sys::Win32::System::Power::{
-                    SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
-                };
-                let mut inhibited = false;
-                while let Ok(want) = rx.recv() {
-                    if want == inhibited {
-                        continue;
-                    }
-                    let flags = if want {
-                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-                    } else {
-                        ES_CONTINUOUS
-                    };
-                    // SAFETY: dedicated worker thread owns all SetThreadExecutionState calls
-                    unsafe {
-                        let _ = SetThreadExecutionState(flags);
-                    }
-                    inhibited = want;
-                }
-            });
-        tx
-    })
-}
-
-#[cfg(target_os = "windows")]
-fn apply_sleep_inhibit_inner(active: bool) -> bool {
-    windows_inhibit_tx().send(active).is_ok() && active
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn apply_sleep_inhibit_inner(_active: bool) -> bool {
-    false
-}
-
-pub fn detect_os_appearance() -> WindowAppearance {
-    #[cfg(target_os = "macos")]
-    {
-        let dark = std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleInterfaceStyle"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .is_some_and(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .eq_ignore_ascii_case("dark")
-            });
-        if dark {
-            WindowAppearance::Dark
-        } else {
-            WindowAppearance::Light
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use windows_registry::CURRENT_USER;
-        let light = CURRENT_USER
-            .open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-            .ok()
-            .and_then(|k| k.get_u32("AppsUseLightTheme").ok())
-            .unwrap_or(1);
-        if light == 0 {
-            WindowAppearance::Dark
-        } else {
-            WindowAppearance::Light
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let dark_env = std::env::var("GTK_THEME")
-            .ok()
-            .is_some_and(|v| v.to_ascii_lowercase().contains("dark"));
-        if dark_env {
-            return WindowAppearance::Dark;
-        }
-        let dark_gsettings = std::process::Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("prefer-dark"));
-        if dark_gsettings {
-            WindowAppearance::Dark
-        } else {
-            WindowAppearance::Light
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        WindowAppearance::Light
-    }
+    SLEEP_INHIBIT_GEN.fetch_add(1, Ordering::SeqCst);
+    SLEEP_INHIBIT_ACTIVE.store(false, Ordering::SeqCst);
+    let dropped = sleep_guard_slot().lock().ok().and_then(|mut s| s.take());
+    drop(dropped);
 }
 
 pub fn add_recent_document(path: &Path) {
@@ -385,12 +161,12 @@ pub fn set_macos_activation_policy(run_mode: i64, main_visible: bool) {
     }
 }
 
-fn current_app_executable() -> Result<std::path::PathBuf, String> {
+fn current_app_executable() -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
     if let Ok(appimage) = std::env::var("APPIMAGE") {
         let trimmed = appimage.trim();
         if !trimmed.is_empty() {
-            return Ok(std::path::PathBuf::from(trimmed));
+            return Ok(PathBuf::from(trimmed));
         }
     }
     std::env::current_exe().map_err(|e| e.to_string())
@@ -409,47 +185,230 @@ pub fn relaunch_current_exe() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn autostart_app_path() -> Result<String, String> {
-    let exe_str = current_app_executable()?.to_string_lossy().to_string();
-    #[cfg(target_os = "windows")]
-    if exe_str.contains(' ') && !exe_str.starts_with('"') {
-        return Ok(format!("\"{exe_str}\""));
+#[cfg(target_os = "macos")]
+mod autostart {
+    use std::path::PathBuf;
+
+    use super::{current_app_executable, AUTOSTART_APP_NAME, AUTOSTART_LOGIN_ARG};
+
+    fn plist_path() -> Result<PathBuf, String> {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "HOME is not set".to_string())?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{AUTOSTART_APP_NAME}.plist")))
     }
-    Ok(exe_str)
+
+    fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    pub(super) fn build_plist(app_path: &str) -> String {
+        let escaped = xml_escape(app_path);
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+            <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+            <plist version=\"1.0\">\n  \
+            <dict>\n  \
+            <key>Label</key>\n  \
+            <string>{AUTOSTART_APP_NAME}</string>\n  \
+            <key>AssociatedBundleIdentifiers</key>\n  \
+            <array></array>\n  \
+            <key>ProgramArguments</key>\n  \
+            <array><string>{escaped}</string><string>{AUTOSTART_LOGIN_ARG}</string></array>\n  \
+            <key>RunAtLoad</key>\n  \
+            <true/>\n  \
+            </dict>\n\
+            </plist>"
+        )
+    }
+
+    pub(super) fn set(enabled: bool) -> Result<(), String> {
+        let file = plist_path()?;
+        if !enabled {
+            if file.exists() {
+                std::fs::remove_file(&file).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        let exe = current_app_executable()?;
+        if !exe.is_absolute() || !exe.exists() {
+            return Err("executable path does not exist".to_string());
+        }
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let content = build_plist(&exe.to_string_lossy());
+        std::fs::write(&file, content.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn is_enabled() -> bool {
+        plist_path().ok().is_some_and(|p| p.exists())
+    }
 }
 
-fn build_auto_launch() -> Result<auto_launch::AutoLaunch, String> {
-    let app_path = autostart_app_path()?;
-    let mut builder = auto_launch::AutoLaunchBuilder::new();
-    builder
-        .set_app_name("Risuko")
-        .set_app_path(&app_path)
-        .set_args(&["--opened-at-login=1"]);
-    #[cfg(target_os = "windows")]
-    builder.set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser);
-    builder.build().map_err(|e| e.to_string())
+#[cfg(target_os = "linux")]
+mod autostart {
+    use std::path::PathBuf;
+
+    use super::{current_app_executable, AUTOSTART_APP_NAME, AUTOSTART_LOGIN_ARG};
+
+    fn desktop_file_path() -> Result<PathBuf, String> {
+        let config_base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+            .ok_or_else(|| "cannot resolve XDG autostart directory".to_string())?;
+        Ok(config_base
+            .join("autostart")
+            .join(format!("{AUTOSTART_APP_NAME}.desktop")))
+    }
+
+    pub(super) fn set(enabled: bool) -> Result<(), String> {
+        let file = desktop_file_path()?;
+        if !enabled {
+            if file.exists() {
+                std::fs::remove_file(&file).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
+        let exe = current_app_executable()?;
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let app_path = exe.to_string_lossy();
+        let content = format!(
+            "[Desktop Entry]\n\
+            Type=Application\n\
+            Version=1.0\n\
+            Name={AUTOSTART_APP_NAME}\n\
+            Comment={AUTOSTART_APP_NAME} startup script\n\
+            Exec={app_path} {AUTOSTART_LOGIN_ARG}\n\
+            StartupNotify=false\n\
+            Terminal=false"
+        );
+        std::fs::write(&file, content.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn is_enabled() -> bool {
+        desktop_file_path().ok().is_some_and(|p| p.exists())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod autostart {
+    use windows_registry::{Key, Type, CURRENT_USER, LOCAL_MACHINE};
+
+    use super::{current_app_executable, AUTOSTART_APP_NAME, AUTOSTART_LOGIN_ARG};
+
+    const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    const APPROVED_KEY: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    const APPROVED_ENABLED: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    fn is_not_found(code: i32) -> bool {
+        code as u32 == 0x8007_0002
+    }
+
+    fn is_access_denied(code: i32) -> bool {
+        code as u32 == 0x8007_0005
+    }
+
+    fn is_registered(root: &Key) -> bool {
+        root.open(RUN_KEY)
+            .and_then(|k| k.get_string(AUTOSTART_APP_NAME))
+            .is_ok()
+    }
+
+    fn is_task_manager_approved(root: &Key) -> bool {
+        match root
+            .open(APPROVED_KEY)
+            .and_then(|k| k.get_value(AUTOSTART_APP_NAME))
+        {
+            Ok(val) => {
+                let bytes: &[u8] = &val;
+                bytes.len() < 8 || bytes.iter().rev().take(8).all(|&b| b == 0)
+            }
+            Err(_) => true,
+        }
+    }
+
+    fn remove_from(root: &Key) -> windows_registry::Result<()> {
+        match root
+            .options()
+            .write()
+            .open(RUN_KEY)
+            .and_then(|k| k.remove_value(AUTOSTART_APP_NAME))
+        {
+            Ok(()) => Ok(()),
+            Err(err) if is_not_found(err.code().0) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn set(enabled: bool) -> Result<(), String> {
+        if !enabled {
+            match remove_from(LOCAL_MACHINE) {
+                Ok(()) => {}
+                Err(err) if is_access_denied(err.code().0) => {}
+                Err(err) => return Err(err.to_string()),
+            }
+            return remove_from(CURRENT_USER).map_err(|e| e.to_string());
+        }
+        let exe = current_app_executable()?.to_string_lossy().to_string();
+        let quoted = if exe.contains(' ') && !exe.starts_with('"') {
+            format!("\"{exe}\"")
+        } else {
+            exe
+        };
+        let cmd = format!("{quoted} {AUTOSTART_LOGIN_ARG}");
+        CURRENT_USER
+            .create(RUN_KEY)
+            .and_then(|k| k.set_string(AUTOSTART_APP_NAME, &cmd))
+            .map_err(|e| e.to_string())?;
+        if let Ok(key) = CURRENT_USER.options().write().open(APPROVED_KEY) {
+            let _ = key.set_bytes(AUTOSTART_APP_NAME, Type::Bytes, &APPROVED_ENABLED);
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_enabled() -> bool {
+        (is_registered(LOCAL_MACHINE) || is_registered(CURRENT_USER))
+            && is_task_manager_approved(LOCAL_MACHINE)
+            && is_task_manager_approved(CURRENT_USER)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+mod autostart {
+    pub(super) fn set(_enabled: bool) -> Result<(), String> {
+        Err("autostart unsupported on this platform".to_string())
+    }
+
+    pub(super) fn is_enabled() -> bool {
+        false
+    }
 }
 
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
-    let auto = build_auto_launch()?;
-    if enabled {
-        auto.enable().map_err(|e| e.to_string())
-    } else if auto.is_enabled().unwrap_or(false) {
-        auto.disable().map_err(|e| e.to_string())
-    } else {
-        Ok(())
-    }
+    autostart::set(enabled)
 }
 
 pub fn is_autostart_enabled() -> bool {
-    build_auto_launch()
-        .ok()
-        .and_then(|a| a.is_enabled().ok())
-        .unwrap_or(false)
+    autostart::is_enabled()
 }
 
 pub fn is_opened_at_login() -> bool {
-    std::env::args_os().any(|arg| arg == "--opened-at-login=1")
+    std::env::args_os().any(|arg| arg == AUTOSTART_LOGIN_ARG)
 }
 
 pub fn read_clipboard_text() -> Option<String> {
@@ -470,11 +429,88 @@ pub fn read_clipboard_text() -> Option<String> {
         *guard = clipboard_rs::ClipboardContext::new().ok();
         guard.as_ref().and_then(|cb| cb.get_text().ok())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let mut cb = arboard::Clipboard::new().ok()?;
-        cb.get_text().ok()
+        objc2::rc::autoreleasepool(|_| {
+            use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+            let pb = NSPasteboard::generalPasteboard();
+            // SAFETY: NSPasteboardTypeString is a static AppKit NSString constant
+            let kind = unsafe { NSPasteboardTypeString };
+            pb.stringForType(kind).map(|s| s.to_string())
+        })
     }
+    #[cfg(target_os = "windows")]
+    {
+        read_windows_clipboard_text()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_clipboard_text() -> Option<String> {
+    use std::ptr;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: clipboard was successfully opened by OpenClipboard
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    let mut opened = false;
+    for attempt in 0..5 {
+        // SAFETY: NULL hwnd opens the system clipboard for the current task
+        if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    if !opened {
+        return None;
+    }
+    let _cb_guard = ClipboardGuard;
+    // SAFETY: clipboard is open; handle remains valid until CloseClipboard
+    let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: CF_UNICODETEXT handle is a global memory block containing NUL-terminated UTF-16
+    let locked = unsafe { GlobalLock(handle) };
+    if locked.is_null() {
+        return None;
+    }
+    let wide_ptr = locked.cast::<u16>();
+    let mut len = 0usize;
+    const MAX_CHARS: usize = 64 * 1024;
+    // SAFETY: CF_UNICODETEXT data is NUL-terminated UTF-16 while locked
+    unsafe {
+        while len < MAX_CHARS && *wide_ptr.add(len) != 0 {
+            len += 1;
+        }
+    }
+    // SAFETY: wide_ptr..wide_ptr+len is valid locked UTF-16 memory
+    let slice = unsafe { std::slice::from_raw_parts(wide_ptr, len) };
+    let text = String::from_utf16_lossy(slice);
+    // SAFETY: handle was locked by GlobalLock above
+    unsafe {
+        let _ = GlobalUnlock(handle);
+    }
+    Some(text)
 }
 
 fn validate_external_url(url: &str) -> Result<risuko_http::Url, String> {
@@ -564,32 +600,32 @@ pub fn reveal_in_folder(path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn ensure_windows_aumid() {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        use windows_registry::CURRENT_USER;
-        if let Ok(key) = CURRENT_USER.create(r"Software\Classes\AppUserModelId\app.risuko.Risuko") {
-            let _ = key.set_string("DisplayName", "Risuko");
-        }
-    });
+static NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn notification_folders() -> &'static Mutex<HashMap<String, String>> {
+    static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(target_os = "macos")]
-fn ensure_macos_notification_app() {
-    static INIT: OnceLock<()> = OnceLock::new();
-    INIT.get_or_init(|| {
-        let in_bundle = std::env::current_exe()
-            .ok()
-            .is_some_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"));
-        if in_bundle {
-            let _ = notify_rust::set_application("app.risuko.Risuko");
-        }
-    });
+pub fn install_notification_handler(cx: &mut App) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        cx.on_system_notification_response(|response, _cx| {
+            let folder = notification_folders()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(response.tag.as_ref()));
+            if let Some(folder) = folder {
+                let _ = reveal_in_folder(Path::new(&folder));
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = cx;
+    }
 }
-
-#[cfg(target_os = "linux")]
-static LINUX_NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(target_os = "linux")]
 fn escape_pango_markup(text: &str) -> String {
@@ -610,7 +646,7 @@ async fn send_linux_notification(
         use ashpd::desktop::notification::{Notification, NotificationProxy};
         use ashpd::desktop::Icon as PortalIcon;
         let proxy = NotificationProxy::new().await.map_err(|e| e.to_string())?;
-        let seq = LINUX_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
         let id = format!("risuko-{}-{seq}", std::process::id());
         let notif = Notification::new(title)
             .body(body)
@@ -645,20 +681,59 @@ async fn send_linux_notification(
     Ok(())
 }
 
-pub async fn send_os_notification(title: String, body: String, folder_path: Option<String>) {
+#[cfg(target_os = "macos")]
+fn running_in_macos_app_bundle() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn record_notification_folder(tag: &str, folder_path: Option<String>) {
+    let Some(folder) = folder_path else {
+        return;
+    };
+    if let Ok(mut map) = notification_folders().lock() {
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(tag.to_string(), folder);
+    }
+}
+
+pub fn show_os_notification(
+    core: &std::sync::Arc<risuko_core::RisukoCore>,
+    title: String,
+    body: String,
+    folder_path: Option<String>,
+    cx: &mut App,
+) {
     #[cfg(target_os = "linux")]
-    if let Err(err) = send_linux_notification(&title, &body, folder_path).await {
-        tracing::warn!("Desktop notification failed: {err}");
+    {
+        let _ = cx;
+        crate::ui::spawn_on_core(core, |_| async move {
+            if let Err(err) = send_linux_notification(&title, &body, folder_path).await {
+                tracing::warn!("Desktop notification failed: {err}");
+            }
+        });
     }
     #[cfg(target_os = "macos")]
     {
+        if running_in_macos_app_bundle() {
+            let seq = NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tag = format!("risuko-notify-{seq}");
+            record_notification_folder(&tag, folder_path);
+            cx.show_system_notification(SystemNotification {
+                tag: tag.into(),
+                title: title.into(),
+                body: body.into(),
+                actions: Vec::new(),
+            });
+            return;
+        }
         let _ = folder_path;
-        let _ = tokio::task::spawn_blocking(move || {
-            ensure_macos_notification_app();
-            let mut n = notify_rust::Notification::new();
-            n.summary(&title).body(&body);
-            if let Err(err) = n.show() {
-                tracing::warn!("macOS notification failed, falling back to osascript: {err}");
+        crate::ui::spawn_on_core(core, |_| async move {
+            let _ = tokio::task::spawn_blocking(move || {
                 let _ = std::process::Command::new("osascript")
                     .args([
                         "-e",
@@ -672,22 +747,27 @@ pub async fn send_os_notification(title: String, body: String, folder_path: Opti
                         &title,
                     ])
                     .status();
-            }
-        })
-        .await;
+            })
+            .await;
+        });
+        let _ = cx;
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = folder_path;
-        let _ = tokio::task::spawn_blocking(move || {
-            ensure_windows_aumid();
-            let mut n = notify_rust::Notification::new();
-            n.app_id("app.risuko.Risuko").summary(&title).body(&body);
-            if let Err(err) = n.show() {
-                tracing::warn!("Windows notification failed: {err}");
-            }
-        })
-        .await;
+        let _ = core;
+        let seq = NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tag = format!("risuko-notify-{seq}");
+        record_notification_folder(&tag, folder_path);
+        cx.show_system_notification(SystemNotification {
+            tag: tag.into(),
+            title: title.into(),
+            body: body.into(),
+            actions: Vec::new(),
+        });
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (core, title, body, folder_path, cx);
     }
 }
 
@@ -759,5 +839,16 @@ mod tests {
         assert!(validate_external_url("file:///etc/passwd").is_err());
         assert!(validate_external_url("javascript:alert(1)").is_err());
         assert!(validate_external_url("not a url").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_autostart_plist_escapes_xml() {
+        let plist =
+            super::autostart::build_plist("/Applications/R&D/Risuko.app/Contents/MacOS/risuko");
+        assert!(plist.contains("<string>Risuko</string>"));
+        assert!(plist.contains("/Applications/R&amp;D/Risuko.app/Contents/MacOS/risuko"));
+        assert!(plist.contains("<string>--opened-at-login=1</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>"));
     }
 }

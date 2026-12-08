@@ -251,7 +251,7 @@ impl CreateTorrentView {
         parent: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<futures_channel::oneshot::Receiver<Result<TorrentSourceInfo, String>>> {
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<TorrentSourceInfo, String>>> {
         if !matches!(self.state, CreateState::Idle) {
             return None;
         }
@@ -330,7 +330,7 @@ impl CreateTorrentView {
 
     fn finish_create(
         &mut self,
-        res: Result<Result<CreateTorrentResult, String>, futures_channel::oneshot::Canceled>,
+        res: Result<Result<CreateTorrentResult, String>, tokio::sync::oneshot::error::RecvError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

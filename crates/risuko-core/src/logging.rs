@@ -17,8 +17,146 @@ use risuko_engine::config::ConfigManager;
 use serde::Serialize;
 
 const MAX_LOG_FILES: usize = 60;
+const RETENTION_LOG_FILES: usize = 14;
+const LOG_CHANNEL_CAPACITY: usize = 1024;
 const MAX_LOG_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LOG_READ_LINES: usize = 5_000;
+
+enum LogMsg {
+    Write(Vec<u8>),
+    Shutdown,
+}
+
+pub struct LogGuard {
+    tx: Option<std::sync::mpsc::SyncSender<LogMsg>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(LogMsg::Shutdown);
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct NonBlockingMakeWriter {
+    tx: std::sync::mpsc::SyncSender<LogMsg>,
+}
+
+struct EventWriter {
+    tx: std::sync::mpsc::SyncSender<LogMsg>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for EventWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for EventWriter {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let payload = std::mem::take(&mut self.buf);
+            let _ = self.tx.try_send(LogMsg::Write(payload));
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingMakeWriter {
+    type Writer = EventWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        EventWriter {
+            tx: self.tx.clone(),
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
+fn current_utc_date() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+fn open_daily_log_file(dir: &Path, date: &str) -> std::io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("risuko.{date}.log")))
+}
+
+fn prune_old_daily_logs(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dated: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let rest = name.strip_prefix("risuko.")?.strip_suffix(".log")?;
+            is_iso_date(rest).then(|| (rest.to_string(), entry.path()))
+        })
+        .collect();
+    if dated.len() <= keep {
+        return;
+    }
+    dated.sort_by(|a, b| a.0.cmp(&b.0));
+    let remove_count = dated.len() - keep;
+    for (_, path) in dated.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn start_rolling_logger(dir: &Path) -> std::io::Result<(NonBlockingMakeWriter, LogGuard)> {
+    use std::io::Write as _;
+
+    let mut current_date = current_utc_date();
+    let mut file = open_daily_log_file(dir, &current_date)?;
+    prune_old_daily_logs(dir, RETENTION_LOG_FILES);
+    let dir_owned = dir.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<LogMsg>(LOG_CHANNEL_CAPACITY);
+    let worker = std::thread::Builder::new()
+        .name("risuko-log-writer".into())
+        .spawn(move || {
+            for msg in rx {
+                match msg {
+                    LogMsg::Write(bytes) => {
+                        let today = current_utc_date();
+                        if today != current_date {
+                            if let Ok(next_file) = open_daily_log_file(&dir_owned, &today) {
+                                let _ = file.flush();
+                                file = next_file;
+                                current_date = today;
+                                prune_old_daily_logs(&dir_owned, RETENTION_LOG_FILES);
+                            }
+                        }
+                        let _ = file.write_all(&bytes);
+                    }
+                    LogMsg::Shutdown => {
+                        let _ = file.flush();
+                        break;
+                    }
+                }
+            }
+            let _ = file.flush();
+        })?;
+    let writer = NonBlockingMakeWriter { tx: tx.clone() };
+    let guard = LogGuard {
+        tx: Some(tx),
+        worker: Some(worker),
+    };
+    Ok((writer, guard))
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,21 +231,7 @@ pub fn log_filter(level: &str) -> &str {
     }
 }
 
-fn build_rolling_appender(
-    dir: &Path,
-) -> Result<tracing_appender::rolling::RollingFileAppender, tracing_appender::rolling::InitError> {
-    tracing_appender::rolling::RollingFileAppender::builder()
-        .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix("risuko")
-        .filename_suffix("log")
-        .max_log_files(14)
-        .build(dir)
-}
-
-pub fn init_logging(
-    config: &ConfigManager,
-    default_log_dir: &Path,
-) -> (PathBuf, Option<tracing_appender::non_blocking::WorkerGuard>) {
+pub fn init_logging(config: &ConfigManager, default_log_dir: &Path) -> (PathBuf, Option<LogGuard>) {
     use tracing_subscriber::filter::{LevelFilter, Targets};
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
@@ -125,19 +249,18 @@ pub fn init_logging(
         .parse()
         .unwrap_or_else(|_| Targets::new().with_default(LevelFilter::WARN));
 
-    let appender = build_rolling_appender(&log_dir).or_else(|_| {
+    let logger = start_rolling_logger(&log_dir).or_else(|_| {
         let fallback_dir = std::env::temp_dir().join("risuko-logs");
         let _ = std::fs::create_dir_all(&fallback_dir);
-        let built = build_rolling_appender(&fallback_dir);
+        let built = start_rolling_logger(&fallback_dir);
         if built.is_ok() {
             log_dir = fallback_dir;
         }
         built
     });
 
-    match appender {
-        Ok(file_appender) => {
-            let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+    match logger {
+        Ok((non_blocking, guard)) => {
             let _ = tracing_subscriber::registry()
                 .with(filter)
                 .with(
@@ -527,5 +650,34 @@ mod tests {
         assert_eq!(only_errors.entries.len(), 1);
         assert_eq!(only_errors.entries[0].level, "error");
         assert_eq!(only_errors.entries[0].message, "disk full");
+    }
+
+    #[test]
+    fn rolling_logger_writes_flushes_and_prunes_old_files() {
+        use std::io::Write as _;
+        use tracing_subscriber::fmt::MakeWriter as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        for day in 1..=16u32 {
+            let name = format!("risuko.2020-01-{day:02}.log");
+            std::fs::write(dir.path().join(name), "old\n").unwrap();
+        }
+
+        let (make_writer, guard) = start_rolling_logger(dir.path()).unwrap();
+        {
+            let mut w = make_writer.make_writer();
+            w.write_all(b"2026-12-08T10:00:00Z  INFO hello\n").unwrap();
+        }
+        drop(guard);
+
+        let today = current_utc_date();
+        let today_path = dir.path().join(format!("risuko.{today}.log"));
+        let contents = std::fs::read_to_string(&today_path).unwrap();
+        assert!(contents.contains("hello"));
+        let files = list_log_files(dir.path()).unwrap();
+        assert_eq!(files.len(), RETENTION_LOG_FILES);
+        assert!(!dir.path().join("risuko.2020-01-01.log").exists());
+        assert!(!dir.path().join("risuko.2020-01-02.log").exists());
+        assert!(!dir.path().join("risuko.2020-01-03.log").exists());
     }
 }

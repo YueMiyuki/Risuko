@@ -58,7 +58,7 @@ impl Blocks {
 }
 
 struct BlockQueue {
-    state: parking_lot::Mutex<Blocks>,
+    state: risuko_util::sync::Mutex<Blocks>,
     ready: Notify,
     busy: AtomicBool,
 }
@@ -495,7 +495,7 @@ impl Session {
         };
         let id = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
         let blocks = Arc::new(BlockQueue {
-            state: parking_lot::Mutex::new(Blocks {
+            state: risuko_util::sync::Mutex::new(Blocks {
                 pending: VecDeque::new(),
                 current: None,
                 served: VecDeque::new(),

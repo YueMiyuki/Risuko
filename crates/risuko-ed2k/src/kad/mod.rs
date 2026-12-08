@@ -474,7 +474,7 @@ fn kad_source_matches(target: SocketAddr, source: &ProxyDatagramSource) -> bool 
 }
 
 struct KadTaskTracker {
-    state: parking_lot::Mutex<KadTaskTrackerState>,
+    state: risuko_util::sync::Mutex<KadTaskTrackerState>,
     active_tx: watch::Sender<usize>,
 }
 
@@ -490,7 +490,7 @@ impl KadTaskTracker {
     fn new() -> Arc<Self> {
         let (active_tx, _) = watch::channel(0);
         Arc::new(Self {
-            state: parking_lot::Mutex::new(KadTaskTrackerState::default()),
+            state: risuko_util::sync::Mutex::new(KadTaskTrackerState::default()),
             active_tx,
         })
     }

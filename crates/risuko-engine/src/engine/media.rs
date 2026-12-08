@@ -269,8 +269,39 @@ fn yt_dlp_output_template(
         .into_owned())
 }
 
-fn yt_dlp_command() -> Result<(Command, tempfile::TempDir), String> {
-    let home = tempfile::TempDir::new()
+struct YtDlpWorkDir(PathBuf);
+
+impl YtDlpWorkDir {
+    fn create() -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let suffix = risuko_util::format_uuid_v4_simple(rand::random());
+            let dir = base.join(format!("risuko-ytdlp-{suffix}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create unique temporary directory",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for YtDlpWorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn yt_dlp_command() -> Result<(Command, YtDlpWorkDir), String> {
+    let home = YtDlpWorkDir::create()
         .map_err(|e| format!("failed to create a working folder for yt-dlp: {e}"))?;
     let mut cmd = Command::new("yt-dlp");
     // yt-dlp reads yt-dlp.conf from its home folder, which is the working directory when -P is not given
@@ -289,7 +320,7 @@ fn media_download_command(
     options: &Map<String, Value>,
     global_rate_limit: u64,
     ffmpeg: Option<&Path>,
-) -> Result<(Command, tempfile::TempDir), String> {
+) -> Result<(Command, YtDlpWorkDir), String> {
     let (mut cmd, home) = yt_dlp_command()?;
     cmd.arg("--newline")
         .arg("--no-color")
@@ -648,7 +679,7 @@ fn extract_format(obj: &serde_json::Value) -> Option<MediaFormat> {
 fn media_info_command(
     url: &str,
     options: &Map<String, Value>,
-) -> Result<(Command, tempfile::TempDir), String> {
+) -> Result<(Command, YtDlpWorkDir), String> {
     let (mut cmd, home) = yt_dlp_command()?;
     cmd.arg("--dump-json")
         .arg("--no-playlist")

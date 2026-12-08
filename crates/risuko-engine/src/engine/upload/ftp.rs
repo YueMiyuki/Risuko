@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use async_trait::async_trait;
 use tokio_rustls::TlsConnector;
 
 use crate::engine::ftp::client::{FtpClient, FtpError};
@@ -230,79 +229,86 @@ macro_rules! copy_to {
     }};
 }
 
-#[async_trait]
 impl UploadSink for FtpSink {
-    async fn upload(&self, file: &UploadFile, ctl: &UploadControl) -> Result<String, UploadError> {
-        if ctl.cancel.is_cancelled() {
-            return Err(UploadError::fatal("cancelled"));
-        }
-        let safe_rel =
-            validate_remote_relative(&file.remote_relative).map_err(UploadError::fatal)?;
+    fn upload<'a>(
+        &'a self,
+        file: &'a UploadFile,
+        ctl: &'a UploadControl,
+    ) -> super::sink::UploadFuture<'a> {
+        Box::pin(async move {
+            if ctl.cancel.is_cancelled() {
+                return Err(UploadError::fatal("cancelled"));
+            }
+            let safe_rel =
+                validate_remote_relative(&file.remote_relative).map_err(UploadError::fatal)?;
 
-        let addr = format!("{}:{}", self.cfg.host, self.cfg.port);
-        let remote = self.full_remote(&safe_rel);
-        let size = file.size;
-        let local = file.local_path.clone();
-        let user = self.user();
-        let pass = self.pass();
+            let addr = format!("{}:{}", self.cfg.host, self.cfg.port);
+            let remote = self.full_remote(&safe_rel);
+            let size = file.size;
+            let local = file.local_path.clone();
+            let user = self.user();
+            let pass = self.pass();
 
-        let mut ftp = if self.cfg.secure {
-            tokio::time::timeout(CONNECT_TIMEOUT, self.connect_secure())
-                .await
-                .map_err(|_| UploadError::transient("FTPS connect timed out"))??
-        } else {
-            let mut ftp = tokio::time::timeout(CONNECT_TIMEOUT, FtpClient::connect(&addr))
-                .await
-                .map_err(|_| UploadError::transient("FTP connect timed out"))?
-                .map_err(|e| ftp_error("FTP connect failed", &e))?;
-            ftp.set_passive_nat_workaround(true);
-            ftp
-        };
-        control(
-            "FTP login failed",
-            CONNECT_TIMEOUT,
-            &ctl.cancel,
-            ftp.login(&user, &pass),
-        )
-        .await?;
-        control(
-            "FTP binary mode",
-            CONNECT_TIMEOUT,
-            &ctl.cancel,
-            ftp.binary_mode(),
-        )
-        .await?;
-        ensure_dirs!(ftp, remote);
-        copy_to!(ftp, local, remote, size, ctl);
-        let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, ftp.quit()).await;
+            let mut ftp = if self.cfg.secure {
+                tokio::time::timeout(CONNECT_TIMEOUT, self.connect_secure())
+                    .await
+                    .map_err(|_| UploadError::transient("FTPS connect timed out"))??
+            } else {
+                let mut ftp = tokio::time::timeout(CONNECT_TIMEOUT, FtpClient::connect(&addr))
+                    .await
+                    .map_err(|_| UploadError::transient("FTP connect timed out"))?
+                    .map_err(|e| ftp_error("FTP connect failed", &e))?;
+                ftp.set_passive_nat_workaround(true);
+                ftp
+            };
+            control(
+                "FTP login failed",
+                CONNECT_TIMEOUT,
+                &ctl.cancel,
+                ftp.login(&user, &pass),
+            )
+            .await?;
+            control(
+                "FTP binary mode",
+                CONNECT_TIMEOUT,
+                &ctl.cancel,
+                ftp.binary_mode(),
+            )
+            .await?;
+            ensure_dirs!(ftp, remote);
+            copy_to!(ftp, local, remote, size, ctl);
+            let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, ftp.quit()).await;
 
-        ctl.report(size, size);
-        Ok(self.result_url(&remote))
+            ctl.report(size, size);
+            Ok(self.result_url(&remote))
+        })
     }
 
-    async fn test(&self) -> Result<(), String> {
-        let addr = format!("{}:{}", self.cfg.host, self.cfg.port);
-        let user = self.user();
-        let pass = self.pass();
-        let secure = self.cfg.secure;
+    fn test<'a>(&'a self) -> super::sink::TestFuture<'a> {
+        Box::pin(async move {
+            let addr = format!("{}:{}", self.cfg.host, self.cfg.port);
+            let user = self.user();
+            let pass = self.pass();
+            let secure = self.cfg.secure;
 
-        tokio::time::timeout(Duration::from_secs(20), async move {
-            let mut ftp = if secure {
-                self.connect_secure().await.map_err(|e| e.message)?
-            } else {
-                FtpClient::connect(&addr)
+            tokio::time::timeout(Duration::from_secs(20), async move {
+                let mut ftp = if secure {
+                    self.connect_secure().await.map_err(|e| e.message)?
+                } else {
+                    FtpClient::connect(&addr)
+                        .await
+                        .map_err(|e| format!("FTP connect failed: {e}"))?
+                };
+                ftp.login(&user, &pass)
                     .await
-                    .map_err(|e| format!("FTP connect failed: {e}"))?
-            };
-            ftp.login(&user, &pass)
-                .await
-                .map_err(|e| format!("FTP login failed: {e}"))?;
-            ftp.pwd().await.map_err(|e| format!("FTP PWD: {e}"))?;
-            let _ = ftp.quit().await;
-            Ok::<_, String>(())
+                    .map_err(|e| format!("FTP login failed: {e}"))?;
+                ftp.pwd().await.map_err(|e| format!("FTP PWD: {e}"))?;
+                let _ = ftp.quit().await;
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|_| "FTP test timed out".to_string())?
         })
-        .await
-        .map_err(|_| "FTP test timed out".to_string())?
     }
 }
 

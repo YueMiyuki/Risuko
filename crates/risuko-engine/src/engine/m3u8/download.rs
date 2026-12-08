@@ -51,7 +51,7 @@ struct ActiveStagingLease {
 #[derive(Default)]
 pub(crate) struct M3u8StagingLeases {
     next_id: AtomicU64,
-    active: parking_lot::Mutex<Vec<ActiveStagingLease>>,
+    active: risuko_util::sync::Mutex<Vec<ActiveStagingLease>>,
 }
 
 pub(crate) struct M3u8StagingLeaseGuard {
@@ -139,7 +139,7 @@ pub(crate) struct M3u8StagingResume {
     pub blocked_dirs: Vec<String>,
     pub can_adopt_source: bool,
     pub leases: Option<Arc<M3u8StagingLeases>>,
-    pub resolved_dir: Option<Arc<parking_lot::Mutex<Option<ResolvedM3u8TempDir>>>>,
+    pub resolved_dir: Option<Arc<risuko_util::sync::Mutex<Option<ResolvedM3u8TempDir>>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -420,9 +420,11 @@ pub(super) struct RequestHeaders {
     base: risuko_http::header::HeaderMap,
     primary: String,
     options: Map<String, Value>,
-    cache:
-        Arc<parking_lot::Mutex<std::collections::HashMap<String, risuko_http::header::HeaderMap>>>,
-    netrc_cache: Arc<parking_lot::Mutex<Option<(NetrcStamp, Arc<crate::engine::netrc::Netrc>)>>>,
+    cache: Arc<
+        risuko_util::sync::Mutex<std::collections::HashMap<String, risuko_http::header::HeaderMap>>,
+    >,
+    netrc_cache:
+        Arc<risuko_util::sync::Mutex<Option<(NetrcStamp, Arc<crate::engine::netrc::Netrc>)>>>,
 }
 
 impl RequestHeaders {
@@ -431,8 +433,10 @@ impl RequestHeaders {
             base: http::build_headers(options),
             primary: primary.to_string(),
             options: options.clone(),
-            cache: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
-            netrc_cache: Arc::new(parking_lot::Mutex::new(None)),
+            cache: Arc::new(risuko_util::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            netrc_cache: Arc::new(risuko_util::sync::Mutex::new(None)),
         }
     }
 

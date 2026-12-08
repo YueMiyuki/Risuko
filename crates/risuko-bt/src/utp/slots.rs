@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use risuko_util::sync::Mutex;
 
 #[derive(Default)]
 struct Counts {

@@ -3,8 +3,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use rand::RngExt;
+use risuko_util::sync::Mutex;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -197,31 +197,28 @@ struct LanIfaces {
 
 impl LanIfaces {
     fn refresh(&mut self, v4: Option<&UdpSocket>, v6: Option<&UdpSocket>) {
-        use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
         let mut found4 = Vec::new();
         let mut found6 = Vec::new();
         let mut nets = Vec::new();
-        for nic in NetworkInterface::show().unwrap_or_default() {
-            for addr in &nic.addr {
-                match addr {
-                    Addr::V4(a) if !a.ip.is_loopback() => {
-                        if !found4.contains(&a.ip) {
-                            found4.push(a.ip);
-                        }
-                        if let Some(mask) = a.netmask {
-                            nets.extend(local_net(a.ip.into(), u32::from(mask).leading_ones()));
-                        }
+        for iface in crate::net::local_interfaces() {
+            match iface.ip {
+                IpAddr::V4(ip) if !ip.is_loopback() => {
+                    if !found4.contains(&ip) {
+                        found4.push(ip);
                     }
-                    Addr::V6(a) if !a.ip.is_loopback() => {
-                        if nic.index != 0 && !found6.contains(&nic.index) {
-                            found6.push(nic.index);
-                        }
-                        if let Some(mask) = a.netmask {
-                            nets.extend(local_net(a.ip.into(), u128::from(mask).leading_ones()));
-                        }
+                    if let Some(IpAddr::V4(mask)) = iface.netmask {
+                        nets.extend(local_net(ip.into(), u32::from(mask).leading_ones()));
                     }
-                    _ => {}
                 }
+                IpAddr::V6(ip) if !ip.is_loopback() => {
+                    if iface.index != 0 && !found6.contains(&iface.index) {
+                        found6.push(iface.index);
+                    }
+                    if let Some(IpAddr::V6(mask)) = iface.netmask {
+                        nets.extend(local_net(ip.into(), u128::from(mask).leading_ones()));
+                    }
+                }
+                _ => {}
             }
         }
         if let Some(sock) = v4 {

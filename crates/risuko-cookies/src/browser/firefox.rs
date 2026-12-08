@@ -1,7 +1,6 @@
 use crate::utils::host::{cookie_covers_host, host_key_candidates};
 use crate::utils::paths;
 use crate::Cookie;
-use eyre::{bail, Result};
 use rusqlite::Connection;
 
 pub struct BrowserConfig {
@@ -50,18 +49,20 @@ pub fn is_available(config: &BrowserConfig) -> bool {
     !paths::find_cookie_dbs(&config.cookie_paths).is_empty()
 }
 
-fn read_db(cookie_db: &std::path::Path, host: &str) -> Result<Vec<Cookie>> {
+fn read_db(cookie_db: &std::path::Path, host: &str) -> Result<Vec<Cookie>, String> {
     // Copy because Firefox keeps the DB locked
     let temp = paths::copy_db_snapshot(cookie_db)?;
-    let conn = Connection::open(temp.db_path())?;
+    let conn = Connection::open(temp.db_path()).map_err(|e| e.to_string())?;
 
     let candidates = host_key_candidates(host);
     let placeholders = vec!["?"; candidates.len()].join(",");
     let sql = format!(
         "SELECT name, value, host, path, isSecure, isHttpOnly, expiry FROM moz_cookies WHERE host IN ({placeholders})"
     );
-    let mut stmt = conn.prepare(&sql)?;
-    let cookie_iter = stmt.query_map(rusqlite::params_from_iter(candidates.iter()), parse_row)?;
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let cookie_iter = stmt
+        .query_map(rusqlite::params_from_iter(candidates.iter()), parse_row)
+        .map_err(|e| e.to_string())?;
 
     let mut cookies = Vec::new();
     for cookie in cookie_iter.flatten() {
@@ -75,10 +76,10 @@ fn read_db(cookie_db: &std::path::Path, host: &str) -> Result<Vec<Cookie>> {
     Ok(cookies)
 }
 
-pub fn extract_cookies(config: &BrowserConfig, host: &str) -> Result<Vec<Cookie>> {
+pub fn extract_cookies(config: &BrowserConfig, host: &str) -> Result<Vec<Cookie>, String> {
     let all_dbs = paths::find_cookie_dbs(&config.cookie_paths);
     if all_dbs.is_empty() {
-        bail!("firefox cookie database not found");
+        return Err("firefox cookie database not found".to_string());
     }
 
     let mut cookies = Vec::new();

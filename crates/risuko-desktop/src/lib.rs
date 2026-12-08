@@ -202,6 +202,7 @@ pub fn run() {
     app.on_reopen(move |_cx| reopen_bus.send(ShellCommand::ShowMain));
     app.run(move |cx| {
         gpui_kit::init(cx);
+        cx.set_app_identity("app.risuko.Risuko", "Risuko");
         cx.set_global(bus.clone());
         windows::install_app_lifecycle(lifecycle_guard.clone(), cx);
         let quit_core = core.clone();
@@ -223,7 +224,7 @@ pub fn run() {
         })
         .detach();
         let t = core.i18n();
-        apply_risuko_theme(&cfg, os_services::detect_os_appearance(), cx);
+        apply_risuko_theme(&cfg, cx.window_appearance(), cx);
         tray::init_tray(
             cx,
             bus.clone(),

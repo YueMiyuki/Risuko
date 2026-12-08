@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
-use parking_lot::Mutex;
+use risuko_util::sync::Mutex;
 use tokio::task;
 
 use super::core::metainfo::ValidatedTorrentMetaV1Info;

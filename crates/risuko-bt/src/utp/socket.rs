@@ -6,8 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use parking_lot::{Mutex, RwLock};
 use rand::RngExt;
+use risuko_util::sync::{Mutex, RwLock};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 

@@ -111,8 +111,8 @@ pub(crate) fn client_name_from_peer_id(id: &[u8; 20]) -> Option<String> {
         .then(|| named_version(name, &id[1..4]))
 }
 
-static SESSION_PEER_IDS: parking_lot::Mutex<BTreeMap<u16, Id20>> =
-    parking_lot::Mutex::new(BTreeMap::new());
+static SESSION_PEER_IDS: risuko_util::sync::Mutex<BTreeMap<u16, Id20>> =
+    risuko_util::sync::Mutex::new(BTreeMap::new());
 
 pub(crate) fn set_session_peer_id(listen_port: u16, id: Id20) {
     SESSION_PEER_IDS.lock().insert(listen_port, id);

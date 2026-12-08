@@ -65,13 +65,13 @@ struct Identity {
 
 struct Shared {
     registry: Arc<ShareRegistry>,
-    servers: parking_lot::RwLock<Vec<ServerEntry>>,
+    servers: risuko_util::sync::RwLock<Vec<ServerEntry>>,
     user_hash: [u8; 16],
     port: u16,
-    identity: parking_lot::Mutex<Identity>,
-    queue: parking_lot::Mutex<UploadQueue>,
-    sessions: parking_lot::Mutex<HashMap<SessionId, mpsc::Sender<SessionCmd>>>,
-    connections: parking_lot::Mutex<HashMap<Ipv4Addr, usize>>,
+    identity: risuko_util::sync::Mutex<Identity>,
+    queue: risuko_util::sync::Mutex<UploadQueue>,
+    sessions: risuko_util::sync::Mutex<HashMap<SessionId, mpsc::Sender<SessionCmd>>>,
+    connections: risuko_util::sync::Mutex<HashMap<Ipv4Addr, usize>>,
     upload_limit: Arc<RateLimiter>,
     proxy: risuko_http::ProxyConnector,
     shutdown: CancellationToken,
@@ -218,7 +218,7 @@ impl Shared {
 
 pub struct Ed2kUploader {
     shared: Arc<Shared>,
-    tasks: parking_lot::Mutex<Vec<JoinHandle<()>>>,
+    tasks: risuko_util::sync::Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Ed2kUploader {
@@ -227,13 +227,13 @@ impl Ed2kUploader {
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
             registry: config.registry,
-            servers: parking_lot::RwLock::new(config.servers),
+            servers: risuko_util::sync::RwLock::new(config.servers),
             user_hash: config.user_hash,
             port,
-            identity: parking_lot::Mutex::new(Identity::default()),
-            queue: parking_lot::Mutex::new(UploadQueue::new(config.max_slots, MAX_WAITING)),
-            sessions: parking_lot::Mutex::new(HashMap::new()),
-            connections: parking_lot::Mutex::new(HashMap::new()),
+            identity: risuko_util::sync::Mutex::new(Identity::default()),
+            queue: risuko_util::sync::Mutex::new(UploadQueue::new(config.max_slots, MAX_WAITING)),
+            sessions: risuko_util::sync::Mutex::new(HashMap::new()),
+            connections: risuko_util::sync::Mutex::new(HashMap::new()),
             upload_limit: config.upload_limit,
             proxy: config.proxy,
             shutdown: CancellationToken::new(),
@@ -257,7 +257,7 @@ impl Ed2kUploader {
         tracing::info!("[ed2k] Upload listener on TCP port {port}");
         Ok(Arc::new(Self {
             shared,
-            tasks: parking_lot::Mutex::new(tasks),
+            tasks: risuko_util::sync::Mutex::new(tasks),
         }))
     }
 
