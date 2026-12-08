@@ -54,4 +54,4 @@ contents:
     packager: deb
 scripts:
   postinstall: ${ROOT_DIR}/crates/linux/postinstall.sh
-  postremove: ${ROOT_DIR}/crates/linux/postremove.sh
+  postremove: ${ROOT_DIR}/crates/linux/postinstall.sh

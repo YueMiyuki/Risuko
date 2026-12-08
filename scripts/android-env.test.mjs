@@ -6,7 +6,6 @@ import {
 	buildAndroidTargetEnv,
 	isDebugAndroidInvocation,
 	prepareAndroidCommandArgs,
-	shouldCleanAndroidJniLibs,
 } from "./android-env.mjs";
 
 test("detects debug vs release invocations for Gradle and Cargo commands", () => {
@@ -69,42 +68,6 @@ test("detects debug vs release invocations for Gradle and Cargo commands", () =>
 				"risuko-cli",
 			],
 		}),
-		false,
-	);
-});
-
-test("cleans jniLibs only for Gradle or prebuilt mobile invocations", () => {
-	assert.equal(
-		shouldCleanAndroidJniLibs({
-			prebuildTargets: ["aarch64-linux-android"],
-			args: [],
-		}),
-		true,
-	);
-	assert.equal(
-		shouldCleanAndroidJniLibs({
-			prebuildTargets: [],
-			args: ["./android/gradlew", "-p", "android", ":app:assembleArm64Debug"],
-		}),
-		true,
-	);
-	assert.equal(
-		shouldCleanAndroidJniLibs({
-			prebuildTargets: [],
-			args: [
-				"cargo",
-				"build",
-				"--release",
-				"--target",
-				"aarch64-linux-android",
-				"-p",
-				"risuko-cli",
-			],
-		}),
-		false,
-	);
-	assert.equal(
-		shouldCleanAndroidJniLibs({ prebuildTargets: [], args: [] }),
 		false,
 	);
 });

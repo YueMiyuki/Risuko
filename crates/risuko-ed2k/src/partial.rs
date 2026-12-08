@@ -295,7 +295,6 @@ mod tests {
             file_hash: hex::encode(hash),
             file_hash_bytes: hash,
             sources: Vec::new(),
-            aich_hash: None,
         }
     }
 

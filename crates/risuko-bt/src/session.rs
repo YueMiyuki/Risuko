@@ -708,10 +708,6 @@ impl Session {
             .await;
     }
 
-    pub fn set_download_limit(&self, bps: u64) {
-        self.download_limiter.set_limit(bps);
-    }
-
     pub fn set_upload_limit(&self, bps: u64) {
         self.upload_limiter.set_limit(bps);
     }
@@ -2324,13 +2320,8 @@ mod tests {
         .await
         .expect("v6 connect timed out")
         .unwrap();
-        let hello = crate::wire::Handshake::new_with_features(
-            info_hash,
-            Id20([5u8; 20]),
-            false,
-            true,
-            true,
-        );
+        let hello =
+            crate::wire::Handshake::new_with_features(info_hash, Id20([5u8; 20]), false, true);
         stream.write_all(&hello.to_bytes()).await.unwrap();
         stream.flush().await.unwrap();
         let mut reply = [0u8; crate::wire::HANDSHAKE_LEN];
@@ -2383,13 +2374,8 @@ mod tests {
             .connect(SocketAddr::from(([127, 0, 0, 1], port)))
             .await
             .unwrap();
-        let hello = crate::wire::Handshake::new_with_features(
-            info_hash,
-            Id20([5u8; 20]),
-            false,
-            true,
-            true,
-        );
+        let hello =
+            crate::wire::Handshake::new_with_features(info_hash, Id20([5u8; 20]), false, true);
         stream.write_all(&hello.to_bytes()).await.unwrap();
         stream.flush().await.unwrap();
         let mut reply = [0u8; crate::wire::HANDSHAKE_LEN];

@@ -195,12 +195,6 @@ pub struct ValidatedTorrentMetaV2Info {
     pub empty_files: Vec<Vec<String>>,
 }
 
-impl ValidatedTorrentMetaV2Info {
-    pub fn total_length(&self) -> u64 {
-        self.files.iter().map(|f| f.length).sum()
-    }
-}
-
 pub fn parse_info_v2_from_bytes(
     info_bytes: &[u8],
 ) -> Result<Option<ValidatedTorrentMetaV2Info>, MetaError> {
@@ -1524,7 +1518,8 @@ mod tests {
             files,
             empty_files: Vec::new(),
         };
-        assert_eq!(v2.total_length().div_ceil(v2.piece_length as u64), 1);
+        let total_length: u64 = v2.files.iter().map(|f| f.length).sum();
+        assert_eq!(total_length.div_ceil(v2.piece_length as u64), 1);
         assert_eq!(
             v2_aligned_piece_count(&v2.files, v2.piece_length),
             Some(1000)

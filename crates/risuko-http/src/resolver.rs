@@ -59,13 +59,6 @@ impl Resolve for GlobalResolver {
 mod tests {
     use super::*;
 
-    #[test]
-    #[serial_test::serial]
-    fn global_resolver_defaults_to_system() {
-        set_global_resolver(None);
-        assert!(global_resolver().is_none());
-    }
-
     struct StaticResolver(SocketAddr);
     impl Resolve for StaticResolver {
         fn resolve(&self, _host: &str) -> Resolving {

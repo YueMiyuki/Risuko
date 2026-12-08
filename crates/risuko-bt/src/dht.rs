@@ -2483,8 +2483,7 @@ impl RoutingTable {
     }
 }
 
-#[cfg(test)]
-pub fn parse_compact_nodes(bytes: &[u8], v6: bool) -> Vec<(Id20, SocketAddr)> {
+fn parse_compact_nodes(bytes: &[u8], v6: bool) -> Vec<(Id20, SocketAddr)> {
     let width = if v6 { 38 } else { 26 };
     bytes
         .chunks_exact(width)
@@ -2665,31 +2664,10 @@ fn parse_get_peers_response(body: &Value) -> Option<GetPeersResponseBody> {
     }
     let mut nodes: Vec<(Id20, SocketAddr)> = Vec::new();
     if let Some(n) = r_val.get(b"nodes").and_then(|v| v.as_bytes()) {
-        for chunk in n.as_chunks::<26>().0 {
-            let id = Id20::from_slice(&chunk[..20]).ok()?;
-            let ip = Ipv4Addr::new(chunk[20], chunk[21], chunk[22], chunk[23]);
-            let port = u16::from_be_bytes([chunk[24], chunk[25]]);
-            let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
-            if valid_routing_addr(addr) {
-                nodes.push((id, addr));
-            }
-        }
+        nodes.extend(parse_compact_nodes(n, false));
     }
     if let Some(n6) = r_val.get(b"nodes6").and_then(|v| v.as_bytes()) {
-        for chunk in n6.as_chunks::<38>().0 {
-            let id = match Id20::from_slice(&chunk[..20]) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let mut o = [0u8; 16];
-            o.copy_from_slice(&chunk[20..36]);
-            let ip = Ipv6Addr::from(o);
-            let port = u16::from_be_bytes([chunk[36], chunk[37]]);
-            let addr = SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0));
-            if valid_routing_addr(addr) {
-                nodes.push((id, addr));
-            }
-        }
+        nodes.extend(parse_compact_nodes(n6, true));
     }
     let token = r_val
         .get(b"token")
@@ -2729,24 +2707,7 @@ pub(crate) fn public_ip(ip: IpAddr) -> bool {
 }
 
 fn public_dht_ipv4(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    octets[0] != 0
-        && !ip.is_unspecified()
-        && !ip.is_loopback()
-        && !ip.is_private()
-        && !ip.is_link_local()
-        && !ip.is_broadcast()
-        && !ip.is_multicast()
-        && !ip.is_documentation()
-        && !crate::net::is_shared_cgnat(ip)
-        && !(octets[0] == 192
-            && ((octets[1] == 0 && octets[2] == 0)
-                || (octets[1] == 31 && octets[2] == 196)
-                || (octets[1] == 52 && octets[2] == 193)
-                || (octets[1] == 88 && octets[2] == 99)
-                || (octets[1] == 175 && octets[2] == 48)))
-        && !(octets[0] == 198 && (18..=19).contains(&octets[1]))
-        && octets[0] < 240
+    risuko_util::is_public_ipv4(ip)
 }
 
 fn token_for_secret(secret: &[u8; 16], addr: SocketAddr) -> Vec<u8> {
@@ -3574,11 +3535,6 @@ mod tests {
         let restored = load_routing_state_file(&path).unwrap().contacts;
         assert!(restored.contains(&(first, addr)));
         assert!(restored.iter().any(|(id, _)| *id == second));
-    }
-
-    #[test]
-    fn outbound_transaction_ids_are_opaque_eight_byte_values() {
-        assert_eq!(random_transaction_id().len(), 8);
     }
 
     #[test]

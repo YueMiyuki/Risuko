@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use md5::{Digest, Md5};
+use risuko_util::Rc4;
 
 use super::routing::KadId;
 
@@ -10,39 +11,6 @@ const HEADER_LEN: usize = 16;
 const MIN_VERSION: u8 = 6;
 const MAX_PEERS: usize = 4096;
 const PLAIN_FIRST_BYTES: [u8; 6] = [0xc5, 0xe5, 0xe4, 0xa3, 0xb2, 0xd4];
-
-struct Rc4 {
-    state: [u8; 256],
-    i: u8,
-    j: u8,
-}
-
-impl Rc4 {
-    fn new(key: &[u8]) -> Self {
-        let mut state = [0u8; 256];
-        for (index, slot) in state.iter_mut().enumerate() {
-            *slot = index as u8;
-        }
-        let mut j = 0u8;
-        for index in 0..256 {
-            j = j
-                .wrapping_add(state[index])
-                .wrapping_add(key[index % key.len()]);
-            state.swap(index, usize::from(j));
-        }
-        Self { state, i: 0, j: 0 }
-    }
-
-    fn apply(&mut self, data: &mut [u8]) {
-        for byte in data {
-            self.i = self.i.wrapping_add(1);
-            self.j = self.j.wrapping_add(self.state[usize::from(self.i)]);
-            self.state.swap(usize::from(self.i), usize::from(self.j));
-            let at = self.state[usize::from(self.i)].wrapping_add(self.state[usize::from(self.j)]);
-            *byte ^= self.state[usize::from(at)];
-        }
-    }
-}
 
 fn cipher(secret: &[u8], salt: &[u8]) -> Rc4 {
     let mut hasher = Md5::new();
@@ -84,7 +52,7 @@ fn seal(payload: &[u8], mode: Mode, secret: &[u8], receiver_key: u32, sender_key
     out.extend_from_slice(&receiver_key.to_le_bytes());
     out.extend_from_slice(&sender_key.to_le_bytes());
     out.extend_from_slice(payload);
-    cipher(secret, &salt).apply(&mut out[3..]);
+    cipher(secret, &salt).apply_keystream(&mut out[3..]);
     out
 }
 
@@ -99,7 +67,7 @@ fn open(datagram: &[u8], secret: &[u8]) -> Option<Opened> {
     let mut stream = cipher(secret, datagram.get(1..3)?);
     let mut head = [0u8; 5];
     head.copy_from_slice(datagram.get(3..8)?);
-    stream.apply(&mut head);
+    stream.apply_keystream(&mut head);
     if word(&head) != MAGIC {
         return None;
     }
@@ -108,7 +76,7 @@ fn open(datagram: &[u8], secret: &[u8]) -> Option<Opened> {
     if rest.len() <= padding + 8 {
         return None;
     }
-    stream.apply(&mut rest);
+    stream.apply_keystream(&mut rest);
     let rest = &rest[padding..];
     Some(Opened {
         receiver_key: word(&rest[..4]),
@@ -322,7 +290,7 @@ mod tests {
             ("Secret", "Attack at dawn", "45a01f645fc35b383552544b9bf5"),
         ] {
             let mut data = plain.as_bytes().to_vec();
-            Rc4::new(key.as_bytes()).apply(&mut data);
+            Rc4::new(key.as_bytes()).apply_keystream(&mut data);
             assert_eq!(hex::encode(data), expected, "{key}");
         }
     }
@@ -404,7 +372,7 @@ mod tests {
         packet.extend_from_slice(&5u32.to_le_bytes());
         packet.extend_from_slice(&6u32.to_le_bytes());
         packet.extend_from_slice(&[0xe4, 0x60]);
-        cipher(&bob_id, &salt).apply(&mut packet[3..]);
+        cipher(&bob_id, &salt).apply_keystream(&mut packet[3..]);
         let opened = Crypt::new(bob_id).open(&packet, addr(1)).unwrap();
         assert_eq!(
             (opened.receiver_key, opened.sender_key, opened.payload),

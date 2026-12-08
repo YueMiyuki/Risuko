@@ -1,6 +1,5 @@
 {
 	"title": "Teilen",
-	"mode": "Freigabemodus",
 	"login-required-title": "Zum Teilen von Dateien anmelden",
 	"login-required-description": "Für die P2P-Dateifreigabe ist ein Konto erforderlich. Melden Sie sich an, um Dateien sicher zu senden und zu empfangen.",
 	"send": "Senden",
@@ -12,7 +11,6 @@
 	"generate-code": "Code erzeugen",
 	"remove": "Entfernen",
 	"empty-hint": "Fügen Sie Dateien oder einen Ordner hinzu, um mit dem Teilen zu beginnen.",
-	"selected-files": "Ausgewählte Dateien",
 	"selected-count": "{{count}} ausgewählt",
 	"preparing-hint": "Ihre Dateien werden vorbereitet…",
 	"waiting-hint": "Teilen Sie den Code oder Link mit dem Empfänger.",
@@ -26,9 +24,7 @@
 	"copy-code": "Code kopieren",
 	"copy-url": "Link kopieren",
 	"copied": "In die Zwischenablage kopiert",
-	"qr-alt": "QR-Code für den Freigabelink",
 	"qr-hint": "Scannen, um auf einem anderen Gerät zu öffnen",
-	"unsupported-source": "Einige Dateien konnten nicht hinzugefügt werden. Wählen Sie Dateien aus dem internen Speicher aus.",
 	"receive-title": "Dateien empfangen",
 	"receive-description": "Geben Sie einen Gerätecode ein oder öffnen Sie einen Freigabelink des Absenders.",
 	"code-placeholder": "Code eingeben",
@@ -54,7 +50,5 @@
 	"status-completed": "Abgeschlossen",
 	"status-terminated": "Beendet",
 	"status-error": "Fehlgeschlagen",
-	"status-cancelled": "Abgebrochen",
-	"tools": "Werkzeuge",
-	"health-description": "Verbindungs- und Umgebungsprüfungen ausführen."
+	"status-cancelled": "Abgebrochen"
 }

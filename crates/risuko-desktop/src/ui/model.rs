@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::Hsla;
 use risuko_core::engine::task::UsenetRepairFailure;
+use risuko_core::runtime_policies::parse_u64;
 use risuko_core::utils::format::{build_magnet_link, format_local_datetime};
 use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::{RisukoCore, TaskDetailSnapshot, TaskSortBy, TaskViewFilter};
@@ -20,6 +22,27 @@ pub enum TaskToggleOp {
     StartNow,
     Resume,
     Restart,
+}
+
+impl TaskToggleOp {
+    pub fn icon(self) -> IconName {
+        match self {
+            Self::StopSeeding => IconName::Square,
+            Self::Pause => IconName::Pause,
+            Self::StartNow | Self::Resume => IconName::Play,
+            Self::Restart => IconName::RotateCcw,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::StopSeeding => "task.stop-seeding",
+            Self::Pause => "task.pause-task",
+            Self::StartNow => "task.start-now",
+            Self::Resume => "task.resume-task",
+            Self::Restart => "task.restart-task",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,7 +258,6 @@ pub struct TaskItem {
     pub creation_date: Option<u64>,
     pub piece_length: u64,
     pub num_pieces: u64,
-    pub bitfield: Option<String>,
     pub error_code: Option<String>,
     pub parked_error_message: Option<String>,
     pub usenet_warning: Option<String>,
@@ -303,7 +325,6 @@ impl TaskItem {
             creation_date: bt.map(|b| val_u64(b, "creationDate")).filter(|&d| d > 0),
             piece_length: val_u64(v, "pieceLength"),
             num_pieces: val_u64(v, "numPieces"),
-            bitfield: non_empty_str(v, "bitfield"),
             error_code,
             parked_error_message,
             usenet_warning: non_empty_str(v, "usenetWarning"),
@@ -649,32 +670,7 @@ pub fn sort_label_key(sort: TaskSortBy) -> &'static str {
     }
 }
 
-pub fn format_epoch_utc(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
-}
-
-pub fn format_scheduled_start(start_at: Option<u64>) -> Option<String> {
-    start_at
-        .filter(|&ts| ts > 0)
-        .map(format_local_datetime)
-        .filter(|s| !s.is_empty())
-}
-
-pub fn format_creation_date(epoch: Option<u64>) -> Option<String> {
+pub fn format_epoch_local(epoch: Option<u64>) -> Option<String> {
     epoch
         .filter(|&ts| ts > 0)
         .map(format_local_datetime)
@@ -698,11 +694,7 @@ fn non_empty_str(v: &Value, key: &str) -> Option<String> {
 }
 
 fn val_u64(v: &Value, key: &str) -> u64 {
-    match v.get(key) {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
-        Some(Value::String(s)) => s.parse().unwrap_or(0),
-        _ => 0,
-    }
+    parse_u64(v.get(key))
 }
 
 fn parse_status(v: &Value) -> TaskStatus {
@@ -1114,7 +1106,7 @@ fn parse_trackers(bt: Option<&Value>) -> Vec<String> {
 mod tests {
     use serde_json::json;
 
-    use super::{format_scheduled_start, TaskItem, TaskProtocol, TaskStatus, TaskToggleOp};
+    use super::{format_epoch_local, TaskItem, TaskProtocol, TaskStatus, TaskToggleOp};
 
     #[test]
     fn formats_start_at_epoch_seconds() {
@@ -1123,7 +1115,7 @@ mod tests {
             "status": "scheduled",
             "startAt": 1_700_000_000u64,
         }));
-        let formatted = format_scheduled_start(task.status.scheduled_start());
+        let formatted = format_epoch_local(task.status.scheduled_start());
         assert!(formatted
             .as_deref()
             .is_some_and(|s| s.len() == 16 && s.contains(':')));

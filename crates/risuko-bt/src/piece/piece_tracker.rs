@@ -371,10 +371,6 @@ impl PieceTracker {
             })
             .filter_map(|index| self.lengths.validate_piece(index).ok())
     }
-
-    pub fn choose_missing_pieces(&self) -> Vec<ValidPieceIndex> {
-        self.missing_pieces_iter().collect()
-    }
 }
 
 #[cfg(test)]
@@ -581,7 +577,7 @@ mod tests {
         t.add_peer_bitfield(&[0b1111_0000]);
         t.set_wanted(vec![false, true, false, true]);
         assert_eq!(scan(&mut t, &[0b1111_0000]), vec![1, 3]);
-        assert_eq!(t.choose_missing_pieces().len(), 2);
+        assert_eq!(t.missing_pieces_iter().count(), 2);
         assert_eq!(t.bytes_left(), 2 * 1024);
         t.set_local(t.lengths.validate_piece(1).unwrap(), true);
         t.set_local(t.lengths.validate_piece(3).unwrap(), true);
@@ -616,11 +612,7 @@ mod tests {
         t.add_peer_bitfield(&[0b1000_0000]);
         t.mark_in_flight(t.lengths.validate_piece(1).unwrap());
 
-        let missing: Vec<u32> = t
-            .choose_missing_pieces()
-            .into_iter()
-            .map(|piece| piece.get())
-            .collect();
+        let missing: Vec<u32> = t.missing_pieces_iter().map(|piece| piece.get()).collect();
 
         assert_eq!(missing, vec![0, 2]);
     }

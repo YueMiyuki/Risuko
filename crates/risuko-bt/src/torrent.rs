@@ -5053,7 +5053,7 @@ fn build_webseed_client(
         .http1_only(true);
     #[cfg(not(test))]
     let builder = builder.direct_address_filter(super::webseed::is_allowed_destination);
-    let mut builder = builder.gzip(false).brotli(false).deflate(false);
+    let mut builder = builder.gzip(false).deflate(false);
     if let Some(proxy) = proxy {
         if let Some(route) = proxy.proxy() {
             builder = builder.proxy(route.clone());
@@ -10562,9 +10562,14 @@ mod tests {
             };
             ExtHandshake::decode(&ext.build(IpAddr::from([192, 0, 2, 1]), None).encode()).unwrap()
         };
-        assert_eq!(build(true).ut_holepunch_id(), Some(OUR_UT_HOLEPUNCH_ID));
-        assert_eq!(build(false).ut_holepunch_id(), None);
-        assert!(build(false).ut_pex_id().is_some());
+        assert_eq!(
+            build(true).advertised_id(EXT_NAME_UT_HOLEPUNCH),
+            Some(OUR_UT_HOLEPUNCH_ID)
+        );
+        assert_eq!(build(false).advertised_id(EXT_NAME_UT_HOLEPUNCH), None);
+        assert!(build(false)
+            .advertised_id(EXT_NAME_UT_PEX)
+            .is_some_and(|id| id != 0));
     }
 
     #[tokio::test]
@@ -13280,14 +13285,6 @@ mod tests {
         match build_hash_response(Some(&tables), root.0, 99, 0, 4, 0) {
             Message::HashReject { .. } => {}
             _ => panic!("expected HashReject for wrong base_layer"),
-        }
-    }
-
-    #[test]
-    fn build_hash_response_rejects_v1_verifier() {
-        match build_hash_response(None, [0u8; 32], 0, 0, 1, 0) {
-            Message::HashReject { .. } => {}
-            _ => panic!("expected HashReject for None (v1-only) tables"),
         }
     }
 

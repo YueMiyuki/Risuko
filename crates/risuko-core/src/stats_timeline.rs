@@ -38,26 +38,6 @@ impl StatsPreset {
             _ => Self::Month,
         }
     }
-
-    pub fn as_tag(self) -> &'static str {
-        match self {
-            Self::Day => "1d",
-            Self::Week => "7d",
-            Self::Month => "30d",
-            Self::SixMonths => "6mo",
-            Self::Year => "1yr",
-        }
-    }
-
-    pub fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Day => "stats.preset-1d",
-            Self::Week => "stats.preset-7d",
-            Self::Month => "stats.preset-30d",
-            Self::SixMonths => "stats.preset-6mo",
-            Self::Year => "stats.preset-1yr",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -93,10 +73,7 @@ pub struct StatsTimelineView {
 }
 
 fn shift_year_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
-    let serial = year * 12 + (month as i32 - 1) + delta;
-    let y = serial.div_euclid(12);
-    let m = (serial.rem_euclid(12) + 1) as u32;
-    (y, m)
+    crate::utils::format::shift_month(year, month, delta)
 }
 
 fn clamp_year_month(year: i32, month: u32) -> (i32, u32) {
@@ -442,63 +419,6 @@ where
     }
 }
 
-pub fn select_axis_labels(
-    centers: &[f32],
-    widths: &[f32],
-    labels: &[&str],
-    plot_width: f32,
-    min_gap: f32,
-) -> Vec<(usize, f32)> {
-    let n = centers.len().min(widths.len()).min(labels.len());
-    if n == 0 || plot_width <= 0.0 {
-        return Vec::new();
-    }
-
-    let mut candidates = Vec::new();
-    let mut run_start = 0usize;
-    while run_start < n {
-        let lbl = labels[run_start];
-        let mut run_end = run_start;
-        while run_end + 1 < n && labels[run_end + 1] == lbl {
-            run_end += 1;
-        }
-        let rep = if run_end + 1 == n {
-            run_end
-        } else {
-            (run_start + run_end) / 2
-        };
-        candidates.push(rep);
-        run_start = run_end + 1;
-    }
-
-    let m = candidates.len();
-    let max_w = candidates
-        .iter()
-        .map(|&idx| widths[idx])
-        .fold(0.0_f32, f32::max)
-        .max(1.0);
-    let gap = min_gap.max(4.0);
-    let max_labels = (((plot_width + gap) / (max_w + gap)).floor() as usize).max(1);
-    let stride = m.div_ceil(max_labels).max(1);
-
-    let mut picked = Vec::new();
-    let mut allowed_right = f32::INFINITY;
-    for k in (0..m).rev() {
-        if (m - 1 - k) % stride != 0 {
-            continue;
-        }
-        let idx = candidates[k];
-        let w = widths[idx];
-        let left = (centers[idx] - w * 0.5).clamp(0.0, (plot_width - w).max(0.0));
-        if left + w <= allowed_right {
-            picked.push((idx, left));
-            allowed_right = left - gap;
-        }
-    }
-    picked.reverse();
-    picked
-}
-
 #[cfg(test)]
 mod tests {
     use chrono::FixedOffset;
@@ -593,38 +513,5 @@ mod tests {
                 .iter()
                 .all(|s| s.download_speed == 0 && s.upload_speed == 0));
         }
-    }
-
-    #[test]
-    fn select_axis_labels_keeps_all_when_roomy_and_omits_without_overlap_when_crowded() {
-        let week_labels = [
-            "11-29", "11-30", "12-01", "12-02", "12-03", "12-04", "12-05",
-        ];
-        let slot_w = 328.0 / 7.0;
-        let centers: Vec<f32> = (0..7).map(|i| (i as f32 + 0.5) * slot_w).collect();
-        let widths = [32.0; 7];
-        let picked = select_axis_labels(&centers, &widths, &week_labels, 328.0, 8.0);
-        assert_eq!(picked.len(), 7);
-
-        let month_labels: Vec<String> = (1..=30).map(|d| format!("11-{d:02}")).collect();
-        let month_refs: Vec<&str> = month_labels.iter().map(String::as_str).collect();
-        let m_slot = 328.0 / 30.0;
-        let m_centers: Vec<f32> = (0..30).map(|i| (i as f32 + 0.5) * m_slot).collect();
-        let m_widths = [32.0; 30];
-        let m_picked = select_axis_labels(&m_centers, &m_widths, &month_refs, 328.0, 8.0);
-        assert!(m_picked.len() < 30 && m_picked.len() >= 5);
-        assert_eq!(m_picked.last().unwrap().0, 29);
-        for pair in m_picked.windows(2) {
-            let left_end = pair[0].1 + m_widths[pair[0].0];
-            assert!(left_end + 8.0 <= pair[1].1 + 0.01);
-        }
-
-        let dup_labels = ["12-03", "12-03", "12-04", "12-04", "12-05", "12-05"];
-        let d_slot = 300.0 / 6.0;
-        let d_centers: Vec<f32> = (0..6).map(|i| (i as f32 + 0.5) * d_slot).collect();
-        let d_widths = [32.0; 6];
-        let d_picked = select_axis_labels(&d_centers, &d_widths, &dup_labels, 300.0, 8.0);
-        let d_texts: Vec<&str> = d_picked.iter().map(|&(i, _)| dup_labels[i]).collect();
-        assert_eq!(d_texts, vec!["12-03", "12-04", "12-05"]);
     }
 }

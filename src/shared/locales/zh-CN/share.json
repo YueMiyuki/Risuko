@@ -1,6 +1,5 @@
 {
 	"title": "分享",
-	"mode": "分享模式",
 	"login-required-title": "登录后即可分享文件",
 	"login-required-description": "点对点文件分享需要账户。登录后即可安全地发送和接收文件。",
 	"send": "发送",
@@ -12,7 +11,6 @@
 	"generate-code": "生成分享码",
 	"remove": "移除",
 	"empty-hint": "添加文件或文件夹以开始分享。",
-	"selected-files": "已选文件",
 	"selected-count": "已选 {{count}} 项",
 	"preparing-hint": "正在准备文件…",
 	"waiting-hint": "把分享码或链接发给接收方。",
@@ -26,9 +24,7 @@
 	"copy-code": "复制设备码",
 	"copy-url": "复制链接",
 	"copied": "已复制到剪贴板",
-	"qr-alt": "分享链接二维码",
 	"qr-hint": "扫码在另一台设备上打开",
-	"unsupported-source": "部分文件无法添加，请从内部存储中选择文件。",
 	"receive-title": "接收文件",
 	"receive-description": "输入设备码，或打开发送方的分享链接。",
 	"code-placeholder": "输入设备码",
@@ -56,7 +52,5 @@
 	"status-completed": "已完成",
 	"status-terminated": "已中断",
 	"status-error": "失败",
-	"status-cancelled": "已取消",
-	"tools": "工具",
-	"health-description": "运行连接与环境检查。"
+	"status-cancelled": "已取消"
 }

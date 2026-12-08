@@ -22,17 +22,6 @@
 		"index.js",
 		"index.d.ts"
 	],
-	"napi": {
-		"name": "risuko",
-		"triples": {
-			"defaults": true,
-			"additional": [
-				"aarch64-apple-darwin",
-				"aarch64-unknown-linux-gnu",
-				"aarch64-pc-windows-msvc"
-			]
-		}
-	},
 	"optionalDependencies": {
 		"@risuko/js-darwin-arm64": "2.0.2",
 		"@risuko/js-darwin-x64": "2.0.2",

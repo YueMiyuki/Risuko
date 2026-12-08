@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -69,6 +71,7 @@ pub struct ReadCache {
     process_cap: usize,
     inner: Mutex<Inner>,
     active: AtomicBool,
+    #[cfg(test)]
     loads: AtomicU64,
 }
 
@@ -117,6 +120,7 @@ impl ReadCache {
             process_cap,
             inner: Mutex::new(Inner::default()),
             active: AtomicBool::new(false),
+            #[cfg(test)]
             loads: AtomicU64::new(0),
         }
     }
@@ -145,10 +149,12 @@ impl ReadCache {
                 <= self.process_cap
     }
 
+    #[cfg(test)]
     pub fn loads(&self) -> u64 {
         self.loads.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         self.inner.lock().bytes
     }
@@ -294,6 +300,7 @@ impl ReadCache {
                     start,
                     id,
                 };
+                #[cfg(test)]
                 self.loads.fetch_add(1, Ordering::Relaxed);
                 let result = load().await;
                 let data = match result {

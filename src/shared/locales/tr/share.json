@@ -1,6 +1,5 @@
 {
 	"title": "Paylaş",
-	"mode": "Paylaşım modu",
 	"login-required-title": "Dosya paylaşmak için oturum açın",
 	"login-required-description": "P2P dosya paylaşımı için bir hesap gerekir. Dosyaları güvenle göndermek ve almak için oturum açın.",
 	"send": "Gönder",
@@ -12,7 +11,6 @@
 	"generate-code": "Kod oluştur",
 	"remove": "Kaldır",
 	"empty-hint": "Paylaşmaya başlamak için dosya veya klasör ekleyin.",
-	"selected-files": "Seçilen dosyalar",
 	"selected-count": "{{count}} seçildi",
 	"preparing-hint": "Dosyalarınız hazırlanıyor…",
 	"waiting-hint": "Kodu veya bağlantıyı alıcıyla paylaşın.",
@@ -26,9 +24,7 @@
 	"copy-code": "Kodu kopyala",
 	"copy-url": "Bağlantıyı kopyala",
 	"copied": "Panoya kopyalandı",
-	"qr-alt": "Paylaşım bağlantısı için QR kodu",
 	"qr-hint": "Başka bir cihazda açmak için tarayın",
-	"unsupported-source": "Bazı dosyalar eklenemedi. Dosyaları dahili depolamadan seçin.",
 	"receive-title": "Dosya al",
 	"receive-description": "Bir cihaz kodu girin veya gönderenin paylaşım bağlantısını açın.",
 	"code-placeholder": "Kodu girin",
@@ -54,7 +50,5 @@
 	"status-completed": "Tamamlandı",
 	"status-terminated": "Sonlandırıldı",
 	"status-error": "Başarısız",
-	"status-cancelled": "İptal edildi",
-	"tools": "Araçlar",
-	"health-description": "Bağlantı ve ortam kontrollerini çalıştırın."
+	"status-cancelled": "İptal edildi"
 }

@@ -31,22 +31,6 @@ impl EngineMode {
     }
 }
 
-pub fn has_configured_speed_limits(system_cfg: &Map<String, Value>) -> bool {
-    let non_zero = |k: &str| {
-        system_cfg.get(k).is_some_and(|v| match v {
-            Value::Number(n) => n.as_u64().unwrap_or(0) > 0,
-            Value::String(s) => {
-                let t = s.trim();
-                !t.is_empty() && t != "0" && t != "0K" && t != "0M"
-            }
-            _ => false,
-        })
-    };
-    non_zero("max-overall-download-limit")
-        || non_zero("max-overall-upload-limit")
-        || non_zero("bt-upload-rate-limit")
-}
-
 pub fn effective_global_speed_options(
     mode: EngineMode,
     system_cfg: &Map<String, Value>,
@@ -91,7 +75,6 @@ mod tests {
     fn max_mode_overrides_limits_with_zero() {
         let mut sys = Map::new();
         sys.insert("max-overall-download-limit".into(), json!("10M"));
-        assert!(has_configured_speed_limits(&sys));
         let max = effective_global_speed_options(EngineMode::Max, &sys);
         assert_eq!(max["max-overall-download-limit"], "0");
         assert_eq!(max["bt-upload-rate-limit"], "0");
@@ -101,7 +84,6 @@ mod tests {
 
         let mut bt_only = Map::new();
         bt_only.insert("bt-upload-rate-limit".into(), json!("500K"));
-        assert!(has_configured_speed_limits(&bt_only));
         assert_eq!(
             effective_global_speed_options(EngineMode::Max, &bt_only)["bt-upload-rate-limit"],
             "0"

@@ -50,8 +50,8 @@ use crate::search_index::{normalize_search_text, search_preferences, PreferenceS
 use crate::share_service::{ResolvedShareSession, ShareService, ShareTransfer};
 use crate::storage::AppStorage;
 use crate::torrent_ops::{
-    self, CreateTorrentProgress, CreateTorrentRequest, CreateTorrentResult, ResolvedTorrentPayload,
-    TorrentCreateState, TorrentSourceInfo, TEMP_DOWNLOAD_SUFFIX,
+    self, CreateTorrentProgress, CreateTorrentRequest, CreateTorrentResult, TorrentCreateState,
+    TorrentSourceInfo, MAX_TORRENT_FILE_BYTES, TEMP_DOWNLOAD_SUFFIX,
 };
 use crate::upload_ops;
 use crate::usenet_ops::{self, VaultCredentialResolver};
@@ -67,7 +67,6 @@ const LEGACY_SESSION_FILENAME: &str = "download.session";
 const ENGINE_VERSION: &str = concat!("risuko-engine/", env!("CARGO_PKG_VERSION"));
 const TASK_PAGE_SIZE: usize = 5_000;
 const MAX_TASK_SCAN: usize = 50_000;
-const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_NZB_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_METALINK_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MEDIA_INFO_TIMEOUT_SECS: u64 = 30;
@@ -169,7 +168,6 @@ pub struct RisukoCore {
     pub share: Arc<ShareService>,
     pub policies: Arc<RuntimePolicies>,
     i18n: Mutex<I18n>,
-    pub is_quitting: AtomicBool,
     pub last_clipboard_self_write: Mutex<Option<String>>,
     sync_generation: AtomicU64,
     sync_in_progress: AtomicBool,
@@ -197,10 +195,6 @@ impl RisukoCore {
 
     pub fn boot_desktop() -> Result<Arc<Self>, String> {
         Self::boot_with_paths(AppPaths::resolve_desktop(), true)
-    }
-
-    pub fn boot_android(files_dir: PathBuf, cache_dir: PathBuf) -> Result<Arc<Self>, String> {
-        Self::boot_android_with_default_dir(files_dir, cache_dir, None)
     }
 
     pub fn boot_android_with_default_dir(
@@ -297,7 +291,7 @@ impl RisukoCore {
         let vault = Arc::new(VaultManager::new());
         vault.warm_up();
 
-        let (share, mut share_rx) = ShareService::new(paths.cache_dir.join("share"), || {});
+        let (share, mut share_rx) = ShareService::new(paths.cache_dir.join("share"));
 
         let pending_login_path = paths.config_dir.join("pending-login.json");
         let core = Arc::new(Self {
@@ -321,7 +315,6 @@ impl RisukoCore {
             share: share.clone(),
             policies: policies.clone(),
             i18n: Mutex::new(I18n::new(&locale_pref)),
-            is_quitting: AtomicBool::new(false),
             last_clipboard_self_write: Mutex::new(None),
             sync_generation: AtomicU64::new(0),
             sync_in_progress: AtomicBool::new(false),
@@ -1318,14 +1311,6 @@ impl RisukoCore {
         self.task_detail_with_scopes(gid, true, true).await
     }
 
-    pub async fn task_detail_scoped(
-        &self,
-        gid: &str,
-        include_peers: bool,
-    ) -> Result<TaskDetailSnapshot, String> {
-        self.task_detail_with_scopes(gid, include_peers, true).await
-    }
-
     pub async fn task_detail_with_scopes(
         &self,
         gid: &str,
@@ -2190,17 +2175,6 @@ impl RisukoCore {
         mgr.change_option(gid, options).await?;
         let _ = mgr.save_session().await;
         Ok(())
-    }
-
-    pub fn resolve_torrent_path(
-        &self,
-        path: &str,
-        force_preview: bool,
-        parent_path: Option<&str>,
-        offset: usize,
-        limit: Option<usize>,
-    ) -> Result<ResolvedTorrentPayload, String> {
-        torrent_ops::resolve_torrent_path(path, force_preview, parent_path, offset, limit)
     }
 
     pub async fn inspect_torrent_source(&self, path: String) -> Result<TorrentSourceInfo, String> {

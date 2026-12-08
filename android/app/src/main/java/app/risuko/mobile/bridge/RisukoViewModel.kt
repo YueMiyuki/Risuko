@@ -54,7 +54,6 @@ data class TaskItemModel(
 data class LocaleOptionModel(
     val tag: String,
     val label: String,
-    val rtl: Boolean,
 )
 
 data class CloudflareChallengeModel(
@@ -69,13 +68,9 @@ data class RisukoUiState(
     val initialized: Boolean = false,
     val legalAccepted: Boolean = true,
     val filter: String = "all",
-    val sortBy: String = "default",
-    val sortDesc: Boolean = true,
     val searchQuery: String = "",
-    val selectedTag: String = "",
     val tasks: List<TaskItemModel> = emptyList(),
     val counts: TaskCountsModel = TaskCountsModel(),
-    val tags: List<String> = emptyList(),
     val selectedGids: Set<String> = emptySet(),
     val downloadSpeed: Long = 0L,
     val uploadSpeed: Long = 0L,
@@ -375,7 +370,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             if (locArr != null) {
                 for (i in 0 until locArr.length()) {
                     val o = locArr.optJSONObject(i) ?: continue
-                    add(LocaleOptionModel(o.optString("tag"), o.optString("label"), o.optBoolean("rtl")))
+                    add(LocaleOptionModel(o.optString("tag"), o.optString("label")))
                 }
             }
         }
@@ -418,20 +413,12 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setFilter(filter: String) {
-        _state.update { it.copy(filter = filter, selectedTag = "") }
+        _state.update { it.copy(filter = filter) }
         refreshTasks()
     }
 
     fun setSearchQuery(query: String) {
         _state.update { it.copy(searchQuery = query) }
-        refreshTasks()
-    }
-
-    fun setSort(sortBy: String) {
-        _state.update {
-            if (it.sortBy == sortBy) it.copy(sortDesc = !it.sortDesc)
-            else it.copy(sortBy = sortBy, sortDesc = true)
-        }
         refreshTasks()
     }
 
@@ -462,9 +449,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         val params = JSONObject()
             .put("view", s.filter)
             .put("filterText", s.searchQuery)
-            .put("filterTag", s.selectedTag)
-            .put("sortBy", s.sortBy)
-            .put("sortDesc", s.sortDesc)
         val res = RisukoBridge.call("list_tasks", params).getOrNull() as? JSONObject ?: return
         val parsedTasks = parseTaskList(res.optJSONArray("tasks"))
         val countsObj = res.optJSONObject("counts")
@@ -478,12 +462,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 stopped = countsObj.optInt("stopped"),
             )
         } else TaskCountsModel()
-        val tagsArr = res.optJSONArray("tags")
-        val tags = buildList {
-            if (tagsArr != null) {
-                for (i in 0 until tagsArr.length()) add(tagsArr.optString(i))
-            }
-        }
         val dl = res.optLong("downloadSpeed", s.downloadSpeed)
         val ul = res.optLong("uploadSpeed", s.uploadSpeed)
         val rawProg = res.optDouble("overallProgress", -1.0)
@@ -491,7 +469,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 tasks = parsedTasks,
                 counts = counts,
-                tags = tags,
                 downloadSpeed = dl,
                 uploadSpeed = ul,
                 overallProgress = rawProg,
@@ -578,18 +555,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun startTaskNow(gid: String) {
-        viewModelScope.launch {
-            val res = RisukoBridge.call("start_task_now", JSONObject().put("gid", gid))
-            if (res.isFailure) {
-                showToast(res.exceptionOrNull()?.message ?: "Failed to start task")
-            } else {
-                notifyForegroundActivityStarted()
-            }
-            refreshTasks()
-        }
-    }
-
     fun pauseOrResumeTask(task: TaskItemModel) {
         viewModelScope.launch {
             val (method, resuming) = when {
@@ -652,7 +617,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
 
     fun pauseAll() = simpleAction("pause_all")
     fun resumeAll() = simpleAction("unpause_all")
-    fun purgeCompleted() = simpleAction("purge_download_result")
 
     fun toggleEngineMode() {
         viewModelScope.launch {
@@ -730,11 +694,12 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun startShareSend(paths: List<String>) {
+    fun startShareSend(paths: List<String>, onDone: (() -> Unit)? = null) {
         viewModelScope.launch {
             val res = RisukoBridge.call("share_start_send", JSONObject().put("paths", JSONArray(paths)))
+            onDone?.invoke()
             if (res.isFailure) {
-                showToast(res.exceptionOrNull()?.message ?: "Share failed")
+                showToast(res.exceptionOrNull()?.message ?: _state.value.t("share.status-error", "Failed"))
             }
             refreshShares()
         }
@@ -809,9 +774,10 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun syncNow() {
+    fun syncNow(onDone: (() -> Unit)? = null) {
         viewModelScope.launch {
             val res = RisukoBridge.call("sync_now", JSONObject().put("forceRestore", false))
+            onDone?.invoke()
             if (res.isFailure) {
                 showToast(res.exceptionOrNull()?.message ?: _state.value.t("sync.cloud-sync-fail", "Sync failed"))
             } else {

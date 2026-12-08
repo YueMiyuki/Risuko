@@ -336,7 +336,7 @@ fun TasksScreen(
                                     if (task.primaryPath != null) {
                                         IconButton(onClick = {
                                             val outcome = if (task.status == "complete") {
-                                                MainActivity.openFile(task.primaryPath, "*/*")
+                                                MainActivity.openFile(task.primaryPath)
                                             } else {
                                                 MainActivity.revealFolder(task.dir.ifBlank { task.primaryPath })
                                             }

@@ -39,10 +39,10 @@ pub fn state_path(config_dir: &Path) -> PathBuf {
     config_dir.join(STATE_FILENAME)
 }
 
-pub fn load(config_dir: &Path, local_hint: Option<NodeId>) -> io::Result<LoadedKadState> {
+pub fn load(config_dir: &Path) -> io::Result<LoadedKadState> {
     let path = state_path(config_dir);
     let recovered = || LoadedKadState {
-        node_id: local_hint.unwrap_or_else(NodeId::random),
+        node_id: NodeId::random(),
         contacts: Vec::new(),
         kind: StateLoadKind::Recovered,
     };
@@ -51,7 +51,7 @@ pub fn load(config_dir: &Path, local_hint: Option<NodeId>) -> io::Result<LoadedK
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(LoadedKadState {
-                node_id: local_hint.unwrap_or_else(NodeId::random),
+                node_id: NodeId::random(),
                 contacts: Vec::new(),
                 kind: StateLoadKind::Created,
             });
@@ -106,10 +106,6 @@ fn is_recoverable_path_error(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::IsADirectory | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidInput
     )
-}
-
-pub fn load_or_create(config_dir: &Path) -> io::Result<LoadedKadState> {
-    load(config_dir, None)
 }
 
 pub fn serialize(node_id: NodeId, contacts: &[Contact]) -> Result<Vec<u8>, serde_json::Error> {
@@ -201,11 +197,11 @@ mod tests {
     #[test]
     fn first_run_creates_identity_and_restart_preserves_it() {
         let dir = tempfile::tempdir().unwrap();
-        let first = load_or_create(dir.path()).unwrap();
+        let first = load(dir.path()).unwrap();
         assert_ne!(first.node_id, NodeId::ZERO);
         assert_eq!(first.kind, StateLoadKind::Created);
         save(dir.path(), first.node_id, &[contact(1)]).unwrap();
-        let second = load_or_create(dir.path()).unwrap();
+        let second = load(dir.path()).unwrap();
         assert_eq!(second.node_id, first.node_id);
         assert_eq!(second.kind, StateLoadKind::Existing);
         assert_eq!(second.contacts.len(), 1);
@@ -216,7 +212,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path()).unwrap();
         std::fs::write(state_path(dir.path()), b"not json").unwrap();
-        let recovered = load_or_create(dir.path()).unwrap();
+        let recovered = load(dir.path()).unwrap();
         assert_eq!(recovered.kind, StateLoadKind::Recovered);
         let unsupported = PersistedKadState {
             version: STATE_VERSION + 1,
@@ -228,7 +224,7 @@ mod tests {
             serde_json::to_vec(&unsupported).unwrap(),
         )
         .unwrap();
-        let recovered = load_or_create(dir.path()).unwrap();
+        let recovered = load(dir.path()).unwrap();
         assert_eq!(recovered.kind, StateLoadKind::Recovered);
     }
 
@@ -238,7 +234,7 @@ mod tests {
         let invalid_path = state_path(dir.path());
         std::fs::create_dir(&invalid_path).unwrap();
         std::fs::write(invalid_path.join("preserved.txt"), b"invalid path contents").unwrap();
-        let recovered = load_or_create(dir.path()).unwrap();
+        let recovered = load(dir.path()).unwrap();
         assert_eq!(recovered.kind, StateLoadKind::Recovered);
         assert_ne!(recovered.node_id, NodeId::ZERO);
         assert!(!is_recoverable_path_error(&io::Error::from(
@@ -246,7 +242,7 @@ mod tests {
         )));
 
         save(dir.path(), recovered.node_id, &[]).unwrap();
-        let persisted = load_or_create(dir.path()).unwrap();
+        let persisted = load(dir.path()).unwrap();
         assert_eq!(persisted.kind, StateLoadKind::Existing);
         assert_eq!(persisted.node_id, recovered.node_id);
         let backup = std::fs::read_dir(dir.path())
@@ -269,7 +265,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let oversized = vec![b'{'; (MAX_STATE_FILE_BYTES as usize) + 1];
         std::fs::write(state_path(dir.path()), oversized).unwrap();
-        let recovered = load_or_create(dir.path()).unwrap();
+        let recovered = load(dir.path()).unwrap();
         assert_eq!(recovered.kind, StateLoadKind::Recovered);
         assert!(recovered.contacts.is_empty());
     }

@@ -442,17 +442,8 @@ function parseExpectedSha256(text, assetName) {
 }
 
 function isLegacyChecksumRelease(releaseVersion) {
-	const m = /^v?(\d+)\.(\d+)\.(\d+)(.*)/.exec(releaseVersion);
-	if (!m) {
-		return false;
-	}
-	const required = [0, 4, 0];
-	for (let i = 0; i < 3; i++) {
-		if (Number(m[i + 1]) !== required[i]) {
-			return Number(m[i + 1]) < required[i];
-		}
-	}
-	return m[4].startsWith("-");
+	const parsed = parseVersion(releaseVersion.replace(/^v/, ""));
+	return parsed !== null && compareVersions(parsed, [0, 4, 0, ""]) < 0;
 }
 
 async function verifySha256(actual, checksumUrl, assetName) {
@@ -613,9 +604,7 @@ if (require.main === module) {
 	});
 } else {
 	module.exports = {
-		compareVersions,
 		isLegacySignatureRelease,
-		parseVersion,
 		signatureMetadataMismatch,
 		verifySignature,
 	};

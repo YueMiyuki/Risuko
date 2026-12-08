@@ -1,14 +1,14 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
-pub mod chunks;
+pub(crate) mod chunks;
 pub mod download;
 pub mod kad;
-pub mod md4;
+pub(crate) mod md4;
 pub mod parser;
 pub mod partial;
-pub mod peer;
+pub(crate) mod peer;
 pub mod protocol;
-pub mod server;
+pub(crate) mod server;
 pub mod server_list;
 pub mod share;
 pub mod types;

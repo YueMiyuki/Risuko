@@ -29,10 +29,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -306,20 +309,8 @@ fun StatsScreen(
                                     .fillMaxWidth()
                                     .height(176.dp),
                             ) {
-                                val labelAreaPx = 22.dp.toPx()
                                 val plotTop = 4.dp.toPx()
-                                val plotH = (size.height - labelAreaPx - plotTop).coerceAtLeast(1f)
-                                val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
-                                for (step in floatArrayOf(0f, 0.5f, 1f)) {
-                                    val y = plotTop + plotH * step
-                                    drawLine(
-                                        color = gridColor,
-                                        start = Offset(0f, y),
-                                        end = Offset(size.width, y),
-                                        strokeWidth = 1.dp.toPx(),
-                                        pathEffect = dash,
-                                    )
-                                }
+                                val plotH = drawChartGrid(gridColor, plotTop, 22.dp.toPx())
 
                                 val maxVal = maxBucketBytes.coerceAtLeast(1L).toFloat()
                                 val count = volumeBuckets.size
@@ -332,7 +323,7 @@ fun StatsScreen(
                                 val centers = FloatArray(count)
                                 val widths = FloatArray(count)
                                 val labels = ArrayList<String>(count)
-                                val layouts = ArrayList<androidx.compose.ui.text.TextLayoutResult>(count)
+                                val layouts = ArrayList<TextLayoutResult>(count)
 
                                 volumeBuckets.forEachIndexed { idx, bucket ->
                                     val center = (idx + 0.5f) * slotW
@@ -367,20 +358,7 @@ fun StatsScreen(
                                     layouts.add(measured)
                                 }
 
-                                val visible = selectAxisLabels(
-                                    centers = centers,
-                                    widths = widths,
-                                    labels = labels,
-                                    plotWidth = size.width,
-                                    minGap = 6.dp.toPx(),
-                                )
-                                val labelY = plotTop + plotH + 5.dp.toPx()
-                                for (p in visible) {
-                                    drawText(
-                                        textLayoutResult = layouts[p.index],
-                                        topLeft = Offset(p.leftPx, labelY),
-                                    )
-                                }
+                                drawChartXAxis(centers, widths, labels, layouts, plotTop + plotH + 5.dp.toPx(), 6.dp.toPx())
                             }
                         }
                     }
@@ -423,20 +401,8 @@ fun StatsScreen(
                                     .fillMaxWidth()
                                     .height(168.dp),
                             ) {
-                                val labelAreaPx = 22.dp.toPx()
                                 val plotTop = 4.dp.toPx()
-                                val plotH = (size.height - labelAreaPx - plotTop).coerceAtLeast(1f)
-                                val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
-                                for (step in floatArrayOf(0f, 0.5f, 1f)) {
-                                    val y = plotTop + plotH * step
-                                    drawLine(
-                                        color = gridColor,
-                                        start = Offset(0f, y),
-                                        end = Offset(size.width, y),
-                                        strokeWidth = 1.dp.toPx(),
-                                        pathEffect = dash,
-                                    )
-                                }
+                                val plotH = drawChartGrid(gridColor, plotTop, 22.dp.toPx())
 
                                 val maxVal = (speedSeries.maxOfOrNull { maxOf(it.download, it.upload) } ?: 1L)
                                     .coerceAtLeast(1024L)
@@ -447,7 +413,7 @@ fun StatsScreen(
                                 val centers = FloatArray(speedSeries.size)
                                 val widths = FloatArray(speedSeries.size)
                                 val labels = ArrayList<String>(speedSeries.size)
-                                val layouts = ArrayList<androidx.compose.ui.text.TextLayoutResult>(speedSeries.size)
+                                val layouts = ArrayList<TextLayoutResult>(speedSeries.size)
 
                                 speedSeries.forEachIndexed { idx, pt ->
                                     val x = size.width * (idx / denom)
@@ -469,20 +435,7 @@ fun StatsScreen(
                                 drawPath(dlPath, color = dlColor, style = Stroke(width = 4f, cap = StrokeCap.Round))
                                 drawPath(ulPath, color = ulColor, style = Stroke(width = 3f, cap = StrokeCap.Round))
 
-                                val visible = selectAxisLabels(
-                                    centers = centers,
-                                    widths = widths,
-                                    labels = labels,
-                                    plotWidth = size.width,
-                                    minGap = 8.dp.toPx(),
-                                )
-                                val labelY = plotTop + plotH + 5.dp.toPx()
-                                for (p in visible) {
-                                    drawText(
-                                        textLayoutResult = layouts[p.index],
-                                        topLeft = Offset(p.leftPx, labelY),
-                                    )
-                                }
+                                drawChartXAxis(centers, widths, labels, layouts, plotTop + plotH + 5.dp.toPx(), 8.dp.toPx())
                             }
                         }
                     }
@@ -520,6 +473,49 @@ fun StatsScreen(
                 }
             }
         }
+    }
+}
+
+private fun DrawScope.drawChartGrid(
+    gridColor: Color,
+    plotTop: Float,
+    labelAreaPx: Float,
+): Float {
+    val plotH = (size.height - labelAreaPx - plotTop).coerceAtLeast(1f)
+    val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+    for (step in floatArrayOf(0f, 0.5f, 1f)) {
+        val y = plotTop + plotH * step
+        drawLine(
+            color = gridColor,
+            start = Offset(0f, y),
+            end = Offset(size.width, y),
+            strokeWidth = 1.dp.toPx(),
+            pathEffect = dash,
+        )
+    }
+    return plotH
+}
+
+private fun DrawScope.drawChartXAxis(
+    centers: FloatArray,
+    widths: FloatArray,
+    labels: List<String>,
+    layouts: List<TextLayoutResult>,
+    labelY: Float,
+    minGap: Float,
+) {
+    val visible = selectAxisLabels(
+        centers = centers,
+        widths = widths,
+        labels = labels,
+        plotWidth = size.width,
+        minGap = minGap,
+    )
+    for (p in visible) {
+        drawText(
+            textLayoutResult = layouts[p.index],
+            topLeft = Offset(p.leftPx, labelY),
+        )
     }
 }
 

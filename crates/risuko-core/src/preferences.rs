@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{stream, StreamExt};
@@ -12,7 +11,6 @@ use tokio::sync::{watch, Mutex};
 
 pub const MAX_HISTORY_DIRECTORIES: usize = 5;
 pub const MAX_BT_TRACKER_LENGTH: usize = 6144;
-pub const AUTO_SYNC_TRACKER_INTERVAL_MS: u64 = 12 * 60 * 60 * 1000;
 pub const ENGINE_OVERRIDES_MAX_KEYS: usize = 64;
 pub const ENGINE_OVERRIDES_MAX_KEY_LENGTH: usize = 64;
 pub const ENGINE_OVERRIDES_MAX_VALUE_LENGTH: usize = 2048;
@@ -401,7 +399,7 @@ pub fn clamp_usenet_archive_limits(value: &Value, defaults: UsenetArchiveLimits)
 }
 
 fn normalize_proxy_bypass(value: &str) -> String {
-    NoProxy::parse(value).normalized().to_string()
+    NoProxy::normalize(value)
 }
 
 fn value_as_bool(value: Option<&Value>) -> bool {
@@ -873,7 +871,6 @@ async fn fetch_one_tracker_source(
         )
         .timeout(Duration::from_secs(30))
         .gzip(true)
-        .brotli(true)
         .deflate(true)
         .direct_address_filter(risuko_bt::webseed::is_allowed_destination);
     if let Some(proxy_str) = proxy_url {
@@ -898,9 +895,6 @@ async fn fetch_one_tracker_source(
         .map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
-
-#[allow(dead_code)]
-fn _assert_arc_send_sync(_: Arc<TrackerCache>) {}
 
 #[cfg(test)]
 mod tests {
@@ -998,19 +992,18 @@ mod tests {
                 "p2p": {
                     "enable": true,
                     "server": "socks5://127.0.0.1:1080",
-                    "bypass": "localhost; 10.0.0.0/8",
+                    "bypass": "localhost, 10.0.0.0/8",
                     "udp": {
                         "server": "socks5://127.0.0.1:1081",
-                        "bypass": "  192.168.0.0/16 ;  localhost  "
+                        "bypass": "  192.168.0.0/16 ,  localhost  "
                     }
                 }
             }
         }))
         .unwrap();
-        let expected = normalize_proxy_bypass("  192.168.0.0/16 ;  localhost  ");
         assert_eq!(
             prepared["p2p-udp-no-proxy"].as_str(),
-            Some(expected.as_str())
+            Some("192.168.0.0/16,localhost")
         );
     }
 

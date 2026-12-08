@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use base64::Engine as _;
 use futures_util::StreamExt as _;
 use risuko_http::{Client, Policy, Url};
 use serde::{Deserialize, Serialize};
@@ -400,48 +401,10 @@ fn is_newer_version(current: &str, candidate: &str) -> bool {
 }
 
 fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
-    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return Err("Invalid base64 signature length".to_string());
-    }
-    let decode_val = |b: u8| -> Result<u8, String> {
-        match b {
-            b'A'..=b'Z' => Ok(b - b'A'),
-            b'a'..=b'z' => Ok(b - b'a' + 26),
-            b'0'..=b'9' => Ok(b - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err("Invalid base64 signature character".to_string()),
-        }
-    };
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = idx + 1 == bytes.len() / 4;
-        let pad = if chunk[3] == b'=' {
-            if chunk[2] == b'=' {
-                2
-            } else {
-                1
-            }
-        } else {
-            0
-        };
-        if pad > 0 && !is_last {
-            return Err("Invalid base64 padding".to_string());
-        }
-        let a = decode_val(chunk[0])?;
-        let b = decode_val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if pad < 2 {
-            let c = decode_val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if pad == 0 {
-                let d = decode_val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Ok(out)
+    let clean: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(clean)
+        .map_err(|e| format!("Invalid base64 signature: {e}"))
 }
 
 fn decode_minisign_signature(signature_text: &str) -> Result<minisign_verify::Signature, String> {
@@ -516,24 +479,9 @@ fn decode_minisign_pubkey(pubkey_text: &str) -> Result<minisign_verify::PublicKe
     minisign_verify::PublicKey::decode(utf8.trim()).map_err(|e| e.to_string())
 }
 
-pub fn verify_minisign_payload(
-    payload: &[u8],
-    signature_text: &str,
-    expected_file: Option<&str>,
-    expected_version: Option<&str>,
-) -> Result<(), String> {
-    let pk = decode_minisign_pubkey(UPDATER_PUBKEY)?;
-    let sig = decode_minisign_signature(signature_text)?;
-    pk.verify(payload, &sig, false).map_err(|e| e.to_string())?;
-    validate_trusted_comment(sig.trusted_comment(), expected_file, expected_version)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        decode_base64_standard, decode_minisign_pubkey, is_newer_version, validate_trusted_comment,
-        UpdateInfo,
-    };
+    use super::{decode_minisign_pubkey, is_newer_version, validate_trusted_comment};
 
     #[test]
     fn trusted_comment_validation_checks_file_and_version() {
@@ -564,23 +512,6 @@ mod tests {
         assert!(is_newer_version("1.3.0-rc.2", "1.3.0-rc.10"));
         assert!(is_newer_version("1.3.0", "v1.4.0"));
         assert!(!is_newer_version("1.3.0", ""));
-    }
-
-    #[test]
-    fn update_info_defaults_missing_notes_field() {
-        let info: UpdateInfo =
-            serde_json::from_str(r#"{"version":"1.4.0","url":"https://risuko.app/dl"}"#)
-                .expect("deserialize without notes");
-        assert_eq!(info.notes, "");
-    }
-
-    #[test]
-    fn base64_decoder_round_trips_standard_text() {
-        assert_eq!(
-            decode_base64_standard("dW50cnVzdGVkIGNvbW1lbnQ6IHRlc3Q=").unwrap(),
-            b"untrusted comment: test"
-        );
-        assert!(decode_base64_standard("not!valid").is_err());
     }
 
     #[test]

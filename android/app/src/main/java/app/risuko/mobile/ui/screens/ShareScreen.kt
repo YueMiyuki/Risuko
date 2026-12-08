@@ -277,17 +277,7 @@ fun ShareScreen(
                                             onPickFiles { paths ->
                                                 if (paths.isNotEmpty()) {
                                                     sendBusy = true
-                                                    scope.launch {
-                                                        val res = RisukoBridge.call(
-                                                            "share_start_send",
-                                                            JSONObject().put("paths", JSONArray(paths)),
-                                                        )
-                                                        sendBusy = false
-                                                        if (res.isFailure) {
-                                                            viewModel.showToast(res.exceptionOrNull()?.message ?: state.t("share.status-error", "Failed"))
-                                                        }
-                                                        viewModel.refreshShares()
-                                                    }
+                                                    viewModel.startShareSend(paths) { sendBusy = false }
                                                 }
                                             }
                                         },
@@ -325,17 +315,7 @@ fun ShareScreen(
                                                         return@onPickDirectory
                                                     }
                                                     sendBusy = true
-                                                    scope.launch {
-                                                        val res = RisukoBridge.call(
-                                                            "share_start_send",
-                                                            JSONObject().put("paths", JSONArray(listOf(dir))),
-                                                        )
-                                                        sendBusy = false
-                                                        if (res.isFailure) {
-                                                            viewModel.showToast(res.exceptionOrNull()?.message ?: state.t("share.status-error", "Failed"))
-                                                        }
-                                                        viewModel.refreshShares()
-                                                    }
+                                                    viewModel.startShareSend(listOf(dir)) { sendBusy = false }
                                                 }
                                             }
                                         },

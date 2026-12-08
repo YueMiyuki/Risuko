@@ -2844,7 +2844,6 @@ fn build_child_views(
                             let cfg = DesktopConfig::from_value(&raw);
                             tray::refresh_tray_preferences(
                                 cx,
-                                cfg.run_mode,
                                 cfg.tray_speedometer == SpeedometerMode::Visible,
                                 &t,
                             );

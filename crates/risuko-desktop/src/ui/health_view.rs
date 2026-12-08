@@ -158,11 +158,6 @@ impl HealthView {
         self.ensure_poll(window, cx);
     }
 
-    pub fn hide(&mut self) {
-        self.poll_gen = self.poll_gen.wrapping_add(1);
-        self.poll = PollState::Hidden;
-    }
-
     pub fn run_check(
         &mut self,
         category: Option<String>,

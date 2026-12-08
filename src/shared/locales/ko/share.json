@@ -1,6 +1,5 @@
 {
 	"title": "공유",
-	"mode": "공유 모드",
 	"login-required-title": "파일을 공유하려면 로그인하세요",
 	"login-required-description": "P2P 파일 공유에는 계정이 필요합니다. 로그인하여 파일을 안전하게 주고받으세요.",
 	"send": "보내기",
@@ -12,7 +11,6 @@
 	"generate-code": "코드 생성",
 	"remove": "제거",
 	"empty-hint": "파일이나 폴더를 추가하여 공유를 시작하세요.",
-	"selected-files": "선택한 파일",
 	"selected-count": "{{count}}개 선택됨",
 	"preparing-hint": "파일을 준비하는 중…",
 	"waiting-hint": "받는 사람에게 코드나 링크를 공유하세요.",
@@ -26,9 +24,7 @@
 	"copy-code": "코드 복사",
 	"copy-url": "링크 복사",
 	"copied": "클립보드에 복사됨",
-	"qr-alt": "공유 링크용 QR 코드",
 	"qr-hint": "스캔하여 다른 기기에서 열기",
-	"unsupported-source": "일부 파일을 추가할 수 없습니다. 내부 저장소에서 파일을 선택하세요.",
 	"receive-title": "파일 받기",
 	"receive-description": "기기 코드를 입력하거나 보낸 사람의 공유 링크를 여세요.",
 	"code-placeholder": "코드 입력",
@@ -54,7 +50,5 @@
 	"status-completed": "완료됨",
 	"status-terminated": "종료됨",
 	"status-error": "실패",
-	"status-cancelled": "취소됨",
-	"tools": "도구",
-	"health-description": "연결 및 환경 점검을 실행합니다."
+	"status-cancelled": "취소됨"
 }

@@ -1,6 +1,5 @@
 {
 	"title": "共有",
-	"mode": "共有モード",
 	"login-required-title": "ファイルを共有するにはログインしてください",
 	"login-required-description": "P2P ファイル共有にはアカウントが必要です。ログインすると、ファイルを安全に送受信できます。",
 	"send": "送信",
@@ -12,7 +11,6 @@
 	"generate-code": "コードを生成",
 	"remove": "削除",
 	"empty-hint": "ファイルまたはフォルダーを追加して共有を開始します。",
-	"selected-files": "選択したファイル",
 	"selected-count": "{{count}} 件を選択",
 	"preparing-hint": "ファイルを準備しています…",
 	"waiting-hint": "コードまたはリンクを受信者に共有してください。",
@@ -26,9 +24,7 @@
 	"copy-code": "コードをコピー",
 	"copy-url": "リンクをコピー",
 	"copied": "クリップボードにコピーしました",
-	"qr-alt": "共有リンクの QR コード",
 	"qr-hint": "スキャンして別のデバイスで開く",
-	"unsupported-source": "一部のファイルを追加できませんでした。内部ストレージからファイルを選択してください。",
 	"receive-title": "ファイルを受信",
 	"receive-description": "デバイスコードを入力するか、送信者からの共有リンクを開いてください。",
 	"code-placeholder": "コードを入力",
@@ -54,7 +50,5 @@
 	"status-completed": "完了",
 	"status-terminated": "中断",
 	"status-error": "失敗",
-	"status-cancelled": "キャンセル済み",
-	"tools": "ツール",
-	"health-description": "接続と環境のチェックを実行します。"
+	"status-cancelled": "キャンセル済み"
 }

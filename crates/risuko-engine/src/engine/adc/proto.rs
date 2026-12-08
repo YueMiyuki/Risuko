@@ -127,14 +127,6 @@ pub fn tiger(data: &[u8]) -> [u8; HASH_LEN] {
     Tiger::digest(data).into()
 }
 
-pub fn password_reply(password: &str, challenge: &[u8]) -> String {
-    let mut hasher = Tiger::new();
-    hasher.update(password.as_bytes());
-    hasher.update(challenge);
-    let hash: [u8; HASH_LEN] = hasher.finalize().into();
-    base32(&hash)
-}
-
 pub struct TigerTree {
     leaf: Vec<u8>,
     stack: Vec<(u32, [u8; HASH_LEN])>,

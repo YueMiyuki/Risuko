@@ -1,6 +1,5 @@
 {
 	"title": "Partajare",
-	"mode": "Mod de partajare",
 	"login-required-title": "Autentificați-vă pentru a partaja fișiere",
 	"login-required-description": "Partajarea de fișiere P2P necesită un cont. Autentificați-vă pentru a trimite și a primi fișiere în siguranță.",
 	"send": "Trimite",
@@ -12,7 +11,6 @@
 	"generate-code": "Generează cod",
 	"remove": "Elimină",
 	"empty-hint": "Adăugați fișiere sau un folder pentru a începe partajarea.",
-	"selected-files": "Fișiere selectate",
 	"selected-count": "{{count}} selectate",
 	"preparing-hint": "Se pregătesc fișierele…",
 	"waiting-hint": "Partajați codul sau linkul cu destinatarul.",
@@ -26,9 +24,7 @@
 	"copy-code": "Copiază codul",
 	"copy-url": "Copiază linkul",
 	"copied": "Copiat în clipboard",
-	"qr-alt": "Cod QR pentru linkul de partajare",
 	"qr-hint": "Scanați pentru a deschide pe alt dispozitiv",
-	"unsupported-source": "Unele fișiere nu au putut fi adăugate. Alegeți fișiere din stocarea internă.",
 	"receive-title": "Primește fișiere",
 	"receive-description": "Introduceți un cod de dispozitiv sau deschideți un link de partajare primit de la expeditor.",
 	"code-placeholder": "Introduceți codul",
@@ -54,7 +50,5 @@
 	"status-completed": "Finalizat",
 	"status-terminated": "Întrerupt",
 	"status-error": "Eșuat",
-	"status-cancelled": "Anulat",
-	"tools": "Unelte",
-	"health-description": "Rulează verificări de conectivitate și de mediu."
+	"status-cancelled": "Anulat"
 }

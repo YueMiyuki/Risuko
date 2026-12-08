@@ -3,16 +3,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { escapeXml } from "./bundle-desktop.mjs";
 import { normalizeVersion } from "./set-version.mjs";
 
 export const METAINFO = "crates/linux/app.risuko.Risuko.metainfo.xml";
-
-function escapeXml(text) {
-	return text
-		.replace(/&/g, "&amp;")
-		.replace(/</g, "&lt;")
-		.replace(/>/g, "&gt;");
-}
 
 export function releaseNotes(text) {
 	const lines = String(text ?? "")

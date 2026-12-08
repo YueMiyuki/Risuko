@@ -395,10 +395,7 @@ pub async fn on_event(callback: EventCallback) -> Result<()> {
 }
 
 fn to_map(val: Option<serde_json::Value>) -> Map<String, Value> {
-    match val {
-        Some(Value::Object(m)) => m,
-        _ => Map::new(),
-    }
+    val.map(value_to_map).unwrap_or_default()
 }
 
 fn value_to_map(val: serde_json::Value) -> Map<String, Value> {

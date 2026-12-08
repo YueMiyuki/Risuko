@@ -237,11 +237,6 @@ impl KadSourceRecord {
             .and_then(|value| u16::try_from(value).ok())
     }
 
-    pub fn udp_port(&self) -> Option<u16> {
-        self.tag_uint(TAG_SOURCE_UDP_PORT)
-            .and_then(|value| u16::try_from(value).ok())
-    }
-
     pub fn direct_addr(&self) -> Option<SocketAddrV4> {
         Some(SocketAddrV4::new(self.ip()?, self.tcp_port()?))
     }

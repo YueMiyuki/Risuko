@@ -116,10 +116,6 @@ pub struct WindowRegistry {
 
 impl Global for WindowRegistry {}
 
-pub fn save_workspace_state(state: WorkspaceSavedState, cx: &mut App) {
-    registry_mut(cx).workspace_saved = Some(state);
-}
-
 pub fn take_workspace_state(cx: &mut App) -> Option<WorkspaceSavedState> {
     registry_mut(cx).workspace_saved.take()
 }

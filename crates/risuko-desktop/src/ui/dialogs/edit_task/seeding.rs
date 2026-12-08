@@ -8,6 +8,7 @@ use gpui_kit::{
     Window,
 };
 use risuko_core::i18n::I18n;
+use risuko_core::runtime_policies::parse_u64;
 use risuko_core::utils::format::{bytes_to_size, format_duration_localized};
 use risuko_core::utils::seeding_rule::{
     global_seeding_summary, GlobalSeedingKind, GlobalSeedingSummary, SeedingRule, SeedingState,
@@ -142,9 +143,9 @@ impl SeedingForm {
             .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")))
             .unwrap_or(false);
         self.is_seeder = is_active && seeder_flag;
-        self.total_length = json_u64(raw_task.get("totalLength"));
-        self.completed_length = json_u64(raw_task.get("completedLength"));
-        self.upload_length = json_u64(raw_task.get("uploadLength"));
+        self.total_length = parse_u64(raw_task.get("totalLength"));
+        self.completed_length = parse_u64(raw_task.get("completedLength"));
+        self.upload_length = parse_u64(raw_task.get("uploadLength"));
         self.seeding_time_ms = raw_task.get("seedingTime").and_then(|v| {
             v.as_u64()
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
@@ -292,14 +293,6 @@ impl SeedingForm {
                 .is_some_and(|ms| ms >= minutes.saturating_mul(60_000));
         (ratio_reached || time_reached).then(|| t.t("task.seeding-limit-reached"))
     }
-}
-
-fn json_u64(v: Option<&Value>) -> u64 {
-    v.and_then(|val| {
-        val.as_u64()
-            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-    })
-    .unwrap_or(0)
 }
 
 fn format_global_seeding_text(summary: &GlobalSeedingSummary, t: &I18n) -> String {

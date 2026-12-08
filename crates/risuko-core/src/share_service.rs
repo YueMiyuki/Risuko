@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use qrcode::{Color, QrCode};
 use risuko_share::{FileMeta, PathKind, ShareEnvelope, ShareEvent, ShareManager};
@@ -109,10 +109,7 @@ pub fn parse_share_input(raw: &str) -> String {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    risuko_util::now_ms()
 }
 
 fn path_label(path: PathKind) -> &'static str {
@@ -139,10 +136,7 @@ pub struct ShareService {
 }
 
 impl ShareService {
-    pub fn new(
-        cache_dir: PathBuf,
-        on_update: impl Fn() + Send + Sync + 'static,
-    ) -> (Arc<Self>, mpsc::UnboundedReceiver<ShareEnvelope>) {
+    pub fn new(cache_dir: PathBuf) -> (Arc<Self>, mpsc::UnboundedReceiver<ShareEnvelope>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let manager = Arc::new(ShareManager::new(cache_dir, tx));
         let http = risuko_http::Client::builder()
@@ -156,7 +150,6 @@ impl ShareService {
             speed_samples: Mutex::new(HashMap::new()),
             cancelled_receives: Mutex::new(HashSet::new()),
         });
-        let _ = on_update;
         (service, rx)
     }
 
@@ -660,7 +653,7 @@ mod tests {
     #[test]
     fn computes_speed_over_100ms_progress_ticks() {
         let dir = tempfile::tempdir().unwrap();
-        let (svc, _rx) = ShareService::new(dir.path().to_path_buf(), || {});
+        let (svc, _rx) = ShareService::new(dir.path().to_path_buf());
         svc.transfers
             .lock()
             .unwrap()
@@ -702,7 +695,7 @@ mod tests {
     #[test]
     fn cancelled_transfer_ignores_subsequent_events() {
         let dir = tempfile::tempdir().unwrap();
-        let (svc, _rx) = ShareService::new(dir.path().to_path_buf(), || {});
+        let (svc, _rx) = ShareService::new(dir.path().to_path_buf());
         svc.transfers
             .lock()
             .unwrap()
@@ -761,7 +754,7 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let (svc, _rx) = ShareService::new(dir.path().to_path_buf(), || {});
+        let (svc, _rx) = ShareService::new(dir.path().to_path_buf());
         let auth = CloudAuthClient::new(format!("http://{addr}"), Some("tok".into()));
         let session = ResolvedShareSession {
             share_id: "sid1".into(),

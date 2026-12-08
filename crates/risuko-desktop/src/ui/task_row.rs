@@ -22,7 +22,7 @@ use risuko_core::utils::format::{
 
 use super::action::{Dispatch, TaskMove, WorkspaceAction};
 use super::model::{
-    format_scheduled_start, MirrorItem, RowDoubleClick, TaskItem, TaskStatus, TaskToggleOp,
+    format_epoch_local, MirrorItem, RowDoubleClick, TaskItem, TaskStatus, TaskToggleOp,
 };
 use super::motion::{directional_icon, inline_presence, pulsing_dot, smooth_f32};
 use super::theme::{sp, tabular_nums, RisukoPalette};
@@ -126,25 +126,6 @@ pub struct TaskRowProps<'a> {
     pub suppress_click: Option<Rc<Cell<bool>>>,
 }
 
-fn toggle_icon(op: TaskToggleOp) -> IconName {
-    match op {
-        TaskToggleOp::StopSeeding => IconName::Square,
-        TaskToggleOp::Pause => IconName::Pause,
-        TaskToggleOp::StartNow | TaskToggleOp::Resume => IconName::Play,
-        TaskToggleOp::Restart => IconName::RotateCcw,
-    }
-}
-
-fn toggle_label_key(op: TaskToggleOp) -> &'static str {
-    match op {
-        TaskToggleOp::StopSeeding => "task.stop-seeding",
-        TaskToggleOp::Pause => "task.pause-task",
-        TaskToggleOp::StartNow => "task.start-now",
-        TaskToggleOp::Resume => "task.resume-task",
-        TaskToggleOp::Restart => "task.restart-task",
-    }
-}
-
 fn row_action_btn(
     prefix: &str,
     gid: &str,
@@ -223,7 +204,7 @@ fn render_row_actions(
     let d_tog = dispatch.clone();
     let toggle_btn = icon_button(
         SharedString::from(format!("toggle-{}", task.gid)),
-        t.t(toggle_label_key(op)),
+        t.t(op.label_key()),
         24.,
     )
     .text_color(palette.text_2)
@@ -241,7 +222,7 @@ fn render_row_actions(
             cx,
         );
     })
-    .child(Icon::new(toggle_icon(op)).size(px(13.)));
+    .child(Icon::new(op.icon()).size(px(13.)));
 
     let mut row = h_flex()
         .id(SharedString::from(format!("actions-{}", task.gid)))
@@ -435,7 +416,7 @@ fn render_meta_line(
     if !size_text.is_empty() {
         left = left.child(size_text);
     }
-    if let Some(when) = format_scheduled_start(task.status.scheduled_start()) {
+    if let Some(when) = format_epoch_local(task.status.scheduled_start()) {
         left = left.child(div().text_color(palette.status_scheduled).child(when));
     }
     if let Some(err) = task.display_error_message(t) {

@@ -111,10 +111,6 @@ impl ChunkTracker {
         padding_flags(&self.lengths, &self.padding, piece)
     }
 
-    pub fn lengths(&self) -> &Lengths {
-        &self.lengths
-    }
-
     fn reindex(&mut self, piece: u32) {
         let (partial, contested) = self
             .pieces

@@ -8,7 +8,6 @@ use std::path::PathBuf;
 pub enum Par2Outcome {
     Verified,
     Repaired,
-    MissingParity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

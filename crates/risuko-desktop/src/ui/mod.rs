@@ -1,21 +1,21 @@
-pub mod action;
+pub(crate) mod action;
 pub mod clip_prompt_view;
-pub mod dialogs;
+pub(crate) mod dialogs;
 pub mod flyout_view;
-pub mod health_view;
-pub mod log_inspector;
-pub mod model;
-pub mod motion;
-pub mod preferences_view;
-pub mod share_view;
-pub mod sidebar;
-pub mod stats_view;
-pub mod task_detail;
-pub mod task_row;
-pub mod tasks_view;
+pub(crate) mod health_view;
+pub(crate) mod log_inspector;
+pub(crate) mod model;
+pub(crate) mod motion;
+pub(crate) mod preferences_view;
+pub(crate) mod share_view;
+pub(crate) mod sidebar;
+pub(crate) mod stats_view;
+pub(crate) mod task_detail;
+pub(crate) mod task_row;
+pub(crate) mod tasks_view;
 pub mod theme;
 pub mod toast;
-pub mod widgets;
+pub(crate) mod widgets;
 pub mod workspace_view;
 
 use std::future::Future;
@@ -47,7 +47,6 @@ impl<T: Clone + PartialEq> gpui_kit::component::select::SelectItem for Choice<T>
 
 pub type BoxUiAction = Box<dyn Fn(&mut Window, &mut App)>;
 pub type BoxUiActionArg<T> = Box<dyn Fn(T, &mut Window, &mut App)>;
-pub type BoxAppActionArg<T> = Box<dyn Fn(T, &mut App)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {

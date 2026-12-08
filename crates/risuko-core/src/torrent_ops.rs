@@ -17,7 +17,7 @@ use serde_json::Value;
 pub const TEMP_DOWNLOAD_SUFFIX: &str = ".part";
 const MAX_TORRENT_PREVIEW_FILES: usize = 2_000;
 const MAX_TORRENT_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_TORRENT_PREVIEW_PAGE_SIZE: usize = 300;
 const MAX_TORRENT_PREVIEW_PAGE_SIZE: usize = 2_000;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
@@ -283,12 +283,6 @@ fn unique_output(dir: &Path, name: &str) -> PathBuf {
         .unwrap_or_else(|| dir.join(format!("{name}.torrent")))
 }
 
-pub fn percent_decode_lossy(input: &str) -> String {
-    percent_encoding::percent_decode_str(input)
-        .decode_utf8_lossy()
-        .into_owned()
-}
-
 pub fn strip_temp_download_suffix(name: &str) -> Option<String> {
     if name.len() <= TEMP_DOWNLOAD_SUFFIX.len() {
         return None;
@@ -415,42 +409,15 @@ pub fn prune_empty_dirs(dirs: &[PathBuf]) {
     }
 }
 
-fn decode_base32_btih(input: &str) -> Option<String> {
-    if input.len() != 32 {
-        return None;
-    }
-    let mut bits = 0u64;
-    let mut bit_count = 0usize;
-    let mut out = Vec::with_capacity(20);
-    for ch in input.bytes() {
-        let val = match ch {
-            b'A'..=b'Z' => ch - b'A',
-            b'a'..=b'z' => ch - b'a',
-            b'2'..=b'7' => ch - b'2' + 26,
-            _ => return None,
-        };
-        bits = (bits << 5) | u64::from(val);
-        bit_count += 5;
-        while bit_count >= 8 {
-            bit_count -= 8;
-            out.push(((bits >> bit_count) & 0xff) as u8);
-        }
-    }
-    if out.len() != 20 {
-        return None;
-    }
-    Some(out.iter().map(|b| format!("{b:02x}")).collect())
-}
-
 fn extract_magnet_btih(uri: &str) -> Option<String> {
     let lower = uri.to_ascii_lowercase();
     let idx = lower.find("urn:btih:")?;
     let rest = &uri[idx + "urn:btih:".len()..];
     let token = rest.split(['&', '#', ' ']).next().unwrap_or("").trim();
-    if token.len() == 40 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Some(token.to_ascii_lowercase());
+    if token.contains('=') {
+        return None;
     }
-    decode_base32_btih(token)
+    token.parse::<risuko_bt::Id20>().ok().map(|id| id.to_hex())
 }
 
 pub fn cleanup_torrent_sidecars_for_task(task: &Value) -> u32 {

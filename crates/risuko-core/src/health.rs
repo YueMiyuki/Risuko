@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use risuko_engine::engine::{
     self,
@@ -263,10 +263,7 @@ pub async fn run_health_checks(
         .map(|c| c.status)
         .fold(HealthStatus::Ok, HealthStatus::worst);
 
-    let generated_at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let generated_at_ms = risuko_util::now_ms();
 
     HealthReport {
         generated_at_ms,
@@ -275,10 +272,6 @@ pub async fn run_health_checks(
         categories: cats,
         log_path: log_dir.to_string_lossy().into_owned(),
     }
-}
-
-fn is_loopback(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 fn parse_boolish(v: Option<&Value>, default: bool) -> bool {
@@ -313,7 +306,7 @@ fn check_general(options: &EngineOptions, running: bool) -> Vec<HealthCheck> {
             .with_details(json!({ "host": host, "port": port })),
     );
 
-    if options.rpc_secret().is_empty() && !is_loopback(&host) {
+    if options.rpc_secret().is_empty() && !risuko_engine::engine::rpc::is_loopback_host(&host) {
         out.push(HealthCheck::warn(
             "rpc-secret",
             "RPC secret is empty and host is not loopback",

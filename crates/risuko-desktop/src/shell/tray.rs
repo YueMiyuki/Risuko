@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "macos"))]
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use gpui_kit::{App, Global};
 use risuko_core::i18n::I18n;
@@ -16,6 +18,7 @@ use super::{ShellBus, ShellCommand};
 #[cfg(not(target_os = "macos"))]
 const TRAY_PNG: &[u8] = include_bytes!("../../../icons/32x32.png");
 
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Copy, Debug)]
 pub struct TrayAnchor {
     pub x: f64,
@@ -38,6 +41,7 @@ pub struct TrayGlobal {
     base_icon: Icon,
     #[cfg(target_os = "macos")]
     active_icon: Icon,
+    #[cfg(not(target_os = "macos"))]
     anchor: Arc<Mutex<Option<TrayAnchor>>>,
     last_tooltip: Mutex<String>,
     last_speeds: Mutex<(u64, u64, bool)>,
@@ -102,7 +106,7 @@ fn build_tray_menu(t: &I18n) -> Menu {
     menu
 }
 
-pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, _run_mode: i64, show_speedometer: bool) {
+pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, show_speedometer: bool) {
     let Ok(base_icon) = decode_base_icon(false) else {
         tracing::warn!("Failed to decode tray icon");
         return;
@@ -110,11 +114,14 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, _run_mode: i64, show_spe
     #[cfg(target_os = "macos")]
     let active_icon = decode_base_icon(true).unwrap_or_else(|_| base_icon.clone());
     let menu = build_tray_menu(t);
+    #[cfg(not(target_os = "macos"))]
     let anchor: Arc<Mutex<Option<TrayAnchor>>> = Arc::new(Mutex::new(None));
+    #[cfg(not(target_os = "macos"))]
     let anchor_for_ev = anchor.clone();
     let bus_for_tray = bus.clone();
 
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        #[cfg(not(target_os = "macos"))]
         if let TrayIconEvent::Click { rect, .. }
         | TrayIconEvent::DoubleClick { rect, .. }
         | TrayIconEvent::Enter { rect, .. }
@@ -188,6 +195,7 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, _run_mode: i64, show_spe
                 base_icon,
                 #[cfg(target_os = "macos")]
                 active_icon,
+                #[cfg(not(target_os = "macos"))]
                 anchor,
                 last_tooltip: Mutex::new(app_title),
                 last_speeds: Mutex::new((0, 0, false)),
@@ -209,15 +217,15 @@ fn localized_app_name(t: &I18n) -> String {
     }
 }
 
-pub fn set_tray_visible(cx: &App, _run_mode: i64) {
+pub fn set_tray_visible(cx: &App) {
     let Some(global) = cx.try_global::<TrayGlobal>() else {
         return;
     };
     let _ = global.tray.set_visible(true);
 }
 
-pub fn refresh_tray_preferences(cx: &App, run_mode: i64, show_speedometer: bool, t: &I18n) {
-    set_tray_visible(cx, run_mode);
+pub fn refresh_tray_preferences(cx: &App, show_speedometer: bool, t: &I18n) {
+    set_tray_visible(cx);
     update_tray_labels(cx, t);
     let (dl, ul, active) = cx
         .try_global::<TrayGlobal>()
@@ -298,6 +306,7 @@ pub fn update_tray_speed(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn last_tray_anchor(cx: &App) -> Option<TrayAnchor> {
     cx.try_global::<TrayGlobal>()
         .and_then(|g| g.anchor.lock().ok().and_then(|a| *a))

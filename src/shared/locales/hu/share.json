@@ -1,6 +1,5 @@
 {
 	"title": "Megosztás",
-	"mode": "Megosztási mód",
 	"login-required-title": "Jelentkezzen be a fájlmegosztáshoz",
 	"login-required-description": "A P2P fájlmegosztáshoz fiók szükséges. Jelentkezzen be a fájlok biztonságos küldéséhez és fogadásához.",
 	"send": "Küldés",
@@ -12,7 +11,6 @@
 	"generate-code": "Kód generálása",
 	"remove": "Eltávolítás",
 	"empty-hint": "A megosztás megkezdéséhez adjon hozzá fájlokat vagy egy mappát.",
-	"selected-files": "Kijelölt fájlok",
 	"selected-count": "{{count}} kijelölve",
 	"preparing-hint": "A fájlok előkészítése…",
 	"waiting-hint": "Ossza meg a kódot vagy a linket a fogadóval.",
@@ -26,9 +24,7 @@
 	"copy-code": "Kód másolása",
 	"copy-url": "Link másolása",
 	"copied": "Vágólapra másolva",
-	"qr-alt": "QR-kód a megosztási linkhez",
 	"qr-hint": "Olvassa be egy másik eszközön való megnyitáshoz",
-	"unsupported-source": "Néhány fájlt nem sikerült hozzáadni. Válasszon fájlokat a belső tárhelyről.",
 	"receive-title": "Fájlok fogadása",
 	"receive-description": "Adjon meg egy eszközkódot, vagy nyisson meg egy megosztási linket a feladótól.",
 	"code-placeholder": "Kód megadása",
@@ -54,7 +50,5 @@
 	"status-completed": "Befejezve",
 	"status-terminated": "Lezárult",
 	"status-error": "Sikertelen",
-	"status-cancelled": "Megszakítva",
-	"tools": "Eszközök",
-	"health-description": "Kapcsolati és környezeti ellenőrzések futtatása."
+	"status-cancelled": "Megszakítva"
 }

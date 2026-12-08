@@ -1,6 +1,5 @@
 {
 	"title": "Del",
-	"mode": "Delingsmodus",
 	"login-required-title": "Logg inn for å dele filer",
 	"login-required-description": "P2P-fildeling krever en konto. Logg inn for å sende og motta filer på en trygg måte.",
 	"send": "Send",
@@ -12,7 +11,6 @@
 	"generate-code": "Generer kode",
 	"remove": "Fjern",
 	"empty-hint": "Legg til filer eller en mappe for å begynne å dele.",
-	"selected-files": "Valgte filer",
 	"selected-count": "{{count}} valgt",
 	"preparing-hint": "Forbereder filene dine…",
 	"waiting-hint": "Del koden eller lenken med mottakeren.",
@@ -26,9 +24,7 @@
 	"copy-code": "Kopier kode",
 	"copy-url": "Kopier lenke",
 	"copied": "Kopiert til utklippstavlen",
-	"qr-alt": "QR-kode for delingslenken",
 	"qr-hint": "Skann for å åpne på en annen enhet",
-	"unsupported-source": "Noen filer kunne ikke legges til. Velg filer fra intern lagring.",
 	"receive-title": "Motta filer",
 	"receive-description": "Skriv inn en enhetskode, eller åpne en delingslenke fra avsenderen.",
 	"code-placeholder": "Skriv inn kode",
@@ -54,7 +50,5 @@
 	"status-completed": "Fullført",
 	"status-terminated": "Avsluttet",
 	"status-error": "Mislyktes",
-	"status-cancelled": "Avbrutt",
-	"tools": "Verktøy",
-	"health-description": "Kjør tilkoblings- og miljøsjekker."
+	"status-cancelled": "Avbrutt"
 }

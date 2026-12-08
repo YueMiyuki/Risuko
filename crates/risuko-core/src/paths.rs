@@ -79,27 +79,10 @@ impl ConfigDirProvider for AppConfigDir {
 }
 
 fn desktop_data_dir(fallback: &std::path::Path) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(base) = directories::BaseDirs::new() {
-            return base.data_dir().join(APP_IDENTIFIER);
-        }
-        fallback.to_path_buf()
+    if let Some(base) = directories::BaseDirs::new() {
+        return base.data_dir().join(APP_IDENTIFIER);
     }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(base) = directories::BaseDirs::new() {
-            return base.data_dir().join(APP_IDENTIFIER);
-        }
-        fallback.to_path_buf()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        if let Some(base) = directories::BaseDirs::new() {
-            return base.data_dir().join(APP_IDENTIFIER);
-        }
-        fallback.to_path_buf()
-    }
+    fallback.to_path_buf()
 }
 
 fn desktop_cache_dir(fallback: &std::path::Path) -> PathBuf {
@@ -153,15 +136,5 @@ mod tests {
         assert!(paths.cache_dir.is_dir());
         assert!(paths.log_dir.is_dir());
         assert_eq!(paths.config_provider().config_dir(), paths.config_dir);
-    }
-
-    #[test]
-    fn for_android_maps_files_and_cache() {
-        let paths =
-            AppPaths::for_android(PathBuf::from("/data/files"), PathBuf::from("/data/cache"));
-        assert_eq!(paths.config_dir, PathBuf::from("/data/files"));
-        assert_eq!(paths.data_dir, PathBuf::from("/data/files"));
-        assert_eq!(paths.cache_dir, PathBuf::from("/data/cache"));
-        assert_eq!(paths.log_dir, PathBuf::from("/data/files/logs"));
     }
 }

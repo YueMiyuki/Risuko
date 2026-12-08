@@ -1,17 +1,13 @@
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Ed2kFileLink {
     pub file_name: String,
     pub file_size: u64,
     pub file_hash: String,
-    #[serde(skip)]
     pub file_hash_bytes: [u8; 16],
     pub sources: Vec<Ed2kSource>,
-    pub aich_hash: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Ed2kSource {
     pub ip: String,
     pub port: u16,

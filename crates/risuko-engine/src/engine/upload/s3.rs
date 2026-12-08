@@ -679,10 +679,7 @@ fn canonical_uri(path: &str) -> String {
 }
 
 fn chrono_now_utc() -> (String, String) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let secs = risuko_util::now_secs();
     let (y, mo, d, h, mi, s) = epoch_to_ymdhms(secs);
     let amz = format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z");
     let day = format!("{y:04}{mo:02}{d:02}");

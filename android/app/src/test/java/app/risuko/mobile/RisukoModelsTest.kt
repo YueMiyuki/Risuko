@@ -67,14 +67,6 @@ class RisukoModelsTest {
     }
 
     @Test
-    fun formatBytesFormatsUnits() {
-        assertEquals("512 B", RisukoViewModel.formatBytes(512L))
-        assertEquals("2.0 KB", RisukoViewModel.formatBytes(2048L))
-        assertEquals("1.5 MB", RisukoViewModel.formatBytes((1.5 * 1024 * 1024).toLong()))
-        assertEquals("2.00 GB", RisukoViewModel.formatBytes(2L * 1024L * 1024L * 1024L))
-    }
-
-    @Test
     fun cleanStringHelpersIgnoreJsonNulls() {
         val obj = JSONObject("""{"out":null,"error":null,"name":"file.bin","nullText":"null"}""")
         assertEquals("", obj.optCleanString("out"))

@@ -307,7 +307,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
-      MINISIGN_ENABLED: ${{ (secrets.MINISIGN_PRIVATE_KEY || secrets.TAURI_SIGNING_PRIVATE_KEY) != '' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.meta.outputs.desktop_matrix) }}
@@ -558,13 +557,6 @@ jobs:
           set -euo pipefail
           node scripts/write-sha256-sidecar.mjs "$APP_ASSET"
 
-      - name: Write plain Linux AppImage SHA-256 sidecar
-        if: runner.os == 'Linux' && github.event_name == 'release' && env.PLAIN_APPIMAGE_ASSET != ''
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/write-sha256-sidecar.mjs "$PLAIN_APPIMAGE_ASSET"
-
       - name: Write macOS DMG SHA-256 sidecar
         if: env.DMG_ASSET != ''
         shell: bash
@@ -640,7 +632,7 @@ jobs:
           node scripts/write-sha256-sidecar.mjs "$PORTABLE_ASSET"
 
       - name: Sign Windows portable exe
-        if: runner.os == 'Windows' && github.event_name == 'release' && env.MINISIGN_ENABLED == 'true'
+        if: runner.os == 'Windows' && github.event_name == 'release'
         shell: bash
         env:
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD || secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -687,16 +679,6 @@ jobs:
           if [ -d "$dmg_dir" ]; then
             echo "== DMG bundle directory =="
             ls -la "$dmg_dir" || true
-            if [ -f "$dmg_dir/bundle_dmg.sh" ]; then
-              echo "== bundle_dmg.sh =="
-              sed -n '1,260p' "$dmg_dir/bundle_dmg.sh" || true
-            fi
-            for f in "$dmg_dir"/*.log; do
-              if [ -f "$f" ]; then
-                echo "== log: $f =="
-                cat "$f" || true
-              fi
-            done
           else
             echo "DMG directory not found: $dmg_dir"
           fi
@@ -824,7 +806,6 @@ jobs:
         run: |
           $bin = "crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko.exe"
           $label = "win32-x64"
-          if ("${{ matrix.target }}" -match "aarch64") { $label = "win32-arm64" }
           Compress-Archive -Path $bin -DestinationPath "risuko-cli-${label}.zip"
           echo "CLI_ASSET=risuko-cli-${label}.zip" >> $env:GITHUB_ENV
 

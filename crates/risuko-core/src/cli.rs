@@ -4,8 +4,6 @@ use clap::{Parser, Subcommand};
 use risuko_cli::args::{DownloadArgs, PauseArgs, RemoveArgs, ResumeArgs, ServeArgs, StatusArgs};
 use risuko_cli::shared::{self, EngineHost};
 
-pub use risuko_cli::{progress, rpc_client};
-
 fn init_headless_tracing() {
     init_tracing("info,diag=debug,risuko_bt=debug,risuko_engine=info");
 }
@@ -59,10 +57,6 @@ const HOST: EngineHost = EngineHost {
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
-
-    /// Internal flag set by autostart (hidden from help)
-    #[arg(long = "opened-at-login", hide = true)]
-    pub opened_at_login: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -122,17 +116,6 @@ pub fn is_cli_invocation(args: &[String]) -> bool {
     )
 }
 
-pub fn is_opened_at_login(args: &[String]) -> bool {
-    args.iter().any(|arg| arg == "--opened-at-login=1")
-}
-
-pub fn file_argument(args: &[String]) -> Option<String> {
-    args.iter()
-        .skip(1)
-        .find(|arg| !arg.starts_with('-') && std::path::Path::new(arg).exists())
-        .cloned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,7 +132,6 @@ mod tests {
         assert!(is_cli_invocation(&v(&["risuko", "--version"])));
         assert!(!is_cli_invocation(&v(&["risuko"])));
         assert!(!is_cli_invocation(&v(&["risuko", "--opened-at-login=1"])));
-        assert!(is_opened_at_login(&v(&["risuko", "--opened-at-login=1"])));
     }
 
     #[test]

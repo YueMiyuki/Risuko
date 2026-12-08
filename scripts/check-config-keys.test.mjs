@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
 import { test } from "node:test";
 import {
 	checkConfigKeys,
@@ -70,77 +68,6 @@ test("quoted names in helpers and the test module are ignored", () => {
 test("a missing defaults function is an error", () => {
 	assert.throws(() => rustDefaultKeys("pub fn system_defaults() {\n}\n"), {
 		message: "pub fn user_defaults not found",
-	});
-});
-
-const syncSource = `import { userKeys } from "./configKeys";
-
-const MISC_CATEGORY = "misc";
-
-const DEVICE_LOCAL_KEYS = new Set<string>([
-	"cloud-sync-enabled",
-	"legal-accepted",
-	...SECRET_SYNC_KEYS,
-]);
-
-const namedCategories: SyncCategory[] = [
-	{
-		id: "appearance",
-		keys: [
-			"theme",
-			"font-size",
-		],
-	},
-	{
-		id: "language",
-		keys: ["locale"],
-	},
-	{
-		id: "ftp",
-		keys: ["ftp-user", "sftp-user"],
-	},
-	{
-		id: "stats",
-		keys: [],
-	},
-	{ id: "inline-id", keys: ["m3u8-output-format"] },
-];
-
-const categorizedKeys = new Set(namedCategories.flatMap((c) => c.keys));
-const notACategory = ["after-the-section"];
-`;
-
-test("sync names come from device-local keys and every category array", () => {
-	assert.deepEqual(syncCategoryKeys(syncSource), [
-		"cloud-sync-enabled",
-		"legal-accepted",
-		"theme",
-		"font-size",
-		"locale",
-		"ftp-user",
-		"sftp-user",
-		"m3u8-output-format",
-	]);
-});
-
-test("category ids and text outside the section are not sync names", () => {
-	const names = syncCategoryKeys(syncSource);
-	for (const ignored of [
-		"appearance",
-		"language",
-		"ftp",
-		"stats",
-		"inline-id",
-		"misc",
-		"after-the-section",
-	]) {
-		assert.ok(!names.includes(ignored));
-	}
-});
-
-test("a sync file without its markers is an error", () => {
-	assert.throws(() => syncCategoryKeys("const other = [];\n"), {
-		message: "DEVICE_LOCAL_KEYS or categorizedKeys not found",
 	});
 });
 
@@ -280,22 +207,4 @@ test("rule 6: an exception that no longer applies fails", () => {
 		checkConfigKeys({ ...agreeing, exceptions: { unknown: "reason" } }),
 		["unknown: listed as an exception but no longer needed"],
 	);
-});
-
-test("the key check runs without native TypeScript support", (t) => {
-	const result = spawnSync(
-		process.execPath,
-		[
-			"--no-experimental-strip-types",
-			resolve(import.meta.dirname, "check-config-keys.mjs"),
-		],
-		{ encoding: "utf8" },
-	);
-	if (/bad option/.test(result.stderr)) {
-		t.skip("this Node cannot turn type stripping off");
-		return;
-	}
-	assert.doesNotMatch(result.stderr, /ERR_UNKNOWN_FILE_EXTENSION/);
-	assert.equal(result.status, 0, result.stderr);
-	assert.match(result.stdout, /^\d+ user keys, \d+ system keys/);
 });

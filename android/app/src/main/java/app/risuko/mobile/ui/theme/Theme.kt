@@ -67,17 +67,20 @@ val RisukoShapes = Shapes(
 )
 
 @Composable
+fun isDarkTheme(themePref: String): Boolean = when (themePref.lowercase()) {
+    "dark" -> true
+    "light" -> false
+    else -> isSystemInDarkTheme()
+}
+
+@Composable
 fun RisukoTheme(
     themePref: String,
     dynamicColor: Boolean = true,
     isRtl: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val darkTheme = when (themePref.lowercase()) {
-        "dark" -> true
-        "light" -> false
-        else -> isSystemInDarkTheme()
-    }
+    val darkTheme = isDarkTheme(themePref)
     val context = LocalContext.current
     val scheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {

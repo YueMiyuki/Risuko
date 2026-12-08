@@ -235,8 +235,10 @@ pub trait EventSink: Send + Sync {
     fn emit(&self, event: &str, payload: Value);
 }
 
+#[cfg(test)]
 pub struct NoopEventSink;
 
+#[cfg(test)]
 impl EventSink for NoopEventSink {
     fn emit(&self, _event: &str, _payload: Value) {}
 }
@@ -259,10 +261,12 @@ pub fn keep_unreadable_copy(storage: &dyn StorageBackend, key: &str, value: &Val
     }
 }
 
+#[cfg(test)]
 pub struct FileStorage {
     dir: PathBuf,
 }
 
+#[cfg(test)]
 impl FileStorage {
     pub fn new(dir: PathBuf) -> Self {
         cleanup_stale_atomic_write_files(&dir);
@@ -286,6 +290,7 @@ impl FileStorage {
     }
 }
 
+#[cfg(test)]
 impl StorageBackend for FileStorage {
     fn load(&self, key: &str) -> Result<Option<Value>, String> {
         let path = self.safe_path(key)?;

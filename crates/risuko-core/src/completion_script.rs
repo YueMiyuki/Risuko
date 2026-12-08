@@ -201,14 +201,6 @@ impl ApprovalStore {
         }
     }
 
-    pub fn is_approved(&self, pair: &ScriptPair) -> bool {
-        let Some(stored_hash) = self.stored_hash(pair) else {
-            return false;
-        };
-        let current_hash = hash_command_executable(&pair.command);
-        hashes_match(stored_hash.as_deref(), current_hash.as_deref())
-    }
-
     pub async fn is_approved_async(&self, pair: &ScriptPair) -> bool {
         let Some(stored_hash) = self.stored_hash(pair) else {
             return false;
@@ -472,17 +464,17 @@ fn format_capped(buf: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn approval_store_persists_pairs() {
+    #[tokio::test]
+    async fn approval_store_persists_pairs() {
         let dir = tempfile::tempdir().unwrap();
         let store = ApprovalStore::open_in(dir.path());
         let exe = std::env::current_exe().unwrap();
         let pair = ScriptPair::new(&exe.to_string_lossy(), "{path}");
-        assert!(!store.is_approved(&pair));
+        assert!(!store.is_approved_async(&pair).await);
         store.approve(&pair).unwrap();
-        assert!(store.is_approved(&pair));
+        assert!(store.is_approved_async(&pair).await);
         let reloaded = ApprovalStore::open_in(dir.path());
-        assert!(reloaded.is_approved(&pair));
+        assert!(reloaded.is_approved_async(&pair).await);
     }
 
     #[tokio::test]
@@ -491,7 +483,6 @@ mod tests {
         let store = ApprovalStore::open_in(dir.path());
         let missing = ScriptPair::new("/nonexistent/risuko-missing-script", "{path}");
         store.approve(&missing).unwrap();
-        assert!(!store.is_approved(&missing));
         assert!(!store.is_approved_async(&missing).await);
 
         let script = dir.path().join("hook.sh");
@@ -502,7 +493,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
             store.approve(&pair).unwrap();
-            assert!(!store.is_approved(&pair));
+            assert!(!store.is_approved_async(&pair).await);
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         store.approve(&pair).unwrap();

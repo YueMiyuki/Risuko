@@ -113,10 +113,6 @@ impl SeedingRule {
         }
     }
 
-    pub fn from_options(options: &Map<String, Value>) -> Self {
-        Self::state_from_options(options).rule
-    }
-
     pub fn is_valid(&self) -> bool {
         match self {
             Self::CustomLimits {
@@ -222,7 +218,7 @@ mod tests {
         ] {
             let mut map = Map::new();
             assert!(rule.apply_to_options(&mut map));
-            assert_eq!(SeedingRule::from_options(&map), rule);
+            assert_eq!(SeedingRule::state_from_options(&map).rule, rule);
         }
 
         let mut forever = Map::new();
