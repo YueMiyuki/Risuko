@@ -1,6 +1,10 @@
+use std::path::Path;
 use std::time::Duration;
 
+use futures_util::StreamExt as _;
+use risuko_http::{Client, Policy, Url};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt as _;
 
 use super::os_services::updates_via_package_manager;
 
@@ -23,6 +27,17 @@ pub fn is_signed_updater_available() -> bool {
     !updates_via_package_manager() && !UPDATER_PUBKEY.trim().is_empty()
 }
 
+fn update_client(proxy_url: Option<&str>) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .redirect(Policy::limited(10).allow_only(|url| url.scheme() == "https"))
+        .timeout(Duration::from_secs(30))
+        .user_agent(format!("Risuko/{CURRENT_VERSION}"));
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.proxy(risuko_http::Proxy::all(proxy).map_err(|e| e.to_string())?);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 pub async fn check_for_updates(proxy_url: Option<String>) -> Result<Option<UpdateInfo>, String> {
     if updates_via_package_manager() {
         return Ok(None);
@@ -39,17 +54,9 @@ pub async fn check_for_updates(proxy_url: Option<String>) -> Result<Option<Updat
         other => other,
     };
     let endpoint = format!("https://risuko.app/api/update/{target}/{arch}/{CURRENT_VERSION}");
-    let mut builder = risuko_http::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent(format!("Risuko/{CURRENT_VERSION}"));
-    if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
-        let proxy = risuko_http::Proxy::all(proxy_str.trim())
-            .map_err(|e| format!("Invalid proxy URL: {e}"))?;
-        builder = builder.proxy(proxy);
-    }
-    let client = builder.build().map_err(|e| e.to_string())?;
-    let resp = client
+    let resp = update_client(proxy_url.as_deref())?
         .get(endpoint)
+        .timeout(Duration::from_secs(12))
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -64,6 +71,135 @@ pub async fn check_for_updates(proxy_url: Option<String>) -> Result<Option<Updat
         return Ok(None);
     }
     Ok(Some(info))
+}
+
+impl UpdateInfo {
+    fn package_name(&self, url: &Url) -> Result<String, String> {
+        let platform = match std::env::consts::OS {
+            "macos" => "darwin",
+            "windows" => "win32",
+            other => other,
+        };
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            "x86" => "ia32",
+            other => other,
+        };
+        let version = self.version.trim().trim_start_matches(['v', 'V']);
+        let name = url
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .unwrap_or("");
+        let prefix = format!("Risuko_{version}_{platform}_{arch}.");
+        if url.scheme() != "https"
+            || !version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+            || !matches!(
+                (platform, name.strip_prefix(&prefix)),
+                ("darwin", Some("app.tar.gz"))
+                    | ("win32", Some("setup.exe"))
+                    | ("linux", Some("AppImage" | "AppImage.tar.gz"))
+            )
+        {
+            return Err("Unexpected update package for this platform".into());
+        }
+        Ok(name.to_owned())
+    }
+}
+
+pub(crate) enum DownloadError {
+    Signature,
+    Other(String),
+}
+
+impl From<String> for DownloadError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+pub(crate) async fn download_update(
+    info: UpdateInfo,
+    directory: &Path,
+    proxy: Option<&str>,
+    mut progress: impl FnMut(u8),
+) -> Result<std::path::PathBuf, DownloadError> {
+    const MAX_SIZE: u64 = 1024 * 1024 * 1024;
+    let url = Url::parse(&info.url).map_err(|e| e.to_string())?;
+    let filename = info.package_name(&url)?;
+    let destination = directory.join(&filename);
+    if destination.try_exists().map_err(|e| e.to_string())? {
+        return Err(format!("File already exists: {}", destination.display()).into());
+    }
+    let key = decode_minisign_pubkey(UPDATER_PUBKEY).map_err(|_| DownloadError::Signature)?;
+    let sig = decode_minisign_signature(info.signature.as_deref().unwrap_or_default())
+        .map_err(|_| DownloadError::Signature)?;
+    validate_trusted_comment(sig.trusted_comment(), Some(&filename), Some(&info.version))
+        .map_err(|_| DownloadError::Signature)?;
+    let mut verifier = key
+        .verify_stream(&sig)
+        .map_err(|_| DownloadError::Signature)?;
+    let response = update_client(proxy)?
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if response.status() != risuko_http::StatusCode::OK {
+        return Err(format!("Update server returned HTTP {}", response.status()).into());
+    }
+    let total = response.content_length().filter(|&n| n > 0);
+    if total.is_some_and(|n| n > MAX_SIZE) {
+        return Err("Update package is too large".to_owned().into());
+    }
+    let (file, temp) = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|e| e.to_string())?
+        .into_parts();
+    let mut file = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
+    let mut stream = std::pin::pin!(response.bytes_stream());
+    let mut received = 0_u64;
+    let mut last_percent = 0;
+    if total.is_some() {
+        progress(0);
+    }
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        received += chunk.len() as u64;
+        if received > total.unwrap_or(MAX_SIZE) {
+            return Err("Update exceeds expected size".to_owned().into());
+        }
+        verifier.update(&chunk);
+        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        if let Some(total) = total {
+            let percent = ((received * 100 + total / 2) / total).min(99) as u8;
+            if percent != last_percent {
+                progress(percent);
+                last_percent = percent;
+            }
+        }
+    }
+    if total.is_some_and(|n| n != received) {
+        return Err("Incomplete update package".to_owned().into());
+    }
+    verifier.finalize().map_err(|_| DownloadError::Signature)?;
+    file.flush().await.map_err(|e| e.to_string())?;
+    drop(file);
+    #[cfg(target_os = "linux")]
+    if filename.ends_with(".AppImage") {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&temp)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(perms.mode() | 0o100);
+        std::fs::set_permissions(&temp, perms).map_err(|e| e.to_string())?;
+    }
+    temp.persist_noclobber(&destination)
+        .map_err(|e| e.to_string())?;
+    Ok(destination)
 }
 
 #[derive(Debug, PartialEq, Eq)]

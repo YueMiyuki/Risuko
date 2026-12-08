@@ -172,7 +172,7 @@ pub fn render_schedule_dialog(
                 .child(t.t("task.schedule-dialog-hint")),
         )
         .child(chips)
-        .child(control_input(minutes_input));
+        .child(control_input(minutes_input, palette));
     let d_can = dispatch.clone();
     let d_ok = dispatch.clone();
     let gid_owned = gid.to_string();

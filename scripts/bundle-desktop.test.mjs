@@ -260,6 +260,89 @@ test("renderNsisScript escapes special characters, writes Windows uninstall key,
 		/WriteRegStr HKCU "Software\\Classes\\risuko\\shell\\open\\command" "" "\$\\"(\$INSTDIR)\\Risuko\.exe\$\\" \$\\"%1\$\\""/,
 	);
 	assert.match(nsi, /DeleteRegKey HKCU "Software\\Classes\\risuko"/);
+
+	const stageIdx = nsi.indexOf('File "/oname=Risuko.exe"');
+	const prevLocWriteIdx = nsi.indexOf(
+		'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko" "PreviousInstallLocation"',
+	);
+	const regIdx = nsi.indexOf(
+		'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko" "InstallLocation"',
+	);
+	const clearAfterRegIdx = nsi.indexOf('StrCpy $StagedNewDir ""', regIdx);
+	const deleteLegacyRegIdx = nsi.indexOf(
+		'DeleteRegKey HKCU64 "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Risuko"',
+	);
+	const displayNameIdx = nsi.indexOf(
+		'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko" "DisplayName"',
+	);
+	const protocolCmdIdx = nsi.indexOf(
+		'WriteRegStr HKCU "Software\\Classes\\risuko\\shell\\open\\command"',
+	);
+	const retireCurrentIdx = nsi.indexOf('Delete "$CurrentDir\\Risuko.exe"');
+	const retirePrevIdx = nsi.indexOf('Delete "$PrevDir\\Risuko.exe"');
+	const deletePrevLocIdx = nsi.indexOf(
+		'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app.risuko.Risuko" "PreviousInstallLocation"',
+	);
+	const relocateLegacyMatch = nsi.match(
+		/\$\{AndIf\} \$INSTDIR != \$LegacyDir\r?\n\s+Call UninstallLegacy/,
+	);
+	const onInitFn = nsi.slice(
+		nsi.indexOf("Function .onInit"),
+		nsi.indexOf("FunctionEnd"),
+	);
+	const uninstallLegacyFn = nsi.slice(
+		nsi.indexOf("Function UninstallLegacy"),
+		nsi.indexOf("Function CheckWritable"),
+	);
+	assert.ok(
+		onInitFn.indexOf('StrCpy $INSTDIR "$CurrentDir"') > 0 &&
+			onInitFn.indexOf('StrCpy $INSTDIR "$CurrentDir"') <
+				onInitFn.indexOf('StrCpy $INSTDIR "$LegacyDir"'),
+		".onInit must prefer registered CurrentDir over LegacyDir",
+	);
+	assert.ok(
+		stageIdx > 0 && prevLocWriteIdx > stageIdx && regIdx > prevLocWriteIdx,
+		"PreviousInstallLocation and InstallLocation must commit after staging files",
+	);
+	assert.ok(
+		clearAfterRegIdx > regIdx &&
+			deleteLegacyRegIdx > clearAfterRegIdx &&
+			deleteLegacyRegIdx < displayNameIdx &&
+			displayNameIdx < protocolCmdIdx,
+		"staged rollback marker and stale legacy registration must clear right after InstallLocation before metadata and protocol writes",
+	);
+	assert.ok(
+		retireCurrentIdx > protocolCmdIdx &&
+			retirePrevIdx > retireCurrentIdx &&
+			deletePrevLocIdx > retirePrevIdx,
+		"old 2.x installs and PreviousInstallLocation marker must be retired only after all registration commits",
+	);
+	assert.ok(
+		relocateLegacyMatch && relocateLegacyMatch.index > stageIdx,
+		"legacy relocation must stage new files before running legacy uninstaller",
+	);
+	assert.match(
+		uninstallLegacyFn,
+		/IfFileExists "\$LegacyDir\\Risuko\.exe" fail\r?\n\s+StrCpy \$StagedNewDir ""\r?\n\s+Delete "\$LegacyDir\\Uninstall\.exe"\r?\n\s+RMDir "\$LegacyDir"/,
+		"post-retirement legacy Uninstall.exe cleanup must preserve staged replacement and stay best-effort",
+	);
+	assert.match(
+		onInitFn,
+		/IfFileExists "\$PrevDir\\Risuko\.exe" \+2 0\r?\n\s+StrCpy \$PrevDir ""/,
+		".onInit must ignore PreviousInstallLocation when Risuko.exe is no longer present there",
+	);
+	assert.match(
+		nsi,
+		/IfFileExists "\$CurrentDir\\Risuko\.exe" 0 skip_retire_current/,
+		"retiring CurrentDir must verify Risuko.exe exists before deleting Uninstall.exe",
+	);
+	assert.match(
+		nsi,
+		/IfFileExists "\$PrevDir\\Risuko\.exe" 0 skip_retire_prev/,
+		"retiring PrevDir must verify Risuko.exe exists before deleting Uninstall.exe",
+	);
+	assert.match(nsi, /Delete "\$StagedNewDir\\Risuko\.exe"/);
+	assert.match(nsi, /Delete "\$StagedNewDir\\Uninstall\.exe"/);
 });
 
 test("isSameFile checks file identity instead of lowercasing paths", () => {

@@ -122,7 +122,7 @@ pnpm run build
 
 ### Android
 
-Requires Android SDK 36, build-tools 35.0.0, NDK 27.2.12479018, JDK 17+, and Rust Android targets.
+Requires Android SDK 36, build-tools 36.0.0, NDK 27.2.12479018, JDK 17+, and Rust Android targets.
 
 ```bash
 # Unit tests

@@ -594,13 +594,16 @@ impl ShareView {
                     .child(
                         div()
                             .flex_1()
-                            .capture_action(cx.listener(|this, ev: &InputEnter, window, cx| {
-                                if !ev.secondary && !ev.shift {
+                            .on_action(cx.listener(|this, ev: &InputEnter, window, cx| {
+                                if !ev.secondary
+                                    && !ev.shift
+                                    && !this.receive_input.read(cx).is_composing()
+                                {
                                     cx.stop_propagation();
                                     this.lookup_receive(window, cx);
                                 }
                             }))
-                            .child(control_input(&self.receive_input)),
+                            .child(control_input(&self.receive_input, palette)),
                     )
                     .child(
                         UiBtn::new("share-lookup-btn", t.t("share.look-up"))
@@ -947,7 +950,12 @@ impl Render for ShareView {
             .h_full()
             .min_w_0()
             .bg(palette.bg)
-            .child(header)
+            .child(mo_enter(
+                header,
+                "share-header",
+                EnterPreset::HeaderEnter,
+                cx,
+            ))
             .child(
                 v_flex()
                     .id("share-scroll")

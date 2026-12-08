@@ -20,7 +20,6 @@ import javax.inject.Inject
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -190,7 +189,7 @@ abstract class CargoAndroidBuildTask @Inject constructor(
 android {
     namespace = "app.risuko.mobile"
     compileSdk = 36
-    buildToolsVersion = "35.0.0"
+    buildToolsVersion = "36.0.0"
     ndkVersion = providers.environmentVariable("ANDROID_NDK_VERSION").orElse("27.2.12479018").get()
 
     defaultConfig {
@@ -247,10 +246,6 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-    }
-
-    kotlinOptions {
-        jvmTarget = "17"
     }
 
     buildFeatures {

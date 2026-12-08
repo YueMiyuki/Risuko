@@ -212,6 +212,8 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
         theme.colors.button_primary_active = palette.primary_active;
         theme.colors.button_primary_foreground = gpui_kit::white();
         theme.colors.input = palette.border_strong;
+        theme.colors.caret = palette.text_1;
+        theme.colors.selection = palette.primary.opacity(0.25);
         theme.colors.switch = palette.border_strong;
         theme.colors.switch_thumb = gpui_kit::white();
         theme.colors.secondary = palette.surface_2;
@@ -233,13 +235,13 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
         theme.colors.info_foreground = gpui_kit::white();
         theme.colors.popover = palette.popover;
         theme.colors.popover_foreground = palette.text_1;
-        theme.notification.placement = Anchor::TopCenter;
+        theme.notification.placement = Anchor::BottomRight;
         theme.notification.max_items = 5;
         theme.notification.width = px(340.0);
         theme.notification.margins = Edges {
             top: px(44.0),
             right: px(16.0),
-            bottom: px(16.0),
+            bottom: px(56.0),
             left: px(16.0),
         };
         theme.font_family = font_family_for_pref(font_pref).into();

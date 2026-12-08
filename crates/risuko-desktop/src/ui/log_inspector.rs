@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
@@ -20,7 +20,7 @@ use super::motion::{mo_enter, EnterPreset};
 use super::theme::RisukoPalette;
 use super::toast;
 use super::widgets::{chip_btn, status_banner, IconBtn, UiBtn};
-use super::BoxUiAction;
+use super::{search_input, BoxUiAction};
 
 const MAX_RENDERED_LOG_ROWS: usize = 500;
 
@@ -347,26 +347,9 @@ impl Render for LogInspectorView {
                     .gap(px(10.))
                     .child(lvl_bar)
                     .child(
-                        h_flex()
+                        search_input(&self.search_input, palette, 34.)
                             .w(px(240.))
-                            .h(px(28.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .bg(palette.surface_2)
-                            .items_center()
-                            .gap(px(5.))
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .size(px(12.))
-                                    .text_color(palette.text_3),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(11.5))
-                                    .child(Input::new(&self.search_input).appearance(false)),
-                            ),
+                            .bg(palette.bg),
                     ),
             )
             .child(file_chips)

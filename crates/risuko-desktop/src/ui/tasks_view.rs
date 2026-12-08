@@ -2,13 +2,14 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, Div, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    div, px, radians, Animation, AnimationExt as _, AnyElement, App, Bounds, Div, DragMoveEvent,
+    Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
@@ -16,11 +17,13 @@ use risuko_core::{TaskSortBy, TaskViewFilter};
 
 use super::action::{Dispatch, WorkspaceAction};
 use super::model::{filter_title_key, sort_label_key, TaskItem};
-use super::motion::{inline_presence, mo_enter, popover_presence, smooth_px, EnterPreset};
-use super::task_row::{render_task_row, TaskRowProps};
+use super::motion::{
+    inline_presence, mo_enter, popover_presence, risuko_ease_out, smooth_px, EnterPreset,
+};
+use super::task_row::{render_task_row, DraggedTasks, ReorderPage, TaskRowProps};
 use super::theme::RisukoPalette;
 use super::widgets::{dropdown_menu, DropdownOption, DropdownSpec, IconBtn, UiBtn};
-use super::TaskDensity;
+use super::{icon_button, search_input, TaskDensity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskToolbarMenu {
@@ -43,10 +46,17 @@ pub struct TasksViewProps<'a> {
     pub page_size: usize,
     pub density: TaskDensity,
     pub search_input: &'a Entity<InputState>,
-    pub search_query: &'a str,
+    pub can_reorder: bool,
     pub open_menu: Option<TaskToolbarMenu>,
     pub refresh_spin_at: Option<Instant>,
     pub inline_detail: Option<AnyElement>,
+}
+
+pub(super) fn page_tasks(tasks: &[TaskItem], page: usize, page_size: usize) -> &[TaskItem] {
+    let size = page_size.max(1);
+    let page = page.clamp(1, tasks.len().div_ceil(size).max(1));
+    let start = (page - 1) * size;
+    &tasks[start..start.saturating_add(size).min(tasks.len())]
 }
 
 fn spin_angle(at: Option<Instant>, window: &mut Window, cx: &App) -> Option<f32> {
@@ -64,14 +74,32 @@ fn spin_angle(at: Option<Instant>, window: &mut Window, cx: &App) -> Option<f32>
     }
 }
 
-fn render_header_actions(
+fn header_icon_btn(
+    id: &'static str,
+    label: String,
+    icon: IconName,
+    disabled: bool,
+    rotate_rad: Option<f32>,
+    palette: RisukoPalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let mut ic = Icon::new(icon).size(px(14.));
+    if let Some(rad) = rotate_rad {
+        ic = ic.rotate(radians(rad));
+    }
+    icon_button(id, label, 28.)
+        .text_color(palette.text_2)
+        .disabled(disabled)
+        .on_click(on_click)
+        .child(ic)
+}
+
+fn render_total_progress_pill(
     props: &TasksViewProps<'_>,
     palette: RisukoPalette,
-    dispatch: &Dispatch,
     window: &mut Window,
     cx: &mut App,
-) -> Div {
-    let total_tasks = props.tasks.len();
+) -> Option<Div> {
     let sum_total: u64 = props.tasks.iter().map(|it| it.total_length).sum();
     let sum_done: u64 = props.tasks.iter().map(|it| it.completed_length).sum();
     let pct = if sum_total > 0 {
@@ -85,8 +113,47 @@ fn render_header_actions(
     ) && sum_total > 0
         && props.tasks_filter == props.filter;
     let prog_sample = inline_presence("task-hdr-total-prog", show_prog, 150, 110, window, cx);
+    prog_sample.should_render().then(|| {
+        h_flex()
+            .h(px(24.))
+            .px(px(8.))
+            .mr(px(4.))
+            .rounded(px(6.))
+            .bg(palette.surface_2)
+            .opacity(prog_sample.progress.clamp(0.0, 1.0))
+            .items_center()
+            .gap(px(4.))
+            .text_size(px(11.))
+            .child(div().text_color(palette.text_2).child(format!(
+                "{} / {}",
+                bytes_to_size(sum_done),
+                bytes_to_size(sum_total)
+            )))
+            .child(
+                div()
+                    .text_color(palette.text_3)
+                    .child(format!("· {pct:.0}%")),
+            )
+    })
+}
+
+fn render_header_actions(
+    props: &TasksViewProps<'_>,
+    current_page: &[TaskItem],
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let total_tasks = props.tasks.len();
+    let total_prog = render_total_progress_pill(props, palette, window, cx);
     let is_stopped = props.filter == TaskViewFilter::Stopped;
     let spin = spin_angle(props.refresh_spin_at, window, cx);
+    let all_page_selected = !current_page.is_empty()
+        && current_page
+            .iter()
+            .all(|task| props.selected.contains(&task.gid));
 
     let (d_sel, d_del, d_ref, d_res, d_pau, d_pur) = (
         dispatch.clone(),
@@ -100,93 +167,96 @@ fn render_header_actions(
     h_flex()
         .items_center()
         .gap(px(2.))
-        .when(prog_sample.should_render(), |row| {
-            row.child(
-                h_flex()
-                    .h(px(24.))
-                    .px(px(8.))
-                    .mr(px(4.))
-                    .rounded(px(6.))
-                    .bg(palette.surface_2)
-                    .opacity(prog_sample.progress.clamp(0.0, 1.0))
-                    .items_center()
-                    .gap(px(4.))
-                    .text_size(px(11.))
-                    .child(div().text_color(palette.text_2).child(format!(
-                        "{} / {}",
-                        bytes_to_size(sum_done),
-                        bytes_to_size(sum_total)
-                    )))
-                    .child(
-                        div()
-                            .text_color(palette.text_3)
-                            .child(format!("· {pct:.0}%")),
-                    ),
-            )
-        })
-        .child(
-            IconBtn::new("hdr-select-all", IconName::ListChecks)
-                .size_px(28., 14.)
-                .disabled(total_tasks == 0)
-                .on_click(move |_, w, cx| d_sel(WorkspaceAction::ToggleSelectAll, w, cx))
-                .render(palette),
-        )
+        .when_some(total_prog, |row, pill| row.child(pill))
+        .child(header_icon_btn(
+            "hdr-select-all",
+            t.t(if all_page_selected {
+                "task.deselect-all-task"
+            } else {
+                "task.select-all-task"
+            }),
+            IconName::ListChecks,
+            total_tasks == 0,
+            None,
+            palette,
+            move |_, w, cx| d_sel(WorkspaceAction::ToggleSelectAll, w, cx),
+        ))
         .when(!is_stopped, |row| {
-            row.child(
-                IconBtn::new("hdr-delete-selected", IconName::Trash)
-                    .size_px(28., 14.)
-                    .danger()
-                    .disabled(props.selected.is_empty())
-                    .on_click(move |ev, w, cx| {
-                        d_del(
-                            WorkspaceAction::BatchDelete {
-                                delete_files: ev.modifiers().shift,
-                            },
-                            w,
-                            cx,
-                        );
-                    })
-                    .render(palette),
-            )
+            row.child(header_icon_btn(
+                "hdr-delete-selected",
+                t.t("task.delete-selected-tasks"),
+                IconName::Trash,
+                props.selected.is_empty(),
+                None,
+                palette,
+                move |ev, w, cx| {
+                    d_del(
+                        WorkspaceAction::BatchDelete {
+                            delete_files: ev.modifiers().shift,
+                        },
+                        w,
+                        cx,
+                    );
+                },
+            ))
         })
-        .child(
-            IconBtn::new("hdr-refresh", IconName::RefreshCw)
-                .size_px(28., 14.)
-                .rotate(spin)
-                .on_click(move |_, w, cx| d_ref(WorkspaceAction::Refresh, w, cx))
-                .render(palette),
-        )
-        .child(
-            IconBtn::new("btn-resume-all", IconName::Play)
-                .size_px(28., 14.)
-                .on_click(move |_, w, cx| d_res(WorkspaceAction::ResumeAction, w, cx))
-                .render(palette),
-        )
-        .child(
-            IconBtn::new("btn-pause-all", IconName::Pause)
-                .size_px(28., 14.)
-                .on_click(move |_, w, cx| d_pau(WorkspaceAction::PauseAction, w, cx))
-                .render(palette),
-        )
+        .child(header_icon_btn(
+            "hdr-refresh",
+            t.t("task.refresh-list"),
+            IconName::RefreshCw,
+            false,
+            spin,
+            palette,
+            move |_, w, cx| d_ref(WorkspaceAction::Refresh, w, cx),
+        ))
+        .child(header_icon_btn(
+            "btn-resume-all",
+            t.t(if props.selected.is_empty() {
+                "task.resume-all-task"
+            } else {
+                "task.resume-selected-tasks"
+            }),
+            IconName::Play,
+            false,
+            None,
+            palette,
+            move |_, w, cx| d_res(WorkspaceAction::ResumeAction, w, cx),
+        ))
+        .child(header_icon_btn(
+            "btn-pause-all",
+            t.t(if props.selected.is_empty() {
+                "task.pause-all-task"
+            } else {
+                "task.pause-selected-tasks"
+            }),
+            IconName::Pause,
+            false,
+            None,
+            palette,
+            move |_, w, cx| d_pau(WorkspaceAction::PauseAction, w, cx),
+        ))
         .when(is_stopped, |row| {
-            row.child(
-                IconBtn::new("btn-purge", IconName::Eraser)
-                    .size_px(28., 14.)
-                    .danger()
-                    .on_click(move |_, w, cx| d_pur(WorkspaceAction::PurgeCompleted, w, cx))
-                    .render(palette),
-            )
+            row.child(header_icon_btn(
+                "btn-purge",
+                t.t("task.purge-record"),
+                IconName::Eraser,
+                false,
+                None,
+                palette,
+                move |_, w, cx| d_pur(WorkspaceAction::PurgeCompleted, w, cx),
+            ))
         })
 }
 
 fn render_header(
     props: &TasksViewProps<'_>,
+    current_page: &[TaskItem],
     t: &I18n,
     palette: RisukoPalette,
     dispatch: &Dispatch,
     window: &mut Window,
     cx: &mut App,
-) -> Div {
+) -> AnyElement {
     let mx = if window.viewport_size().width < px(568.) {
         px(16.)
     } else {
@@ -197,29 +267,39 @@ fn render_header(
     #[cfg(target_os = "macos")]
     let pr = px(0.);
 
-    h_flex()
-        .mx(mx)
-        .pt(px(8.))
-        .pb(px(8.))
-        .pr(pr)
-        .border_b_1()
-        .border_color(palette.border)
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
-        .child(mo_enter(
-            div()
-                .id("task-filter-title")
-                .text_size(px(15.))
-                .font_semibold()
-                .text_color(palette.text_1)
-                .child(t.t(filter_title_key(props.filter)))
-                .test_support(),
-            SharedString::from(format!("task-filter-title-{:?}", props.filter)),
-            EnterPreset::TitleSwap,
-            cx,
-        ))
-        .child(render_header_actions(props, palette, dispatch, window, cx))
+    mo_enter(
+        h_flex()
+            .mx(mx)
+            .pt(px(8.))
+            .pb(px(8.))
+            .pr(pr)
+            .border_b_1()
+            .border_color(palette.border)
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .id("task-filter-title")
+                    .text_size(px(15.))
+                    .font_semibold()
+                    .text_color(palette.text_1)
+                    .child(t.t(filter_title_key(props.filter)))
+                    .test_support(),
+            )
+            .child(render_header_actions(
+                props,
+                current_page,
+                t,
+                palette,
+                dispatch,
+                window,
+                cx,
+            )),
+        "tasks-header",
+        EnterPreset::HeaderEnter,
+        cx,
+    )
 }
 
 fn build_toolbar_options(
@@ -409,16 +489,11 @@ fn render_toolbar(
     let search_focused = props.search_input.focus_handle(cx).is_focused(window);
     let search_w = smooth_px(
         "task-search-width",
-        if search_focused || !props.search_query.is_empty() {
-            px(210.)
-        } else {
-            px(180.)
-        },
+        if search_focused { px(210.) } else { px(180.) },
         160,
         window,
         cx,
     );
-    let d_clr = dispatch.clone();
 
     h_flex()
         .mx(mx)
@@ -431,39 +506,17 @@ fn render_toolbar(
             props, t, palette, dispatch, window, cx,
         ))
         .child(
-            h_flex()
+            search_input(props.search_input, palette, 26.)
                 .w(search_w)
-                .h(px(28.))
-                .px(px(8.))
-                .gap(px(5.))
-                .rounded(px(6.))
-                .bg(palette.surface_1)
-                .border_1()
-                .border_color(if search_focused {
-                    palette.primary
-                } else {
-                    palette.border
-                })
-                .items_center()
-                .child(
-                    Icon::new(IconName::Search)
-                        .size(px(12.))
-                        .text_color(palette.text_3),
+                .bg(palette.surface_2)
+                .focus_bordered(false)
+                .border_color(
+                    palette
+                        .primary
+                        .opacity(if search_focused { 0.4 } else { 0. }),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(props.search_input).appearance(false)),
-                )
-                .when(!props.search_query.is_empty(), |el| {
-                    el.child(
-                        IconBtn::new("task-search-clear", IconName::X)
-                            .size_px(18., 11.)
-                            .on_click(move |_, w, cx| d_clr(WorkspaceAction::ClearSearch, w, cx))
-                            .render(palette),
-                    )
-                }),
+                .text_size(px(11.5))
+                .font_medium(),
         )
 }
 
@@ -509,6 +562,200 @@ fn render_pagination(
         )
 }
 
+#[derive(Default)]
+struct DragEdgeScroll {
+    bounds: Option<Bounds<Pixels>>,
+    running: bool,
+}
+
+fn drag_edge_step(bounds: Bounds<Pixels>, pos: gpui_kit::Point<Pixels>) -> f32 {
+    if !bounds.contains(&pos) {
+        return 0.0;
+    }
+    if pos.y < bounds.top() + px(44.) {
+        14.0
+    } else if pos.y > bounds.bottom() - px(44.) {
+        -14.0
+    } else {
+        0.0
+    }
+}
+
+fn step_drag_scroll(scroll: &ScrollHandle, step_y: f32) -> bool {
+    let mut offset = scroll.offset();
+    let prev_y = offset.y;
+    offset.y = (offset.y + px(step_y)).clamp(-scroll.max_offset().y, px(0.));
+    if offset.y == prev_y {
+        return false;
+    }
+    scroll.set_offset(offset);
+    true
+}
+
+fn handle_drag_edge_move(
+    ev: &DragMoveEvent<DraggedTasks>,
+    edge: &Entity<DragEdgeScroll>,
+    scroll: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let step_y = drag_edge_step(ev.bounds, ev.event.position);
+    let mut start_loop = false;
+    edge.update(cx, |state, _| {
+        state.bounds = Some(ev.bounds);
+        if step_y != 0.0 && !state.running {
+            state.running = true;
+            start_loop = true;
+        }
+    });
+    if !start_loop {
+        return;
+    }
+    if !step_drag_scroll(scroll, step_y) {
+        edge.update(cx, |state, _| state.running = false);
+        return;
+    }
+    let edge_loop = edge.clone();
+    let scroll_loop = scroll.clone();
+    window
+        .spawn(cx, async move |cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(32))
+                .await;
+            let keep = cx
+                .update(|window, cx| {
+                    let step = if cx.has_active_drag() {
+                        edge_loop
+                            .read(cx)
+                            .bounds
+                            .map_or(0.0, |b| drag_edge_step(b, window.mouse_position()))
+                    } else {
+                        0.0
+                    };
+                    if step == 0.0 || !step_drag_scroll(&scroll_loop, step) {
+                        edge_loop.update(cx, |s, _| s.running = false);
+                        return false;
+                    }
+                    window.refresh();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+}
+
+fn render_task_list(
+    props: &TasksViewProps<'_>,
+    current_page: &[TaskItem],
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let mx = if window.viewport_size().width < px(568.) {
+        px(16.)
+    } else {
+        px(36.)
+    };
+    if props.tasks.is_empty() {
+        let d_add = dispatch.clone();
+        return mo_enter(
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .child(
+                    Icon::new(IconName::Inbox)
+                        .size(px(36.))
+                        .text_color(palette.text_3),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(palette.text_2)
+                        .child(t.t("task.no-task")),
+                )
+                .child(
+                    UiBtn::new("empty-add-task", t.t("app.add-task"))
+                        .primary()
+                        .icon(IconName::Plus)
+                        .on_click(move |_, w, cx| d_add(WorkspaceAction::OpenAddTask, w, cx))
+                        .render(palette, cx),
+                ),
+            "tasks-empty",
+            EnterPreset::Fade,
+            cx,
+        );
+    }
+
+    let reorder = props
+        .can_reorder
+        .then(|| ReorderPage::new(current_page, props.selected));
+    let scroll = window
+        .use_state(cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
+    let edge = window.use_state(cx, |_, _| DragEdgeScroll::default());
+    let mut rows = v_flex()
+        .id("tasks-list-scroll")
+        .flex_1()
+        .overflow_y_scroll()
+        .track_scroll(&scroll)
+        .when(props.can_reorder, |el| {
+            let edge = edge.clone();
+            let scroll = scroll.clone();
+            el.on_drag_move(move |ev: &DragMoveEvent<DraggedTasks>, window, cx| {
+                handle_drag_edge_move(ev, &edge, &scroll, window, cx);
+            })
+        })
+        .px(mx)
+        .pt(px(4.))
+        .pb(px(16.))
+        .gap(px(if props.density == TaskDensity::Card {
+            8.
+        } else {
+            2.
+        }));
+
+    for (index, task) in current_page.iter().enumerate() {
+        let row = render_task_row(
+            TaskRowProps {
+                task,
+                selected: props.selected.contains(&task.gid),
+                files_collapsed: props.collapsed_files.contains(&task.gid),
+                density: props.density,
+                reorder: reorder.clone().map(|page| (page, index)),
+            },
+            t,
+            palette,
+            dispatch,
+            window,
+            cx,
+        );
+        rows = if cx.reduce_motion() || current_page.len() >= 120 {
+            rows.child(row)
+        } else {
+            rows.child(row.relative().with_animations(
+                SharedString::from(format!("task-enter-{}", task.gid)),
+                vec![
+                    Animation::new(Duration::from_millis(30 * (index as u64 + 1).min(20))),
+                    Animation::new(Duration::from_millis(400)).with_easing(risuko_ease_out()),
+                ],
+                |el, phase, p| {
+                    let p = if phase == 0 { 0. } else { p };
+                    el.top(px(5. * (1. - p))).opacity(p)
+                },
+            ))
+        };
+    }
+    rows.into_any_element()
+}
+
 pub fn render_tasks_view(
     props: TasksViewProps<'_>,
     t: &I18n,
@@ -523,72 +770,11 @@ pub fn render_tasks_view(
     let page_size = props.page_size.max(1);
     let total_pages = total.div_ceil(page_size).max(1);
     let page = props.page.clamp(1, total_pages);
-    let start = (page - 1) * page_size;
-    let end = (start + page_size).min(total);
-    let can_reorder = props.sort_by == TaskSortBy::Default
-        && props.search_query.is_empty()
-        && props.selected_tag.is_none();
+    let current_page = page_tasks(props.tasks, page, page_size);
 
-    let header = render_header(&props, t, palette, dispatch, window, cx);
+    let header = render_header(&props, current_page, t, palette, dispatch, window, cx);
     let toolbar = render_toolbar(&props, t, palette, dispatch, window, cx);
-
-    let list_area = if total == 0 {
-        let d_add = dispatch.clone();
-        v_flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .gap(px(12.))
-            .child(
-                Icon::new(IconName::Inbox)
-                    .size(px(36.))
-                    .text_color(palette.text_3),
-            )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(palette.text_2)
-                    .child(t.t("task.no-task")),
-            )
-            .child(
-                UiBtn::new("empty-add-task", t.t("app.add-task"))
-                    .primary()
-                    .icon(IconName::Plus)
-                    .on_click(move |_, w, cx| d_add(WorkspaceAction::OpenAddTask, w, cx))
-                    .render(palette, cx),
-            )
-            .into_any_element()
-    } else {
-        let mut rows = v_flex()
-            .id("task-list-scroll")
-            .flex_1()
-            .overflow_y_scroll()
-            .px(mx)
-            .pb(px(16.))
-            .gap(px(if props.density == TaskDensity::Card {
-                8.
-            } else {
-                2.
-            }));
-        for task in &props.tasks[start..end] {
-            rows = rows.child(render_task_row(
-                TaskRowProps {
-                    task,
-                    selected: props.selected.contains(&task.gid),
-                    files_collapsed: props.collapsed_files.contains(&task.gid),
-                    density: props.density,
-                    can_reorder,
-                },
-                t,
-                palette,
-                dispatch,
-                window,
-                cx,
-            ));
-        }
-        rows.into_any_element()
-    };
-
+    let list_area = render_task_list(&props, current_page, t, palette, dispatch, window, cx);
     let pagination = (total_pages > 1)
         .then(|| render_pagination(page, total_pages, mx, t, palette, dispatch, cx));
 

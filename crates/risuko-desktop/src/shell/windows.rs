@@ -341,6 +341,8 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
             });
         }
         CoreEvent::TaskListChanged
+        | CoreEvent::DownloadStarted { .. }
+        | CoreEvent::DownloadStopped { .. }
         | CoreEvent::DownloadPaused { .. }
         | CoreEvent::MissedSchedules { .. }
         | CoreEvent::ShutdownCountdown { .. }

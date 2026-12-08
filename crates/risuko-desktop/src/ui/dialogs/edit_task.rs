@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui_kit::component::input::{InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -12,10 +12,10 @@ use serde_json::{json, Map, Value};
 
 use crate::ui::model::TaskDetailModel;
 use crate::ui::motion::{mo_enter, EnterPreset};
-use crate::ui::theme::RisukoPalette;
+use crate::ui::theme::{font_family_for_pref, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
 use crate::ui::widgets::{field_box, segmented_tabs, status_banner, ModalFrame, SegTabItem, UiBtn};
-use crate::ui::{control_input, BoxUiAction};
+use crate::ui::{control_input, control_textarea, BoxUiAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditTab {
@@ -67,6 +67,40 @@ impl TrackedInput {
     }
 }
 
+struct TrackedTextarea {
+    input: Entity<TextareaState>,
+    initial: String,
+}
+
+impl TrackedTextarea {
+    fn new(
+        rows: usize,
+        placeholder: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let ph = placeholder.into();
+        let input = cx.new(|cx| TextareaState::new(window, cx).rows(rows).placeholder(ph));
+        Self {
+            input,
+            initial: String::new(),
+        }
+    }
+
+    fn set_initial(&mut self, val: String, window: &mut Window, cx: &mut App) {
+        if !val.is_empty() {
+            self.input
+                .update(cx, |s, cx| s.set_value(val.clone(), window, cx));
+        }
+        self.initial = val;
+    }
+
+    fn changed(&self, cx: &App) -> Option<String> {
+        let cur = self.input.read(cx).value().trim().to_string();
+        (cur != self.initial).then_some(cur)
+    }
+}
+
 pub struct EditTaskView {
     core: Arc<RisukoCore>,
     gid: String,
@@ -74,7 +108,7 @@ pub struct EditTaskView {
     tab: EditTab,
     out: TrackedInput,
     dir: TrackedInput,
-    uri: TrackedInput,
+    uri: TrackedTextarea,
     dl_limit: TrackedInput,
     ul_limit: TrackedInput,
     split: TrackedInput,
@@ -100,7 +134,7 @@ impl EditTaskView {
         let t = core.i18n();
         let trackers_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .rows(4)
+                .rows(5)
                 .placeholder(t.t("task.edit-trackers-hint"))
         });
         let speed_ph = t.t("task.edit-speed-limit-placeholder");
@@ -111,7 +145,7 @@ impl EditTaskView {
             tab: EditTab::General,
             out: TrackedInput::new(t.t("task.task-out"), window, cx),
             dir: TrackedInput::new(t.t("task.task-dir"), window, cx),
-            uri: TrackedInput::new(t.t("task.edit-primary-uri-placeholder"), window, cx),
+            uri: TrackedTextarea::new(2, t.t("task.edit-primary-uri-placeholder"), window, cx),
             dl_limit: TrackedInput::new(speed_ph.clone(), window, cx),
             ul_limit: TrackedInput::new(speed_ph, window, cx),
             split: TrackedInput::new("16", window, cx),
@@ -312,19 +346,21 @@ impl EditTaskView {
                 .gap(px(10.))
                 .child(field_box(
                     t.t("task.task-out"),
-                    control_input(&self.out.input),
+                    control_input(&self.out.input, palette).aria_label(t.t("task.task-out")),
                     palette,
                 ))
                 .child(field_box(
                     t.t("task.task-dir"),
-                    control_input(&self.dir.input),
+                    control_input(&self.dir.input, palette).aria_label(t.t("task.task-dir")),
                     palette,
                 )),
             EditTab::Sources => v_flex()
                 .gap(px(10.))
                 .child(field_box(
                     t.t("task.edit-primary-uri"),
-                    control_input(&self.uri.input),
+                    control_textarea(&self.uri.input, palette)
+                        .aria_label(t.t("task.edit-primary-uri"))
+                        .font_family(font_family_for_pref("mono")),
                     palette,
                 ))
                 .child(status_banner(
@@ -334,36 +370,41 @@ impl EditTaskView {
                 )),
             EditTab::Trackers => v_flex().gap(px(8.)).child(field_box(
                 t.t("task.edit-tab-trackers"),
-                Textarea::new(&self.trackers_input),
+                control_textarea(&self.trackers_input, palette)
+                    .font_family(font_family_for_pref("mono")),
                 palette,
             )),
             EditTab::Network => v_flex()
                 .gap(px(10.))
                 .child(field_box(
                     t.t("task.task-download-speed"),
-                    control_input(&self.dl_limit.input),
+                    control_input(&self.dl_limit.input, palette)
+                        .aria_label(t.t("task.task-download-speed")),
                     palette,
                 ))
                 .child(field_box(
                     t.t("task.task-upload-speed"),
-                    control_input(&self.ul_limit.input),
+                    control_input(&self.ul_limit.input, palette)
+                        .aria_label(t.t("task.task-upload-speed")),
                     palette,
                 ))
                 .child(field_box(
                     t.t("task.task-split"),
-                    control_input(&self.split.input),
+                    control_input(&self.split.input, palette).aria_label(t.t("task.task-split")),
                     palette,
                 )),
             EditTab::Seeding => v_flex()
                 .gap(px(10.))
                 .child(field_box(
                     t.t("task.task-ratio"),
-                    control_input(&self.seed_ratio.input),
+                    control_input(&self.seed_ratio.input, palette)
+                        .aria_label(t.t("task.task-ratio")),
                     palette,
                 ))
                 .child(field_box(
                     t.t("task.seeding-for"),
-                    control_input(&self.seed_time.input),
+                    control_input(&self.seed_time.input, palette)
+                        .aria_label(t.t("task.seeding-for")),
                     palette,
                 )),
         }

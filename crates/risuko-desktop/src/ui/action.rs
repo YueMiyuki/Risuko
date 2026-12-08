@@ -1,11 +1,18 @@
 use std::rc::Rc;
 
-use gpui_kit::{App, Window};
+use gpui_kit::{App, Modifiers, Window};
 use risuko_core::{TaskSortBy, TaskViewFilter};
 
 use super::model::TaskToggleOp;
 use super::tasks_view::TaskToolbarMenu;
 use super::NavSection;
+
+#[derive(Debug, Clone)]
+pub struct TaskMove {
+    pub gids: Vec<String>,
+    pub target: String,
+    pub after: bool,
+}
 
 pub type Dispatch = Rc<dyn Fn(WorkspaceAction, &mut Window, &mut App)>;
 
@@ -40,7 +47,7 @@ pub enum WorkspaceAction {
 
     SelectTask {
         gid: String,
-        multi: bool,
+        modifiers: Modifiers,
     },
     OpenDetail(String),
     ToggleTask {
@@ -61,10 +68,7 @@ pub enum WorkspaceAction {
     EditTask(String),
     ScheduleTask(String),
     ToggleFiles(String),
-    MoveTask {
-        gid: String,
-        down: bool,
-    },
+    MoveTask(TaskMove),
 
     SelectTag(Option<String>),
     ChangeSort(TaskSortBy),

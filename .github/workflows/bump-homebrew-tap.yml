@@ -26,7 +26,7 @@ env:
 jobs:
   bump:
     name: Bump Formula/risuko-cli.rb and Casks/risuko-app.rb
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - name: Resolve target tag
         id: tag
@@ -78,12 +78,12 @@ jobs:
               --clobber
           done
 
-          sha_cli_darwin_arm64=$(sha256sum "risuko-cli-darwin-arm64.tar.gz" | awk '{print $1}')
-          sha_cli_darwin_x64=$(sha256sum   "risuko-cli-darwin-x64.tar.gz"   | awk '{print $1}')
-          sha_cli_linux_arm64=$(sha256sum  "risuko-cli-linux-arm64.tar.gz"  | awk '{print $1}')
-          sha_cli_linux_x64=$(sha256sum    "risuko-cli-linux-x64.tar.gz"    | awk '{print $1}')
-          sha_app_arm=$(sha256sum  "Risuko_${VERSION}_darwin_arm64.dmg" | awk '{print $1}')
-          sha_app_intel=$(sha256sum "Risuko_${VERSION}_darwin_x64.dmg"   | awk '{print $1}')
+          sha_cli_darwin_arm64=$(shasum -a 256 "risuko-cli-darwin-arm64.tar.gz" | awk '{print $1}')
+          sha_cli_darwin_x64=$(shasum -a 256   "risuko-cli-darwin-x64.tar.gz"   | awk '{print $1}')
+          sha_cli_linux_arm64=$(shasum -a 256  "risuko-cli-linux-arm64.tar.gz"  | awk '{print $1}')
+          sha_cli_linux_x64=$(shasum -a 256    "risuko-cli-linux-x64.tar.gz"    | awk '{print $1}')
+          sha_app_arm=$(shasum -a 256  "Risuko_${VERSION}_darwin_arm64.dmg" | awk '{print $1}')
+          sha_app_intel=$(shasum -a 256 "Risuko_${VERSION}_darwin_x64.dmg"   | awk '{print $1}')
 
           {
             echo "cli_darwin_arm64=$sha_cli_darwin_arm64"
@@ -169,10 +169,12 @@ jobs:
           echo "── Resulting Casks/risuko-app.rb ──"
           cat tap/Casks/risuko-app.rb
 
-      - name: Commit and push to homebrew-risuko
+      - name: Validate and push the tap update
         working-directory: tap
         env:
           TAG: ${{ steps.tag.outputs.tag }}
+          HOMEBREW_DEVELOPER: "1"
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           set -euo pipefail
           git config user.name  "github-actions[bot]"
@@ -183,4 +185,7 @@ jobs:
           fi
           git add Formula/risuko-cli.rb Casks/risuko-app.rb
           git commit -m "risuko ${TAG}"
+          brew tap local/risuko-release "$PWD"
+          brew trust --tap local/risuko-release
+          brew readall --os=all --arch=all local/risuko-release
           git push

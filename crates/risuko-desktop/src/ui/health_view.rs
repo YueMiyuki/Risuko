@@ -17,7 +17,7 @@ use risuko_core::RisukoCore;
 use crate::shell::os_services;
 
 use super::log_inspector::LogInspectorView;
-use super::motion::{inline_presence, modal_presence};
+use super::motion::{inline_presence, mo_enter, modal_presence, overlay_opacity, EnterPreset};
 use super::theme::RisukoPalette;
 use super::toast;
 use super::widgets::{card_box, pill_badge, BtnSize, UiBtn};
@@ -567,6 +567,7 @@ impl HealthView {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let sample = modal_presence("log-inspector-modal", self.show_logs, window, cx);
+        let shade = overlay_opacity("log-backdrop", self.show_logs, window, cx);
         sample.should_render().then(|| {
             let p = sample.progress.clamp(0.0, 1.0);
             let win_size = window.viewport_size();
@@ -579,8 +580,10 @@ impl HealthView {
                 .inset_0()
                 .occlude()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
+                    if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                        && !super::input_is_composing(w, cx)
+                    {
                         this.show_logs = false;
                         cx.notify();
                     }
@@ -588,7 +591,7 @@ impl HealthView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(hsla(0.0, 0.0, 0.0, 0.50 * p))
+                .bg(hsla(0.0, 0.0, 0.0, shade))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.show_logs = false;
                     cx.notify();
@@ -597,7 +600,7 @@ impl HealthView {
                     div()
                         .id("log-modal-card")
                         .relative()
-                        .top(px((1.0 - p) * 6.0))
+                        .top(px((1.0 - p) * if self.show_logs { 4.0 } else { 2.0 }))
                         .opacity(p)
                         .w(px(modal_w))
                         .h(px(modal_h))
@@ -653,7 +656,12 @@ impl Render for HealthView {
             .h_full()
             .min_w_0()
             .bg(palette.bg)
-            .child(self.render_header(&t, side_px, palette, cx))
+            .child(mo_enter(
+                self.render_header(&t, side_px, palette, cx),
+                "health-header",
+                EnterPreset::HeaderEnter,
+                cx,
+            ))
             .child(
                 v_flex()
                     .id("health-body")

@@ -2,12 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Enter as InputEnter, Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::input::{Enter as InputEnter, InputEvent, InputState};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    div, px, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use risuko_core::i18n::I18n;
@@ -16,12 +16,14 @@ use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
 
 use crate::shell::{ShellBus, ShellCommand};
 
-use super::control_input;
 use super::model::{filter_title_key, TaskItem, TaskStatus, TaskToggleOp};
-use super::motion::{inline_presence, mo_enter, segmented_pill_overlay, EnterPreset};
+use super::motion::{
+    inline_presence, mo_enter, presence_timing, segmented_pill_overlay, swap_content, EnterPreset,
+};
 use super::theme::RisukoPalette;
 use super::toast;
-use super::widgets::{progress_bar, BtnSize, IconBtn, UiBtn};
+use super::widgets::{progress_bar, IconBtn};
+use super::{control_input, icon_button, input_is_composing, search_input};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FlyoutPoll {
@@ -40,6 +42,7 @@ pub struct FlyoutView {
     focus_handle: FocusHandle,
     was_active: bool,
     filter: TaskViewFilter,
+    displayed_filter: TaskViewFilter,
     quick_add: QuickAddState,
     quick_add_req: Option<u64>,
     quick_add_seq: u64,
@@ -68,6 +71,8 @@ impl FlyoutView {
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.refresh(window, cx);
+                } else if matches!(ev, InputEvent::Focus | InputEvent::Blur) {
+                    cx.notify();
                 }
             },
         );
@@ -94,6 +99,7 @@ impl FlyoutView {
             focus_handle,
             was_active: window.is_window_active(),
             filter: TaskViewFilter::All,
+            displayed_filter: TaskViewFilter::All,
             quick_add: QuickAddState::Closed,
             quick_add_req: None,
             quick_add_seq: 0,
@@ -114,7 +120,7 @@ impl FlyoutView {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
         let seq = self.refresh_seq;
-        let filter = self.filter;
+        let filter = self.displayed_filter;
         let query = self.search_input.read(cx).value().to_string();
         toast::spawn_core_result(
             &self.core,
@@ -166,36 +172,56 @@ impl FlyoutView {
         .detach();
     }
 
+    fn close_quick_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_add = QuickAddState::Closed;
+        self.quick_url
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
     fn toggle_add_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.quick_add {
             QuickAddState::Closed => {
                 self.quick_add = QuickAddState::Open { error: None };
-                self.quick_url.update(cx, |s, cx| s.focus(window, cx));
+                self.quick_url.focus_handle(cx).focus(window, cx);
             }
-            QuickAddState::Open { .. } => self.quick_add = QuickAddState::Closed,
+            QuickAddState::Open { .. } => {
+                self.quick_add = QuickAddState::Closed;
+                self.focus_handle.focus(window, cx);
+            }
         }
         cx.notify();
     }
 
     fn submit_quick_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quick_add_req.is_some() {
+        if self.quick_add_req.is_some() || !matches!(self.quick_add, QuickAddState::Open { .. }) {
             return;
         }
-        let uri = self.quick_url.read(cx).value().trim().to_string();
-        if uri.is_empty() {
+        let raw = self.quick_url.read(cx).value().to_string();
+        let uris = split_quick_add_uris(&raw);
+        if uris.is_empty() {
             let t = self.core.i18n();
             toast::warning(t.t("task.new-task-uris-required"), window, cx);
             return;
         }
         self.quick_add_seq = self.quick_add_seq.wrapping_add(1);
         let req_id = self.quick_add_seq;
-        let submitted_uri = uri.clone();
+        let count = uris.len();
         self.quick_add_req = Some(req_id);
         self.quick_add = QuickAddState::Open { error: None };
         cx.notify();
-        toast::spawn_core_result(
+        toast::spawn_core(
             &self.core,
-            move |core| async move { core.add_uri(vec![uri], None, None).await },
+            move |core| async move {
+                let mut failed = Vec::new();
+                for uri in uris {
+                    if let Err(e) = core.add_uri(vec![uri.clone()], None, None).await {
+                        failed.push((uri, e));
+                    }
+                }
+                failed
+            },
             window,
             cx,
             move |v, res, window, cx| {
@@ -205,22 +231,35 @@ impl FlyoutView {
                 }
                 let t = v.core.i18n();
                 match res {
-                    Ok(_) => {
+                    Ok(failed) if failed.is_empty() => {
                         if owns_req {
-                            if v.quick_url.read(cx).value().trim() == submitted_uri {
-                                v.quick_url.update(cx, |s, cx| s.set_value("", window, cx));
-                            }
-                            if matches!(v.quick_add, QuickAddState::Open { .. })
-                                && v.quick_url.read(cx).value().trim().is_empty()
-                            {
-                                v.quick_add = QuickAddState::Closed;
-                            }
+                            v.filter = TaskViewFilter::Active;
+                            v.close_quick_add(window, cx);
                         }
                         toast::success(
-                            t.t_args("task.batch-all-success", &[("count", "1")]),
+                            t.t_args("task.batch-all-success", &[("count", &count.to_string())]),
                             window,
                             cx,
                         );
+                        v.refresh(window, cx);
+                    }
+                    Ok(failed) => {
+                        let remaining = failed
+                            .iter()
+                            .map(|(u, _)| u.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let msg = failed
+                            .iter()
+                            .map(|(u, e)| format!("{u}: {e}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        toast::error(msg.clone(), window, cx);
+                        if owns_req && matches!(v.quick_add, QuickAddState::Open { .. }) {
+                            v.quick_url
+                                .update(cx, |s, cx| s.set_value(remaining, window, cx));
+                            v.quick_add = QuickAddState::Open { error: Some(msg) };
+                        }
                         v.refresh(window, cx);
                     }
                     Err(e) => {
@@ -415,9 +454,9 @@ impl FlyoutView {
                     .gap(px(4.))
                     .cursor_pointer()
                     .when(!active, |el| el.hover(|s| s.bg(palette.surface_2)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.filter = flt;
-                        this.refresh(window, cx);
+                        cx.notify();
                     }))
                     .child(Icon::new(icon).size(px(13.)).text_color(fg))
                     .when(count > 0, |r| {
@@ -585,7 +624,7 @@ impl FlyoutView {
             .child(self.render_row_actions(task, group_id, rtl, palette, cx))
     }
 
-    fn render_footer(&self, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
+    fn render_footer(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
         h_flex()
             .px(px(10.))
             .py(px(8.))
@@ -597,74 +636,86 @@ impl FlyoutView {
             .child(
                 h_flex()
                     .gap(px(4.))
-                    .child(
-                        IconBtn::new("flyout-pause", IconName::Pause)
-                            .size_px(28., 14.)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pause_or_resume_all(true, window, cx);
-                            }))
-                            .render(palette),
-                    )
-                    .child(
-                        IconBtn::new("flyout-resume", IconName::Play)
-                            .size_px(28., 14.)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pause_or_resume_all(false, window, cx);
-                            }))
-                            .render(palette),
-                    )
-                    .child(
-                        IconBtn::new("flyout-toggle-add", IconName::Plus)
-                            .size_px(28., 14.)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_add_bar(window, cx);
-                            }))
-                            .render(palette),
-                    ),
+                    .child(flyout_icon_btn(
+                        "flyout-pause",
+                        t.t("task.pause-all-task"),
+                        IconName::Pause,
+                        palette,
+                        false,
+                        cx.listener(|this, _, window, cx| {
+                            this.pause_or_resume_all(true, window, cx);
+                        }),
+                    ))
+                    .child(flyout_icon_btn(
+                        "flyout-resume",
+                        t.t("task.resume-all-task"),
+                        IconName::Play,
+                        palette,
+                        false,
+                        cx.listener(|this, _, window, cx| {
+                            this.pause_or_resume_all(false, window, cx);
+                        }),
+                    ))
+                    .child(flyout_icon_btn(
+                        "flyout-toggle-add",
+                        t.t("task.new-task"),
+                        IconName::Plus,
+                        palette,
+                        false,
+                        cx.listener(|this, _, window, cx| {
+                            this.toggle_add_bar(window, cx);
+                        }),
+                    )),
             )
             .child(
                 h_flex()
                     .gap(px(4.))
-                    .child(
-                        IconBtn::new("flyout-open-main", IconName::ExternalLink)
-                            .size_px(28., 14.)
-                            .on_click(|_, _, cx| {
-                                send_shell(cx, ShellCommand::HideFlyout);
-                                send_shell(cx, ShellCommand::ShowMain);
-                            })
-                            .render(palette),
-                    )
-                    .child(
-                        IconBtn::new("flyout-settings", IconName::Settings)
-                            .size_px(28., 14.)
-                            .on_click(|_, _, cx| {
-                                send_shell(cx, ShellCommand::HideFlyout);
-                                send_shell(cx, ShellCommand::ShowMain);
-                                send_shell(cx, ShellCommand::NavigatePreferences);
-                            })
-                            .render(palette),
-                    )
-                    .child(
-                        IconBtn::new("flyout-quit", IconName::Power)
-                            .size_px(28., 14.)
-                            .danger()
-                            .on_click(|_, _, cx| {
-                                send_shell(cx, ShellCommand::HideFlyout);
-                                send_shell(cx, ShellCommand::ConfirmQuit);
-                            })
-                            .render(palette),
-                    ),
+                    .child(flyout_icon_btn(
+                        "flyout-open-main",
+                        t.t("app.show"),
+                        IconName::ExternalLink,
+                        palette,
+                        false,
+                        |_, _, cx| {
+                            send_shell(cx, ShellCommand::HideFlyout);
+                            send_shell(cx, ShellCommand::ShowMain);
+                        },
+                    ))
+                    .child(flyout_icon_btn(
+                        "flyout-settings",
+                        t.t("app.preferences"),
+                        IconName::Settings,
+                        palette,
+                        false,
+                        |_, _, cx| {
+                            send_shell(cx, ShellCommand::HideFlyout);
+                            send_shell(cx, ShellCommand::ShowMain);
+                            send_shell(cx, ShellCommand::NavigatePreferences);
+                        },
+                    ))
+                    .child(flyout_icon_btn(
+                        "flyout-quit",
+                        t.t("app.quit"),
+                        IconName::Power,
+                        palette,
+                        true,
+                        |_, _, cx| {
+                            send_shell(cx, ShellCommand::HideFlyout);
+                            send_shell(cx, ShellCommand::ConfirmQuit);
+                        },
+                    )),
             )
     }
 
     fn render_quick_add(
         &self,
+        t: &I18n,
         palette: RisukoPalette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let is_open = matches!(self.quick_add, QuickAddState::Open { .. });
-        let sample = inline_presence("flyout-quick-add", is_open, 140, 100, window, cx);
+        let sample = inline_presence("flyout-quick-add", is_open, 120, 100, window, cx);
         if !sample.should_render() {
             return None;
         }
@@ -673,6 +724,7 @@ impl FlyoutView {
             QuickAddState::Open { error } => error.clone(),
             QuickAddState::Closed => None,
         };
+        let has_err = err.is_some();
         let p = sample.progress.clamp(0.0, 1.0);
         Some(
             v_flex()
@@ -692,24 +744,38 @@ impl FlyoutView {
                         .child(
                             div()
                                 .flex_1()
-                                .capture_action(cx.listener(|this, ev: &InputEnter, window, cx| {
-                                    if !ev.secondary && !ev.shift {
+                                .on_action(cx.listener(|this, ev: &InputEnter, window, cx| {
+                                    if !ev.secondary
+                                        && !ev.shift
+                                        && !this.quick_url.read(cx).is_composing()
+                                    {
                                         cx.stop_propagation();
                                         this.submit_quick_add(window, cx);
                                     }
                                 }))
-                                .child(control_input(&self.quick_url)),
+                                .child(
+                                    gpui_kit::Styled::h(
+                                        control_input(&self.quick_url, palette),
+                                        px(30.),
+                                    )
+                                    .disabled(busy || !is_open)
+                                    .aria_label(t.t("app.add-task"))
+                                    .px(px(9.))
+                                    .text_size(px(12.5))
+                                    .when(has_err, |el| {
+                                        el.focus_bordered(false).border_color(palette.danger)
+                                    }),
+                                ),
                         )
                         .child(
-                            UiBtn::new("flyout-add-submit", "")
-                                .primary()
-                                .size(BtnSize::Md)
-                                .icon(IconName::Plus)
-                                .loading(busy)
+                            icon_button("flyout-add-submit", t.t("app.add-task"), 30.)
+                                .disabled(busy || !is_open)
+                                .bg(palette.primary)
+                                .text_color(gpui_kit::white())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_quick_add(window, cx);
                                 }))
-                                .render(palette, cx),
+                                .child(Icon::new(IconName::Plus).size(px(14.))),
                         ),
                 )
                 .when_some(err, |bar, msg| {
@@ -730,6 +796,18 @@ impl Render for FlyoutView {
         let t = self.core.i18n();
         let rtl = t.is_rtl();
         let search_q = self.search_input.read(cx).value().to_string();
+        let (shown, opacity) = swap_content(
+            "fly-list",
+            self.filter,
+            |entering| presence_timing(entering, 120, 100),
+            window,
+            cx,
+        );
+        if shown != self.displayed_filter {
+            self.displayed_filter = shown;
+            self.tasks.clear();
+            self.refresh(window, cx);
+        }
 
         let mut list = v_flex()
             .id("flyout-tasks")
@@ -747,15 +825,24 @@ impl Render for FlyoutView {
             }
         }
 
-        let quick_add = self.render_quick_add(palette, window, cx);
+        let quick_add = self.render_quick_add(&t, palette, window, cx);
         let root = v_flex()
             .id("flyout-root")
             .track_focus(&self.focus_handle)
-            .on_key_down(|ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key.eq_ignore_ascii_case("escape") {
-                    send_shell(cx, ShellCommand::HideFlyout);
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.eq_ignore_ascii_case("escape")
+                    && !input_is_composing(window, cx)
+                {
+                    if matches!(this.quick_add, QuickAddState::Open { .. })
+                        && this.quick_url.focus_handle(cx).is_focused(window)
+                    {
+                        this.close_quick_add(window, cx);
+                    } else {
+                        send_shell(cx, ShellCommand::HideFlyout);
+                    }
+                    cx.stop_propagation();
                 }
-            })
+            }))
             .size_full()
             .bg(palette.bg)
             .border_1()
@@ -771,19 +858,21 @@ impl Render for FlyoutView {
                 palette,
             ))
             .child(self.render_tabs(rtl, palette, window, cx))
-            .child(render_search_box(&self.search_input, palette))
+            .child(render_search_box(&self.search_input, palette, window, cx))
             .when_some(quick_add, |col, bar| col.child(bar))
-            .child(mo_enter(
-                v_flex().flex_1().min_h_0().child(list),
-                SharedString::from(format!(
-                    "fly-list-{:?}-{}",
-                    self.filter,
-                    self.tasks.is_empty()
-                )),
-                EnterPreset::TabEnter,
-                cx,
-            ))
-            .child(self.render_footer(palette, cx));
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .opacity(opacity)
+                    .when(shown == self.filter, |el| el.top(px(4. * (1. - opacity))))
+                    .child(list)
+                    .when(shown != self.filter, |el| {
+                        el.child(div().absolute().inset_0().occlude())
+                    }),
+            )
+            .child(self.render_footer(&t, palette, cx));
 
         mo_enter(root, "flyout-root-enter", EnterPreset::PromptIn, cx)
     }
@@ -805,6 +894,113 @@ fn status_icon(status: &TaskStatus) -> IconName {
         | TaskStatus::Scheduled { .. }
         | TaskStatus::Removed => IconName::Pause,
     }
+}
+
+fn starts_with_uri_scheme(s: &str) -> bool {
+    const SCHEMES: &[&str] = &[
+        "ed2k://",
+        "http://",
+        "https://",
+        "ftp://",
+        "ftps://",
+        "sftp://",
+        "magnet:",
+        "thunder://",
+        "qqdl://",
+        "flashget://",
+        "adc://",
+        "adcs://",
+        "dchub://",
+        "nmdc://",
+        "gnutella:",
+        "gnet:",
+        "g2:",
+        "nzb://",
+        "risuko://",
+    ];
+    SCHEMES.iter().any(|scheme| {
+        s.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    })
+}
+
+fn next_uri_boundary(line: &str) -> usize {
+    let mut prev_ws = false;
+    for (idx, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            prev_ws = true;
+        } else if prev_ws {
+            if starts_with_uri_scheme(&line[idx..]) {
+                return idx;
+            }
+            prev_ws = false;
+        }
+    }
+    line.len()
+}
+
+fn is_complete_ed2k_record(candidate: &str) -> bool {
+    let Some(body) = candidate
+        .get(..13)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ed2k://|file|"))
+        .then(|| candidate[13..].strip_suffix("|/"))
+        .flatten()
+    else {
+        return false;
+    };
+    let mut parts = body.split('|');
+    let (Some(_name), Some(size), Some(hash)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    size.parse::<u64>().is_ok() && hash.len() == 32 && hash.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn consume_ed2k_sources(line: &str, mut end: usize, limit: usize) -> usize {
+    while line[end..limit]
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("|sources,"))
+    {
+        let tail = &line[end + 9..limit];
+        let seg_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        end += 9 + tail[..seg_end].find("|/").map_or(seg_end, |idx| idx + 2);
+    }
+    end
+}
+
+fn ed2k_token_len(rest: &str) -> usize {
+    let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+    let line = &rest[..line_end];
+    if let Some(first_end) = line.find("|/") {
+        if is_complete_ed2k_record(&line[..first_end + 2]) {
+            return consume_ed2k_sources(line, first_end + 2, line.len());
+        }
+    }
+    let limit = next_uri_boundary(line);
+    match line[..limit].find("|/") {
+        Some(first_end) => consume_ed2k_sources(line, first_end + 2, limit),
+        None => limit,
+    }
+}
+
+fn split_quick_add_uris(raw: &str) -> Vec<String> {
+    let mut uris = Vec::new();
+    let mut rest = raw.trim_start();
+    while !rest.is_empty() {
+        let len = if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("ed2k://"))
+        {
+            ed2k_token_len(rest)
+        } else {
+            rest.find(char::is_whitespace).unwrap_or(rest.len())
+        };
+        let token = rest[..len].trim();
+        if !token.is_empty() {
+            uris.push(token.to_owned());
+        }
+        rest = rest[len..].trim_start();
+    }
+    uris
 }
 
 fn toggle_icon(op: TaskToggleOp) -> IconName {
@@ -861,27 +1057,41 @@ fn render_top_bar(
         )
 }
 
-fn render_search_box(search_input: &Entity<InputState>, palette: RisukoPalette) -> Div {
+fn flyout_icon_btn(
+    id: &'static str,
+    label: String,
+    icon: IconName,
+    palette: RisukoPalette,
+    danger: bool,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> impl IntoElement {
+    icon_button(id, label, 28.)
+        .cursor_pointer()
+        .text_color(if danger {
+            palette.danger
+        } else {
+            palette.text_2
+        })
+        .on_click(on_click)
+        .child(Icon::new(icon).size(px(14.)))
+}
+
+fn render_search_box(
+    input: &Entity<InputState>,
+    palette: RisukoPalette,
+    window: &Window,
+    cx: &gpui_kit::App,
+) -> Div {
     div().px(px(10.)).pt(px(8.)).pb(px(4.)).child(
-        h_flex()
-            .h(px(30.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .bg(palette.surface_2)
-            .items_center()
-            .gap(px(6.))
-            .child(
-                Icon::new(IconName::Search)
-                    .size(px(12.))
-                    .text_color(palette.text_3),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.5))
-                    .child(Input::new(search_input).appearance(false)),
-            ),
+        search_input(input, palette, 30.)
+            .text_size(px(12.5))
+            .bg(gpui_kit::transparent_black())
+            .focus_bordered(false)
+            .border_color(if input.focus_handle(cx).is_focused(window) {
+                palette.border_strong
+            } else {
+                palette.border
+            }),
     )
 }
 
@@ -904,4 +1114,58 @@ fn render_empty_state(search_q: &str, t: &I18n, palette: RisukoPalette) -> Div {
                 t.t("app.flyout-no-match")
             },
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_quick_add_uris;
+
+    #[test]
+    fn quick_add_splits_whitespace_while_preserving_ed2k_spaces() {
+        let ed2k = "ed2k://|file|My File Name.zip|12345|0123456789abcdef0123456789abcdef|/";
+        let ed2k_sources = "ed2k://|file|My Video.avi|14997504|965c013e991ee246d63d45ea71954c4d|/|sources,202.89.123.6:4662|/";
+        let input =
+            format!("{ed2k} {ed2k_sources} https://example.com/a.zip\nhttps://example.com/b.iso");
+        let parsed = split_quick_add_uris(&input);
+        assert_eq!(
+            parsed,
+            vec![
+                ed2k.to_string(),
+                ed2k_sources.to_string(),
+                "https://example.com/a.zip".to_string(),
+                "https://example.com/b.iso".to_string(),
+            ]
+        );
+        let rejoined = parsed.join(" ");
+        assert_eq!(split_quick_add_uris(&rejoined), parsed);
+        let with_broken_line = format!("ed2k://|file|incomplete\n{ed2k}");
+        assert_eq!(
+            split_quick_add_uris(&with_broken_line),
+            vec!["ed2k://|file|incomplete".to_string(), ed2k.to_string()]
+        );
+        let space_joined_failed = "ed2k://|file|bad1 ed2k://|file|bad2";
+        assert_eq!(
+            split_quick_add_uris(space_joined_failed),
+            vec![
+                "ed2k://|file|bad1".to_string(),
+                "ed2k://|file|bad2".to_string(),
+            ]
+        );
+        let scheme_word_in_name =
+            "ed2k://|file|Guide magnet: links.zip|123|0123456789abcdef0123456789abcdef|/";
+        assert_eq!(
+            split_quick_add_uris(&format!("{scheme_word_in_name} https://example.com/c.zip")),
+            vec![
+                scheme_word_in_name.to_string(),
+                "https://example.com/c.zip".to_string(),
+            ]
+        );
+        assert_eq!(
+            split_quick_add_uris("ed2k://|file|bad adc://hub.example:411/file"),
+            vec![
+                "ed2k://|file|bad".to_string(),
+                "adc://hub.example:411/file".to_string(),
+            ]
+        );
+    }
 }

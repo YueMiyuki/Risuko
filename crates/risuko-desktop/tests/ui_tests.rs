@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use gpui_kit::base::LayoutDirection;
@@ -22,7 +22,17 @@ use risuko_desktop::ui::toast::{LastToast, ToastKind};
 use risuko_desktop::ui::workspace_view::WorkspaceView;
 use serde_json::json;
 
-fn temp_core(accept_legal: bool) -> Result<(tempfile::TempDir, Arc<RisukoCore>), String> {
+static GLOBAL_ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct TestCoreGuard {
+    _lock: MutexGuard<'static, ()>,
+    _dir: tempfile::TempDir,
+}
+
+fn temp_core(accept_legal: bool) -> Result<(TestCoreGuard, Arc<RisukoCore>), String> {
+    let lock = GLOBAL_ENGINE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     let paths = AppPaths::with_root(dir.path().to_path_buf());
     let core = RisukoCore::boot_with_paths(paths, false).map_err(|e| format!("boot core: {e}"))?;
@@ -34,7 +44,13 @@ fn temp_core(accept_legal: bool) -> Result<(tempfile::TempDir, Arc<RisukoCore>),
                 .await;
         });
     }
-    Ok((dir, core))
+    Ok((
+        TestCoreGuard {
+            _lock: lock,
+            _dir: dir,
+        },
+        core,
+    ))
 }
 
 fn open_workspace(
@@ -45,6 +61,7 @@ fn open_workspace(
 ) -> Result<gpui_kit::AnyWindowHandle, String> {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
         cx.set_global(bus);
         risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
         let core = core.clone();
@@ -400,6 +417,7 @@ fn create_torrent_health_bounds_and_preferences_layout(cx: &mut TestAppContext) 
     };
     let (handle, _) = cx.update(|cx| {
         gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
         cx.set_global(ShellBus::new());
         risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
         risuko_desktop::ui::theme::apply_risuko_theme(
@@ -547,7 +565,10 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
             "https://example.com/archive.zip".to_string(),
         ));
         press_mod(window, "v", cx);
-        window.render_frame(cx);
+    })
+    .expect("paste draft");
+    cx.executor().run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("add-queued-item-0").is_some());
         assert!(window.try_find("add-queue-empty").is_none());
@@ -750,23 +771,37 @@ fn actions_push_toast_notifications(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
+    struct StopEngineOnDrop(Arc<RisukoCore>);
+    impl Drop for StopEngineOnDrop {
+        fn drop(&mut self) {
+            let c = self.0.clone();
+            self.0.runtime_handle().block_on(async move {
+                let _ = c.stop_engine().await;
+            });
+        }
+    }
+
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true).expect("temp core");
+    let _stop_guard = StopEngineOnDrop(core.clone());
     let handle =
         open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
     let t = core.i18n();
 
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("nav-preferences", cx);
-        window.render_frame(cx);
-        window.click("pref-tab-advanced", cx);
-        window.render_frame(cx);
-        window.click("sw-doh-enable", cx);
-    })
-    .expect("toggle live pref");
-    let live_toast = wait_for_toast(cx, handle, 0);
-    assert_eq!(live_toast.kind, ToastKind::Success);
+    let before_live = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-preferences", cx);
+            window.render_frame(cx);
+            window.click("pref-tab-advanced", cx);
+            window.render_frame(cx);
+            let prev = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            window.click("sw-doh-enable", cx);
+            prev
+        })
+        .expect("toggle live pref");
+    let live_toast = wait_for_toast(cx, handle, before_live);
+    assert_eq!(live_toast.kind, ToastKind::Success, "toast: {live_toast:?}");
     assert_eq!(
         live_toast.message.as_ref(),
         t.t("preferences.save-success-message")
@@ -778,7 +813,11 @@ fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
     })
     .expect("toggle engine startup-only pref");
     let engine_toast = wait_for_toast(cx, handle, live_toast.seq);
-    assert_eq!(engine_toast.kind, ToastKind::Success);
+    assert_eq!(
+        engine_toast.kind,
+        ToastKind::Success,
+        "toast: {engine_toast:?}"
+    );
     assert_eq!(
         engine_toast.message.as_ref(),
         t.t("app.mobile.engine-restarted")
@@ -790,12 +829,7 @@ fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
     })
     .expect("change app-restart pref");
     let app_toast = wait_for_toast(cx, handle, engine_toast.seq);
-    assert_eq!(app_toast.kind, ToastKind::Info);
+    assert_eq!(app_toast.kind, ToastKind::Info, "toast: {app_toast:?}");
     assert_eq!(app_toast.message.as_ref(), t.t("app.update-relaunching"));
     assert_eq!(wait_for_restart_requests(cx, 1), 1);
-
-    let c = core.clone();
-    core.runtime_handle().block_on(async move {
-        let _ = c.stop_engine().await;
-    });
 }
