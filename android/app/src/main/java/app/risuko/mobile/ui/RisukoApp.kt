@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskItemModel
 import app.risuko.mobile.ui.dialogs.AboutSheet
+import app.risuko.mobile.ui.dialogs.CloudflareChallengeSheet
 import app.risuko.mobile.ui.dialogs.LegalGateDialog
 import app.risuko.mobile.ui.dialogs.LoginDialog
 import app.risuko.mobile.ui.dialogs.MissedSchedulesSheet
@@ -297,6 +298,19 @@ fun RisukoApp(
             gids = state.missedScheduleGids,
             onStartAll = { viewModel.startMissedSchedules(state.missedScheduleGids) },
             onDismiss = { viewModel.dismissMissedSchedules() },
+        )
+    }
+
+    state.cloudflareChallenge?.let { challenge ->
+        CloudflareChallengeSheet(
+            state = state,
+            challenge = challenge,
+            onOpenUrl = onOpenExternalUrl,
+            onRetry = { cookie, ua, persist, onDone ->
+                viewModel.retryCloudflareWithCookies(challenge.gid, cookie, ua, persist, onDone)
+            },
+            onSkipHost = { viewModel.dismissCloudflareChallenge(skipHost = true) },
+            onDismiss = { viewModel.dismissCloudflareChallenge(skipHost = false) },
         )
     }
 

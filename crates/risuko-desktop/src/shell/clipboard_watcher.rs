@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use risuko_core::parsers::batch_links::is_clipboard_download_candidate;
+use risuko_core::parsers::batch_links::is_clipboard_download_candidate_with_config;
 use risuko_core::RisukoCore;
 use serde_json::Value;
 
@@ -108,16 +108,15 @@ fn handle_clipboard_text(
         }
         *seen = Some(text.to_string());
     }
-    let exts: Vec<String> = cfg
+    let exts: Option<Vec<String>> = cfg
         .get("clipboard-watch-extensions")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect()
-        })
-        .unwrap_or_default();
-    if !is_clipboard_download_candidate(text, &exts) {
+        });
+    if !is_clipboard_download_candidate_with_config(text, exts.as_deref()) {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -156,7 +155,8 @@ fn watch_macos(
     };
     let mut was_enabled = core.clipboard_watch_enabled();
     while !*stopped {
-        let (next, _) = match cv.wait_timeout(stopped, std::time::Duration::from_secs(1)) {
+        let wait_ms = if was_enabled { 500 } else { 2000 };
+        let (next, _) = match cv.wait_timeout(stopped, std::time::Duration::from_millis(wait_ms)) {
             Ok(pair) => pair,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -215,12 +215,13 @@ mod prev_focus {
         objc2::rc::autoreleasepool(|_| {
             use objc2_app_kit::NSWorkspace;
             let self_pid = std::process::id() as i32;
-            let pid = NSWorkspace::sharedWorkspace()
+            if let Some(pid) = NSWorkspace::sharedWorkspace()
                 .frontmostApplication()
                 .map(|a| a.processIdentifier())
-                .filter(|&p| p != self_pid)
-                .unwrap_or(0);
-            PREV_APP_PID.store(pid, Ordering::SeqCst);
+                .filter(|&p| p != self_pid && p > 0)
+            {
+                PREV_APP_PID.store(pid, Ordering::SeqCst);
+            }
         });
     }
 
@@ -245,6 +246,21 @@ mod prev_focus {
 pub fn remember_prev_focus() {
     prev_focus::remember();
 }
+
+#[cfg(target_os = "linux")]
+pub fn check_on_focus(core: &RisukoCore, bus: &ShellBus) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() || !core.clipboard_watch_enabled() {
+        return;
+    }
+    static LAST_FOCUS_SEEN: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
+    let seen = LAST_FOCUS_SEEN.get_or_init(|| Mutex::new(None));
+    if let Some(text) = super::os_services::read_clipboard_text() {
+        handle_clipboard_text(core, bus, seen, &text);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn check_on_focus(_core: &RisukoCore, _bus: &ShellBus) {}
 
 pub fn clear_prev_focus() {
     #[cfg(target_os = "macos")]

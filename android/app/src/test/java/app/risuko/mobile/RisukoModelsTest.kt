@@ -205,4 +205,54 @@ class RisukoModelsTest {
             assertTrue(id >= 10_000)
         }
     }
+
+    @Test
+    fun buildExternalStorageDocIdSupportsPrimaryAndRemovableVolumes() {
+        assertEquals(
+            "primary:",
+            MainActivity.buildExternalStorageDocId("/storage/emulated/0", "/storage/emulated/0"),
+        )
+        assertEquals(
+            "primary:Download/Risuko",
+            MainActivity.buildExternalStorageDocId(
+                "/storage/emulated/0/Download/Risuko/",
+                "/storage/emulated/0",
+            ),
+        )
+        assertEquals(
+            "1234-5678:Downloads/TV",
+            MainActivity.buildExternalStorageDocId(
+                "/storage/1234-5678/Downloads/TV",
+                "/storage/emulated/0",
+            ),
+        )
+        assertEquals(
+            "1234-5678:",
+            MainActivity.buildExternalStorageDocId("/storage/1234-5678", "/storage/emulated/0"),
+        )
+        assertNull(MainActivity.buildExternalStorageDocId("/data/user/0/app.risuko.mobile", "/storage/emulated/0"))
+    }
+
+    @Test
+    fun parseTaskListDetectsActiveSeedingTorrent() {
+        val raw = JSONArray().put(
+            JSONObject()
+                .put("gid", "seed1")
+                .put("status", "active")
+                .put("kind", "torrent")
+                .put("totalLength", "1000")
+                .put("completedLength", "1000")
+                .put("dir", "/storage/emulated/0/Download/Risuko"),
+        )
+        val parsed = RisukoViewModel.parseTaskList(raw)
+        assertEquals(1, parsed.size)
+        assertTrue(parsed[0].isSeeding)
+    }
+
+    @Test
+    fun extractShareIdFromLinkHandlesDeepLinksAndPlainCodes() {
+        assertEquals("abc-123", RisukoViewModel.extractShareIdFromLink("risuko://share/abc-123?foo=1"))
+        assertEquals("XYZ999", RisukoViewModel.extractShareIdFromLink("RISUKO://SHARE/XYZ999"))
+        assertNull(RisukoViewModel.extractShareIdFromLink("ABCDEF"))
+    }
 }

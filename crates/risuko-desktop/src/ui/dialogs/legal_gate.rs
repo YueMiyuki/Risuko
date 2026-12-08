@@ -1,13 +1,23 @@
-use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::{
-    div, img, px, App, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
+    div, px, App, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 use risuko_core::i18n::I18n;
 
 use crate::ui::action::{Dispatch, ModalAction, WorkspaceAction};
-use crate::ui::theme::RisukoPalette;
-use crate::ui::widgets::UiBtn;
+use crate::ui::motion::{mo_enter, EnterPreset};
+use crate::ui::theme::{sp, RisukoPalette};
+
+pub struct LegalGateFocus<'a> {
+    pub card: &'a FocusHandle,
+    pub terms: &'a FocusHandle,
+    pub privacy: &'a FocusHandle,
+    pub agree: &'a FocusHandle,
+}
 
 fn legal_link(
     id: &'static str,
@@ -16,17 +26,29 @@ fn legal_link(
     url: &'static str,
     palette: RisukoPalette,
     dispatch: &Dispatch,
+    cx: &App,
 ) -> impl IntoElement {
     let d_click = dispatch.clone();
     let d_key = dispatch.clone();
-    div()
+    h_flex()
         .id(id)
+        .flex_row_dir(cx)
         .track_focus(focus)
+        .items_center()
+        .gap(px(6.))
+        .px(px(14.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.surface_2)
         .cursor_pointer()
-        .text_size(px(12.5))
+        .text_size(sp(13.))
         .font_medium()
-        .text_color(palette.primary)
-        .hover(|s| s.opacity(0.8))
+        .text_color(palette.text_1)
+        .focus_visible(move |s| s.border_2().border_color(palette.primary))
+        .hover(|s| s.bg(palette.surface_1).border_color(palette.border_strong))
+        .active(|s| s.bg(palette.border))
         .on_click(move |_, w, cx| {
             d_click(
                 WorkspaceAction::Modal(ModalAction::OpenUrl(url.to_string())),
@@ -38,6 +60,7 @@ fn legal_link(
             if ev.keystroke.key.eq_ignore_ascii_case("enter")
                 || ev.keystroke.key.eq_ignore_ascii_case("space")
             {
+                cx.stop_propagation();
                 d_key(
                     WorkspaceAction::Modal(ModalAction::OpenUrl(url.to_string())),
                     w,
@@ -46,102 +69,129 @@ fn legal_link(
             }
         })
         .child(label)
+        .child(
+            Icon::new(IconName::ExternalLink)
+                .size(px(13.))
+                .text_color(palette.text_2),
+        )
 }
 
 pub fn render_legal_gate(
     t: &I18n,
     palette: RisukoPalette,
-    terms_focus: &FocusHandle,
-    privacy_focus: &FocusHandle,
+    focus: LegalGateFocus<'_>,
     dispatch: &Dispatch,
     cx: &App,
 ) -> impl IntoElement {
-    let d_dec = dispatch.clone();
-    let d_acc = dispatch.clone();
+    let d_acc_click = dispatch.clone();
+    let d_acc_key = dispatch.clone();
+    let card = v_flex()
+        .id("legal-gate-card")
+        .w(px(440.))
+        .p(px(28.))
+        .rounded(px(12.))
+        .bg(palette.bg)
+        .border_1()
+        .border_color(palette.border)
+        .shadow_xl()
+        .focus_trap("legal-gate-focus", focus.card)
+        .on_key_down(|ev: &KeyDownEvent, _, cx| {
+            if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                cx.stop_propagation();
+            }
+        })
+        .child(
+            div()
+                .text_size(sp(20.))
+                .font_bold()
+                .text_color(palette.text_1)
+                .child(t.t("app.legal-title")),
+        )
+        .child(
+            div()
+                .mt(px(10.))
+                .text_size(sp(14.))
+                .text_color(palette.text_2)
+                .child(t.t("app.legal-body")),
+        )
+        .child(
+            h_flex()
+                .flex_row_dir(cx)
+                .flex_wrap()
+                .mt(px(18.))
+                .gap(px(10.))
+                .child(legal_link(
+                    "legal-terms-link",
+                    focus.terms,
+                    t.t("app.legal-terms"),
+                    "https://risuko.app/legal/terms",
+                    palette,
+                    dispatch,
+                    cx,
+                ))
+                .child(legal_link(
+                    "legal-privacy-link",
+                    focus.privacy,
+                    t.t("app.legal-privacy"),
+                    "https://risuko.app/legal/privacy",
+                    palette,
+                    dispatch,
+                    cx,
+                )),
+        )
+        .child(
+            h_flex()
+                .id("legal-accept")
+                .track_focus(focus.agree)
+                .w_full()
+                .mt(px(22.))
+                .py(px(11.))
+                .rounded(px(6.))
+                .bg(palette.primary)
+                .text_color(palette.primary_fg)
+                .text_size(sp(14.))
+                .font_semibold()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .focus_visible(move |s| s.border_2().border_color(palette.text_1))
+                .hover(|s| s.bg(palette.primary_hover))
+                .active(|s| s.bg(palette.primary_active))
+                .on_click(move |_, w, cx| {
+                    d_acc_click(WorkspaceAction::Modal(ModalAction::AcceptLegal), w, cx)
+                })
+                .on_key_down(move |ev: &KeyDownEvent, w, cx| {
+                    if ev.keystroke.key.eq_ignore_ascii_case("enter")
+                        || ev.keystroke.key.eq_ignore_ascii_case("space")
+                    {
+                        cx.stop_propagation();
+                        d_acc_key(WorkspaceAction::Modal(ModalAction::AcceptLegal), w, cx);
+                    }
+                })
+                .child(t.t("app.legal-agree"))
+                .test_support(),
+        )
+        .child(
+            div()
+                .w_full()
+                .mt(px(12.))
+                .text_center()
+                .text_size(sp(12.))
+                .text_color(palette.text_3)
+                .child(t.t("app.legal-agree-note")),
+        );
+
     div()
         .id("legal-gate-overlay")
         .absolute()
         .inset_0()
+        .p(px(24.))
         .flex()
         .items_center()
         .justify_center()
-        .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.55))
+        .bg(palette.bg.opacity(0.84))
         .occlude()
-        .child(
-            v_flex()
-                .w(px(420.))
-                .p(px(24.))
-                .gap(px(14.))
-                .rounded(px(10.))
-                .bg(palette.popover)
-                .border_1()
-                .border_color(palette.border_strong)
-                .shadow_xl()
-                .items_center()
-                .child(img("logo.svg").size(px(44.)))
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .font_bold()
-                        .text_color(palette.text_1)
-                        .child(t.t("app.legal-title")),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(palette.text_2)
-                        .text_center()
-                        .child(t.t("app.legal-body")),
-                )
-                .child(
-                    h_flex()
-                        .gap(px(16.))
-                        .child(legal_link(
-                            "legal-terms-link",
-                            terms_focus,
-                            t.t("app.legal-terms"),
-                            "https://risuko.app/legal/terms",
-                            palette,
-                            dispatch,
-                        ))
-                        .child(legal_link(
-                            "legal-privacy-link",
-                            privacy_focus,
-                            t.t("app.legal-privacy"),
-                            "https://risuko.app/legal/privacy",
-                            palette,
-                            dispatch,
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(palette.text_3)
-                        .child(t.t("app.legal-agree-note")),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap(px(8.))
-                        .pt(px(6.))
-                        .child(
-                            UiBtn::new("legal-decline", t.t("app.quit"))
-                                .on_click(move |_, w, cx| {
-                                    d_dec(WorkspaceAction::Modal(ModalAction::DeclineLegal), w, cx)
-                                })
-                                .render(palette, cx),
-                        )
-                        .child(
-                            UiBtn::new("legal-accept", t.t("app.legal-agree"))
-                                .primary()
-                                .test_support()
-                                .on_click(move |_, w, cx| {
-                                    d_acc(WorkspaceAction::Modal(ModalAction::AcceptLegal), w, cx)
-                                })
-                                .render(palette, cx),
-                        ),
-                ),
-        )
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .child(mo_enter(card, "legal-gate-in", EnterPreset::Fade, cx))
         .test_support()
 }

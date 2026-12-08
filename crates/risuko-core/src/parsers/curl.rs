@@ -133,10 +133,14 @@ pub fn join_curl_lines(text: &str) -> String {
     if !has_curl_line {
         return text.to_string();
     }
-    if is_cmd_format(text) {
-        text.replace("^\r\n", " ").replace("^\n", " ")
+    let joined = text
+        .replace("\\\r\n", " ")
+        .replace("\\\r", " ")
+        .replace("\\\n", " ");
+    if is_cmd_format(&joined) {
+        joined.replace("^\r\n", " ").replace("^\n", " ")
     } else {
-        text.replace("\\\r\n", " ").replace("\\\n", " ")
+        joined
     }
 }
 

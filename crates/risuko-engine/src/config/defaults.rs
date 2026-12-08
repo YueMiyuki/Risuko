@@ -142,6 +142,7 @@ pub fn user_defaults() -> Map<String, Value> {
     m.insert("new-task-show-downloading".into(), json!(true));
     m.insert("no-confirm-before-delete-task".into(), json!(false));
     m.insert("open-at-login".into(), json!(false));
+    m.insert("prevent-sleep-while-downloading".into(), json!(true));
     m.insert("default-client-off".into(), json!([]));
     m.insert(
         "proxy".into(),

@@ -115,7 +115,13 @@ fun ShareScreen(
         lookupBusy = true
         resolvedSession = null
         scope.launch {
-            val res = RisukoBridge.call("share_lookup_code", JSONObject().put("input", trimmed))
+            val deepLinkId = RisukoViewModel.extractShareIdFromLink(trimmed)
+            val res = if (deepLinkId != null) {
+                val byId = RisukoBridge.call("share_resolve_id", JSONObject().put("shareId", deepLinkId))
+                if (byId.isSuccess) byId else RisukoBridge.call("share_lookup_code", JSONObject().put("input", trimmed))
+            } else {
+                RisukoBridge.call("share_lookup_code", JSONObject().put("input", trimmed))
+            }
             lookupBusy = false
             val obj = res.getOrNull() as? JSONObject
             if (obj != null) {

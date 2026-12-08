@@ -35,18 +35,27 @@ export const URL_SCHEMES = [
 export const FILE_ASSOCIATIONS = [
 	{
 		name: "BitTorrent file",
+		progId: "Risuko.Torrent",
+		uti: "org.bittorrent.torrent",
 		extensions: ["torrent"],
 		mimeType: "application/x-bittorrent",
+		mimeTypes: ["application/x-bittorrent"],
 	},
 	{
 		name: "Metalink file",
+		progId: "Risuko.Metalink",
+		uti: "org.metalinker.metalink",
 		extensions: ["meta4", "metalink"],
 		mimeType: "application/metalink4+xml",
+		mimeTypes: ["application/metalink4+xml", "application/metalink+xml"],
 	},
 	{
 		name: "NZB file",
+		progId: "Risuko.NZB",
+		uti: "org.newzbin.nzb",
 		extensions: ["nzb"],
 		mimeType: "application/x-nzb",
+		mimeTypes: ["application/x-nzb"],
 	},
 ];
 
@@ -84,20 +93,60 @@ export function renderMacInfoPlist({ version }) {
 		const extLines = assoc.extensions
 			.map((ext) => `\t\t\t\t<string>${escapeXml(ext)}</string>`)
 			.join("\n");
+		const mimeLines = assoc.mimeTypes
+			.map((mime) => `\t\t\t\t<string>${escapeXml(mime)}</string>`)
+			.join("\n");
 		return [
 			"\t\t<dict>",
 			"\t\t\t<key>CFBundleTypeName</key>",
 			`\t\t\t<string>${escapeXml(assoc.name)}</string>`,
 			"\t\t\t<key>CFBundleTypeRole</key>",
 			"\t\t\t<string>Viewer</string>",
+			"\t\t\t<key>LSHandlerRank</key>",
+			"\t\t\t<string>Alternate</string>",
+			"\t\t\t<key>LSItemContentTypes</key>",
+			"\t\t\t<array>",
+			`\t\t\t\t<string>${escapeXml(assoc.uti)}</string>`,
+			"\t\t\t</array>",
 			"\t\t\t<key>CFBundleTypeExtensions</key>",
 			"\t\t\t<array>",
 			extLines,
 			"\t\t\t</array>",
 			"\t\t\t<key>CFBundleTypeMIMETypes</key>",
 			"\t\t\t<array>",
-			`\t\t\t\t<string>${escapeXml(assoc.mimeType)}</string>`,
+			mimeLines,
 			"\t\t\t</array>",
+			"\t\t</dict>",
+		].join("\n");
+	}).join("\n");
+	const utiEntries = FILE_ASSOCIATIONS.map((assoc) => {
+		const extLines = assoc.extensions
+			.map((ext) => `\t\t\t\t\t<string>${escapeXml(ext)}</string>`)
+			.join("\n");
+		const mimeLines = assoc.mimeTypes
+			.map((mime) => `\t\t\t\t\t<string>${escapeXml(mime)}</string>`)
+			.join("\n");
+		return [
+			"\t\t<dict>",
+			"\t\t\t<key>UTTypeIdentifier</key>",
+			`\t\t\t<string>${escapeXml(assoc.uti)}</string>`,
+			"\t\t\t<key>UTTypeDescription</key>",
+			`\t\t\t<string>${escapeXml(assoc.name)}</string>`,
+			"\t\t\t<key>UTTypeConformsTo</key>",
+			"\t\t\t<array>",
+			"\t\t\t\t<string>public.data</string>",
+			"\t\t\t</array>",
+			"\t\t\t<key>UTTypeTagSpecification</key>",
+			"\t\t\t<dict>",
+			"\t\t\t\t<key>public.filename-extension</key>",
+			"\t\t\t\t<array>",
+			extLines,
+			"\t\t\t\t</array>",
+			"\t\t\t\t<key>public.mime-type</key>",
+			"\t\t\t\t<array>",
+			mimeLines,
+			"\t\t\t\t</array>",
+			"\t\t\t</dict>",
 			"\t\t</dict>",
 		].join("\n");
 	}).join("\n");
@@ -122,9 +171,13 @@ export function renderMacInfoPlist({ version }) {
 \t<string>APPL</string>
 \t<key>CFBundleIconFile</key>
 \t<string>icon.icns</string>
+\t<key>LSApplicationCategoryType</key>
+\t<string>public.app-category.utilities</string>
 \t<key>LSMinimumSystemVersion</key>
 \t<string>10.15</string>
 \t<key>NSHighResolutionCapable</key>
+\t<true/>
+\t<key>NSSupportsAutomaticGraphicsSwitching</key>
 \t<true/>
 \t<key>NSAppleEventsUsageDescription</key>
 \t<string>Risuko asks the system to shut down when downloads finish, if you turn that option on.</string>
@@ -142,6 +195,10 @@ ${schemeLines}
 \t<key>CFBundleDocumentTypes</key>
 \t<array>
 ${docEntries}
+\t</array>
+\t<key>UTImportedTypeDeclarations</key>
+\t<array>
+${utiEntries}
 \t</array>
 </dict>
 </plist>
@@ -322,9 +379,66 @@ export function renderNsisScript({
 	iconPath = "",
 }) {
 	const uninstall = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+	const extraSchemes = URL_SCHEMES.filter((s) => s !== "risuko");
+	const extraProtocolsInstall = extraSchemes
+		.map(
+			(s) =>
+				`  WriteRegStr HKCU "Software\\Classes\\${s}" "" "URL:${s} Protocol"\n` +
+				`  WriteRegStr HKCU "Software\\Classes\\${s}" "URL Protocol" ""\n` +
+				`  WriteRegStr HKCU "Software\\Classes\\${s}\\DefaultIcon" "" "$INSTDIR\\Risuko.exe,0"\n` +
+				`  WriteRegStr HKCU "Software\\Classes\\${s}\\shell\\open\\command" "" "$\\"$INSTDIR\\Risuko.exe$\\" $\\"%1$\\""`,
+		)
+		.join("\n");
+	const extraProtocolsUninstall = extraSchemes
+		.map(
+			(s, idx) =>
+				`  ReadRegStr $0 HKCU "Software\\Classes\\${s}\\shell\\open\\command" ""\n` +
+				`  StrCmp $0 '$\\"$INSTDIR\\Risuko.exe$\\" $\\"%1$\\"' 0 skip_proto_${idx}\n` +
+				`  DeleteRegKey HKCU "Software\\Classes\\${s}"\n` +
+				`  skip_proto_${idx}:`,
+		)
+		.join("\n");
+	const fileAssocsInstall = FILE_ASSOCIATIONS.map((assoc) => {
+		const progIdKey = `Software\\Classes\\${assoc.progId}`;
+		const lines = [
+			`  WriteRegStr HKCU "${progIdKey}" "" "${assoc.name}"`,
+			`  WriteRegStr HKCU "${progIdKey}\\DefaultIcon" "" "$INSTDIR\\Risuko.exe,0"`,
+			`  WriteRegStr HKCU "${progIdKey}\\shell\\open\\command" "" "$\\"$INSTDIR\\Risuko.exe$\\" $\\"%1$\\""`,
+		];
+		for (const ext of assoc.extensions) {
+			lines.push(
+				`  WriteRegStr HKCU "Software\\Classes\\.${ext}" "" "${assoc.progId}"`,
+				`  WriteRegStr HKCU "Software\\Classes\\.${ext}\\OpenWithProgids" "${assoc.progId}" ""`,
+			);
+		}
+		return lines.join("\n");
+	}).join("\n");
+	const fileAssocsUninstall = FILE_ASSOCIATIONS.map((assoc, idx) => {
+		const progIdKey = `Software\\Classes\\${assoc.progId}`;
+		const lines = [];
+		for (const ext of assoc.extensions) {
+			lines.push(
+				`  ReadRegStr $0 HKCU "Software\\Classes\\.${ext}" ""`,
+				`  StrCmp $0 "${assoc.progId}" 0 +2`,
+				`    DeleteRegValue HKCU "Software\\Classes\\.${ext}" ""`,
+				`  DeleteRegValue HKCU "Software\\Classes\\.${ext}\\OpenWithProgids" "${assoc.progId}"`,
+			);
+		}
+		lines.push(
+			`  ReadRegStr $0 HKCU "${progIdKey}\\shell\\open\\command" ""`,
+			`  StrCmp $0 '$\\"$INSTDIR\\Risuko.exe$\\" $\\"%1$\\"' 0 skip_assoc_${idx}`,
+			`  DeleteRegKey HKCU "${progIdKey}"`,
+			`  skip_assoc_${idx}:`,
+		);
+		return lines.join("\n");
+	}).join("\n");
 	const vars = {
 		ARCH: escapeNsis(arch),
 		BINARY: escapeNsis(binaryPath),
+		EXTRA_PROTOCOLS_INSTALL: extraProtocolsInstall,
+		EXTRA_PROTOCOLS_UNINSTALL: extraProtocolsUninstall,
+		FILE_ASSOCS_INSTALL: fileAssocsInstall,
+		FILE_ASSOCS_UNINSTALL: fileAssocsUninstall,
 		ICONS: iconPath
 			? `!define MUI_ICON "${escapeNsis(iconPath)}"\n!define MUI_UNICON "${escapeNsis(iconPath)}"`
 			: "",
@@ -504,22 +618,49 @@ export function bundleDesktop(options = {}) {
 				),
 			);
 		}
-		const iconFile = join(root, "crates", "icons", "128x128.png");
-		if (existsSync(iconFile)) {
-			copyFileSync(
-				iconFile,
-				join(
+		const iconSpecs = [
+			{
+				src: "32x32.png",
+				sub: ["32x32", "apps"],
+				dest: "app.risuko.Risuko.png",
+			},
+			{
+				src: "64x64.png",
+				sub: ["64x64", "apps"],
+				dest: "app.risuko.Risuko.png",
+			},
+			{
+				src: "128x128.png",
+				sub: ["128x128", "apps"],
+				dest: "app.risuko.Risuko.png",
+			},
+			{
+				src: "128x128@2x.png",
+				sub: ["256x256", "apps"],
+				dest: "app.risuko.Risuko.png",
+			},
+			{
+				src: "icon.svg",
+				sub: ["scalable", "apps"],
+				dest: "app.risuko.Risuko.svg",
+			},
+		];
+		for (const spec of iconSpecs) {
+			const srcFile = join(root, "crates", "icons", spec.src);
+			if (existsSync(srcFile)) {
+				const destDir = join(
 					stageDir,
 					"usr",
 					"share",
 					"icons",
 					"hicolor",
-					"128x128",
-					"apps",
-					"app.risuko.Risuko.png",
-				),
-			);
+					...spec.sub,
+				);
+				mkdirSync(destDir, { recursive: true });
+				copyFileSync(srcFile, join(destDir, spec.dest));
+			}
 		}
+		const iconFile = join(root, "crates", "icons", "128x128.png");
 
 		const appDir = join(linuxDir, "AppDir");
 		rmSync(appDir, { recursive: true, force: true });

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::{App, Global};
 use risuko_core::i18n::I18n;
-use risuko_core::utils::format::bytes_to_size;
+use risuko_core::utils::format::format_speed_precision;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -36,8 +36,11 @@ pub struct TrayGlobal {
     tray: TrayIcon,
     #[cfg(target_os = "macos")]
     base_icon: Icon,
+    #[cfg(target_os = "macos")]
+    active_icon: Icon,
     anchor: Arc<Mutex<Option<TrayAnchor>>>,
     last_tooltip: Mutex<String>,
+    last_speeds: Mutex<(u64, u64, bool)>,
     #[cfg(target_os = "macos")]
     last_icon_hash: Mutex<u64>,
 }
@@ -45,13 +48,13 @@ pub struct TrayGlobal {
 impl Global for TrayGlobal {}
 
 #[cfg(target_os = "macos")]
-fn decode_base_icon() -> Result<Icon, String> {
-    let (rgba, w, h) = render_tray_template_rgba()?;
+fn decode_base_icon(active: bool) -> Result<Icon, String> {
+    let (rgba, w, h) = render_tray_template_rgba(active)?;
     Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn decode_base_icon() -> Result<Icon, String> {
+fn decode_base_icon(_active: bool) -> Result<Icon, String> {
     let img = image::load_from_memory(TRAY_PNG)
         .map_err(|e| e.to_string())?
         .into_rgba8();
@@ -99,11 +102,13 @@ fn build_tray_menu(t: &I18n) -> Menu {
     menu
 }
 
-pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
-    let Ok(base_icon) = decode_base_icon() else {
+pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, _run_mode: i64, show_speedometer: bool) {
+    let Ok(base_icon) = decode_base_icon(false) else {
         tracing::warn!("Failed to decode tray icon");
         return;
     };
+    #[cfg(target_os = "macos")]
+    let active_icon = decode_base_icon(true).unwrap_or_else(|_| base_icon.clone());
     let menu = build_tray_menu(t);
     let anchor: Arc<Mutex<Option<TrayAnchor>>> = Arc::new(Mutex::new(None));
     let anchor_for_ev = anchor.clone();
@@ -113,7 +118,8 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
         if let TrayIconEvent::Click { rect, .. }
         | TrayIconEvent::DoubleClick { rect, .. }
         | TrayIconEvent::Enter { rect, .. }
-        | TrayIconEvent::Move { rect, .. } = &event
+        | TrayIconEvent::Move { rect, .. }
+        | TrayIconEvent::Leave { rect, .. } = &event
         {
             if let Ok(mut slot) = anchor_for_ev.lock() {
                 *slot = Some(TrayAnchor {
@@ -152,15 +158,24 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
     }));
 
     #[cfg(target_os = "macos")]
-    let initial_icon = base_icon.clone();
+    let initial_icon = if show_speedometer {
+        let (rgba, w, h) = render_speedometer_rgba(0, 0, false);
+        Icon::from_rgba(rgba, w, h).unwrap_or_else(|_| base_icon.clone())
+    } else {
+        base_icon.clone()
+    };
     #[cfg(not(target_os = "macos"))]
-    let initial_icon = base_icon;
+    let initial_icon = {
+        let _ = show_speedometer;
+        base_icon
+    };
 
+    let app_title = localized_app_name(t);
     let built = TrayIconBuilder::new()
         .with_id("main")
         .with_icon(initial_icon)
         .with_menu(Box::new(menu))
-        .with_tooltip("Risuko")
+        .with_tooltip(&app_title)
         .with_icon_as_template(cfg!(target_os = "macos"))
         .with_menu_on_left_click(false)
         .build();
@@ -171,14 +186,44 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n) {
                 tray,
                 #[cfg(target_os = "macos")]
                 base_icon,
+                #[cfg(target_os = "macos")]
+                active_icon,
                 anchor,
-                last_tooltip: Mutex::new("Risuko".to_string()),
+                last_tooltip: Mutex::new(app_title),
+                last_speeds: Mutex::new((0, 0, false)),
                 #[cfg(target_os = "macos")]
                 last_icon_hash: Mutex::new(0),
             });
+            update_tray_speed(cx, 0, 0, false, show_speedometer, t);
         }
         Err(e) => tracing::warn!("Tray icon setup skipped: {e}"),
     }
+}
+
+fn localized_app_name(t: &I18n) -> String {
+    let name = t.t("menu.app");
+    if name.trim().is_empty() || name == "menu.app" {
+        "Risuko".to_string()
+    } else {
+        name
+    }
+}
+
+pub fn set_tray_visible(cx: &App, _run_mode: i64) {
+    let Some(global) = cx.try_global::<TrayGlobal>() else {
+        return;
+    };
+    let _ = global.tray.set_visible(true);
+}
+
+pub fn refresh_tray_preferences(cx: &App, run_mode: i64, show_speedometer: bool, t: &I18n) {
+    set_tray_visible(cx, run_mode);
+    update_tray_labels(cx, t);
+    let (dl, ul, active) = cx
+        .try_global::<TrayGlobal>()
+        .and_then(|g| g.last_speeds.lock().ok().map(|s| *s))
+        .unwrap_or((0, 0, false));
+    update_tray_speed(cx, dl, ul, active, show_speedometer, t);
 }
 
 pub fn update_tray_labels(cx: &App, t: &I18n) {
@@ -192,22 +237,27 @@ pub fn update_tray_speed(
     cx: &App,
     download_speed: u64,
     upload_speed: u64,
+    active: bool,
     show_speedometer: bool,
     t: &I18n,
 ) {
     let Some(global) = cx.try_global::<TrayGlobal>() else {
         return;
     };
+    if let Ok(mut speeds) = global.last_speeds.lock() {
+        *speeds = (download_speed, upload_speed, active);
+    }
+    let app_name = localized_app_name(t);
+    let dl_str = format_speed_precision(download_speed, 1);
+    let ul_str = format_speed_precision(upload_speed, 1);
     let tooltip = if show_speedometer && (download_speed > 0 || upload_speed > 0) {
         format!(
-            "Risuko\n{}: {}/s  {}: {}/s",
+            "{app_name}\n{}: {dl_str}  {}: {ul_str}",
             t.t("task.task-download-speed"),
-            bytes_to_size(download_speed),
             t.t("task.task-upload-speed"),
-            bytes_to_size(upload_speed)
         )
     } else {
-        "Risuko".to_string()
+        app_name
     };
     if let Ok(mut last) = global.last_tooltip.lock() {
         if *last != tooltip {
@@ -220,23 +270,28 @@ pub fn update_tray_speed(
     {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         show_speedometer.hash(&mut hasher);
+        active.hash(&mut hasher);
         if show_speedometer {
-            bytes_to_size(download_speed).hash(&mut hasher);
-            bytes_to_size(upload_speed).hash(&mut hasher);
+            dl_str.hash(&mut hasher);
+            ul_str.hash(&mut hasher);
         }
         let hash = hasher.finish();
         if let Ok(mut last_hash) = global.last_icon_hash.lock() {
             if *last_hash != hash {
                 *last_hash = hash;
                 if show_speedometer {
-                    let (rgba, w, h) = render_speedometer_rgba(download_speed, upload_speed);
+                    let (rgba, w, h) =
+                        render_speedometer_rgba(download_speed, upload_speed, active);
                     if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
                         let _ = global.tray.set_icon_with_as_template(Some(icon), true);
                     }
                 } else {
-                    let _ = global
-                        .tray
-                        .set_icon_with_as_template(Some(global.base_icon.clone()), true);
+                    let icon = if active {
+                        global.active_icon.clone()
+                    } else {
+                        global.base_icon.clone()
+                    };
+                    let _ = global.tray.set_icon_with_as_template(Some(icon), true);
                 }
             }
         }

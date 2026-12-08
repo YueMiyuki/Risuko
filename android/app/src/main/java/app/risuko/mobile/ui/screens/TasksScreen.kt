@@ -321,10 +321,13 @@ fun TasksScreen(
                                             IconButton(onClick = { viewModel.pauseOrResumeTask(task) }) {
                                                 Icon(
                                                     if (isRunning) RisukoIcons.Pause else Icons.Default.PlayArrow,
-                                                    contentDescription = if (isRunning) {
-                                                        state.t("task.pause-task", "Pause")
-                                                    } else {
-                                                        state.t("task.resume-task", "Resume")
+                                                    contentDescription = when {
+                                                        task.status == "active" && task.isSeeding ->
+                                                            state.t("task.stop-seeding", "Stop seeding")
+                                                        isRunning ->
+                                                            state.t("task.pause-task", "Pause")
+                                                        else ->
+                                                            state.t("task.resume-task", "Resume")
                                                     },
                                                 )
                                             }

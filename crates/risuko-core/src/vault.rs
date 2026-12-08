@@ -343,6 +343,26 @@ impl VaultManager {
         self.remove_at(SINK_SERVICE, id)
     }
 
+    pub fn retire_legacy_saved_credentials(&self, ids: &[String]) -> Vec<String> {
+        let mut pending: Vec<String> = ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !self.enabled() || pending.is_empty() {
+            return pending;
+        }
+        while let Some(id) = pending.first() {
+            if let Err(err) = self.remove_at(SERVICE, id) {
+                tracing::warn!("Could not remove retired keychain entry, will retry: {err}");
+                break;
+            }
+            pending.remove(0);
+        }
+        pending
+    }
+
     fn put_at(&self, service: &str, account: &str, secrets: &Value) -> Result<(), String> {
         if !self.enabled() {
             return Err("vault not available".to_string());

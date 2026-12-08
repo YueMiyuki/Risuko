@@ -1981,7 +1981,7 @@ fn dispatch_method<'a>(
     })
 }
 
-fn enabled_features() -> Vec<&'static str> {
+pub fn enabled_features() -> Vec<&'static str> {
     vec![
         "HTTP",
         "HTTPS",

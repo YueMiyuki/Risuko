@@ -301,11 +301,18 @@ class MainActivity : ComponentActivity() {
         return try {
             val docId = DocumentsContract.getTreeDocumentId(uri)
             val parts = docId.split(":", limit = 2)
-            if (parts.size == 2 && parts[0].equals("primary", ignoreCase = true)) {
-                val base = Environment.getExternalStorageDirectory().absolutePath
-                if (parts[1].isEmpty()) base else "$base/${parts[1]}"
-            } else {
-                null
+            if (parts.size != 2) return null
+            val volume = parts[0]
+            val rel = parts[1].trim('/')
+            when {
+                volume.equals("primary", ignoreCase = true) -> {
+                    val base = Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
+                    if (rel.isEmpty()) base else "$base/$rel"
+                }
+                volume.isNotEmpty() && !volume.contains('/') && !volume.contains("..") -> {
+                    if (rel.isEmpty()) "/storage/$volume" else "/storage/$volume/$rel"
+                }
+                else -> null
             }
         } catch (_: Exception) {
             null
@@ -560,34 +567,137 @@ class MainActivity : ComponentActivity() {
         private fun tryRevealFolder(activity: MainActivity, path: String): String {
             val docId = buildExternalStorageDocId(path) ?: return "invalid_path"
             val authority = "com.android.externalstorage.documents"
-            val docUri = DocumentsContract.buildDocumentUri(authority, docId)
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val docUri = try {
+                DocumentsContract.buildDocumentUri(authority, docId)
+            } catch (e: Throwable) {
+                Log.w(REVEAL_TAG, "buildDocumentUri failed for docId=$docId", e)
+                return "uri_error:$docId"
             }
-            return try {
-                activity.startActivity(Intent.createChooser(intent, "Open folder with"))
-                "ok"
-            } catch (_: Exception) {
-                "no_handler"
+            val treeUri = try {
+                DocumentsContract.buildTreeDocumentUri(authority, docId)
+            } catch (e: Throwable) {
+                Log.w(REVEAL_TAG, "buildTreeDocumentUri failed for docId=$docId", e)
+                null
             }
+            val treeDocUri = treeUri?.let { tree ->
+                try {
+                    DocumentsContract.buildDocumentUriUsingTree(tree, docId)
+                } catch (e: Throwable) {
+                    Log.w(REVEAL_TAG, "buildDocumentUriUsingTree failed for docId=$docId", e)
+                    null
+                }
+            }
+
+            val dirMime = DocumentsContract.Document.MIME_TYPE_DIR
+            val newViewIntent: (Uri, String?) -> Intent = { target, mime ->
+                Intent(Intent.ACTION_VIEW).apply {
+                    if (mime != null) {
+                        setDataAndType(target, mime)
+                    } else {
+                        setData(target)
+                    }
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            data class Attempt(
+                val label: String,
+                val probe: Intent,
+                val launchFactory: () -> Intent,
+            )
+            val attempts = mutableListOf<Attempt>()
+            if (treeDocUri != null) {
+                attempts += Attempt(
+                    label = "tree-doc+dirmime",
+                    probe = newViewIntent(treeDocUri, dirMime),
+                    launchFactory = { newViewIntent(treeDocUri, dirMime) },
+                )
+                attempts += Attempt(
+                    label = "tree-doc+nomime",
+                    probe = newViewIntent(treeDocUri, null),
+                    launchFactory = { newViewIntent(treeDocUri, null) },
+                )
+            }
+            attempts += Attempt(
+                label = "doc+dirmime",
+                probe = newViewIntent(docUri, dirMime),
+                launchFactory = { newViewIntent(docUri, dirMime) },
+            )
+            attempts += Attempt(
+                label = "chooser+doc+dirmime",
+                probe = newViewIntent(docUri, dirMime),
+                launchFactory = {
+                    Intent.createChooser(newViewIntent(docUri, dirMime), "Open folder with").apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                },
+            )
+            attempts += Attempt(
+                label = "doc+nomime",
+                probe = newViewIntent(docUri, null),
+                launchFactory = { newViewIntent(docUri, null) },
+            )
+
+            var anyResolved = false
+            val errors = mutableListOf<String>()
+            for (attempt in attempts) {
+                val resolved = activity.packageManager.queryIntentActivities(attempt.probe, 0)
+                if (resolved.isEmpty()) {
+                    errors.add("${attempt.label}: no_handler")
+                    continue
+                }
+                anyResolved = true
+                try {
+                    activity.startActivity(attempt.launchFactory())
+                    return "ok"
+                } catch (e: Throwable) {
+                    Log.w(REVEAL_TAG, "${attempt.label} dispatch failed", e)
+                    errors.add("${attempt.label}: ${e.javaClass.simpleName}")
+                }
+            }
+            return if (!anyResolved) "no_handler" else errors.joinToString("; ")
         }
 
-        private fun buildExternalStorageDocId(path: String): String? {
+        internal fun buildExternalStorageDocId(
+            path: String,
+            primaryRootOverride: String? = null,
+        ): String? {
             if (path.isBlank()) return null
-            val root = runCatching { Environment.getExternalStorageDirectory().canonicalPath }
-                .getOrNull()
-                ?.trimEnd('/')
-                ?: return null
-            val canonical = runCatching { File(path).canonicalPath }
-                .getOrNull()
-                ?.trimEnd('/')
-                ?: path.trimEnd('/')
+            val primaryRoot = (
+                primaryRootOverride
+                    ?: runCatching { Environment.getExternalStorageDirectory().canonicalPath }.getOrNull()
+                    ?: "/storage/emulated/0"
+                ).trimEnd('/')
+            val normalized = if (primaryRootOverride != null) {
+                path.trimEnd('/')
+            } else {
+                runCatching { File(path).canonicalPath }.getOrNull()?.trimEnd('/') ?: path.trimEnd('/')
+            }
+            val emulatedPrefix = "/storage/emulated/0"
             return when {
-                canonical == root -> "primary:"
-                canonical.startsWith("$root/") -> {
-                    val rel = canonical.removePrefix("$root/").trimEnd('/')
+                normalized == primaryRoot -> "primary:"
+                normalized.startsWith("$primaryRoot/") -> {
+                    val rel = normalized.removePrefix("$primaryRoot/").trimEnd('/')
                     if (rel.isEmpty()) "primary:" else "primary:$rel"
+                }
+                normalized == emulatedPrefix -> "primary:"
+                normalized.startsWith("$emulatedPrefix/") -> {
+                    val rel = normalized.removePrefix("$emulatedPrefix/").trimEnd('/')
+                    if (rel.isEmpty()) "primary:" else "primary:$rel"
+                }
+                normalized.startsWith("/storage/") -> {
+                    val rest = normalized.removePrefix("/storage/").trimEnd('/')
+                    if (rest.isEmpty() || rest == "emulated" || rest.startsWith("emulated/")) {
+                        null
+                    } else {
+                        val slash = rest.indexOf('/')
+                        if (slash < 0) {
+                            "$rest:"
+                        } else {
+                            val volume = rest.substring(0, slash)
+                            val rel = rest.substring(slash + 1).trimEnd('/')
+                            if (rel.isEmpty()) "$volume:" else "$volume:$rel"
+                        }
+                    }
                 }
                 else -> null
             }

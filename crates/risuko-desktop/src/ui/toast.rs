@@ -1,15 +1,19 @@
 use std::future::Future;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
-use gpui_kit::component::notification::{Notification, NotificationType};
-use gpui_kit::component::{h_flex, WindowExt as _};
+use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, ClipboardItem, Context, Global, IntoElement as _, ParentElement as _,
-    SharedString, Styled as _, Window,
+    div, px, AnyElement, App, ClipboardItem, Context, Global, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::RisukoCore;
@@ -17,7 +21,7 @@ use risuko_core::RisukoCore;
 use crate::shell::os_services;
 use crate::ui::motion::spinning_icon;
 use crate::ui::run_on_core;
-use crate::ui::theme::RisukoPalette;
+use crate::ui::theme::{sp, RisukoPalette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -28,14 +32,56 @@ pub enum ToastKind {
 }
 
 impl ToastKind {
-    fn to_notification_type(self) -> NotificationType {
+    fn icon_name(self) -> IconName {
         match self {
-            Self::Info => NotificationType::Info,
-            Self::Success => NotificationType::Success,
-            Self::Warning => NotificationType::Warning,
-            Self::Error => NotificationType::Error,
+            Self::Info => IconName::Info,
+            Self::Success => IconName::CircleCheck,
+            Self::Warning => IconName::TriangleAlert,
+            Self::Error => IconName::CircleX,
         }
     }
+}
+
+fn render_toast_row(
+    seq: Option<u64>,
+    kind: ToastKind,
+    text: SharedString,
+    hovered: Option<Arc<AtomicBool>>,
+    cx: &App,
+) -> AnyElement {
+    let (_, _, fg) = RisukoPalette::current(cx).toast_colors(kind);
+    let suffix = seq.map_or_else(|| "static".to_string(), |s| s.to_string());
+    h_flex()
+        .id(SharedString::from(format!("toast-row-{suffix}")))
+        .flex_row_dir(cx)
+        .w_full()
+        .items_center()
+        .gap(px(10.))
+        .text_size(sp(13.))
+        .text_color(fg)
+        .when_some(hovered, |el, hov| {
+            el.on_hover(move |&h, _, _| hov.store(h, Ordering::Relaxed))
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("toast-icon-{suffix}")))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(kind.icon_name()).size(px(16.)).text_color(fg))
+                .test_support(),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("toast-text-{suffix}")))
+                .flex_1()
+                .min_w_0()
+                .child(text)
+                .test_support(),
+        )
+        .test_support()
+        .into_any_element()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,32 +94,107 @@ pub struct LastToast {
 impl Global for LastToast {}
 
 struct UpdateProgressNotification;
+struct TimedToast;
 
-fn record_toast(kind: ToastKind, message: SharedString, cx: &mut App) {
+const DEFAULT_TOAST_DURATION: Duration = Duration::from_millis(3000);
+
+fn record_toast(kind: ToastKind, message: SharedString, cx: &mut App) -> u64 {
     let seq = cx
         .try_global::<LastToast>()
         .map_or(1, |prev| prev.seq.wrapping_add(1));
     cx.set_global(LastToast { seq, kind, message });
+    seq
+}
+
+fn style_rich_toast(note: Notification, kind: ToastKind, cx: &App) -> Notification {
+    let (bg, border, fg) = RisukoPalette::current(cx).toast_colors(kind);
+    note.py(px(10.))
+        .px(px(14.))
+        .text_size(sp(13.))
+        .bg(bg)
+        .border_color(border)
+        .text_color(fg)
 }
 
 fn push_notification(mut note: Notification, window: &mut Window, cx: &mut App) {
     let vw = f32::from(window.viewport_size().width);
-    if vw > 0.0 && vw < 420.0 {
-        note = note.w(px((vw - 24.0).max(220.0)));
+    if vw > 0.0 && vw < 412.0 {
+        note = note.w(px((vw - 32.0).max(240.0)));
     }
     window.push_notification(note, cx);
 }
 
-pub fn push(kind: ToastKind, msg: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+fn spawn_hover_paused_dismiss(
+    key: gpui_kit::ElementId,
+    duration: Duration,
+    hovered: Arc<AtomicBool>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            let mut elapsed = Duration::ZERO;
+            let step = Duration::from_millis(200);
+            while elapsed < duration {
+                cx.background_executor().timer(step).await;
+                if !hovered.load(Ordering::Relaxed) {
+                    elapsed = elapsed.saturating_add(step);
+                }
+            }
+            let _ = cx.update(|window, cx| {
+                window.remove_notification1::<TimedToast>(key, cx);
+            });
+        })
+        .detach();
+}
+
+pub fn push_with_duration(
+    kind: ToastKind,
+    msg: impl Into<SharedString>,
+    duration: Duration,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let text: SharedString = msg.into();
     if text.trim().is_empty() {
         return;
     }
-    record_toast(kind, text.clone(), cx);
-    let note = Notification::new()
-        .with_type(kind.to_notification_type())
-        .message(text);
+    let seq = record_toast(kind, text.clone(), cx);
+    let key = gpui_kit::ElementId::NamedInteger("timed-toast".into(), seq);
+    if duration == Duration::from_secs(5) {
+        let msg_body = text;
+        let note = style_rich_toast(
+            Notification::new()
+                .id1::<TimedToast>(key)
+                .autohide(true)
+                .content(move |_, _, cx| {
+                    render_toast_row(Some(seq), kind, msg_body.clone(), None, cx)
+                }),
+            kind,
+            cx,
+        );
+        push_notification(note, window, cx);
+        return;
+    }
+    let hovered = Arc::new(AtomicBool::new(false));
+    let hov_cb = hovered.clone();
+    let msg_body = text;
+    let note = style_rich_toast(
+        Notification::new()
+            .id1::<TimedToast>(key.clone())
+            .autohide(false)
+            .content(move |_, _, cx| {
+                render_toast_row(Some(seq), kind, msg_body.clone(), Some(hov_cb.clone()), cx)
+            }),
+        kind,
+        cx,
+    );
     push_notification(note, window, cx);
+    spawn_hover_paused_dismiss(key, duration, hovered, window, cx);
+}
+
+pub fn push(kind: ToastKind, msg: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+    push_with_duration(kind, msg, DEFAULT_TOAST_DURATION, window, cx);
 }
 
 type ToastActionCb = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -85,26 +206,89 @@ pub fn error_with_action(
     window: &mut Window,
     cx: &mut App,
 ) {
+    error_with_action_for(
+        msg,
+        action_label,
+        Duration::from_secs(5),
+        on_action,
+        window,
+        cx,
+    );
+}
+
+pub fn error_with_action_for(
+    msg: impl Into<SharedString>,
+    action_label: impl Into<SharedString>,
+    duration: Duration,
+    on_action: impl Fn(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let text: SharedString = msg.into();
     if text.trim().is_empty() {
         return;
     }
     let label: SharedString = action_label.into();
     let cb: ToastActionCb = Rc::new(on_action);
-    record_toast(ToastKind::Error, text.clone(), cx);
-    let note = Notification::new()
-        .with_type(NotificationType::Error)
-        .message(text)
-        .action(move |_, _, cx| {
-            let cb = cb.clone();
-            Button::new("toast-action")
-                .label(label.clone())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cb(window, cx);
-                    this.dismiss(window, cx);
-                }))
-        });
+    let seq = record_toast(ToastKind::Error, text.clone(), cx);
+    let key = gpui_kit::ElementId::NamedInteger("timed-toast".into(), seq);
+    let hovered = Arc::new(AtomicBool::new(false));
+    let hov_cb = hovered.clone();
+    let note = style_rich_toast(
+        Notification::new()
+            .id1::<TimedToast>(key.clone())
+            .autohide(false)
+            .content(move |_, _, cx| {
+                let (_, border, fg) = RisukoPalette::current(cx).toast_colors(ToastKind::Error);
+                let hov = hov_cb.clone();
+                let cb = cb.clone();
+                v_flex()
+                    .id(SharedString::from(format!("toast-act-body-{seq}")))
+                    .w_full()
+                    .gap(px(8.))
+                    .text_size(sp(13.))
+                    .on_hover(move |&h, _, _| hov.store(h, Ordering::Relaxed))
+                    .child(
+                        h_flex()
+                            .flex_row_dir(cx)
+                            .w_full()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                Icon::new(ToastKind::Error.icon_name())
+                                    .size(px(16.))
+                                    .flex_shrink_0()
+                                    .text_color(fg),
+                            )
+                            .child(div().flex_1().min_w_0().text_color(fg).child(text.clone())),
+                    )
+                    .child(
+                        h_flex().flex_row_dir(cx).ps(px(26.), cx).child(
+                            div()
+                                .id(SharedString::from(format!("toast-action-{seq}")))
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(border)
+                                .text_color(fg)
+                                .font_medium()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cb(window, cx);
+                                    this.dismiss(window, cx);
+                                }))
+                                .child(label.clone()),
+                        ),
+                    )
+                    .into_any_element()
+            }),
+        ToastKind::Error,
+        cx,
+    );
     push_notification(note, window, cx);
+    spawn_hover_paused_dismiss(key, duration, hovered, window, cx);
 }
 
 pub fn update_progress(
@@ -117,39 +301,60 @@ pub fn update_progress(
     if text.trim().is_empty() {
         return;
     }
-    record_toast(finished.unwrap_or(ToastKind::Info), text.clone(), cx);
+    let _ = record_toast(finished.unwrap_or(ToastKind::Info), text.clone(), cx);
     let note = if let Some(done_kind) = finished {
-        Notification::new()
-            .id::<UpdateProgressNotification>()
-            .with_type(done_kind.to_notification_type())
-            .message(text)
-            .autohide(true)
+        let msg_body = text;
+        style_rich_toast(
+            Notification::new()
+                .id::<UpdateProgressNotification>()
+                .autohide(true)
+                .content(move |_, _, cx| {
+                    render_toast_row(None, done_kind, msg_body.clone(), None, cx)
+                }),
+            done_kind,
+            cx,
+        )
     } else {
         let label = text;
-        Notification::new()
-            .id::<UpdateProgressNotification>()
-            .autohide(false)
-            .content(move |_, _, cx| {
-                let palette = RisukoPalette::current(cx);
-                h_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(spinning_icon(
-                        IconName::RefreshCw,
-                        px(15.),
-                        palette.primary,
-                        "update-download-spin",
-                        cx,
-                    ))
-                    .child(div().flex_1().min_w_0().child(label.clone()))
-                    .into_any_element()
-            })
+        style_rich_toast(
+            Notification::new()
+                .id::<UpdateProgressNotification>()
+                .autohide(false)
+                .content(move |_, _, cx| {
+                    let palette = RisukoPalette::current(cx);
+                    h_flex()
+                        .flex_row_dir(cx)
+                        .w_full()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(spinning_icon(
+                            IconName::LoaderCircle,
+                            px(16.),
+                            palette.primary,
+                            "update-download-spin",
+                            cx,
+                        ))
+                        .child(div().flex_1().min_w_0().child(label.clone()))
+                        .into_any_element()
+                }),
+            ToastKind::Info,
+            cx,
+        )
     };
     push_notification(note, window, cx);
 }
 
 pub fn info(msg: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
     push(ToastKind::Info, msg, window, cx);
+}
+
+pub fn info_for(
+    msg: impl Into<SharedString>,
+    duration: Duration,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    push_with_duration(ToastKind::Info, msg, duration, window, cx);
 }
 
 pub fn success(msg: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
@@ -162,6 +367,15 @@ pub fn warning(msg: impl Into<SharedString>, window: &mut Window, cx: &mut App) 
 
 pub fn error(msg: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
     push(ToastKind::Error, msg, window, cx);
+}
+
+pub fn error_for(
+    msg: impl Into<SharedString>,
+    duration: Duration,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    push_with_duration(ToastKind::Error, msg, duration, window, cx);
 }
 
 pub fn copy_text(
@@ -188,7 +402,7 @@ pub fn open_url(url: &str, t: &I18n, window: &mut Window, cx: &mut App) -> bool 
 
 pub fn open_path(path: &str, task_name: &str, t: &I18n, window: &mut Window, cx: &mut App) {
     let p = Path::new(path);
-    if !p.exists() {
+    if !p.is_absolute() || !p.exists() {
         error(t.t("task.file-not-exist"), window, cx);
         return;
     }
@@ -203,15 +417,34 @@ pub fn open_path(path: &str, task_name: &str, t: &I18n, window: &mut Window, cx:
 }
 
 pub fn reveal_folder(path: &str, t: &I18n, window: &mut Window, cx: &mut App) {
-    let p = Path::new(path);
-    if !p.exists() && !p.parent().is_some_and(Path::exists) {
-        error(t.t("task.file-not-exist"), window, cx);
-        return;
+    reveal_folder_with_fallback(path, None, t, window, cx);
+}
+
+pub fn reveal_folder_with_fallback(
+    path: &str,
+    fallback_dir: Option<&str>,
+    t: &I18n,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let primary = path.trim();
+    let fallback = fallback_dir.map(str::trim).filter(|s| !s.is_empty());
+    if !primary.is_empty() {
+        let p = Path::new(primary);
+        if p.is_absolute()
+            && (p.exists() || p.parent().is_some_and(Path::exists))
+            && os_services::reveal_in_folder(p).is_ok()
+        {
+            return;
+        }
     }
-    match os_services::reveal_in_folder(p) {
-        Ok(()) => info(t.t("task.show-in-folder"), window, cx),
-        Err(e) => error(e, window, cx),
+    if let Some(dir) = fallback.filter(|d| *d != primary) {
+        let fp = Path::new(dir);
+        if fp.is_absolute() && fp.exists() && os_services::reveal_in_folder(fp).is_ok() {
+            return;
+        }
     }
+    error(t.t("task.file-not-exist"), window, cx);
 }
 
 pub enum CoreOutcome<T> {

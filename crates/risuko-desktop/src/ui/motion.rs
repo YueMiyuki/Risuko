@@ -6,8 +6,10 @@ use gpui_kit::base::motion::{transition, Presence, PresenceSample, Transition, T
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, radians, relative, Animation, AnimationExt as _, App, Div, ElementId, Hsla,
-    IntoElement, Pixels, Styled, Window,
+    div, px, radians, relative, size, Animation, AnimationExt as _, AnyElement, App,
+    AvailableSpace, Bounds, ContentMask, Display, Div, Element, ElementId, FlexDirection,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels,
+    Style, Styled, Transformation, Window,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +18,40 @@ pub enum EnterPreset {
     HeaderEnter,
     Fade,
     PromptIn,
+    FlyoutIn,
+    SlideLeft,
+    SlideRight,
+}
+
+pub fn directional_icon(icon: IconName, rtl: bool) -> IconName {
+    if !rtl {
+        return icon;
+    }
+    if icon == IconName::ChevronRight {
+        IconName::ChevronLeft
+    } else if icon == IconName::ChevronLeft {
+        IconName::ChevronRight
+    } else if icon == IconName::ArrowRight {
+        IconName::ArrowLeft
+    } else if icon == IconName::ArrowLeft {
+        IconName::ArrowRight
+    } else {
+        icon
+    }
+}
+
+pub fn rtl_icon(icon: IconName, rtl: bool) -> Icon {
+    let mapped = directional_icon(icon, rtl);
+    let ic = Icon::new(mapped);
+    if rtl && (icon == IconName::ExternalLink || icon == IconName::LogIn) {
+        ic.transform(Transformation::scale(size(-1.0, 1.0)))
+    } else {
+        ic
+    }
+}
+
+pub fn share_ease_out() -> impl Fn(f32) -> f32 + 'static {
+    cubic_bezier(0.22, 0.61, 0.36, 1.0)
 }
 
 pub fn risuko_ease_out() -> impl Fn(f32) -> f32 + 'static {
@@ -35,18 +71,30 @@ pub fn mo_enter<E: IntoElement + Styled + 'static>(
     if cx.reduce_motion() {
         return el.into_any_element();
     }
-    let (ms, y) = match preset {
-        EnterPreset::TabEnter => (200, 5.),
-        EnterPreset::HeaderEnter => (180, -5.),
-        EnterPreset::Fade => (150, 0.),
-        EnterPreset::PromptIn => (160, -6.),
+    let (ms, x, y) = match preset {
+        EnterPreset::TabEnter => (200, 0., 5.),
+        EnterPreset::HeaderEnter => (180, 0., -5.),
+        EnterPreset::Fade => (150, 0., 0.),
+        EnterPreset::PromptIn => (160, 0., -6.),
+        EnterPreset::FlyoutIn => (180, 0., -6.),
+        EnterPreset::SlideLeft => (240, 16., 0.),
+        EnterPreset::SlideRight => (240, -16., 0.),
     };
-    EffectTransition::new(Duration::from_millis(ms))
-        .ease(risuko_ease_out())
-        .fade(0.0, 1.0)
-        .slide_y(px(y), px(0.))
-        .apply(el.relative(), id)
-        .into_any_element()
+    let is_slide = matches!(preset, EnterPreset::SlideLeft | EnterPreset::SlideRight);
+    let mut anim = EffectTransition::new(Duration::from_millis(ms))
+        .ease(if is_slide {
+            cubic_bezier(0.22, 0.61, 0.36, 1.0)
+        } else {
+            cubic_bezier(0.25, 1.0, 0.5, 1.0)
+        })
+        .fade(0.0, 1.0);
+    if x != 0. {
+        anim = anim.slide_x(px(x), px(0.));
+    }
+    if y != 0. {
+        anim = anim.slide_y(px(y), px(0.));
+    }
+    anim.apply(el.relative(), id).into_any_element()
 }
 
 pub fn page_swap<T: Copy + Eq + 'static>(
@@ -240,8 +288,161 @@ pub fn spinning_icon(
     }
     base.with_animation(
         id,
-        Animation::new(Duration::from_millis(850)).repeat(),
+        Animation::new(Duration::from_millis(750)).repeat(),
         |ic, delta| ic.rotate(radians(delta * std::f32::consts::TAU)),
     )
     .into_any_element()
+}
+
+pub struct SmoothHeight {
+    id: ElementId,
+    ms: u64,
+    child: AnyElement,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SmoothHeightState {
+    measured: Option<Pixels>,
+}
+
+impl SmoothHeight {
+    pub fn new(id: impl Into<ElementId>, ms: u64, child: impl IntoElement) -> Self {
+        Self {
+            id: id.into(),
+            ms,
+            child: div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(child)
+                .into_any_element(),
+        }
+    }
+}
+
+impl Element for SmoothHeight {
+    type RequestLayoutState = Option<(Pixels, Pixels)>;
+    type PrepaintState = bool;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            flex_shrink: 0.0,
+            ..Style::default()
+        };
+        style.size.width = relative(1.0).into();
+        if cx.reduce_motion() {
+            let child_id = self.child.request_layout(window, cx);
+            return (window.request_layout(style, [child_id], cx), None);
+        }
+        let measured = global_id.and_then(|gid| {
+            window.with_element_state(gid, |state: Option<SmoothHeightState>, _| {
+                let state = state.unwrap_or_default();
+                (state.measured, state)
+            })
+        });
+        let Some(target) = measured else {
+            let child_id = self.child.request_layout(window, cx);
+            return (window.request_layout(style, [child_id], cx), None);
+        };
+        let current = smooth_px((self.id.clone(), "h"), target, self.ms, window, cx);
+        style.size.height = current.into();
+        (
+            window.request_layout(style, None, cx),
+            Some((current, target)),
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        mode: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        match *mode {
+            None => {
+                self.child.prepaint(window, cx);
+                if !cx.reduce_motion() {
+                    let h = bounds.size.height;
+                    let _ = smooth_px((self.id.clone(), "h"), h, self.ms, window, cx);
+                    if let Some(gid) = global_id {
+                        window.with_element_state(gid, |state: Option<SmoothHeightState>, _| {
+                            let mut state = state.unwrap_or_default();
+                            state.measured = Some(h);
+                            ((), state)
+                        });
+                    }
+                }
+                false
+            }
+            Some((current, target)) => {
+                let measured = self.child.layout_as_root(
+                    size(
+                        AvailableSpace::Definite(bounds.size.width),
+                        AvailableSpace::MinContent,
+                    ),
+                    window,
+                    cx,
+                );
+                let changed = (f32::from(measured.height) - f32::from(target)).abs() > 0.5;
+                if changed {
+                    if let Some(gid) = global_id {
+                        window.with_element_state(gid, |state: Option<SmoothHeightState>, _| {
+                            let mut state = state.unwrap_or_default();
+                            state.measured = Some(measured.height);
+                            ((), state)
+                        });
+                    }
+                    let _ = smooth_px((self.id.clone(), "h"), measured.height, self.ms, window, cx);
+                    window.request_animation_frame();
+                }
+                let clip = changed || (f32::from(current) - f32::from(measured.height)).abs() > 0.5;
+                if clip {
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        self.child.prepaint_at(bounds.origin, window, cx);
+                    });
+                } else {
+                    self.child.prepaint_at(bounds.origin, window, cx);
+                }
+                clip
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        clip: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if *clip {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                self.child.paint(window, cx);
+            });
+        } else {
+            self.child.paint(window, cx);
+        }
+    }
 }

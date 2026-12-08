@@ -1,25 +1,32 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::MotionReveal;
-use gpui_kit::base::ElementExt as _;
+use gpui_kit::base::{ElementExt as _, LogicalStyledExt as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext as _, Div, FocusHandle, InteractiveElement as _,
-    IntoElement, Orientation, ParentElement as _, Role, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, Window,
+    div, hsla, point, px, AnyElement, App, AppContext as _, BoxShadow, Div, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, Orientation, ParentElement as _, Pixels,
+    Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window,
 };
-use risuko_core::i18n::I18n;
-use risuko_core::utils::format::{bytes_to_size, format_eta};
+use risuko_core::i18n::{ltr_value, I18n};
+use risuko_core::utils::format::{
+    bytes_to_size, bytes_to_size_precision, format_eta_localized, format_progress_percent,
+};
 
 use super::action::{Dispatch, TaskMove, WorkspaceAction};
-use super::model::{format_scheduled_start, RowDoubleClick, TaskItem, TaskStatus, TaskToggleOp};
-use super::motion::{inline_presence, pulsing_dot, smooth_f32};
-use super::theme::RisukoPalette;
-use super::widgets::{pill_badge, progress_bar};
+use super::model::{
+    format_scheduled_start, MirrorItem, RowDoubleClick, TaskItem, TaskStatus, TaskToggleOp,
+};
+use super::motion::{directional_icon, inline_presence, pulsing_dot, smooth_f32};
+use super::theme::{sp, tabular_nums, RisukoPalette};
+use super::widgets::{pill_badge, progress_bar, smooth_progress_bar, IconBtn};
 use super::{icon_button, TaskDensity};
 
 #[derive(Clone)]
@@ -116,6 +123,7 @@ pub struct TaskRowProps<'a> {
     pub files_collapsed: bool,
     pub density: TaskDensity,
     pub reorder: Option<(ReorderPage, usize)>,
+    pub suppress_click: Option<Rc<Cell<bool>>>,
 }
 
 fn toggle_icon(op: TaskToggleOp) -> IconName {
@@ -157,6 +165,15 @@ fn row_action_btn(
         .into_any_element()
 }
 
+fn tag_colors(tag: &str) -> (Hsla, Hsla) {
+    let mut hash: i32 = 0;
+    for unit in tag.encode_utf16() {
+        hash = i32::from(unit).wrapping_add(hash.wrapping_shl(5).wrapping_sub(hash));
+    }
+    let hue = (hash.unsigned_abs() % 360) as f32 / 360.0;
+    (hsla(hue, 0.45, 0.45, 1.0), hsla(hue, 0.60, 0.50, 0.14))
+}
+
 fn render_delete_action_btn(
     task: &TaskItem,
     t: &I18n,
@@ -165,32 +182,30 @@ fn render_delete_action_btn(
 ) -> impl IntoElement {
     let g_del = task.gid.clone();
     let d_del = dispatch.clone();
-    let del_key = if matches!(
-        task.status,
-        TaskStatus::Complete | TaskStatus::Error { .. } | TaskStatus::Removed
-    ) {
+    let del_key = if task.status.is_record() {
         "task.remove-record"
     } else {
         "task.delete-task"
     };
-    icon_button(
+    IconBtn::new(
         SharedString::from(format!("delete-{}", task.gid)),
-        t.t(del_key),
-        24.,
+        IconName::Trash,
     )
-    .text_color(palette.danger)
+    .size_px(24., 13.)
+    .danger()
+    .tooltip(t.t(del_key))
     .on_click(move |ev, window, cx| {
         cx.stop_propagation();
         d_del(
             WorkspaceAction::DeleteTask {
                 gid: g_del.clone(),
-                skip_confirm: ev.modifiers().shift,
+                delete_files: ev.modifiers().shift,
             },
             window,
             cx,
         );
     })
-    .child(Icon::new(IconName::Trash).size(px(13.)))
+    .render(palette)
 }
 
 fn render_row_actions(
@@ -200,30 +215,44 @@ fn render_row_actions(
     t: &I18n,
     palette: RisukoPalette,
     dispatch: &Dispatch,
+    cx: &App,
 ) -> Stateful<Div> {
     let op = task.status.primary_toggle_op();
+    let is_complete = matches!(task.status, TaskStatus::Complete);
     let (gid_t, name_t) = (task.gid.clone(), task.name.clone());
+    let d_tog = dispatch.clone();
+    let toggle_btn = icon_button(
+        SharedString::from(format!("toggle-{}", task.gid)),
+        t.t(toggle_label_key(op)),
+        24.,
+    )
+    .text_color(palette.text_2)
+    .on_click(move |ev, window, cx| {
+        cx.stop_propagation();
+        d_tog(
+            WorkspaceAction::ToggleTask {
+                gid: gid_t.clone(),
+                name: name_t.clone(),
+                op,
+                show_restart_dialog: op == TaskToggleOp::Restart
+                    && (is_complete || ev.modifiers().alt),
+            },
+            window,
+            cx,
+        );
+    })
+    .child(Icon::new(toggle_icon(op)).size(px(13.)));
+
     let mut row = h_flex()
         .id(SharedString::from(format!("actions-{}", task.gid)))
+        .flex_row_dir(cx)
         .track_focus(actions_focus)
         .h(px(18.))
         .items_center()
         .gap(px(1.))
         .flex_shrink_0()
         .opacity(opacity)
-        .child(row_action_btn(
-            "toggle",
-            &task.gid,
-            t.t(toggle_label_key(op)),
-            toggle_icon(op),
-            palette,
-            dispatch,
-            move || WorkspaceAction::ToggleTask {
-                gid: gid_t.clone(),
-                name: name_t.clone(),
-                op,
-            },
-        ));
+        .child(toggle_btn);
 
     if task.status.can_edit() {
         let g = task.gid.clone();
@@ -254,7 +283,9 @@ fn render_row_actions(
             move || WorkspaceAction::ScheduleTask(g.clone()),
         ));
     }
+    row = row.child(render_delete_action_btn(task, t, palette, dispatch));
     if let Some(path) = task.primary_path.clone() {
+        let fallback_dir = (!task.dir.is_empty()).then(|| task.dir.clone());
         row = row.child(row_action_btn(
             "folder",
             &task.gid,
@@ -262,7 +293,10 @@ fn render_row_actions(
             IconName::Folder,
             palette,
             dispatch,
-            move || WorkspaceAction::RevealFolder(path.clone()),
+            move || WorkspaceAction::RevealFolder {
+                path: path.clone(),
+                fallback_dir: fallback_dir.clone(),
+            },
         ));
     }
     if let Some(uri) = task.copy_uri.clone() {
@@ -287,64 +321,211 @@ fn render_row_actions(
         dispatch,
         move || WorkspaceAction::OpenDetail(g_det.clone()),
     ))
-    .child(render_delete_action_btn(task, t, palette, dispatch))
 }
 
-fn render_meta_line(task: &TaskItem, t: &I18n, palette: RisukoPalette) -> Div {
+fn render_meta_right(
+    task: &TaskItem,
+    wide: bool,
+    t: &I18n,
+    palette: RisukoPalette,
+    cx: &App,
+) -> Div {
+    let is_seeder = matches!(task.status, TaskStatus::Active { seeding: true });
+    let loc = t.locale();
+    let mut right = h_flex()
+        .flex_row_dir(cx)
+        .items_center()
+        .gap(px(8.))
+        .flex_shrink_0();
+    if task.uploads {
+        right = right.child(
+            h_flex()
+                .items_center()
+                .gap(px(2.))
+                .text_color(palette.status_seeding)
+                .child(Icon::new(IconName::ArrowUp).size(px(10.)))
+                .child(ltr_value(
+                    loc,
+                    &format!("{}/s", bytes_to_size(task.upload_speed)),
+                )),
+        );
+    }
+    if !is_seeder {
+        right = right.child(
+            h_flex()
+                .items_center()
+                .gap(px(2.))
+                .text_color(palette.status_active)
+                .child(Icon::new(IconName::ArrowDown).size(px(10.)))
+                .child(ltr_value(
+                    loc,
+                    &format!("{}/s", bytes_to_size(task.download_speed)),
+                )),
+        );
+    }
+    if wide && !is_seeder && task.download_speed > 0 && task.total_length > task.completed_length {
+        let eta = format_eta_localized(
+            task.total_length - task.completed_length,
+            task.download_speed,
+            t,
+        );
+        if !eta.is_empty() {
+            right = right.child(format!("{} {eta}", t.t("task.remaining-prefix")));
+        }
+    }
+    if wide && task.is_bt {
+        right = right.child(
+            h_flex()
+                .items_center()
+                .gap(px(2.))
+                .child(Icon::new(IconName::Magnet).size(px(10.)))
+                .child(task.num_seeders.to_string()),
+        );
+    }
+    if wide {
+        right = right.child(
+            h_flex()
+                .items_center()
+                .gap(px(2.))
+                .child(Icon::new(IconName::Network).size(px(10.)))
+                .child(task.connections.to_string()),
+        );
+    }
+    right
+}
+
+fn render_meta_line(
+    task: &TaskItem,
+    win_w: Pixels,
+    t: &I18n,
+    palette: RisukoPalette,
+    cx: &App,
+) -> Div {
+    let is_active = matches!(task.status, TaskStatus::Active { .. });
+    let loc = t.locale();
+    let pct_text = ltr_value(
+        loc,
+        &format_progress_percent(task.total_length, task.completed_length),
+    );
     let size_text = if task.total_length > 0 {
-        format!(
-            "{} / {}",
-            bytes_to_size(task.completed_length),
-            bytes_to_size(task.total_length)
+        ltr_value(
+            loc,
+            &format!(
+                "{} / {}",
+                bytes_to_size_precision(task.completed_length, 2),
+                bytes_to_size_precision(task.total_length, 2)
+            ),
         )
     } else if task.completed_length > 0 {
-        bytes_to_size(task.completed_length)
+        ltr_value(loc, &bytes_to_size_precision(task.completed_length, 2))
     } else {
         String::new()
     };
-    let sched = format_scheduled_start(task.status.scheduled_start());
-    let mut meta = h_flex()
+    let mut left = h_flex()
+        .flex_row_dir(cx)
         .items_center()
-        .flex_wrap()
         .gap(px(8.))
-        .text_size(px(11.5))
-        .text_color(palette.text_3);
+        .min_w_0()
+        .child(
+            div()
+                .font_medium()
+                .text_color(palette.text_2)
+                .child(pct_text),
+        );
     if !size_text.is_empty() {
-        meta = meta.child(size_text);
+        left = left.child(size_text);
     }
-    if task.download_speed > 0 {
-        meta = meta.child(
+    if let Some(when) = format_scheduled_start(task.status.scheduled_start()) {
+        left = left.child(div().text_color(palette.status_scheduled).child(when));
+    }
+    if let Some(err) = task.display_error_message(t) {
+        left = left.child(div().text_color(palette.danger).truncate().child(err));
+    }
+
+    h_flex()
+        .flex_row_dir(cx)
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .text_size(sp(11.5))
+        .font_features(tabular_nums())
+        .text_color(palette.text_3)
+        .child(left)
+        .when(is_active, |el| {
+            el.child(render_meta_right(task, win_w >= px(792.), t, palette, cx))
+        })
+}
+
+fn render_bt_file_row(
+    gid: &str,
+    f: &super::model::TaskFile,
+    status: &TaskStatus,
+    loc: &str,
+    palette: RisukoPalette,
+    cx: &App,
+) -> Div {
+    let frac = if f.length > 0 {
+        (f.completed_length as f32 / f.length as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let done = f.length > 0 && f.completed_length >= f.length;
+    let bar_col = if done {
+        palette.status_complete
+    } else {
+        status.bar_color(&palette)
+    };
+    let path_tip = SharedString::from(if f.path.is_empty() {
+        f.name.clone()
+    } else {
+        f.path.clone()
+    });
+    v_flex()
+        .gap(px(3.))
+        .child(
+            h_flex()
+                .flex_row_dir(cx)
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .text_size(sp(11.))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("bt-file-lbl-{gid}-{}", f.index)))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette.text_2)
+                        .when(done, |el| el.opacity(0.7))
+                        .tooltip(move |w, cx| Tooltip::new(path_tip.clone()).build(w, cx))
+                        .tooltip_show_delay(Duration::from_millis(300))
+                        .child(f.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(palette.text_3)
+                        .when(done, |el| el.opacity(0.7))
+                        .child(ltr_value(
+                            loc,
+                            &format_progress_percent(f.length, f.completed_length),
+                        )),
+                ),
+        )
+        .child(progress_bar(frac, bar_col, 3., palette))
+        .child(
             div()
-                .text_color(palette.status_active)
-                .child(format!("↓ {}/s", bytes_to_size(task.download_speed))),
-        );
-    }
-    if task.upload_speed > 0 {
-        meta = meta.child(
-            div()
-                .text_color(palette.status_seeding)
-                .child(format!("↑ {}/s", bytes_to_size(task.upload_speed))),
-        );
-    }
-    if task.download_speed > 0 && task.total_length > task.completed_length {
-        let eta = format_eta(
-            task.total_length - task.completed_length,
-            task.download_speed,
-        );
-        meta = meta.child(format!("{} {eta}", t.t("task.remaining-prefix")));
-    }
-    if let Some(when) = sched {
-        meta = meta.child(div().text_color(palette.status_scheduled).child(when));
-    }
-    if let Some(err) = task.status.error_message() {
-        meta = meta.child(
-            div()
-                .text_color(palette.danger)
-                .truncate()
-                .child(err.to_string()),
-        );
-    }
-    meta
+                .text_size(sp(10.5))
+                .text_color(palette.text_3)
+                .child(ltr_value(
+                    loc,
+                    &format!(
+                        "{} / {}",
+                        bytes_to_size(f.completed_length),
+                        bytes_to_size(f.length)
+                    ),
+                )),
+        )
 }
 
 fn render_bt_files(
@@ -359,6 +540,7 @@ fn render_bt_files(
     if !task.is_bt || task.files.len() <= 1 {
         return None;
     }
+    let selected_files: Vec<_> = task.files.iter().filter(|f| f.selected).collect();
     let gid = task.gid.clone();
     let d = dispatch.clone();
     let open = !collapsed;
@@ -372,15 +554,16 @@ fn render_bt_files(
     );
     let label = t.t_args(
         "task.bt-files-count",
-        &[("count", &task.files.len().to_string())],
+        &[("count", &selected_files.len().to_string())],
     );
     let mut wrap = v_flex().mt(px(4.)).gap(px(4.)).child(
         h_flex()
             .id(SharedString::from(format!("bt-files-toggle-{}", task.gid)))
+            .flex_row_dir(cx)
             .items_center()
             .gap(px(4.))
             .cursor_pointer()
-            .text_size(px(11.))
+            .text_size(sp(11.))
             .text_color(palette.text_3)
             .hover(|s| s.text_color(palette.text_1))
             .on_click(move |_, window, cx| {
@@ -391,46 +574,31 @@ fn render_bt_files(
                 Icon::new(if open {
                     IconName::ChevronDown
                 } else {
-                    IconName::ChevronRight
+                    directional_icon(IconName::ChevronRight, t.is_rtl())
                 })
-                .size(px(11.)),
+                .size(px(12.)),
             )
             .child(label),
     );
     if sample.should_render() {
+        let loc = t.locale();
         let mut list = v_flex()
-            .pl(px(14.))
-            .gap(px(3.))
+            .id(SharedString::from(format!("bt-files-list-{}", task.gid)))
+            .ps(px(14.), cx)
+            .max_h(px(168.))
+            .gap(px(5.))
             .opacity(sample.progress.clamp(0.0, 1.0));
-        for f in task.files.iter().take(12) {
-            let frac = if f.length > 0 {
-                (f.completed_length as f32 / f.length as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            list = list.child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .text_size(px(11.))
-                    .text_color(palette.text_2)
-                    .child(div().flex_1().min_w_0().truncate().child(f.name.clone()))
-                    .child(
-                        div()
-                            .w(px(64.))
-                            .child(progress_bar(frac, palette.primary, 3., palette)),
-                    )
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .text_right()
-                            .text_color(palette.text_3)
-                            .child(bytes_to_size(f.length)),
-                    ),
-            );
+        for f in selected_files {
+            list = list.child(render_bt_file_row(
+                &task.gid,
+                f,
+                &task.status,
+                loc,
+                palette,
+                cx,
+            ));
         }
-        wrap = wrap.child(list);
+        wrap = wrap.child(list.overflow_y_scrollbar());
     }
     Some(wrap)
 }
@@ -461,8 +629,9 @@ fn render_drag_handle(
             .items_center()
             .justify_center()
             .text_color(palette.text_3)
-            .opacity(0.0)
-            .group_hover(group.clone(), |s| s.opacity(0.55))
+            .opacity(if props.selected { 0.55 } else { 0.0 })
+            .group_hover(group.clone(), |s| s.opacity(0.65))
+            .hover(|s| s.opacity(1.0))
             .focusable()
             .tab_stop(true)
             .role(Role::Slider)
@@ -472,7 +641,8 @@ fn render_drag_handle(
             .aria_max_numeric_value(total as f64)
             .aria_numeric_value(pos as f64)
             .cursor_grab()
-            .focus(move |s| s.opacity(1.).text_color(palette.primary))
+            .focus_visible(move |s| s.opacity(1.).text_color(palette.primary))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .on_drag(drag, move |_, _, _, cx| {
                 cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(label.clone()))
@@ -507,23 +677,33 @@ fn render_row_header(
     cx: &App,
 ) -> Div {
     let task = props.task;
+    let should_pulse = matches!(task.status, TaskStatus::Active { seeding: false })
+        && (task.download_speed > 0 || task.upload_speed > 0);
+    let display_name = if task.name.is_empty() {
+        t.t("task.get-task-name")
+    } else {
+        task.name.clone()
+    };
+    let name_tip = SharedString::from(display_name.clone());
     let dot = pulsing_dot(
         div()
-            .w(px(7.))
-            .h(px(7.))
+            .w(px(8.))
+            .h(px(8.))
             .rounded_full()
             .flex_shrink_0()
             .bg(task.status.dot_color(&palette)),
         SharedString::from(format!("dot-{}", task.gid)),
-        matches!(task.status, TaskStatus::Active { .. }),
+        should_pulse,
         cx,
     );
     let mut header = h_flex()
+        .flex_row_dir(cx)
         .items_center()
         .justify_between()
         .gap(px(8.))
         .child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(px(7.))
                 .flex_1()
@@ -537,13 +717,15 @@ fn render_row_header(
                 .child(dot)
                 .child(
                     div()
-                        .flex_1()
+                        .id(SharedString::from(format!("task-name-{}", task.gid)))
                         .min_w_0()
                         .truncate()
-                        .text_size(px(13.))
+                        .text_size(sp(13.))
                         .font_medium()
                         .text_color(palette.text_1)
-                        .child(task.name.clone()),
+                        .tooltip(move |w, cx| Tooltip::new(name_tip.clone()).build(w, cx))
+                        .tooltip_show_delay(Duration::from_millis(300))
+                        .child(display_name),
                 )
                 .child(pill_badge(
                     task.protocol.label(),
@@ -551,7 +733,8 @@ fn render_row_header(
                     palette.surface_2,
                 ))
                 .when_some(task.tag.clone(), |el, tag| {
-                    el.child(pill_badge(tag, palette.primary, palette.primary_soft))
+                    let (fg, bg) = tag_colors(&tag);
+                    el.child(pill_badge(tag, fg, bg))
                 }),
         )
         .child(actions);
@@ -564,6 +747,102 @@ fn render_row_header(
         header = header.child(pill_badge(count_lbl, palette.text_2, palette.surface_2));
     }
     header
+}
+
+fn mirror_row_view(
+    idx: usize,
+    m: &MirrorItem,
+    task: &TaskItem,
+    t: &I18n,
+    palette: RisukoPalette,
+    cx: &App,
+) -> Div {
+    let is_active = matches!(task.status, TaskStatus::Active { .. });
+    let is_failing = m.status.eq_ignore_ascii_case("failing");
+    let is_idle = m.status.eq_ignore_ascii_case("idle");
+    let frac = if task.total_length > 0 {
+        (m.completed_length as f32 / task.total_length as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_col = if is_failing {
+        palette.status_error
+    } else if is_active && is_idle {
+        palette.text_3
+    } else {
+        task.status.bar_color(&palette)
+    };
+    let uri_tip = SharedString::from(m.uri.clone());
+    let conn_tip = SharedString::from(t.t("task.task-connections"));
+    let loc = t.locale();
+    let mut meta = h_flex()
+        .flex_row_dir(cx)
+        .items_center()
+        .gap(px(8.))
+        .text_size(sp(10.5))
+        .font_features(tabular_nums())
+        .text_color(palette.text_3)
+        .child(ltr_value(loc, &bytes_to_size(m.completed_length)));
+    if is_failing {
+        meta = meta.child(
+            div()
+                .text_color(palette.danger)
+                .child(t.t("task.mirror-failing")),
+        );
+    } else if is_active && is_idle {
+        meta = meta.child(t.t("task.mirror-idle"));
+    } else if is_active {
+        meta = meta
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(Icon::new(IconName::ArrowDown).size(px(10.)))
+                    .child(ltr_value(
+                        loc,
+                        &format!("{}/s", bytes_to_size(m.download_speed)),
+                    )),
+            )
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "mirror-conn-{}-{idx}",
+                        task.gid
+                    )))
+                    .items_center()
+                    .gap(px(2.))
+                    .tooltip(move |w, cx| Tooltip::new(conn_tip.clone()).build(w, cx))
+                    .tooltip_show_delay(Duration::from_millis(300))
+                    .child(Icon::new(IconName::Network).size(px(10.)))
+                    .child(m.connections.to_string()),
+            );
+    }
+    v_flex()
+        .gap(px(3.))
+        .child(
+            h_flex()
+                .flex_row_dir(cx)
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .text_size(sp(11.))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("mirror-lbl-{}-{idx}", task.gid)))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(palette.text_2)
+                        .tooltip(move |w, cx| Tooltip::new(uri_tip.clone()).build(w, cx))
+                        .tooltip_show_delay(Duration::from_millis(300))
+                        .child(m.label.clone()),
+                )
+                .child(div().flex_shrink_0().text_color(palette.text_3).child(
+                    format_progress_percent(task.total_length, m.completed_length),
+                )),
+        )
+        .child(progress_bar(frac, bar_col, 3., palette))
+        .child(meta)
 }
 
 fn render_selected_mirrors(
@@ -593,59 +872,26 @@ fn render_selected_mirrors(
         .on_click(|_, _, cx| cx.stop_propagation())
         .mt(px(4.))
         .pt(px(6.))
+        .ps(px(14.), cx)
         .border_t_1()
         .border_color(palette.border)
-        .gap(px(3.))
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(palette.text_3)
-                .child(t.t_args(
-                    "task.mirror-sources",
-                    &[("count", &task.mirrors.len().to_string())],
-                )),
-        );
-    for m in task.mirrors.iter().take(6) {
-        let status = if m.status.is_empty() {
-            "waiting"
-        } else {
-            m.status.as_str()
-        };
-        let active = status.eq_ignore_ascii_case("used");
-        sub = sub.child(
-            h_flex()
-                .justify_between()
-                .gap(px(8.))
-                .text_size(px(11.))
-                .text_color(if active {
-                    palette.text_1
-                } else {
-                    palette.text_2
-                })
-                .child(div().flex_1().min_w_0().truncate().child(m.uri.clone()))
-                .child(
-                    div()
-                        .text_color(if active {
-                            palette.primary
-                        } else {
-                            palette.text_3
-                        })
-                        .child(status.to_string()),
-                ),
-        );
+        .max_h(px(168.))
+        .gap(px(6.));
+    for (idx, m) in task.mirrors.iter().enumerate() {
+        sub = sub.child(mirror_row_view(idx, m, task, t, palette, cx));
     }
     Some(
         MotionReveal::new(
             SharedString::from(format!("mirror-height-{}", task.gid)),
             panel.progress,
-            sub.into_any_element(),
+            sub.overflow_y_scrollbar().into_any_element(),
         )
         .into_any_element(),
     )
 }
 
 fn dispatch_row_double_click(
-    dbl_action: RowDoubleClick,
+    dbl_action: Option<RowDoubleClick>,
     gid: &str,
     name: &str,
     path: Option<&str>,
@@ -653,6 +899,9 @@ fn dispatch_row_double_click(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let Some(dbl_action) = dbl_action else {
+        return;
+    };
     match dbl_action {
         RowDoubleClick::OpenFile => {
             if let Some(path) = path {
@@ -671,6 +920,7 @@ fn dispatch_row_double_click(
                 gid: gid.to_string(),
                 name: name.to_string(),
                 op,
+                show_restart_dialog: false,
             },
             window,
             cx,
@@ -699,12 +949,18 @@ fn attach_drop_handlers(
             })
         })
         .drag_over::<DraggedTasks>(move |style, _, window, _| {
-            if window.mouse_position().y > indicator.get() {
-                style.border_b_2()
+            let offset_y = if window.mouse_position().y > indicator.get() {
+                px(2.)
             } else {
-                style.border_t_2()
-            }
-            .border_color(palette.primary)
+                px(-2.)
+            };
+            style.shadow(vec![BoxShadow {
+                color: palette.primary,
+                offset: point(px(0.), offset_y),
+                blur_radius: px(0.),
+                spread_radius: px(0.),
+                inset: true,
+            }])
         })
         .on_drop(move |drag: &DraggedTasks, window, cx| {
             d_move(
@@ -740,6 +996,9 @@ fn style_row_surface(
             } else {
                 palette.border
             })
+            .when(!selected, |el| {
+                el.hover(|s| s.border_color(palette.border_strong))
+            })
     } else {
         row.px(px(12.))
             .py(px(9.))
@@ -749,6 +1008,45 @@ fn style_row_surface(
             .when(selected, |el| el.bg(palette.primary_soft))
             .when(!selected, |el| el.hover(|s| s.bg(palette.surface_1)))
     }
+}
+
+fn attach_row_click(
+    row: Stateful<Div>,
+    task: &TaskItem,
+    suppress_click: Option<Rc<Cell<bool>>>,
+    dispatch: &Dispatch,
+) -> Stateful<Div> {
+    let (g_click, name_click, path_click) = (
+        task.gid.clone(),
+        task.name.clone(),
+        task.primary_path.clone(),
+    );
+    let dbl_action = task.status.double_click_action();
+    let d_click = dispatch.clone();
+    row.on_click(move |ev, window, cx| {
+        if suppress_click.as_ref().is_some_and(|c| c.replace(false)) || cx.has_active_drag() {
+            return;
+        }
+        match ev.click_count() {
+            1 => {
+                let act = WorkspaceAction::SelectTask {
+                    gid: g_click.clone(),
+                    modifiers: ev.modifiers(),
+                };
+                d_click(act, window, cx);
+            }
+            2 => dispatch_row_double_click(
+                dbl_action,
+                &g_click,
+                &name_click,
+                path_click.as_deref(),
+                &d_click,
+                window,
+                cx,
+            ),
+            _ => {}
+        }
+    })
 }
 
 pub fn render_task_row(
@@ -775,7 +1073,15 @@ pub fn render_task_row(
         window,
         cx,
     );
-    let actions = render_row_actions(task, &actions_focus, actions_opacity, t, palette, dispatch);
+    let actions = render_row_actions(
+        task,
+        &actions_focus,
+        actions_opacity,
+        t,
+        palette,
+        dispatch,
+        cx,
+    );
 
     let bt_files = render_bt_files(
         task,
@@ -786,11 +1092,13 @@ pub fn render_task_row(
         window,
         cx,
     );
-    let mirror_list = if bt_files.is_none() {
-        render_selected_mirrors(task, props.selected, t, palette, window, cx)
+    let mirror_list = render_selected_mirrors(task, props.selected, t, palette, window, cx);
+    let indent_px = if props.reorder.is_some() && task.status.reorder_group().is_some() {
+        px(33.)
     } else {
-        None
+        px(15.)
     };
+    let win_w = window.viewport_size().width;
 
     let body = v_flex()
         .gap(px(6.))
@@ -798,23 +1106,29 @@ pub fn render_task_row(
         .child(render_row_header(
             &props, &group, actions, t, palette, dispatch, cx,
         ))
-        .child(progress_bar(
-            task.progress(),
-            task.status.bar_color(&palette),
-            3.5,
-            palette,
-        ))
-        .child(render_meta_line(task, t, palette))
-        .when_some(bt_files, |el, files| el.child(files))
-        .when_some(mirror_list, |el, mirrors| el.child(mirrors));
+        .child(
+            v_flex()
+                .ps(indent_px, cx)
+                .gap(px(5.))
+                .child(smooth_progress_bar(
+                    SharedString::from(format!("row-bar-{}", task.gid)),
+                    task.progress(),
+                    task.status.bar_color(&palette),
+                    4.,
+                    palette,
+                    window,
+                    cx,
+                ))
+                .child(render_meta_line(task, win_w, t, palette, cx)),
+        )
+        .when_some(mirror_list, |el, mirrors| el.child(mirrors))
+        .when_some(bt_files, |el, files| el.child(files));
 
-    let g_click = task.gid.clone();
-    let name_click = task.name.clone();
-    let path_click = task.primary_path.clone();
-    let dbl_action = task.status.double_click_action();
-    let d_click = dispatch.clone();
     let base = div()
         .id(SharedString::from(format!("task-row-{}", task.gid)))
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.border_color(palette.primary))
         .on_hover(move |hovered, _, cx| {
             interaction.update(cx, |s, cx| {
                 s.1 = *hovered;
@@ -825,33 +1139,8 @@ pub fn render_task_row(
         .w_full()
         .flex_shrink_0()
         .cursor_pointer();
-    let mut row = style_row_surface(base, props.density, props.selected, palette).on_click(
-        move |ev, window, cx| {
-            if cx.has_active_drag() {
-                return;
-            }
-            match ev.click_count() {
-                1 => d_click(
-                    WorkspaceAction::SelectTask {
-                        gid: g_click.clone(),
-                        modifiers: ev.modifiers(),
-                    },
-                    window,
-                    cx,
-                ),
-                2 => dispatch_row_double_click(
-                    dbl_action,
-                    &g_click,
-                    &name_click,
-                    path_click.as_deref(),
-                    &d_click,
-                    window,
-                    cx,
-                ),
-                _ => {}
-            }
-        },
-    );
+    let styled = style_row_surface(base, props.density, props.selected, palette);
+    let mut row = attach_row_click(styled, task, props.suppress_click, dispatch);
     if props.reorder.is_some() {
         if let Some(target_group) = task.status.reorder_group() {
             row = attach_drop_handlers(row, &task.gid, target_group, palette, dispatch);

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use risuko_core::cookie_ops::RetryWithCookiesPayload;
 use risuko_core::engine::stats::DownloadStatsQuery;
+use risuko_core::engine::upload::{UploadRule, UploadSinkRecord};
 use risuko_core::engine::usenet::{UsenetCredentials, UsenetProviderProfile};
 use risuko_core::health::HealthPlatformContext;
 use risuko_core::i18n::{is_rtl, AVAILABLE_LOCALES};
@@ -12,6 +13,7 @@ use risuko_core::parsers::rename_pattern::build_outs;
 use risuko_core::preferences::TRACKER_SOURCE_OPTIONS;
 use risuko_core::share_service::{generate_qr_matrix, parse_share_input, ResolvedShareSession};
 use risuko_core::stats_timeline::StatsPreset;
+use risuko_core::torrent_ops::CreateTorrentRequest;
 use risuko_core::{RisukoCore, TaskSortBy, TaskViewFilter};
 use serde_json::{json, Map, Value};
 
@@ -171,7 +173,28 @@ pub async fn dispatch_call(
             let options = params.get("options").cloned();
             core.resolve_magnet(uri, options).await
         }
+        "inspect_torrent_source" => {
+            let path = req_str(&params, "path")?.to_string();
+            to_val(core.inspect_torrent_source(path).await?)
+        }
+        "create_torrent" => {
+            let id = opt_str(&params, "id");
+            let id = if id.is_empty() {
+                risuko_core::preferences::new_uuid_v4()
+            } else {
+                id.to_string()
+            };
+            let req_val = params.get("request").cloned().unwrap_or(params.clone());
+            let req: CreateTorrentRequest =
+                serde_json::from_value(req_val).map_err(|e| e.to_string())?;
+            to_val(core.create_torrent(id, req, |_| {}).await?)
+        }
+        "cancel_create_torrent" => {
+            core.cancel_create_torrent(req_str(&params, "id")?);
+            Ok(json!({ "ok": true }))
+        }
         "pause_task" => Ok(json!({ "gid": core.pause_task(req_str(&params, "gid")?).await? })),
+        "stop_seeding" => Ok(json!({ "gid": core.stop_seeding(req_str(&params, "gid")?).await? })),
         "unpause_task" => Ok(json!({ "gid": core.unpause_task(req_str(&params, "gid")?).await? })),
         "restart_task" => Ok(json!({ "gid": core.restart_task(req_str(&params, "gid")?).await? })),
         "remove_task" => {
@@ -300,12 +323,23 @@ pub async fn dispatch_call(
         }
         "run_health_checks" => {
             let slow = opt_bool(&params, "slowProbes", false);
+            let categories = params
+                .get("categories")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                });
             let platform = HealthPlatformContext {
                 autostart_enabled: None,
                 sleep_inhibit_active: false,
                 vault_enabled: false,
             };
-            to_val(core.run_health_checks(None, slow, platform).await?)
+            to_val(
+                core.run_health_checks(categories.as_deref(), slow, platform)
+                    .await?,
+            )
         }
         "list_log_files" => to_val(core.list_log_files()?),
         "read_log_file" => {
@@ -352,6 +386,14 @@ pub async fn dispatch_call(
             let input = parse_share_input(req_str(&params, "input")?);
             to_val(core.share_lookup_code(&input).await?)
         }
+        "share_resolve_id" => {
+            let share_id = req_str(&params, "shareId")?;
+            to_val(core.share_resolve_id(share_id).await?)
+        }
+        "share_cancel_pending_receive" => {
+            core.share_cancel_pending_receive(req_str(&params, "shareId")?);
+            Ok(json!({ "ok": true }))
+        }
         "share_start_receive" => {
             let session: ResolvedShareSession = serde_json::from_value(
                 params
@@ -372,6 +414,27 @@ pub async fn dispatch_call(
             Ok(json!({ "ok": true }))
         }
         "generate_qr" => to_val(generate_qr_matrix(req_str(&params, "content")?)?),
+        "usenet_save_credentials" => {
+            let profile_id = req_str(&params, "profileId")?;
+            let username = params
+                .get("username")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let password = params
+                .get("password")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            core.usenet_save_credentials(profile_id, username, password)?;
+            Ok(json!({ "ok": true }))
+        }
+        "usenet_remove_credentials" => {
+            core.usenet_remove_credentials(req_str(&params, "profileId")?)?;
+            Ok(json!({ "ok": true }))
+        }
+        "usenet_has_credentials" => {
+            let has = core.usenet_has_credentials(req_str(&params, "profileId")?)?;
+            Ok(json!({ "hasCredentials": has }))
+        }
         "usenet_test_profile" => {
             let profile: UsenetProviderProfile = serde_json::from_value(
                 params
@@ -396,6 +459,85 @@ pub async fn dispatch_call(
             Ok(json!({ "message": res? }))
         }
         "list_upload_sinks" => to_val(core.list_upload_sinks().await),
+        "add_upload_sink" => {
+            let record: UploadSinkRecord = serde_json::from_value(
+                params
+                    .get("record")
+                    .cloned()
+                    .ok_or_else(|| "missing record".to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            let login_from = params
+                .get("loginFrom")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            to_val(core.add_upload_sink(record, login_from).await?)
+        }
+        "update_upload_sink" => {
+            let record: UploadSinkRecord = serde_json::from_value(
+                params
+                    .get("record")
+                    .cloned()
+                    .ok_or_else(|| "missing record".to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            core.update_upload_sink(record).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "remove_upload_sink" => {
+            core.remove_upload_sink(req_str(&params, "id")?).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "test_upload_sink" => {
+            core.test_upload_sink(req_str(&params, "id")?).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "get_default_upload_sink" => Ok(json!({ "id": core.get_default_upload_sink().await })),
+        "set_default_upload_sink" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            core.set_default_upload_sink(id).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "list_upload_rules" => to_val(core.list_upload_rules().await),
+        "add_upload_rule" => {
+            let rule: UploadRule = serde_json::from_value(
+                params
+                    .get("rule")
+                    .cloned()
+                    .ok_or_else(|| "missing rule".to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            to_val(core.add_upload_rule(rule).await?)
+        }
+        "update_upload_rule" => {
+            let rule: UploadRule = serde_json::from_value(
+                params
+                    .get("rule")
+                    .cloned()
+                    .ok_or_else(|| "missing rule".to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            core.update_upload_rule(rule).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "remove_upload_rule" => {
+            core.remove_upload_rule(req_str(&params, "id")?).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "list_upload_jobs" => Ok(core.list_upload_jobs().await),
+        "cancel_upload_job" => {
+            core.cancel_upload_job(req_str(&params, "id")?).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "clear_upload_history" => {
+            core.clear_upload_history().await;
+            Ok(json!({ "ok": true }))
+        }
         "list_cookie_entries" => to_val(core.list_cookie_entries().await?),
         "delete_cookie_entry" => {
             let ok = core.delete_cookie_entry(req_str(&params, "host")?).await?;
@@ -411,6 +553,14 @@ pub async fn dispatch_call(
                 serde_json::from_value(params.get("payload").cloned().unwrap_or_else(|| json!({})))
                     .map_err(|e| e.to_string())?;
             core.retry_with_cookies(gid, payload).await?;
+            Ok(json!({ "ok": true }))
+        }
+        "skip_cloudflare_host" => {
+            core.skip_cloudflare_host(req_str(&params, "host")?);
+            Ok(json!({ "ok": true }))
+        }
+        "clear_cloudflare_retried" => {
+            core.clear_cloudflare_retried(req_str(&params, "gid")?);
             Ok(json!({ "ok": true }))
         }
         "reset_session" => {
@@ -482,6 +632,53 @@ mod tests {
             .await
             .expect("qr");
             assert!(qr.get("width").and_then(Value::as_u64).unwrap_or(0) > 10);
+
+            let has_creds = dispatch_call(
+                &core,
+                "usenet_has_credentials",
+                json!({ "profileId": "missing-profile" }),
+            )
+            .await
+            .expect("usenet_has_credentials");
+            assert_eq!(
+                has_creds.get("hasCredentials").and_then(Value::as_bool),
+                Some(false)
+            );
+
+            let def_sink = dispatch_call(&core, "get_default_upload_sink", json!({}))
+                .await
+                .expect("default sink");
+            assert!(def_sink.get("id").is_some());
+
+            let rules = dispatch_call(&core, "list_upload_rules", json!({}))
+                .await
+                .expect("rules");
+            assert!(rules.is_array());
+
+            let jobs = dispatch_call(&core, "list_upload_jobs", json!({}))
+                .await
+                .expect("jobs");
+            assert!(jobs.is_array());
+
+            let health = dispatch_call(
+                &core,
+                "run_health_checks",
+                json!({ "slowProbes": false, "categories": ["general"] }),
+            )
+            .await
+            .expect("health");
+            assert_eq!(
+                health
+                    .get("categories")
+                    .and_then(Value::as_array)
+                    .map(Vec::len),
+                Some(1)
+            );
+
+            let cancel_ct = dispatch_call(&core, "cancel_create_torrent", json!({ "id": "none" }))
+                .await
+                .expect("cancel_create_torrent");
+            assert_eq!(cancel_ct.get("ok").and_then(Value::as_bool), Some(true));
         });
     }
 }

@@ -10,10 +10,12 @@ use serde::{Deserialize, Serialize};
 use super::{ShellBus, ShellCommand};
 
 const INSTANCE_FILE: &str = "desktop-instance.json";
+const STARTUP_LOCK_FILE: &str = "desktop-instance.starting";
 const MAX_FORWARD_LINE_BYTES: u64 = 64 * 1024;
 const MAX_ACK_BYTES: u64 = 32;
 const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 const CONNECTION_TIMEOUT: Duration = Duration::from_millis(500);
+const STARTUP_LOCK_STALE: Duration = Duration::from_secs(10);
 const ACK_LINE: &str = "OK\n";
 
 #[derive(Serialize, Deserialize)]
@@ -113,7 +115,58 @@ fn set_owner_only_permissions(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn startup_lock_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(STARTUP_LOCK_FILE)
+}
+
+struct StartupRaceGuard(PathBuf);
+
+impl Drop for StartupRaceGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn try_claim_startup_lock(config_dir: &Path) -> Option<StartupRaceGuard> {
+    let _ = std::fs::create_dir_all(config_dir);
+    let path = startup_lock_path(config_dir);
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > STARTUP_LOCK_STALE)
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .ok()
+        .map(|_| StartupRaceGuard(path))
+}
+
 pub fn try_forward_to_existing(config_dir: &Path, args: &[String]) -> bool {
+    if try_forward_once(config_dir, args) {
+        return true;
+    }
+    if startup_lock_path(config_dir).exists() {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(100));
+            if try_forward_once(config_dir, args) {
+                return true;
+            }
+            if !startup_lock_path(config_dir).exists() {
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn try_forward_once(config_dir: &Path, args: &[String]) -> bool {
     let path = lock_file_path(config_dir);
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return false;
@@ -203,6 +256,7 @@ fn try_acquire_conn_slot(active: &AtomicUsize) -> bool {
 }
 
 pub fn start_listener(config_dir: &Path, bus: ShellBus) -> Option<SingleInstanceGuard> {
+    let _startup_guard = try_claim_startup_lock(config_dir);
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
     let token = random_token();
@@ -239,6 +293,17 @@ pub fn start_listener(config_dir: &Path, bus: ShellBus) -> Option<SingleInstance
     Some(guard)
 }
 
+pub fn is_supported_task_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("torrent")
+                || ext.eq_ignore_ascii_case("meta4")
+                || ext.eq_ignore_ascii_case("metalink")
+                || ext.eq_ignore_ascii_case("nzb")
+        })
+}
+
 fn collect_arg_commands(args: &[String]) -> Vec<ShellCommand> {
     let mut cmds = Vec::new();
     for arg in args.iter().skip(1) {
@@ -251,7 +316,7 @@ fn collect_arg_commands(args: &[String]) -> Vec<ShellCommand> {
             .filter(|u| u.scheme() == "file")
             .and_then(|u| u.to_file_path().ok())
         {
-            if local_path.exists() {
+            if local_path.is_file() && is_supported_task_file(&local_path) {
                 cmds.push(ShellCommand::OpenLocalFile(
                     local_path.to_string_lossy().into_owned(),
                 ));
@@ -260,8 +325,11 @@ fn collect_arg_commands(args: &[String]) -> Vec<ShellCommand> {
         }
         if is_deep_link(trimmed) {
             cmds.push(ShellCommand::OpenDeepLink(trimmed.to_string()));
-        } else if Path::new(trimmed).exists() {
-            cmds.push(ShellCommand::OpenLocalFile(trimmed.to_string()));
+        } else {
+            let candidate = Path::new(trimmed);
+            if candidate.is_file() && is_supported_task_file(candidate) {
+                cmds.push(ShellCommand::OpenLocalFile(trimmed.to_string()));
+            }
         }
     }
     cmds
@@ -287,8 +355,17 @@ pub fn dispatch_initial_args(bus: &ShellBus, args: &[String]) {
 
 pub fn is_deep_link(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
-    lower.starts_with("risuko://")
-        || lower.starts_with("magnet:")
+    if let Some(rest) = lower
+        .strip_prefix("risuko://")
+        .or_else(|| lower.strip_prefix("mo://"))
+        .or_else(|| lower.strip_prefix("mo:"))
+    {
+        let head = rest.trim_start_matches('/');
+        return head.starts_with("new-task")
+            || head.starts_with("auth")
+            || head.starts_with("share");
+    }
+    lower.starts_with("magnet:")
         || lower.starts_with("thunder://")
         || lower.starts_with("ed2k://")
         || lower.starts_with("adc://")

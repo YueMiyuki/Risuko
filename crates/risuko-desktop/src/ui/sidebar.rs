@@ -1,19 +1,24 @@
+use std::time::Duration;
+
 use gpui_kit::assets::IconName;
+use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, img, px, App, Div, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    WindowControlArea,
 };
 use risuko_core::i18n::I18n;
-use risuko_core::utils::format::bytes_to_size;
+use risuko_core::utils::format::bytes_to_size_precision;
 use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::{TaskCounts, TaskViewFilter};
 
 use super::action::{Dispatch, WorkspaceAction};
 use super::model::filter_title_key;
 use super::motion::{glide_pill, smooth_f32, smooth_px};
-use super::theme::RisukoPalette;
+use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::NavSection;
 
 #[derive(Clone)]
@@ -70,9 +75,11 @@ fn nav_row(
     collapsed: bool,
     palette: RisukoPalette,
     dispatch: &Dispatch,
+    cx: &App,
 ) -> impl IntoElement {
     let d = dispatch.clone();
     let act = spec.action;
+    let tip = SharedString::from(spec.label.clone());
     let icon_color = if spec.active {
         palette.primary
     } else {
@@ -85,19 +92,26 @@ fn nav_row(
     };
     h_flex()
         .id(spec.id)
+        .flex_row_dir(cx)
         .h(px(30.))
-        .px(px(8.))
+        .px(px(if collapsed { 0. } else { 8. }))
         .rounded(px(6.))
         .cursor_pointer()
         .items_center()
-        .when(collapsed, |el| el.justify_center())
+        .when(collapsed, |el| {
+            el.justify_center()
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .tooltip_show_delay(Duration::from_millis(300))
+        })
         .when(!collapsed, |el| el.justify_between())
         .when(!spec.active, |el| {
             el.hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+                .active(|s| s.bg(palette.border))
         })
         .on_click(move |_, window, cx| d(act.clone(), window, cx))
         .child(
             h_flex()
+                .flex_row_dir(cx)
                 .gap(px(8.))
                 .items_center()
                 .min_w_0()
@@ -110,7 +124,7 @@ fn nav_row(
                 .when(!collapsed, |el| {
                     el.child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(sp(13.))
                             .text_color(label_color)
                             .truncate()
                             .child(spec.label),
@@ -120,7 +134,8 @@ fn nav_row(
         .when(!collapsed && spec.count > 0, |el| {
             el.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(sp(11.))
+                    .font_features(tabular_nums())
                     .text_color(palette.text_3)
                     .flex_shrink_0()
                     .child(spec.count.to_string()),
@@ -143,70 +158,86 @@ fn pill_bg(y: gpui_kit::Pixels, opacity: f32, palette: RisukoPalette) -> Div {
 
 fn speed_stat(icon: IconName, bps: u64, palette: RisukoPalette) -> Div {
     h_flex()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .items_center()
         .gap(px(3.))
-        .text_size(px(11.))
+        .text_size(sp(11.))
+        .font_features(tabular_nums())
         .text_color(palette.text_2)
-        .child(Icon::new(icon).size(px(11.)).text_color(palette.text_3))
-        .child(format!("{}/s", bytes_to_size(bps)))
+        .child(
+            Icon::new(icon)
+                .size(px(12.))
+                .text_color(palette.text_3)
+                .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(format!("{}/s", bytes_to_size_precision(bps, 1))),
+        )
 }
 
-fn render_speed_footer(props: &SidebarProps, palette: RisukoPalette, dispatch: &Dispatch) -> Div {
+fn render_speed_card(
+    props: &SidebarProps,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    cx: &App,
+) -> Option<Div> {
+    if props.collapsed {
+        return None;
+    }
     let is_max = props.engine_mode == EngineMode::Max;
     let d = dispatch.clone();
+    let tip = SharedString::from(t.t("preferences.transfer-settings"));
     let mode_pill = h_flex()
         .id("toggle-max-speed")
-        .h(px(22.))
-        .px(px(if props.collapsed { 6. } else { 8. }))
-        .rounded(px(5.))
+        .min_w(px(44.))
+        .h(px(20.))
+        .px(px(6.))
+        .rounded(px(4.))
         .items_center()
         .justify_center()
+        .flex_shrink_0()
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.border_2().border_color(palette.primary))
         .cursor_pointer()
-        .text_size(px(10.5))
+        .text_size(sp(10.))
         .font_semibold()
-        .border_1()
-        .when(is_max, |el| {
-            el.bg(palette.primary_soft)
-                .border_color(palette.primary_selected_border)
-                .text_color(palette.primary)
-        })
-        .when(!is_max, |el| {
-            el.bg(palette.surface_2)
-                .border_color(palette.border)
-                .text_color(palette.text_2)
-                .hover(|s| s.text_color(palette.text_1))
-        })
+        .bg(palette.surface_2)
+        .text_color(palette.text_3)
+        .hover(|s| s.text_color(palette.text_1))
+        .active(|s| s.bg(palette.border))
+        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        .tooltip_show_delay(Duration::from_millis(300))
         .on_click(move |_, window, cx| d(WorkspaceAction::ToggleEngineMode, window, cx))
-        .child(if is_max {
-            "MAX"
-        } else if props.collapsed {
-            "LIM"
-        } else {
-            "LIMIT"
-        });
+        .child(if is_max { "MAX" } else { "LIMIT" });
 
-    if props.collapsed {
-        return v_flex().items_center().pt(px(8.)).child(mode_pill);
-    }
-    h_flex()
-        .pt(px(10.))
-        .mt(px(6.))
-        .border_t_1()
-        .border_color(palette.border)
-        .items_center()
-        .justify_between()
-        .gap(px(6.))
-        .child(
-            v_flex()
-                .gap(px(2.))
-                .child(speed_stat(
-                    IconName::ArrowDown,
-                    props.download_speed,
-                    palette,
-                ))
-                .child(speed_stat(IconName::ArrowUp, props.upload_speed, palette)),
-        )
-        .child(mode_pill)
+    Some(
+        h_flex()
+            .flex_row_dir(cx)
+            .mb(px(10.))
+            .px(px(9.))
+            .py(px(7.))
+            .rounded(px(6.))
+            .bg(palette.bg)
+            .border_1()
+            .border_color(palette.border)
+            .items_center()
+            .gap(px(8.))
+            .child(speed_stat(
+                IconName::ArrowDown,
+                props.download_speed,
+                palette,
+            ))
+            .child(speed_stat(IconName::ArrowUp, props.upload_speed, palette))
+            .child(mode_pill),
+    )
 }
 
 fn render_nav_groups(
@@ -216,6 +247,7 @@ fn render_nav_groups(
     dispatch: &Dispatch,
     top_y: Pixels,
     top_op: f32,
+    cx: &App,
 ) -> Div {
     let filters = [
         (
@@ -269,6 +301,7 @@ fn render_nav_groups(
             props.collapsed,
             palette,
             dispatch,
+            cx,
         ));
     }
     let mut group2 = v_flex().gap(px(1.));
@@ -298,6 +331,7 @@ fn render_nav_groups(
             props.collapsed,
             palette,
             dispatch,
+            cx,
         ));
     }
     v_flex()
@@ -314,6 +348,7 @@ fn render_bottom_nav(
     dispatch: &Dispatch,
     bot_y: Pixels,
     bot_op: f32,
+    cx: &App,
 ) -> Div {
     let mut bottom = v_flex()
         .relative()
@@ -324,13 +359,13 @@ fn render_bottom_nav(
             NavSection::Stats,
             "nav-stats",
             "app.nav-stats",
-            IconName::ChartBar,
+            IconName::Activity,
         ),
         (
             NavSection::Preferences,
             "nav-preferences",
-            "subnav.preferences",
-            IconName::Settings,
+            "app.nav-settings",
+            IconName::Settings2,
         ),
     ] {
         bottom = bottom.child(nav_row(
@@ -345,6 +380,7 @@ fn render_bottom_nav(
             props.collapsed,
             palette,
             dispatch,
+            cx,
         ));
     }
     bottom.child(nav_row(
@@ -359,7 +395,42 @@ fn render_bottom_nav(
         props.collapsed,
         palette,
         dispatch,
+        cx,
     ))
+}
+
+fn render_brand_header(collapsed: bool, palette: RisukoPalette, cx: &App) -> Div {
+    #[cfg(target_os = "macos")]
+    let top_pad = px(38.);
+    #[cfg(not(target_os = "macos"))]
+    let top_pad = px(14.);
+
+    h_flex()
+        .flex_row_dir(cx)
+        .window_control_area(WindowControlArea::Drag)
+        .pt(top_pad)
+        .pb(px(10.))
+        .px(px(if collapsed { 0. } else { 16. }))
+        .items_center()
+        .gap(px(8.))
+        .when(collapsed, |el| el.justify_center())
+        .child(img("logo.svg").size(px(20.)))
+        .when(!collapsed, |el| {
+            el.child(
+                div()
+                    .text_size(sp(13.))
+                    .font_semibold()
+                    .text_color(palette.text_1)
+                    .child("Risuko"),
+            )
+            .child(
+                div()
+                    .text_size(sp(10.5))
+                    .font_features(tabular_nums())
+                    .text_color(palette.text_3)
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+            )
+        })
 }
 
 pub fn render_sidebar(
@@ -377,7 +448,6 @@ pub fn render_sidebar(
         window,
         cx,
     );
-    let rtl = t.is_rtl();
     let top_target = top_pill_y(props.section, props.filter);
     let bot_target = bottom_pill_y(props.section);
     let top_y = glide_pill(
@@ -408,75 +478,73 @@ pub fn render_sidebar(
     );
 
     let d_add = dispatch.clone();
+    let add_tip = SharedString::from(t.t("app.add-task"));
     let add_btn = h_flex()
         .id("sidebar-add-task")
-        .h(px(34.))
+        .flex_row_dir(cx)
+        .h(px(30.))
         .px(px(if props.collapsed { 0. } else { 12. }))
-        .rounded(px(8.))
+        .rounded(px(6.))
         .bg(palette.primary)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.border_2().border_color(palette.text_1))
         .hover(|s| s.bg(palette.primary_hover))
+        .active(|s| s.bg(palette.primary_active))
         .text_color(gpui_kit::white())
         .items_center()
         .justify_center()
         .gap(px(6.))
         .cursor_pointer()
-        .text_size(px(13.))
-        .font_medium()
+        .text_size(sp(12.5))
+        .font_semibold()
+        .tooltip(move |w, cx| Tooltip::new(add_tip.clone()).build(w, cx))
+        .tooltip_show_delay(Duration::from_millis(300))
         .on_click(move |_, window, cx| d_add(WorkspaceAction::OpenAddTask, window, cx))
         .child(Icon::new(IconName::Plus).size(px(15.)))
         .when(!props.collapsed, |el| el.child(t.t("app.add-task")))
         .test_support();
 
-    #[cfg(target_os = "macos")]
-    let top_pad = px(44.);
-    #[cfg(not(target_os = "macos"))]
-    let top_pad = px(16.);
-
     v_flex()
         .id("sidebar")
         .w(width)
         .h_full()
+        .min_h_0()
         .flex_shrink_0()
         .bg(palette.surface_1)
-        .when(!rtl, |el| el.border_r_1())
-        .when(rtl, |el| el.border_l_1())
+        .border_e(px(1.), cx)
         .border_color(palette.border)
-        .px(px(if props.collapsed { 10. } else { 14. }))
-        .pt(top_pad)
-        .pb(px(14.))
-        .justify_between()
+        .child(render_brand_header(props.collapsed, palette, cx))
+        .child(div().px(px(12.)).pt(px(4.)).pb(px(10.)).child(add_btn))
         .child(
             v_flex()
-                .gap(px(14.))
-                .child(
-                    h_flex()
-                        .px(px(6.))
-                        .items_center()
-                        .gap(px(8.))
-                        .when(props.collapsed, |el| el.justify_center())
-                        .child(img("logo.svg").size(px(22.)))
-                        .when(!props.collapsed, |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_bold()
-                                    .text_color(palette.text_1)
-                                    .child("Risuko"),
-                            )
-                        }),
-                )
-                .child(add_btn)
+                .id("sidebar-nav-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(12.))
                 .child(render_nav_groups(
-                    props, t, palette, dispatch, top_y, top_op,
-                )),
+                    props, t, palette, dispatch, top_y, top_op, cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(12.))
+                        .window_control_area(WindowControlArea::Drag),
+                ),
         )
         .child(
             v_flex()
-                .gap(px(4.))
+                .flex_shrink_0()
+                .px(px(12.))
+                .pb(px(10.))
+                .when_some(
+                    render_speed_card(props, t, palette, dispatch, cx),
+                    |el, card| el.child(card),
+                )
                 .child(render_bottom_nav(
-                    props, t, palette, dispatch, bot_y, bot_op,
-                ))
-                .child(render_speed_footer(props, palette, dispatch)),
+                    props, t, palette, dispatch, bot_y, bot_op, cx,
+                )),
         )
         .test_support()
 }

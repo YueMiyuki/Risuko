@@ -25,11 +25,12 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{AnyInputState, Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::select::{Select, SelectItem, SelectState};
 use gpui_kit::component::{Icon, WindowExt as _};
 use gpui_kit::{px, App, Entity, Hsla, PathPromptOptions, Styled, Window};
 use risuko_core::RisukoCore;
 
-use crate::ui::theme::RisukoPalette;
+use crate::ui::theme::{sp, RisukoPalette};
 
 #[derive(Clone)]
 pub(super) struct Choice<T>(pub String, pub T);
@@ -108,7 +109,15 @@ pub fn control_input(state: &Entity<InputState>, palette: RisukoPalette) -> Inpu
         .py_0()
         .bg(field_surface(palette))
         .border_color(palette.border)
-        .text_size(px(13.))
+        .text_size(sp(13.))
+}
+
+pub fn control_select<D>(state: &Entity<SelectState<D>>) -> Select<D>
+where
+    D: gpui_kit::component::select::SelectDelegate + 'static,
+    <D::Item as SelectItem>::Value: PartialEq + Clone,
+{
+    Select::new(state).w_full().h(px(34.)).py_0()
 }
 
 pub fn control_textarea(state: &Entity<TextareaState>, palette: RisukoPalette) -> Textarea {
@@ -116,7 +125,7 @@ pub fn control_textarea(state: &Entity<TextareaState>, palette: RisukoPalette) -
         .min_w_0()
         .min_h(px(64.))
         .bg(field_surface(palette))
-        .text_size(px(12.))
+        .text_size(sp(12.))
 }
 
 pub fn search_input(state: &Entity<InputState>, palette: RisukoPalette, height: f32) -> Input {
@@ -124,7 +133,7 @@ pub fn search_input(state: &Entity<InputState>, palette: RisukoPalette, height: 
         .min_w_0()
         .px(px(8.))
         .py_0()
-        .text_size(px(12.))
+        .text_size(sp(12.))
         .bg(palette.surface_1)
         .border_color(palette.border)
         .prefix(

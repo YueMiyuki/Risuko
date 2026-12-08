@@ -1,7 +1,8 @@
 #[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
-use risuko_cookies::{cookies_for_url, list_browsers, BrowserInfo};
+pub use risuko_cookies::BrowserInfo;
+use risuko_cookies::{cookies_for_url, list_browsers};
 use risuko_engine::engine;
 use risuko_engine::engine::cookie_store::{eligible_cookies, CookieEntry, StoredCookie};
 use risuko_http::Url;
@@ -214,7 +215,9 @@ pub async fn capture_user_agent() -> Result<String, String> {
             .map_err(|e| format!("read local addr failed: {e}"))?
             .port();
         let url = format!("http://127.0.0.1:{port}/risuko-ua-capture");
-        open::that(&url).map_err(|e| format!("failed to open browser: {e}"))?;
+        if let Err(e) = open::that(&url) {
+            tracing::warn!("failed to open browser for User-Agent capture ({url}): {e}");
+        }
         capture_user_agent_from_listener(listener, Duration::from_secs(60)).await
     }
 }

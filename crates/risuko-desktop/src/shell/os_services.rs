@@ -6,6 +6,8 @@ use std::sync::Mutex;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::sync::OnceLock;
 
+use gpui_kit::WindowAppearance;
+
 pub const RUN_MODE_STANDARD: i64 = 1;
 pub const RUN_MODE_TRAY: i64 = 2;
 pub const RUN_MODE_HIDE_TRAY: i64 = 3;
@@ -31,6 +33,10 @@ pub fn set_sleep_inhibit(active: bool) {
     }
 }
 
+pub fn cleanup_download_inhibit() {
+    set_sleep_inhibit(false);
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn inhibit_child_slot() -> &'static Mutex<Option<std::process::Child>> {
     static SLOT: OnceLock<Mutex<Option<std::process::Child>>> = OnceLock::new();
@@ -54,7 +60,7 @@ fn clear_inhibit_child(slot: &mut Option<std::process::Child>) {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn apply_sleep_inhibit_inner(active: bool) -> bool {
     let Ok(mut slot) = inhibit_child_slot().lock() else {
         return false;
@@ -69,7 +75,10 @@ fn apply_sleep_inhibit_inner(active: bool) -> bool {
         }
         *slot = None;
     }
-    match spawn_inhibit_child() {
+    match std::process::Command::new("caffeinate")
+        .args(["-ims", "-w", &std::process::id().to_string()])
+        .spawn()
+    {
         Ok(child) => {
             *slot = Some(child);
             true
@@ -78,19 +87,33 @@ fn apply_sleep_inhibit_inner(active: bool) -> bool {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn spawn_inhibit_child() -> std::io::Result<std::process::Child> {
-    std::process::Command::new("caffeinate")
-        .args(["-ims", "-w", &std::process::id().to_string()])
-        .spawn()
+#[cfg(target_os = "linux")]
+fn linux_inhibit_cookie_slot() -> &'static Mutex<Option<u32>> {
+    static SLOT: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_inhibit_child() -> std::io::Result<std::process::Child> {
+fn screensaver_dbus_args(method: &str, extra: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "--session".to_string(),
+        "--dest=org.freedesktop.ScreenSaver".to_string(),
+        "--type=method_call".to_string(),
+        "--print-reply".to_string(),
+        "--reply-timeout=3000".to_string(),
+        "/org/freedesktop/ScreenSaver".to_string(),
+        format!("org.freedesktop.ScreenSaver.{method}"),
+    ];
+    args.extend_from_slice(extra);
+    args
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_logind_inhibit() -> Option<std::process::Child> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    Command::new("systemd-inhibit")
+    let mut child = Command::new("systemd-inhibit")
         .args([
             "--what=sleep:idle",
             "--who=Risuko",
@@ -106,25 +129,240 @@ fn spawn_inhibit_child() -> std::io::Result<std::process::Child> {
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
+        .ok()?;
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    matches!(child.try_wait(), Ok(None)).then_some(child)
+}
+
+#[cfg(target_os = "linux")]
+fn apply_sleep_inhibit_inner(active: bool) -> bool {
+    let (Ok(mut slot), Ok(mut cookie_guard)) = (
+        inhibit_child_slot().lock(),
+        linux_inhibit_cookie_slot().lock(),
+    ) else {
+        return false;
+    };
+    if !active {
+        clear_inhibit_child(&mut slot);
+        if let Some(cookie) = cookie_guard.take() {
+            let _ = std::process::Command::new("dbus-send")
+                .args(screensaver_dbus_args(
+                    "UnInhibit",
+                    &[format!("uint32:{cookie}")],
+                ))
+                .output();
+        }
+        return false;
+    }
+    if slot
+        .as_mut()
+        .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        || cookie_guard.is_some()
+    {
+        return true;
+    }
+    *slot = None;
+    if let Some(child) = spawn_logind_inhibit() {
+        *slot = Some(child);
+        return true;
+    }
+    let extra = [
+        "string:Risuko".to_string(),
+        "string:Downloading active tasks".to_string(),
+    ];
+    let ok = std::process::Command::new("dbus-send")
+        .args(screensaver_dbus_args("Inhibit", &extra))
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .find_map(|tok| tok.parse::<u32>().ok())
+        });
+    if let Some(cookie) = ok {
+        *cookie_guard = Some(cookie);
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn windows_inhibit_tx() -> &'static std::sync::mpsc::Sender<bool> {
+    static TX: OnceLock<std::sync::mpsc::Sender<bool>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let _ = std::thread::Builder::new()
+            .name("risuko-sleep-inhibit".into())
+            .spawn(move || {
+                use windows_sys::Win32::System::Power::{
+                    SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+                };
+                let mut inhibited = false;
+                while let Ok(want) = rx.recv() {
+                    if want == inhibited {
+                        continue;
+                    }
+                    let flags = if want {
+                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                    } else {
+                        ES_CONTINUOUS
+                    };
+                    // SAFETY: dedicated worker thread owns all SetThreadExecutionState calls
+                    unsafe {
+                        let _ = SetThreadExecutionState(flags);
+                    }
+                    inhibited = want;
+                }
+            });
+        tx
+    })
 }
 
 #[cfg(target_os = "windows")]
 fn apply_sleep_inhibit_inner(active: bool) -> bool {
-    use windows_sys::Win32::System::Power::{
-        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
-    };
-    let flags = if active {
-        ES_CONTINUOUS | ES_SYSTEM_REQUIRED
-    } else {
-        ES_CONTINUOUS
-    };
-    // SAFETY: Win32 thread execution state API with valid flag mask
-    unsafe { SetThreadExecutionState(flags) != 0 && active }
+    windows_inhibit_tx().send(active).is_ok() && active
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn apply_sleep_inhibit_inner(_active: bool) -> bool {
     false
+}
+
+pub fn detect_os_appearance() -> WindowAppearance {
+    #[cfg(target_os = "macos")]
+    {
+        let dark = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case("dark")
+            });
+        if dark {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_registry::CURRENT_USER;
+        let light = CURRENT_USER
+            .open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .ok()
+            .and_then(|k| k.get_u32("AppsUseLightTheme").ok())
+            .unwrap_or(1);
+        if light == 0 {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dark_env = std::env::var("GTK_THEME")
+            .ok()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("dark"));
+        if dark_env {
+            return WindowAppearance::Dark;
+        }
+        let dark_gsettings = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("prefer-dark"));
+        if dark_gsettings {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        WindowAppearance::Light
+    }
+}
+
+pub fn add_recent_document(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{SHAddToRecentDocs, SHARD_PATHW};
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: SHARD_PATHW expects a NUL-terminated UTF-16 path pointer
+        unsafe {
+            SHAddToRecentDocs(SHARD_PATHW as u32, wide.as_ptr().cast());
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+    }
+}
+
+pub fn set_taskbar_progress(progress: f64, show_progress_bar: bool) {
+    static LAST_PCT: Mutex<Option<Option<u64>>> = Mutex::new(None);
+    let pct = (show_progress_bar && (0.0..=1.0).contains(&progress))
+        .then_some((progress * 100.0).round() as u64);
+    let changed = LAST_PCT.lock().ok().is_some_and(|mut slot| {
+        if *slot == Some(pct) {
+            false
+        } else {
+            *slot = Some(pct);
+            true
+        }
+    });
+    if !changed {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        update_macos_dock_badge(pct);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pct;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn update_macos_dock_badge(pct: Option<u64>) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_app_kit::NSApplication;
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: called on AppKit main thread with valid NSApplication instance
+    unsafe {
+        let dock_tile: *mut AnyObject = msg_send![&*app, dockTile];
+        if dock_tile.is_null() {
+            return;
+        }
+        let label_str = match pct {
+            Some(p) => format!("{p}%"),
+            None => String::new(),
+        };
+        let Ok(cstr) = std::ffi::CString::new(label_str) else {
+            return;
+        };
+        let ns_str: *mut AnyObject = msg_send![
+            class!(NSString),
+            stringWithUTF8String: cstr.as_ptr()
+        ];
+        let _: () = msg_send![dock_tile, setBadgeLabel: ns_str];
+        let _: () = msg_send![dock_tile, display];
+    }
 }
 
 pub fn set_macos_activation_policy(run_mode: i64, main_visible: bool) {
@@ -218,8 +456,19 @@ pub fn read_clipboard_text() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         use clipboard_rs::Clipboard as _;
-        let cb = clipboard_rs::ClipboardContext::new().ok()?;
-        cb.get_text().ok()
+        static LINUX_CB: OnceLock<Mutex<Option<clipboard_rs::ClipboardContext>>> = OnceLock::new();
+        let slot = LINUX_CB.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = slot.lock() else {
+            return None;
+        };
+        if guard.is_none() {
+            *guard = clipboard_rs::ClipboardContext::new().ok();
+        }
+        if let Some(text) = guard.as_ref().and_then(|cb| cb.get_text().ok()) {
+            return Some(text);
+        }
+        *guard = clipboard_rs::ClipboardContext::new().ok();
+        guard.as_ref().and_then(|cb| cb.get_text().ok())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -242,27 +491,39 @@ pub fn open_url(url: &str) -> Result<(), String> {
 }
 
 pub fn open_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Path must be absolute".to_string());
+    }
     open::that_detached(path).map_err(|e| e.to_string())
 }
 
 pub fn reveal_in_folder(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Path must be absolute".to_string());
+    }
     #[cfg(target_os = "macos")]
     {
-        let target = path.to_path_buf();
-        let _ = std::thread::Builder::new()
-            .name("risuko-reveal".into())
-            .spawn(move || {
-                let ok = std::process::Command::new("open")
-                    .arg("-R")
-                    .arg("--")
-                    .arg(&target)
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if !ok {
-                    let _ = open::that_detached(target.parent().unwrap_or(&target));
-                }
-            });
-        Ok(())
+        let is_plain_dir = path.is_dir()
+            && !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+        let status = if is_plain_dir {
+            std::process::Command::new("open")
+                .arg("--")
+                .arg(path)
+                .status()
+        } else {
+            std::process::Command::new("open")
+                .arg("-R")
+                .arg("--")
+                .arg(path)
+                .status()
+        };
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("open exited with {s}")),
+            Err(e) => Err(e.to_string()),
+        }
     }
     #[cfg(target_os = "windows")]
     {
@@ -331,32 +592,67 @@ fn ensure_macos_notification_app() {
 static LINUX_NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(target_os = "linux")]
-async fn send_linux_notification(title: &str, body: &str) -> Result<(), String> {
+fn escape_pango_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(target_os = "linux")]
+async fn send_linux_notification(
+    title: &str,
+    body: &str,
+    folder_path: Option<String>,
+) -> Result<(), String> {
     if ashpd::is_sandboxed() {
         use ashpd::desktop::notification::{Notification, NotificationProxy};
+        use ashpd::desktop::Icon as PortalIcon;
         let proxy = NotificationProxy::new().await.map_err(|e| e.to_string())?;
         let seq = LINUX_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
         let id = format!("risuko-{}-{seq}", std::process::id());
+        let notif = Notification::new(title)
+            .body(body)
+            .icon(PortalIcon::with_names(&["app.risuko.Risuko"]));
         return proxy
-            .add_notification(&id, Notification::new(title).body(body))
+            .add_notification(&id, notif)
             .await
             .map_err(|e| e.to_string());
     }
+    let escaped_body = escape_pango_markup(body);
     let mut n = notify_rust::Notification::new();
     n.appname("Risuko")
         .icon("app.risuko.Risuko")
         .summary(title)
-        .body(body);
-    n.show_async().await.map(|_| ()).map_err(|e| e.to_string())
+        .body(&escaped_body);
+    if folder_path.is_some() {
+        n.action("default", "Open");
+    }
+    let handle = n.show_async().await.map_err(|e| e.to_string())?;
+    if let Some(folder) = folder_path {
+        std::thread::Builder::new()
+            .name("risuko-notify-click".into())
+            .spawn(move || {
+                handle.wait_for_action(|action| {
+                    if action == "default" {
+                        let _ = reveal_in_folder(Path::new(&folder));
+                    }
+                });
+            })
+            .ok();
+    }
+    Ok(())
 }
 
-pub async fn send_os_notification(title: String, body: String) {
+pub async fn send_os_notification(title: String, body: String, folder_path: Option<String>) {
     #[cfg(target_os = "linux")]
-    if let Err(err) = send_linux_notification(&title, &body).await {
+    if let Err(err) = send_linux_notification(&title, &body, folder_path).await {
         tracing::warn!("Desktop notification failed: {err}");
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = folder_path;
         let _ = tokio::task::spawn_blocking(move || {
             ensure_macos_notification_app();
             let mut n = notify_rust::Notification::new();
@@ -382,6 +678,7 @@ pub async fn send_os_notification(title: String, body: String) {
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = folder_path;
         let _ = tokio::task::spawn_blocking(move || {
             ensure_windows_aumid();
             let mut n = notify_rust::Notification::new();

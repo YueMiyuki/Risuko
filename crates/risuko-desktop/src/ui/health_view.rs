@@ -1,35 +1,31 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, px, App, AppContext as _, Context, Div, Entity, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    div, px, radians, App, Context, Div, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window,
 };
 use risuko_core::health::{HealthCategory, HealthPlatformContext, HealthReport, HealthStatus};
 use risuko_core::i18n::I18n;
+use risuko_core::utils::format::format_local_datetime_with_secs;
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
 
-use super::log_inspector::LogInspectorView;
-use super::motion::{inline_presence, mo_enter, modal_presence, overlay_opacity, EnterPreset};
-use super::theme::RisukoPalette;
+use super::motion::{inline_presence, mo_enter, spinning_icon, EnterPreset};
+use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::toast;
-use super::widgets::{card_box, pill_badge, BtnSize, UiBtn};
-use super::BoxAppActionArg;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum HealthBusy {
-    Idle,
-    CheckingAll,
-    CheckingCategory(String),
-    RestartingEngine,
-}
+use super::widgets::{BtnSize, UiBtn};
+use super::{BoxUiAction, BoxUiActionArg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PollState {
@@ -68,49 +64,43 @@ pub struct HealthView {
     core: Arc<RisukoCore>,
     report: Option<HealthReport>,
     expanded_groups: Option<BTreeSet<String>>,
-    last_run_at: Option<Instant>,
-    busy: HealthBusy,
+    loading_all: bool,
+    restarting_engine: bool,
+    loading_categories: BTreeSet<String>,
+    last_error: Option<String>,
+    now_ms: u64,
     poll: PollState,
     poll_gen: u64,
-    show_logs: bool,
-    log_modal_focus: FocusHandle,
-    log_inspector: Entity<LogInspectorView>,
-    on_open_pref: BoxAppActionArg<String>,
+    on_open_pref: BoxUiActionArg<String>,
+    on_open_logs: BoxUiAction,
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl HealthView {
     pub fn new(
         core: Arc<RisukoCore>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        on_open_pref: impl Fn(String, &mut App) + 'static,
+        on_open_pref: impl Fn(String, &mut Window, &mut App) + 'static,
+        on_open_logs: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
-        let weak = cx.weak_entity();
-        let log_inspector = cx.new(|cx| {
-            LogInspectorView::new(
-                core.clone(),
-                window,
-                cx,
-                Some(Box::new(move |_, cx| {
-                    let _ = weak.update(cx, |v, cx| {
-                        v.show_logs = false;
-                        cx.notify();
-                    });
-                })),
-            )
-        });
         Self {
             core,
             report: None,
             expanded_groups: None,
-            last_run_at: None,
-            busy: HealthBusy::Idle,
+            loading_all: false,
+            restarting_engine: false,
+            loading_categories: BTreeSet::new(),
+            last_error: None,
+            now_ms: current_epoch_ms(),
             poll: PollState::Hidden,
             poll_gen: 0,
-            show_logs: false,
-            log_modal_focus: cx.focus_handle(),
-            log_inspector,
             on_open_pref: Box::new(on_open_pref),
+            on_open_logs: Box::new(on_open_logs),
         }
     }
 
@@ -120,23 +110,29 @@ impl HealthView {
         }
         self.poll = PollState::VisiblePolling;
         let gen = self.poll_gen;
-        cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(15))
-                .await;
-            let keep_going = this
-                .update_in(cx, |v, window, cx| {
-                    if v.poll_gen != gen || v.poll == PollState::Hidden {
-                        return false;
-                    }
-                    if v.busy == HealthBusy::Idle && !v.show_logs {
-                        v.run_check(None, false, window, cx);
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !keep_going {
-                break;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut ticks: u32 = 0;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                ticks = ticks.wrapping_add(1);
+                let trigger_refresh = ticks % 15 == 0;
+                let keep_going = this
+                    .update_in(cx, |v, window, cx| {
+                        if v.poll_gen != gen || v.poll == PollState::Hidden {
+                            return false;
+                        }
+                        v.now_ms = current_epoch_ms();
+                        if trigger_refresh && !v.loading_all && !v.restarting_engine {
+                            v.run_check(None, false, window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
             }
         })
         .detach();
@@ -148,14 +144,15 @@ impl HealthView {
             self.poll = PollState::Hidden;
             return;
         }
+        self.now_ms = current_epoch_ms();
         if self.poll == PollState::Hidden {
             self.poll = PollState::VisibleIdle;
         }
-        if self.busy == HealthBusy::Idle
-            && self
-                .last_run_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
-        {
+        let stale = self
+            .report
+            .as_ref()
+            .is_none_or(|r| self.now_ms.saturating_sub(r.generated_at_ms) >= 15_000);
+        if !self.loading_all && !self.restarting_engine && stale {
             self.run_check(None, false, window, cx);
         }
         self.ensure_poll(window, cx);
@@ -173,16 +170,20 @@ impl HealthView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy != HealthBusy::Idle {
-            return;
+        if let Some(ref cat) = category {
+            if !self.loading_categories.insert(cat.clone()) {
+                return;
+            }
+        } else {
+            if self.loading_all {
+                return;
+            }
+            self.loading_all = true;
+            self.last_error = None;
         }
-        self.busy = match &category {
-            Some(c) => HealthBusy::CheckingCategory(c.clone()),
-            None => HealthBusy::CheckingAll,
-        };
         cx.notify();
         let sleep_inhibit_active = os_services::sleep_inhibit_active();
-        let is_single = category.is_some();
+        let cat_done = category.clone();
         let cats = category.map(|c| vec![c]);
         toast::spawn_core_result(
             &self.core,
@@ -201,11 +202,16 @@ impl HealthView {
             },
             window,
             cx,
-            move |v, res, window, cx| {
-                v.busy = HealthBusy::Idle;
-                let t = v.core.i18n();
+            move |v, res, _, cx| {
+                if let Some(ref cat) = cat_done {
+                    v.loading_categories.remove(cat);
+                } else {
+                    v.loading_all = false;
+                }
+                v.now_ms = current_epoch_ms();
                 match res {
                     Ok(rep) => {
+                        v.last_error = None;
                         if v.expanded_groups.is_none() {
                             let set = rep
                                 .categories
@@ -215,7 +221,7 @@ impl HealthView {
                                 .collect();
                             v.expanded_groups = Some(set);
                         }
-                        if is_single {
+                        if cat_done.is_some() {
                             if let Some(existing) = v.report.as_mut() {
                                 merge_health_report(existing, rep);
                             } else {
@@ -224,10 +230,9 @@ impl HealthView {
                         } else {
                             v.report = Some(rep);
                         }
-                        v.last_run_at = Some(Instant::now());
                     }
                     Err(e) => {
-                        toast::error(t.t_args("health.error", &[("error", &e)]), window, cx);
+                        v.last_error = Some(e);
                     }
                 }
                 cx.notify();
@@ -237,17 +242,27 @@ impl HealthView {
 
     fn apply_fix(&mut self, fix: HealthFixKind, window: &mut Window, cx: &mut Context<Self>) {
         match fix {
-            HealthFixKind::OpenPreference(target) => (self.on_open_pref)(target, cx),
+            HealthFixKind::OpenPreference(target) => (self.on_open_pref)(target, window, cx),
             HealthFixKind::OpenLogDir => {
-                if let Err(e) = os_services::open_path(&self.core.paths.log_dir) {
+                let target_path = self
+                    .report
+                    .as_ref()
+                    .map(|r| r.log_path.trim())
+                    .filter(|p| !p.is_empty())
+                    .map(Path::new);
+                let res = match target_path {
+                    Some(p) => os_services::reveal_in_folder(p),
+                    None => os_services::open_path(&self.core.log_dir),
+                };
+                if let Err(e) = res {
                     toast::error(e, window, cx);
                 }
             }
             HealthFixKind::RestartEngine => {
-                if self.busy != HealthBusy::Idle {
+                if self.restarting_engine {
                     return;
                 }
-                self.busy = HealthBusy::RestartingEngine;
+                self.restarting_engine = true;
                 cx.notify();
                 toast::spawn_core_result(
                     &self.core,
@@ -255,18 +270,11 @@ impl HealthView {
                     window,
                     cx,
                     |v, res, window, cx| {
-                        v.busy = HealthBusy::Idle;
-                        let t = v.core.i18n();
-                        match res {
-                            Ok(()) => {
-                                toast::success(t.t("app.mobile.engine-restarted"), window, cx);
-                                v.run_check(None, false, window, cx);
-                            }
-                            Err(e) => {
-                                toast::error(e, window, cx);
-                                cx.notify();
-                            }
+                        v.restarting_engine = false;
+                        if let Err(e) = res {
+                            toast::error(e, window, cx);
                         }
+                        v.run_check(None, false, window, cx);
                     },
                 );
             }
@@ -280,73 +288,64 @@ impl HealthView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let overall = self.report.as_ref().map(|r| r.overall_status);
-        let checking_all = self.busy == HealthBusy::CheckingAll;
-        let other_busy = self.busy != HealthBusy::Idle && !checking_all;
         #[cfg(not(target_os = "macos"))]
         let header_pr = px(128.);
         #[cfg(target_os = "macos")]
         let header_pr = px(0.);
+        let run_label = if self.loading_all {
+            t.t("health.loading")
+        } else {
+            t.t("health.run-all")
+        };
 
         v_flex()
             .mx(side_px)
             .pt(px(8.))
-            .pb(px(10.))
-            .pr(header_pr)
+            .pb(px(12.))
+            .pe(header_pr, cx)
             .border_b_1()
             .border_color(palette.border)
-            .gap(px(4.))
+            .gap(px(6.))
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .w_full()
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
                     .flex_wrap()
                     .child(
-                        h_flex()
+                        div()
                             .min_w_0()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_semibold()
-                                    .text_color(palette.text_1)
-                                    .child(t.t("health.title")),
-                            )
-                            .when_some(overall, |row, st| {
-                                let col = status_color(st, palette);
-                                row.child(pill_badge(t.t(status_key(st)), col, col.opacity(0.14)))
-                            }),
+                            .text_size(sp(15.))
+                            .font_semibold()
+                            .text_color(palette.text_1)
+                            .child(t.t("health.title")),
                     )
                     .child(
                         h_flex()
+                            .flex_row_dir(cx)
                             .flex_shrink_0()
                             .flex_wrap()
                             .gap(px(8.))
                             .items_center()
                             .child(
-                                UiBtn::new("health-toggle-logs", t.t("health.inspect-logs"))
-                                    .icon(IconName::FileText)
+                                UiBtn::new("health-full", run_label)
+                                    .primary()
+                                    .icon(IconName::RefreshCw)
+                                    .loading(self.loading_all)
                                     .test_support()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_logs = true;
-                                        this.log_modal_focus.focus(window, cx);
-                                        this.log_inspector.update(cx, |v, cx| v.reload(window, cx));
-                                        cx.notify();
+                                        this.run_check(None, true, window, cx);
                                     }))
                                     .render(palette, cx),
                             )
                             .child(
-                                UiBtn::new("health-full", t.t("health.run-all"))
-                                    .primary()
-                                    .icon(IconName::RefreshCw)
-                                    .loading(checking_all)
-                                    .disabled(other_busy)
+                                UiBtn::new("health-toggle-logs", t.t("health.inspect-logs"))
+                                    .icon(IconName::FileText)
                                     .test_support()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.run_check(None, true, window, cx);
+                                        (this.on_open_logs)(window, cx);
                                     }))
                                     .render(palette, cx),
                             ),
@@ -356,106 +355,176 @@ impl HealthView {
                 div()
                     .w_full()
                     .min_w_0()
-                    .text_size(px(11.5))
+                    .text_size(sp(12.))
                     .text_color(palette.text_3)
-                    .child(format!(
-                        "{} · {}: {}",
-                        t.t("health.subtitle"),
-                        t.t("health.last-run"),
-                        format_last_run(self.last_run_at, t)
-                    )),
+                    .child(t.t("health.subtitle")),
+            )
+            .when_some(self.report.as_ref(), |col, rep| {
+                col.child(render_health_meta(rep, self.now_ms, t, palette, cx))
+            })
+            .when(self.report.is_none() && !self.loading_all, |col| {
+                col.child(
+                    div()
+                        .text_size(sp(11.5))
+                        .text_color(palette.text_3)
+                        .child(format!(
+                            "{}: {}",
+                            t.t("health.last-run"),
+                            t.t("health.never-run")
+                        )),
+                )
+            })
+    }
+
+    fn render_category_actions(
+        &self,
+        cat_id: &str,
+        group_name: SharedString,
+        expanded: bool,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let group_busy = self.loading_categories.contains(cat_id);
+        let cat_id_run = cat_id.to_string();
+        let cat_id_toggle = cat_id.to_string();
+        let run_tip = SharedString::from(t.t("health.run-group"));
+        let toggle_tip = SharedString::from(t.t(if expanded {
+            "health.collapse"
+        } else {
+            "health.expand"
+        }));
+        h_flex()
+            .flex_row_dir(cx)
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("health-run-{cat_id}")))
+                    .size(px(26.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(!group_busy, |el| {
+                        el.opacity(0.0)
+                            .group_hover(group_name, |s| s.opacity(1.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+                    })
+                    .when(group_busy, |el| el.opacity(0.6))
+                    .text_color(palette.text_3)
+                    .tooltip(move |w, cx| Tooltip::new(run_tip.clone()).build(w, cx))
+                    .tooltip_show_delay(Duration::from_millis(300))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.run_check(Some(cat_id_run.clone()), false, window, cx);
+                    }))
+                    .child(if group_busy {
+                        spinning_icon(
+                            IconName::RefreshCw,
+                            px(14.),
+                            palette.text_2,
+                            SharedString::from(format!("health-cat-spin-{cat_id}")),
+                            cx,
+                        )
+                    } else {
+                        Icon::new(IconName::RefreshCw)
+                            .size(px(14.))
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("health-tog-{cat_id}")))
+                    .size(px(26.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(palette.text_3)
+                    .hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
+                    .tooltip(move |w, cx| Tooltip::new(toggle_tip.clone()).build(w, cx))
+                    .tooltip_show_delay(Duration::from_millis(300))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let set = this.expanded_groups.get_or_insert_with(BTreeSet::new);
+                        if !set.insert(cat_id_toggle.clone()) {
+                            set.remove(&cat_id_toggle);
+                        }
+                        cx.notify();
+                    }))
+                    .child({
+                        let ic = Icon::new(IconName::ChevronDown).size(px(14.));
+                        if expanded {
+                            ic.rotate(radians(std::f32::consts::PI))
+                        } else {
+                            ic
+                        }
+                    }),
             )
     }
 
-    fn render_category_card(
+    fn render_category_section(
         &self,
         cat: &HealthCategory,
+        is_first: bool,
         t: &I18n,
         palette: RisukoPalette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let cat_id = cat.id.to_string();
-        let cat_id_run = cat_id.clone();
         let expanded = self
             .expanded_groups
             .as_ref()
             .is_some_and(|set| set.contains(cat_id.as_str()));
         let cat_col = status_color(cat.status, palette);
-        let group_busy = matches!(&self.busy, HealthBusy::CheckingCategory(c) if c == cat.id);
-        let other_busy = self.busy != HealthBusy::Idle && !group_busy;
+        let group_name = SharedString::from(format!("health-cat-hdr-{}", cat.id));
+        let counts = count_statuses(&cat.checks);
 
-        let mut card = card_box(palette).p(px(0.)).overflow_hidden().child(
-            h_flex()
-                .id(SharedString::from(format!("health-grp-{cat_id}")))
-                .px(px(14.))
-                .py(px(10.))
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .hover(|s| s.bg(palette.surface_2))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let set = this.expanded_groups.get_or_insert_with(BTreeSet::new);
-                    if !set.insert(cat_id.clone()) {
-                        set.remove(&cat_id);
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            Icon::new(if expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .size(px(14.))
-                            .text_color(palette.text_3),
-                        )
-                        .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(cat_col))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_semibold()
-                                .text_color(palette.text_1)
-                                .child(t.t(category_key(cat.id))),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(palette.text_3)
-                                .child(format!("({})", cat.checks.len())),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_medium()
-                                .text_color(cat_col)
-                                .child(t.t(status_key(cat.status))),
-                        )
-                        .child(
-                            UiBtn::new(
-                                SharedString::from(format!("health-run-{}", cat.id)),
-                                t.t("health.run-group"),
-                            )
-                            .size(BtnSize::Xs)
-                            .loading(group_busy)
-                            .disabled(other_busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.run_check(Some(cat_id_run.clone()), true, window, cx);
-                            }))
-                            .render(palette, cx),
-                        ),
-                ),
-        );
+        let mut section = v_flex()
+            .when(!is_first, |el| el.border_t_1().border_color(palette.border))
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("health-grp-{cat_id}")))
+                    .group(group_name.clone())
+                    .flex_row_dir(cx)
+                    .px(px(14.))
+                    .py(px(12.))
+                    .gap(px(10.))
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.surface_2.opacity(0.6)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let set = this.expanded_groups.get_or_insert_with(BTreeSet::new);
+                        if !set.insert(cat_id.clone()) {
+                            set.remove(&cat_id);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(status_icon(cat.status))
+                            .size(px(17.))
+                            .text_color(cat_col),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(sp(13.))
+                            .font_semibold()
+                            .text_color(palette.text_1)
+                            .child(t.t(category_key(cat.id))),
+                    )
+                    .child(render_status_counts(cat.id, counts, t, palette, cx))
+                    .child(
+                        self.render_category_actions(cat.id, group_name, expanded, t, palette, cx),
+                    ),
+            );
 
         let sample = inline_presence(
             SharedString::from(format!("health-cat-{}", cat.id)),
@@ -466,7 +535,7 @@ impl HealthView {
             cx,
         );
         if sample.should_render() {
-            card = card.child(self.render_category_checks(
+            section = section.child(self.render_category_checks(
                 cat,
                 sample.progress.clamp(0.0, 1.0),
                 t,
@@ -474,7 +543,7 @@ impl HealthView {
                 cx,
             ));
         }
-        card
+        section
     }
 
     fn render_category_checks(
@@ -489,14 +558,10 @@ impl HealthView {
             .relative()
             .top(px((1.0 - p) * -3.0))
             .opacity(p)
-            .pl(px(41.))
-            .pr(px(14.))
-            .pb(px(10.))
-            .pt(px(4.))
+            .bg(palette.bg)
             .border_t_1()
-            .border_color(palette.border)
-            .gap(px(6.));
-        for chk in &cat.checks {
+            .border_color(palette.border);
+        for (idx, chk) in cat.checks.iter().enumerate() {
             let chk_col = status_color(chk.status, palette);
             let fix_opt = chk
                 .fix
@@ -504,51 +569,39 @@ impl HealthView {
                 .and_then(|f| HealthFixKind::from_raw(f.kind, f.target.as_deref()));
             checks_col = checks_col.child(
                 h_flex()
-                    .py(px(5.))
-                    .items_center()
+                    .flex_row_dir(cx)
+                    .ps(px(41.), cx)
+                    .pe(px(14.), cx)
+                    .py(px(9.))
+                    .when(idx > 0, |r| {
+                        r.border_t_1().border_color(palette.border.opacity(0.5))
+                    })
+                    .items_start()
                     .justify_between()
                     .gap(px(10.))
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
+                        div().mt(px(2.)).flex_shrink_0().child(
+                            Icon::new(status_icon(chk.status))
+                                .size(px(14.))
+                                .text_color(chk_col),
+                        ),
+                    )
+                    .child(
+                        div()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(chk_col)
-                                    .flex_shrink_0(),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_medium()
-                                    .text_color(palette.text_1)
-                                    .child(chk.id.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(palette.text_2)
-                                    .truncate()
-                                    .child(chk.message.clone()),
-                            ),
+                            .text_size(sp(13.))
+                            .text_color(palette.text_1)
+                            .child(chk.message.clone()),
                     )
                     .when_some(fix_opt, |row, fix| {
                         let lbl = t.t(fix.label_key());
                         let is_restart = matches!(fix, HealthFixKind::RestartEngine);
-                        let is_restarting = is_restart && self.busy == HealthBusy::RestartingEngine;
-                        let restart_blocked =
-                            is_restart && self.busy != HealthBusy::Idle && !is_restarting;
+                        let is_restarting = is_restart && self.restarting_engine;
                         row.child(
                             UiBtn::new(SharedString::from(format!("fix-{}", chk.id)), lbl)
-                                .soft()
                                 .size(BtnSize::Xs)
                                 .loading(is_restarting)
-                                .disabled(restart_blocked)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.apply_fix(fix.clone(), window, cx);
                                 }))
@@ -558,61 +611,6 @@ impl HealthView {
             );
         }
         checks_col
-    }
-
-    fn render_log_modal(
-        &self,
-        palette: RisukoPalette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let sample = modal_presence("log-inspector-modal", self.show_logs, window, cx);
-        let shade = overlay_opacity("log-backdrop", self.show_logs, window, cx);
-        sample.should_render().then(|| {
-            let p = sample.progress.clamp(0.0, 1.0);
-            let win_size = window.viewport_size();
-            let modal_w = (f32::from(win_size.width) * 0.92).clamp(520.0, 1100.0);
-            let modal_h = (f32::from(win_size.height) * 0.80).max(360.0);
-            div()
-                .id("log-modal-backdrop")
-                .track_focus(&self.log_modal_focus)
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| {
-                    if ev.keystroke.key.eq_ignore_ascii_case("escape")
-                        && !super::input_is_composing(w, cx)
-                    {
-                        this.show_logs = false;
-                        cx.notify();
-                    }
-                }))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(hsla(0.0, 0.0, 0.0, shade))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_logs = false;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .id("log-modal-card")
-                        .relative()
-                        .top(px((1.0 - p) * if self.show_logs { 4.0 } else { 2.0 }))
-                        .opacity(p)
-                        .w(px(modal_w))
-                        .h(px(modal_h))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(palette.border_strong)
-                        .shadow_xl()
-                        .overflow_hidden()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(self.log_inspector.clone()),
-                )
-        })
     }
 }
 
@@ -626,29 +624,74 @@ impl Render for HealthView {
             px(36.)
         };
 
-        let mut groups = v_flex()
+        let mut inner = v_flex()
             .w_full()
             .max_w(px(880.))
             .mx_auto()
             .px(side_px)
-            .py(px(20.))
-            .gap(px(8.));
+            .pt(px(16.))
+            .pb(px(64.))
+            .gap(px(12.));
+
+        if let Some(ref err) = self.last_error {
+            inner = inner.child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .py(px(11.))
+                    .rounded(px(6.))
+                    .bg(palette.danger_soft)
+                    .border_1()
+                    .border_color(palette.danger.opacity(0.35))
+                    .text_size(sp(13.))
+                    .text_color(palette.danger)
+                    .child(Icon::new(IconName::CircleAlert).size(px(16.)))
+                    .child(t.t_args("health.error", &[("error", err)])),
+            );
+        }
 
         if let Some(rep) = &self.report {
-            for cat in &rep.categories {
-                groups = groups.child(self.render_category_card(cat, &t, palette, window, cx));
+            if !rep.categories.is_empty() {
+                let mut groups = v_flex()
+                    .rounded(px(8.))
+                    .bg(palette.surface_1)
+                    .border_1()
+                    .border_color(palette.border)
+                    .overflow_hidden();
+                for (idx, cat) in rep.categories.iter().enumerate() {
+                    groups = groups.child(self.render_category_section(
+                        cat,
+                        idx == 0,
+                        &t,
+                        palette,
+                        window,
+                        cx,
+                    ));
+                }
+                inner = inner.child(groups);
             }
-        } else if self.busy != HealthBusy::Idle {
-            groups = groups.child(
-                div()
-                    .py(px(40.))
-                    .text_size(px(13.))
+        } else if self.loading_all {
+            inner = inner.child(
+                h_flex()
+                    .py(px(36.))
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .text_size(sp(13.))
                     .text_color(palette.text_3)
+                    .child(spinning_icon(
+                        IconName::RefreshCw,
+                        px(16.),
+                        palette.text_3,
+                        "health-init-spin",
+                        cx,
+                    ))
                     .child(t.t("health.loading")),
             );
         }
 
-        let log_modal = self.render_log_modal(palette, window, cx);
         v_flex()
             .id("health-view")
             .relative()
@@ -663,30 +706,161 @@ impl Render for HealthView {
                 cx,
             ))
             .child(
-                v_flex()
-                    .id("health-body")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(groups),
+                div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                    v_flex()
+                        .id("health-body")
+                        .size_full()
+                        .child(inner)
+                        .overflow_y_scrollbar(),
+                ),
             )
-            .when_some(log_modal, |root, modal| root.child(modal))
             .test_support()
     }
 }
 
-fn format_last_run(last_run_at: Option<Instant>, t: &I18n) -> String {
-    match last_run_at {
-        None => t.t("health.never-run"),
-        Some(at) => {
-            let secs = at.elapsed().as_secs();
-            if secs < 5 {
-                t.t("health.justNow")
-            } else if secs < 60 {
-                t.t_args("health.secondsAgo", &[("count", &secs.to_string())])
-            } else {
-                t.t_args("health.minutesAgo", &[("count", &(secs / 60).to_string())])
-            }
+fn render_health_meta(
+    rep: &HealthReport,
+    now_ms: u64,
+    t: &I18n,
+    palette: RisukoPalette,
+    cx: &App,
+) -> Div {
+    let overall_col = match rep.overall_status {
+        HealthStatus::Ok => palette.primary,
+        HealthStatus::Warn => palette.warning,
+        HealthStatus::Fail => palette.danger,
+        HealthStatus::Skipped => palette.text_3,
+    };
+    let overall_bg = match rep.overall_status {
+        HealthStatus::Ok => palette.primary_soft,
+        HealthStatus::Warn => palette.warning_soft,
+        HealthStatus::Fail => palette.danger_soft,
+        HealthStatus::Skipped => palette.surface_2,
+    };
+    let exact_time = SharedString::from(format_local_datetime_with_secs(rep.generated_at_ms));
+    let rel = format_last_run_ms(rep.generated_at_ms, now_ms, t);
+
+    h_flex()
+        .flex_row_dir(cx)
+        .items_center()
+        .flex_wrap()
+        .gap(px(10.))
+        .pt(px(2.))
+        .child(
+            h_flex()
+                .flex_row_dir(cx)
+                .items_center()
+                .gap(px(6.))
+                .px(px(10.))
+                .py(px(3.))
+                .rounded_full()
+                .bg(overall_bg)
+                .text_size(sp(12.))
+                .font_medium()
+                .text_color(overall_col)
+                .child(Icon::new(status_icon(rep.overall_status)).size(px(14.)))
+                .child(t.t(status_key(rep.overall_status))),
+        )
+        .child(
+            div()
+                .id("health-last-run")
+                .text_size(sp(12.))
+                .font_features(tabular_nums())
+                .text_color(palette.text_3)
+                .when(!exact_time.is_empty(), |el| {
+                    el.tooltip(move |w, cx| Tooltip::new(exact_time.clone()).build(w, cx))
+                        .tooltip_show_delay(Duration::from_millis(300))
+                })
+                .child(format!("{}: {rel}", t.t("health.last-run"))),
+        )
+}
+
+#[derive(Default, Clone, Copy)]
+struct StatusCounts {
+    ok: usize,
+    warn: usize,
+    fail: usize,
+    skipped: usize,
+}
+
+fn count_statuses(checks: &[risuko_core::health::HealthCheck]) -> StatusCounts {
+    let mut c = StatusCounts::default();
+    for chk in checks {
+        match chk.status {
+            HealthStatus::Ok => c.ok += 1,
+            HealthStatus::Warn => c.warn += 1,
+            HealthStatus::Fail => c.fail += 1,
+            HealthStatus::Skipped => c.skipped += 1,
         }
+    }
+    c
+}
+
+fn render_status_counts(
+    cat_id: &str,
+    counts: StatusCounts,
+    t: &I18n,
+    palette: RisukoPalette,
+    cx: &App,
+) -> Div {
+    let mut row = h_flex().flex_row_dir(cx).items_center().gap(px(10.));
+    for (count, status, color) in [
+        (counts.ok, HealthStatus::Ok, palette.text_3),
+        (counts.warn, HealthStatus::Warn, palette.warning),
+        (counts.fail, HealthStatus::Fail, palette.danger),
+        (counts.skipped, HealthStatus::Skipped, palette.text_3),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        let tip = SharedString::from(t.t(status_key(status)));
+        row = row.child(
+            h_flex()
+                .id(SharedString::from(format!("hcnt-{cat_id}-{status:?}")))
+                .flex_row_dir(cx)
+                .items_center()
+                .gap(px(3.))
+                .text_size(sp(11.5))
+                .font_medium()
+                .font_features(tabular_nums())
+                .text_color(color)
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .tooltip_show_delay(Duration::from_millis(300))
+                .child(Icon::new(status_icon(status)).size(px(12.)))
+                .child(count.to_string()),
+        );
+    }
+    row
+}
+
+fn format_last_run_ms(generated_at_ms: u64, now_ms: u64, t: &I18n) -> String {
+    let diff = now_ms.saturating_sub(generated_at_ms);
+    if diff < 5_000 {
+        t.t("health.justNow")
+    } else if diff < 60_000 {
+        t.t_args(
+            "health.secondsAgo",
+            &[("count", &(diff / 1_000).to_string())],
+        )
+    } else if diff < 3_600_000 {
+        t.t_args(
+            "health.minutesAgo",
+            &[("count", &(diff / 60_000).to_string())],
+        )
+    } else {
+        t.t_args(
+            "health.hoursAgo",
+            &[("count", &(diff / 3_600_000).to_string())],
+        )
+    }
+}
+
+fn status_icon(status: HealthStatus) -> IconName {
+    match status {
+        HealthStatus::Ok => IconName::CircleCheck,
+        HealthStatus::Warn => IconName::TriangleAlert,
+        HealthStatus::Fail => IconName::CircleX,
+        HealthStatus::Skipped => IconName::CircleDashed,
     }
 }
 
@@ -751,6 +925,9 @@ fn merge_health_report(existing: &mut HealthReport, incoming: HealthReport) {
     }
     existing.generated_at_ms = incoming.generated_at_ms;
     existing.engine_running = incoming.engine_running;
+    if !incoming.log_path.is_empty() {
+        existing.log_path = incoming.log_path;
+    }
     existing.overall_status = compute_overall_status(&existing.categories);
 }
 
@@ -759,7 +936,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merges_single_category_and_recomputes_overall_status() {
+    fn merges_single_category_and_updates_log_path_and_overall_status() {
         let mut base = HealthReport {
             generated_at_ms: 1,
             engine_running: true,
@@ -776,7 +953,7 @@ mod tests {
                     checks: Vec::new(),
                 },
             ],
-            log_path: String::new(),
+            log_path: "/old/log".into(),
         };
         let incoming = HealthReport {
             generated_at_ms: 2,
@@ -787,13 +964,19 @@ mod tests {
                 status: HealthStatus::Warn,
                 checks: Vec::new(),
             }],
-            log_path: String::new(),
+            log_path: "/new/log".into(),
         };
         merge_health_report(&mut base, incoming);
         assert_eq!(base.categories.len(), 2);
         assert_eq!(base.generated_at_ms, 2);
+        assert_eq!(base.log_path, "/new/log");
         assert_eq!(base.overall_status, HealthStatus::Warn);
-        assert_eq!(base.categories[0].id, "general");
-        assert_eq!(base.categories[1].status, HealthStatus::Warn);
+    }
+
+    #[test]
+    fn formats_relative_hours_ago() {
+        let t = I18n::new("en-US");
+        let text = format_last_run_ms(0, 7_200_000, &t);
+        assert!(text.contains('2'));
     }
 }

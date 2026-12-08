@@ -104,7 +104,9 @@ async fn persist_sink_secrets(
             .await
             .unwrap_or(false);
             if saved_in_vault {
-                let _ = mgr.remove_sink_secret_fallback(id).await;
+                if mgr.remove_sink_secret_fallback(id).await.is_err() {
+                    let _ = mgr.remove_sink_secret_fallback(id).await;
+                }
                 return;
             }
             let _ = mgr.put_sink_secret_fallback(id, &v).await;

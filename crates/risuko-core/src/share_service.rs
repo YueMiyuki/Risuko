@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -135,6 +135,7 @@ pub struct ShareService {
     http: risuko_http::Client,
     transfers: Mutex<Vec<ShareTransfer>>,
     speed_samples: Mutex<HashMap<String, SpeedSample>>,
+    cancelled_receives: Mutex<HashSet<String>>,
 }
 
 impl ShareService {
@@ -153,6 +154,7 @@ impl ShareService {
             http,
             transfers: Mutex::new(Vec::new()),
             speed_samples: Mutex::new(HashMap::new()),
+            cancelled_receives: Mutex::new(HashSet::new()),
         });
         let _ = on_update;
         (service, rx)
@@ -381,6 +383,12 @@ impl ShareService {
         outcome
     }
 
+    pub fn cancel_pending_receive(&self, share_id: &str) {
+        if let Ok(mut guard) = self.cancelled_receives.lock() {
+            guard.insert(share_id.trim().to_string());
+        }
+    }
+
     pub async fn resolve_by_code(
         &self,
         auth: &CloudAuthClient,
@@ -388,9 +396,6 @@ impl ShareService {
     ) -> Result<ResolvedShareSession, String> {
         let code = parse_share_input(raw_input);
         let headers = auth.auth_headers();
-        if headers.is_empty() {
-            return Err("Login required".to_string());
-        }
         let encoded =
             percent_encoding::utf8_percent_encode(&code, percent_encoding::NON_ALPHANUMERIC);
         let url = format!("{}/share/code/{encoded}", auth.server_url());
@@ -464,7 +469,18 @@ impl ShareService {
         let mut ticket = session.ticket.clone();
         let mut files = session.files.clone();
         if ticket.is_none() {
+            if let Ok(mut guard) = self.cancelled_receives.lock() {
+                guard.remove(&session.share_id);
+            }
             for _ in 0..60 {
+                if self
+                    .cancelled_receives
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| g.contains(&session.share_id))
+                {
+                    return Err("Share cancelled".to_string());
+                }
                 match self.resolve_by_id_status(auth, &session.share_id).await {
                     Ok(polled) => {
                         if polled.ticket.is_some() {
@@ -473,7 +489,7 @@ impl ShareService {
                             break;
                         }
                     }
-                    Err((Some(401 | 403 | 404 | 410), msg)) => {
+                    Err((Some(code), msg)) if (400..=499).contains(&code) && code != 429 => {
                         return Err(msg);
                     }
                     Err(_) => {}

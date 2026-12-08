@@ -2,27 +2,33 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::input::{Enter as InputEnter, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::theme::Theme;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowControlArea,
 };
-use risuko_core::i18n::I18n;
-use risuko_core::utils::format::bytes_to_size;
+use risuko_core::i18n::{ltr_value, I18n};
+use risuko_core::utils::format::{bytes_to_size, format_progress_percent};
 use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
+use serde_json::Value;
 
-use crate::shell::{ShellBus, ShellCommand};
+use crate::shell::{os_services, windows, ShellBus, ShellCommand};
 
-use super::model::{filter_title_key, TaskItem, TaskStatus, TaskToggleOp};
+use super::model::{filter_title_key, TaskItem, TaskProtocol, TaskStatus, TaskToggleOp};
 use super::motion::{
-    inline_presence, mo_enter, presence_timing, segmented_pill_overlay, swap_content, EnterPreset,
+    inline_presence, mo_enter, presence_timing, rtl_icon, segmented_pill_overlay, swap_content,
+    EnterPreset,
 };
-use super::theme::RisukoPalette;
+use super::theme::{apply_risuko_theme, sp, sync_window_rem_size, tabular_nums, RisukoPalette};
 use super::toast;
-use super::widgets::{progress_bar, IconBtn};
+use super::widgets::{progress_bar, BtnSize, IconBtn, UiBtn};
 use super::{control_input, icon_button, input_is_composing, search_input};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,9 +66,15 @@ pub struct FlyoutView {
 impl FlyoutView {
     pub fn new(core: Arc<RisukoCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let t = core.i18n();
+        let saved = windows::load_flyout_state(cx);
         let focus_handle = cx.focus_handle();
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t.t("task.filter-placeholder")));
+        let search_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(t.t("task.filter-placeholder"));
+            if !saved.search.is_empty() {
+                input.set_value(saved.search.clone(), window, cx);
+            }
+            input
+        });
         let quick_url =
             cx.new(|cx| InputState::new(window, cx).placeholder(t.t("task.uri-task-tips")));
         let sub_search = cx.subscribe_in(
@@ -70,6 +82,8 @@ impl FlyoutView {
             window,
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    let query = this.search_input.read(cx).value().to_string();
+                    windows::save_flyout_state(this.filter, query, cx);
                     this.refresh(window, cx);
                 } else if matches!(ev, InputEvent::Focus | InputEvent::Blur) {
                     cx.notify();
@@ -89,17 +103,23 @@ impl FlyoutView {
             if window.is_window_active() {
                 this.was_active = true;
             } else if this.was_active {
-                crate::shell::windows::note_flyout_blur(cx);
+                windows::note_flyout_blur(cx);
                 send_shell(cx, ShellCommand::HideFlyout);
             }
+        });
+        let appearance_core = core.clone();
+        let sub_appearance = cx.observe_window_appearance(window, move |_, window, cx| {
+            let cfg = appearance_core.get_config().unwrap_or(Value::Null);
+            apply_risuko_theme(&cfg, window.appearance(), cx);
+            cx.notify();
         });
         focus_handle.focus(window, cx);
         let mut view = Self {
             core,
             focus_handle,
             was_active: window.is_window_active(),
-            filter: TaskViewFilter::All,
-            displayed_filter: TaskViewFilter::All,
+            filter: saved.filter,
+            displayed_filter: saved.filter,
             quick_add: QuickAddState::Closed,
             quick_add_req: None,
             quick_add_seq: 0,
@@ -111,10 +131,14 @@ impl FlyoutView {
             ul_speed: 0,
             poll: FlyoutPoll::Idle,
             refresh_seq: 0,
-            _subs: vec![sub_search, sub_quick, sub_active],
+            _subs: vec![sub_search, sub_quick, sub_active, sub_appearance],
         };
         view.refresh(window, cx);
         view
+    }
+
+    pub fn refresh_from_core_event(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh(window, cx);
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -147,7 +171,8 @@ impl FlyoutView {
     }
 
     fn ensure_active_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.poll == FlyoutPoll::Running || (self.counts.active == 0 && self.counts.waiting == 0)
+        if self.poll == FlyoutPoll::Running
+            || (self.counts.active == 0 && self.counts.pending_waiting() == 0)
         {
             return;
         }
@@ -156,7 +181,7 @@ impl FlyoutView {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let keep_going = this
                 .update_in(cx, |v, window, cx| {
-                    if v.counts.active > 0 || v.counts.waiting > 0 {
+                    if v.counts.active > 0 || v.counts.pending_waiting() > 0 {
                         v.refresh(window, cx);
                         true
                     } else {
@@ -286,9 +311,8 @@ impl FlyoutView {
             &self.core,
             move |c| async move {
                 match op {
-                    TaskToggleOp::StopSeeding | TaskToggleOp::Pause => {
-                        c.pause_task(&gid).await.map(|_| ())
-                    }
+                    TaskToggleOp::StopSeeding => c.stop_seeding(&gid).await.map(|_| ()),
+                    TaskToggleOp::Pause => c.pause_task(&gid).await.map(|_| ()),
                     TaskToggleOp::StartNow => c.start_task_now(&gid).await.map(|_| ()),
                     TaskToggleOp::Resume => c.unpause_task(&gid).await.map(|_| ()),
                     TaskToggleOp::Restart => c.restart_task(&gid).await.map(|_| ()),
@@ -382,6 +406,7 @@ impl FlyoutView {
 
     fn render_tabs(
         &self,
+        t: &I18n,
         rtl: bool,
         palette: RisukoPalette,
         window: &mut Window,
@@ -423,18 +448,23 @@ impl FlyoutView {
             .iter()
             .position(|&(flt, _, _, _)| flt == self.filter)
             .unwrap_or(0);
-        let mut inner = h_flex().relative().w_full().h(px(28.)).child(
-            segmented_pill_overlay(
-                "flyout-tab-pill",
-                active_idx,
-                tabs.len(),
-                rtl,
-                palette.primary_soft,
-                window,
-                cx,
-            )
-            .rounded(px(6.)),
-        );
+        let mut inner = h_flex()
+            .relative()
+            .w_full()
+            .h(px(28.))
+            .when(rtl, |el| el.flex_row_reverse())
+            .child(
+                segmented_pill_overlay(
+                    "flyout-tab-pill",
+                    active_idx,
+                    tabs.len(),
+                    rtl,
+                    palette.primary_soft,
+                    window,
+                    cx,
+                )
+                .rounded(px(6.)),
+            );
         for (flt, id, icon, count) in tabs {
             let active = self.filter == flt;
             let fg = if active {
@@ -442,8 +472,11 @@ impl FlyoutView {
             } else {
                 palette.text_3
             };
+            let title = t.t(filter_title_key(flt));
+            let tip = SharedString::from(title.clone());
             inner = inner.child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .id(id)
                     .relative()
                     .flex_1()
@@ -453,16 +486,18 @@ impl FlyoutView {
                     .justify_center()
                     .gap(px(4.))
                     .cursor_pointer()
+                    .aria_label(title)
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .tooltip_show_delay(Duration::from_millis(300))
                     .when(!active, |el| el.hover(|s| s.bg(palette.surface_2)))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.filter = flt;
-                        cx.notify();
+                        this.select_filter(flt, cx);
                     }))
-                    .child(Icon::new(icon).size(px(13.)).text_color(fg))
+                    .child(Icon::new(icon).size(px(15.)).text_color(fg))
                     .when(count > 0, |r| {
                         r.child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(sp(10.5))
                                 .text_color(fg)
                                 .child(count.to_string()),
                         )
@@ -470,6 +505,7 @@ impl FlyoutView {
             );
         }
         h_flex()
+            .flex_row_dir(cx)
             .px(px(10.))
             .py(px(6.))
             .border_b_1()
@@ -477,67 +513,107 @@ impl FlyoutView {
             .child(inner)
     }
 
+    fn select_filter(&mut self, flt: TaskViewFilter, cx: &mut Context<Self>) {
+        self.filter = flt;
+        let query = self.search_input.read(cx).value().to_string();
+        windows::save_flyout_state(flt, query, cx);
+        cx.notify();
+    }
+
+    fn step_filter(&mut self, delta: isize, cx: &mut Context<Self>) {
+        const ORDER: [TaskViewFilter; 5] = [
+            TaskViewFilter::All,
+            TaskViewFilter::Active,
+            TaskViewFilter::Waiting,
+            TaskViewFilter::Completed,
+            TaskViewFilter::Stopped,
+        ];
+        let cur = ORDER.iter().position(|&f| f == self.filter).unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(ORDER.len() as isize) as usize;
+        self.select_filter(ORDER[next], cx);
+    }
+
     fn render_row_actions(
         &self,
         task: &TaskItem,
         group_id: SharedString,
+        t: &I18n,
         rtl: bool,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
         let gid = &task.gid;
-        let op = task.status.primary_toggle_op();
-        let gid_tog = gid.clone();
-        let name_tog = task.name.clone();
         let gid_del = gid.clone();
         let name_del = task.name.clone();
-        h_flex()
+        let mut row = h_flex()
+            .flex_row_dir(cx)
             .when(!rtl, |el| el.pl(px(4.)))
             .when(rtl, |el| el.pr(px(4.)))
             .gap(px(2.))
             .flex_shrink_0()
             .opacity(0.0)
-            .group_hover(group_id, |s| s.opacity(1.0))
-            .child(
-                IconBtn::new(
-                    SharedString::from(format!("fly-tog-{gid}")),
-                    toggle_icon(op),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.toggle_task(gid_tog.clone(), name_tog.clone(), op, window, cx);
-                }))
-                .render(palette),
-            )
-            .when_some(task.primary_path.clone(), |r, path| {
-                let core = self.core.clone();
-                r.child(
+            .group_hover(group_id, |s| s.opacity(1.0));
+
+        match task.status {
+            TaskStatus::Active { .. }
+            | TaskStatus::Waiting
+            | TaskStatus::Paused
+            | TaskStatus::Scheduled { .. } => {
+                let op = task.status.primary_toggle_op();
+                let gid_tog = gid.clone();
+                let name_tog = task.name.clone();
+                row = row.child(
                     IconBtn::new(
-                        SharedString::from(format!("fly-dir-{gid}")),
-                        IconName::Folder,
+                        SharedString::from(format!("fly-tog-{gid}")),
+                        toggle_icon(op),
                     )
-                    .on_click(move |_, window, cx| {
-                        let t = core.i18n();
-                        toast::reveal_folder(&path, &t, window, cx);
-                    })
+                    .tooltip(t.t(toggle_label_key(op)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_task(gid_tog.clone(), name_tog.clone(), op, window, cx);
+                    }))
                     .render(palette),
-                )
-            })
-            .child(
-                IconBtn::new(
-                    SharedString::from(format!("fly-del-{gid}")),
-                    IconName::Trash,
-                )
-                .danger()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.remove_task(gid_del.clone(), name_del.clone(), window, cx);
-                }))
-                .render(palette),
+                );
+            }
+            TaskStatus::Complete => {
+                if let Some(path) = task.primary_path.clone() {
+                    let core = self.core.clone();
+                    row = row.child(
+                        IconBtn::new(
+                            SharedString::from(format!("fly-open-{gid}")),
+                            IconName::FolderOpen,
+                        )
+                        .tooltip(t.t("task.show-in-folder"))
+                        .on_click(move |_, window, cx| {
+                            let p = std::path::Path::new(&path);
+                            if !p.exists() || os_services::open_path(p).is_err() {
+                                toast::error(core.i18n().t("task.file-not-exist"), window, cx);
+                            }
+                        })
+                        .render(palette),
+                    );
+                }
+            }
+            TaskStatus::Error { .. } | TaskStatus::Removed => {}
+        }
+
+        row.child(
+            IconBtn::new(
+                SharedString::from(format!("fly-del-{gid}")),
+                IconName::Trash,
             )
+            .danger()
+            .tooltip(t.t("task.delete-task"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.remove_task(gid_del.clone(), name_del.clone(), window, cx);
+            }))
+            .render(palette),
+        )
     }
 
     fn render_task_row(
         &self,
         task: &TaskItem,
+        t: &I18n,
         rtl: bool,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
@@ -547,8 +623,13 @@ impl FlyoutView {
         let prog = task.progress();
         let dot_col = task.status.dot_color(&palette);
         let bar_col = task.status.bar_color(&palette);
+        let show_dl = matches!(task.status, TaskStatus::Active { .. }) && task.download_speed > 0;
+        let show_ul = (task.is_bt || task.protocol == TaskProtocol::Ed2k) && task.upload_speed > 0;
+        let name_tip = SharedString::from(task.name.clone());
+        let pct = format_progress_percent(task.total_length, task.completed_length);
 
         h_flex()
+            .flex_row_dir(cx)
             .id(SharedString::from(format!("fly-item-{gid}")))
             .group(group_id.clone())
             .w_full()
@@ -560,16 +641,16 @@ impl FlyoutView {
             .gap(px(8.))
             .child(
                 h_flex()
-                    .w(px(26.))
-                    .h(px(26.))
+                    .w(px(28.))
+                    .h(px(28.))
                     .rounded_full()
                     .bg(dot_col.opacity(0.14))
                     .items_center()
                     .justify_center()
                     .flex_shrink_0()
                     .child(
-                        Icon::new(status_icon(&task.status))
-                            .size(px(13.))
+                        Icon::new(flyout_kind_icon(task))
+                            .size(px(15.))
                             .text_color(dot_col),
                     ),
             )
@@ -580,52 +661,49 @@ impl FlyoutView {
                     .gap(px(4.))
                     .child(
                         h_flex()
+                            .flex_row_dir(cx)
                             .justify_between()
                             .gap(px(6.))
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("fly-name-{gid}")))
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.))
+                                    .text_size(sp(12.))
                                     .font_medium()
                                     .text_color(palette.text_1)
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(name_tip.clone()).build(w, cx)
+                                    })
+                                    .tooltip_show_delay(Duration::from_millis(300))
                                     .child(task.name.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(sp(11.))
+                                    .font_semibold()
                                     .text_color(palette.text_3)
                                     .flex_shrink_0()
-                                    .child(format!("{:.0}%", prog * 100.0)),
+                                    .child(pct),
                             ),
                     )
                     .child(progress_bar(prog, bar_col, 4.0, palette))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .text_size(px(10.5))
-                            .text_color(palette.text_3)
-                            .child(format!(
-                                "{} / {}",
-                                bytes_to_size(task.completed_length),
-                                bytes_to_size(task.total_length)
-                            ))
-                            .when(task.download_speed > 0, |r| {
-                                r.child(
-                                    div().text_color(palette.primary).child(format!(
-                                        "↓ {}/s",
-                                        bytes_to_size(task.download_speed)
-                                    )),
-                                )
-                            }),
-                    ),
+                    .child(render_row_meta(task, show_dl, show_ul, t, palette, cx)),
             )
-            .child(self.render_row_actions(task, group_id, rtl, palette, cx))
+            .child(self.render_row_actions(task, group_id, t, rtl, palette, cx))
     }
 
-    fn render_footer(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
+    fn render_footer(
+        &self,
+        t: &I18n,
+        rtl: bool,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let add_open = matches!(self.quick_add, QuickAddState::Open { .. });
         h_flex()
+            .flex_row_dir(cx)
             .px(px(10.))
             .py(px(8.))
             .border_t_1()
@@ -635,13 +713,15 @@ impl FlyoutView {
             .justify_between()
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .gap(px(4.))
                     .child(flyout_icon_btn(
                         "flyout-pause",
                         t.t("task.pause-all-task"),
                         IconName::Pause,
                         palette,
-                        false,
+                        FlyoutBtnTone::Neutral,
+                        rtl,
                         cx.listener(|this, _, window, cx| {
                             this.pause_or_resume_all(true, window, cx);
                         }),
@@ -651,7 +731,8 @@ impl FlyoutView {
                         t.t("task.resume-all-task"),
                         IconName::Play,
                         palette,
-                        false,
+                        FlyoutBtnTone::Neutral,
+                        rtl,
                         cx.listener(|this, _, window, cx| {
                             this.pause_or_resume_all(false, window, cx);
                         }),
@@ -661,7 +742,12 @@ impl FlyoutView {
                         t.t("task.new-task"),
                         IconName::Plus,
                         palette,
-                        false,
+                        if add_open {
+                            FlyoutBtnTone::Active
+                        } else {
+                            FlyoutBtnTone::Neutral
+                        },
+                        rtl,
                         cx.listener(|this, _, window, cx| {
                             this.toggle_add_bar(window, cx);
                         }),
@@ -669,13 +755,15 @@ impl FlyoutView {
             )
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .gap(px(4.))
                     .child(flyout_icon_btn(
                         "flyout-open-main",
                         t.t("app.show"),
                         IconName::ExternalLink,
                         palette,
-                        false,
+                        FlyoutBtnTone::Neutral,
+                        rtl,
                         |_, _, cx| {
                             send_shell(cx, ShellCommand::HideFlyout);
                             send_shell(cx, ShellCommand::ShowMain);
@@ -686,7 +774,8 @@ impl FlyoutView {
                         t.t("app.preferences"),
                         IconName::Settings,
                         palette,
-                        false,
+                        FlyoutBtnTone::Neutral,
+                        rtl,
                         |_, _, cx| {
                             send_shell(cx, ShellCommand::HideFlyout);
                             send_shell(cx, ShellCommand::ShowMain);
@@ -698,7 +787,8 @@ impl FlyoutView {
                         t.t("app.quit"),
                         IconName::Power,
                         palette,
-                        true,
+                        FlyoutBtnTone::Danger,
+                        rtl,
                         |_, _, cx| {
                             send_shell(cx, ShellCommand::HideFlyout);
                             send_shell(cx, ShellCommand::ConfirmQuit);
@@ -729,16 +819,17 @@ impl FlyoutView {
         Some(
             v_flex()
                 .relative()
-                .top(px((1.0 - p) * -3.0))
+                .top(px((1.0 - p) * 3.0))
                 .opacity(p)
                 .px(px(10.))
-                .py(px(6.))
+                .py(px(8.))
                 .gap(px(4.))
-                .border_b_1()
+                .border_t_1()
                 .border_color(palette.border)
                 .bg(palette.surface_1)
                 .child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .items_center()
                         .gap(px(6.))
                         .child(
@@ -761,27 +852,31 @@ impl FlyoutView {
                                     .disabled(busy || !is_open)
                                     .aria_label(t.t("app.add-task"))
                                     .px(px(9.))
-                                    .text_size(px(12.5))
+                                    .text_size(sp(12.5))
                                     .when(has_err, |el| {
                                         el.focus_bordered(false).border_color(palette.danger)
                                     }),
                                 ),
                         )
                         .child(
-                            icon_button("flyout-add-submit", t.t("app.add-task"), 30.)
-                                .disabled(busy || !is_open)
-                                .bg(palette.primary)
-                                .text_color(gpui_kit::white())
+                            UiBtn::new("flyout-add-submit", t.t("app.add-task"))
+                                .primary()
+                                .size(BtnSize::Sm)
+                                .height_px(30.)
+                                .disabled(
+                                    busy || !is_open
+                                        || self.quick_url.read(cx).value().trim().is_empty(),
+                                )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_quick_add(window, cx);
                                 }))
-                                .child(Icon::new(IconName::Plus).size(px(14.))),
+                                .render(palette, cx),
                         ),
                 )
                 .when_some(err, |bar, msg| {
                     bar.child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(sp(11.))
                             .text_color(palette.danger)
                             .child(msg),
                     )
@@ -792,7 +887,9 @@ impl FlyoutView {
 
 impl Render for FlyoutView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_rem_size(window, cx);
         let palette = RisukoPalette::current(cx);
+        let font_family = Theme::global(cx).font_family.clone();
         let t = self.core.i18n();
         let rtl = t.is_rtl();
         let search_q = self.search_input.read(cx).value().to_string();
@@ -811,8 +908,7 @@ impl Render for FlyoutView {
 
         let mut list = v_flex()
             .id("flyout-tasks")
-            .flex_1()
-            .overflow_y_scroll()
+            .size_full()
             .px(px(10.))
             .py(px(6.))
             .gap(px(4.));
@@ -820,28 +916,20 @@ impl Render for FlyoutView {
         if self.tasks.is_empty() {
             list = list.child(render_empty_state(&search_q, &t, palette));
         } else {
-            for task in self.tasks.iter().take(24) {
-                list = list.child(self.render_task_row(task, rtl, palette, cx));
+            for task in &self.tasks {
+                list = list.child(self.render_task_row(task, &t, rtl, palette, cx));
             }
         }
 
         let quick_add = self.render_quick_add(&t, palette, window, cx);
+        let tab_total = filter_count(&self.counts, self.filter);
         let root = v_flex()
             .id("flyout-root")
+            .font_family(font_family)
+            .font_features(tabular_nums())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key.eq_ignore_ascii_case("escape")
-                    && !input_is_composing(window, cx)
-                {
-                    if matches!(this.quick_add, QuickAddState::Open { .. })
-                        && this.quick_url.focus_handle(cx).is_focused(window)
-                    {
-                        this.close_quick_add(window, cx);
-                    } else {
-                        send_shell(cx, ShellCommand::HideFlyout);
-                    }
-                    cx.stop_propagation();
-                }
+                this.handle_key_down(ev, window, cx);
             }))
             .size_full()
             .bg(palette.bg)
@@ -852,29 +940,74 @@ impl Render for FlyoutView {
             .child(render_top_bar(
                 &t,
                 self.filter,
-                self.tasks.len(),
+                tab_total,
                 self.dl_speed,
                 self.ul_speed,
                 palette,
+                cx,
             ))
-            .child(self.render_tabs(rtl, palette, window, cx))
+            .child(self.render_tabs(&t, rtl, palette, window, cx))
             .child(render_search_box(&self.search_input, palette, window, cx))
-            .when_some(quick_add, |col, bar| col.child(bar))
             .child(
                 v_flex()
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .overflow_hidden()
                     .opacity(opacity)
                     .when(shown == self.filter, |el| el.top(px(4. * (1. - opacity))))
-                    .child(list)
+                    .child(list.overflow_y_scrollbar())
                     .when(shown != self.filter, |el| {
                         el.child(div().absolute().inset_0().occlude())
                     }),
             )
-            .child(self.render_footer(&t, palette, cx));
+            .when_some(quick_add, |col, bar| col.child(bar))
+            .child(self.render_footer(&t, rtl, palette, cx));
 
-        mo_enter(root, "flyout-root-enter", EnterPreset::PromptIn, cx)
+        mo_enter(root, "flyout-root-enter", EnterPreset::FlyoutIn, cx)
+    }
+}
+
+impl FlyoutView {
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let in_input = self.search_input.focus_handle(cx).is_focused(window)
+            || self.quick_url.focus_handle(cx).is_focused(window);
+        let key = ev.keystroke.key.as_str();
+        if key.eq_ignore_ascii_case("escape") && !input_is_composing(window, cx) {
+            if matches!(self.quick_add, QuickAddState::Open { .. })
+                && self.quick_url.focus_handle(cx).is_focused(window)
+            {
+                self.close_quick_add(window, cx);
+            } else {
+                send_shell(cx, ShellCommand::HideFlyout);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if in_input {
+            return;
+        }
+        let rtl = self.core.i18n().is_rtl();
+        let next_step = if rtl { -1 } else { 1 };
+        if key.eq_ignore_ascii_case("right") {
+            self.step_filter(next_step, cx);
+            cx.stop_propagation();
+        } else if key.eq_ignore_ascii_case("left") {
+            self.step_filter(-next_step, cx);
+            cx.stop_propagation();
+        } else if key.eq_ignore_ascii_case("down") {
+            self.step_filter(1, cx);
+            cx.stop_propagation();
+        } else if key.eq_ignore_ascii_case("up") {
+            self.step_filter(-1, cx);
+            cx.stop_propagation();
+        } else if key.eq_ignore_ascii_case("home") {
+            self.select_filter(TaskViewFilter::All, cx);
+            cx.stop_propagation();
+        } else if key.eq_ignore_ascii_case("end") {
+            self.select_filter(TaskViewFilter::Stopped, cx);
+            cx.stop_propagation();
+        }
     }
 }
 
@@ -884,16 +1017,111 @@ fn send_shell(cx: &gpui_kit::App, cmd: ShellCommand) {
     }
 }
 
-fn status_icon(status: &TaskStatus) -> IconName {
-    match status {
-        TaskStatus::Active { .. } => IconName::ArrowDown,
-        TaskStatus::Complete => IconName::CircleCheck,
-        TaskStatus::Error { .. } => IconName::CircleAlert,
-        TaskStatus::Waiting
-        | TaskStatus::Paused
-        | TaskStatus::Scheduled { .. }
-        | TaskStatus::Removed => IconName::Pause,
+fn flyout_kind_icon(task: &TaskItem) -> IconName {
+    if task.protocol == TaskProtocol::Magnet {
+        return IconName::Magnet;
     }
+    if task.is_bt {
+        return IconName::Archive;
+    }
+    let lower = task.name.to_ascii_lowercase();
+    if [
+        ".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".m3u8", ".ts",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+    {
+        return IconName::Video;
+    }
+    if [".zip", ".7z", ".rar", ".tar", ".gz", ".xz", ".bz2", ".iso"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    {
+        return IconName::Archive;
+    }
+    IconName::File
+}
+
+fn filter_count(counts: &TaskCounts, filter: TaskViewFilter) -> usize {
+    match filter {
+        TaskViewFilter::All => counts.all,
+        TaskViewFilter::Active => counts.active,
+        TaskViewFilter::Waiting => counts.waiting,
+        TaskViewFilter::Completed => counts.completed,
+        TaskViewFilter::Stopped => counts.stopped,
+        TaskViewFilter::Scheduled => counts.scheduled,
+    }
+}
+
+fn toggle_label_key(op: TaskToggleOp) -> &'static str {
+    match op {
+        TaskToggleOp::StopSeeding => "task.stop-seeding",
+        TaskToggleOp::Pause => "task.pause-task",
+        TaskToggleOp::StartNow => "task.start-now",
+        TaskToggleOp::Resume => "task.resume-task",
+        TaskToggleOp::Restart => "task.restart",
+    }
+}
+
+fn render_row_meta(
+    task: &TaskItem,
+    show_dl: bool,
+    show_ul: bool,
+    t: &I18n,
+    palette: RisukoPalette,
+    cx: &gpui_kit::App,
+) -> Div {
+    let dl_txt = ltr_value(
+        t.locale(),
+        &format!("{}/s", bytes_to_size(task.download_speed)),
+    );
+    let ul_txt = ltr_value(
+        t.locale(),
+        &format!("{}/s", bytes_to_size(task.upload_speed)),
+    );
+    let size_txt = if task.total_length > 0 {
+        format!(
+            "{} / {}",
+            bytes_to_size(task.completed_length),
+            bytes_to_size(task.total_length)
+        )
+    } else {
+        bytes_to_size(task.completed_length)
+    };
+    h_flex()
+        .flex_row_dir(cx)
+        .justify_between()
+        .gap(px(6.))
+        .text_size(sp(10.5))
+        .text_color(palette.text_3)
+        .child(
+            h_flex()
+                .flex_row_dir(cx)
+                .gap(px(6.))
+                .when(show_dl, |r| {
+                    r.child(
+                        h_flex()
+                            .flex_row_dir(cx)
+                            .items_center()
+                            .gap(px(2.))
+                            .text_color(palette.primary)
+                            .child(Icon::new(IconName::ArrowDown).size(px(10.)))
+                            .child(dl_txt),
+                    )
+                })
+                .when(show_ul, |r| {
+                    r.child(
+                        h_flex()
+                            .flex_row_dir(cx)
+                            .items_center()
+                            .gap(px(2.))
+                            .text_color(palette.success)
+                            .child(Icon::new(IconName::ArrowUp).size(px(10.)))
+                            .child(ul_txt),
+                    )
+                }),
+        )
+        .child(ltr_value(t.locale(), &size_txt))
 }
 
 fn starts_with_uri_scheme(s: &str) -> bool {
@@ -1012,6 +1240,13 @@ fn toggle_icon(op: TaskToggleOp) -> IconName {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlyoutBtnTone {
+    Neutral,
+    Active,
+    Danger,
+}
+
 fn render_top_bar(
     t: &I18n,
     filter: TaskViewFilter,
@@ -1019,8 +1254,15 @@ fn render_top_bar(
     dl_speed: u64,
     ul_speed: u64,
     palette: RisukoPalette,
+    cx: &gpui_kit::App,
 ) -> Div {
+    let dl_tip = SharedString::from(t.t("task.task-download-speed"));
+    let ul_tip = SharedString::from(t.t("task.task-upload-speed"));
+    let dl_txt = ltr_value(t.locale(), &format!("{}/s", bytes_to_size(dl_speed)));
+    let ul_txt = ltr_value(t.locale(), &format!("{}/s", bytes_to_size(ul_speed)));
     h_flex()
+        .flex_row_dir(cx)
+        .window_control_area(WindowControlArea::Drag)
         .px(px(12.))
         .py(px(10.))
         .border_b_1()
@@ -1029,31 +1271,56 @@ fn render_top_bar(
         .items_center()
         .child(
             h_flex()
+                .flex_row_dir(cx)
                 .items_center()
                 .gap(px(6.))
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(sp(13.))
                         .font_semibold()
                         .text_color(palette.text_1)
                         .child(t.t(filter_title_key(filter))),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(palette.text_3)
-                        .child(count.to_string()),
-                ),
+                .when(count > 0, |row| {
+                    row.child(
+                        div()
+                            .text_size(sp(11.5))
+                            .text_color(palette.text_3)
+                            .child(count.to_string()),
+                    )
+                }),
         )
         .child(
-            div()
-                .text_size(px(11.))
+            h_flex()
+                .id("flyout-speeds")
+                .flex_row_dir(cx)
+                .items_center()
+                .gap(px(8.))
+                .aria_label(t.t("app.total-transfer-speed"))
+                .text_size(sp(11.))
                 .text_color(palette.text_2)
-                .child(format!(
-                    "↓ {}/s  ↑ {}/s",
-                    bytes_to_size(dl_speed),
-                    bytes_to_size(ul_speed)
-                )),
+                .child(
+                    h_flex()
+                        .id("flyout-dl-speed")
+                        .flex_row_dir(cx)
+                        .items_center()
+                        .gap(px(2.))
+                        .tooltip(move |w, cx| Tooltip::new(dl_tip.clone()).build(w, cx))
+                        .tooltip_show_delay(Duration::from_millis(300))
+                        .child(Icon::new(IconName::ArrowDown).size(px(11.)))
+                        .child(dl_txt),
+                )
+                .child(
+                    h_flex()
+                        .id("flyout-ul-speed")
+                        .flex_row_dir(cx)
+                        .items_center()
+                        .gap(px(2.))
+                        .tooltip(move |w, cx| Tooltip::new(ul_tip.clone()).build(w, cx))
+                        .tooltip_show_delay(Duration::from_millis(300))
+                        .child(Icon::new(IconName::ArrowUp).size(px(11.)))
+                        .child(ul_txt),
+                ),
         )
 }
 
@@ -1062,18 +1329,23 @@ fn flyout_icon_btn(
     label: String,
     icon: IconName,
     palette: RisukoPalette,
-    danger: bool,
+    tone: FlyoutBtnTone,
+    rtl: bool,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-    icon_button(id, label, 28.)
+    let fg = match tone {
+        FlyoutBtnTone::Neutral => palette.text_2,
+        FlyoutBtnTone::Active => palette.primary,
+        FlyoutBtnTone::Danger => palette.danger,
+    };
+    icon_button(id, label, 30.)
         .cursor_pointer()
-        .text_color(if danger {
-            palette.danger
-        } else {
-            palette.text_2
+        .text_color(fg)
+        .when(tone == FlyoutBtnTone::Active, |el| {
+            el.bg(palette.primary_soft)
         })
         .on_click(on_click)
-        .child(Icon::new(icon).size(px(14.)))
+        .child(rtl_icon(icon, rtl).size(px(16.)))
 }
 
 fn render_search_box(
@@ -1084,7 +1356,7 @@ fn render_search_box(
 ) -> Div {
     div().px(px(10.)).pt(px(8.)).pb(px(4.)).child(
         search_input(input, palette, 30.)
-            .text_size(px(12.5))
+            .text_size(sp(12.5))
             .bg(gpui_kit::transparent_black())
             .focus_bordered(false)
             .border_color(if input.focus_handle(cx).is_focused(window) {
@@ -1107,7 +1379,7 @@ fn render_empty_state(search_q: &str, t: &I18n, palette: RisukoPalette) -> Div {
                 .size(px(34.))
                 .text_color(palette.text_3),
         )
-        .child(div().text_size(px(12.5)).text_color(palette.text_3).child(
+        .child(div().text_size(sp(12.5)).text_color(palette.text_3).child(
             if search_q.trim().is_empty() {
                 t.t("app.flyout-empty")
             } else {

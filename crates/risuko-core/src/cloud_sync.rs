@@ -468,6 +468,14 @@ pub fn merge_usenet_category_for_apply(
     out
 }
 
+pub fn remote_needs_scrub(category_id: &str, raw_remote: &Map<String, Value>) -> bool {
+    if category_id == STATS_CATEGORY {
+        return false;
+    }
+    let cleaned = without_sync_secrets(category_id, raw_remote);
+    &cleaned != raw_remote
+}
+
 pub fn sanitize_incoming_category(
     category_id: &str,
     data: &Map<String, Value>,
@@ -622,6 +630,43 @@ impl CloudSyncHttp {
             return Ok((ts, rev, merged_data));
         }
         Err("Sync conflict persisted after retries".to_string())
+    }
+
+    pub async fn purge_retired_category(
+        &self,
+        auth: &CloudAuthClient,
+        category_id: &str,
+        base_rev: u64,
+    ) -> Result<(), String> {
+        let Some(token) = auth.token() else {
+            return Err("Not signed in".to_string());
+        };
+        let headers = CloudAuthClient::headers_for_token(&token);
+        let mut req = self.http.put(format!("{}/settings", auth.server_url()));
+        for (k, v) in &headers {
+            req = req.header(*k, v);
+        }
+        let resp = req
+            .json(&json!({
+                "category": category_id,
+                "data": {},
+                "baseRev": base_rev,
+            }))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        if status == 401 || status == 403 {
+            auth.clear_local_if_token_matches(&token);
+            return Err("Authentication expired".to_string());
+        }
+        if (200..300).contains(&status) || status == 404 || status == 409 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Failed to purge retired category {category_id} (HTTP {status})"
+            ))
+        }
     }
 
     pub async fn push_stats(

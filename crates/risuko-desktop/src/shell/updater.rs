@@ -202,6 +202,143 @@ pub(crate) async fn download_update(
     Ok(destination)
 }
 
+pub(crate) fn install_and_relaunch_package(package_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        install_macos_update(package_path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        install_windows_update(package_path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        install_linux_update(package_path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = package_path;
+        Err("In-place updates are not supported on this platform".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_update(package_path: &Path) -> Result<(), String> {
+    use std::process::Command;
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let current_app = exe
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "Current executable is not inside a macOS .app bundle".to_string())?;
+    let parent = current_app
+        .parent()
+        .ok_or_else(|| "Unable to determine application parent directory".to_string())?;
+    let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let extract = Command::new("tar")
+        .args(["-xzf"])
+        .arg(package_path)
+        .arg("-C")
+        .arg(stage.path())
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !extract.success() {
+        return Err("Failed to extract update archive".to_string());
+    }
+    let extracted_app = std::fs::read_dir(stage.path())
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+        .ok_or_else(|| "Extracted update archive did not contain an .app bundle".to_string())?;
+    let backup_app = parent.join(format!(".Risuko-backup-{}.app", std::process::id()));
+    let _ = std::fs::remove_dir_all(&backup_app);
+    std::fs::rename(&current_app, &backup_app).map_err(|e| e.to_string())?;
+    if let Err(err) = std::fs::rename(&extracted_app, &current_app) {
+        let _ = std::fs::rename(&backup_app, &current_app);
+        return Err(err.to_string());
+    }
+    let _ = std::fs::remove_dir_all(&backup_app);
+    let _ = std::fs::remove_file(package_path);
+    Command::new("open")
+        .args(["-n"])
+        .arg(&current_app)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows_update(package_path: &Path) -> Result<(), String> {
+    std::process::Command::new(package_path)
+        .args(["/S", "/RELAUNCH"])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_update(package_path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::{Command, Stdio};
+
+    let target = std::env::var("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .map_err(|_| "In-place Linux updates require an AppImage installation".to_string())?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Unable to determine AppImage directory".to_string())?;
+    let staged_copy = parent.join(format!(".risuko-update-{}.AppImage", std::process::id()));
+    let new_bin = if package_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".tar.gz"))
+    {
+        let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+        let status = Command::new("tar")
+            .args(["-xzf"])
+            .arg(package_path)
+            .arg("-C")
+            .arg(stage.path())
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Failed to extract AppImage archive".to_string());
+        }
+        let found = std::fs::read_dir(stage.path())
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "AppImage"))
+            .ok_or_else(|| "Archive did not contain an AppImage".to_string())?;
+        std::fs::rename(&found, &staged_copy).map_err(|e| e.to_string())?;
+        staged_copy
+    } else {
+        if std::fs::rename(package_path, &staged_copy).is_err() {
+            std::fs::copy(package_path, &staged_copy).map_err(|e| e.to_string())?;
+        }
+        staged_copy
+    };
+    let mut perms = std::fs::metadata(&new_bin)
+        .map_err(|e| e.to_string())?
+        .permissions();
+    perms.set_mode(perms.mode() | 0o111);
+    std::fs::set_permissions(&new_bin, perms).map_err(|e| e.to_string())?;
+    if let Err(err) = std::fs::rename(&new_bin, &target) {
+        let _ = std::fs::remove_file(&new_bin);
+        return Err(err.to_string());
+    }
+    let _ = std::fs::remove_file(package_path);
+    Command::new(&target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ParsedVersion {
     core: (u64, u64, u64),

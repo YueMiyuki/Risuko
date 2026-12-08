@@ -1,13 +1,13 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use risuko_engine::config::ConfigManager;
 use risuko_engine::engine;
 use risuko_engine::engine::manager::{media_downloads_supported, uri_kind, UriKind};
-use risuko_engine::engine::options::EngineOptions;
+use risuko_engine::engine::options::{json_bool, EngineOptions};
 use risuko_engine::engine::stats::{DownloadStatsManager, DownloadStatsQuery, DownloadStatsView};
 use risuko_engine::engine::task::TaskPatch;
 use risuko_engine::engine::upload::{UploadRule, UploadSinkManager, UploadSinkRecord};
@@ -15,6 +15,7 @@ use risuko_engine::engine::usenet::{UsenetCredentials, UsenetProviderProfile};
 use risuko_engine::traits::StorageBackend;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::cloud_auth::{
@@ -23,13 +24,14 @@ use crate::cloud_auth::{
 };
 use crate::cloud_sync::{
     keep_local_sync_secrets, merge_usenet_category_for_apply, pick_declared_keys,
-    plan_category_sync, profile_dirty_key, sanitize_incoming_category, without_sync_secrets,
-    CloudSyncHttp, SyncReport, SyncSide, SyncStep, STATS_CATEGORY, USENET_PROFILES_KEY,
+    plan_category_sync, profile_dirty_key, push_retry_delay_ms, remote_needs_scrub,
+    sanitize_incoming_category, without_sync_secrets, CloudSyncHttp, SyncReport, SyncSide,
+    SyncStep, PUSH_DELAY_MS, STATS_CATEGORY, USENET_PROFILES_KEY,
 };
 use crate::completion_script::{run_script, ApprovalStore, ScriptPair, ScriptRunResult};
 use crate::config_keys::{
     all_sync_category_ids, categories_for_key, is_startup_only_key, is_system_key, is_user_key,
-    EFFECTIVE_SYNC_CATEGORIES,
+    SYNC_REGISTRY,
 };
 use crate::cookie_ops::{self, CookieEntryView, ImportedCookies, RetryWithCookiesPayload};
 use crate::health::{self, HealthPlatformContext, HealthReport};
@@ -38,12 +40,13 @@ use crate::logging::{self, LogFileSummary, LogReadResult};
 use crate::paths::AppPaths;
 use crate::preferences::{
     merge_tracker_lists, p2p_profile_value, prepare_preference_patch, record_history_directory,
-    toggle_favorite_directory, TrackerCache, LIVE_TASK_OPTION_KEYS,
+    remove_history_directory, TrackerCache, LIVE_TASK_OPTION_KEYS, MAX_HISTORY_DIRECTORIES,
+    P2P_RUNTIME_OPTION_KEYS,
 };
 use crate::runtime_policies::{
-    parse_u64, task_display_name, CoreEvent, CoreEventSink, RuntimePolicies,
+    parse_u64, task_display_name, CoreEvent, CoreEventSink, MissedScheduleItem, RuntimePolicies,
 };
-use crate::search_index::{search_preferences, PreferenceSearchEntry};
+use crate::search_index::{normalize_search_text, search_preferences, PreferenceSearchEntry};
 use crate::share_service::{ResolvedShareSession, ShareService, ShareTransfer};
 use crate::storage::AppStorage;
 use crate::torrent_ops::{
@@ -52,12 +55,29 @@ use crate::torrent_ops::{
 };
 use crate::upload_ops;
 use crate::usenet_ops::{self, VaultCredentialResolver};
-use crate::utils::format::parse_bitfield_grid;
+use crate::utils::format::build_task_piece_grid;
+use crate::utils::saved_login::saved_login_fits;
 use crate::utils::speed_limit::{effective_global_speed_options, EngineMode};
-use crate::utils::trash_targets::{empty_subdirs_for_task, trash_targets_for_task};
+use crate::utils::trash_targets::{
+    empty_subdirs_for_task, torrent_trash_targets, trash_targets_for_task,
+};
 use crate::vault::VaultManager;
 
 const LEGACY_SESSION_FILENAME: &str = "download.session";
+const ENGINE_VERSION: &str = concat!("risuko-engine/", env!("CARGO_PKG_VERSION"));
+const TASK_PAGE_SIZE: usize = 5_000;
+const MAX_TASK_SCAN: usize = 50_000;
+const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_NZB_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_METALINK_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MEDIA_INFO_TIMEOUT_SECS: u64 = 30;
+const AUTO_SYNC_TRACKER_INTERVAL_MS: u64 = 12 * 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveTaskOutcome {
+    pub file_cleanup_error: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -85,9 +105,17 @@ pub struct TaskCounts {
     pub all: usize,
     pub active: usize,
     pub waiting: usize,
+    #[serde(default)]
+    pub paused: usize,
     pub scheduled: usize,
     pub completed: usize,
     pub stopped: usize,
+}
+
+impl TaskCounts {
+    pub fn pending_waiting(&self) -> usize {
+        self.waiting.saturating_sub(self.paused)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +127,10 @@ pub struct TaskListSnapshot {
     pub download_speed: u64,
     pub upload_speed: u64,
     pub overall_progress: f64,
+    #[serde(default)]
+    pub tab_total_bytes: u64,
+    #[serde(default)]
+    pub tab_completed_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +171,13 @@ pub struct RisukoCore {
     i18n: Mutex<I18n>,
     pub is_quitting: AtomicBool,
     pub last_clipboard_self_write: Mutex<Option<String>>,
+    sync_generation: AtomicU64,
+    sync_in_progress: AtomicBool,
+    auto_sync_pending: Mutex<BTreeSet<String>>,
+    auto_sync_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    auto_sync_attempt: AtomicU32,
+    scrubbed_revs: Mutex<HashMap<String, u64>>,
+    purged_retired: Mutex<HashSet<String>>,
 }
 
 impl Drop for RisukoCore {
@@ -237,6 +276,11 @@ impl RisukoCore {
             let _ = stats.clear_sync();
         }
 
+        let legacy_saved_creds = config_mgr
+            .get_user_config()
+            .get("saved-credentials")
+            .cloned();
+
         let approvals = Arc::new(ApprovalStore::open_in(&paths.config_dir));
         let config = Arc::new(Mutex::new(config_mgr));
         let policies = RuntimePolicies::new(config.clone(), stats.clone(), approvals.clone());
@@ -264,7 +308,7 @@ impl RisukoCore {
             config,
             stats,
             upload_sinks,
-            vault,
+            vault: vault.clone(),
             approvals,
             torrent_create: Arc::new(TorrentCreateState::default()),
             tracker_cache: Arc::new(TrackerCache::default()),
@@ -279,7 +323,59 @@ impl RisukoCore {
             i18n: Mutex::new(I18n::new(&locale_pref)),
             is_quitting: AtomicBool::new(false),
             last_clipboard_self_write: Mutex::new(None),
+            sync_generation: AtomicU64::new(0),
+            sync_in_progress: AtomicBool::new(false),
+            auto_sync_pending: Mutex::new(BTreeSet::new()),
+            auto_sync_handle: Mutex::new(None),
+            auto_sync_attempt: AtomicU32::new(0),
+            scrubbed_revs: Mutex::new(HashMap::new()),
+            purged_retired: Mutex::new(HashSet::new()),
         });
+
+        if let Some(legacy_list) = legacy_saved_creds {
+            let vault_retire = vault;
+            let cfg_retire = core.config.clone();
+            core.runtime().spawn_blocking(move || {
+                let ids: Vec<String> = legacy_list
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| entry.get("vaulted").and_then(Value::as_bool) == Some(true))
+                    .filter_map(|entry| entry.get("id")?.as_str().map(str::to_string))
+                    .collect();
+                let pending = vault_retire.retire_legacy_saved_credentials(&ids);
+                if let Ok(mut cfg) = cfg_retire.lock() {
+                    if pending.is_empty() {
+                        if let Err(e) = cfg.remove_user_config_key("saved-credentials") {
+                            tracing::warn!("Could not remove retired saved-credentials key: {e}");
+                        }
+                    } else {
+                        let kept = Value::Array(
+                            pending
+                                .iter()
+                                .map(|id| json!({ "id": id, "vaulted": true }))
+                                .collect(),
+                        );
+                        if kept != legacy_list {
+                            let mut entry = Map::new();
+                            entry.insert("saved-credentials".into(), kept);
+                            if let Err(e) = cfg.set_user_config_map(&entry) {
+                                tracing::warn!(
+                                    "Could not rewrite retired saved-credentials key: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let core_weak = Arc::downgrade(&core);
+        policies.set_stats_recorded_hook(Arc::new(move || {
+            if let Some(c) = core_weak.upgrade() {
+                c.mark_stats_changed_for_sync();
+            }
+        }));
 
         let share_bg = share;
         let policies_bg = policies;
@@ -396,40 +492,70 @@ impl RisukoCore {
                 let _ = mgr.unpause_all().await;
             }
             let stat = mgr.get_global_stat().await;
-            if parse_u64(stat.get("numActive")) > 0 || parse_u64(stat.get("numWaiting")) > 0 {
+            let pending = parse_u64(stat.get("numWaiting"))
+                .saturating_sub(parse_u64(stat.get("numPaused")))
+                .saturating_sub(parse_u64(stat.get("numScheduled")));
+            if parse_u64(stat.get("numActive")) > 0 || pending > 0 {
                 self.policies.ensure_active_sampler(&self.runtime_handle());
             }
             let missed = self.get_missed_schedules().await.unwrap_or_default();
             if !missed.is_empty() {
-                let gids = missed
+                let items: Vec<MissedScheduleItem> = missed
                     .iter()
-                    .filter_map(|t| t.get("gid").and_then(Value::as_str).map(str::to_string))
+                    .filter_map(|t| {
+                        let gid = t.get("gid").and_then(Value::as_str)?.to_string();
+                        let name = task_display_name(t, &gid);
+                        let start_at = parse_u64(t.get("scheduledAt").or_else(|| t.get("startAt")));
+                        Some(MissedScheduleItem {
+                            gid,
+                            name,
+                            start_at,
+                        })
+                    })
                     .collect();
-                self.policies.emit(CoreEvent::MissedSchedules { gids });
+                let gids = items.iter().map(|i| i.gid.clone()).collect();
+                self.policies
+                    .emit(CoreEvent::MissedSchedules { gids, items });
             }
         }
 
-        if let Some(token) = self.auth.token() {
-            let auth = self.auth.clone();
-            let policies = self.policies.clone();
-            let config = self.config.clone();
+        let cloud_sync_auto = self.is_cloud_sync_auto_pref();
+        let startup_token = self.auth.token();
+        if startup_token.is_some() || cloud_sync_auto || self.auth.has_pending_login() {
+            let core_arc = Arc::clone(self);
             self.runtime().spawn(async move {
-                let _ = auth.fetch_server_config().await;
-                match auth.fetch_me().await {
-                    Ok(Some(_)) => {
-                        policies.emit(CoreEvent::AuthChanged);
-                    }
-                    Ok(None) => {
-                        if auth.token().is_none() {
-                            clear_persisted_token_if_matches(&config, &policies, &token);
+                let _ = core_arc.auth.fetch_server_config().await;
+                if let Some(token) = startup_token {
+                    match core_arc.auth.fetch_me().await {
+                        Ok(Some(_)) => {
+                            core_arc.policies.emit(CoreEvent::AuthChanged);
+                            if core_arc.is_auto_sync_enabled() {
+                                let _ = core_arc.sync_on_startup().await;
+                            }
                         }
+                        Ok(None) => {
+                            if core_arc.auth.token().is_none() {
+                                clear_persisted_token_if_matches(
+                                    &core_arc.config,
+                                    &core_arc.policies,
+                                    &token,
+                                );
+                            }
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => {}
                 }
             });
         }
         self.policies.emit(CoreEvent::TaskListChanged);
         Ok(())
+    }
+
+    pub fn engine_version(&self) -> Value {
+        json!({
+            "version": ENGINE_VERSION,
+            "enabledFeatures": risuko_engine::engine::rpc::enabled_features(),
+        })
     }
 
     pub async fn stop_engine(&self) -> Result<(), String> {
@@ -457,6 +583,11 @@ impl RisukoCore {
     }
 
     pub async fn reset_session(self: &Arc<Self>) -> Result<(), String> {
+        if let Some(mgr) = engine::get_manager().await {
+            self.policies.mark_all_ui_pauses();
+            mgr.pause_all().await;
+            mgr.purge_download_result().await;
+        }
         if let Err(err) = self.stop_engine().await {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let _ = self.start_engine().await;
@@ -666,6 +797,13 @@ impl RisukoCore {
             )
         };
 
+        if server_url_changed.is_some() {
+            self.reset_sync_state();
+            if self.auth.token().is_some() {
+                self.auth.logout().await;
+            }
+        }
+
         if p2p_changed {
             let reload_cfg =
                 ConfigManager::with_dir(self.paths.config_dir.clone()).map_err(|e| e.to_string());
@@ -679,11 +817,20 @@ impl RisukoCore {
                 if let Ok(mut cfg) = self.config.lock() {
                     let _ = cfg.replace_config_maps(&prev_sys, &prev_usr);
                 }
+                if let Some(mgr) = engine::get_manager().await {
+                    let restore_opts = EngineOptions::from_config(&prev_sys, &prev_usr).global;
+                    if !restore_opts.is_empty() {
+                        mgr.change_global_option(restore_opts).await;
+                    }
+                }
                 return Err(e);
             }
         }
 
         let mut live_global_updates = system_updates.clone();
+        for key in P2P_RUNTIME_OPTION_KEYS {
+            live_global_updates.remove(*key);
+        }
         for key in [
             "task-routing-rules",
             "file-category-dirs",
@@ -733,6 +880,19 @@ impl RisukoCore {
                 *guard = I18n::new(&locale);
             }
         }
+        if user_updates.contains_key("prevent-sleep-while-downloading") {
+            self.policies.sync_sleep_inhibit_preference();
+        }
+        if user_updates.get("auto-retry").and_then(json_bool) == Some(false) {
+            self.policies.cancel_all_retries();
+        }
+        if user_updates
+            .get("auto-detect-low-speed-tasks")
+            .and_then(json_bool)
+            == Some(false)
+        {
+            self.policies.clear_low_speed_state();
+        }
         let mut emit_auth_changed = false;
         if let Some(url) = server_url_changed {
             self.auth.set_server_url(Some(&url));
@@ -751,6 +911,15 @@ impl RisukoCore {
             || system_updates.contains_key("bt-upload-rate-limit")
         {
             self.apply_engine_mode().await?;
+        }
+
+        if !skip_sync && self.is_auto_sync_enabled() {
+            let changed_keys: Vec<String> = user_updates
+                .keys()
+                .chain(system_updates.keys())
+                .cloned()
+                .collect();
+            self.schedule_auto_sync_for_keys(&changed_keys);
         }
 
         Ok(needs_restart)
@@ -782,18 +951,65 @@ impl RisukoCore {
     }
 
     pub async fn record_history_directory(self: &Arc<Self>, dir: &str) -> Result<(), String> {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let favs = self.string_list_user_pref("favorite-directories");
+        if favs.iter().any(|d| d == trimmed) {
+            return Ok(());
+        }
         let mut hist = self.string_list_user_pref("history-directories");
-        record_history_directory(&mut hist, dir);
+        record_history_directory(&mut hist, trimmed);
         self.save_preference(json!({ "history-directories": hist }), false)
             .await?;
         Ok(())
     }
 
-    pub async fn toggle_favorite_directory(self: &Arc<Self>, dir: &str) -> Result<bool, String> {
+    pub async fn remove_history_directory(self: &Arc<Self>, dir: &str) -> Result<(), String> {
+        let mut hist = self.string_list_user_pref("history-directories");
         let mut favs = self.string_list_user_pref("favorite-directories");
-        let added = toggle_favorite_directory(&mut favs, dir);
-        self.save_preference(json!({ "favorite-directories": favs }), false)
-            .await?;
+        remove_history_directory(&mut hist, dir);
+        remove_history_directory(&mut favs, dir);
+        self.save_preference(
+            json!({
+                "history-directories": hist,
+                "favorite-directories": favs,
+            }),
+            false,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn toggle_favorite_directory(self: &Arc<Self>, dir: &str) -> Result<bool, String> {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let mut hist = self.string_list_user_pref("history-directories");
+        let mut favs = self.string_list_user_pref("favorite-directories");
+        let added = if let Some(pos) = favs.iter().position(|d| d == trimmed) {
+            favs.remove(pos);
+            record_history_directory(&mut hist, trimmed);
+            false
+        } else {
+            if favs.len() >= MAX_HISTORY_DIRECTORIES {
+                return Ok(false);
+            }
+            favs.insert(0, trimmed.to_string());
+            favs.truncate(MAX_HISTORY_DIRECTORIES);
+            remove_history_directory(&mut hist, trimmed);
+            true
+        };
+        self.save_preference(
+            json!({
+                "history-directories": hist,
+                "favorite-directories": favs,
+            }),
+            false,
+        )
+        .await?;
         Ok(added)
     }
 
@@ -843,6 +1059,41 @@ impl RisukoCore {
         Ok(merged)
     }
 
+    pub async fn auto_sync_trackers_if_due(self: &Arc<Self>) -> Result<bool, String> {
+        let (enabled, last_ms, sources) = {
+            let cfg = self.config.lock().map_err(|e| e.to_string())?;
+            let u = cfg.get_user_config();
+            let en = u
+                .get("auto-sync-tracker")
+                .and_then(json_bool)
+                .unwrap_or(true);
+            let last = parse_u64(u.get("last-sync-tracker-time"));
+            let srcs: Vec<String> = u
+                .get("tracker-source")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (en, last, srcs)
+        };
+        if !enabled || sources.is_empty() {
+            return Ok(false);
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if last_ms > 0 && now_ms.saturating_sub(last_ms) < AUTO_SYNC_TRACKER_INTERVAL_MS {
+            return Ok(false);
+        }
+        self.sync_trackers(sources).await?;
+        Ok(true)
+    }
+
     pub fn search_preferences(&self, query: &str, is_desktop: bool) -> Vec<PreferenceSearchEntry> {
         let i18n = self.i18n();
         search_preferences(query, &i18n, is_desktop)
@@ -869,20 +1120,29 @@ impl RisukoCore {
             "connections",
             "dir",
             "tag",
+            "routingLabel",
             "files",
+            "mirrors",
             "errorCode",
             "errorMessage",
             "createdAt",
+            "completedAt",
             "startAt",
             "scheduleMissed",
             "seeder",
             "seedingTime",
             "infoHash",
+            "infoHashV2",
+            "metaVersion",
+            "pieceLength",
+            "numPieces",
             "bittorrent",
             "numSeeders",
             "numPeers",
             "ed2kLink",
+            "ed2kKad",
             "m3u8Link",
+            "chunkProgress",
             "usenetStage",
             "usenetWarning",
             "usenetRepairFailure",
@@ -896,24 +1156,24 @@ impl RisukoCore {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let waiting = mgr
-            .tell_waiting(0, usize::MAX, &summary_keys)
-            .await
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let stopped = mgr
-            .tell_stopped(0, usize::MAX, &summary_keys)
-            .await
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let scheduled = mgr
-            .tell_scheduled(0, usize::MAX, &summary_keys)
-            .await
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let waiting = collect_paginated_tasks(|offset, num| {
+            let mgr = &mgr;
+            let keys = &summary_keys;
+            async move { mgr.tell_waiting(offset as i64, num, keys).await }
+        })
+        .await;
+        let stopped = collect_paginated_tasks(|offset, num| {
+            let mgr = &mgr;
+            let keys = &summary_keys;
+            async move { mgr.tell_stopped(offset as i64, num, keys).await }
+        })
+        .await;
+        let scheduled = collect_paginated_tasks(|offset, num| {
+            let mgr = &mgr;
+            let keys = &summary_keys;
+            async move { mgr.tell_scheduled(offset as i64, num, keys).await }
+        })
+        .await;
         let stat = mgr.get_global_stat().await;
 
         let mut completed = Vec::new();
@@ -933,27 +1193,20 @@ impl RisukoCore {
         all.extend(scheduled.iter().cloned());
         all.extend(stopped.iter().cloned());
 
+        let paused_count = waiting
+            .iter()
+            .filter(|t| t.get("status").and_then(Value::as_str) == Some("paused"))
+            .count();
+
         let counts = TaskCounts {
             all: all.len(),
             active: active.len(),
             waiting: waiting.len(),
+            paused: paused_count,
             scheduled: scheduled.len(),
             completed: completed.len(),
             stopped: other_stopped.len(),
         };
-
-        let mut tags = BTreeSet::new();
-        for t in &all {
-            if let Some(tag) = t
-                .get("tag")
-                .or_else(|| t.get("routingLabel"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                tags.insert(tag.to_string());
-            }
-        }
 
         let mut tasks = match view {
             TaskViewFilter::All => all,
@@ -964,8 +1217,28 @@ impl RisukoCore {
             TaskViewFilter::Stopped => other_stopped,
         };
 
-        let q = filter_text.trim().to_ascii_lowercase();
-        let tag_q = filter_tag.trim();
+        let mut tags = BTreeSet::new();
+        let mut tab_total_bytes = 0u64;
+        let mut tab_completed_bytes = 0u64;
+        for t in &tasks {
+            if let Some(tag) = t
+                .get("tag")
+                .or_else(|| t.get("routingLabel"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tags.insert(tag.to_lowercase());
+            }
+            if t.get("status").and_then(Value::as_str) != Some("scheduled") {
+                tab_total_bytes = tab_total_bytes.saturating_add(parse_u64(t.get("totalLength")));
+                tab_completed_bytes =
+                    tab_completed_bytes.saturating_add(parse_u64(t.get("completedLength")));
+            }
+        }
+
+        let q = filter_text.trim().to_lowercase();
+        let tag_q = filter_tag.trim().to_lowercase();
         if !q.is_empty() || !tag_q.is_empty() {
             tasks.retain(|t| {
                 if !tag_q.is_empty() {
@@ -973,15 +1246,17 @@ impl RisukoCore {
                         .get("tag")
                         .or_else(|| t.get("routingLabel"))
                         .and_then(Value::as_str)
-                        .unwrap_or("");
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_lowercase();
                     if task_tag != tag_q {
                         return false;
                     }
                 }
                 if !q.is_empty() {
                     let gid = t.get("gid").and_then(Value::as_str).unwrap_or("");
-                    let name = task_display_name(t, gid).to_ascii_lowercase();
-                    return name.contains(&q) || gid.to_ascii_lowercase().contains(&q);
+                    let name = task_display_name(t, gid).to_lowercase();
+                    return name.contains(&q) || gid.to_lowercase().contains(&q);
                 }
                 true
             });
@@ -991,9 +1266,11 @@ impl RisukoCore {
             TaskSortBy::Default => {}
             TaskSortBy::Name => {
                 tasks.sort_by(|a, b| {
-                    let na = task_display_name(a, "").to_ascii_lowercase();
-                    let nb = task_display_name(b, "").to_ascii_lowercase();
-                    na.cmp(&nb)
+                    let na = task_display_name(a, "");
+                    let nb = task_display_name(b, "");
+                    normalize_search_text(&na)
+                        .cmp(&normalize_search_text(&nb))
+                        .then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
                 });
             }
             TaskSortBy::Size => {
@@ -1028,26 +1305,70 @@ impl RisukoCore {
             download_speed: parse_u64(stat.get("downloadSpeed")),
             upload_speed: parse_u64(stat.get("uploadSpeed")),
             overall_progress,
+            tab_total_bytes,
+            tab_completed_bytes,
         })
     }
 
     pub async fn task_detail(&self, gid: &str) -> Result<TaskDetailSnapshot, String> {
+        self.task_detail_with_scopes(gid, true, true).await
+    }
+
+    pub async fn task_detail_scoped(
+        &self,
+        gid: &str,
+        include_peers: bool,
+    ) -> Result<TaskDetailSnapshot, String> {
+        self.task_detail_with_scopes(gid, include_peers, true).await
+    }
+
+    pub async fn task_detail_with_scopes(
+        &self,
+        gid: &str,
+        include_peers: bool,
+        include_options: bool,
+    ) -> Result<TaskDetailSnapshot, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         let task = mgr.tell_status(gid, &[]).await?;
-        let peers = mgr
-            .get_peers(gid)
-            .await
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let options = mgr
-            .get_option(gid)
-            .await
-            .unwrap_or(Value::Object(Map::new()));
+        let peers = if include_peers {
+            mgr.get_peers(gid)
+                .await
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let options = if include_options {
+            mgr.get_option(gid)
+                .await
+                .unwrap_or(Value::Object(Map::new()))
+        } else {
+            Value::Object(Map::new())
+        };
         let (download_history, upload_history) = self.policies.get_speed_history(gid);
-        let bitfield = task.get("bitfield").and_then(Value::as_str).unwrap_or("");
-        let num_pieces = parse_u64(task.get("numPieces")) as usize;
-        let piece_grid = parse_bitfield_grid(bitfield, num_pieces, 128);
+        let default_split = self
+            .config
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.get_system_config().get("split").and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                })
+            })
+            .filter(|&v| v > 0)
+            .unwrap_or(32) as usize;
+        let task_split = options
+            .get("split")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            })
+            .filter(|&v| v > 0)
+            .map(|v| v as usize)
+            .unwrap_or(default_split);
+        let piece_grid = build_task_piece_grid(&task, task_split);
         Ok(TaskDetailSnapshot {
             task,
             peers,
@@ -1081,9 +1402,33 @@ impl RisukoCore {
             return Err("No valid URIs provided".to_string());
         }
 
+        let saved_login_sink = if let Some(login_id) = base_opts
+            .get("saved-login")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.upload_sinks
+                .list_sinks()
+                .await
+                .into_iter()
+                .find(|s| s.id == login_id)
+        } else {
+            None
+        };
+
         let mut gids = Vec::with_capacity(cleaned_uris.len());
+        let mut first_err: Option<String> = None;
         for (idx, uri) in cleaned_uris.into_iter().enumerate() {
             let mut opts = base_opts.clone();
+            if opts.contains_key("saved-login") {
+                let fits = saved_login_sink
+                    .as_ref()
+                    .is_some_and(|sink| saved_login_fits(&sink.config, &uri));
+                if !fits {
+                    opts.remove("saved-login");
+                }
+            }
             let lower = uri.to_ascii_lowercase();
             let path_part = lower.split(['?', '#']).next().unwrap_or(&lower);
             let is_nzb = (lower.starts_with("http://") || lower.starts_with("https://"))
@@ -1115,25 +1460,46 @@ impl RisukoCore {
                     existing_out.trim().to_string()
                 };
                 opts.insert("out".into(), Value::String(out_name));
+            } else if !is_nzb && matches!(kind, UriKind::Http | UriKind::Ftp) {
+                let inferred = infer_out_from_uri(&uri);
+                if !inferred.is_empty() {
+                    opts.insert("out".into(), Value::String(append_part_suffix(&inferred)));
+                }
             }
 
-            let gid = if is_nzb {
+            let add_res = if is_nzb {
+                if !opts.contains_key("usenet-source-name") {
+                    if let Some(src_name) = nzb_source_name_from_url(&uri) {
+                        opts.insert("usenet-source-name".into(), Value::String(src_name));
+                    }
+                }
                 let fetch_opts = merge_global_and_task_opts(&mgr, &opts).await;
-                let bytes = engine::http::fetch_for_nzb(&uri, &fetch_opts).await?;
-                mgr.add_nzb_task(bytes, opts).await?
+                match engine::http::fetch_for_nzb(&uri, &fetch_opts).await {
+                    Ok(bytes) => mgr.add_nzb_task(bytes, opts).await,
+                    Err(e) => Err(e),
+                }
             } else {
                 match kind {
-                    UriKind::Magnet => mgr.add_magnet_task(&uri, opts).await?,
-                    UriKind::M3u8 => mgr.add_m3u8_task(&uri, opts).await?,
-                    UriKind::Ed2k => mgr.add_ed2k_task(&uri, opts).await?,
-                    UriKind::Ftp => mgr.add_ftp_task(&uri, opts).await?,
-                    UriKind::Media => mgr.add_media_task(&uri, opts).await?,
-                    UriKind::LegacyP2p(kind) => mgr.add_legacy_p2p_task(kind, &uri, opts).await?,
-                    UriKind::Http => mgr.add_http_task(vec![uri], opts).await?,
+                    UriKind::Magnet => mgr.add_magnet_task(&uri, opts).await,
+                    UriKind::M3u8 => mgr.add_m3u8_task(&uri, opts).await,
+                    UriKind::Ed2k => mgr.add_ed2k_task(&uri, opts).await,
+                    UriKind::Ftp => mgr.add_ftp_task(&uri, opts).await,
+                    UriKind::Media => mgr.add_media_task(&uri, opts).await,
+                    UriKind::LegacyP2p(kind) => mgr.add_legacy_p2p_task(kind, &uri, opts).await,
+                    UriKind::Http => mgr.add_http_task(vec![uri], opts).await,
                 }
             };
-            gids.push(gid);
+            match add_res {
+                Ok(gid) => gids.push(gid),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
         }
+        if gids.is_empty() {
+            return Err(first_err.unwrap_or_else(|| "Failed to add URI".to_string()));
+        }
+        let _ = mgr.save_session().await;
         self.policies.ensure_active_sampler(&self.runtime_handle());
         Ok(gids)
     }
@@ -1181,8 +1547,14 @@ impl RisukoCore {
                 "out".into(),
                 Value::String(append_part_suffix(&existing_out)),
             );
+        } else if let Some(first_uri) = cleaned_uris.first() {
+            let inferred = infer_out_from_uri(first_uri);
+            if !inferred.is_empty() {
+                opts.insert("out".into(), Value::String(append_part_suffix(&inferred)));
+            }
         }
         let gid = mgr.add_http_task(cleaned_uris, opts).await?;
+        let _ = mgr.save_session().await;
         self.policies.ensure_active_sampler(&self.runtime_handle());
         Ok(gid)
     }
@@ -1199,13 +1571,20 @@ impl RisukoCore {
         };
         let multi = paths.len() > 1;
         let mut results = Vec::with_capacity(paths.len());
+        let mut added_any = false;
         for path in paths {
             let mut opts = base_opts.clone();
             if multi {
                 opts.remove("out");
             }
             let res = async {
-                let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+                let bytes = read_validated_task_file(
+                    &path,
+                    &["torrent"],
+                    MAX_TORRENT_FILE_BYTES,
+                    "torrent",
+                )
+                .await?;
                 let fallback = Path::new(&path)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -1227,11 +1606,14 @@ impl RisukoCore {
             }
             .await;
             match res {
-                Ok(gid) => results.push(BatchAddResult {
-                    path,
-                    gid: Some(gid),
-                    error: None,
-                }),
+                Ok(gid) => {
+                    added_any = true;
+                    results.push(BatchAddResult {
+                        path,
+                        gid: Some(gid),
+                        error: None,
+                    });
+                }
                 Err(e) => results.push(BatchAddResult {
                     path,
                     gid: None,
@@ -1239,7 +1621,10 @@ impl RisukoCore {
                 }),
             }
         }
-        self.policies.ensure_active_sampler(&self.runtime_handle());
+        if added_any {
+            let _ = mgr.save_session().await;
+            self.policies.ensure_active_sampler(&self.runtime_handle());
+        }
         Ok(results)
     }
 
@@ -1254,6 +1639,7 @@ impl RisukoCore {
             _ => Map::new(),
         };
         let mut results = Vec::with_capacity(paths.len());
+        let mut added_any = false;
         for path in paths {
             let mut opts = base_opts.clone();
             let name = Path::new(&path)
@@ -1263,16 +1649,20 @@ impl RisukoCore {
                 .to_string();
             opts.insert("usenet-source-name".into(), Value::String(name));
             let res = async {
-                let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+                let bytes =
+                    read_validated_task_file(&path, &["nzb"], MAX_NZB_FILE_BYTES, "NZB").await?;
                 mgr.add_nzb_task(bytes, opts).await
             }
             .await;
             match res {
-                Ok(gid) => results.push(BatchAddResult {
-                    path,
-                    gid: Some(gid),
-                    error: None,
-                }),
+                Ok(gid) => {
+                    added_any = true;
+                    results.push(BatchAddResult {
+                        path,
+                        gid: Some(gid),
+                        error: None,
+                    });
+                }
                 Err(e) => results.push(BatchAddResult {
                     path,
                     gid: None,
@@ -1280,7 +1670,10 @@ impl RisukoCore {
                 }),
             }
         }
-        self.policies.ensure_active_sampler(&self.runtime_handle());
+        if added_any {
+            let _ = mgr.save_session().await;
+            self.policies.ensure_active_sampler(&self.runtime_handle());
+        }
         Ok(results)
     }
 
@@ -1295,20 +1688,30 @@ impl RisukoCore {
             _ => Map::new(),
         };
         let mut results = Vec::with_capacity(paths.len());
+        let mut added_any = false;
         for path in paths {
             let mut opts = base_opts.clone();
             opts.remove("out");
             let res = async {
-                let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+                let bytes = read_validated_task_file(
+                    &path,
+                    &["meta4", "metalink"],
+                    MAX_METALINK_FILE_BYTES,
+                    "metalink",
+                )
+                .await?;
                 mgr.add_metalink_task(bytes, opts).await
             }
             .await;
             match res {
-                Ok(gid) => results.push(BatchAddResult {
-                    path,
-                    gid: Some(gid),
-                    error: None,
-                }),
+                Ok(gid) => {
+                    added_any = true;
+                    results.push(BatchAddResult {
+                        path,
+                        gid: Some(gid),
+                        error: None,
+                    });
+                }
                 Err(e) => results.push(BatchAddResult {
                     path,
                     gid: None,
@@ -1316,7 +1719,10 @@ impl RisukoCore {
                 }),
             }
         }
-        self.policies.ensure_active_sampler(&self.runtime_handle());
+        if added_any {
+            let _ = mgr.save_session().await;
+            self.policies.ensure_active_sampler(&self.runtime_handle());
+        }
         Ok(results)
     }
 
@@ -1328,6 +1734,14 @@ impl RisukoCore {
             Value::Object(m) => m,
             _ => Map::new(),
         };
+        let force_ytdlp = task_opts
+            .get("force-ytdlp")
+            .or_else(|| task_opts.get("forceYtdlp"))
+            .and_then(json_bool)
+            .unwrap_or(false);
+        if !force_ytdlp && !engine::media::is_media_uri(url) {
+            return Err("Not a supported media URL".to_string());
+        }
         let opts = if let Some(mgr) = engine::get_manager().await {
             merge_global_and_task_opts(&mgr, &task_opts).await
         } else {
@@ -1340,7 +1754,12 @@ impl RisukoCore {
             }
             merged
         };
-        let info = engine::media::get_media_info(url, &opts).await?;
+        let info = tokio::time::timeout(
+            Duration::from_secs(MEDIA_INFO_TIMEOUT_SECS),
+            engine::media::get_media_info(url, &opts),
+        )
+        .await
+        .map_err(|_| "Timed out fetching media info".to_string())??;
         serde_json::to_value(info).map_err(|e| e.to_string())
     }
 
@@ -1389,12 +1808,28 @@ impl RisukoCore {
         self.policies.mark_ui_pause(gid);
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         mgr.pause(gid).await?;
+        let _ = mgr.save_session().await;
+        Ok(gid.to_string())
+    }
+
+    pub async fn stop_seeding(&self, gid: &str) -> Result<String, String> {
+        self.policies.mark_ui_pause(gid);
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        mgr.pause(gid).await?;
+        let mut opts = Map::new();
+        opts.insert("seed-time".into(), Value::String("0".into()));
+        opts.insert("seed-ratio".into(), Value::String("0".into()));
+        mgr.change_option(gid, opts).await?;
+        let _ = mgr.save_session().await;
+        self.policies.clear_seeding_notified(gid);
+        self.policies.emit(CoreEvent::TaskListChanged);
         Ok(gid.to_string())
     }
 
     pub async fn unpause_task(&self, gid: &str) -> Result<String, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         mgr.unpause(gid).await?;
+        let _ = mgr.save_session().await;
         self.policies.ensure_active_sampler(&self.runtime_handle());
         Ok(gid.to_string())
     }
@@ -1402,11 +1837,37 @@ impl RisukoCore {
     pub async fn restart_task(&self, gid: &str) -> Result<String, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         mgr.restart_task(gid).await?;
+        let _ = mgr.save_session().await;
         self.policies.ensure_active_sampler(&self.runtime_handle());
         Ok(gid.to_string())
     }
 
     pub async fn remove_task(&self, gid: &str, delete_files: bool) -> Result<(), String> {
+        let outcome = self.remove_task_detailed(gid, delete_files).await?;
+        if let Some(err) = outcome.file_cleanup_error {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub async fn remove_task_detailed(
+        &self,
+        gid: &str,
+        delete_files: bool,
+    ) -> Result<RemoveTaskOutcome, String> {
+        let outcome = self
+            .remove_task_internal(gid, delete_files, true, true)
+            .await?;
+        Ok(outcome)
+    }
+
+    async fn remove_task_internal(
+        &self,
+        gid: &str,
+        delete_files: bool,
+        save_session: bool,
+        emit_changed: bool,
+    ) -> Result<RemoveTaskOutcome, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         let task = mgr.tell_status(gid, &[]).await.ok();
         let status = task
@@ -1419,11 +1880,54 @@ impl RisukoCore {
             let _ = mgr.remove(gid).await;
             let _ = mgr.remove_download_result(gid).await;
         }
-        let _ = mgr.save_session().await;
+        self.policies.evict_speed_history(gid);
+        self.policies.clear_cloudflare_retried(gid);
+        self.policies.clear_seeding_notified(gid);
+        if save_session {
+            let _ = mgr.save_session().await;
+        }
+        let mut file_cleanup_error = None;
         if delete_files {
             if let Some(ref t) = task {
-                let is_torrent = t.get("bittorrent").is_some();
-                let allow_clean = is_torrent || status == "complete";
+                let is_torrent = t.get("bittorrent").is_some_and(|v| !v.is_null());
+                let is_seeder = t.get("seeder").and_then(json_bool) == Some(true);
+                let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
+                let no_part_protocol = matches!(
+                    kind,
+                    "torrent" | "media" | "m3u8" | "usenet" | "ed2k" | "adc" | "gnutella" | "g2"
+                );
+                let allow_clean =
+                    is_torrent || status == "complete" || is_seeder || no_part_protocol;
+                let dir = t
+                    .get("dir")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                let bt_info = t.get("bittorrent").and_then(|b| b.get("info"));
+                let bt_folder_name = bt_info
+                    .and_then(|i| {
+                        i.get("dirName")
+                            .or_else(|| i.get("name"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or_default()
+                    .trim();
+                let all_file_paths: Vec<String> = t
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|f| f.get("path").and_then(Value::as_str))
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let bt_root_folder =
+                    if is_torrent && !bt_folder_name.is_empty() && all_file_paths.len() > 1 {
+                        torrent_trash_targets(dir, bt_folder_name, &all_file_paths).folder
+                    } else {
+                        None
+                    };
                 let targets = trash_targets_for_task(t);
                 let mut busy_paths = std::collections::HashSet::new();
                 for target in &targets {
@@ -1444,6 +1948,14 @@ impl RisukoCore {
                         busy_paths.insert(PathBuf::from(&clean));
                     }
                 }
+                let root_folder_safe = if let Some(ref folder) = bt_root_folder {
+                    busy_paths.is_empty()
+                        && !mgr
+                            .is_path_claimed_by_other_task(gid, Path::new(folder))
+                            .await
+                } else {
+                    false
+                };
                 let empty_subdirs = if is_torrent || targets.len() > 1 {
                     empty_subdirs_for_task(t)
                 } else {
@@ -1452,39 +1964,58 @@ impl RisukoCore {
                 let task_clone = t.clone();
                 let cleanup_res = tokio::task::spawn_blocking(move || {
                     let mut first_err: Option<String> = None;
-                    for target in &targets {
-                        if let Err(e) = torrent_ops::trash_task_file(target, allow_clean, |p| {
-                            busy_paths.contains(p) || engine::is_part_claimed(p)
-                        }) {
-                            first_err.get_or_insert(e);
+                    let mut folder_trashed = false;
+                    if root_folder_safe {
+                        if let Some(ref folder) = bt_root_folder {
+                            match torrent_ops::trash_item_sync(folder) {
+                                Ok(true) => folder_trashed = true,
+                                Ok(false) => {}
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "trash torrent folder failed, falling back to files: {e}"
+                                    );
+                                }
+                            }
                         }
                     }
-                    if !empty_subdirs.is_empty() {
-                        torrent_ops::prune_empty_dirs(&empty_subdirs);
+                    if !folder_trashed {
+                        for target in &targets {
+                            if let Err(e) = torrent_ops::trash_task_file(target, allow_clean, |p| {
+                                busy_paths.contains(p) || engine::is_part_claimed(p)
+                            }) {
+                                first_err.get_or_insert(e);
+                            }
+                        }
+                        if !empty_subdirs.is_empty() {
+                            torrent_ops::prune_empty_dirs(&empty_subdirs);
+                        }
                     }
                     let _ = torrent_ops::cleanup_torrent_sidecars_for_task(&task_clone);
                     first_err
                 })
                 .await;
-                self.policies.emit(CoreEvent::TaskListChanged);
-                return match cleanup_res {
-                    Ok(Some(err)) => Err(err),
-                    Ok(None) => Ok(()),
-                    Err(err) => Err(err.to_string()),
+                file_cleanup_error = match cleanup_res {
+                    Ok(err) => err,
+                    Err(err) => Some(err.to_string()),
                 };
             }
         }
-        self.policies.emit(CoreEvent::TaskListChanged);
-        Ok(())
+        if emit_changed {
+            self.policies.emit(CoreEvent::TaskListChanged);
+        }
+        Ok(RemoveTaskOutcome { file_cleanup_error })
     }
 
     pub async fn batch_pause(&self, gids: &[String]) -> Result<(), String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         let mut first_err: Option<String> = None;
         for gid in gids {
-            if let Err(e) = self.pause_task(gid).await {
+            self.policies.mark_ui_pause(gid);
+            if let Err(e) = mgr.pause(gid).await {
                 first_err.get_or_insert(e);
             }
         }
+        let _ = mgr.save_session().await;
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1492,12 +2023,15 @@ impl RisukoCore {
     }
 
     pub async fn batch_resume(&self, gids: &[String]) -> Result<(), String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         let mut first_err: Option<String> = None;
         for gid in gids {
-            if let Err(e) = self.unpause_task(gid).await {
+            if let Err(e) = mgr.unpause(gid).await {
                 first_err.get_or_insert(e);
             }
         }
+        let _ = mgr.save_session().await;
+        self.policies.ensure_active_sampler(&self.runtime_handle());
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1505,20 +2039,49 @@ impl RisukoCore {
     }
 
     pub async fn batch_remove(&self, gids: &[String], delete_files: bool) -> Result<(), String> {
-        let mut first_err: Option<String> = None;
+        let outcome = self.batch_remove_detailed(gids, delete_files).await?;
+        if let Some(err) = outcome.file_cleanup_error {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub async fn batch_remove_detailed(
+        &self,
+        gids: &[String],
+        delete_files: bool,
+    ) -> Result<RemoveTaskOutcome, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let mut first_task_err: Option<String> = None;
+        let mut first_file_err: Option<String> = None;
         for gid in gids {
-            if let Err(e) = self.remove_task(gid, delete_files).await {
-                first_err.get_or_insert(e);
+            match self
+                .remove_task_internal(gid, delete_files, false, false)
+                .await
+            {
+                Ok(out) => {
+                    if let Some(fe) = out.file_cleanup_error {
+                        first_file_err.get_or_insert(fe);
+                    }
+                }
+                Err(e) => {
+                    first_task_err.get_or_insert(e);
+                }
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+        let _ = mgr.save_session().await;
+        self.policies.emit(CoreEvent::TaskListChanged);
+        if let Some(e) = first_task_err {
+            return Err(e);
         }
+        Ok(RemoveTaskOutcome {
+            file_cleanup_error: first_file_err,
+        })
     }
 
     pub async fn pause_all(&self) -> Result<(), String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        self.policies.mark_all_ui_pauses();
         let active = mgr.tell_active(&["gid".into()]).await;
         if let Some(arr) = active.as_array() {
             for t in arr {
@@ -1528,12 +2091,14 @@ impl RisukoCore {
             }
         }
         mgr.pause_all().await;
+        let _ = mgr.save_session().await;
         Ok(())
     }
 
     pub async fn unpause_all(&self) -> Result<(), String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         mgr.unpause_all().await;
+        let _ = mgr.save_session().await;
         self.policies.ensure_active_sampler(&self.runtime_handle());
         Ok(())
     }
@@ -1553,6 +2118,9 @@ impl RisukoCore {
         target_gid: String,
         after: bool,
     ) -> Result<(), String> {
+        if gids.is_empty() || target_gid.trim().is_empty() || gids.contains(&target_gid) {
+            return Ok(());
+        }
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         mgr.move_tasks(&gids, &target_gid, after).await?;
         let _ = mgr.save_session().await;
@@ -1579,12 +2147,13 @@ impl RisukoCore {
 
     pub async fn get_missed_schedules(&self) -> Result<Vec<Value>, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        let scheduled = mgr
-            .tell_scheduled(0, 500, &[])
-            .await
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let keys: Vec<String> = Vec::new();
+        let scheduled = collect_paginated_tasks(|offset, num| {
+            let mgr = &mgr;
+            let keys = &keys;
+            async move { mgr.tell_scheduled(offset as i64, num, keys).await }
+        })
+        .await;
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1601,6 +2170,11 @@ impl RisukoCore {
         let out = mgr.update_task(gid, parsed).await?;
         self.policies.emit(CoreEvent::TaskListChanged);
         serde_json::to_value(out).map_err(|e| e.to_string())
+    }
+
+    pub async fn get_task_option(&self, gid: &str) -> Result<Value, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        mgr.get_option(gid).await
     }
 
     pub async fn change_task_option(
@@ -1684,6 +2258,14 @@ impl RisukoCore {
 
     pub async fn capture_user_agent(&self) -> Result<String, String> {
         cookie_ops::capture_user_agent().await
+    }
+
+    pub fn skip_cloudflare_host(&self, host: &str) {
+        self.policies.skip_cloudflare_host(host);
+    }
+
+    pub fn clear_cloudflare_retried(&self, gid: &str) {
+        self.policies.clear_cloudflare_retried(gid);
     }
 
     pub fn usenet_save_credentials(
@@ -1871,6 +2453,7 @@ impl RisukoCore {
     }
 
     pub async fn logout(self: &Arc<Self>) -> Result<(), String> {
+        self.reset_sync_state();
         self.auth.logout().await;
         self.save_preference(
             json!({
@@ -1887,7 +2470,254 @@ impl RisukoCore {
         Ok(())
     }
 
+    fn reset_sync_state(&self) {
+        self.sync_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut pending) = self.auto_sync_pending.lock() {
+            pending.clear();
+        }
+        if let Ok(mut handle) = self.auto_sync_handle.lock() {
+            if let Some(h) = handle.take() {
+                h.abort();
+            }
+        }
+        self.auto_sync_attempt.store(0, Ordering::Relaxed);
+        if let Ok(mut m) = self.scrubbed_revs.lock() {
+            m.clear();
+        }
+        if let Ok(mut s) = self.purged_retired.lock() {
+            s.clear();
+        }
+    }
+
+    fn is_cloud_sync_auto_pref(&self) -> bool {
+        self.config
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.get_user_config()
+                    .get("cloud-sync-auto")
+                    .and_then(json_bool)
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn is_auto_sync_enabled(&self) -> bool {
+        self.is_cloud_sync_auto_pref() && self.auth.token().is_some()
+    }
+
+    fn mark_stats_changed_for_sync(self: &Arc<Self>) {
+        if !self.is_auto_sync_enabled() {
+            return;
+        }
+        if !self
+            .selected_sync_categories()
+            .iter()
+            .any(|c| c == STATS_CATEGORY)
+        {
+            return;
+        }
+        if let Ok(mut cfg) = self.config.lock() {
+            let mut timestamps =
+                parse_u64_map(cfg.get_user_config().get("cloud-sync-category-timestamps"));
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            timestamps.insert(STATS_CATEGORY.to_string(), now_secs);
+            let mut updates = Map::new();
+            updates.insert(
+                "cloud-sync-category-timestamps".into(),
+                serde_json::to_value(timestamps).unwrap_or(json!({})),
+            );
+            let _ = cfg.set_user_config_map(&updates);
+        }
+        self.queue_auto_sync_category(STATS_CATEGORY.to_string());
+    }
+
+    fn schedule_auto_sync_for_keys(self: &Arc<Self>, keys: &[String]) {
+        if !self.is_auto_sync_enabled() {
+            return;
+        }
+        let selected = self.selected_sync_categories();
+        for key in keys {
+            for cat in categories_for_key(key) {
+                if selected.iter().any(|s| s == &cat) {
+                    self.queue_auto_sync_category(cat);
+                }
+            }
+        }
+    }
+
+    fn queue_auto_sync_category(self: &Arc<Self>, category_id: String) {
+        if let Ok(mut pending) = self.auto_sync_pending.lock() {
+            pending.insert(category_id);
+        }
+        self.schedule_auto_sync_push(PUSH_DELAY_MS);
+    }
+
+    fn schedule_auto_sync_push(self: &Arc<Self>, delay_ms: u64) {
+        let this = Arc::clone(self);
+        let handle = self.runtime().spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if let Ok(mut guard) = this.auto_sync_handle.lock() {
+                *guard = None;
+            }
+            if !this.is_auto_sync_enabled() {
+                if let Ok(mut p) = this.auto_sync_pending.lock() {
+                    p.clear();
+                }
+                this.auto_sync_attempt.store(0, Ordering::Relaxed);
+                return;
+            }
+            let generation = this.sync_generation.load(Ordering::SeqCst);
+            let categories: Vec<String> = this
+                .auto_sync_pending
+                .lock()
+                .map(|mut p| std::mem::take(&mut *p).into_iter().collect())
+                .unwrap_or_default();
+            if categories.is_empty() {
+                return;
+            }
+            let mut failed_retry = Vec::new();
+            let active_token = this.auth.token();
+            for cat_id in categories {
+                if this.sync_generation.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                if let Err(err) = this.push_single_category(&cat_id, generation).await {
+                    tracing::warn!("[sync] auto push {cat_id} failed: {err}");
+                    this.reconcile_auth_expiry(active_token.as_deref());
+                    if this.auth.token().is_some() {
+                        failed_retry.push(cat_id);
+                    }
+                }
+            }
+            if this.sync_generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if !failed_retry.is_empty() {
+                if let Ok(mut pending) = this.auto_sync_pending.lock() {
+                    for cat in failed_retry {
+                        pending.insert(cat);
+                    }
+                }
+                let attempt = this.auto_sync_attempt.fetch_add(1, Ordering::Relaxed) + 1;
+                this.schedule_auto_sync_push(push_retry_delay_ms(attempt));
+                return;
+            }
+            this.auto_sync_attempt.store(0, Ordering::Relaxed);
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            if let Ok(mut cfg) = this.config.lock() {
+                let mut m = Map::new();
+                m.insert("cloud-sync-last-at".into(), Value::from(now_ms));
+                let _ = cfg.set_user_config_map(&m);
+            }
+        });
+        if let Ok(mut guard) = self.auto_sync_handle.lock() {
+            if let Some(prev) = guard.replace(handle) {
+                prev.abort();
+            }
+        }
+    }
+
+    async fn push_single_category(
+        self: &Arc<Self>,
+        cat_id: &str,
+        generation: u64,
+    ) -> Result<(), String> {
+        if self.sync_generation.load(Ordering::SeqCst) != generation {
+            return Err("Sync was reset".to_string());
+        }
+        if cat_id == STATS_CATEGORY {
+            self.policies.flush_stats().await;
+            let (local_rev, synced_dirty) = self.read_category_sync_meta(STATS_CATEGORY)?;
+            let base_rev = local_rev.unwrap_or(0);
+            let (ts, rev) = self
+                .sync_http
+                .push_stats(&self.auth, &self.stats, base_rev)
+                .await?;
+            if self.sync_generation.load(Ordering::SeqCst) != generation {
+                return Err("Sync was reset".to_string());
+            }
+            self.persist_category_sync_meta(STATS_CATEGORY, Some(ts), Some(rev), &synced_dirty)?;
+            return Ok(());
+        }
+        let (local_rev, dirty_vec, local_data) = {
+            let cfg = self.config.lock().map_err(|e| e.to_string())?;
+            let u = cfg.get_user_config();
+            let rv = parse_u64_map(u.get("cloud-sync-category-revs"))
+                .get(cat_id)
+                .copied();
+            let dk = parse_string_vec_map(u.get("cloud-sync-dirty-keys"))
+                .get(cat_id)
+                .cloned();
+            let merged_cfg = cfg
+                .get_merged_config()
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            (rv, dk, pick_declared_keys(cat_id, &merged_cfg))
+        };
+        if local_data.is_empty() {
+            return Ok(());
+        }
+        let dirty_slice = dirty_vec.as_deref();
+        let synced_dirty = dirty_slice.unwrap_or(&[]);
+        let (ts, rev, merged_data) = self
+            .sync_http
+            .push_category(
+                &self.auth,
+                cat_id,
+                without_sync_secrets(cat_id, &local_data),
+                dirty_slice,
+                local_rev.unwrap_or(0),
+            )
+            .await?;
+        if self.sync_generation.load(Ordering::SeqCst) != generation {
+            return Err("Sync was reset".to_string());
+        }
+        if let Some(merged_conflict) = merged_data {
+            self.apply_synced_category(cat_id, &local_data, &merged_conflict, dirty_slice)
+                .await?;
+        }
+        self.persist_category_sync_meta(cat_id, Some(ts), Some(rev), synced_dirty)?;
+        Ok(())
+    }
+
+    pub async fn sync_on_startup(self: &Arc<Self>) -> Result<(), String> {
+        if !self.is_auto_sync_enabled() {
+            return Ok(());
+        }
+        if let Err(err) = self.sync_now(false).await {
+            tracing::warn!("[sync] sync_on_startup failed: {err}");
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub async fn sync_now(self: &Arc<Self>, force_restore: bool) -> Result<SyncReport, String> {
+        if self.sync_in_progress.swap(true, Ordering::SeqCst) {
+            return Err("Sync already in progress".to_string());
+        }
+        struct SyncGuard<'a>(&'a AtomicBool);
+        impl Drop for SyncGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = SyncGuard(&self.sync_in_progress);
+        let generation = self.sync_generation.load(Ordering::SeqCst);
+        let assert_gen = || {
+            if self.sync_generation.load(Ordering::SeqCst) != generation {
+                Err("Sync was reset".to_string())
+            } else {
+                Ok(())
+            }
+        };
+
         let active_token = self.auth.token();
         let remote = match self.sync_http.fetch_remote(&self.auth).await {
             Ok(r) => r,
@@ -1896,12 +2726,15 @@ impl RisukoCore {
                 return Err(e);
             }
         };
+        assert_gen()?;
         let selected = self.selected_sync_categories();
         let mut pushed = Vec::new();
         let mut pulled = Vec::new();
         let mut merged = Vec::new();
+        let mut to_scrub: Vec<(String, u64)> = Vec::new();
 
         for cat_id in selected {
+            assert_gen()?;
             if cat_id == STATS_CATEGORY {
                 self.policies.flush_stats().await;
                 let local_before = self
@@ -1922,10 +2755,12 @@ impl RisukoCore {
 
                 if force_restore {
                     if remote_has_data {
+                        assert_gen()?;
                         self.stats
                             .merge(Value::Object(remote_raw))
                             .await
                             .map_err(|e| e.to_string())?;
+                        assert_gen()?;
                         self.persist_category_sync_meta(
                             STATS_CATEGORY,
                             remote.timestamps.get(STATS_CATEGORY).copied(),
@@ -1938,6 +2773,7 @@ impl RisukoCore {
                 }
 
                 if remote_has_data {
+                    assert_gen()?;
                     self.stats
                         .merge(Value::Object(remote_raw.clone()))
                         .await
@@ -1955,6 +2791,7 @@ impl RisukoCore {
                     local_has_data && (!remote_has_data || local_after != remote_raw);
 
                 if differs_from_remote {
+                    assert_gen()?;
                     let base_rev = remote
                         .revs
                         .get(STATS_CATEGORY)
@@ -1972,6 +2809,7 @@ impl RisukoCore {
                             return Err(e);
                         }
                     };
+                    assert_gen()?;
                     self.persist_category_sync_meta(
                         STATS_CATEGORY,
                         Some(ts),
@@ -1987,6 +2825,7 @@ impl RisukoCore {
                     && (local_after != local_before
                         || remote.revs.get(STATS_CATEGORY).copied() != local_rev)
                 {
+                    assert_gen()?;
                     self.persist_category_sync_meta(
                         STATS_CATEGORY,
                         remote.timestamps.get(STATS_CATEGORY).copied(),
@@ -2027,6 +2866,16 @@ impl RisukoCore {
                 .cloned()
                 .unwrap_or_default();
             let remote_declared = sanitize_incoming_category(&cat_id, &remote_raw);
+            let remote_rev = remote.revs.get(&cat_id).copied().unwrap_or(0);
+            let already_scrubbed = self
+                .scrubbed_revs
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&cat_id).copied())
+                == Some(remote_rev);
+            let needs_scrub = !remote_raw.is_empty()
+                && !already_scrubbed
+                && remote_needs_scrub(&cat_id, &remote_raw);
 
             let step = if force_restore {
                 if !remote_declared.is_empty() {
@@ -2050,11 +2899,17 @@ impl RisukoCore {
                 )
             };
 
+            if !force_restore && needs_scrub && matches!(step, SyncStep::Skip | SyncStep::Pull) {
+                to_scrub.push((cat_id.clone(), remote_rev));
+            }
+
             match step {
                 SyncStep::Skip => {}
                 SyncStep::Pull => {
+                    assert_gen()?;
                     self.apply_synced_category(&cat_id, &local_data, &remote_declared, dirty_slice)
                         .await?;
+                    assert_gen()?;
                     self.persist_category_sync_meta(
                         &cat_id,
                         remote.timestamps.get(&cat_id).copied(),
@@ -2064,7 +2919,8 @@ impl RisukoCore {
                     pulled.push(cat_id);
                 }
                 SyncStep::Push => {
-                    let base_rev = local_rev.unwrap_or(0);
+                    assert_gen()?;
+                    let base_rev = remote_rev;
                     let (ts, rev, merged_data) = match self
                         .sync_http
                         .push_category(
@@ -2082,6 +2938,7 @@ impl RisukoCore {
                             return Err(e);
                         }
                     };
+                    assert_gen()?;
                     if let Some(merged_conflict) = merged_data {
                         self.apply_synced_category(
                             &cat_id,
@@ -2091,10 +2948,12 @@ impl RisukoCore {
                         )
                         .await?;
                     }
+                    assert_gen()?;
                     self.persist_category_sync_meta(&cat_id, Some(ts), Some(rev), synced_dirty)?;
                     pushed.push(cat_id);
                 }
                 SyncStep::Merge => {
+                    assert_gen()?;
                     let combined = crate::cloud_sync::merge_sync_conflict(
                         &cat_id,
                         &local_data,
@@ -2103,7 +2962,8 @@ impl RisukoCore {
                     );
                     self.apply_synced_category(&cat_id, &local_data, &combined, dirty_slice)
                         .await?;
-                    let base_rev = remote.revs.get(&cat_id).copied().unwrap_or(0);
+                    assert_gen()?;
+                    let base_rev = remote_rev;
                     let (ts, rev, merged_data) = match self
                         .sync_http
                         .push_category(
@@ -2121,6 +2981,7 @@ impl RisukoCore {
                             return Err(e);
                         }
                     };
+                    assert_gen()?;
                     if let Some(merged_conflict) = merged_data {
                         self.apply_synced_category(
                             &cat_id,
@@ -2130,12 +2991,55 @@ impl RisukoCore {
                         )
                         .await?;
                     }
+                    assert_gen()?;
                     self.persist_category_sync_meta(&cat_id, Some(ts), Some(rev), synced_dirty)?;
                     merged.push(cat_id);
                 }
             }
         }
 
+        if !force_restore {
+            for (cat_id, _rev) in to_scrub {
+                assert_gen()?;
+                if self.push_single_category(&cat_id, generation).await.is_ok() {
+                    if let Ok((Some(new_rev), _)) = self.read_category_sync_meta(&cat_id) {
+                        if let Ok(mut map) = self.scrubbed_revs.lock() {
+                            map.insert(cat_id, new_rev);
+                        }
+                    }
+                }
+            }
+
+            for retired_id in &SYNC_REGISTRY.retired_sync_categories {
+                let has_stale = remote
+                    .settings
+                    .get(retired_id)
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| !m.is_empty());
+                if !has_stale {
+                    continue;
+                }
+                let newly_marked = self
+                    .purged_retired
+                    .lock()
+                    .map(|mut s| s.insert(retired_id.clone()))
+                    .unwrap_or(false);
+                if !newly_marked {
+                    continue;
+                }
+                assert_gen()?;
+                let base_rev = remote.revs.get(retired_id).copied().unwrap_or(0);
+                if let Err(err) = self
+                    .sync_http
+                    .purge_retired_category(&self.auth, retired_id, base_rev)
+                    .await
+                {
+                    tracing::warn!("[sync] purge retired category {retired_id} failed: {err}");
+                }
+            }
+        }
+
+        assert_gen()?;
         let last_sync_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -2253,25 +3157,22 @@ impl RisukoCore {
     fn selected_sync_categories(&self) -> Vec<String> {
         let valid: std::collections::HashSet<String> =
             all_sync_category_ids().into_iter().collect();
-        let configured = self.config.lock().ok().and_then(|c| {
-            c.get_user_config()
-                .get("cloud-sync-categories")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .filter(|id| valid.contains(*id))
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-        });
-        match configured {
-            Some(chosen) => chosen,
-            None => EFFECTIVE_SYNC_CATEGORIES
-                .iter()
-                .map(|c| c.id.clone())
-                .collect(),
-        }
+        self.config
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.get_user_config()
+                    .get("cloud-sync-categories")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .filter(|id| valid.contains(*id))
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+            })
+            .unwrap_or_default()
     }
 
     pub fn share_list(&self) -> Vec<ShareTransfer> {
@@ -2311,18 +3212,43 @@ impl RisukoCore {
         res
     }
 
+    pub fn share_cancel_pending_receive(&self, share_id: &str) {
+        self.share.cancel_pending_receive(share_id);
+        self.policies.emit(CoreEvent::ShareUpdated);
+    }
+
     pub fn share_remove(&self, id: &str) {
         self.share.cancel_in_runtime(self.runtime().handle(), id);
         self.share.remove_transfer(id);
         self.policies.emit(CoreEvent::ShareUpdated);
     }
 
+    pub async fn is_completion_script_approved(&self, command: &str, args: &str) -> bool {
+        let pair = ScriptPair::new(command, args);
+        !pair.command.is_empty()
+            && !pair.too_long()
+            && self.approvals.is_approved_async(&pair).await
+    }
+
     pub fn approve_completion_script(&self, command: &str, args: &str) -> Result<(), String> {
         self.approvals.approve(&ScriptPair::new(command, args))
     }
 
+    pub async fn approve_and_run_completion_script(
+        &self,
+        command: &str,
+        args: &str,
+    ) -> Result<(), String> {
+        let pair = ScriptPair::new(command, args);
+        self.approvals.approve(&pair)?;
+        self.policies.run_pending_scripts_for_pair(&pair).await;
+        Ok(())
+    }
+
     pub fn decline_completion_script(&self, command: &str, args: &str) {
-        self.approvals.decline(&ScriptPair::new(command, args));
+        let pair = ScriptPair::new(command, args);
+        self.approvals.decline(&pair);
+        self.policies.discard_pending_scripts_for_pair(&pair);
     }
 
     pub async fn test_completion_script(
@@ -2331,16 +3257,136 @@ impl RisukoCore {
         args: &str,
         timeout_ms: Option<u64>,
     ) -> ScriptRunResult {
+        let pair = ScriptPair::new(command, args);
+        if pair.command.is_empty() {
+            return ScriptRunResult {
+                success: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: "command is empty".to_string(),
+                duration_ms: 0,
+                timed_out: false,
+                message: Some("command is empty".to_string()),
+            };
+        }
+        if pair.too_long() || !self.approvals.is_approved_async(&pair).await {
+            return ScriptRunResult {
+                success: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: "Completion script is not approved".to_string(),
+                duration_ms: 0,
+                timed_out: false,
+                message: Some("Completion script is not approved".to_string()),
+            };
+        }
         run_script(
-            command,
-            args,
-            "/tmp/risuko-test-file.bin",
+            &pair.command,
+            &pair.args,
+            "/tmp/risuko-test-file",
             "0000000000000000000000000000000000000000",
             "complete",
             timeout_ms,
         )
         .await
     }
+}
+
+async fn collect_paginated_tasks<F, Fut>(mut fetch_page: F) -> Vec<Value>
+where
+    F: FnMut(usize, usize) -> Fut,
+    Fut: std::future::Future<Output = Value>,
+{
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < MAX_TASK_SCAN {
+        let limit = TASK_PAGE_SIZE.min(MAX_TASK_SCAN - offset);
+        let page = fetch_page(offset, limit)
+            .await
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let len = page.len();
+        out.extend(page);
+        if len < limit {
+            break;
+        }
+        offset += len;
+    }
+    out
+}
+
+async fn read_validated_task_file(
+    path: &str,
+    allowed_exts: &[&str],
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !allowed_exts.iter().any(|e| *e == ext) {
+        return Err(format!("Unsupported {label} file extension"));
+    }
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| format!("Failed to inspect {label} file: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("Path is not a {label} file"));
+    }
+    if meta.len() == 0 {
+        return Err(format!("{label} file is empty"));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("{label} file exceeds size limit"));
+    }
+    tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("Failed to read {label} file: {e}"))
+}
+
+fn nzb_source_name_from_url(uri: &str) -> Option<String> {
+    let parsed = risuko_http::Url::parse(uri).ok()?;
+    let seg = parsed.path_segments()?.rfind(|s| !s.is_empty())?;
+    let decoded = percent_encoding::percent_decode_str(seg)
+        .decode_utf8_lossy()
+        .trim()
+        .to_string();
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+fn infer_out_from_uri(uri: &str) -> String {
+    let raw = uri.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let without_hash = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_hash.split('?').next().unwrap_or(without_hash);
+    let candidate = without_query.rsplit('/').next().unwrap_or("").trim();
+    let decoded = percent_encoding::percent_decode_str(candidate)
+        .decode_utf8_lossy()
+        .trim()
+        .to_string();
+    if decoded.is_empty()
+        || !decoded.contains('.')
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.starts_with('.')
+        || decoded.ends_with('.')
+    {
+        let mut hasher = Sha256::new();
+        hasher.update(raw.as_bytes());
+        let digest = hasher.finalize();
+        let hex: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        return format!("download-{hex}");
+    }
+    decoded
 }
 
 fn append_part_suffix(name: &str) -> String {
@@ -2672,15 +3718,12 @@ mod tests {
     }
 
     #[test]
-    fn selected_sync_categories_distinguishes_absent_from_empty_array() {
+    fn selected_sync_categories_defaults_empty_and_filters_invalid() {
         let tmp = tempfile::tempdir().unwrap();
         let core =
             RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
                 .unwrap();
-        assert_eq!(
-            core.selected_sync_categories().len(),
-            EFFECTIVE_SYNC_CATEGORIES.len()
-        );
+        assert!(core.selected_sync_categories().is_empty());
 
         let mut updates = Map::new();
         updates.insert("cloud-sync-categories".into(), json!([]));
@@ -3089,6 +4132,15 @@ mod tests {
         let core =
             RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
                 .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        {
+            let mut cfg = core.config.lock().unwrap();
+            let mut sys = Map::new();
+            sys.insert("rpc-listen-port".into(), json!(free_port));
+            cfg.set_system_config_map(&sys).unwrap();
+        }
         core.save_preference(json!({ "rpc-secret": "" }), true)
             .await
             .unwrap();
@@ -3116,5 +4168,45 @@ mod tests {
             core.get_config().unwrap()["rpc-secret"],
             json!("lan-secret")
         );
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn history_and_favorite_directories_stay_disjoint_and_removable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
+                .unwrap();
+        core.record_history_directory("/tmp/dir-a").await.unwrap();
+        core.record_history_directory("/tmp/dir-b").await.unwrap();
+        assert!(core.toggle_favorite_directory("/tmp/dir-a").await.unwrap());
+        let cfg = core.get_config().unwrap();
+        assert_eq!(cfg["favorite-directories"], json!(["/tmp/dir-a"]));
+        assert_eq!(cfg["history-directories"], json!(["/tmp/dir-b"]));
+
+        core.record_history_directory("/tmp/dir-a").await.unwrap();
+        let cfg = core.get_config().unwrap();
+        assert_eq!(cfg["history-directories"], json!(["/tmp/dir-b"]));
+
+        core.remove_history_directory("/tmp/dir-a").await.unwrap();
+        let cfg = core.get_config().unwrap();
+        assert_eq!(cfg["favorite-directories"], json!([]));
+
+        assert!(core.toggle_favorite_directory("/tmp/dir-b").await.unwrap());
+        assert!(!core.toggle_favorite_directory("/tmp/dir-b").await.unwrap());
+        let cfg = core.get_config().unwrap();
+        assert_eq!(cfg["favorite-directories"], json!([]));
+        assert_eq!(cfg["history-directories"], json!(["/tmp/dir-b"]));
+    }
+
+    #[test]
+    fn infers_out_name_from_uri() {
+        assert_eq!(
+            infer_out_from_uri("https://example.com/files/my%20archive.zip?token=1"),
+            "my archive.zip"
+        );
+        let fallback = infer_out_from_uri("https://example.com/download?id=42");
+        assert!(fallback.starts_with("download-"));
+        assert_eq!(fallback.len(), "download-".len() + 8);
     }
 }

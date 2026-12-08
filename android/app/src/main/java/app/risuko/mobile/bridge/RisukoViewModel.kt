@@ -40,6 +40,7 @@ data class TaskItemModel(
     val dir: String,
     val primaryPath: String?,
     val errorMessage: String?,
+    val isSeeding: Boolean = false,
     val raw: JSONObject,
 ) {
     val progress: Float
@@ -54,6 +55,14 @@ data class LocaleOptionModel(
     val tag: String,
     val label: String,
     val rtl: Boolean,
+)
+
+data class CloudflareChallengeModel(
+    val gid: String,
+    val host: String,
+    val url: String,
+    val taskName: String,
+    val retried: Boolean,
 )
 
 data class RisukoUiState(
@@ -88,6 +97,7 @@ data class RisukoUiState(
     val logFiles: List<JSONObject> = emptyList(),
     val logEntries: List<JSONObject> = emptyList(),
     val missedScheduleGids: List<String> = emptyList(),
+    val cloudflareChallenge: CloudflareChallengeModel? = null,
     val pendingAddUri: String? = null,
     val pendingAddFiles: List<String> = emptyList(),
     val pendingShareCode: String? = null,
@@ -316,6 +326,20 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 if (list.isNotEmpty()) {
                     _state.update { it.copy(missedScheduleGids = list) }
                 }
+            }
+            "cloudflare-challenge" -> {
+                val gid = ev.optCleanString("gid")
+                if (gid.isNotBlank()) {
+                    val model = CloudflareChallengeModel(
+                        gid = gid,
+                        host = ev.optCleanString("host"),
+                        url = ev.optCleanString("url"),
+                        taskName = ev.optCleanString("task_name").ifBlank { gid },
+                        retried = ev.optBoolean("retried", false),
+                    )
+                    _state.update { it.copy(cloudflareChallenge = model) }
+                }
+                refreshTasks()
             }
         }
     }
@@ -568,10 +592,11 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
 
     fun pauseOrResumeTask(task: TaskItemModel) {
         viewModelScope.launch {
-            val (method, resuming) = when (task.status) {
-                "active", "waiting" -> "pause_task" to false
-                "scheduled" -> "start_task_now" to true
-                "removed" -> "restart_task" to true
+            val (method, resuming) = when {
+                task.status == "active" && task.isSeeding -> "stop_seeding" to false
+                task.status == "active" || task.status == "waiting" -> "pause_task" to false
+                task.status == "scheduled" -> "start_task_now" to true
+                task.status == "removed" -> "restart_task" to true
                 else -> "unpause_task" to true
             }
             val res = RisukoBridge.call(method, JSONObject().put("gid", task.gid))
@@ -651,6 +676,46 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
 
     fun dismissMissedSchedules() {
         _state.update { it.copy(missedScheduleGids = emptyList()) }
+    }
+
+    fun dismissCloudflareChallenge(skipHost: Boolean = false) {
+        val current = _state.value.cloudflareChallenge
+        _state.update { it.copy(cloudflareChallenge = null) }
+        if (skipHost && current != null && current.host.isNotBlank()) {
+            viewModelScope.launch {
+                RisukoBridge.call("skip_cloudflare_host", JSONObject().put("host", current.host))
+            }
+        }
+    }
+
+    fun retryCloudflareWithCookies(
+        gid: String,
+        cookieHeader: String,
+        userAgent: String,
+        persist: Boolean,
+        onDone: (Boolean) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val payload = JSONObject()
+                .put("cookie", cookieHeader.trim())
+                .put("persist", persist)
+            if (userAgent.isNotBlank()) {
+                payload.put("userAgent", userAgent.trim())
+            }
+            val res = RisukoBridge.call(
+                "retry_with_cookies",
+                JSONObject().put("gid", gid).put("payload", payload),
+            )
+            if (res.isFailure) {
+                showToast(res.exceptionOrNull()?.message ?: _state.value.t("task.cloudflare-retry-failed", "Retry failed"))
+                onDone(false)
+            } else {
+                _state.update { it.copy(cloudflareChallenge = null) }
+                notifyForegroundActivityStarted()
+                refreshTasks()
+                onDone(true)
+            }
+        }
     }
 
     fun refreshShares() {
@@ -905,24 +970,46 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 val dir = obj.optCleanString("dir")
+                val totalLength = obj.optCleanString("totalLength", "0").toLongOrNull() ?: obj.optLong("totalLength", 0L)
+                val completedLength = obj.optCleanString("completedLength", "0").toLongOrNull() ?: obj.optLong("completedLength", 0L)
+                val hasBt = kind == "torrent" || (obj.has("bittorrent") && !obj.isNull("bittorrent"))
+                val isSeeding = obj.optBoolean("seeding", false) ||
+                    (status == "active" && hasBt && totalLength > 0L && completedLength >= totalLength)
                 out.add(
                     TaskItemModel(
                         gid = gid,
                         name = name,
                         status = status,
                         protocol = protocol,
-                        totalLength = obj.optCleanString("totalLength", "0").toLongOrNull() ?: obj.optLong("totalLength", 0L),
-                        completedLength = obj.optCleanString("completedLength", "0").toLongOrNull() ?: obj.optLong("completedLength", 0L),
+                        totalLength = totalLength,
+                        completedLength = completedLength,
                         downloadSpeed = obj.optCleanString("downloadSpeed", "0").toLongOrNull() ?: obj.optLong("downloadSpeed", 0L),
                         uploadSpeed = obj.optCleanString("uploadSpeed", "0").toLongOrNull() ?: obj.optLong("uploadSpeed", 0L),
                         dir = dir,
                         primaryPath = firstPath ?: dir.takeIf { it.isNotBlank() },
                         errorMessage = obj.optNullableString("errorMessage"),
+                        isSeeding = isSeeding,
                         raw = obj,
                     ),
                 )
             }
             return out
+        }
+
+        fun extractShareIdFromLink(raw: String): String? {
+            val trimmed = raw.trim()
+            val lower = trimmed.lowercase(Locale.ROOT)
+            val marker = "risuko://share/"
+            val idx = lower.indexOf(marker)
+            if (idx >= 0) {
+                val seg = trimmed.substring(idx + marker.length)
+                    .split('/', '?', '#')
+                    .firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                return seg.takeIf { it.isNotEmpty() }
+            }
+            return null
         }
 
         fun formatBytes(bytes: Long): String {

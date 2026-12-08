@@ -1,4 +1,6 @@
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{stream, StreamExt};
 use risuko_engine::config::parse_keep_seeding_option;
@@ -6,11 +8,14 @@ use risuko_engine::engine::options::{json_bool, EngineOptions};
 use risuko_http::{NoProxy, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 pub const MAX_HISTORY_DIRECTORIES: usize = 5;
 pub const MAX_BT_TRACKER_LENGTH: usize = 6144;
 pub const AUTO_SYNC_TRACKER_INTERVAL_MS: u64 = 12 * 60 * 60 * 1000;
+pub const ENGINE_OVERRIDES_MAX_KEYS: usize = 64;
+pub const ENGINE_OVERRIDES_MAX_KEY_LENGTH: usize = 64;
+pub const ENGINE_OVERRIDES_MAX_VALUE_LENGTH: usize = 2048;
 
 const MAX_TRACKER_SOURCE_URLS: usize = 64;
 const MAX_TRACKER_SOURCE_BYTES: usize = 4 * 1024 * 1024;
@@ -18,6 +23,7 @@ const MAX_TRACKER_SOURCE_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 pub struct TrackerSourceOption {
+    pub group: &'static str,
     pub label: &'static str,
     pub url: &'static str,
     pub cdn: bool,
@@ -25,102 +31,123 @@ pub struct TrackerSourceOption {
 
 pub const TRACKER_SOURCE_OPTIONS: &[TrackerSourceOption] = &[
     TrackerSourceOption {
-        label: "ngosang/trackers_best",
+        group: "ngosang/trackerslist",
+        label: "trackers_best.txt",
         url: "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
         cdn: false,
     },
     TrackerSourceOption {
-        label: "ngosang/trackers_best (CDN)",
-        url: "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt",
-        cdn: true,
-    },
-    TrackerSourceOption {
-        label: "ngosang/trackers_best_ip",
+        group: "ngosang/trackerslist",
+        label: "trackers_best_ip.txt",
         url: "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best_ip.txt",
         cdn: false,
     },
     TrackerSourceOption {
-        label: "ngosang/trackers_best_ip (CDN)",
-        url: "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best_ip.txt",
-        cdn: true,
-    },
-    TrackerSourceOption {
-        label: "ngosang/trackers_all",
+        group: "ngosang/trackerslist",
+        label: "trackers_all.txt",
         url: "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt",
         cdn: false,
     },
     TrackerSourceOption {
-        label: "ngosang/trackers_all (CDN)",
-        url: "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_all.txt",
-        cdn: true,
-    },
-    TrackerSourceOption {
-        label: "ngosang/trackers_all_ip",
+        group: "ngosang/trackerslist",
+        label: "trackers_all_ip.txt",
         url: "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all_ip.txt",
         cdn: false,
     },
     TrackerSourceOption {
-        label: "ngosang/trackers_all_ip (CDN)",
-        url: "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_all_ip.txt",
+        group: "ngosang/trackerslist",
+        label: "trackers_best.txt",
+        url: "https://cdn.jsdelivr.net/gh/ngosang/trackerslist/trackers_best.txt",
         cdn: true,
     },
     TrackerSourceOption {
-        label: "XIU2/best",
+        group: "ngosang/trackerslist",
+        label: "trackers_best_ip.txt",
+        url: "https://cdn.jsdelivr.net/gh/ngosang/trackerslist/trackers_best_ip.txt",
+        cdn: true,
+    },
+    TrackerSourceOption {
+        group: "ngosang/trackerslist",
+        label: "trackers_all.txt",
+        url: "https://cdn.jsdelivr.net/gh/ngosang/trackerslist/trackers_all.txt",
+        cdn: true,
+    },
+    TrackerSourceOption {
+        group: "ngosang/trackerslist",
+        label: "trackers_all_ip.txt",
+        url: "https://cdn.jsdelivr.net/gh/ngosang/trackerslist/trackers_all_ip.txt",
+        cdn: true,
+    },
+    TrackerSourceOption {
+        group: "XIU2/TrackersListCollection",
+        label: "best.txt",
         url: "https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/best.txt",
         cdn: false,
     },
     TrackerSourceOption {
-        label: "XIU2/best (CDN)",
-        url: "https://cf.trackerslist.com/best.txt",
-        cdn: true,
-    },
-    TrackerSourceOption {
-        label: "XIU2/all",
+        group: "XIU2/TrackersListCollection",
+        label: "all.txt",
         url: "https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/all.txt",
         cdn: false,
     },
     TrackerSourceOption {
-        label: "XIU2/all (CDN)",
-        url: "https://cf.trackerslist.com/all.txt",
-        cdn: true,
-    },
-    TrackerSourceOption {
-        label: "XIU2/http",
+        group: "XIU2/TrackersListCollection",
+        label: "http.txt",
         url: "https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/http.txt",
         cdn: false,
     },
     TrackerSourceOption {
-        label: "XIU2/http (CDN)",
-        url: "https://cf.trackerslist.com/http.txt",
+        group: "XIU2/TrackersListCollection",
+        label: "best.txt",
+        url: "https://cdn.jsdelivr.net/gh/XIU2/TrackersListCollection/best.txt",
+        cdn: true,
+    },
+    TrackerSourceOption {
+        group: "XIU2/TrackersListCollection",
+        label: "all.txt",
+        url: "https://cdn.jsdelivr.net/gh/XIU2/TrackersListCollection/all.txt",
+        cdn: true,
+    },
+    TrackerSourceOption {
+        group: "XIU2/TrackersListCollection",
+        label: "http.txt",
+        url: "https://cdn.jsdelivr.net/gh/XIU2/TrackersListCollection/http.txt",
         cdn: true,
     },
 ];
 
 pub const UA_PRESETS: &[(&str, &str)] = &[
-    ("aria2", "aria2/1.37.0"),
-    ("transmission", "Transmission/4.0.6"),
+    ("aria2", "aria2/1.36.0"),
+    ("transmission", "Transmission/3.00"),
     (
         "chrome",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
     ),
     (
         "firefox",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:148.0) Gecko/20100101 Firefox/148.0",
     ),
-    ("du", "netdisk;P2SP;3.0.20.138"),
+    (
+        "du",
+        "netdisk;6.0.0.12;PC;PC-Windows;10.0.16299;WindowsBaiduYunGuanJia",
+    ),
 ];
 
 pub const DOH_PROVIDERS: &[(&str, &str, &str)] = &[
     (
         "cloudflare",
         "https://cloudflare-dns.com/dns-query",
-        "1.1.1.1,1.0.0.1",
+        "1.1.1.1,1.0.0.1,2606:4700:4700::1111,2606:4700:4700::1001",
     ),
-    ("google", "https://dns.google/dns-query", "8.8.8.8,8.8.4.4"),
+    (
+        "google",
+        "https://dns.google/dns-query",
+        "8.8.8.8,8.8.4.4,2001:4860:4860::8888,2001:4860:4860::8844",
+    ),
     (
         "quad9",
         "https://dns.quad9.net/dns-query",
-        "9.9.9.9,149.112.112.112",
+        "9.9.9.9,149.112.112.112,2620:fe::fe,2620:fe::9",
     ),
     ("custom", "", ""),
 ];
@@ -132,6 +159,143 @@ pub const LIVE_TASK_OPTION_KEYS: &[&str] = &[
     "bt-tracker",
     "send-auth-to-all-mirrors",
 ];
+
+pub const P2P_RUNTIME_OPTION_KEYS: &[&str] = &[
+    "p2p-proxy",
+    "p2p-no-proxy",
+    "p2p-udp-proxy",
+    "p2p-udp-no-proxy",
+];
+
+pub fn resolve_doh_provider(stored_provider: &str, stored_url: &str) -> &'static str {
+    let provider = stored_provider.trim();
+    let known = DOH_PROVIDERS
+        .iter()
+        .find(|(id, _, _)| *id == provider)
+        .map(|(id, _, _)| *id);
+    let url = stored_url.trim();
+    if !url.is_empty() {
+        for (id, preset_url, _) in DOH_PROVIDERS {
+            if !preset_url.is_empty() && *preset_url == url {
+                return id;
+            }
+        }
+        return match known {
+            Some(id) if id != "custom" => id,
+            _ => "custom",
+        };
+    }
+    known.unwrap_or("cloudflare")
+}
+
+pub fn is_port_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    trimmed.parse::<u16>().is_ok_and(|p| p >= 1)
+}
+
+pub fn is_port_list(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split(',').all(|part| {
+        let mut bounds = part.split('-');
+        let Some(first) = bounds.next() else {
+            return false;
+        };
+        let Some(second) = bounds.next() else {
+            return is_port_value(first);
+        };
+        if bounds.next().is_some() {
+            return false;
+        }
+        if !is_port_value(first) || !is_port_value(second) {
+            return false;
+        }
+        let low = first.trim().parse::<u16>().unwrap_or(0);
+        let high = second.trim().parse::<u16>().unwrap_or(0);
+        low <= high
+    })
+}
+
+pub fn is_valid_doh_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://")
+}
+
+fn is_engine_override_value(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) => true,
+        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+        Value::String(s) => s.len() <= ENGINE_OVERRIDES_MAX_VALUE_LENGTH,
+        Value::Array(_) | Value::Object(_) => false,
+    }
+}
+
+pub fn validate_engine_override_bounds(input: &Map<String, Value>) -> bool {
+    if input.len() > ENGINE_OVERRIDES_MAX_KEYS {
+        return false;
+    }
+    input
+        .iter()
+        .all(|(k, v)| k.len() <= ENGINE_OVERRIDES_MAX_KEY_LENGTH && is_engine_override_value(v))
+}
+
+pub fn sanitize_engine_overrides(input: &Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
+    let mut filtered = Map::new();
+    let mut dropped = Vec::new();
+    for (k, v) in input {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with("rpc-") || lower.ends_with("-port") || lower.ends_with("-secret") {
+            dropped.push(k.clone());
+            continue;
+        }
+        filtered.insert(k.clone(), v.clone());
+    }
+    (filtered, dropped)
+}
+
+pub fn parse_and_validate_engine_overrides(
+    raw: &str,
+) -> Result<(Map<String, Value>, Vec<String>), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((Map::new(), Vec::new()));
+    }
+    let parsed: Value =
+        serde_json::from_str(trimmed).map_err(|_| "preferences.engine-overrides-invalid")?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("preferences.engine-overrides-invalid");
+    };
+    let (filtered, dropped) = sanitize_engine_overrides(obj);
+    if !validate_engine_override_bounds(&filtered) {
+        return Err("preferences.engine-overrides-too-large");
+    }
+    Ok((filtered, dropped))
+}
+
+pub fn reduce_tracker_string(raw: &str) -> String {
+    merge_tracker_lists(&[raw.to_string()])
+}
+
+pub fn new_uuid_v4() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub fn random_secret_token() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+pub fn random_port_in_range(min: u16, max: u16) -> u16 {
+    let low = min.min(max);
+    let high = min.max(max);
+    let span = u128::from(high - low) + 1;
+    let offset = (uuid::Uuid::new_v4().as_u128() % span) as u16;
+    low + offset
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -291,14 +455,9 @@ pub fn prepare_preference_patch(params: Value) -> Result<Value, String> {
                 || risuko_engine::config::proxy_p2p_profile_is_explicit(proxy_value)
                 || (!root.contains_key("http")
                     && !risuko_engine::config::proxy_has_legacy_fields(proxy_value)))
-    }) || [
-        "p2p-proxy",
-        "p2p-no-proxy",
-        "p2p-udp-proxy",
-        "p2p-udp-no-proxy",
-    ]
-    .iter()
-    .any(|key| map.contains_key(*key));
+    }) || P2P_RUNTIME_OPTION_KEYS
+        .iter()
+        .any(|key| map.contains_key(*key));
 
     let proxy = risuko_engine::config::normalize_proxy_config(proxy_value);
     map.insert("proxy".to_string(), proxy.clone());
@@ -408,6 +567,7 @@ pub fn resolve_proxy_for_scope(
     target: &Url,
 ) -> Result<Option<String>, String> {
     let proxy_val = user.get("proxy").unwrap_or(&Value::Null);
+    let http_profile_explicit = risuko_engine::config::proxy_http_profile_is_explicit(proxy_val);
     let normalized = risuko_engine::config::normalize_proxy_config(proxy_val);
     let http = normalized.get("http").and_then(Value::as_object);
     let enabled = value_as_bool(http.and_then(|p| p.get("enable")));
@@ -425,9 +585,10 @@ pub fn resolve_proxy_for_scope(
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case(scope))
             })
         })
-        .unwrap_or(false);
+        .unwrap_or(true);
 
     if enabled && !server.is_empty() && scope_match {
+        risuko_http::Proxy::all(server).map_err(|e| format!("Invalid proxy: {e}"))?;
         let bypass = http
             .and_then(|p| p.get("bypass"))
             .and_then(Value::as_str)
@@ -438,13 +599,14 @@ pub fn resolve_proxy_for_scope(
         return Ok(Some(server.to_string()));
     }
 
-    if scope == "download" {
+    if scope == "download" && !http_profile_explicit {
         let fallback_server = system
             .get("all-proxy")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or_default();
         if !fallback_server.is_empty() {
+            risuko_http::Proxy::all(fallback_server).map_err(|e| format!("Invalid proxy: {e}"))?;
             let bypass = system
                 .get("no-proxy")
                 .and_then(Value::as_str)
@@ -465,6 +627,16 @@ pub fn record_history_directory(list: &mut Vec<String>, dir: &str) {
     list.retain(|item| item != trimmed);
     list.insert(0, trimmed.to_string());
     list.truncate(MAX_HISTORY_DIRECTORIES);
+}
+
+pub fn remove_history_directory(list: &mut Vec<String>, dir: &str) -> bool {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let before = list.len();
+    list.retain(|item| item != trimmed);
+    list.len() != before
 }
 
 pub fn toggle_favorite_directory(favorites: &mut Vec<String>, dir: &str) -> bool {
@@ -504,11 +676,14 @@ pub fn merge_tracker_lists(raw_lists: &[String]) -> String {
 }
 
 type TrackerCacheKey = Vec<(String, Option<String>, String)>;
-type TrackerCacheMap = std::collections::HashMap<TrackerCacheKey, (Instant, Vec<String>)>;
+type TrackerCacheMap = HashMap<TrackerCacheKey, (Instant, Vec<String>)>;
+type InFlightResult = Option<Result<Vec<String>, String>>;
+type InFlightMap = HashMap<TrackerCacheKey, watch::Receiver<InFlightResult>>;
 
 #[derive(Default)]
 pub struct TrackerCache {
     entries: Mutex<TrackerCacheMap>,
+    in_flight: Mutex<InFlightMap>,
 }
 
 fn resolve_proxy_bypass_for_scope(
@@ -517,6 +692,7 @@ fn resolve_proxy_bypass_for_scope(
     scope: &str,
 ) -> String {
     let proxy_val = user.get("proxy").unwrap_or(&Value::Null);
+    let http_profile_explicit = risuko_engine::config::proxy_http_profile_is_explicit(proxy_val);
     let normalized = risuko_engine::config::normalize_proxy_config(proxy_val);
     let http = normalized.get("http").and_then(Value::as_object);
     let enabled = value_as_bool(http.and_then(|p| p.get("enable")));
@@ -534,7 +710,7 @@ fn resolve_proxy_bypass_for_scope(
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case(scope))
             })
         })
-        .unwrap_or(false);
+        .unwrap_or(true);
     if enabled && !server.is_empty() && scope_match {
         let bypass = http
             .and_then(|p| p.get("bypass"))
@@ -542,7 +718,7 @@ fn resolve_proxy_bypass_for_scope(
             .unwrap_or_default();
         return normalize_proxy_bypass(bypass);
     }
-    if scope == "download" {
+    if scope == "download" && !http_profile_explicit {
         let fallback_server = system
             .get("all-proxy")
             .and_then(Value::as_str)
@@ -592,10 +768,12 @@ impl TrackerCache {
             return Err("No valid tracker source URLs".to_string());
         }
 
-        let cache_key: TrackerCacheKey = targets
+        let mut cache_key: TrackerCacheKey = targets
             .iter()
             .map(|(u, p, b)| (u.as_str().to_string(), p.clone(), b.clone()))
             .collect();
+        cache_key.sort();
+        cache_key.dedup();
         {
             let cache = self.entries.lock().await;
             if let Some((at, data)) = cache.get(&cache_key) {
@@ -605,45 +783,88 @@ impl TrackerCache {
             }
         }
 
-        let mut indexed: Vec<(usize, Result<String, String>)> =
-            stream::iter(targets.into_iter().enumerate())
-                .map(|(idx, (url, proxy, bypass))| async move {
-                    (idx, fetch_one_tracker_source(url, proxy, bypass).await)
-                })
-                .buffer_unordered(MAX_TRACKER_SOURCE_CONCURRENCY)
-                .collect()
-                .await;
-        indexed.sort_by_key(|(idx, _)| *idx);
+        let maybe_waiter = {
+            let mut in_flight = self.in_flight.lock().await;
+            if let Some(rx) = in_flight.get(&cache_key) {
+                Some(rx.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                in_flight.insert(cache_key.clone(), rx);
+                drop(in_flight);
+                let res = fetch_targets(targets).await;
+                if let Ok(ref data) = res {
+                    let mut cache = self.entries.lock().await;
+                    cache.insert(cache_key.clone(), (Instant::now(), data.clone()));
+                }
+                let _ = tx.send(Some(res.clone()));
+                let mut in_flight = self.in_flight.lock().await;
+                in_flight.remove(&cache_key);
+                return res;
+            }
+        };
 
-        let mut results = Vec::new();
-        let mut first_err: Option<String> = None;
-        for (_, res) in indexed {
-            match res {
-                Ok(body) => results.push(body),
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+        if let Some(mut rx) = maybe_waiter {
+            while rx.borrow().is_none() {
+                if rx.changed().await.is_err() {
+                    break;
                 }
             }
+            if let Some(res) = rx.borrow().clone() {
+                return res;
+            }
         }
-        if results.is_empty() {
-            return Err(first_err.unwrap_or_else(|| "Failed to fetch tracker sources".to_string()));
-        }
-
-        let mut cache = self.entries.lock().await;
-        cache.insert(cache_key, (Instant::now(), results.clone()));
-        Ok(results)
+        Err("Failed to fetch tracker sources".to_string())
     }
 }
 
+async fn fetch_targets(targets: Vec<(Url, Option<String>, String)>) -> Result<Vec<String>, String> {
+    let cache_bust = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut indexed: Vec<(usize, Result<String, String>)> =
+        stream::iter(targets.into_iter().enumerate())
+            .map(|(idx, (url, proxy, bypass))| async move {
+                (
+                    idx,
+                    fetch_one_tracker_source(url, proxy, bypass, cache_bust).await,
+                )
+            })
+            .buffer_unordered(MAX_TRACKER_SOURCE_CONCURRENCY)
+            .collect()
+            .await;
+    indexed.sort_by_key(|(idx, _)| *idx);
+
+    let mut results = Vec::new();
+    let mut first_err: Option<String> = None;
+    for (_, res) in indexed {
+        match res {
+            Ok(body) => results.push(body),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if results.is_empty() {
+        return Err(first_err.unwrap_or_else(|| "Failed to fetch tracker sources".to_string()));
+    }
+    Ok(results)
+}
+
 async fn fetch_one_tracker_source(
-    url: Url,
+    mut url: Url,
     proxy_url: Option<String>,
     bypass: String,
+    cache_bust: u128,
 ) -> Result<String, String> {
     if !risuko_bt::webseed::is_allowed_webseed_url(&url) {
         return Err("Tracker source URL refused".to_string());
+    }
+    if cache_bust > 0 {
+        url.query_pairs_mut()
+            .append_pair("t", &cache_bust.to_string());
     }
     let mut builder = risuko_http::Client::builder()
         .user_agent(risuko_engine::engine::USER_AGENT)
@@ -678,6 +899,9 @@ async fn fetch_one_tracker_source(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+#[allow(dead_code)]
+fn _assert_arc_send_sync(_: Arc<TrackerCache>) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +926,39 @@ mod tests {
         }
         assert_eq!(hist.len(), MAX_HISTORY_DIRECTORIES);
         assert_eq!(hist[0], "/d/7");
+        assert!(remove_history_directory(&mut hist, "/d/7"));
+        assert_eq!(hist.len(), MAX_HISTORY_DIRECTORIES - 1);
+    }
+
+    #[test]
+    fn validates_ports_doh_and_engine_overrides() {
+        assert!(is_port_value("6881"));
+        assert!(!is_port_value("0"));
+        assert!(!is_port_value("70000"));
+        assert!(is_port_list("6881-6999,51413"));
+        assert!(!is_port_list("6999-6881"));
+        assert!(is_valid_doh_url("https://dns.example/dns-query"));
+        assert!(!is_valid_doh_url("http://dns.example/dns-query"));
+
+        let (filtered, dropped) = parse_and_validate_engine_overrides(
+            r#"{"rpc-secret":"x","listen-port":1,"max-tries":5}"#,
+        )
+        .unwrap();
+        assert_eq!(dropped.len(), 2);
+        assert_eq!(filtered.get("max-tries"), Some(&json!(5)));
+    }
+
+    #[test]
+    fn tracker_options_include_engine_defaults() {
+        let defaults = risuko_engine::config::defaults::user_defaults();
+        let sources = defaults["tracker-source"].as_array().unwrap();
+        for s in sources {
+            let url = s.as_str().unwrap();
+            assert!(
+                TRACKER_SOURCE_OPTIONS.iter().any(|opt| opt.url == url),
+                "default tracker source missing from TRACKER_SOURCE_OPTIONS: {url}"
+            );
+        }
     }
 
     #[test]
