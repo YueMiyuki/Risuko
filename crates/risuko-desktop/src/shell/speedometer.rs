@@ -1,11 +1,12 @@
 use std::sync::{Arc, OnceLock};
 
-use risuko_core::utils::format::bytes_to_size;
+use risuko_core::utils::format::format_speed_precision;
 use tiny_skia::{Pixmap, Transform};
 use usvg::{fontdb, Options, Tree};
 
 pub const TRAY_ICON_WIDTH: u32 = 38;
 pub const TRAY_HEIGHT: u32 = 36;
+const SPEED_TEXT_MIN_WIDTH: u32 = 84;
 
 const SQUIRREL_GLYPH: &str = r##"<g transform="translate(0, 4)" fill="none"><path d="M22 8c3-2 6-1 7 2s0 6-2 8c-1.5 1.5-3 2-5 2" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/><path d="M24 12c1.5 0 3 1 3 2.5S26 17 24.5 17" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" opacity=".6"/><circle cx="12" cy="14" r="8" stroke="#ffffff" stroke-width="2.6"/><path d="M6 8C5 6 6 4 8 4s3 2 2 4" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/><path d="M14 6c0-2 1-4 3-4s3 2 2 4" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/><circle cx="9" cy="13" r="1.6" fill="#ffffff"/><circle cx="15" cy="13" r="1.6" fill="#ffffff"/><circle cx="12" cy="16" r="1.1" fill="#ffffff"/><path d="M6 16c-1 .5-2 .5-2 .5" stroke="#ffffff" stroke-linecap="round" opacity=".5"/><path d="M18 16c1 .5 2 .5 2 .5" stroke="#ffffff" stroke-linecap="round" opacity=".5"/></g>"##;
 
@@ -77,36 +78,52 @@ fn measure_speed_text_width(ul: &str, dl: &str) -> u32 {
     let measured = Tree::from_str(&probe, &text_svg_options())
         .ok()
         .map(|tree| tree.root().abs_bounding_box().width())
-        .unwrap_or(42.0);
-    let clamped = (measured.ceil() as u32).clamp(36, 96);
+        .unwrap_or(SPEED_TEXT_MIN_WIDTH as f32);
+    let clamped = (measured.ceil() as u32).clamp(SPEED_TEXT_MIN_WIDTH, 114);
     clamped.div_ceil(6) * 6
 }
 
-pub fn render_tray_template_rgba() -> Result<(Vec<u8>, u32, u32), String> {
+pub fn render_tray_template_rgba(active: bool) -> Result<(Vec<u8>, u32, u32), String> {
+    let dot = if active {
+        r##"<circle cx="33.5" cy="7.5" r="3.2" fill="#ffffff"/>"##
+    } else {
+        ""
+    };
     let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><svg x="1" y="3" width="36" height="30" viewBox="2.4 4.6 28.6 23.0">{glyph}</svg></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><svg x="1" y="3" width="36" height="30" viewBox="2.4 4.6 28.6 23.0">{glyph}</svg>{dot}</svg>"#,
         w = TRAY_ICON_WIDTH,
         h = TRAY_HEIGHT,
         glyph = SQUIRREL_GLYPH,
+        dot = dot,
     );
     let rgba = render_svg_monochrome(&svg, TRAY_ICON_WIDTH, TRAY_HEIGHT, false)?;
     Ok((rgba, TRAY_ICON_WIDTH, TRAY_HEIGHT))
 }
 
-pub fn render_speedometer_rgba(download_speed: u64, upload_speed: u64) -> (Vec<u8>, u32, u32) {
-    let ul = format!("{}/s", bytes_to_size(upload_speed));
-    let dl = format!("{}/s", bytes_to_size(download_speed));
+pub fn render_speedometer_rgba(
+    download_speed: u64,
+    upload_speed: u64,
+    active: bool,
+) -> (Vec<u8>, u32, u32) {
+    let ul = format_speed_precision(upload_speed, 1);
+    let dl = format_speed_precision(download_speed, 1);
     let icon_w: u32 = 36;
-    let gap: u32 = 4;
+    let gap: u32 = 2;
     let right_pad: u32 = 2;
     let text_w = measure_speed_text_width(&ul, &dl);
     let total_w = icon_w + gap + text_w + right_pad;
     let text_x = total_w - right_pad;
+    let dot = if active {
+        r##"<circle cx="32.5" cy="7.5" r="3.0" fill="#ffffff"/>"##
+    } else {
+        ""
+    };
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><svg x="0" y="3" width="36" height="30" viewBox="2.4 4.6 28.6 23.0">{glyph}</svg><text x="{text_x}" y="14.5" text-anchor="end" font-family="Arial, Helvetica, DejaVu Sans, sans-serif" font-size="16" font-weight="400" fill="#ffffff">{ul}</text><text x="{text_x}" y="31.5" text-anchor="end" font-family="Arial, Helvetica, DejaVu Sans, sans-serif" font-size="16" font-weight="400" fill="#ffffff">{dl}</text></svg>"##,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><svg x="0" y="3" width="36" height="30" viewBox="2.4 4.6 28.6 23.0">{glyph}</svg>{dot}<text x="{text_x}" y="14.5" text-anchor="end" font-family="Arial, Helvetica, DejaVu Sans, sans-serif" font-size="16" font-weight="400" fill="#ffffff">{ul}</text><text x="{text_x}" y="31.5" text-anchor="end" font-family="Arial, Helvetica, DejaVu Sans, sans-serif" font-size="16" font-weight="400" fill="#ffffff">{dl}</text></svg>"##,
         w = total_w,
         h = TRAY_HEIGHT,
         glyph = SQUIRREL_GLYPH,
+        dot = dot,
     );
     let rgba = render_svg_monochrome(&svg, total_w, TRAY_HEIGHT, true)
         .unwrap_or_else(|_| vec![0u8; (total_w * TRAY_HEIGHT * 4) as usize]);
@@ -119,7 +136,10 @@ mod tests {
 
     #[test]
     fn renders_transparent_corner_tray_template() {
-        let (rgba, w, h) = render_tray_template_rgba().expect("render tray template");
+        let (rgba, w, h) = render_tray_template_rgba(false).expect("render tray template");
+        let (active_rgba, aw, ah) = render_tray_template_rgba(true).expect("render active tray");
+        assert_eq!((aw, ah), (w, h));
+        assert_ne!(rgba, active_rgba, "active tray icon must differ from idle");
         assert_eq!((w, h), (TRAY_ICON_WIDTH, TRAY_HEIGHT));
         assert_eq!(rgba.len(), (w * h * 4) as usize);
         assert_eq!(rgba[3], 0, "top-left corner must be transparent");
@@ -155,13 +175,13 @@ mod tests {
     }
 
     #[test]
-    fn renders_compact_speedometer_with_tight_gap() {
-        let (idle_rgba, idle_w, idle_h) = render_speedometer_rgba(0, 0);
+    fn renders_fixed_width_speedometer_for_idle_and_active() {
+        let (idle_rgba, idle_w, idle_h) = render_speedometer_rgba(0, 0, false);
         assert_eq!(idle_h, TRAY_HEIGHT);
         assert_eq!(idle_rgba.len(), (idle_w * idle_h * 4) as usize);
         assert!(
-            idle_w <= 90,
-            "idle 0 B/s badge must stay compact, got width={idle_w}"
+            idle_w >= 36 + 2 + SPEED_TEXT_MIN_WIDTH + 2,
+            "idle speedometer must reserve full text width, got width={idle_w}"
         );
         let mut icon_right = 0u32;
         let mut text_left = idle_w;
@@ -179,17 +199,14 @@ mod tests {
         }
         assert!(icon_right >= 30, "squirrel icon must be full-sized on left");
         assert!(text_left < idle_w, "speed text must render on right");
-        assert!(
-            text_left.saturating_sub(icon_right) <= 12,
-            "gap between squirrel and speed text must be tight: icon_right={icon_right}, text_left={text_left}"
-        );
 
-        let (fast_rgba, fast_w, fast_h) = render_speedometer_rgba(52 * 1024 * 1024, 512 * 1024);
+        let (fast_rgba, fast_w, fast_h) =
+            render_speedometer_rgba(52 * 1024 * 1024, 512 * 1024, true);
         assert_eq!(fast_h, TRAY_HEIGHT);
         assert_eq!(fast_rgba.len(), (fast_w * fast_h * 4) as usize);
-        assert!(
-            fast_w > 90,
-            "active MB/s badge must expand to fit speed text, got width={fast_w}"
+        assert_eq!(
+            idle_w, fast_w,
+            "idle and active speeds must share the same reserved text width"
         );
         let has_left_icon = (0..fast_h)
             .any(|y| (0..36).any(|x| fast_rgba[(y * fast_w + x) as usize * 4 + 3] > 200));

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
-use parking_lot::{Condvar, Mutex, RwLock};
+use risuko_util::sync::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -308,7 +308,7 @@ impl SharedFile {
             }
         }
         let mut buf = vec![0u8; (end - start) as usize];
-        read_exact_at(&file, &mut buf, start)?;
+        risuko_util::pread_exact(&file, start, &mut buf)?;
         Ok(buf)
     }
 
@@ -364,29 +364,6 @@ impl ShareContext {
 
 fn ed2k_part_count(file_size: u64) -> u16 {
     u16::try_from(part_hash_count(file_size)).unwrap_or(u16::MAX)
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match file.seek_read(buf, offset) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => {
-                buf = &mut buf[n..];
-                offset += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 pub struct ShareRegistry {
@@ -520,7 +497,7 @@ fn hash_part_range(
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         let want = left.min(buf.len() as u64) as usize;
-        read_exact_at(file, &mut buf[..want], offset)?;
+        risuko_util::pread_exact(file, offset, &mut buf[..want])?;
         hasher.update(&buf[..want]);
         offset += want as u64;
         left -= want as u64;
@@ -670,7 +647,7 @@ impl HashPool {
                     continue;
                 }
                 while st.active_workers > 0 {
-                    job.done.wait(&mut st);
+                    st = job.done.wait(st);
                 }
                 st.file = None;
                 break;
@@ -679,7 +656,7 @@ impl HashPool {
                 st.file = None;
                 break;
             }
-            job.done.wait_for(&mut st, Duration::from_millis(25));
+            (st, _) = job.done.wait_timeout(st, Duration::from_millis(25));
         }
 
         let mut st = job.state.lock();
@@ -703,7 +680,7 @@ fn hash_pool_worker(inner: Arc<HashPoolInner>) {
             let mut queue = inner.queue.lock();
             loop {
                 let Some(front) = queue.front() else {
-                    inner.available.wait(&mut queue);
+                    queue = inner.available.wait(queue);
                     continue;
                 };
                 let claim = {

@@ -21,10 +21,6 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="content" />
         </intent>
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <data android:scheme="file" />
-        </intent>
     </queries>
 
     <application
@@ -36,7 +32,7 @@
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:supportsRtl="true"
-        android:usesCleartextTraffic="${usesCleartextTraffic}"
+        android:usesCleartextTraffic="false"
         tools:targetApi="31">
 
         <activity
@@ -71,6 +67,21 @@
                 <data android:mimeType="application/metalink4+xml" />
                 <data android:mimeType="application/metalink+xml" />
                 <data android:mimeType="application/x-nzb" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <action android:name="org.chromium.arc.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.torrent" />
+                <data android:pathPattern=".*\\.meta4" />
+                <data android:pathPattern=".*\\.metalink" />
+                <data android:pathPattern=".*\\.nzb" />
             </intent-filter>
 
             <intent-filter>

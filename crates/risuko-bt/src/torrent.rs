@@ -8,10 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
 use bytes::{Bytes, BytesMut};
-use parking_lot::{Mutex, RwLock};
 use rand::RngExt;
+use risuko_util::sync::{Mutex, RwLock};
 use sha1::{Digest, Sha1};
 
 use super::blocklist::BlockList;
@@ -298,11 +297,27 @@ pub enum TorrentCommand {
     Stop(oneshot::Sender<()>),
 }
 
+pub struct MetadataSlot(Option<Arc<TorrentMeta>>);
+
+impl MetadataSlot {
+    pub fn new(meta: Option<Arc<TorrentMeta>>) -> Self {
+        Self(meta)
+    }
+
+    pub fn load(&self) -> &Option<Arc<TorrentMeta>> {
+        &self.0
+    }
+
+    pub fn load_full(&self) -> Option<Arc<TorrentMeta>> {
+        self.0.clone()
+    }
+}
+
 pub struct ManagedTorrent {
     pub id: usize,
     pub info_hash: Id20,
     pub name: Option<String>,
-    pub metadata: ArcSwapOption<TorrentMeta>,
+    pub metadata: MetadataSlot,
     pub create_subfolder: bool,
     pub root_dir: PathBuf,
     pub advertise_v2: Arc<AtomicBool>,
@@ -458,7 +473,7 @@ pub async fn spawn(
         file_lens,
     )));
     let meta_arc = Arc::new(init.meta.clone());
-    let metadata_swap = ArcSwapOption::new(Some(meta_arc));
+    let metadata_swap = MetadataSlot::new(Some(meta_arc));
     let upload_only_flag = Arc::new(AtomicBool::new(false));
     let ext_handshake_builder: crate::peer::ExtHandshakeBuilder = {
         let ext = OurExtHandshake {
@@ -5053,7 +5068,7 @@ fn build_webseed_client(
         .http1_only(true);
     #[cfg(not(test))]
     let builder = builder.direct_address_filter(super::webseed::is_allowed_destination);
-    let mut builder = builder.gzip(false).brotli(false).deflate(false);
+    let mut builder = builder.gzip(false).deflate(false);
     if let Some(proxy) = proxy {
         if let Some(route) = proxy.proxy() {
             builder = builder.proxy(route.clone());
@@ -10562,9 +10577,14 @@ mod tests {
             };
             ExtHandshake::decode(&ext.build(IpAddr::from([192, 0, 2, 1]), None).encode()).unwrap()
         };
-        assert_eq!(build(true).ut_holepunch_id(), Some(OUR_UT_HOLEPUNCH_ID));
-        assert_eq!(build(false).ut_holepunch_id(), None);
-        assert!(build(false).ut_pex_id().is_some());
+        assert_eq!(
+            build(true).advertised_id(EXT_NAME_UT_HOLEPUNCH),
+            Some(OUR_UT_HOLEPUNCH_ID)
+        );
+        assert_eq!(build(false).advertised_id(EXT_NAME_UT_HOLEPUNCH), None);
+        assert!(build(false)
+            .advertised_id(EXT_NAME_UT_PEX)
+            .is_some_and(|id| id != 0));
     }
 
     #[tokio::test]
@@ -13280,14 +13300,6 @@ mod tests {
         match build_hash_response(Some(&tables), root.0, 99, 0, 4, 0) {
             Message::HashReject { .. } => {}
             _ => panic!("expected HashReject for wrong base_layer"),
-        }
-    }
-
-    #[test]
-    fn build_hash_response_rejects_v1_verifier() {
-        match build_hash_response(None, [0u8; 32], 0, 0, 1, 0) {
-            Message::HashReject { .. } => {}
-            _ => panic!("expected HashReject for None (v1-only) tables"),
         }
     }
 

@@ -36,23 +36,15 @@ pub fn parse_ed2k_link(uri: &str) -> Result<Ed2kFileLink, String> {
     }
 
     let hash_str = parts[2].to_lowercase();
-    if hash_str.len() != 32 || !hash_str.chars().all(|c| c.is_ascii_hexdigit()) {
+    let mut file_hash_bytes = [0u8; 16];
+    if hash_str.len() != 32 || hex::decode_to_slice(&hash_str, &mut file_hash_bytes).is_err() {
         return Err(format!("Invalid ed2k hash: {}", parts[2]));
     }
 
-    let mut file_hash_bytes = [0u8; 16];
-    for (i, byte) in file_hash_bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hash_str[i * 2..i * 2 + 2], 16)
-            .map_err(|_| "Invalid hash hex digit")?;
-    }
-
     let mut sources = Vec::new();
-    let mut aich_hash = None;
 
     for part in parts.iter().skip(3) {
-        if let Some(h) = part.strip_prefix("h=") {
-            aich_hash = Some(h.to_string());
-        } else if let Some(src) = part.strip_prefix("sources,") {
+        if let Some(src) = part.strip_prefix("sources,") {
             for entry in src.split(',') {
                 if let Some((ip, port_str)) = entry.split_once(':') {
                     if let Ok(port) = port_str.parse::<u16>() {
@@ -74,7 +66,6 @@ pub fn parse_ed2k_link(uri: &str) -> Result<Ed2kFileLink, String> {
         file_hash: hash_str,
         file_hash_bytes,
         sources,
-        aich_hash,
     })
 }
 
@@ -107,7 +98,6 @@ mod tests {
         assert_eq!(parsed.file_size, 14997504);
         assert_eq!(parsed.file_hash, "965c013e991ee246d63d45ea71954c4d");
         assert!(parsed.sources.is_empty());
-        assert!(parsed.aich_hash.is_none());
     }
 
     #[test]
@@ -117,16 +107,6 @@ mod tests {
         assert_eq!(parsed.sources.len(), 1);
         assert_eq!(parsed.sources[0].ip, "202.89.123.6");
         assert_eq!(parsed.sources[0].port, 4662);
-    }
-
-    #[test]
-    fn test_parse_link_with_aich() {
-        let uri = "ed2k://|file|test.avi|14997504|965c013e991ee246d63d45ea71954c4d|h=H52BRVWPBBTAED5NXQDH2RJDDAKRUWST|/";
-        let parsed = parse_ed2k_link(uri).unwrap();
-        assert_eq!(
-            parsed.aich_hash.as_deref(),
-            Some("H52BRVWPBBTAED5NXQDH2RJDDAKRUWST")
-        );
     }
 
     #[test]

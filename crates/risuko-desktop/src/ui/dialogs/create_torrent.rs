@@ -2,9 +2,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputState, TextareaState};
-use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::SelectState;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     h_flex, v_flex, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
@@ -12,8 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    IntoElement, ParentElement as _, Render, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_bt::core::MetaVersion;
 use risuko_core::i18n::I18n;
@@ -23,12 +24,12 @@ use risuko_core::torrent_ops::{
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
-use crate::ui::model::DesktopConfig;
-use crate::ui::theme::{font_family_for_pref, RisukoPalette};
+use crate::ui::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
 use crate::ui::toast;
+use crate::ui::widgets::IconBtn;
 use crate::ui::{
-    control_input, control_textarea, icon_button, prompt_directory, prompt_files, run_on_core,
-    BoxUiAction, Choice,
+    control_input, control_select, control_textarea, icon_button, prompt_directory, prompt_files,
+    run_on_core, BoxUiAction, Choice,
 };
 
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
@@ -67,7 +68,6 @@ struct Form {
 impl Form {
     fn new(core: &RisukoCore, window: &mut Window, cx: &mut Context<CreateTorrentView>) -> Self {
         let t = core.i18n();
-        let default_dir = DesktopConfig::load(core).dir;
         let mut sizes = vec![Choice(t.t("task.create-torrent-piece-auto"), None)];
         sizes.extend((14..=25).map(|n| Choice(bytes_to_size(1 << n), Some(1 << n))));
         let piece = cx.new(|cx| SelectState::new(sizes, Some(IndexPath::default()), window, cx));
@@ -88,13 +88,7 @@ impl Form {
         });
         cx.observe(&piece, |_, _, cx| cx.notify()).detach();
         cx.observe(&format, |_, _, cx| cx.notify()).detach();
-        let output = cx.new(|cx| {
-            let mut s = InputState::new(window, cx);
-            if !default_dir.is_empty() {
-                s.set_value(default_dir, window, cx);
-            }
-            s
-        });
+        let output = cx.new(|cx| InputState::new(window, cx));
         Self {
             path: cx.new(|cx| {
                 InputState::new(window, cx).placeholder(t.t("task.create-torrent-no-source"))
@@ -172,6 +166,8 @@ impl Form {
 pub struct CreateTorrentView {
     core: Arc<RisukoCore>,
     form: Form,
+    source_is_dir: bool,
+    add_task_waiting: bool,
     source_info: Option<TorrentSourceInfo>,
     state: CreateState,
     on_close: BoxUiAction,
@@ -187,9 +183,18 @@ impl CreateTorrentView {
         Self {
             form: Form::new(&core, window, cx),
             core,
+            source_is_dir: false,
+            add_task_waiting: false,
             source_info: None,
             state: CreateState::Idle,
             on_close: Box::new(on_close),
+        }
+    }
+
+    pub fn set_add_task_waiting(&mut self, waiting: bool, cx: &mut Context<Self>) {
+        if self.add_task_waiting != waiting {
+            self.add_task_waiting = waiting;
+            cx.notify();
         }
     }
 
@@ -246,7 +251,7 @@ impl CreateTorrentView {
         parent: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<futures_channel::oneshot::Receiver<Result<TorrentSourceInfo, String>>> {
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<TorrentSourceInfo, String>>> {
         if !matches!(self.state, CreateState::Idle) {
             return None;
         }
@@ -257,6 +262,7 @@ impl CreateTorrentView {
             cx.notify();
             return None;
         }
+        self.source_is_dir = target == PickTarget::SourceDir;
         self.form
             .path
             .update(cx, |s, cx| s.set_value(value.clone(), window, cx));
@@ -324,7 +330,7 @@ impl CreateTorrentView {
 
     fn finish_create(
         &mut self,
-        res: Result<Result<CreateTorrentResult, String>, futures_channel::oneshot::Canceled>,
+        res: Result<Result<CreateTorrentResult, String>, tokio::sync::oneshot::error::RecvError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -397,14 +403,27 @@ impl CreateTorrentView {
 
     fn render_source_fields(&self, t: &I18n, p: RisukoPalette, cx: &mut Context<Self>) -> Div {
         let busy = self.is_busy();
+        let has_src = !self.form.path.read(cx).value().is_empty();
         v_flex()
             .gap(px(12.))
             .child(labeled_field(
                 t.t("task.create-torrent-source"),
                 p,
                 h_flex()
+                    .flex_row_dir(cx)
                     .gap(px(8.))
                     .items_center()
+                    .when(has_src, |row| {
+                        row.child(
+                            Icon::new(if self.source_is_dir {
+                                IconName::Folder
+                            } else {
+                                IconName::File
+                            })
+                            .size(px(14.))
+                            .text_color(p.text_2),
+                        )
+                    })
                     .child(
                         div().flex_1().min_w_0().child(
                             control_input(&self.form.path, p)
@@ -414,7 +433,10 @@ impl CreateTorrentView {
                     )
                     .child(
                         Button::new("ctor-pick-file")
-                            .small()
+                            .outline()
+                            .h(px(34.))
+                            .px(px(10.))
+                            .icon(Icon::new(IconName::FilePlus).size(px(13.)))
                             .label(t.t("task.create-torrent-pick-file"))
                             .disabled(busy)
                             .on_click(cx.listener(|v, _, w, cx| {
@@ -423,7 +445,10 @@ impl CreateTorrentView {
                     )
                     .child(
                         Button::new("ctor-pick-dir")
-                            .small()
+                            .outline()
+                            .h(px(34.))
+                            .px(px(10.))
+                            .icon(Icon::new(IconName::FolderPlus).size(px(13.)))
                             .label(t.t("task.create-torrent-pick-folder"))
                             .disabled(busy)
                             .on_click(cx.listener(|v, _, w, cx| {
@@ -436,6 +461,7 @@ impl CreateTorrentView {
                 t.t("task.create-torrent-save-to"),
                 p,
                 h_flex()
+                    .flex_row_dir(cx)
                     .gap(px(8.))
                     .items_center()
                     .child(
@@ -446,12 +472,14 @@ impl CreateTorrentView {
                         ),
                     )
                     .child(
-                        icon_button("ctor-output", t.t("task.create-torrent-save-to"), 28.)
-                            .child(Icon::new(IconName::FolderOpen).size(px(14.)))
+                        IconBtn::new("ctor-output", IconName::FolderOpen)
+                            .input_addon()
                             .disabled(busy)
+                            .tooltip(t.t("task.create-torrent-save-to"))
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.pick(PickTarget::OutputDir, w, cx);
-                            })),
+                            }))
+                            .render(p),
                     )
                     .into_any_element(),
             ))
@@ -481,10 +509,10 @@ impl CreateTorrentView {
                     .child(
                         v_flex()
                             .flex_1()
-                            .child(div().text_size(px(12.)).child(t.t(key)))
+                            .child(div().text_size(sp(12.)).child(t.t(key)))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(sp(11.))
                                     .text_color(p.text_2)
                                     .child(t.t(hint)),
                             ),
@@ -519,7 +547,7 @@ impl CreateTorrentView {
                 control_textarea(&form.web_seeds, p)
                     .disabled(busy)
                     .aria_label(t.t("task.create-torrent-web-seeds"))
-                    .font_family(font_family_for_pref("mono"))
+                    .font_family(mono_font_family())
                     .into_any_element(),
             ))
             .child(
@@ -554,11 +582,12 @@ impl CreateTorrentView {
             .child(self.render_source_fields(&t, p, cx))
             .child(
                 h_flex()
+                    .items_start()
                     .gap(px(12.))
                     .child(labeled_field(
                         t.t("task.create-torrent-format"),
                         p,
-                        Select::new(&form.format)
+                        control_select(&form.format)
                             .accessibility_label(t.t("task.create-torrent-format"))
                             .disabled(busy)
                             .into_any_element(),
@@ -566,7 +595,7 @@ impl CreateTorrentView {
                     .child(labeled_field(
                         t.t("task.task-piece-length"),
                         p,
-                        Select::new(&form.piece)
+                        control_select(&form.piece)
                             .accessibility_label(t.t("task.task-piece-length"))
                             .disabled(busy)
                             .into_any_element(),
@@ -575,20 +604,30 @@ impl CreateTorrentView {
             .when_some(padding, |col, warning| {
                 col.child(
                     h_flex()
+                        .flex_row_dir(cx)
                         .gap(px(8.))
                         .p(px(8.))
                         .rounded(px(6.))
+                        .border_1()
+                        .border_color(p.warning.opacity(0.3))
                         .bg(p.warning.opacity(0.1))
+                        .items_start()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(14.))
+                                .text_color(p.warning),
+                        )
                         .child(
                             div()
                                 .flex_1()
-                                .text_size(px(11.))
+                                .text_size(sp(11.))
                                 .text_color(p.warning)
                                 .child(warning),
                         )
                         .child(
                             Button::new("ctor-use-v2")
                                 .small()
+                                .outline()
                                 .label(t.t("task.create-torrent-use-v2"))
                                 .disabled(busy)
                                 .on_click(cx.listener(|v, _, w, cx| {
@@ -605,7 +644,7 @@ impl CreateTorrentView {
                 control_textarea(&form.trackers, p)
                     .disabled(busy)
                     .aria_label(t.t("task.create-torrent-trackers"))
-                    .font_family(font_family_for_pref("mono"))
+                    .font_family(mono_font_family())
                     .into_any_element(),
             ))
             .child(self.render_toggles(&t, p, cx))
@@ -619,7 +658,7 @@ impl CreateTorrentView {
                         .icon(if form.more {
                             IconName::ChevronDown
                         } else {
-                            IconName::ChevronRight
+                            crate::ui::motion::directional_icon(IconName::ChevronRight, t.is_rtl())
                         })
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.form.more = !v.form.more;
@@ -682,7 +721,7 @@ impl CreateTorrentView {
                 body = body.child(self.render_result_field(key, value, &t, p, cx));
             }
         }
-        body.text_size(px(12.))
+        body.text_size(sp(12.))
     }
 
     fn render_result_field(
@@ -705,7 +744,7 @@ impl CreateTorrentView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_family(font_family_for_pref("mono"))
+                    .font_family(mono_font_family())
                     .child(value.to_owned()),
             );
         if key == "task.create-torrent-saved-to" {
@@ -723,6 +762,7 @@ impl CreateTorrentView {
                 Button::new("ctor-copy-magnet")
                     .small()
                     .label(t.t("edit.copy"))
+                    .icon(Icon::new(IconName::Copy).size(px(13.)))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         let ok = v.core.i18n().t("task.create-torrent-copied");
                         toast::copy_text(&v.core, magnet.clone(), ok, w, cx);
@@ -779,7 +819,8 @@ impl CreateTorrentView {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(11.))
+                                .text_size(sp(11.))
+                                .font_features(tabular_nums())
                                 .text_color(p.text_2)
                                 .child(t.t_args(
                                     "task.create-torrent-hashing",
@@ -800,6 +841,7 @@ impl CreateTorrentView {
                         .label(t.t("task.create-torrent-another"))
                         .on_click(cx.listener(|v, _, w, cx| {
                             v.form = Form::new(&v.core, w, cx);
+                            v.source_is_dir = false;
                             v.source_info = None;
                             v.state = CreateState::Idle;
                             cx.notify();
@@ -839,7 +881,7 @@ fn labeled_field(label: String, p: RisukoPalette, element: AnyElement) -> Div {
         .flex_1()
         .min_w_0()
         .gap(px(4.))
-        .child(div().text_size(px(11.)).text_color(p.text_2).child(label))
+        .child(div().text_size(sp(11.)).text_color(p.text_2).child(label))
         .child(element)
 }
 
@@ -866,6 +908,7 @@ impl Render for CreateTorrentView {
             .overflow_hidden()
             .child(
                 h_flex()
+                    .flex_row_dir(cx)
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(8.))
@@ -874,14 +917,24 @@ impl Render for CreateTorrentView {
                     .border_b_1()
                     .border_color(p.border)
                     .child(
-                        Icon::new(IconName::FilePlus)
-                            .size(px(16.))
-                            .text_color(p.success),
+                        div()
+                            .size(px(28.))
+                            .rounded(px(6.))
+                            .bg(p.surface_2)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(
+                                Icon::new(IconName::FilePlus)
+                                    .size(px(14.))
+                                    .text_color(p.text_2),
+                            ),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(14.))
+                            .text_size(sp(14.))
                             .font_medium()
                             .child(t.t("task.create-torrent")),
                     )
@@ -892,14 +945,29 @@ impl Render for CreateTorrentView {
                     ),
             )
             .child(
-                div()
-                    .id("ctor-body")
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(16.))
-                    .py(px(12.))
-                    .child(body),
+                div().flex_1().min_h_0().child(
+                    div()
+                        .id("ctor-body")
+                        .size_full()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .child(body)
+                        .overflow_y_scrollbar(),
+                ),
             )
+            .when(self.add_task_waiting, |col| {
+                col.child(
+                    div()
+                        .flex_shrink_0()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .px(px(16.))
+                        .py(px(8.))
+                        .text_size(sp(11.))
+                        .text_color(p.text_2)
+                        .child(t.t("task.create-torrent-add-task-waiting")),
+                )
+            })
             .child(self.render_footer(&t, p, cx))
             .test_support()
     }

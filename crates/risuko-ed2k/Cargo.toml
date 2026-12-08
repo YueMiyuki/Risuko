@@ -17,7 +17,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "time", "rt", "net", "macros", "io-util", "fs"] }
 hex = "0.4"
-parking_lot = "0.13"
 thiserror = "2"
 percent-encoding = "2"
 tracing = "0.1"
@@ -25,14 +24,11 @@ risuko-util = { workspace = true }
 risuko-http = { workspace = true }
 futures-util = "0.3"
 rand = "0.10"
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = "0.7"
 bytes = "1"
 flate2 = "1.1"
 md-5 = "0.11"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }
-
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["full", "test-util"] }
+tokio = { version = "1", features = ["test-util"] }

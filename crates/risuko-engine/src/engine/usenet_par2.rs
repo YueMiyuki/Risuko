@@ -100,6 +100,7 @@ impl From<io::Error> for Par2Error {
     }
 }
 
+#[cfg(test)]
 pub fn verify_or_repair(request: &Par2RepairRequest) -> Result<Par2RepairResult, Par2Error> {
     verify_or_repair_with_cancel(request, None)
 }
@@ -340,7 +341,7 @@ fn verify_or_repair_one_set(
         cancel,
         mode,
         links_work,
-        &|path| fs4::available_space(path),
+        &|path| risuko_util::available_space(path),
     )
 }
 
@@ -368,10 +369,8 @@ fn verify_or_repair_one_set_with(
         parity.total.bytes,
         available_space,
     )?;
-    let stage = tempfile::Builder::new()
-        .prefix(".risuko-par2-")
-        .tempdir_in(&request.destination)
-        .map_err(Par2Error::Io)?;
+    let stage =
+        StageTempDir::create_in(&request.destination, ".risuko-par2-").map_err(Par2Error::Io)?;
     let probe = stage.path().join("probe");
     fs::create_dir(&probe)?;
     let sync_staging = mode != SetMode::CheckOnly;
@@ -1554,18 +1553,71 @@ fn validate_task_budget(
     Ok(())
 }
 
+struct StageTempDir(PathBuf);
+
+impl StageTempDir {
+    fn create_in(parent: &Path, prefix: &str) -> io::Result<Self> {
+        for _ in 0..16 {
+            let suffix = risuko_util::format_uuid_v4_simple(rand::random());
+            let dir = parent.join(format!("{prefix}{suffix}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create unique staging directory",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StageTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TempProbeFile(PathBuf);
+
+impl Drop for TempProbeFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 fn hard_links_work(dir: &Path) -> bool {
-    let Ok(source) = tempfile::Builder::new()
-        .prefix(".risuko-par2-link-")
-        .tempfile_in(dir)
-        .map(tempfile::NamedTempFile::into_temp_path)
-    else {
+    let source = (0..16).find_map(|_| {
+        let suffix = risuko_util::format_uuid_v4_simple(rand::random());
+        let path = dir.join(format!(".risuko-par2-link-{suffix}"));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()
+            .map(|_| TempProbeFile(path))
+    });
+    let Some(source) = source else {
         return false;
     };
-    tempfile::Builder::new()
-        .prefix(".risuko-par2-link-")
-        .make_in(dir, |path| fs::hard_link(&source, path))
-        .is_ok()
+    for _ in 0..16 {
+        let suffix = risuko_util::format_uuid_v4_simple(rand::random());
+        let dest = dir.join(format!(".risuko-par2-link-{suffix}"));
+        match fs::hard_link(&source.0, &dest) {
+            Ok(()) => {
+                let _ = fs::remove_file(&dest);
+                return true;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn staging_write_bytes(
@@ -2423,7 +2475,7 @@ fn promote_one(source: &Path, destination: &Path) -> Result<OutputPromotion, Par
         .unwrap_or("output");
     let backup = destination.with_file_name(format!(
         ".{file_name}.risuko-par2-backup-{}",
-        uuid::Uuid::new_v4().simple()
+        risuko_util::format_uuid_v4_simple(rand::random())
     ));
     fs::rename(destination, &backup)?;
     if let Err(error) = fs::rename(source, destination) {
@@ -3664,7 +3716,7 @@ pub(crate) mod tests {
             let mut lowest = u64::MAX;
             let mut peak_copies = 0u64;
             loop {
-                if let Ok(available) = fs4::available_space(&dir) {
+                if let Ok(available) = risuko_util::available_space(&dir) {
                     lowest = lowest.min(available);
                 }
                 peak_copies = peak_copies.max(staged_copy_bytes(&dir));
@@ -3760,7 +3812,7 @@ pub(crate) mod tests {
                 active_elapsed_before_repair: None,
             };
             let parity_bytes = validate_parity_files(&parity_files).unwrap().total.bytes;
-            let available_before = fs4::available_space(dir).unwrap();
+            let available_before = risuko_util::available_space(dir).unwrap();
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let sampler = sample_staging(dir.to_path_buf(), stop.clone());
             let started = Instant::now();

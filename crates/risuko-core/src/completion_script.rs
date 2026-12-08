@@ -14,8 +14,8 @@ use tokio::time::timeout;
 const APPROVALS_FILE: &str = "completion-script-approvals.json";
 const MAX_COMMAND_CHARS: usize = 400;
 const MAX_ARGS_CHARS: usize = 600;
-const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-const MAX_TIMEOUT_MS: u64 = 5 * 60_000;
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_TIMEOUT_MS: u64 = 5 * 60_000;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -201,14 +201,6 @@ impl ApprovalStore {
         }
     }
 
-    pub fn is_approved(&self, pair: &ScriptPair) -> bool {
-        let Some(stored_hash) = self.stored_hash(pair) else {
-            return false;
-        };
-        let current_hash = hash_command_executable(&pair.command);
-        hashes_match(stored_hash.as_deref(), current_hash.as_deref())
-    }
-
     pub async fn is_approved_async(&self, pair: &ScriptPair) -> bool {
         let Some(stored_hash) = self.stored_hash(pair) else {
             return false;
@@ -382,32 +374,55 @@ pub async fn run_script(
 
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
+    let out_buf_shared = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+    let err_buf_shared = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+    let out_buf_task = out_buf_shared.clone();
+    let err_buf_task = err_buf_shared.clone();
+
     let work = async {
         let out_fut = async {
-            let mut buf = Vec::new();
             if let Some(ref mut pipe) = out_pipe {
-                let mut limited = pipe.take((MAX_OUTPUT_BYTES + 1) as u64);
-                let _ = limited.read_to_end(&mut buf).await;
-                let _ = tokio::io::copy(pipe, &mut tokio::io::sink()).await;
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match pipe.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard = out_buf_task.lock().await;
+                            let remaining = (MAX_OUTPUT_BYTES + 1).saturating_sub(guard.len());
+                            if remaining > 0 {
+                                guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
             }
-            buf
         };
         let err_fut = async {
-            let mut buf = Vec::new();
             if let Some(ref mut pipe) = err_pipe {
-                let mut limited = pipe.take((MAX_OUTPUT_BYTES + 1) as u64);
-                let _ = limited.read_to_end(&mut buf).await;
-                let _ = tokio::io::copy(pipe, &mut tokio::io::sink()).await;
+                let mut chunk = [0u8; 2048];
+                loop {
+                    match pipe.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard = err_buf_task.lock().await;
+                            let remaining = (MAX_OUTPUT_BYTES + 1).saturating_sub(guard.len());
+                            if remaining > 0 {
+                                guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
             }
-            buf
         };
-        let (stdout_buf, stderr_buf, exit) = tokio::join!(out_fut, err_fut, child.wait());
-        (stdout_buf, stderr_buf, exit)
+        let (_, _, exit) = tokio::join!(out_fut, err_fut, child.wait());
+        exit
     };
 
     match timeout(Duration::from_millis(timeout_ms), work).await {
-        Ok((out_buf, err_buf, exit)) => {
+        Ok(exit) => {
             let exit_code = exit.ok().and_then(|s| s.code());
+            let out_buf = out_buf_shared.lock().await;
+            let err_buf = err_buf_shared.lock().await;
             ScriptRunResult {
                 success: exit_code == Some(0),
                 exit_code,
@@ -420,11 +435,13 @@ pub async fn run_script(
         }
         Err(_) => {
             let _ = child.kill().await;
+            let out_buf = out_buf_shared.lock().await;
+            let err_buf = err_buf_shared.lock().await;
             ScriptRunResult {
                 success: false,
                 exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
+                stdout: format_capped(&out_buf),
+                stderr: format_capped(&err_buf),
                 duration_ms: start.elapsed().as_millis(),
                 timed_out: true,
                 message: Some(format!("script timed out after {timeout_ms}ms")),
@@ -447,17 +464,17 @@ fn format_capped(buf: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn approval_store_persists_pairs() {
+    #[tokio::test]
+    async fn approval_store_persists_pairs() {
         let dir = tempfile::tempdir().unwrap();
         let store = ApprovalStore::open_in(dir.path());
         let exe = std::env::current_exe().unwrap();
         let pair = ScriptPair::new(&exe.to_string_lossy(), "{path}");
-        assert!(!store.is_approved(&pair));
+        assert!(!store.is_approved_async(&pair).await);
         store.approve(&pair).unwrap();
-        assert!(store.is_approved(&pair));
+        assert!(store.is_approved_async(&pair).await);
         let reloaded = ApprovalStore::open_in(dir.path());
-        assert!(reloaded.is_approved(&pair));
+        assert!(reloaded.is_approved_async(&pair).await);
     }
 
     #[tokio::test]
@@ -466,7 +483,6 @@ mod tests {
         let store = ApprovalStore::open_in(dir.path());
         let missing = ScriptPair::new("/nonexistent/risuko-missing-script", "{path}");
         store.approve(&missing).unwrap();
-        assert!(!store.is_approved(&missing));
         assert!(!store.is_approved_async(&missing).await);
 
         let script = dir.path().join("hook.sh");
@@ -477,7 +493,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
             store.approve(&pair).unwrap();
-            assert!(!store.is_approved(&pair));
+            assert!(!store.is_approved_async(&pair).await);
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         store.approve(&pair).unwrap();

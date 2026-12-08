@@ -40,6 +40,7 @@ data class TaskItemModel(
     val dir: String,
     val primaryPath: String?,
     val errorMessage: String?,
+    val isSeeding: Boolean = false,
     val raw: JSONObject,
 ) {
     val progress: Float
@@ -53,20 +54,23 @@ data class TaskItemModel(
 data class LocaleOptionModel(
     val tag: String,
     val label: String,
-    val rtl: Boolean,
+)
+
+data class CloudflareChallengeModel(
+    val gid: String,
+    val host: String,
+    val url: String,
+    val taskName: String,
+    val retried: Boolean,
 )
 
 data class RisukoUiState(
     val initialized: Boolean = false,
     val legalAccepted: Boolean = true,
     val filter: String = "all",
-    val sortBy: String = "default",
-    val sortDesc: Boolean = true,
     val searchQuery: String = "",
-    val selectedTag: String = "",
     val tasks: List<TaskItemModel> = emptyList(),
     val counts: TaskCountsModel = TaskCountsModel(),
-    val tags: List<String> = emptyList(),
     val selectedGids: Set<String> = emptySet(),
     val downloadSpeed: Long = 0L,
     val uploadSpeed: Long = 0L,
@@ -88,6 +92,7 @@ data class RisukoUiState(
     val logFiles: List<JSONObject> = emptyList(),
     val logEntries: List<JSONObject> = emptyList(),
     val missedScheduleGids: List<String> = emptyList(),
+    val cloudflareChallenge: CloudflareChallengeModel? = null,
     val pendingAddUri: String? = null,
     val pendingAddFiles: List<String> = emptyList(),
     val pendingShareCode: String? = null,
@@ -317,6 +322,20 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                     _state.update { it.copy(missedScheduleGids = list) }
                 }
             }
+            "cloudflare-challenge" -> {
+                val gid = ev.optCleanString("gid")
+                if (gid.isNotBlank()) {
+                    val model = CloudflareChallengeModel(
+                        gid = gid,
+                        host = ev.optCleanString("host"),
+                        url = ev.optCleanString("url"),
+                        taskName = ev.optCleanString("task_name").ifBlank { gid },
+                        retried = ev.optBoolean("retried", false),
+                    )
+                    _state.update { it.copy(cloudflareChallenge = model) }
+                }
+                refreshTasks()
+            }
         }
     }
 
@@ -351,7 +370,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             if (locArr != null) {
                 for (i in 0 until locArr.length()) {
                     val o = locArr.optJSONObject(i) ?: continue
-                    add(LocaleOptionModel(o.optString("tag"), o.optString("label"), o.optBoolean("rtl")))
+                    add(LocaleOptionModel(o.optString("tag"), o.optString("label")))
                 }
             }
         }
@@ -394,20 +413,12 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setFilter(filter: String) {
-        _state.update { it.copy(filter = filter, selectedTag = "") }
+        _state.update { it.copy(filter = filter) }
         refreshTasks()
     }
 
     fun setSearchQuery(query: String) {
         _state.update { it.copy(searchQuery = query) }
-        refreshTasks()
-    }
-
-    fun setSort(sortBy: String) {
-        _state.update {
-            if (it.sortBy == sortBy) it.copy(sortDesc = !it.sortDesc)
-            else it.copy(sortBy = sortBy, sortDesc = true)
-        }
         refreshTasks()
     }
 
@@ -438,9 +449,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         val params = JSONObject()
             .put("view", s.filter)
             .put("filterText", s.searchQuery)
-            .put("filterTag", s.selectedTag)
-            .put("sortBy", s.sortBy)
-            .put("sortDesc", s.sortDesc)
         val res = RisukoBridge.call("list_tasks", params).getOrNull() as? JSONObject ?: return
         val parsedTasks = parseTaskList(res.optJSONArray("tasks"))
         val countsObj = res.optJSONObject("counts")
@@ -454,12 +462,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 stopped = countsObj.optInt("stopped"),
             )
         } else TaskCountsModel()
-        val tagsArr = res.optJSONArray("tags")
-        val tags = buildList {
-            if (tagsArr != null) {
-                for (i in 0 until tagsArr.length()) add(tagsArr.optString(i))
-            }
-        }
         val dl = res.optLong("downloadSpeed", s.downloadSpeed)
         val ul = res.optLong("uploadSpeed", s.uploadSpeed)
         val rawProg = res.optDouble("overallProgress", -1.0)
@@ -467,7 +469,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 tasks = parsedTasks,
                 counts = counts,
-                tags = tags,
                 downloadSpeed = dl,
                 uploadSpeed = ul,
                 overallProgress = rawProg,
@@ -554,24 +555,13 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun startTaskNow(gid: String) {
-        viewModelScope.launch {
-            val res = RisukoBridge.call("start_task_now", JSONObject().put("gid", gid))
-            if (res.isFailure) {
-                showToast(res.exceptionOrNull()?.message ?: "Failed to start task")
-            } else {
-                notifyForegroundActivityStarted()
-            }
-            refreshTasks()
-        }
-    }
-
     fun pauseOrResumeTask(task: TaskItemModel) {
         viewModelScope.launch {
-            val (method, resuming) = when (task.status) {
-                "active", "waiting" -> "pause_task" to false
-                "scheduled" -> "start_task_now" to true
-                "removed" -> "restart_task" to true
+            val (method, resuming) = when {
+                task.status == "active" && task.isSeeding -> "stop_seeding" to false
+                task.status == "active" || task.status == "waiting" -> "pause_task" to false
+                task.status == "scheduled" -> "start_task_now" to true
+                task.status == "removed" -> "restart_task" to true
                 else -> "unpause_task" to true
             }
             val res = RisukoBridge.call(method, JSONObject().put("gid", task.gid))
@@ -627,7 +617,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
 
     fun pauseAll() = simpleAction("pause_all")
     fun resumeAll() = simpleAction("unpause_all")
-    fun purgeCompleted() = simpleAction("purge_download_result")
 
     fun toggleEngineMode() {
         viewModelScope.launch {
@@ -653,6 +642,46 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         _state.update { it.copy(missedScheduleGids = emptyList()) }
     }
 
+    fun dismissCloudflareChallenge(skipHost: Boolean = false) {
+        val current = _state.value.cloudflareChallenge
+        _state.update { it.copy(cloudflareChallenge = null) }
+        if (skipHost && current != null && current.host.isNotBlank()) {
+            viewModelScope.launch {
+                RisukoBridge.call("skip_cloudflare_host", JSONObject().put("host", current.host))
+            }
+        }
+    }
+
+    fun retryCloudflareWithCookies(
+        gid: String,
+        cookieHeader: String,
+        userAgent: String,
+        persist: Boolean,
+        onDone: (Boolean) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val payload = JSONObject()
+                .put("cookie", cookieHeader.trim())
+                .put("persist", persist)
+            if (userAgent.isNotBlank()) {
+                payload.put("userAgent", userAgent.trim())
+            }
+            val res = RisukoBridge.call(
+                "retry_with_cookies",
+                JSONObject().put("gid", gid).put("payload", payload),
+            )
+            if (res.isFailure) {
+                showToast(res.exceptionOrNull()?.message ?: _state.value.t("task.cloudflare-retry-failed", "Retry failed"))
+                onDone(false)
+            } else {
+                _state.update { it.copy(cloudflareChallenge = null) }
+                notifyForegroundActivityStarted()
+                refreshTasks()
+                onDone(true)
+            }
+        }
+    }
+
     fun refreshShares() {
         viewModelScope.launch {
             val arr = RisukoBridge.call("share_list").getOrNull() as? JSONArray ?: return@launch
@@ -665,11 +694,12 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun startShareSend(paths: List<String>) {
+    fun startShareSend(paths: List<String>, onDone: (() -> Unit)? = null) {
         viewModelScope.launch {
             val res = RisukoBridge.call("share_start_send", JSONObject().put("paths", JSONArray(paths)))
+            onDone?.invoke()
             if (res.isFailure) {
-                showToast(res.exceptionOrNull()?.message ?: "Share failed")
+                showToast(res.exceptionOrNull()?.message ?: _state.value.t("share.status-error", "Failed"))
             }
             refreshShares()
         }
@@ -744,9 +774,10 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun syncNow() {
+    fun syncNow(onDone: (() -> Unit)? = null) {
         viewModelScope.launch {
             val res = RisukoBridge.call("sync_now", JSONObject().put("forceRestore", false))
+            onDone?.invoke()
             if (res.isFailure) {
                 showToast(res.exceptionOrNull()?.message ?: _state.value.t("sync.cloud-sync-fail", "Sync failed"))
             } else {
@@ -905,24 +936,46 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 val dir = obj.optCleanString("dir")
+                val totalLength = obj.optCleanString("totalLength", "0").toLongOrNull() ?: obj.optLong("totalLength", 0L)
+                val completedLength = obj.optCleanString("completedLength", "0").toLongOrNull() ?: obj.optLong("completedLength", 0L)
+                val hasBt = kind == "torrent" || (obj.has("bittorrent") && !obj.isNull("bittorrent"))
+                val isSeeding = obj.optBoolean("seeding", false) ||
+                    (status == "active" && hasBt && totalLength > 0L && completedLength >= totalLength)
                 out.add(
                     TaskItemModel(
                         gid = gid,
                         name = name,
                         status = status,
                         protocol = protocol,
-                        totalLength = obj.optCleanString("totalLength", "0").toLongOrNull() ?: obj.optLong("totalLength", 0L),
-                        completedLength = obj.optCleanString("completedLength", "0").toLongOrNull() ?: obj.optLong("completedLength", 0L),
+                        totalLength = totalLength,
+                        completedLength = completedLength,
                         downloadSpeed = obj.optCleanString("downloadSpeed", "0").toLongOrNull() ?: obj.optLong("downloadSpeed", 0L),
                         uploadSpeed = obj.optCleanString("uploadSpeed", "0").toLongOrNull() ?: obj.optLong("uploadSpeed", 0L),
                         dir = dir,
                         primaryPath = firstPath ?: dir.takeIf { it.isNotBlank() },
                         errorMessage = obj.optNullableString("errorMessage"),
+                        isSeeding = isSeeding,
                         raw = obj,
                     ),
                 )
             }
             return out
+        }
+
+        fun extractShareIdFromLink(raw: String): String? {
+            val trimmed = raw.trim()
+            val lower = trimmed.lowercase(Locale.ROOT)
+            val marker = "risuko://share/"
+            val idx = lower.indexOf(marker)
+            if (idx >= 0) {
+                val seg = trimmed.substring(idx + marker.length)
+                    .split('/', '?', '#')
+                    .firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                return seg.takeIf { it.isNotEmpty() }
+            }
+            return null
         }
 
         fun formatBytes(bytes: Long): String {

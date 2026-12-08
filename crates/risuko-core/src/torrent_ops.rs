@@ -17,7 +17,7 @@ use serde_json::Value;
 pub const TEMP_DOWNLOAD_SUFFIX: &str = ".part";
 const MAX_TORRENT_PREVIEW_FILES: usize = 2_000;
 const MAX_TORRENT_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_TORRENT_PREVIEW_PAGE_SIZE: usize = 300;
 const MAX_TORRENT_PREVIEW_PAGE_SIZE: usize = 2_000;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
@@ -57,11 +57,21 @@ pub struct ResolvedTorrentPayload {
     pub preview_reason: String,
 }
 
+fn deserialize_meta_version<'de, D>(deserializer: D) -> Result<MetaVersion, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    MetaVersion::from_name(&raw)
+        .ok_or_else(|| serde::de::Error::unknown_variant(&raw, &["v1", "v2", "hybrid"]))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTorrentRequest {
     pub path: String,
     pub output_dir: String,
+    #[serde(deserialize_with = "deserialize_meta_version")]
     pub version: MetaVersion,
     pub piece_length: Option<u32>,
     #[serde(default)]
@@ -258,7 +268,10 @@ async fn seed_in_place(
             .as_str()
             .unwrap_or("error")
             .to_string()),
-        _ => Ok(gid),
+        _ => {
+            let _ = manager.save_session().await;
+            Ok(gid)
+        }
     }
 }
 
@@ -278,12 +291,6 @@ fn unique_output(dir: &Path, name: &str) -> PathBuf {
     output_names(dir, name)
         .find(|path| !path.exists())
         .unwrap_or_else(|| dir.join(format!("{name}.torrent")))
-}
-
-pub fn percent_decode_lossy(input: &str) -> String {
-    percent_encoding::percent_decode_str(input)
-        .decode_utf8_lossy()
-        .into_owned()
 }
 
 pub fn strip_temp_download_suffix(name: &str) -> Option<String> {
@@ -347,13 +354,28 @@ pub fn remove_download_sidecars(path: &str) {
     }
     let clean = strip_temp_download_suffix(trimmed).unwrap_or_else(|| trimmed.to_string());
     let part = format!("{clean}{TEMP_DOWNLOAD_SUFFIX}");
-    for candidate in [
+    let candidates = [
         format!("{part}{CHUNK_META_SUFFIX}"),
         format!("{part}{RESUME_META_SUFFIX}"),
+        format!("{part}.ytdl"),
         format!("{clean}{CHUNK_META_SUFFIX}"),
         format!("{clean}{RESUME_META_SUFFIX}"),
-    ] {
-        let _ = std::fs::remove_file(candidate);
+        format!("{clean}.ytdl"),
+    ];
+    for delay_ms in [0u64, 250, 1000] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let mut any_remaining = false;
+        for candidate in &candidates {
+            let p = Path::new(candidate);
+            if p.exists() && std::fs::remove_file(p).is_err() {
+                any_remaining = true;
+            }
+        }
+        if !any_remaining {
+            break;
+        }
     }
 }
 
@@ -397,28 +419,88 @@ pub fn prune_empty_dirs(dirs: &[PathBuf]) {
     }
 }
 
+fn extract_magnet_btih(uri: &str) -> Option<String> {
+    let lower = uri.to_ascii_lowercase();
+    let idx = lower.find("urn:btih:")?;
+    let rest = &uri[idx + "urn:btih:".len()..];
+    let token = rest.split(['&', '#', ' ']).next().unwrap_or("").trim();
+    if token.contains('=') {
+        return None;
+    }
+    token.parse::<risuko_bt::Id20>().ok().map(|id| id.to_hex())
+}
+
 pub fn cleanup_torrent_sidecars_for_task(task: &Value) -> u32 {
-    let Some(dir) = task.get("dir").and_then(Value::as_str) else {
-        return 0;
-    };
+    let mut dirs = BTreeSet::new();
+    if let Some(dir) = task.get("dir").and_then(Value::as_str) {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            dirs.insert(PathBuf::from(trimmed));
+        }
+    }
     let mut hashes = BTreeSet::new();
-    if let Some(h) = task.get("infoHash").and_then(Value::as_str) {
-        let trimmed = h.trim();
+    for raw_hash in [
+        task.get("infoHash").and_then(Value::as_str),
+        task.get("bittorrent")
+            .and_then(|bt| bt.get("infoHash"))
+            .and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = raw_hash.trim();
         if !trimmed.is_empty() {
             hashes.insert(trimmed.to_ascii_lowercase());
         }
     }
-    let mut removed = 0u32;
-    let base = Path::new(dir);
-    for hash in hashes {
-        for candidate in [
-            base.join(format!("{hash}.torrent")),
-            base.join(format!("[metadata]{hash}.torrent")),
-        ] {
-            if candidate.exists() && trash_item_sync(&candidate.to_string_lossy()).unwrap_or(false)
-            {
-                removed += 1;
+    if let Some(files) = task.get("files").and_then(Value::as_array) {
+        for file in files {
+            if let Some(p) = file.get("path").and_then(Value::as_str) {
+                if let Some(parent) = Path::new(p.trim()).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        dirs.insert(parent.to_path_buf());
+                    }
+                }
             }
+            if let Some(uris) = file.get("uris").and_then(Value::as_array) {
+                for u in uris {
+                    if let Some(uri) = u.get("uri").and_then(Value::as_str) {
+                        if let Some(h) = extract_magnet_btih(uri) {
+                            hashes.insert(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if dirs.is_empty() || hashes.is_empty() {
+        return 0;
+    }
+    let mut removed = 0u32;
+    for delay_ms in [0u64, 250, 500] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let mut any_failed = false;
+        for base in &dirs {
+            for hash in &hashes {
+                for candidate in [
+                    base.join(format!("{hash}.torrent")),
+                    base.join(format!("[metadata]{hash}.torrent")),
+                ] {
+                    if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file())
+                    {
+                        match trash_item_sync(&candidate.to_string_lossy()) {
+                            Ok(true) => removed += 1,
+                            Ok(false) => {}
+                            Err(_) => any_failed = true,
+                        }
+                    }
+                }
+            }
+        }
+        if !any_failed {
+            break;
         }
     }
     removed
@@ -558,12 +640,7 @@ pub fn resolve_torrent_path(
     {
         Some(list) => list
             .iter()
-            .filter(|entry| {
-                !entry
-                    .get(b"attr")
-                    .and_then(bencode::Value::as_bytes)
-                    .is_some_and(|b| b.contains(&b'p'))
-            })
+            .filter(|entry| !risuko_bt::is_padding_entry(entry))
             .collect(),
         None => match v2_layout {
             Some(V2OnlyLayout::Multi(entries)) => {
@@ -722,7 +799,7 @@ pub fn resolve_torrent_path(
         }
     }
 
-    let mut all_items: Vec<ResolvedTorrentItem> = folder_items
+    let mut folders: Vec<ResolvedTorrentItem> = folder_items
         .into_iter()
         .map(|(p, mut item)| {
             if let Some(ranges) = folder_ranges.get(&p) {
@@ -743,8 +820,21 @@ pub fn resolve_torrent_path(
             }
             item
         })
-        .chain(file_items.into_values())
         .collect();
+    folders.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut files_list: Vec<ResolvedTorrentItem> = file_items.into_values().collect();
+    files_list.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut all_items: Vec<ResolvedTorrentItem> = folders.into_iter().chain(files_list).collect();
 
     let items_total = all_items.len();
     let page_limit = limit

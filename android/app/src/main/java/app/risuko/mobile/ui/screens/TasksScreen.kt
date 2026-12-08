@@ -21,13 +21,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import app.risuko.mobile.ui.RisukoIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -86,7 +79,7 @@ fun TasksScreen(
                 navigationIcon = {
                     IconButton(onClick = { viewModel.clearSelection() }) {
                         Icon(
-                            Icons.Default.Close,
+                            RisukoIcons.Close,
                             contentDescription = state.t("app.cancel", "Clear selection"),
                         )
                     }
@@ -100,7 +93,7 @@ fun TasksScreen(
                     }
                     IconButton(onClick = { viewModel.batchResumeSelected() }) {
                         Icon(
-                            Icons.Default.PlayArrow,
+                            RisukoIcons.PlayArrow,
                             contentDescription = state.t("task.resume-selected", "Resume selected"),
                         )
                     }
@@ -115,7 +108,7 @@ fun TasksScreen(
                         deleteFilesChecked = false
                     }) {
                         Icon(
-                            Icons.Default.Delete,
+                            RisukoIcons.Delete,
                             contentDescription = state.t("task.delete-selected-tasks", "Delete selected tasks"),
                         )
                     }
@@ -141,13 +134,13 @@ fun TasksScreen(
                     )
                     IconButton(onClick = { showSearch = !showSearch }) {
                         Icon(
-                            Icons.Default.Search,
+                            RisukoIcons.Search,
                             contentDescription = state.t("task.filter-placeholder", "Filter tasks"),
                         )
                     }
                     IconButton(onClick = { viewModel.resumeAll() }) {
                         Icon(
-                            Icons.Default.PlayArrow,
+                            RisukoIcons.PlayArrow,
                             contentDescription = state.t("task.resume-all-task", "Resume all"),
                         )
                     }
@@ -310,7 +303,7 @@ fun TasksScreen(
                                         "error", "removed" -> {
                                             IconButton(onClick = { viewModel.restartTask(task.gid) }) {
                                                 Icon(
-                                                    Icons.Default.Refresh,
+                                                    RisukoIcons.Refresh,
                                                     contentDescription = state.t("task.restart-task", "Restart"),
                                                 )
                                             }
@@ -320,11 +313,14 @@ fun TasksScreen(
                                             val isRunning = task.status == "active" || task.status == "waiting"
                                             IconButton(onClick = { viewModel.pauseOrResumeTask(task) }) {
                                                 Icon(
-                                                    if (isRunning) RisukoIcons.Pause else Icons.Default.PlayArrow,
-                                                    contentDescription = if (isRunning) {
-                                                        state.t("task.pause-task", "Pause")
-                                                    } else {
-                                                        state.t("task.resume-task", "Resume")
+                                                    if (isRunning) RisukoIcons.Pause else RisukoIcons.PlayArrow,
+                                                    contentDescription = when {
+                                                        task.status == "active" && task.isSeeding ->
+                                                            state.t("task.stop-seeding", "Stop seeding")
+                                                        isRunning ->
+                                                            state.t("task.pause-task", "Pause")
+                                                        else ->
+                                                            state.t("task.resume-task", "Resume")
                                                     },
                                                 )
                                             }
@@ -333,7 +329,7 @@ fun TasksScreen(
                                     if (task.primaryPath != null) {
                                         IconButton(onClick = {
                                             val outcome = if (task.status == "complete") {
-                                                MainActivity.openFile(task.primaryPath, "*/*")
+                                                MainActivity.openFile(task.primaryPath)
                                             } else {
                                                 MainActivity.revealFolder(task.dir.ifBlank { task.primaryPath })
                                             }
@@ -365,7 +361,7 @@ fun TasksScreen(
                                     }
                                     IconButton(onClick = { onEditTask(task) }) {
                                         Icon(
-                                            Icons.Default.Edit,
+                                            RisukoIcons.Edit,
                                             contentDescription = state.t("task.edit-dialog-title", "Edit task"),
                                         )
                                     }
@@ -374,7 +370,7 @@ fun TasksScreen(
                                         deleteFilesChecked = false
                                     }) {
                                         Icon(
-                                            Icons.Default.Delete,
+                                            RisukoIcons.Delete,
                                             contentDescription = state.t("task.delete-task", "Delete task"),
                                         )
                                     }

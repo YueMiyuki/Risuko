@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use rand::RngExt;
@@ -52,15 +52,19 @@ struct PendingLogin {
 }
 
 fn is_loopback_host(url: &risuko_http::Url) -> bool {
-    let Some(host) = url.host_str() else {
+    url.host_str()
+        .is_some_and(risuko_engine::engine::rpc::is_loopback_host)
+}
+
+pub fn sends_token_unencrypted(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") {
         return false;
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
     }
-    host.trim_matches(['[', ']'])
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    risuko_http::Url::parse(trimmed)
+        .ok()
+        .is_some_and(|u| u.scheme() == "http" && !is_loopback_host(&u))
 }
 
 pub fn normalize_sync_server_url(raw: Option<&str>) -> String {
@@ -84,10 +88,7 @@ pub fn normalize_sync_server_url(raw: Option<&str>) -> String {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    risuko_util::now_ms()
 }
 
 fn sha256_base64url(input: &str) -> String {
@@ -175,6 +176,10 @@ impl CloudAuthClient {
                 guard.user = None;
             }
         }
+    }
+
+    pub fn has_pending_login(&self) -> bool {
+        self.read_valid_pending_secret().is_some()
     }
 
     pub fn token(&self) -> Option<String> {
@@ -343,6 +348,15 @@ impl CloudAuthClient {
 
     pub async fn verify_otp(&self, email: &str, code: &str) -> Result<(String, SyncUser), String> {
         let secret = self.read_valid_pending_secret();
+        let handoff_required = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| g.server_config.as_ref().map(|c| c.login_handoff))
+            .unwrap_or(false);
+        if handoff_required && secret.is_none() {
+            return Err("Login session expired, please request a new code".to_string());
+        }
         let url = format!("{}/auth/verify-otp", self.server_url());
         let resp = self
             .http

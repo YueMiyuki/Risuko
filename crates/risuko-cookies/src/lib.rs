@@ -1,5 +1,8 @@
+#[cfg(not(target_os = "android"))]
 mod browser;
+#[cfg(not(target_os = "android"))]
 mod platform;
+#[cfg(not(target_os = "android"))]
 mod utils;
 
 use serde::{Deserialize, Serialize};
@@ -16,21 +19,6 @@ pub struct Cookie {
     pub secure: bool,
     pub http_only: bool,
     pub expires: Option<u64>,
-}
-
-#[cfg(not(target_os = "android"))]
-impl From<browser::chromium::Cookie> for Cookie {
-    fn from(c: browser::chromium::Cookie) -> Self {
-        Self {
-            name: c.name,
-            value: c.value,
-            domain: c.domain,
-            path: c.path,
-            secure: c.secure,
-            http_only: c.http_only,
-            expires: c.expires,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,12 +138,12 @@ impl CookieSource {
         }
     }
 
-    fn extract(&self, host: &str) -> eyre::Result<Vec<browser::chromium::Cookie>> {
+    fn extract(&self, host: &str) -> Result<Vec<Cookie>, String> {
         match self {
-            Self::Chromium(config) => browser::chromium::extract_cookies(&config(), Some(host)),
-            Self::Firefox(config) => browser::firefox::extract_cookies(&config(), Some(host)),
+            Self::Chromium(config) => browser::chromium::extract_cookies(&config(), host),
+            Self::Firefox(config) => browser::firefox::extract_cookies(&config(), host),
             #[cfg(target_os = "macos")]
-            Self::Safari => browser::safari::extract_cookies(Some(host)),
+            Self::Safari => browser::safari::extract_cookies(host),
         }
     }
 }
@@ -173,7 +161,7 @@ fn list_browsers_sync() -> Vec<BrowserInfo> {
         .collect()
 }
 
-pub async fn cookies_for_host(browser: &str, host: &str) -> Result<Vec<Cookie>, String> {
+async fn cookies_for_host(browser: &str, host: &str) -> Result<Vec<Cookie>, String> {
     #[cfg(target_os = "android")]
     {
         let _ = (browser, host);
@@ -196,11 +184,10 @@ fn cookies_for_host_sync(browser: &str, host: &str) -> Result<Vec<Cookie>, Strin
     let result = match BROWSERS.iter().find(|known| known.id == browser) {
         Some(known) => known.source.extract(host),
         None if matches!(browser, "arc" | "safari") => {
-            Err(eyre::eyre!("{browser} only available on macos"))
+            Err(format!("{browser} only available on macos"))
         }
-        None => Err(eyre::eyre!("unsupported browser: {}", browser)),
-    }
-    .map_err(|e| e.to_string());
+        None => Err(format!("unsupported browser: {}", browser)),
+    };
 
     match &result {
         Ok(cookies) => {
@@ -211,7 +198,7 @@ fn cookies_for_host_sync(browser: &str, host: &str) -> Result<Vec<Cookie>, Strin
         }
     }
 
-    Ok(result?.into_iter().map(Cookie::from).collect())
+    result
 }
 
 pub async fn cookies_for_url(browser: &str, target: &str) -> Result<HostCookies, String> {

@@ -11,10 +11,6 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -37,6 +33,7 @@ import androidx.compose.ui.Modifier
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskItemModel
 import app.risuko.mobile.ui.dialogs.AboutSheet
+import app.risuko.mobile.ui.dialogs.CloudflareChallengeSheet
 import app.risuko.mobile.ui.dialogs.LegalGateDialog
 import app.risuko.mobile.ui.dialogs.LoginDialog
 import app.risuko.mobile.ui.dialogs.MissedSchedulesSheet
@@ -131,7 +128,7 @@ fun RisukoApp(
                             currentTab = MobileTab.Share
                             viewModel.refreshShares()
                         },
-                        icon = { Icon(Icons.Default.Share, contentDescription = null) },
+                        icon = { Icon(RisukoIcons.Share, contentDescription = null) },
                         label = { Text(state.t("app.nav-share", "Share")) },
                     )
                     NavigationBarItem(
@@ -146,7 +143,7 @@ fun RisukoApp(
                     NavigationBarItem(
                         selected = currentTab == MobileTab.Settings,
                         onClick = { currentTab = MobileTab.Settings },
-                        icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                        icon = { Icon(RisukoIcons.Settings, contentDescription = null) },
                         label = { Text(state.t("app.nav-settings", "Settings")) },
                     )
                 }
@@ -162,7 +159,7 @@ fun RisukoApp(
                         }
                         showAddSheet = true
                     },
-                    icon = { Icon(Icons.Default.Add, contentDescription = null) },
+                    icon = { Icon(RisukoIcons.Add, contentDescription = null) },
                     text = { Text(state.t("task.new-task", "Add")) },
                 )
             }
@@ -297,6 +294,19 @@ fun RisukoApp(
             gids = state.missedScheduleGids,
             onStartAll = { viewModel.startMissedSchedules(state.missedScheduleGids) },
             onDismiss = { viewModel.dismissMissedSchedules() },
+        )
+    }
+
+    state.cloudflareChallenge?.let { challenge ->
+        CloudflareChallengeSheet(
+            state = state,
+            challenge = challenge,
+            onOpenUrl = onOpenExternalUrl,
+            onRetry = { cookie, ua, persist, onDone ->
+                viewModel.retryCloudflareWithCookies(challenge.gid, cookie, ua, persist, onDone)
+            },
+            onSkipHost = { viewModel.dismissCloudflareChallenge(skipHost = true) },
+            onDismiss = { viewModel.dismissCloudflareChallenge(skipHost = false) },
         )
     }
 

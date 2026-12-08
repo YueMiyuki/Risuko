@@ -14,9 +14,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Refresh
 import app.risuko.mobile.ui.RisukoIcons
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -80,7 +77,7 @@ fun HealthScreen(
             navigationIcon = {
                 IconButton(onClick = onBack) {
                     Icon(
-                        Icons.AutoMirrored.Filled.ArrowBack,
+                        RisukoIcons.ArrowBack,
                         contentDescription = state.t("sync.login-back", "Back"),
                     )
                 }
@@ -134,7 +131,7 @@ fun HealthScreen(
                             onClick = { viewModel.runHealthChecks(false) },
                             modifier = Modifier.weight(1f),
                         ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(RisukoIcons.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(state.t("app.mobile.quick-check", "Quick check"))
                         }

@@ -23,8 +23,6 @@ const EXCEPTIONS_FILE = join(ROOT, "scripts", "config-key-exceptions.json");
 
 const BODY_END = /^(fn |pub fn |#\[cfg\(test\)\])/;
 const INSERT = /\bm\.insert\(\s*"([^"]+)"/g;
-const QUOTED_NAME = /"([a-z0-9]+(?:-[a-z0-9]+)*)"/g;
-const SYNC_ID = /\bid:\s*"[^"]*"/g;
 
 function functionBody(source, name) {
 	const lines = source.split("\n");
@@ -54,29 +52,14 @@ export function rustDefaultKeys(source) {
 }
 
 export function syncCategoryKeys(source) {
-	const trimmed = source.trimStart();
-	if (trimmed.startsWith("{")) {
-		const parsed = JSON.parse(source);
-		const names = new Set();
-		for (const key of parsed.deviceLocalKeys ?? []) {
-			names.add(key);
-		}
-		for (const category of parsed.categories ?? []) {
-			for (const key of category.keys ?? []) {
-				names.add(key);
-			}
-		}
-		return [...names];
-	}
-	const start = source.indexOf("const DEVICE_LOCAL_KEYS");
-	const end = source.indexOf("const categorizedKeys");
-	if (start === -1 || end === -1 || end < start) {
-		throw new Error("DEVICE_LOCAL_KEYS or categorizedKeys not found");
-	}
+	const parsed = JSON.parse(source);
 	const names = new Set();
-	for (const line of source.slice(start, end).split("\n")) {
-		for (const match of line.replace(SYNC_ID, "").matchAll(QUOTED_NAME)) {
-			names.add(match[1]);
+	for (const key of parsed.deviceLocalKeys ?? []) {
+		names.add(key);
+	}
+	for (const category of parsed.categories ?? []) {
+		for (const key of category.keys ?? []) {
+			names.add(key);
 		}
 	}
 	return [...names];

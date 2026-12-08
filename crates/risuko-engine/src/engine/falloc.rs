@@ -40,11 +40,11 @@ pub fn allocate(file: &File, len: u64, mode: Mode) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn platform_fallocate(file: &File, len: u64) -> io::Result<()> {
-    use nix::fcntl::{fallocate, FallocateFlags};
-    let signed_len = i64::try_from(len).map_err(|_| {
+    use std::os::unix::io::AsRawFd;
+    let signed_len = libc::off_t::try_from(len).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "fallocate length exceeds i64::MAX",
+            "fallocate length exceeds off_t range",
         )
     })?;
     let current_len = file.metadata()?.len();
@@ -55,8 +55,11 @@ fn platform_fallocate(file: &File, len: u64) -> io::Result<()> {
             file.set_len(0)
         };
     }
-    fallocate(file, FallocateFlags::empty(), 0, signed_len)
-        .map_err(|e| io::Error::from_raw_os_error(e as i32))?;
+    // SAFETY: file descriptor is valid and open for the duration of fallocate
+    let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, signed_len) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
     if current_len > len {
         file.set_len(len)
     } else {

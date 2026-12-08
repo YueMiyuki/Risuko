@@ -19,22 +19,18 @@ pub type Dispatch = Rc<dyn Fn(WorkspaceAction, &mut Window, &mut App)>;
 #[derive(Debug, Clone)]
 pub enum ModalAction {
     Close,
-    SchedulePreset(u64),
-    ScheduleConfirm(String),
     CheckUpdates,
     CopyAboutInfo,
-    OpenUpdateUrl(String),
+    ConfirmUpdate,
+    CancelUpdate,
     ConfirmQuit,
     ToggleDeleteFiles(bool),
     ConfirmDelete,
-    StartMissedSchedules(Vec<String>),
     OpenUrl(String),
-    RetryCloudflare(String),
     ApproveScript { command: String, args: String },
     DeclineScript { command: String, args: String },
     CancelShutdown,
     AcceptLegal,
-    DeclineLegal,
 }
 
 #[derive(Debug, Clone)]
@@ -49,21 +45,26 @@ pub enum WorkspaceAction {
         gid: String,
         modifiers: Modifiers,
     },
+    SetSelectedTasks(Vec<String>),
     OpenDetail(String),
     ToggleTask {
         gid: String,
         name: String,
         op: TaskToggleOp,
+        show_restart_dialog: bool,
     },
     DeleteTask {
         gid: String,
-        skip_confirm: bool,
+        delete_files: bool,
     },
     OpenFile {
         path: String,
         name: String,
     },
-    RevealFolder(String),
+    RevealFolder {
+        path: String,
+        fallback_dir: Option<String>,
+    },
     CopyLink(String),
     EditTask(String),
     ScheduleTask(String),

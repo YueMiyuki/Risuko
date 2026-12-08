@@ -1,58 +1,62 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::assets::IconName;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::{InputEvent, InputState, SelectAll as InputSelectAll};
+use gpui_kit::component::theme::Theme;
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::component::tooltip::Tooltip;
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, px, AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers, ParentElement as _,
-    PromptButton, PromptLevel, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    div, hsla, px, AnyElement, AppContext as _, Context, Entity, ExternalPaths, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, WeakEntity, Window, WindowControlArea,
 };
 use risuko_core::cloud_auth::LinkLoginOutcome;
-use risuko_core::cookie_ops::RetryWithCookiesPayload;
-use risuko_core::runtime_policies::CoreEvent;
+use risuko_core::runtime_policies::{CoreEvent, MissedScheduleItem};
 use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
 use serde_json::{json, Value};
 
-use crate::shell::{app_menu, os_services, tray, updater, windows, ShellCommand};
+use crate::shell::{app_menu, os_services, single_instance, tray, updater, windows, ShellCommand};
 
 use super::action::{Dispatch, ModalAction, TaskMove, WorkspaceAction};
-use super::dialogs::about::{render_about_dialog, AboutUpdateState};
+use super::dialogs::about::{render_about_dialog, AboutProps, AboutUpdateState};
 use super::dialogs::add_task::{AddTaskEvent, AddTaskTab, AddTaskView};
+use super::dialogs::cloudflare::{CloudflareDialogView, CloudflareSpec};
 use super::dialogs::create_torrent::CreateTorrentView;
 use super::dialogs::edit_task::EditTaskView;
-use super::dialogs::legal_gate::render_legal_gate;
+use super::dialogs::legal_gate::{render_legal_gate, LegalGateFocus};
 use super::dialogs::login::LoginDialogView;
 use super::dialogs::modals::{
-    render_cloudflare_modal, render_confirm_delete, render_confirm_quit, render_missed_schedules,
-    render_schedule_dialog, render_script_approval, render_shutdown_banner,
+    render_confirm_delete, render_confirm_quit, render_confirm_update, render_script_approval,
+    render_shutdown_banner, ConfirmDeleteView,
 };
+use super::dialogs::schedule::{MissedScheduleDialogView, ScheduleDialogView};
 use super::health_view::HealthView;
+use super::log_inspector::LogInspectorView;
 use super::model::{
-    DeleteConfirm, DesktopConfig, SidebarLayout, TaskItem, TaskStatus, TaskToggleOp,
+    AppMenuMode, DeleteConfirm, DesktopConfig, SidebarLayout, SpeedometerMode, TaskItem,
+    TaskStatus, TaskToggleOp, TaskViewState,
 };
 use super::motion::{inline_presence, modal_presence, overlay_opacity, page_swap, sheet_presence};
-use super::preferences_view::PreferencesView;
+use super::preferences_view::{PreferencesCallbacks, PreferencesView};
 use super::share_view::ShareView;
 use super::sidebar::{bottom_pill_y, render_sidebar, top_pill_y, SidebarProps};
 use super::stats_view::StatsView;
 use super::task_detail::TaskDetailPanel;
 use super::tasks_view::{page_tasks, render_tasks_view, TaskToolbarMenu, TasksViewProps};
-use super::theme::{apply_risuko_theme, RisukoPalette};
+use super::theme::{apply_risuko_theme, sync_window_rem_size, tabular_nums, RisukoPalette};
 use super::toast::{self, spawn_core, spawn_core_result, ToastKind};
-use super::{
-    input_is_composing, prompt_directory, run_on_core, spawn_on_core, NavSection, TaskDensity,
-};
+use super::{input_is_composing, run_on_core, spawn_on_core, NavSection, TaskDensity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortDir {
@@ -112,27 +116,26 @@ enum ActiveModal {
     CreateTorrent(Entity<CreateTorrentView>),
     EditTask(Entity<EditTaskView>),
     Login(Entity<LoginDialogView>),
-    Schedule {
-        gid: String,
-        minutes_input: Entity<InputState>,
-    },
+    Schedule(Entity<ScheduleDialogView>),
+    LogInspector(Entity<LogInspectorView>),
     About {
+        engine_version: String,
+        enabled_features: Vec<String>,
         copied: bool,
+        copy_seq: u64,
+    },
+    ConfirmUpdate {
+        info: updater::UpdateInfo,
     },
     ConfirmQuit,
     ConfirmDelete {
         gids: Vec<String>,
         task_name: String,
         delete_files: bool,
+        is_record: bool,
     },
-    MissedSchedules {
-        gids: Vec<String>,
-    },
-    Cloudflare {
-        gid: String,
-        host: String,
-        url: String,
-    },
+    MissedSchedules(Entity<MissedScheduleDialogView>),
+    Cloudflare(Entity<CloudflareDialogView>),
     ScriptApproval {
         command: String,
         args: String,
@@ -146,21 +149,36 @@ impl ActiveModal {
             Self::CreateTorrent(_) => "create-torrent",
             Self::EditTask(_) => "edit-task",
             Self::Login(_) => "login",
-            Self::Schedule { .. } => "schedule",
+            Self::Schedule(_) => "schedule",
+            Self::LogInspector(_) => "log-inspector",
             Self::About { .. } => "about",
+            Self::ConfirmUpdate { .. } => "confirm-update",
             Self::ConfirmQuit => "confirm-quit",
             Self::ConfirmDelete { .. } => "confirm-delete",
-            Self::MissedSchedules { .. } => "missed-schedules",
-            Self::Cloudflare { .. } => "cloudflare",
+            Self::MissedSchedules(_) => "missed-schedules",
+            Self::Cloudflare(_) => "cloudflare",
             Self::ScriptApproval { .. } => "script-approval",
         }
     }
+}
+
+struct PendingAddTask {
+    tab: AddTaskTab,
+    uris: Vec<String>,
+    files: Vec<String>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct TabByteTotals {
+    total: u64,
+    completed: u64,
 }
 
 pub struct WorkspaceView {
     core: Arc<RisukoCore>,
     focus_handle: FocusHandle,
     modal_focus: FocusHandle,
+    detail_focus: FocusHandle,
     section: NavSection,
     sidebar_layout: SidebarLayout,
     filter: TaskViewFilter,
@@ -172,11 +190,15 @@ pub struct WorkspaceView {
     sort_by: TaskSortBy,
     sort_dir: SortDir,
     page: usize,
+    pending_filter_page: Option<usize>,
     page_size: usize,
+    page_map: HashMap<String, usize>,
+    task_action_loading: Option<String>,
     density: TaskDensity,
     open_toolbar_menu: Option<TaskToolbarMenu>,
     refresh_spin_at: Option<Instant>,
     tasks: Vec<TaskItem>,
+    tab_bytes: TabByteTotals,
     counts: TaskCounts,
     tags: Vec<String>,
     selected_gids: BTreeSet<String>,
@@ -186,8 +208,10 @@ pub struct WorkspaceView {
     upload_speed: u64,
     engine_mode: EngineMode,
     legal_accepted: bool,
+    legal_card_focus: FocusHandle,
     legal_terms_focus: FocusHandle,
     legal_privacy_focus: FocusHandle,
+    legal_agree_focus: FocusHandle,
     shutdown_seconds: Option<u32>,
     update_state: AboutUpdateState,
     external_pauses: BTreeSet<String>,
@@ -199,6 +223,7 @@ pub struct WorkspaceView {
     preferences_view: Entity<PreferencesView>,
     detail: OverlaySlot<Entity<TaskDetailPanel>>,
     modal: OverlaySlot<ActiveModal>,
+    pending_add_task: Option<PendingAddTask>,
     pending_script_approvals: VecDeque<(String, String)>,
     poll_running: bool,
     _subscriptions: Vec<Subscription>,
@@ -307,6 +332,30 @@ impl WorkspaceView {
         )
     }
 
+    fn build_subscriptions(
+        search_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            cx.subscribe_in(search_input, window, |this, _, ev: &InputEvent, w, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.clear_task_selection();
+                    this.page = this.pending_filter_page.take().unwrap_or(1);
+                    this.refresh_tasks(w, cx);
+                } else if matches!(ev, InputEvent::Focus | InputEvent::Blur) {
+                    cx.notify();
+                }
+            }),
+            cx.observe_window_appearance(window, |this, w, cx| {
+                if let Ok(cfg) = this.core.get_config() {
+                    apply_risuko_theme(&cfg, w.appearance(), cx);
+                    cx.notify();
+                }
+            }),
+        ]
+    }
+
     pub fn new(core: Arc<RisukoCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let raw_cfg = core.get_config().unwrap_or_else(|_| json!({}));
         apply_risuko_theme(&raw_cfg, window.appearance(), cx);
@@ -324,50 +373,68 @@ impl WorkspaceView {
         let weak = cx.weak_entity();
         let (share_view, stats_view, health_view, preferences_view) =
             build_child_views(&core, &weak, window, cx);
-        let subs = vec![
-            cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, w, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.clear_task_selection();
-                    this.page = 1;
-                    this.refresh_tasks(w, cx);
-                } else if matches!(ev, InputEvent::Focus | InputEvent::Blur) {
-                    cx.notify();
-                }
-            }),
-            cx.observe_window_appearance(window, |this, w, cx| {
-                if let Ok(cfg) = this.core.get_config() {
-                    apply_risuko_theme(&cfg, w.appearance(), cx);
-                    cx.notify();
-                }
-            }),
-        ];
+        let subs = Self::build_subscriptions(&search_input, window, cx);
+
+        let view_state = TaskViewState::load(&core);
+        let init_sort_by = view_state.parsed_sort_by();
+        let init_sort_dir = if view_state.sort_asc {
+            SortDir::Asc
+        } else {
+            SortDir::Desc
+        };
+        let init_page = view_state
+            .page_map
+            .get(TaskViewState::filter_key(TaskViewFilter::All))
+            .copied()
+            .unwrap_or(1)
+            .max(1);
+        let (saved_ws, pending_update) = Self::restore_saved_inputs(&search_input, window, cx);
+        let init_section = saved_ws
+            .as_ref()
+            .map(|s| s.section)
+            .unwrap_or(NavSection::Tasks);
+        let init_filter = saved_ws
+            .as_ref()
+            .map(|s| s.filter)
+            .unwrap_or(TaskViewFilter::All);
+        let init_page = saved_ws
+            .as_ref()
+            .map(|s| s.page.max(1))
+            .unwrap_or(init_page);
+        let init_tag = saved_ws.as_ref().and_then(|s| s.selected_tag.clone());
+        let init_query = saved_ws.map(|s| s.search).unwrap_or_default();
 
         let mut ws = Self {
             core,
             focus_handle: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
-            section: NavSection::Tasks,
+            detail_focus: cx.focus_handle(),
+            section: init_section,
             sidebar_layout: cfg.sidebar_layout,
-            filter: TaskViewFilter::All,
+            filter: init_filter,
             tasks_criteria: TaskListCriteria {
-                filter: TaskViewFilter::All,
-                query: String::new(),
-                tag: None,
-                sort_by: TaskSortBy::Default,
-                sort_dir: SortDir::Asc,
+                filter: init_filter,
+                query: init_query,
+                tag: init_tag.clone(),
+                sort_by: init_sort_by,
+                sort_dir: init_sort_dir,
             },
             refresh_seq: 0,
             last_top_pill_y: 0.0,
             last_bottom_pill_y: 0.0,
-            selected_tag: None,
-            sort_by: TaskSortBy::Default,
-            sort_dir: SortDir::Asc,
-            page: 1,
-            page_size: 20,
+            selected_tag: init_tag,
+            sort_by: init_sort_by,
+            sort_dir: init_sort_dir,
+            page: init_page,
+            pending_filter_page: None,
+            page_size: view_state.page_size,
+            page_map: view_state.page_map,
+            task_action_loading: None,
             density: cfg.density,
             open_toolbar_menu: None,
             refresh_spin_at: None,
             tasks: Vec::new(),
+            tab_bytes: TabByteTotals::default(),
             counts: TaskCounts::default(),
             tags: Vec::new(),
             selected_gids: BTreeSet::new(),
@@ -377,8 +444,10 @@ impl WorkspaceView {
             upload_speed: 0,
             engine_mode: cfg.engine_mode,
             legal_accepted: cfg.legal_accepted,
+            legal_card_focus: cx.focus_handle(),
             legal_terms_focus: cx.focus_handle().tab_stop(true),
             legal_privacy_focus: cx.focus_handle().tab_stop(true),
+            legal_agree_focus: cx.focus_handle().tab_stop(true),
             shutdown_seconds: None,
             update_state: AboutUpdateState::Idle,
             external_pauses: BTreeSet::new(),
@@ -390,28 +459,115 @@ impl WorkspaceView {
             preferences_view,
             detail: OverlaySlot::Hidden,
             modal: OverlaySlot::Hidden,
+            pending_add_task: None,
             pending_script_approvals: VecDeque::new(),
             poll_running: false,
             _subscriptions: subs,
         };
         windows::register_main_window(window.window_handle(), weak, cx);
         windows::install_shell_runtime(ws.core.clone(), cx);
-        ws.focus_handle.focus(window, cx);
-        if ws.legal_accepted && ws.clipboard_notice_pending {
-            cx.spawn_in(window, async move |this, cx| {
-                let _ = this.update_in(cx, |ws, w, cx| ws.maybe_show_clipboard_notice(w, cx));
-            })
-            .detach();
-        }
-        ws.refresh_tasks(window, cx);
+        ws.finish_boot_setup(pending_update, window, cx);
         ws
+    }
+
+    fn restore_saved_inputs(
+        search_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Option<windows::WorkspaceSavedState>,
+        Option<updater::UpdateInfo>,
+    ) {
+        let saved_ws = windows::take_workspace_state(cx);
+        if let Some(ref saved) = saved_ws {
+            if !saved.search.is_empty() {
+                search_input.update(cx, |s, cx| s.set_value(saved.search.clone(), window, cx));
+            }
+        }
+        (saved_ws, windows::take_pending_auto_update(cx))
+    }
+
+    fn finish_boot_setup(
+        &mut self,
+        pending_update: Option<updater::UpdateInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.legal_accepted {
+            self.focus_handle.focus(window, cx);
+            if self.clipboard_notice_pending {
+                cx.spawn_in(window, async move |this, cx| {
+                    let _ = this.update_in(cx, |ws, w, cx| ws.maybe_show_clipboard_notice(w, cx));
+                })
+                .detach();
+            }
+            if let Some(info) = pending_update {
+                cx.spawn_in(window, async move |this, cx| {
+                    let _ =
+                        this.update_in(cx, |ws, w, cx| ws.prompt_and_download_update(info, w, cx));
+                })
+                .detach();
+            }
+        } else {
+            self.legal_agree_focus.focus(window, cx);
+        }
+        self.refresh_tasks(window, cx);
+    }
+
+    pub(crate) fn snapshot_saved_state(&self, cx: &gpui_kit::App) -> windows::WorkspaceSavedState {
+        windows::WorkspaceSavedState {
+            section: self.section,
+            filter: self.filter,
+            search: self.search_input.read(cx).value().to_string(),
+            selected_tag: self.selected_tag.clone(),
+            page: self.page,
+        }
     }
 
     fn set_section(&mut self, next: NavSection, window: &mut Window, cx: &mut Context<Self>) {
         self.section = next;
+        if next != NavSection::Tasks {
+            self.clear_task_selection();
+            if self.detail.is_open() {
+                if let Some(panel) = self.detail.value() {
+                    panel.update(cx, |p, _| p.stop_polling());
+                }
+                self.detail.begin_close();
+            }
+        }
         self.health_view.update(cx, |h, cx| {
             h.set_visible(next == NavSection::Health, window, cx)
         });
+    }
+
+    fn refresh_open_detail(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail.is_open() {
+            if let Some(panel) = self.detail.value() {
+                panel.update(cx, |p, cx| p.refresh(window, cx));
+            }
+        }
+    }
+
+    fn drain_pending_add_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pending) = self.pending_add_task.take() {
+            let joined = (!pending.uris.is_empty()).then(|| pending.uris.join("\n"));
+            self.open_add_task(pending.tab, joined, window, cx);
+            if !pending.files.is_empty() {
+                if let Some(ActiveModal::AddTask(ent)) = self.modal.value() {
+                    ent.update(cx, |v, cx| v.append_files(pending.files, window, cx));
+                }
+            }
+        }
+    }
+
+    fn save_view_state(&self) {
+        let state = TaskViewState {
+            sort_by: TaskViewState::sort_key(self.sort_by).to_string(),
+            sort_asc: self.sort_dir == SortDir::Asc,
+            page_size: self.page_size,
+            page_map: self.page_map.clone(),
+        };
+        state.save(&self.core);
     }
 
     fn open_modal(&mut self, modal: ActiveModal, cx: &mut Context<Self>) {
@@ -438,11 +594,13 @@ impl WorkspaceView {
                 | ActiveModal::CreateTorrent(_)
                 | ActiveModal::EditTask(_)
                 | ActiveModal::Login(_)
-                | ActiveModal::Schedule { .. }
+                | ActiveModal::Schedule(_)
+                | ActiveModal::LogInspector(_)
                 | ActiveModal::About { .. }
+                | ActiveModal::ConfirmUpdate { .. }
                 | ActiveModal::ConfirmDelete { .. }
-                | ActiveModal::MissedSchedules { .. }
-                | ActiveModal::Cloudflare { .. } => {}
+                | ActiveModal::MissedSchedules(_)
+                | ActiveModal::Cloudflare(_) => {}
             }
             return;
         }
@@ -459,22 +617,49 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn dismiss_modal_outside(&mut self, cx: &mut Context<Self>) {
+    fn dismiss_modal_outside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let OverlaySlot::Open(ActiveModal::ConfirmUpdate { info }) = &self.modal {
+            self.update_state = AboutUpdateState::Available {
+                version: info.version.clone(),
+                url: info.url.clone(),
+            };
+            self.close_modal(cx);
+            return;
+        }
+        if let OverlaySlot::Open(ActiveModal::Cloudflare(ent)) = &self.modal {
+            if !ent.read(cx).is_busy() {
+                ent.clone().update(cx, |v, cx| v.cancel(window, cx));
+            }
+            return;
+        }
+        if let OverlaySlot::Open(ActiveModal::CreateTorrent(ent)) = &self.modal {
+            if !ent.read(cx).is_busy() {
+                self.close_modal(cx);
+                self.drain_pending_add_task(window, cx);
+            }
+            return;
+        }
+        if let OverlaySlot::Open(ActiveModal::ScriptApproval { command, args }) = &self.modal {
+            let (command, args) = (command.clone(), args.clone());
+            self.dispatch_modal_action(ModalAction::DeclineScript { command, args }, window, cx);
+            return;
+        }
         let can_close = match &self.modal {
-            OverlaySlot::Open(ActiveModal::ScriptApproval { .. })
-            | OverlaySlot::Hidden
-            | OverlaySlot::Closing(_) => false,
-            OverlaySlot::Open(ActiveModal::CreateTorrent(e)) => !e.read(cx).is_busy(),
+            OverlaySlot::Hidden | OverlaySlot::Closing(_) => false,
             OverlaySlot::Open(ActiveModal::AddTask(e)) => !e.read(cx).is_busy(),
             OverlaySlot::Open(ActiveModal::EditTask(e)) => !e.read(cx).is_busy(),
+            OverlaySlot::Open(ActiveModal::Login(e)) => !e.read(cx).is_busy(),
+            OverlaySlot::Open(ActiveModal::Schedule(e)) => !e.read(cx).is_busy(),
+            OverlaySlot::Open(ActiveModal::MissedSchedules(e)) => !e.read(cx).is_busy(),
             OverlaySlot::Open(
-                ActiveModal::Login(_)
-                | ActiveModal::Schedule { .. }
+                ActiveModal::LogInspector(_)
                 | ActiveModal::About { .. }
+                | ActiveModal::ConfirmUpdate { .. }
                 | ActiveModal::ConfirmQuit
                 | ActiveModal::ConfirmDelete { .. }
-                | ActiveModal::MissedSchedules { .. }
-                | ActiveModal::Cloudflare { .. },
+                | ActiveModal::CreateTorrent(_)
+                | ActiveModal::Cloudflare(_)
+                | ActiveModal::ScriptApproval { .. },
             ) => true,
         };
         if can_close {
@@ -492,19 +677,32 @@ impl WorkspaceView {
             self.engine_mode = cfg.engine_mode;
             os_services::set_macos_activation_policy(cfg.run_mode, true);
         }
+        let ph = self.core.i18n().t("task.filter-placeholder");
+        self.search_input
+            .update(cx, |s, cx| s.set_placeholder(ph, window, cx));
     }
 
     fn ensure_active_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.poll_running || (self.counts.active == 0 && self.counts.waiting == 0) {
+        if self.poll_running || (self.counts.active == 0 && self.counts.pending_waiting() == 0) {
             return;
         }
         self.poll_running = true;
         cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let interval = this
+                .read_with(cx, |ws, _| {
+                    let ms = 1500u64
+                        .saturating_sub(80u64.saturating_mul(ws.counts.active as u64))
+                        .clamp(800, 6000);
+                    Duration::from_millis(ms)
+                })
+                .unwrap_or(Duration::from_secs(2));
+            cx.background_executor().timer(interval).await;
             let keep = this
                 .update_in(cx, |ws, w, cx| {
-                    if ws.counts.active > 0 || ws.counts.waiting > 0 {
-                        ws.refresh_tasks(w, cx);
+                    if ws.counts.active > 0 || ws.counts.pending_waiting() > 0 {
+                        if w.is_window_active() {
+                            ws.refresh_tasks(w, cx);
+                        }
                         true
                     } else {
                         ws.poll_running = false;
@@ -543,6 +741,10 @@ impl WorkspaceView {
                 }
                 if let Ok(snap) = res {
                     ws.tasks = snap.tasks.iter().map(TaskItem::from_value).collect();
+                    ws.tab_bytes = TabByteTotals {
+                        total: snap.tab_total_bytes,
+                        completed: snap.tab_completed_bytes,
+                    };
                     ws.tasks_criteria = criteria;
                     ws.counts = snap.counts;
                     ws.tags = snap.tags;
@@ -564,6 +766,35 @@ impl WorkspaceView {
         );
     }
 
+    fn apply_global_stat(
+        &mut self,
+        download_speed: u64,
+        upload_speed: u64,
+        counts: [u64; 6],
+        cx: &mut Context<Self>,
+    ) {
+        self.download_speed = download_speed;
+        self.upload_speed = upload_speed;
+        let [num_active, num_waiting, num_paused, num_scheduled, num_completed, num_stopped_error] =
+            counts;
+        let active = num_active as usize;
+        let waiting = num_waiting.saturating_sub(num_scheduled) as usize;
+        let paused = (num_paused as usize).min(waiting);
+        let completed = num_completed as usize;
+        let stopped = num_stopped_error as usize;
+        let scheduled = num_scheduled as usize;
+        self.counts = TaskCounts {
+            all: active + waiting + completed + stopped + scheduled,
+            active,
+            waiting,
+            paused,
+            completed,
+            stopped,
+            scheduled,
+        };
+        cx.notify();
+    }
+
     pub(crate) fn handle_ui_core_event(
         &mut self,
         ev: CoreEvent,
@@ -571,33 +802,36 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match ev {
-            CoreEvent::TaskListChanged => self.refresh_tasks(window, cx),
+            CoreEvent::TaskListChanged => {
+                self.refresh_tasks(window, cx);
+                self.refresh_open_detail(window, cx);
+            }
             CoreEvent::GlobalStatUpdated {
                 download_speed,
                 upload_speed,
+                num_active,
+                num_waiting,
+                num_paused,
+                num_scheduled,
+                num_completed,
+                num_stopped_error,
                 ..
             } => {
-                self.download_speed = download_speed;
-                self.upload_speed = upload_speed;
-                cx.notify();
+                let c = [
+                    num_active,
+                    num_waiting,
+                    num_paused,
+                    num_scheduled,
+                    num_completed,
+                    num_stopped_error,
+                ];
+                self.apply_global_stat(download_speed, upload_speed, c, cx);
             }
             CoreEvent::DownloadStarted { name, .. } => {
-                toast::info(
-                    self.core
-                        .i18n()
-                        .t_args("task.download-start-message", &[("taskName", &name)]),
-                    window,
-                    cx,
-                );
+                self.toast_task_name("task.download-start-message", &name, window, cx);
             }
             CoreEvent::DownloadStopped { name, .. } => {
-                toast::info(
-                    self.core
-                        .i18n()
-                        .t_args("task.download-stop-message", &[("taskName", &name)]),
-                    window,
-                    cx,
-                );
+                self.toast_task_name("task.download-stop-message", &name, window, cx);
             }
             CoreEvent::DownloadPaused {
                 gid,
@@ -607,19 +841,7 @@ impl WorkspaceView {
                 self.handle_external_pause(gid, window, cx);
             }
             CoreEvent::DownloadComplete { name, seeded, .. } => {
-                let t = self.core.i18n();
-                let key = if seeded {
-                    "task.bt-download-complete-message"
-                } else {
-                    "task.download-complete-message"
-                };
-                let mut text = t.t_args(key, &[("taskName", &name)]);
-                if seeded {
-                    text.push('\n');
-                    text.push_str(&t.t("task.bt-download-complete-tips"));
-                }
-                toast::success(text, window, cx);
-                self.refresh_tasks(window, cx);
+                self.notify_download_complete(&name, seeded, window, cx);
             }
             CoreEvent::DownloadError {
                 gid,
@@ -627,6 +849,7 @@ impl WorkspaceView {
                 error_code,
                 error_message,
                 will_retry,
+                ..
             } => {
                 if !will_retry {
                     self.handle_download_error(
@@ -645,21 +868,28 @@ impl WorkspaceView {
             CoreEvent::ShareUpdated => {
                 self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
             }
-            CoreEvent::AuthChanged => {
-                if self.core.auth_snapshot().is_logged_in
-                    && matches!(self.modal, OverlaySlot::Open(ActiveModal::Login(_)))
-                {
-                    self.close_modal(cx);
-                }
-                self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
-                self.preferences_view.update(cx, |_, cx| cx.notify());
-                cx.notify();
+            CoreEvent::AuthChanged => self.handle_auth_changed(window, cx),
+            CoreEvent::MissedSchedules { gids, items } if !gids.is_empty() || !items.is_empty() => {
+                self.open_missed_schedules(gids, items, window, cx);
             }
-            CoreEvent::MissedSchedules { gids } if !gids.is_empty() => {
-                self.open_modal(ActiveModal::MissedSchedules { gids }, cx);
-            }
-            CoreEvent::CloudflareChallenge { gid, host, url, .. } => {
-                self.open_modal(ActiveModal::Cloudflare { gid, host, url }, cx);
+            CoreEvent::CloudflareChallenge {
+                gid,
+                host,
+                url,
+                task_name,
+                retried,
+            } => {
+                self.open_cloudflare_dialog(
+                    CloudflareSpec {
+                        gid,
+                        host,
+                        url,
+                        task_name,
+                        retried,
+                    },
+                    window,
+                    cx,
+                );
             }
             CoreEvent::ScriptApprovalRequired { command, args, .. } => {
                 self.open_modal(ActiveModal::ScriptApproval { command, args }, cx);
@@ -668,15 +898,59 @@ impl WorkspaceView {
                 self.shutdown_seconds = seconds_left;
                 cx.notify();
             }
+            CoreEvent::UploadChanged { .. } => {
+                self.preferences_view
+                    .update(cx, |v, cx| v.on_upload_changed(window, cx));
+            }
             CoreEvent::DownloadPaused {
                 user_initiated: true,
                 ..
             }
             | CoreEvent::MissedSchedules { .. }
             | CoreEvent::DownloadActivityChanged { .. }
-            | CoreEvent::ShutdownTriggered
-            | CoreEvent::UploadChanged { .. } => {}
+            | CoreEvent::ShutdownTriggered => {}
         }
+    }
+
+    fn toast_task_name(&self, key: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let msg = self.core.i18n().t_args(key, &[("taskName", name)]);
+        toast::info(msg, window, cx);
+    }
+
+    fn handle_auth_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.core.auth_snapshot().is_logged_in
+            && matches!(self.modal, OverlaySlot::Open(ActiveModal::Login(_)))
+        {
+            self.close_modal(cx);
+        }
+        self.share_view.update(cx, |v, cx| {
+            v.refresh_transfers(cx);
+            v.resume_after_login(window, cx);
+        });
+        self.preferences_view.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn notify_download_complete(
+        &mut self,
+        name: &str,
+        seeded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.core.i18n();
+        let key = if seeded {
+            "task.bt-download-complete-message"
+        } else {
+            "task.download-complete-message"
+        };
+        let mut text = t.t_args(key, &[("taskName", name)]);
+        if seeded {
+            text.push('\n');
+            text.push_str(&t.t("task.bt-download-complete-tips"));
+        }
+        toast::success(text, window, cx);
+        self.refresh_tasks(window, cx);
     }
 
     fn handle_external_pause(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -759,8 +1033,8 @@ impl WorkspaceView {
         let cf_open = error_code == "315"
             && matches!(
                 &self.modal,
-                OverlaySlot::Open(ActiveModal::Cloudflare { gid: challenged, .. })
-                    if challenged == &gid
+                OverlaySlot::Open(ActiveModal::Cloudflare(ent))
+                    if ent.read(cx).gid() == gid
             );
         if cf_open {
             return;
@@ -786,6 +1060,12 @@ impl WorkspaceView {
         .then(|| format!("https://risuko.app/docs/reference/error-codes#{error_code}"));
         let action_label = t.t("task.open-error-code-reference");
 
+        let duration = if missing {
+            Duration::from_secs(9)
+        } else {
+            Duration::from_secs(5)
+        };
+
         if error_message.starts_with("PAR2 recovery is insufficient:") {
             let rx = run_on_core(&self.core, |_| async move {
                 let manager = risuko_core::engine::get_manager().await?;
@@ -802,7 +1082,7 @@ impl WorkspaceView {
                 let repair = rx.await.ok().flatten();
                 let _ = this.update_in(cx, |ws, w, cx| {
                     let t = ws.core.i18n();
-                    if let Some(failure) = repair {
+                    let toast_dur = if let Some(failure) = repair {
                         let summary = t.t_args(
                             "task.usenet-repair-insufficient",
                             &[
@@ -819,13 +1099,16 @@ impl WorkspaceView {
                         if !error_code.is_empty() {
                             text.push_str(&format!(" ({error_code})"));
                         }
-                    }
-                    push_error_toast(text, doc_url, action_label, &t, w, cx);
+                        Duration::from_secs(9)
+                    } else {
+                        duration
+                    };
+                    push_error_toast(text, doc_url, action_label, toast_dur, &t, w, cx);
                 });
             })
             .detach();
         } else {
-            push_error_toast(text, doc_url, action_label, &t, window, cx);
+            push_error_toast(text, doc_url, action_label, duration, &t, window, cx);
         }
     }
 
@@ -844,17 +1127,22 @@ impl WorkspaceView {
             return;
         }
         match cmd {
-            ShellCommand::ShowMain => {
+            ShellCommand::ShowMain | ShellCommand::BringAllToFront => {
                 cx.activate(true);
                 window.activate_window();
             }
-            ShellCommand::HideMain => windows::close_main_window_direct(&self.core, window, cx),
+            ShellCommand::HideMain | ShellCommand::CloseWindow => {
+                windows::close_main_window_direct(&self.core, window, cx);
+            }
+            ShellCommand::MinimizeWindow => window.minimize_window(),
+            ShellCommand::MaximizeWindow => window.zoom_window(),
+            ShellCommand::ToggleFullscreen => window.toggle_fullscreen(),
             ShellCommand::ToggleFlyout => windows::toggle_flyout(self.core.clone(), cx),
-            ShellCommand::HideFlyout => windows::close_flyout(cx),
+            ShellCommand::HideFlyout => windows::close_flyout(&self.core, cx),
             ShellCommand::ShowClipPrompt(uri) => {
                 windows::show_clip_prompt(self.core.clone(), uri, cx);
             }
-            ShellCommand::HideClipPrompt => windows::close_clip_prompt(cx),
+            ShellCommand::HideClipPrompt => windows::close_clip_prompt(&self.core, cx),
             ShellCommand::ClipPromptAccept(uri) => {
                 self.activate_and_open_add(Some(uri), window, cx)
             }
@@ -865,11 +1153,15 @@ impl WorkspaceView {
                     ent.update(cx, |v, cx| v.open_file_picker(window, cx));
                 }
             }
+            ShellCommand::OpenCreateTorrent => {
+                cx.activate(true);
+                window.activate_window();
+                self.open_create_torrent(window, cx);
+            }
             ShellCommand::OpenLocalFile(path) => {
-                self.activate_and_open_add(None, window, cx);
-                if let Some(ActiveModal::AddTask(ent)) = self.modal.value() {
-                    ent.update(cx, |v, cx| v.set_local_files(vec![path], cx));
-                }
+                cx.activate(true);
+                window.activate_window();
+                self.open_add_task_files(vec![path], window, cx);
             }
             ShellCommand::OpenDeepLink(url) => {
                 cx.activate(true);
@@ -884,44 +1176,116 @@ impl WorkspaceView {
                 self.set_section(NavSection::Preferences, window, cx);
                 cx.notify();
             }
+            ShellCommand::PauseSelectedTasks => {
+                if self.section == NavSection::Tasks
+                    && !self.modal.is_open()
+                    && !self.detail.is_open()
+                    && !self.selected_gids.is_empty()
+                {
+                    self.run_pause_action(window, cx);
+                }
+            }
+            ShellCommand::ResumeSelectedTasks => {
+                if self.section == NavSection::Tasks
+                    && !self.modal.is_open()
+                    && !self.detail.is_open()
+                    && !self.selected_gids.is_empty()
+                {
+                    self.run_resume_action(window, cx);
+                }
+            }
             ShellCommand::PauseAll => self.run_pause_all(window, cx),
             ShellCommand::ResumeAll => self.run_resume_all(window, cx),
+            ShellCommand::ClearRecentTasks => self.run_purge_completed(window, cx),
             ShellCommand::CheckForUpdates => {
                 self.open_about(cx);
                 self.run_update_check(window, cx);
+            }
+            ShellCommand::AutoUpdateAvailable(info) => {
+                self.prompt_and_download_update(info, window, cx);
             }
             ShellCommand::ShowAbout => self.open_about(cx),
             ShellCommand::ConfirmQuit => self.handle_confirm_quit_cmd(window, cx),
             ShellCommand::QuitNow => self.perform_quit(window, cx),
             ShellCommand::RestartApp => windows::perform_app_restart(&self.core, cx),
             ShellCommand::ReloadUi => self.refresh_tasks(window, cx),
-            ShellCommand::FocusSearch => {
-                if !self.modal.is_open() {
-                    self.set_section(NavSection::Tasks, window, cx);
-                    self.search_input.focus_handle(cx).focus(window, cx);
-                    cx.notify();
-                }
-            }
-            ShellCommand::SelectAllTasks => {
-                if !self.modal.is_open()
-                    && !self.detail.is_open()
-                    && self.section == NavSection::Tasks
-                {
-                    self.select_page(false);
-                    cx.notify();
-                }
-            }
-            ShellCommand::DeleteSelectedTasks => {
-                if !self.selected_gids.is_empty() {
-                    let gids: Vec<String> = self.selected_gids.iter().cloned().collect();
-                    self.open_confirm_delete(gids, false, cx);
-                }
-            }
+            ShellCommand::FocusSearch => self.handle_focus_search_cmd(window, cx),
+            ShellCommand::SelectAllTasks => self.handle_select_all_cmd(cx),
+            ShellCommand::DeleteSelectedTasks => self.handle_delete_selected_cmd(window, cx),
         }
     }
 
+    fn handle_focus_search_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_open() {
+            return;
+        }
+        if self.section == NavSection::Preferences {
+            self.preferences_view
+                .update(cx, |v, cx| v.focus_search(window, cx));
+        } else {
+            self.set_section(NavSection::Tasks, window, cx);
+            self.search_input.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_select_all_cmd(&mut self, cx: &mut Context<Self>) {
+        if !self.modal.is_open() && !self.detail.is_open() && self.section == NavSection::Tasks {
+            self.select_page(true);
+            cx.notify();
+        }
+    }
+
+    fn handle_delete_selected_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section != NavSection::Tasks
+            || self.modal.is_open()
+            || self.detail.is_open()
+            || self.selected_gids.is_empty()
+        {
+            return;
+        }
+        let gids: Vec<String> = self.selected_gids.iter().cloned().collect();
+        self.confirm_or_delete_tasks(gids, false, true, window, cx);
+    }
+
     fn open_about(&mut self, cx: &mut Context<Self>) {
-        self.open_modal(ActiveModal::About { copied: false }, cx);
+        let info = self.core.engine_version();
+        let engine_version = info
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let enabled_features: Vec<String> = info
+            .get("enabledFeatures")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.open_modal(
+            ActiveModal::About {
+                engine_version,
+                enabled_features,
+                copied: false,
+                copy_seq: 0,
+            },
+            cx,
+        );
+    }
+
+    fn open_log_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on_close = Self::close_modal_cb(false, cx);
+        let view = cx.new(|cx| {
+            let mut v =
+                LogInspectorView::new(self.core.clone(), window, cx, Some(Box::new(on_close)));
+            v.reload(window, cx);
+            v
+        });
+        self.modal_focus.focus(window, cx);
+        self.open_modal(ActiveModal::LogInspector(view), cx);
     }
 
     fn handle_confirm_quit_cmd(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -929,7 +1293,7 @@ impl WorkspaceView {
             self.perform_quit(window, cx);
             return;
         }
-        windows::close_flyout(cx);
+        windows::close_flyout(&self.core, cx);
         cx.activate(true);
         window.activate_window();
         self.focus_handle.focus(window, cx);
@@ -947,6 +1311,49 @@ impl WorkspaceView {
         self.open_add_task(AddTaskTab::Links, uri, window, cx);
     }
 
+    fn change_page(&mut self, pg: usize, cx: &mut Context<Self>) {
+        self.page = pg.max(1);
+        self.page_map.insert(
+            TaskViewState::filter_key(self.filter).to_string(),
+            self.page,
+        );
+        self.clear_task_selection();
+        self.save_view_state();
+        cx.notify();
+    }
+
+    fn change_page_size(&mut self, ps: usize, cx: &mut Context<Self>) {
+        self.page_size = ps;
+        self.page = 1;
+        self.page_map
+            .insert(TaskViewState::filter_key(self.filter).to_string(), 1);
+        self.clear_task_selection();
+        self.open_toolbar_menu = None;
+        self.save_view_state();
+        cx.notify();
+    }
+
+    fn confirm_or_delete_tasks(
+        &mut self,
+        gids: Vec<String>,
+        delete_files: bool,
+        clear_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if gids.is_empty() {
+            return;
+        }
+        if DesktopConfig::load(&self.core).delete_confirm == DeleteConfirm::Skip {
+            if clear_selection {
+                self.clear_task_selection();
+            }
+            self.run_delete_tasks(gids, delete_files, window, cx);
+        } else {
+            self.open_confirm_delete(gids, delete_files, cx);
+        }
+    }
+
     fn dispatch(&mut self, action: WorkspaceAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             WorkspaceAction::OpenAddTask => self.open_add_task(AddTaskTab::Links, None, window, cx),
@@ -957,24 +1364,37 @@ impl WorkspaceView {
             WorkspaceAction::SelectTask { gid, modifiers } => {
                 self.select_task(gid, modifiers, cx);
             }
-            WorkspaceAction::OpenDetail(gid) => self.open_detail(gid, window, cx),
-            WorkspaceAction::ToggleTask { gid, name, op } => {
-                self.run_task_toggle(gid, name, op, window, cx);
+            WorkspaceAction::SetSelectedTasks(gids) => {
+                self.selected_gids = gids.into_iter().collect();
+                cx.notify();
             }
-            WorkspaceAction::DeleteTask { gid, skip_confirm } => {
-                let no_confirm = skip_confirm
-                    || DesktopConfig::load(&self.core).delete_confirm == DeleteConfirm::Skip;
-                if no_confirm {
-                    self.run_delete_tasks(vec![gid], false, window, cx);
+            WorkspaceAction::OpenDetail(gid) => self.open_detail(gid, window, cx),
+            WorkspaceAction::ToggleTask {
+                gid,
+                name,
+                op,
+                show_restart_dialog,
+            } => {
+                if op == TaskToggleOp::Restart && show_restart_dialog {
+                    self.restart_task_to_dialog(gid, name, window, cx);
                 } else {
-                    self.open_confirm_delete(vec![gid], false, cx);
+                    self.run_task_toggle(gid, name, op, window, cx);
                 }
+            }
+            WorkspaceAction::DeleteTask { gid, delete_files } => {
+                self.confirm_or_delete_tasks(vec![gid], delete_files, false, window, cx);
             }
             WorkspaceAction::OpenFile { path, name } => {
                 toast::open_path(&path, &name, &self.core.i18n(), window, cx);
             }
-            WorkspaceAction::RevealFolder(path) => {
-                toast::reveal_folder(&path, &self.core.i18n(), window, cx);
+            WorkspaceAction::RevealFolder { path, fallback_dir } => {
+                toast::reveal_folder_with_fallback(
+                    &path,
+                    fallback_dir.as_deref(),
+                    &self.core.i18n(),
+                    window,
+                    cx,
+                );
             }
             WorkspaceAction::CopyLink(uri) => {
                 let msg = self.core.i18n().t("task.copy-link-success");
@@ -999,6 +1419,7 @@ impl WorkspaceView {
             WorkspaceAction::ChangeSort(sb) => {
                 self.sort_by = sb;
                 self.open_toolbar_menu = None;
+                self.save_view_state();
                 self.refresh_tasks(window, cx);
             }
             WorkspaceAction::ToggleSortDir => {
@@ -1006,20 +1427,11 @@ impl WorkspaceView {
                     SortDir::Asc => SortDir::Desc,
                     SortDir::Desc => SortDir::Asc,
                 };
+                self.save_view_state();
                 self.refresh_tasks(window, cx);
             }
-            WorkspaceAction::ChangePageSize(ps) => {
-                self.page_size = ps;
-                self.page = 1;
-                self.clear_task_selection();
-                self.open_toolbar_menu = None;
-                cx.notify();
-            }
-            WorkspaceAction::ChangePage(pg) => {
-                self.page = pg.max(1);
-                self.clear_task_selection();
-                cx.notify();
-            }
+            WorkspaceAction::ChangePageSize(ps) => self.change_page_size(ps, cx),
+            WorkspaceAction::ChangePage(pg) => self.change_page(pg, cx),
             WorkspaceAction::ToggleMenu(menu) => {
                 self.open_toolbar_menu = menu;
                 cx.notify();
@@ -1027,6 +1439,7 @@ impl WorkspaceView {
             WorkspaceAction::ClearSearch => {
                 self.search_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
+                self.selected_tag = None;
                 self.clear_task_selection();
                 self.page = 1;
                 self.refresh_tasks(window, cx);
@@ -1045,9 +1458,7 @@ impl WorkspaceView {
             }
             WorkspaceAction::BatchDelete { delete_files } => {
                 let gids: Vec<String> = self.selected_gids.iter().cloned().collect();
-                if !gids.is_empty() {
-                    self.open_confirm_delete(gids, delete_files, cx);
-                }
+                self.confirm_or_delete_tasks(gids, delete_files, true, window, cx);
             }
             WorkspaceAction::Modal(act) => self.dispatch_modal_action(act, window, cx),
         }
@@ -1056,14 +1467,43 @@ impl WorkspaceView {
     fn select_filter(&mut self, flt: TaskViewFilter, window: &mut Window, cx: &mut Context<Self>) {
         self.set_section(NavSection::Tasks, window, cx);
         self.filter = flt;
+        self.selected_tag = None;
         self.clear_task_selection();
-        self.page = 1;
+        let target_page = self
+            .page_map
+            .get(TaskViewState::filter_key(flt))
+            .copied()
+            .unwrap_or(1)
+            .max(1);
+        self.page = target_page;
         self.open_toolbar_menu = None;
+        if !self.search_input.read(cx).value().is_empty() {
+            self.pending_filter_page = Some(target_page);
+            self.search_input
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        }
         self.refresh_tasks(window, cx);
         cx.notify();
     }
 
     fn select_section(&mut self, sec: NavSection, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section == NavSection::Preferences && sec != NavSection::Preferences {
+            let blocked = self
+                .preferences_view
+                .update(cx, |p, cx| p.request_leave_section(sec, window, cx));
+            if blocked {
+                return;
+            }
+        }
+        self.complete_select_section(sec, window, cx);
+    }
+
+    fn complete_select_section(
+        &mut self,
+        sec: NavSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.set_section(sec, window, cx);
         self.open_toolbar_menu = None;
         if sec == NavSection::Stats {
@@ -1095,6 +1535,8 @@ impl WorkspaceView {
             |ws, res, w, cx| match res {
                 Ok(mode) => {
                     ws.engine_mode = mode;
+                    ws.preferences_view
+                        .update(cx, |v, cx| v.reload_config_snapshot(w, cx));
                     cx.notify();
                 }
                 Err(e) => toast::error(e, w, cx),
@@ -1114,23 +1556,18 @@ impl WorkspaceView {
                 self.shutdown_seconds = None;
                 cx.notify();
             }
-            ModalAction::OpenUrl(url) | ModalAction::OpenUpdateUrl(url) => {
+            ModalAction::OpenUrl(url) => {
                 toast::open_url(&url, &self.core.i18n(), window, cx);
             }
             ModalAction::AcceptLegal => self.accept_legal(window, cx),
-            ModalAction::DeclineLegal => self.perform_quit(window, cx),
+            ModalAction::ConfirmUpdate => self.confirm_signed_update(window, cx),
+            ModalAction::CancelUpdate => self.cancel_signed_update(window, cx),
             ModalAction::Close => {
                 if self.modal.is_open() {
                     self.close_modal(cx);
                     self.focus_handle.focus(window, cx);
                 }
             }
-            ModalAction::SchedulePreset(mins) => {
-                if let Some(ActiveModal::Schedule { minutes_input, .. }) = self.modal.value() {
-                    minutes_input.update(cx, |s, cx| s.set_value(mins.to_string(), window, cx));
-                }
-            }
-            ModalAction::ScheduleConfirm(gid) => self.confirm_schedule(gid, window, cx),
             ModalAction::CheckUpdates => self.trigger_about_update_check(window, cx),
             ModalAction::CopyAboutInfo => self.copy_about_info(window, cx),
             ModalAction::ConfirmQuit => self.perform_quit(window, cx),
@@ -1154,15 +1591,19 @@ impl WorkspaceView {
                     self.run_delete_tasks(gids, df, window, cx);
                 }
             }
-            ModalAction::StartMissedSchedules(gids) => {
-                self.start_missed_schedules(gids, window, cx)
-            }
-            ModalAction::RetryCloudflare(gid) => self.retry_cloudflare(gid, window, cx),
             ModalAction::ApproveScript { command, args } => {
-                if let Err(e) = self.core.approve_completion_script(&command, &args) {
-                    toast::error(e, window, cx);
-                }
                 self.close_modal(cx);
+                spawn_core_result(
+                    &self.core,
+                    move |c| async move { c.approve_and_run_completion_script(&command, &args).await },
+                    window,
+                    cx,
+                    |_, res, w, cx| {
+                        if let Err(e) = res {
+                            toast::error(e, w, cx);
+                        }
+                    },
+                );
             }
             ModalAction::DeclineScript { command, args } => {
                 self.core.decline_completion_script(&command, &args);
@@ -1185,6 +1626,7 @@ impl WorkspaceView {
             |ws, res, w, cx| {
                 if res.is_err() {
                     ws.legal_accepted = false;
+                    ws.legal_agree_focus.focus(w, cx);
                     toast::error(ws.core.i18n().t("app.legal-save-failed"), w, cx);
                     cx.notify();
                 } else {
@@ -1199,81 +1641,90 @@ impl WorkspaceView {
     }
 
     fn copy_about_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let eng_ver = match self.modal.value() {
+            Some(ActiveModal::About { engine_version, .. })
+                if !engine_version.trim().is_empty() =>
+            {
+                engine_version.clone()
+            }
+            _ => "--".to_string(),
+        };
+        let platform = if cfg!(target_os = "macos") {
+            "macOS"
+        } else if cfg!(target_os = "windows") {
+            "Windows"
+        } else {
+            "Linux"
+        };
         let info = format!(
-            "Risuko v{} ({} / {})",
+            "Risuko {}\nEngine {eng_ver}\n{platform}",
             env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH
         );
         let ok = self.core.i18n().t("about.copied");
         toast::copy_text(&self.core, info, ok, window, cx);
-        if let Some(ActiveModal::About { copied, .. }) = self.modal.value_mut() {
+        let seq = if let Some(ActiveModal::About {
+            copied, copy_seq, ..
+        }) = self.modal.value_mut()
+        {
+            *copy_seq = copy_seq.wrapping_add(1);
             *copied = true;
             cx.notify();
+            Some(*copy_seq)
+        } else {
+            None
+        };
+        if let Some(target_seq) = seq {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1800))
+                    .await;
+                let _ = this.update(cx, |ws, cx| {
+                    if let Some(ActiveModal::About {
+                        copied, copy_seq, ..
+                    }) = ws.modal.value_mut()
+                    {
+                        if *copy_seq == target_seq {
+                            *copied = false;
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
         }
     }
 
-    fn start_missed_schedules(
+    fn restart_task_to_dialog(
         &mut self,
-        gids: Vec<String>,
+        gid: String,
+        name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_modal(cx);
-        spawn_core(
-            &self.core,
-            move |c| async move {
-                let mut failed = 0usize;
-                for g in gids {
-                    if c.start_task_now(&g).await.is_err() {
-                        failed += 1;
-                    }
-                }
-                failed
-            },
-            window,
-            cx,
-            |ws, res, w, cx| {
-                let t = ws.core.i18n();
-                match res {
-                    Ok(0) => toast::success(t.t("task.resume-all-task-success"), w, cx),
-                    Ok(n) => toast::error(
-                        t.t_args(
-                            "task.missed-schedule-start-all-fail",
-                            &[("count", &n.to_string())],
-                        ),
-                        w,
-                        cx,
-                    ),
-                    Err(e) => toast::error(e, w, cx),
-                }
-                ws.refresh_tasks(w, cx);
-            },
-        );
-    }
-
-    fn retry_cloudflare(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_modal(cx);
+        let uri = self
+            .tasks
+            .iter()
+            .find(|t| t.gid == gid)
+            .and_then(|t| t.copy_uri.clone())
+            .or_else(|| {
+                self.detail
+                    .value()
+                    .filter(|p| p.read(cx).gid() == gid)
+                    .and_then(|p| p.read(cx).copy_uri())
+            });
         spawn_core_result(
             &self.core,
-            move |c| async move {
-                c.retry_with_cookies(
-                    &gid,
-                    RetryWithCookiesPayload {
-                        cookie: None,
-                        user_agent: None,
-                    },
-                )
-                .await
-            },
+            move |c| async move { c.get_task_option(&gid).await },
             window,
             cx,
-            |ws, res, w, cx| {
-                match res {
-                    Ok(()) => toast::info(ws.core.i18n().t("task.task-cloudflare-retry"), w, cx),
-                    Err(e) => toast::error(e, w, cx),
+            move |ws, res, w, cx| {
+                let opts = res.unwrap_or_else(|_| json!({}));
+                ws.open_add_task(AddTaskTab::Links, uri.clone(), w, cx);
+                if let Some(ActiveModal::AddTask(ent)) = ws.modal.value() {
+                    ent.update(cx, |v, cx| {
+                        v.apply_initial_options(&opts, (!name.is_empty()).then_some(name), w, cx);
+                    });
                 }
-                ws.refresh_tasks(w, cx);
             },
         );
     }
@@ -1290,9 +1741,8 @@ impl WorkspaceView {
             &self.core,
             move |c| async move {
                 match op {
-                    TaskToggleOp::StopSeeding | TaskToggleOp::Pause => {
-                        c.pause_task(&gid).await.map(|_| ())
-                    }
+                    TaskToggleOp::StopSeeding => c.stop_seeding(&gid).await.map(|_| ()),
+                    TaskToggleOp::Pause => c.pause_task(&gid).await.map(|_| ()),
                     TaskToggleOp::StartNow => c.start_task_now(&gid).await,
                     TaskToggleOp::Resume => c.unpause_task(&gid).await.map(|_| ()),
                     TaskToggleOp::Restart => c.restart_task(&gid).await.map(|_| ()),
@@ -1305,7 +1755,12 @@ impl WorkspaceView {
                 match res {
                     Ok(_) => match op {
                         TaskToggleOp::StopSeeding => {
-                            toast::info(t.t("task.bt-stopping-seeding-tip"), w, cx);
+                            toast::info_for(
+                                t.t("task.bt-stopping-seeding-tip"),
+                                Duration::from_secs(8),
+                                w,
+                                cx,
+                            );
                         }
                         TaskToggleOp::Pause => {
                             toast::info(
@@ -1328,6 +1783,7 @@ impl WorkspaceView {
                     }
                 }
                 ws.refresh_tasks(w, cx);
+                ws.refresh_open_detail(w, cx);
             },
         );
     }
@@ -1339,38 +1795,59 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.task_action_loading.is_some() || gids.is_empty() {
+            return;
+        }
+        if let Some(panel) = self.detail.value() {
+            if gids.iter().any(|g| g == panel.read(cx).gid()) {
+                panel.update(cx, |p, _| p.stop_polling());
+                self.detail.begin_close();
+            }
+        }
         let single_info = (gids.len() == 1).then(|| {
             let task = self.tasks.iter().find(|t| t.gid == gids[0]);
             let name = task.map(|t| t.name.clone()).unwrap_or_default();
-            let is_record = task.is_some_and(|t| {
-                matches!(
-                    t.status,
-                    TaskStatus::Complete | TaskStatus::Error { .. } | TaskStatus::Removed
-                )
-            });
+            let is_record = task.is_some_and(|t| t.status.is_record());
             (name, is_record)
         });
+        let loading_key = match &single_info {
+            Some((_, true)) => "task.loading-remove-record",
+            Some((_, false)) => "task.loading-delete-task",
+            None => "task.loading-batch-delete-task",
+        };
+        let started = Instant::now();
+        self.task_action_loading = Some(self.core.i18n().t(loading_key));
+        cx.notify();
         spawn_core_result(
             &self.core,
             move |c| async move {
-                if gids.len() == 1 {
-                    c.remove_task(&gids[0], delete_files).await
+                let res = if gids.len() == 1 {
+                    c.remove_task_detailed(&gids[0], delete_files).await
                 } else {
-                    c.batch_remove(&gids, delete_files).await.map(|_| ())
+                    c.batch_remove_detailed(&gids, delete_files).await
+                };
+                let min_display = Duration::from_millis(400);
+                if let Some(rem) = min_display.checked_sub(started.elapsed()) {
+                    tokio::time::sleep(rem).await;
                 }
+                res
             },
             window,
             cx,
             move |ws, res, w, cx| {
+                ws.task_action_loading = None;
                 let t = ws.core.i18n();
                 match (res, single_info) {
-                    (Ok(()), Some((name, is_record))) => {
+                    (Ok(out), Some((name, is_record))) => {
                         let key = if is_record {
                             "task.remove-record-success"
                         } else {
                             "task.delete-task-success"
                         };
                         toast::success(t.t_args(key, &[("taskName", &name)]), w, cx);
+                        if out.file_cleanup_error.is_some() {
+                            toast::error(t.t("task.remove-task-file-fail"), w, cx);
+                        }
                     }
                     (Err(_), Some((name, is_record))) => {
                         let key = if is_record {
@@ -1380,10 +1857,16 @@ impl WorkspaceView {
                         };
                         toast::error(t.t_args(key, &[("taskName", &name)]), w, cx);
                     }
-                    (Ok(()), None) => toast::success(t.t("task.batch-delete-task-success"), w, cx),
+                    (Ok(out), None) => {
+                        toast::success(t.t("task.batch-delete-task-success"), w, cx);
+                        if out.file_cleanup_error.is_some() {
+                            toast::error(t.t("task.remove-task-file-fail"), w, cx);
+                        }
+                    }
                     (Err(_), None) => toast::error(t.t("task.batch-delete-task-fail"), w, cx),
                 }
                 ws.refresh_tasks(w, cx);
+                cx.notify();
             },
         );
     }
@@ -1461,6 +1944,12 @@ impl WorkspaceView {
     }
 
     fn run_purge_completed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail.value() {
+            if panel.read(cx).is_record() {
+                panel.update(cx, |p, _| p.stop_polling());
+                self.detail.begin_close();
+            }
+        }
         self.run_task_op(
             |c| async move { c.purge_download_result().await },
             "task.purge-record-success",
@@ -1486,6 +1975,24 @@ impl WorkspaceView {
         {
             return;
         }
+        let move_set: BTreeSet<&str> = mv.gids.iter().map(String::as_str).collect();
+        let mut moved = Vec::new();
+        let mut rest = Vec::with_capacity(self.tasks.len());
+        for task in self.tasks.drain(..) {
+            if move_set.contains(task.gid.as_str()) {
+                moved.push(task);
+            } else {
+                rest.push(task);
+            }
+        }
+        if let Some(pos) = rest.iter().position(|t| t.gid == mv.target) {
+            let insert_at = if mv.after { pos + 1 } else { pos };
+            rest.splice(insert_at..insert_at, moved);
+        } else {
+            rest.extend(moved);
+        }
+        self.tasks = rest;
+        cx.notify();
         spawn_core_result(
             &self.core,
             move |c| async move { c.reorder_tasks(mv.gids, mv.target, mv.after).await },
@@ -1496,46 +2003,7 @@ impl WorkspaceView {
                     toast::error(e, w, cx);
                 }
                 ws.refresh_tasks(w, cx);
-            },
-        );
-    }
-
-    fn confirm_schedule(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
-        let raw_mins = match self.modal.value() {
-            Some(ActiveModal::Schedule { minutes_input, .. }) => {
-                minutes_input.read(cx).value().trim().to_string()
-            }
-            _ => return,
-        };
-        let mins = raw_mins
-            .parse::<u64>()
-            .unwrap_or(30)
-            .clamp(1, 365 * 24 * 60);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let target = now.saturating_add(mins.saturating_mul(60));
-        self.close_modal(cx);
-        spawn_core_result(
-            &self.core,
-            move |c| async move { c.set_task_schedule(&gid, target).await },
-            window,
-            cx,
-            move |ws, res, w, cx| {
-                let t = ws.core.i18n();
-                match res {
-                    Ok(_) => {
-                        let dur = format!("{mins}{}", t.t("app.minute"));
-                        toast::success(
-                            t.t_args("task.starting-after", &[("duration", &dur)]),
-                            w,
-                            cx,
-                        );
-                    }
-                    Err(_) => toast::error(t.t("task.schedule-fail"), w, cx),
-                }
-                ws.refresh_tasks(w, cx);
+                ws.refresh_open_detail(w, cx);
             },
         );
     }
@@ -1546,20 +2014,17 @@ impl WorkspaceView {
         delete_files: bool,
         cx: &mut Context<Self>,
     ) {
-        let task_name = gids
+        let first = gids
             .first()
-            .and_then(|g| {
-                self.tasks
-                    .iter()
-                    .find(|t| t.gid == *g)
-                    .map(|t| t.name.clone())
-            })
-            .unwrap_or_default();
+            .and_then(|g| self.tasks.iter().find(|t| t.gid == *g));
+        let task_name = first.map(|t| t.name.clone()).unwrap_or_default();
+        let is_record = gids.len() == 1 && first.is_some_and(|t| t.status.is_record());
         self.open_modal(
             ActiveModal::ConfirmDelete {
                 gids,
                 task_name,
                 delete_files,
+                is_record,
             },
             cx,
         );
@@ -1568,41 +2033,60 @@ impl WorkspaceView {
     fn handle_deep_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let lower = url.to_ascii_lowercase();
         if lower.starts_with("risuko://auth") {
-            let code = risuko_http::Url::parse(url).ok().and_then(|p| {
-                p.query_pairs()
-                    .find(|(k, _)| k == "code")
-                    .map(|(_, v)| v.into_owned())
-            });
-            if let Some(code) = code {
-                spawn_core(
-                    &self.core,
-                    move |c| async move { c.complete_github_login(&code).await },
-                    window,
-                    cx,
-                    |ws, res, w, cx| {
-                        let t = ws.core.i18n();
-                        match res {
-                            Ok(LinkLoginOutcome::SignedIn) => {
-                                if matches!(ws.modal, OverlaySlot::Open(ActiveModal::Login(_))) {
-                                    ws.close_modal(cx);
-                                }
-                                toast::success(t.t("sync.login-verify-success"), w, cx);
-                                ws.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
-                                ws.preferences_view.update(cx, |_, cx| cx.notify());
+            let code = risuko_http::Url::parse(url)
+                .ok()
+                .and_then(|p| {
+                    p.query_pairs()
+                        .find(|(k, _)| k == "code")
+                        .map(|(_, v)| v.into_owned())
+                })
+                .unwrap_or_default();
+            spawn_core(
+                &self.core,
+                move |c| async move { c.complete_github_login(&code).await },
+                window,
+                cx,
+                |ws, res, w, cx| {
+                    let t = ws.core.i18n();
+                    match res {
+                        Ok(LinkLoginOutcome::SignedIn) => {
+                            if matches!(ws.modal, OverlaySlot::Open(ActiveModal::Login(_))) {
+                                ws.close_modal(cx);
                             }
-                            Ok(LinkLoginOutcome::Failed) | Err(_) => {
-                                let msg = t.t("sync.login-link-fail");
-                                toast::error(msg.clone(), w, cx);
-                                if let Some(ActiveModal::Login(ent)) = ws.modal.value() {
-                                    ent.update(cx, |v, cx| v.set_status(msg, cx));
-                                }
-                            }
-                            Ok(LinkLoginOutcome::Ignored) => {}
+                            toast::success(t.t("sync.login-verify-success"), w, cx);
+                            ws.share_view.update(cx, |v, cx| {
+                                v.refresh_transfers(cx);
+                                v.resume_after_login(w, cx);
+                            });
+                            ws.preferences_view.update(cx, |_, cx| cx.notify());
                         }
-                        cx.notify();
-                    },
-                );
-            }
+                        Ok(LinkLoginOutcome::Failed) | Err(_) => {
+                            let outdated = ws
+                                .core
+                                .auth_snapshot()
+                                .server_config
+                                .is_some_and(|c| !c.login_handoff);
+                            let msg = t.t(if outdated {
+                                "sync.login-server-outdated"
+                            } else {
+                                "sync.login-link-fail"
+                            });
+                            toast::push_with_duration(
+                                ToastKind::Error,
+                                msg.clone(),
+                                Duration::from_secs(10),
+                                w,
+                                cx,
+                            );
+                            if let Some(ActiveModal::Login(ent)) = ws.modal.value() {
+                                ent.update(cx, |v, cx| v.set_status(msg, cx));
+                            }
+                        }
+                        Ok(LinkLoginOutcome::Ignored) => {}
+                    }
+                    cx.notify();
+                },
+            );
             return;
         }
         if lower.starts_with("risuko://share/") {
@@ -1611,6 +2095,9 @@ impl WorkspaceView {
             self.share_view
                 .update(cx, |v, cx| v.open_from_deep_link(&owned, window, cx));
             cx.notify();
+            return;
+        }
+        if lower.starts_with("risuko://") || lower.starts_with("mo://") {
             return;
         }
         self.open_add_task(AddTaskTab::Links, Some(url.to_string()), window, cx);
@@ -1678,8 +2165,21 @@ impl WorkspaceView {
         toast::info(t.t("app.update-checking"), window, cx);
         cx.notify();
         let proxy = self.update_proxy("https://risuko.app/api/update/");
-        let rx = run_on_core(&self.core, |_| async move {
-            updater::check_for_updates(proxy?).await
+        let rx = run_on_core(&self.core, |core| async move {
+            let res = updater::check_for_updates(proxy?).await;
+            if res.is_ok() {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let _ = core
+                    .save_preference(
+                        serde_json::json!({ "last-check-update-time": now_ms }),
+                        true,
+                    )
+                    .await;
+            }
+            res
         });
         cx.spawn_in(window, async move |this, cx| {
             let checked = rx.await.map_err(|e| e.to_string()).and_then(|r| r);
@@ -1746,42 +2246,42 @@ impl WorkspaceView {
             );
             return;
         }
-        let available_state = AboutUpdateState::Available {
-            version: info.version.clone(),
-            url: info.url.clone(),
-        };
-        let available = format!(
-            "{} (v{})",
-            t.t("app.update-available"),
-            info.version.trim_start_matches(['v', 'V'])
-        );
         self.update_state = AboutUpdateState::Confirming {
             version: info.version.clone(),
             url: info.url.clone(),
         };
-        cx.notify();
-        let confirm = window.prompt(
-            PromptLevel::Info,
-            &available,
-            None,
-            &[
-                PromptButton::ok(t.t("task.clipboard-download-accept")),
-                PromptButton::cancel(t.t("app.cancel")),
-            ],
+        self.modal_focus.focus(window, cx);
+        self.open_modal(ActiveModal::ConfirmUpdate { info }, cx);
+    }
+
+    fn cancel_signed_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let OverlaySlot::Open(ActiveModal::ConfirmUpdate { info }) = &self.modal {
+            self.update_state = AboutUpdateState::Available {
+                version: info.version.clone(),
+                url: info.url.clone(),
+            };
+        }
+        self.close_modal(cx);
+        self.focus_handle.focus(window, cx);
+        toast::info_for(
+            self.core.i18n().t("app.update-cancelled"),
+            Duration::from_secs(4),
+            window,
             cx,
         );
+    }
+
+    fn confirm_signed_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let info = match &self.modal {
+            OverlaySlot::Open(ActiveModal::ConfirmUpdate { info }) => info.clone(),
+            OverlaySlot::Hidden | OverlaySlot::Open(_) | OverlaySlot::Closing(_) => return,
+        };
+        self.close_modal(cx);
+        self.focus_handle.focus(window, cx);
+        let t = self.core.i18n();
         cx.spawn_in(window, async move |this, cx| {
             let mut downloading = false;
-            let outcome = run_signed_update_flow(
-                &this,
-                info,
-                available_state,
-                confirm,
-                &mut downloading,
-                &t,
-                cx,
-            )
-            .await;
+            let outcome = run_signed_update_flow(&this, info, &mut downloading, &t, cx).await;
             let (state, kind, msg) = outcome.unwrap_or_else(|error| {
                 let msg = t.t_args("app.update-error", &[("error", &error)]);
                 (AboutUpdateState::Failed(msg.clone()), ToastKind::Error, msg)
@@ -1800,6 +2300,24 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let OverlaySlot::Open(ActiveModal::CreateTorrent(ct)) = &self.modal {
+            let entry = self.pending_add_task.get_or_insert(PendingAddTask {
+                tab,
+                uris: Vec::new(),
+                files: Vec::new(),
+            });
+            if let Some(u) = initial_uri.filter(|s| !s.trim().is_empty()) {
+                entry.uris.push(u);
+            }
+            ct.update(cx, |v, cx| v.set_add_task_waiting(true, cx));
+            return;
+        }
+        if let OverlaySlot::Open(ActiveModal::AddTask(ent)) = &self.modal {
+            if let Some(u) = initial_uri.filter(|s| !s.trim().is_empty()) {
+                ent.update(cx, |v, cx| v.append_uris(&u, window, cx));
+            }
+            return;
+        }
         let weak = cx.weak_entity();
         let view = cx.new(|cx| {
             AddTaskView::new(
@@ -1834,6 +2352,30 @@ impl WorkspaceView {
         self.open_modal(ActiveModal::AddTask(view), cx);
     }
 
+    fn open_add_task_files(
+        &mut self,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let OverlaySlot::Open(ActiveModal::CreateTorrent(ct)) = &self.modal {
+            let entry = self.pending_add_task.get_or_insert(PendingAddTask {
+                tab: AddTaskTab::Links,
+                uris: Vec::new(),
+                files: Vec::new(),
+            });
+            entry.files.extend(paths);
+            ct.update(cx, |v, cx| v.set_add_task_waiting(true, cx));
+            return;
+        }
+        if !matches!(self.modal, OverlaySlot::Open(ActiveModal::AddTask(_))) {
+            self.open_add_task(AddTaskTab::Links, None, window, cx);
+        }
+        if let Some(ActiveModal::AddTask(ent)) = self.modal.value() {
+            ent.update(cx, |v, cx| v.append_files(paths, window, cx));
+        }
+    }
+
     fn close_modal_cb(
         refresh: bool,
         cx: &Context<Self>,
@@ -1845,14 +2387,23 @@ impl WorkspaceView {
                 ws.focus_handle.focus(w, cx);
                 if refresh {
                     ws.refresh_tasks(w, cx);
+                    ws.refresh_open_detail(w, cx);
                 }
             });
         }
     }
 
     fn open_create_torrent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let on_close = Self::close_modal_cb(false, cx);
-        let view = cx.new(|cx| CreateTorrentView::new(self.core.clone(), window, cx, on_close));
+        let weak = cx.weak_entity();
+        let view = cx.new(|cx| {
+            CreateTorrentView::new(self.core.clone(), window, cx, move |w, cx| {
+                let _ = weak.update(cx, |ws, cx| {
+                    ws.close_modal(cx);
+                    ws.focus_handle.focus(w, cx);
+                    ws.drain_pending_add_task(w, cx);
+                });
+            })
+        });
         self.modal_focus.focus(window, cx);
         self.open_modal(ActiveModal::CreateTorrent(view), cx);
     }
@@ -1867,19 +2418,64 @@ impl WorkspaceView {
     }
 
     fn open_schedule_dialog(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("30");
-            s.set_value("30", window, cx);
-            s
-        });
-        input.focus_handle(cx).focus(window, cx);
-        self.open_modal(
-            ActiveModal::Schedule {
+        let task = self.tasks.iter().find(|t| t.gid == gid);
+        let task_name = task.map(|t| t.name.clone()).unwrap_or_default();
+        let existing = task.and_then(|t| t.status.scheduled_start());
+        let on_done = Self::close_modal_cb(true, cx);
+        let on_cancel = Self::close_modal_cb(false, cx);
+        let view = cx.new(|cx| {
+            ScheduleDialogView::new(
+                self.core.clone(),
                 gid,
-                minutes_input: input,
-            },
-            cx,
-        );
+                task_name,
+                existing,
+                cx,
+                on_done,
+                on_cancel,
+            )
+        });
+        self.modal_focus.focus(window, cx);
+        self.open_modal(ActiveModal::Schedule(view), cx);
+    }
+
+    fn open_missed_schedules(
+        &mut self,
+        gids: Vec<String>,
+        items: Vec<MissedScheduleItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved: Vec<MissedScheduleItem> = if !items.is_empty() {
+            items
+        } else {
+            gids.into_iter()
+                .map(|gid| {
+                    let t = self.tasks.iter().find(|it| it.gid == gid);
+                    MissedScheduleItem {
+                        name: t.map(|it| it.name.clone()).unwrap_or_else(|| gid.clone()),
+                        start_at: t.and_then(|it| it.status.scheduled_start()).unwrap_or(0),
+                        gid,
+                    }
+                })
+                .collect()
+        };
+        let on_close = Self::close_modal_cb(true, cx);
+        let view = cx.new(|_| MissedScheduleDialogView::new(self.core.clone(), resolved, on_close));
+        self.modal_focus.focus(window, cx);
+        self.open_modal(ActiveModal::MissedSchedules(view), cx);
+    }
+
+    fn open_cloudflare_dialog(
+        &mut self,
+        spec: CloudflareSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on_close = Self::close_modal_cb(true, cx);
+        let view =
+            cx.new(|cx| CloudflareDialogView::new(self.core.clone(), spec, window, cx, on_close));
+        self.modal_focus.focus(window, cx);
+        self.open_modal(ActiveModal::Cloudflare(view), cx);
     }
 
     fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1890,17 +2486,40 @@ impl WorkspaceView {
     }
 
     fn open_detail(&mut self, gid: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail.is_open() {
+            if let Some(prev) = self.detail.value() {
+                if prev.read(cx).gid() == gid {
+                    prev.update(cx, |p, cx| p.refresh(window, cx));
+                    if window.viewport_size().width < px(1100.0) {
+                        self.detail_focus.focus(window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if let Some(prev) = self.detail.value() {
+            prev.update(cx, |p, _| p.stop_polling());
+        }
+        let initial_task = self.tasks.iter().find(|t| t.gid == gid).cloned();
         let w1 = cx.weak_entity();
         let w2 = cx.weak_entity();
+        let w3 = cx.weak_entity();
+        let dispatch: Dispatch = Rc::new(move |act, w, cx| {
+            let _ = w3.update(cx, |ws, cx| ws.dispatch(act, w, cx));
+        });
         let panel = cx.new(|cx| {
             TaskDetailPanel::new(
                 self.core.clone(),
                 gid,
+                initial_task,
+                dispatch,
                 window,
                 cx,
-                move |_, cx| {
+                move |w, cx| {
                     let _ = w1.update(cx, |ws, cx| {
                         ws.detail.begin_close();
+                        ws.focus_handle.focus(w, cx);
                         cx.notify();
                     });
                 },
@@ -1910,6 +2529,9 @@ impl WorkspaceView {
             )
         });
         self.detail = OverlaySlot::Open(panel);
+        if window.viewport_size().width < px(1100.0) {
+            self.detail_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1919,6 +2541,7 @@ impl WorkspaceView {
         t: &risuko_core::i18n::I18n,
         palette: RisukoPalette,
         dispatch: &Dispatch,
+        window: &Window,
         cx: &gpui_kit::App,
     ) -> gpui_kit::AnyElement {
         match modal {
@@ -1926,13 +2549,43 @@ impl WorkspaceView {
             ActiveModal::CreateTorrent(v) => v.clone().into_any_element(),
             ActiveModal::EditTask(v) => v.clone().into_any_element(),
             ActiveModal::Login(v) => v.clone().into_any_element(),
-            ActiveModal::Schedule { gid, minutes_input } => {
-                render_schedule_dialog(gid, minutes_input, t, palette, dispatch, cx)
+            ActiveModal::Schedule(v) => v.clone().into_any_element(),
+            ActiveModal::LogInspector(v) => {
+                let win_size = window.viewport_size();
+                let modal_w = (f32::from(win_size.width) * 0.92).clamp(520.0, 1100.0);
+                let modal_h = (f32::from(win_size.height) * 0.84).clamp(380.0, 860.0);
+                div()
+                    .id("log-modal-card")
+                    .w(px(modal_w))
+                    .h(px(modal_h))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(palette.border_strong)
+                    .shadow_xl()
+                    .overflow_hidden()
+                    .child(v.clone())
                     .into_any_element()
             }
-            ActiveModal::About { copied } => {
-                render_about_dialog(t, palette, &self.update_state, *copied, dispatch, cx)
-                    .into_any_element()
+            ActiveModal::About {
+                engine_version,
+                enabled_features,
+                copied,
+                ..
+            } => render_about_dialog(
+                AboutProps {
+                    engine_version,
+                    enabled_features,
+                    update: &self.update_state,
+                    copied: *copied,
+                },
+                t,
+                palette,
+                dispatch,
+                cx,
+            )
+            .into_any_element(),
+            ActiveModal::ConfirmUpdate { info } => {
+                render_confirm_update(&info.version, t, palette, dispatch, cx).into_any_element()
             }
             ActiveModal::ConfirmQuit => {
                 render_confirm_quit(self.counts.active, t, palette, dispatch, cx).into_any_element()
@@ -1941,22 +2594,22 @@ impl WorkspaceView {
                 gids,
                 task_name,
                 delete_files,
+                is_record,
             } => render_confirm_delete(
-                gids.len(),
-                task_name,
-                *delete_files,
+                ConfirmDeleteView {
+                    count: gids.len(),
+                    task_name,
+                    delete_files: *delete_files,
+                    is_record: *is_record,
+                },
                 t,
                 palette,
                 dispatch,
                 cx,
             )
             .into_any_element(),
-            ActiveModal::MissedSchedules { gids } => {
-                render_missed_schedules(gids, t, palette, dispatch, cx).into_any_element()
-            }
-            ActiveModal::Cloudflare { gid, host, url } => {
-                render_cloudflare_modal(gid, host, url, t, palette, dispatch, cx).into_any_element()
-            }
+            ActiveModal::MissedSchedules(v) => v.clone().into_any_element(),
+            ActiveModal::Cloudflare(v) => v.clone().into_any_element(),
             ActiveModal::ScriptApproval { command, args } => {
                 render_script_approval(command, args, t, palette, dispatch, cx).into_any_element()
             }
@@ -1966,98 +2619,175 @@ impl WorkspaceView {
     fn render_topbar(
         &self,
         rtl: bool,
+        t: &risuko_core::i18n::I18n,
         palette: RisukoPalette,
         weak: &gpui_kit::WeakEntity<Self>,
+        window: &Window,
     ) -> impl IntoElement {
         let bar = h_flex()
+            .group("topbar")
             .absolute()
             .top_0()
             .left_0()
             .right_0()
             .h(px(36.))
-            .window_control_area(WindowControlArea::Drag)
-            .items_center()
-            .when(!rtl, |el| el.justify_end())
-            .when(rtl, |el| el.justify_start());
+            .items_center();
         #[cfg(target_os = "macos")]
         {
-            let _ = (palette, weak);
-            bar
+            let _ = (rtl, t, palette, weak, window);
+            bar.window_control_area(WindowControlArea::Drag)
         }
         #[cfg(not(target_os = "macos"))]
         {
             let w_close = weak.clone();
-            bar.child(
-                h_flex()
-                    .items_center()
-                    .child(win_ctrl_btn(
-                        "win-min",
-                        IconName::Minus,
-                        false,
-                        palette,
-                        |w, _| {
-                            w.minimize_window();
-                        },
-                    ))
-                    .child(win_ctrl_btn(
-                        "win-max",
-                        IconName::Maximize,
-                        false,
-                        palette,
-                        |w, _| {
-                            w.zoom_window();
-                        },
-                    ))
-                    .child(win_ctrl_btn(
-                        "win-close",
-                        IconName::X,
-                        true,
-                        palette,
-                        move |w, cx| {
-                            let _ = w_close.update(cx, |ws, cx| {
-                                let cfg = DesktopConfig::load(&ws.core);
-                                if cfg.run_mode != os_services::RUN_MODE_STANDARD {
-                                    ws.handle_shell_command(ShellCommand::HideMain, w, cx);
-                                } else if !ws.legal_accepted {
-                                    ws.perform_quit(w, cx);
-                                } else {
-                                    ws.handle_shell_command(ShellCommand::ConfirmQuit, w, cx);
-                                }
-                            });
-                        },
-                    )),
-            )
+            let maximized = window.is_maximized();
+            let max_icon = if maximized {
+                IconName::Minimize2
+            } else {
+                IconName::Maximize2
+            };
+            let drag_spacer = div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag);
+            let controls = h_flex()
+                .items_center()
+                .opacity(0.45)
+                .group_hover("topbar", |s| s.opacity(1.0))
+                .child(win_ctrl_btn(
+                    WinCtrlSpec {
+                        id: "win-min",
+                        icon: IconName::Minus,
+                        label: t.t("window.minimize"),
+                        area: WindowControlArea::Min,
+                        danger: false,
+                    },
+                    palette,
+                    |w, _| {
+                        w.minimize_window();
+                    },
+                ))
+                .child(win_ctrl_btn(
+                    WinCtrlSpec {
+                        id: "win-max",
+                        icon: max_icon,
+                        label: t.t("window.zoom"),
+                        area: WindowControlArea::Max,
+                        danger: false,
+                    },
+                    palette,
+                    |w, _| {
+                        w.zoom_window();
+                    },
+                ))
+                .child(win_ctrl_btn(
+                    WinCtrlSpec {
+                        id: "win-close",
+                        icon: IconName::X,
+                        label: t.t("window.close"),
+                        area: WindowControlArea::Close,
+                        danger: true,
+                    },
+                    palette,
+                    move |w, cx| {
+                        let _ = w_close.update(cx, |ws, cx| {
+                            if !ws.legal_accepted {
+                                ws.perform_quit(w, cx);
+                            } else {
+                                ws.handle_shell_command(ShellCommand::HideMain, w, cx);
+                            }
+                        });
+                    },
+                ));
+            if rtl {
+                bar.child(controls).child(drag_spacer)
+            } else {
+                bar.child(drag_spacer).child(controls)
+            }
         }
+    }
+
+    fn handle_external_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.legal_accepted
+            || matches!(self.modal, OverlaySlot::Open(ActiveModal::CreateTorrent(_)))
+        {
+            return;
+        }
+        let supported: Vec<String> = paths
+            .paths()
+            .iter()
+            .filter(|p| single_instance::is_supported_task_file(p))
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        if supported.is_empty() {
+            toast::error(
+                self.core.i18n().t("task.new-task-file-required"),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.open_add_task_files(supported, window, cx);
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn win_ctrl_btn(
+struct WinCtrlSpec {
     id: &'static str,
     icon: IconName,
+    label: String,
+    area: WindowControlArea,
     danger: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+fn win_ctrl_btn(
+    spec: WinCtrlSpec,
     palette: RisukoPalette,
     on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-    h_flex()
-        .id(id)
+    let tip = gpui_kit::SharedString::from(spec.label.clone());
+    let btn = h_flex()
+        .id(spec.id)
         .w(px(44.))
         .h(px(36.))
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .opacity(0.4)
+        .aria_label(spec.label)
+        .text_color(palette.text_2)
+        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        .tooltip_show_delay(Duration::from_millis(300))
         .hover(move |s| {
-            if danger {
-                s.opacity(1.0)
-                    .bg(palette.danger)
-                    .text_color(gpui_kit::white())
+            if spec.danger {
+                s.bg(palette.danger).text_color(gpui_kit::white())
             } else {
-                s.opacity(1.0).bg(palette.surface_2)
+                s.bg(palette.surface_2).text_color(palette.text_1)
             }
         })
-        .on_click(move |_, w, cx| on_click(w, cx))
-        .child(Icon::new(icon).size(px(14.)))
+        .child(Icon::new(spec.icon).size(px(12.)));
+    #[cfg(target_os = "windows")]
+    {
+        let _ = on_click;
+        btn.window_control_area(spec.area)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = spec.area;
+        btn.on_mouse_down(gpui_kit::MouseButton::Left, |_, w, cx| {
+            w.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(move |_, w, cx| {
+            cx.stop_propagation();
+            on_click(w, cx);
+        })
+    }
 }
 
 fn build_child_views(
@@ -2079,35 +2809,65 @@ fn build_child_views(
     });
     let stats_view = cx.new(|cx| StatsView::new(core.clone(), window, cx));
     let w_health = weak.clone();
-    let health_view = cx.new(|cx| {
-        HealthView::new(core.clone(), window, cx, move |tab, cx| {
-            let _ = w_health.update(cx, |ws, cx| {
-                ws.section = NavSection::Preferences;
-                ws.health_view.update(cx, |h, _| h.hide());
-                ws.preferences_view.update(cx, |p, cx| p.open_tab(&tab, cx));
-                cx.notify();
-            });
-        })
+    let w_logs = weak.clone();
+    let health_view = cx.new(|_| {
+        HealthView::new(
+            core.clone(),
+            move |tab, w, cx| {
+                let _ = w_health.update(cx, |ws, cx| {
+                    ws.set_section(NavSection::Preferences, w, cx);
+                    ws.preferences_view
+                        .update(cx, |p, cx| p.open_tab(&tab, w, cx));
+                    cx.notify();
+                });
+            },
+            move |w, cx| {
+                let _ = w_logs.update(cx, |ws, cx| ws.open_log_inspector(w, cx));
+            },
+        )
     });
     let w_pref = weak.clone();
     let w_login = weak.clone();
+    let w_leave = weak.clone();
     let preferences_view = cx.new(|cx| {
         PreferencesView::new(
             core.clone(),
             window,
             cx,
-            move |w, cx| {
-                let _ = w_pref.update(cx, |ws, cx| {
-                    ws.sync_config_ui(w, cx);
-                    ws.refresh_tasks(w, cx);
-                    let t = ws.core.i18n();
-                    tray::update_tray_labels(cx, &t);
-                    app_menu::update_native_menus(cx, &t);
-                    cx.notify();
-                });
-            },
-            move |w, cx| {
-                let _ = w_login.update(cx, |ws, cx| ws.open_login(w, cx));
+            PreferencesCallbacks {
+                on_config_changed: Box::new(move |w, cx| {
+                    let _ = w_pref.update(cx, |ws, cx| {
+                        ws.sync_config_ui(w, cx);
+                        ws.refresh_tasks(w, cx);
+                        let t = ws.core.i18n();
+                        if let Ok(raw) = ws.core.get_config() {
+                            let cfg = DesktopConfig::from_value(&raw);
+                            tray::refresh_tray_preferences(
+                                cx,
+                                cfg.tray_speedometer == SpeedometerMode::Visible,
+                                &t,
+                            );
+                            app_menu::set_app_menu_hidden(
+                                cx,
+                                cfg.app_menu == AppMenuMode::Hidden,
+                                &t,
+                            );
+                            if cfg!(target_os = "macos") {
+                                app_menu::update_native_menus(cx, &t);
+                            }
+                        } else {
+                            tray::update_tray_labels(cx, &t);
+                            app_menu::update_native_menus(cx, &t);
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_open_login: Box::new(move |w, cx| {
+                    let _ = w_login.update(cx, |ws, cx| ws.open_login(w, cx));
+                }),
+                on_leave_section: Box::new(move |sec, w, cx| {
+                    let _ = w_leave.update(cx, |ws, cx| ws.complete_select_section(sec, w, cx));
+                }),
             },
         )
     });
@@ -2131,6 +2891,8 @@ impl WorkspaceView {
                     filter: self.filter,
                     tasks_filter: self.tasks_criteria.filter,
                     tasks: &self.tasks,
+                    tab_total_bytes: self.tab_bytes.total,
+                    tab_completed_bytes: self.tab_bytes.completed,
                     tags: &self.tags,
                     selected_tag: self.selected_tag.as_deref(),
                     selected: &self.selected_gids,
@@ -2144,6 +2906,7 @@ impl WorkspaceView {
                     can_reorder: self.can_reorder(cx),
                     open_menu: self.open_toolbar_menu,
                     refresh_spin_at: self.refresh_spin_at,
+                    action_loading_text: self.task_action_loading.as_deref(),
                     inline_detail,
                 },
                 &t,
@@ -2175,9 +2938,10 @@ impl WorkspaceView {
         if let Some(panel) = self.detail.value() {
             panel.update(cx, |p, _| p.set_inline_mode(inline_mode));
         }
+        let detail_active = self.detail.is_open() && self.section == NavSection::Tasks;
         let inline_sample = inline_presence(
             "task-detail-inline",
-            inline_mode && self.detail.is_open(),
+            inline_mode && detail_active,
             180,
             140,
             window,
@@ -2200,7 +2964,7 @@ impl WorkspaceView {
             })
             .flatten();
 
-        let sheet_open = !inline_mode && self.detail.is_open();
+        let sheet_open = !inline_mode && detail_active;
         let sample = sheet_presence("task-detail-sheet", sheet_open, window, cx);
         let sheet_shade = overlay_opacity("sheet-backdrop", sheet_open, window, cx);
         self.detail
@@ -2223,9 +2987,13 @@ impl WorkspaceView {
             .when(self.detail.is_open(), |el| {
                 el.occlude()
                     .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, w, cx| {
                         let _ = w_bg.update(cx, |ws, cx| {
+                            if let Some(p) = ws.detail.value() {
+                                p.update(cx, |p, _| p.stop_polling());
+                            }
                             ws.detail.begin_close();
+                            ws.focus_handle.focus(w, cx);
                             cx.notify();
                         });
                     })
@@ -2242,7 +3010,8 @@ impl WorkspaceView {
                     .when(rtl, |el| el.left(-offset))
                     .shadow_xl()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(panel),
+                    .child(panel)
+                    .focus_trap("detail-sheet-focus", &self.detail_focus),
             );
         (inline_detail, Some(sheet))
     }
@@ -2265,7 +3034,7 @@ impl WorkspaceView {
         }
         let m = self.modal.value()?;
         let p = sample.progress.clamp(0.0, 1.0);
-        let content = self.render_modal_content(m, t, palette, dispatch, cx);
+        let content = self.render_modal_content(m, t, palette, dispatch, window, cx);
         let w_bg = weak.clone();
         Some(
             div()
@@ -2281,7 +3050,7 @@ impl WorkspaceView {
                         .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_click(move |_, w, cx| {
                             let _ = w_bg.update(cx, |ws, cx| {
-                                ws.dismiss_modal_outside(cx);
+                                ws.dismiss_modal_outside(w, cx);
                                 if !ws.modal.is_open() {
                                     ws.focus_handle.focus(w, cx);
                                 }
@@ -2295,32 +3064,25 @@ impl WorkspaceView {
                         .relative()
                         .top(px((1.0 - p) * if self.modal.is_open() { 4.0 } else { 2.0 }))
                         .opacity(p)
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(content)
                         .focus_trap("modal-input-focus", &self.modal_focus),
                 ),
         )
     }
-}
-
-impl Render for WorkspaceView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = RisukoPalette::current(cx);
-        let t = self.core.i18n();
+    fn render_shell_row(
+        &mut self,
+        t: &risuko_core::i18n::I18n,
+        palette: RisukoPalette,
+        dispatch: &Dispatch,
+        weak: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (gpui_kit::Div, Option<gpui_kit::Stateful<gpui_kit::Div>>) {
         let rtl = t.is_rtl();
-        if let Some(y) = top_pill_y(self.section, self.filter) {
-            self.last_top_pill_y = y;
-        }
-        if let Some(y) = bottom_pill_y(self.section) {
-            self.last_bottom_pill_y = y;
-        }
-
-        let weak = cx.weak_entity();
-        let w_disp = weak.clone();
-        let dispatch: Dispatch = Rc::new(move |act, w, cx| {
-            let _ = w_disp.update(cx, |ws, cx| ws.dispatch(act, w, cx));
-        });
-
         let sidebar = render_sidebar(
             &SidebarProps {
                 collapsed: self.sidebar_layout == SidebarLayout::Collapsed,
@@ -2333,18 +3095,17 @@ impl Render for WorkspaceView {
                 upload_speed: self.upload_speed,
                 engine_mode: self.engine_mode,
             },
-            &t,
+            t,
             palette,
-            &dispatch,
+            dispatch,
             window,
             cx,
         );
-        let (inline_detail, sheet_overlay) = self.render_detail_panes(rtl, &weak, window, cx);
+        let (inline_detail, sheet_overlay) = self.render_detail_panes(rtl, weak, window, cx);
         let (page, opacity, offset) = page_swap("workspace-page", self.section, window, cx);
-        let main_pane = self.render_main_pane(page, inline_detail, palette, &dispatch, window, cx);
-        let modal_overlay = self.render_modal_overlay(&t, palette, &dispatch, &weak, window, cx);
+        let main_pane = self.render_main_pane(page, inline_detail, palette, dispatch, window, cx);
 
-        let shell_row = h_flex()
+        let row = h_flex()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -2373,13 +3134,42 @@ impl Render for WorkspaceView {
                                 }),
                         ),
                     )
-                    .child(self.render_topbar(rtl, palette, &weak))
-                    .when_some(sheet_overlay, |el, ov| el.child(ov)),
+                    .child(self.render_topbar(rtl, t, palette, weak, window)),
             );
+        (row, sheet_overlay)
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        sync_window_rem_size(window, cx);
+        let palette = RisukoPalette::current(cx);
+        let font_family = Theme::global(cx).font_family.clone();
+        let t = self.core.i18n();
+        if let Some(y) = top_pill_y(self.section, self.filter) {
+            self.last_top_pill_y = y;
+        }
+        if let Some(y) = bottom_pill_y(self.section) {
+            self.last_bottom_pill_y = y;
+        }
+
+        let weak = cx.weak_entity();
+        let w_disp = weak.clone();
+        let dispatch: Dispatch = Rc::new(move |act, w, cx| {
+            let _ = w_disp.update(cx, |ws, cx| ws.dispatch(act, w, cx));
+        });
+        let (shell_row, sheet_overlay) =
+            self.render_shell_row(&t, palette, &dispatch, &weak, window, cx);
+        let modal_overlay = self.render_modal_overlay(&t, palette, &dispatch, &weak, window, cx);
 
         div()
             .id("workspace-root")
+            .font_family(font_family)
+            .font_features(tabular_nums())
             .track_focus(&self.focus_handle)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, w, cx| {
+                this.handle_external_drop(paths, w, cx);
+            }))
             .on_action(cx.listener(|this, _: &InputSelectAll, _, cx| {
                 if this.legal_accepted
                     && !this.modal.is_open()
@@ -2401,6 +3191,7 @@ impl Render for WorkspaceView {
             .bg(palette.bg)
             .text_color(palette.text_1)
             .child(shell_row)
+            .when_some(sheet_overlay, |el, ov| el.child(ov))
             .when_some(self.shutdown_seconds, |el, secs| {
                 el.child(render_shutdown_banner(secs, &t, palette, &dispatch, cx))
             })
@@ -2409,8 +3200,12 @@ impl Render for WorkspaceView {
                 el.child(render_legal_gate(
                     &t,
                     palette,
-                    &self.legal_terms_focus,
-                    &self.legal_privacy_focus,
+                    LegalGateFocus {
+                        card: &self.legal_card_focus,
+                        terms: &self.legal_terms_focus,
+                        privacy: &self.legal_privacy_focus,
+                        agree: &self.legal_agree_focus,
+                    },
                     &dispatch,
                     cx,
                 ))
@@ -2420,13 +3215,46 @@ impl Render for WorkspaceView {
 }
 
 impl WorkspaceView {
+    fn handle_modal_enter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        match &self.modal {
+            OverlaySlot::Open(ActiveModal::ConfirmQuit) => self.perform_quit(w, cx),
+            OverlaySlot::Open(ActiveModal::ConfirmDelete { .. }) => {
+                self.dispatch_modal_action(ModalAction::ConfirmDelete, w, cx);
+            }
+            OverlaySlot::Open(ActiveModal::ConfirmUpdate { .. }) => {
+                self.confirm_signed_update(w, cx);
+            }
+            OverlaySlot::Open(ActiveModal::ScriptApproval { command, args }) => {
+                let (command, args) = (command.clone(), args.clone());
+                self.dispatch_modal_action(ModalAction::ApproveScript { command, args }, w, cx);
+            }
+            OverlaySlot::Open(ActiveModal::Schedule(ent)) => {
+                ent.clone().update(cx, |v, cx| v.confirm(w, cx));
+            }
+            OverlaySlot::Open(ActiveModal::MissedSchedules(ent)) => {
+                ent.clone().update(cx, |v, cx| v.start_all(w, cx));
+            }
+            OverlaySlot::Hidden
+            | OverlaySlot::Closing(_)
+            | OverlaySlot::Open(
+                ActiveModal::AddTask(_)
+                | ActiveModal::CreateTorrent(_)
+                | ActiveModal::EditTask(_)
+                | ActiveModal::Login(_)
+                | ActiveModal::LogInspector(_)
+                | ActiveModal::About { .. }
+                | ActiveModal::Cloudflare(_),
+            ) => {}
+        }
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         if !self.legal_accepted {
             return;
         }
         if ev.keystroke.key.eq_ignore_ascii_case("escape") && !input_is_composing(w, cx) {
             if self.modal.is_open() {
-                self.dismiss_modal_outside(cx);
+                self.dismiss_modal_outside(w, cx);
                 if !self.modal.is_open() {
                     self.focus_handle.focus(w, cx);
                 }
@@ -2434,13 +3262,15 @@ impl WorkspaceView {
                 self.open_toolbar_menu = None;
                 cx.notify();
             } else if self.detail.is_open() {
+                if let Some(p) = self.detail.value() {
+                    p.update(cx, |p, _| p.stop_polling());
+                }
                 self.detail.begin_close();
+                self.focus_handle.focus(w, cx);
                 cx.notify();
             }
-        } else if ev.keystroke.key.eq_ignore_ascii_case("enter")
-            && matches!(self.modal, OverlaySlot::Open(ActiveModal::ConfirmQuit))
-        {
-            self.perform_quit(w, cx);
+        } else if ev.keystroke.key.eq_ignore_ascii_case("enter") && !input_is_composing(w, cx) {
+            self.handle_modal_enter(w, cx);
         }
     }
 }
@@ -2455,34 +3285,17 @@ struct DownloadErrorNotice {
 async fn run_signed_update_flow(
     this: &WeakEntity<WorkspaceView>,
     info: updater::UpdateInfo,
-    available_state: AboutUpdateState,
-    confirm: futures_channel::oneshot::Receiver<usize>,
     downloading: &mut bool,
     t: &risuko_core::i18n::I18n,
     cx: &mut gpui_kit::AsyncWindowContext,
 ) -> Result<(AboutUpdateState, ToastKind, String), String> {
-    if confirm.await.ok() != Some(0) {
-        return Ok((
-            available_state,
-            ToastKind::Info,
-            t.t("app.update-cancelled"),
-        ));
-    }
-    let picker = this
-        .update(cx, |_, cx| prompt_directory(cx))
+    let directory = this
+        .update(cx, |ws, _| {
+            let dir = ws.core.paths.cache_dir.join("updates");
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        })
         .map_err(|e| e.to_string())?;
-    let Some(directory) = picker
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?
-        .and_then(|paths| paths.into_iter().next())
-    else {
-        return Ok((
-            available_state,
-            ToastKind::Info,
-            t.t("app.update-cancelled"),
-        ));
-    };
     let (tx, percentages) = async_channel::unbounded();
     let download = this
         .update_in(cx, |ws, w, cx| {
@@ -2492,7 +3305,12 @@ async fn run_signed_update_flow(
             toast::update_progress(start, None, w, cx);
             cx.notify();
             let proxy = ws.update_proxy(&info.url);
-            run_on_core(&ws.core, |_| async move {
+            run_on_core(&ws.core, move |_| async move {
+                let _ = std::fs::read_dir(&directory).map(|entries| {
+                    for entry in entries.flatten() {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                });
                 updater::download_update(info, &directory, proxy?.as_deref(), |n| {
                     let _ = tx.try_send(n);
                 })
@@ -2510,18 +3328,7 @@ async fn run_signed_update_flow(
         .map_err(|e| e.to_string())?;
     }
     match download.await.map_err(|e| e.to_string())? {
-        Ok(path) => {
-            let msg = format!(
-                "100% · {}: {}",
-                t.t("task.create-torrent-saved-to"),
-                path.display()
-            );
-            Ok((
-                AboutUpdateState::Downloaded(msg.clone()),
-                ToastKind::Success,
-                msg,
-            ))
-        }
+        Ok(path) => install_downloaded_update(this, path, t, cx).await,
         Err(updater::DownloadError::Signature) => {
             let msg = t.t("app.update-unsigned");
             Ok((AboutUpdateState::Failed(msg.clone()), ToastKind::Error, msg))
@@ -2530,19 +3337,97 @@ async fn run_signed_update_flow(
     }
 }
 
+async fn install_downloaded_update(
+    this: &WeakEntity<WorkspaceView>,
+    path: std::path::PathBuf,
+    t: &risuko_core::i18n::I18n,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) -> Result<(AboutUpdateState, ToastKind, String), String> {
+    let install_msg = t.t("app.update-install");
+    let install_rx = this
+        .update_in(cx, |ws, w, cx| {
+            ws.update_state = AboutUpdateState::Downloading(install_msg.clone());
+            toast::update_progress(install_msg, None, w, cx);
+            cx.notify();
+            windows::release_single_instance_guard(cx);
+            let pkg = path.clone();
+            run_on_core(&ws.core, move |core| async move {
+                stop_and_install_update_package(&core, pkg).await
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    match install_rx.await.map_err(|e| e.to_string())? {
+        Ok(()) => {
+            let relaunch = t.t("app.update-relaunching");
+            let _ = this.update_in(cx, |_, _, cx| cx.quit());
+            Ok((
+                AboutUpdateState::Downloaded(relaunch.clone()),
+                ToastKind::Success,
+                relaunch,
+            ))
+        }
+        Err(err) => {
+            let _ = this.update_in(cx, |_, _, cx| {
+                windows::restore_single_instance_guard(cx);
+            });
+            let msg = t.t_args("app.update-error", &[("error", &err)]);
+            Ok((AboutUpdateState::Failed(msg.clone()), ToastKind::Error, msg))
+        }
+    }
+}
+
+async fn stop_and_install_update_package(
+    core: &Arc<RisukoCore>,
+    pkg: std::path::PathBuf,
+) -> Result<(), String> {
+    let active_gids: Vec<String> = if let Some(mgr) = risuko_core::engine::get_manager().await {
+        mgr.tell_active(&["gid".into()])
+            .await
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        v.get("gid")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let _ = tokio::task::spawn_blocking(os_services::cleanup_download_inhibit).await;
+    let _ = core.stop_engine().await;
+    let install_res =
+        tokio::task::spawn_blocking(move || updater::install_and_relaunch_package(&pkg))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+    if install_res.is_err() {
+        let _ = core.start_engine().await;
+        if !active_gids.is_empty() {
+            let _ = core.batch_resume(&active_gids).await;
+        }
+    }
+    install_res
+}
+
 fn push_error_toast(
     text: String,
     doc_url: Option<String>,
     action_label: String,
+    duration: Duration,
     t: &risuko_core::i18n::I18n,
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
     if let Some(url) = doc_url {
         let open_failed = t.t("app.open-url-failed");
-        toast::error_with_action(
+        toast::error_with_action_for(
             text,
             action_label,
+            duration,
             move |w, cx| {
                 if os_services::open_url(&url).is_err() {
                     toast::error(open_failed.clone(), w, cx);
@@ -2552,6 +3437,6 @@ fn push_error_toast(
             cx,
         );
     } else {
-        toast::error(text, window, cx);
+        toast::error_for(text, duration, window, cx);
     }
 }

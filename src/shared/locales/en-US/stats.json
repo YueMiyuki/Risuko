@@ -12,9 +12,7 @@
 	"expand": "+ Expand {{count}}",
 	"loading": "Loading...",
 	"empty": "No stats in this range",
-	"monthly-chart-label": "Monthly received bytes by protocol",
 	"volume-chart-label": "Received volume",
-	"period": "Date",
 	"month": "Month",
 	"protocol": "Protocol",
 	"speed": "Speed",
@@ -25,10 +23,8 @@
 	"both": "Both",
 	"labels": "Labels",
 	"speed-empty": "No speed samples in this range",
-	"time": "Time",
 	"protocol-media": "Media",
 	"protocol-unknown": "Unknown",
 	"protocol-other": "Other",
-	"load-failed": "Failed to load stats",
-	"refreshed": "Stats refreshed"
+	"load-failed": "Failed to load stats"
 }

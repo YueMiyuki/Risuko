@@ -23,6 +23,9 @@ fn is_plain_file_url(uri: &str) -> bool {
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return false;
     }
+    if risuko_engine::engine::media::is_media_uri(uri) {
+        return false;
+    }
     let path = parsed.path().to_ascii_lowercase();
     !STREAM_OR_INDEX_SUFFIXES
         .iter()

@@ -1,8 +1,6 @@
 pub(crate) mod client;
 mod ftp_download;
-#[cfg(feature = "sftp")]
 mod sftp_download;
-#[cfg(feature = "sftp")]
 pub(crate) mod sftp_wire;
 pub(crate) mod tls;
 
@@ -111,7 +109,7 @@ pub async fn run_ftp_download(
     cancel_token: CancellationToken,
     global_limiter: Arc<SpeedLimiter>,
     task_limiter: Arc<SpeedLimiter>,
-    adopted_filename: Arc<parking_lot::Mutex<Option<String>>>,
+    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
 ) -> Result<PathBuf, String> {
     let parsed = parse_ftp_uri(uri)?;
 
@@ -134,41 +132,21 @@ pub async fn run_ftp_download(
             .await
         }
         FtpProtocol::Sftp => {
-            #[cfg(feature = "sftp")]
-            {
-                sftp_download::run_sftp_download(
-                    &parsed,
-                    dir,
-                    out,
-                    options,
-                    total,
-                    completed,
-                    speed,
-                    connections,
-                    cancel_token,
-                    global_limiter,
-                    task_limiter,
-                    adopted_filename,
-                )
-                .await
-            }
-            #[cfg(not(feature = "sftp"))]
-            {
-                let _ = (
-                    dir,
-                    out,
-                    options,
-                    total,
-                    completed,
-                    speed,
-                    connections,
-                    cancel_token,
-                    global_limiter,
-                    task_limiter,
-                    adopted_filename,
-                );
-                Err("SFTP is not enabled in this build".to_string())
-            }
+            sftp_download::run_sftp_download(
+                &parsed,
+                dir,
+                out,
+                options,
+                total,
+                completed,
+                speed,
+                connections,
+                cancel_token,
+                global_limiter,
+                task_limiter,
+                adopted_filename,
+            )
+            .await
         }
     }
 }

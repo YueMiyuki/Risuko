@@ -1,17 +1,11 @@
-#[cfg(feature = "upload-sinks")]
 pub mod ftp;
-#[cfg(feature = "upload-sinks")]
 pub mod manager;
 pub mod rules;
-#[cfg(feature = "upload-sinks")]
 pub mod s3;
-#[cfg(feature = "upload-sinks")]
 pub mod sftp;
 pub mod sink;
-#[cfg(feature = "upload-sinks")]
 pub mod webdav;
 
-#[cfg(feature = "upload-sinks")]
 pub use manager::{JobStatus, UploadJob, UploadSinkManager};
 pub use rules::{RuleInput, RuleMatch, UploadRule};
 pub use sink::{

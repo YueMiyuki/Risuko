@@ -3,8 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use network_interface::{NetworkInterface, NetworkInterfaceConfig};
-use parking_lot::Mutex;
+use risuko_util::sync::Mutex;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -196,7 +195,7 @@ async fn discover_and_map(
     if endpoints.is_empty() {
         return Ok(0);
     }
-    let mut ifaces: Option<Vec<NetworkInterface>> = None;
+    let mut ifaces: Option<Vec<crate::net::LocalIfaceAddr>> = None;
     for ep in endpoints {
         let root = match fetch_root_desc(&ep.location).await {
             Ok(r) => r,
@@ -210,7 +209,7 @@ async fn discover_and_map(
         };
         let gateway = *ep.received_from.ip();
         let Some(local_ip) = route_local_ipv4(gateway).or_else(|| {
-            let list = ifaces.get_or_insert_with(|| NetworkInterface::show().unwrap_or_default());
+            let list = ifaces.get_or_insert_with(crate::net::local_interfaces);
             pick_local_ipv4(list, gateway)
         }) else {
             continue;
@@ -583,27 +582,25 @@ fn route_local_ipv4(gateway: Ipv4Addr) -> Option<Ipv4Addr> {
     }
 }
 
-fn pick_local_ipv4(ifaces: &[NetworkInterface], gateway: Ipv4Addr) -> Option<Ipv4Addr> {
+fn pick_local_ipv4(ifaces: &[crate::net::LocalIfaceAddr], gateway: Ipv4Addr) -> Option<Ipv4Addr> {
     let gw_bits = u32::from_be_bytes(gateway.octets());
     let mut fallback: Option<Ipv4Addr> = None;
-    for nic in ifaces {
-        for addr in &nic.addr {
-            if let std::net::IpAddr::V4(ip) = addr.ip() {
-                if ip.is_loopback() {
-                    continue;
-                }
-                let ip_bits = u32::from_be_bytes(ip.octets());
-                let mask = match addr.netmask() {
-                    Some(std::net::IpAddr::V4(mask)) if !mask.is_unspecified() => {
-                        u32::from_be_bytes(mask.octets())
-                    }
-                    _ => 0xffff_ff00,
-                };
-                if (ip_bits & mask) == (gw_bits & mask) {
-                    return Some(ip);
-                }
-                fallback.get_or_insert(ip);
+    for iface in ifaces {
+        if let std::net::IpAddr::V4(ip) = iface.ip {
+            if ip.is_loopback() {
+                continue;
             }
+            let ip_bits = u32::from_be_bytes(ip.octets());
+            let mask = match iface.netmask {
+                Some(std::net::IpAddr::V4(mask)) if !mask.is_unspecified() => {
+                    u32::from_be_bytes(mask.octets())
+                }
+                _ => 0xffff_ff00,
+            };
+            if (ip_bits & mask) == (gw_bits & mask) {
+                return Some(ip);
+            }
+            fallback.get_or_insert(ip);
         }
     }
     fallback

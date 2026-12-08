@@ -16,29 +16,21 @@ use crate::engine::usenet_transport::{
     canonical_message_id, NntpConnection, NntpError, ProviderConnectionCapacityRegistry,
     ProviderConnectionLease, ProviderPool,
 };
-use fs4::{FileExt, TryLockError};
+#[cfg(test)]
+use crate::engine::EmptyUsenetCredentialResolver;
 use risuko_bt::limiter::Throttle;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
-
-#[derive(Default)]
-pub struct AnonymousCredentialResolver;
-
-#[async_trait::async_trait]
-impl UsenetCredentialResolver for AnonymousCredentialResolver {
-    async fn resolve(&self, _profile_id: &str) -> Result<Option<UsenetCredentials>, String> {
-        Ok(None)
-    }
-}
 
 const WARNING_CLEANUP_INCOMPLETE: &str = "cleanup-incomplete";
 const WARNING_PAR2_UNVERIFIED: &str = "par2-unverified";
@@ -1437,7 +1429,10 @@ async fn reserve_output_path(
         }
     }
     for _ in 0..100 {
-        let candidate = destination.join(format!("{name}.{}", uuid::Uuid::new_v4().simple()));
+        let candidate = destination.join(format!(
+            "{name}.{}",
+            risuko_util::format_uuid_v4_simple(rand::random())
+        ));
         if output_slot_is_available(&candidate).await? {
             if let Some(reservation) = try_reserve_output(&candidate).await? {
                 if output_slot_is_available(&candidate).await? {
@@ -1474,7 +1469,7 @@ async fn try_reserve_output(output: &Path) -> Result<Option<OutputReservation>, 
             .truncate(false)
             .open(&lock_path)
             .map_err(|error| format!("open Usenet output lock {}: {error}", lock_path.display()))?;
-        match FileExt::try_lock(&lock_file) {
+        match lock_file.try_lock() {
             Ok(()) => Ok(Some(OutputReservation {
                 output,
                 _lock_path: lock_path,
@@ -1647,14 +1642,15 @@ mod tests {
         .expect("fake resolver did not receive the expected call");
     }
 
-    #[async_trait::async_trait]
     impl UsenetCredentialResolver for RecordingResolver {
-        async fn resolve(&self, profile_id: &str) -> Result<Option<UsenetCredentials>, String> {
-            self.calls
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(profile_id.to_string());
-            Ok(self.credentials.get(profile_id).cloned())
+        fn resolve<'a>(&'a self, profile_id: &'a str) -> crate::engine::usenet::ResolveFuture<'a> {
+            Box::pin(async move {
+                self.calls
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(profile_id.to_string());
+                Ok(self.credentials.get(profile_id).cloned())
+            })
         }
     }
 
@@ -3605,7 +3601,7 @@ mod tests {
                 total.clone(),
                 Arc::new(AtomicU64::new(0)),
                 CancellationToken::new(),
-                Arc::new(AnonymousCredentialResolver),
+                Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
                 Throttle::unlimited(),
                 None,
@@ -3677,7 +3673,7 @@ mod tests {
                 Arc::new(AtomicU64::new(0)),
                 received.clone(),
                 CancellationToken::new(),
-                Arc::new(AnonymousCredentialResolver),
+                Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
                 Throttle::unlimited(),
                 None,
@@ -4026,7 +4022,7 @@ mod tests {
                         Arc::new(AtomicU64::new(0)),
                         Arc::new(AtomicU64::new(0)),
                         CancellationToken::new(),
-                        Arc::new(AnonymousCredentialResolver),
+                        Arc::new(EmptyUsenetCredentialResolver),
                         Arc::new(ProviderConnectionCapacityRegistry::default()),
                         Throttle::unlimited(),
                         None,

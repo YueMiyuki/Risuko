@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::traits::{EventSink, StorageBackend};
 
@@ -77,7 +76,7 @@ pub struct UploadJob {
 pub struct UploadSinkManager {
     store: Arc<RwLock<UploadStore>>,
     storage: Arc<dyn StorageBackend>,
-    event_sink: StdMutex<Arc<dyn EventSink>>,
+    event_sink: Arc<dyn EventSink>,
     jobs: Arc<Mutex<HashMap<String, UploadJob>>>,
     active: Arc<Mutex<HashMap<String, watch::Receiver<UploadProgress>>>>,
     cancels: Arc<Mutex<HashMap<String, CancellationToken>>>,
@@ -93,18 +92,12 @@ impl UploadSinkManager {
                 ..Default::default()
             })),
             storage,
-            event_sink: StdMutex::new(event_sink),
+            event_sink,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             active: Arc::new(Mutex::new(HashMap::new())),
             cancels: Arc::new(Mutex::new(HashMap::new())),
             semaphore: Arc::new(RwLock::new(Arc::new(Semaphore::new(default_concurrency())))),
             sink_runtimes: StdMutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn set_event_sink(&self, sink: Arc<dyn EventSink>) {
-        if let Ok(mut s) = self.event_sink.lock() {
-            *s = sink;
         }
     }
 
@@ -194,7 +187,7 @@ impl UploadSinkManager {
 
     pub async fn add_sink(&self, mut record: UploadSinkRecord) -> Result<UploadSinkRecord, String> {
         if record.id.is_empty() {
-            record.id = Uuid::new_v4().to_string();
+            record.id = risuko_util::format_uuid_v4(rand::random());
         }
         record.created_at = now_secs();
         let _ = build_sink_runtime(&record.config)?;
@@ -256,29 +249,9 @@ impl UploadSinkManager {
         self.save().await
     }
 
-    pub async fn set_max_concurrency(&self, n: usize) -> Result<(), String> {
-        let n = n.clamp(1, 16);
-        let prev = {
-            let mut s = self.store.write().await;
-            std::mem::replace(&mut s.max_concurrency, n)
-        };
-        let sem = self.semaphore.read().await.clone();
-        if n > prev {
-            sem.add_permits(n - prev);
-        } else if n < prev {
-            let retire = (prev - n) as u32;
-            tokio::spawn(async move {
-                if let Ok(permits) = sem.acquire_many_owned(retire).await {
-                    permits.forget();
-                }
-            });
-        }
-        self.save().await
-    }
-
     pub async fn add_rule(&self, mut rule: UploadRule) -> Result<UploadRule, String> {
         if rule.id.is_empty() {
-            rule.id = Uuid::new_v4().to_string();
+            rule.id = risuko_util::format_uuid_v4(rand::random());
         }
         let mut s = self.store.write().await;
         if !s.sinks.iter().any(|x| x.id == rule.sink_id) {
@@ -407,7 +380,7 @@ impl UploadSinkManager {
             sink_record.post_action = PostUploadAction::Keep;
         }
 
-        let job_id = Uuid::new_v4().to_string();
+        let job_id = risuko_util::format_uuid_v4(rand::random());
         let job = UploadJob {
             id: job_id.clone(),
             gid: gid.to_string(),
@@ -685,12 +658,8 @@ impl UploadSinkManager {
     }
 
     fn emit_event(&self, name: &str, job: &UploadJob) {
-        let sink = match self.event_sink.lock() {
-            Ok(g) => g.clone(),
-            Err(p) => p.into_inner().clone(),
-        };
         match serde_json::to_value(job) {
-            Ok(v) => sink.emit(name, v),
+            Ok(v) => self.event_sink.emit(name, v),
             Err(e) => tracing::warn!("upload event serialize failed: {e}"),
         }
     }
@@ -764,7 +733,10 @@ async fn free_destination(path: PathBuf) -> PathBuf {
             return candidate;
         }
     }
-    path.with_file_name(format!("{stem}.{}", Uuid::new_v4().simple()))
+    path.with_file_name(format!(
+        "{stem}.{}",
+        risuko_util::format_uuid_v4_simple(rand::random())
+    ))
 }
 
 fn upload_retry_delay(attempt: u32) -> std::time::Duration {
@@ -1382,15 +1354,6 @@ mod tests {
     }
 
     #[test]
-    fn set_max_concurrency_clamps_and_persists() {
-        let ctx = test_manager();
-        let mgr = &ctx.mgr;
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(mgr.set_max_concurrency(0)).unwrap();
-        rt.block_on(mgr.set_max_concurrency(100)).unwrap();
-    }
-
-    #[test]
     fn load_and_save_round_trip() {
         let dir = TempDir::new().unwrap();
         let storage: Arc<dyn crate::traits::StorageBackend> =
@@ -1602,26 +1565,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn resize_keeps_single_semaphore_within_limit() {
-        let ctx = test_manager();
-        let mgr = &ctx.mgr;
-        let sem = mgr.semaphore.read().await.clone();
-        let held = sem.clone().acquire_many_owned(2).await.unwrap();
-        mgr.set_max_concurrency(1).await.unwrap();
-        assert_eq!(sem.available_permits(), 0);
-        drop(held);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while sem.available_permits() != 1 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        mgr.set_max_concurrency(4).await.unwrap();
-        assert_eq!(sem.available_permits(), 4);
-    }
-
     enum Reply {
         Done,
         Transient,
@@ -1640,29 +1583,30 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl UploadSink for ScriptedSink {
-        async fn upload(
-            &self,
-            file: &UploadFile,
-            ctl: &UploadControl,
-        ) -> Result<String, UploadError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let reply = self.script.lock().unwrap().pop_front();
-            match reply {
-                Some(Reply::Done) => Ok(format!("scripted://{}", file.remote_relative)),
-                Some(Reply::Transient) => Err(UploadError::transient("connection reset")),
-                Some(Reply::Fatal) => Err(UploadError::fatal("permission denied")),
-                Some(Reply::Hang) => {
-                    ctl.cancel.cancelled().await;
-                    Err(UploadError::fatal("cancelled"))
+        fn upload<'a>(
+            &'a self,
+            file: &'a UploadFile,
+            ctl: &'a UploadControl,
+        ) -> crate::engine::upload::sink::UploadFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let reply = self.script.lock().unwrap().pop_front();
+                match reply {
+                    Some(Reply::Done) => Ok(format!("scripted://{}", file.remote_relative)),
+                    Some(Reply::Transient) => Err(UploadError::transient("connection reset")),
+                    Some(Reply::Fatal) => Err(UploadError::fatal("permission denied")),
+                    Some(Reply::Hang) => {
+                        ctl.cancel.cancelled().await;
+                        Err(UploadError::fatal("cancelled"))
+                    }
+                    None => Err(UploadError::fatal("unscripted upload")),
                 }
-                None => Err(UploadError::fatal("unscripted upload")),
-            }
+            })
         }
 
-        async fn test(&self) -> Result<(), String> {
-            Ok(())
+        fn test<'a>(&'a self) -> crate::engine::upload::sink::TestFuture<'a> {
+            Box::pin(async { Ok(()) })
         }
     }
 
@@ -1707,11 +1651,8 @@ mod tests {
         }
 
         async fn limit_to_one(&self) {
-            self.mgr.set_max_concurrency(1).await.unwrap();
-            let sem = self.mgr.semaphore.read().await.clone();
-            while sem.available_permits() != 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            self.mgr.store.write().await.max_concurrency = 1;
+            *self.mgr.semaphore.write().await = Arc::new(Semaphore::new(1));
         }
 
         fn local(&self, name: &str) -> PathBuf {

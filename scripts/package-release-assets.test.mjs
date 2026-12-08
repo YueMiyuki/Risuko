@@ -80,10 +80,16 @@ test("packages macOS updater and DMG under canonical names", () => {
 			readFileSync(join(outputDir, result.updaterSignature), "utf8"),
 			"mac-signature",
 		);
+
+		const envFile = join(root, "github-env");
+		writeGithubEnvironment(result, envFile);
+		const envText = readFileSync(envFile, "utf8");
+		assert.match(envText, /EXTRA_APP_ASSETS<<RISUKO_RELEASE_ASSETS/);
+		assert.match(envText, /Risuko_0\.6\.0_darwin_arm64\.dmg\.sha256/);
 	});
 });
 
-test("does not list a duplicate plain AppImage when it is the updater payload", () => {
+test("packages Linux AppImage, DEB, and RPM under canonical names", () => {
 	withFixture((root) => {
 		const bundleDir = join(root, "bundle");
 		const outputDir = join(root, "out");
@@ -108,7 +114,6 @@ test("does not list a duplicate plain AppImage when it is the updater payload", 
 		});
 
 		assert.equal(result.appAsset, "Risuko_0.6.0_linux_x64.AppImage");
-		assert.equal(result.plainAppImageAsset, "");
 		assert.deepEqual(result.extraAssets, []);
 		assert.deepEqual(result.linuxPackages, [
 			"Risuko_0.6.0_linux_x64.deb",
@@ -117,55 +122,6 @@ test("does not list a duplicate plain AppImage when it is the updater payload", 
 		assert.equal(
 			readFileSync(join(outputDir, result.appAsset), "utf8"),
 			"linux-appimage",
-		);
-	});
-});
-
-test("adds a distinct plain AppImage and checksum slot for tarball updater payloads", () => {
-	withFixture((root) => {
-		const bundleDir = join(root, "bundle");
-		const outputDir = join(root, "out");
-		write(join(bundleDir, "appimage", "Risuko.AppImage"), "plain-appimage");
-		write(
-			join(bundleDir, "updater", "Risuko.AppImage.tar.gz"),
-			"updater-tarball",
-		);
-		write(
-			join(bundleDir, "updater", "Risuko.AppImage.tar.gz.sig"),
-			"tarball-signature",
-		);
-		write(join(bundleDir, "deb", "risuko.deb"), "linux-deb");
-		write(join(bundleDir, "rpm", "risuko.rpm"), "linux-rpm");
-
-		const result = packageReleaseAssets({
-			root,
-			bundleDir,
-			outputDir,
-			platform: "linux/arm64",
-			target: "aarch64-unknown-linux-gnu",
-			tagged: true,
-			version: "0.6.0",
-		});
-
-		assert.equal(result.appAsset, "Risuko_0.6.0_linux_arm64.AppImage.tar.gz");
-		assert.equal(
-			result.plainAppImageAsset,
-			"Risuko_0.6.0_linux_arm64.AppImage",
-		);
-		assert.deepEqual(result.extraAssets.slice(0, 2), [
-			"Risuko_0.6.0_linux_arm64.AppImage",
-			"Risuko_0.6.0_linux_arm64.AppImage.sha256",
-		]);
-
-		const envFile = join(root, "github-env");
-		writeGithubEnvironment(result, envFile);
-		assert.match(
-			readFileSync(envFile, "utf8"),
-			/EXTRA_APP_ASSETS<<RISUKO_RELEASE_ASSETS/,
-		);
-		assert.match(
-			readFileSync(envFile, "utf8"),
-			/Risuko_0\.6\.0_linux_arm64\.AppImage\.sha256/,
 		);
 	});
 });

@@ -15,49 +15,41 @@ risuko-bt = { workspace = true }
 risuko-http = { workspace = true }
 risuko-util = { workspace = true }
 risuko-share = { workspace = true }
-risuko-cookies = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
-tracing-appender = "0.2"
 base64 = "0.23"
 percent-encoding = "2"
 sha2 = "0.11"
 rand = "0.10"
-keyring-core = "1"
-fs4 = "1"
-async-trait = "0.1"
-futures-util = "0.3"
-futures-channel = "0.3"
-directories = "6"
 flate2 = "1"
 qrcode = { version = "0.15", default-features = false }
 sys-locale = "0.3"
-uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
+
+[target.'cfg(any(target_os = "macos", target_os = "ios", target_os = "windows"))'.dependencies]
+keyring-core = "1"
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-native-keyring-store = "1"
+windows-native-keyring-store = { version = "1", default-features = false }
 windows-sys = { version = "0.61", features = [
-	"Win32_Foundation",
 	"Win32_Storage_FileSystem",
 ] }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
 oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
 futures-lite = "2.6"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 risuko-cli = { workspace = true }
+risuko-cookies = { workspace = true }
 clap = { workspace = true }
+dirs = "6"
 trash = "5"
 open = "5"
 

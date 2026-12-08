@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use risuko_util::sync::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
@@ -17,14 +17,10 @@ const SSH_FXP_VERSION: u8 = 2;
 const SSH_FXP_OPEN: u8 = 3;
 const SSH_FXP_CLOSE: u8 = 4;
 const SSH_FXP_READ: u8 = 5;
-#[cfg(feature = "upload-sinks")]
 const SSH_FXP_WRITE: u8 = 6;
-#[cfg(feature = "upload-sinks")]
 const SSH_FXP_REMOVE: u8 = 13;
-#[cfg(feature = "upload-sinks")]
 const SSH_FXP_MKDIR: u8 = 14;
 const SSH_FXP_STAT: u8 = 17;
-#[cfg(feature = "upload-sinks")]
 const SSH_FXP_RENAME: u8 = 18;
 const SSH_FXP_STATUS: u8 = 101;
 const SSH_FXP_HANDLE: u8 = 102;
@@ -45,11 +41,8 @@ pub struct OpenFlags(u32);
 
 impl OpenFlags {
     pub const READ: Self = Self(0x0000_0001);
-    #[cfg(feature = "upload-sinks")]
     pub const WRITE: Self = Self(0x0000_0002);
-    #[cfg(feature = "upload-sinks")]
     pub const CREATE: Self = Self(0x0000_0008);
-    #[cfg(feature = "upload-sinks")]
     pub const TRUNCATE: Self = Self(0x0000_0010);
 }
 
@@ -93,12 +86,9 @@ impl StatusCode {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct Status {
-    pub id: u32,
     pub status_code: StatusCode,
     pub error_message: String,
-    pub language_tag: String,
 }
 
 impl fmt::Display for Status {
@@ -112,7 +102,6 @@ impl fmt::Display for Status {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[allow(dead_code)]
 pub enum SftpError {
     #[error("SFTP status: {0}")]
     Status(Status),
@@ -129,21 +118,17 @@ pub enum SftpError {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-#[allow(dead_code)]
 pub struct Limits {
     pub packet_len: Option<u64>,
     pub read_len: Option<u64>,
     pub write_len: Option<u64>,
-    pub open_handles: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-#[allow(dead_code)]
 pub struct LimitsExtension {
     pub max_packet_len: u64,
     pub max_read_len: u64,
     pub max_write_len: u64,
-    pub max_open_handles: u64,
 }
 
 impl From<LimitsExtension> for Limits {
@@ -152,7 +137,6 @@ impl From<LimitsExtension> for Limits {
             packet_len: (ext.max_packet_len > 0).then_some(ext.max_packet_len),
             read_len: (ext.max_read_len > 0).then_some(ext.max_read_len),
             write_len: (ext.max_write_len > 0).then_some(ext.max_write_len),
-            open_handles: (ext.max_open_handles > 0).then_some(ext.max_open_handles),
         }
     }
 }
@@ -161,12 +145,6 @@ impl From<LimitsExtension> for Limits {
 pub struct FileAttributes {
     pub size: Option<u64>,
     pub mtime: Option<u32>,
-}
-
-impl FileAttributes {
-    pub fn empty() -> Self {
-        Self::default()
-    }
 }
 
 pub struct Version {
@@ -426,11 +404,14 @@ impl RawSftpSession {
             SSH_FXP_EXTENDED_REPLY => {
                 let mut cur = Cursor::new(&body);
                 let _id = cur.read_u32()?;
+                let max_packet_len = cur.read_u64()?;
+                let max_read_len = cur.read_u64()?;
+                let max_write_len = cur.read_u64()?;
+                let _max_open_handles = cur.read_u64()?;
                 Ok(LimitsExtension {
-                    max_packet_len: cur.read_u64()?,
-                    max_read_len: cur.read_u64()?,
-                    max_write_len: cur.read_u64()?,
-                    max_open_handles: cur.read_u64()?,
+                    max_packet_len,
+                    max_read_len,
+                    max_write_len,
                 })
             }
             SSH_FXP_STATUS => Err(parse_status(&body)),
@@ -456,12 +437,7 @@ impl RawSftpSession {
         }
     }
 
-    pub async fn open(
-        &self,
-        path: &str,
-        flags: OpenFlags,
-        _attrs: FileAttributes,
-    ) -> Result<HandleReply, SftpError> {
+    pub async fn open(&self, path: &str, flags: OpenFlags) -> Result<HandleReply, SftpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut buf = PacketBuilder::new(SSH_FXP_OPEN, id);
         buf.put_str(path);
@@ -516,7 +492,6 @@ impl RawSftpSession {
         }
     }
 
-    #[cfg(feature = "upload-sinks")]
     pub async fn write(&self, handle: &[u8], offset: u64, data: &[u8]) -> Result<(), SftpError> {
         if let Some(max) = self.limits.lock().write_len {
             if data.len() as u64 > max {
@@ -532,8 +507,7 @@ impl RawSftpSession {
         expect_ok_status(kind, &body)
     }
 
-    #[cfg(feature = "upload-sinks")]
-    pub async fn mkdir(&self, path: &str, _attrs: FileAttributes) -> Result<(), SftpError> {
+    pub async fn mkdir(&self, path: &str) -> Result<(), SftpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut buf = PacketBuilder::new(SSH_FXP_MKDIR, id);
         buf.put_str(path);
@@ -542,7 +516,6 @@ impl RawSftpSession {
         expect_ok_status(kind, &body)
     }
 
-    #[cfg(feature = "upload-sinks")]
     pub async fn remove(&self, path: &str) -> Result<(), SftpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut buf = PacketBuilder::new(SSH_FXP_REMOVE, id);
@@ -551,7 +524,6 @@ impl RawSftpSession {
         expect_ok_status(kind, &body)
     }
 
-    #[cfg(feature = "upload-sinks")]
     pub async fn rename(&self, old: &str, new: &str) -> Result<(), SftpError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut buf = PacketBuilder::new(SSH_FXP_RENAME, id);
@@ -562,7 +534,6 @@ impl RawSftpSession {
     }
 }
 
-#[cfg(feature = "upload-sinks")]
 pub fn encode_write_packet(id: u32, handle: &[u8], offset: u64, data: &[u8]) -> Vec<u8> {
     let body_len = 1 + 4 + 4 + handle.len() + 8 + 4 + data.len();
     let mut out = Vec::with_capacity(4 + body_len);
@@ -600,19 +571,17 @@ fn expect_ok_status(kind: u8, body: &[u8]) -> Result<(), SftpError> {
 
 fn parse_status(body: &[u8]) -> SftpError {
     let mut cur = Cursor::new(body);
-    let Ok(id) = cur.read_u32() else {
+    let Ok(_id) = cur.read_u32() else {
         return SftpError::UnexpectedPacket;
     };
     let Ok(code) = cur.read_u32() else {
         return SftpError::UnexpectedPacket;
     };
     let error_message = cur.read_string().unwrap_or_default();
-    let language_tag = cur.read_string().unwrap_or_default();
+    let _language_tag = cur.read_string().unwrap_or_default();
     SftpError::Status(Status {
-        id,
         status_code: StatusCode::from_u32(code),
         error_message,
-        language_tag,
     })
 }
 

@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use risuko_core::cookie_ops::RetryWithCookiesPayload;
-use risuko_core::engine::stats::DownloadStatsQuery;
 use risuko_core::engine::usenet::{UsenetCredentials, UsenetProviderProfile};
 use risuko_core::health::HealthPlatformContext;
 use risuko_core::i18n::{is_rtl, AVAILABLE_LOCALES};
@@ -155,31 +154,15 @@ pub async fn dispatch_call(
             let options = params.get("options").cloned();
             to_val(core.add_metalink_files(paths, options).await?)
         }
-        "resolve_torrent_path" => {
-            let path = req_str(&params, "path")?;
-            let force_preview = opt_bool(&params, "forcePreview", false);
-            let parent_path = params.get("parentPath").and_then(Value::as_str);
-            let offset = opt_u64(&params, "offset", 0) as usize;
-            let limit = params
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
-            to_val(core.resolve_torrent_path(path, force_preview, parent_path, offset, limit)?)
-        }
         "resolve_magnet" => {
             let uri = req_str(&params, "uri")?;
             let options = params.get("options").cloned();
             core.resolve_magnet(uri, options).await
         }
         "pause_task" => Ok(json!({ "gid": core.pause_task(req_str(&params, "gid")?).await? })),
+        "stop_seeding" => Ok(json!({ "gid": core.stop_seeding(req_str(&params, "gid")?).await? })),
         "unpause_task" => Ok(json!({ "gid": core.unpause_task(req_str(&params, "gid")?).await? })),
         "restart_task" => Ok(json!({ "gid": core.restart_task(req_str(&params, "gid")?).await? })),
-        "remove_task" => {
-            let gid = req_str(&params, "gid")?;
-            let delete_files = opt_bool(&params, "deleteFiles", false);
-            core.remove_task(gid, delete_files).await?;
-            Ok(json!({ "ok": true }))
-        }
         "batch_pause" => {
             let gids = opt_string_vec(&params, "gids");
             core.batch_pause(&gids).await?;
@@ -202,17 +185,6 @@ pub async fn dispatch_call(
         }
         "unpause_all" => {
             core.unpause_all().await?;
-            Ok(json!({ "ok": true }))
-        }
-        "purge_download_result" => {
-            core.purge_download_result().await?;
-            Ok(json!({ "ok": true }))
-        }
-        "reorder_tasks" => {
-            let gids = opt_string_vec(&params, "gids");
-            let target_gid = req_str(&params, "targetGid")?.to_string();
-            let after = opt_bool(&params, "after", false);
-            core.reorder_tasks(gids, target_gid, after).await?;
             Ok(json!({ "ok": true }))
         }
         "set_task_schedule" => {
@@ -242,17 +214,6 @@ pub async fn dispatch_call(
             Ok(json!({ "ok": true }))
         }
         "toggle_engine_mode" => to_val(core.toggle_engine_mode().await?),
-        "record_history_directory" => {
-            core.record_history_directory(req_str(&params, "dir")?)
-                .await?;
-            Ok(json!({ "ok": true }))
-        }
-        "toggle_favorite_directory" => {
-            let fav = core
-                .toggle_favorite_directory(req_str(&params, "dir")?)
-                .await?;
-            Ok(json!({ "favorite": fav }))
-        }
         "sync_trackers" => {
             let mut urls = opt_string_vec(&params, "urls");
             if urls.is_empty() {
@@ -269,43 +230,29 @@ pub async fn dispatch_call(
             let query = opt_str(&params, "query");
             to_val(core.search_preferences(query, false))
         }
-        "get_download_stats" => {
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            let start = params
-                .get("start")
-                .and_then(Value::as_i64)
-                .unwrap_or_else(|| now_secs.saturating_sub(30 * 24 * 60 * 60));
-            let end = params
-                .get("end")
-                .and_then(Value::as_i64)
-                .unwrap_or(now_secs);
-            let query = DownloadStatsQuery {
-                start,
-                end,
-                start_month: opt_str(&params, "startMonth")
-                    .if_empty_or("2020-01")
-                    .to_string(),
-                end_month: opt_str(&params, "endMonth")
-                    .if_empty_or("2099-12")
-                    .to_string(),
-            };
-            to_val(core.get_download_stats(query).await?)
-        }
         "get_stats_timeline" => {
             let preset = StatsPreset::from_tag(opt_str(&params, "preset"));
             to_val(core.get_stats_timeline(preset).await?)
         }
         "run_health_checks" => {
             let slow = opt_bool(&params, "slowProbes", false);
+            let categories = params
+                .get("categories")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                });
             let platform = HealthPlatformContext {
                 autostart_enabled: None,
                 sleep_inhibit_active: false,
                 vault_enabled: false,
             };
-            to_val(core.run_health_checks(None, slow, platform).await?)
+            to_val(
+                core.run_health_checks(categories.as_deref(), slow, platform)
+                    .await?,
+            )
         }
         "list_log_files" => to_val(core.list_log_files()?),
         "read_log_file" => {
@@ -319,7 +266,6 @@ pub async fn dispatch_call(
             to_val(core.read_log_file(name, levels.as_deref(), search)?)
         }
         "auth_snapshot" => to_val(core.auth_snapshot()),
-        "fetch_server_config" => to_val(core.fetch_server_config().await?),
         "request_otp" => {
             let sent = core.request_otp(req_str(&params, "email")?).await?;
             Ok(json!({ "sent": sent }))
@@ -351,6 +297,10 @@ pub async fn dispatch_call(
         "share_lookup_code" => {
             let input = parse_share_input(req_str(&params, "input")?);
             to_val(core.share_lookup_code(&input).await?)
+        }
+        "share_resolve_id" => {
+            let share_id = req_str(&params, "shareId")?;
+            to_val(core.share_resolve_id(share_id).await?)
         }
         "share_start_receive" => {
             let session: ResolvedShareSession = serde_json::from_value(
@@ -395,16 +345,6 @@ pub async fn dispatch_call(
             let res = core.usenet_test_profile(profile, inline).await;
             Ok(json!({ "message": res? }))
         }
-        "list_upload_sinks" => to_val(core.list_upload_sinks().await),
-        "list_cookie_entries" => to_val(core.list_cookie_entries().await?),
-        "delete_cookie_entry" => {
-            let ok = core.delete_cookie_entry(req_str(&params, "host")?).await?;
-            Ok(json!({ "deleted": ok }))
-        }
-        "clear_cookie_entries" => {
-            core.clear_cookie_entries().await?;
-            Ok(json!({ "ok": true }))
-        }
         "retry_with_cookies" => {
             let gid = req_str(&params, "gid")?;
             let payload: RetryWithCookiesPayload =
@@ -413,12 +353,12 @@ pub async fn dispatch_call(
             core.retry_with_cookies(gid, payload).await?;
             Ok(json!({ "ok": true }))
         }
-        "reset_session" => {
-            core.reset_session().await?;
+        "skip_cloudflare_host" => {
+            core.skip_cloudflare_host(req_str(&params, "host")?);
             Ok(json!({ "ok": true }))
         }
-        "factory_reset" => {
-            core.factory_reset().await?;
+        "reset_session" => {
+            core.reset_session().await?;
             Ok(json!({ "ok": true }))
         }
         "restart_engine" => {
@@ -430,20 +370,6 @@ pub async fn dispatch_call(
             Ok(json!({ "ok": true }))
         }
         other => Err(format!("unknown method: {other}")),
-    }
-}
-
-trait StrEmptyFallback {
-    fn if_empty_or<'a>(&'a self, fallback: &'a str) -> &'a str;
-}
-
-impl StrEmptyFallback for str {
-    fn if_empty_or<'a>(&'a self, fallback: &'a str) -> &'a str {
-        if self.trim().is_empty() {
-            fallback
-        } else {
-            self
-        }
     }
 }
 
@@ -482,6 +408,21 @@ mod tests {
             .await
             .expect("qr");
             assert!(qr.get("width").and_then(Value::as_u64).unwrap_or(0) > 10);
+
+            let health = dispatch_call(
+                &core,
+                "run_health_checks",
+                json!({ "slowProbes": false, "categories": ["general"] }),
+            )
+            .await
+            .expect("health");
+            assert_eq!(
+                health
+                    .get("categories")
+                    .and_then(Value::as_array)
+                    .map(Vec::len),
+                Some(1)
+            );
         });
     }
 }

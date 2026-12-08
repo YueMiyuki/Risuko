@@ -154,6 +154,24 @@ impl Response {
         serde_json::from_slice(&bytes).map_err(|e| Error::Decode(e.to_string()))
     }
 
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        let Some(body) = self.body.as_mut() else {
+            return Ok(None);
+        };
+        loop {
+            match with_deadline(self.deadline, body.frame()).await {
+                None => return Err(Error::Timeout),
+                Some(None) => return Ok(None),
+                Some(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Ok(Some(data));
+                    }
+                }
+                Some(Some(Err(err))) => return Err(err),
+            }
+        }
+    }
+
     pub fn bytes_stream(mut self) -> impl Stream<Item = Result<Bytes>> + Send + 'static {
         let body = self.body.take().expect("body already consumed");
         body.into_data_stream()

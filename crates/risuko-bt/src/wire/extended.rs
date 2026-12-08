@@ -44,8 +44,6 @@ pub struct ExtHandshake {
     pub yourip: Option<IpAddr>,
     pub reqq: Option<u32>,
     pub port: Option<u16>,
-    pub ipv4: Option<Ipv4Addr>,
-    pub ipv6: Option<Ipv6Addr>,
     pub prefers_encryption: Option<bool>,
     pub upload_only: Option<bool>,
 }
@@ -62,8 +60,6 @@ impl ExtHandshake {
             yourip: None,
             reqq: None,
             port: None,
-            ipv4: None,
-            ipv6: None,
             prefers_encryption: None,
             upload_only: None,
         }
@@ -92,18 +88,6 @@ impl ExtHandshake {
 
     pub fn with_reqq(mut self, reqq: u32) -> Self {
         self.reqq = Some(reqq);
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_ipv4(mut self, addr: Ipv4Addr) -> Self {
-        self.ipv4 = Some(addr);
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_ipv6(mut self, addr: Ipv6Addr) -> Self {
-        self.ipv6 = Some(addr);
         self
     }
 
@@ -139,12 +123,6 @@ impl ExtHandshake {
         }
         if let Some(port) = self.port {
             dict.push((b"p".to_vec(), Value::Int(port as i64)));
-        }
-        if let Some(ip) = &self.ipv4 {
-            dict.push((b"ipv4".to_vec(), Value::Bytes(ip.octets().to_vec())));
-        }
-        if let Some(ip) = &self.ipv6 {
-            dict.push((b"ipv6".to_vec(), Value::Bytes(ip.octets().to_vec())));
         }
         Bytes::from(encode_to_vec(&Value::Dict(dict)))
     }
@@ -190,18 +168,6 @@ impl ExtHandshake {
             .find(|(k, _)| k == b"p")
             .and_then(|(_, v)| v.as_int())
             .and_then(|n| u16::try_from(n).ok());
-        let ipv4 = dict
-            .iter()
-            .find(|(k, _)| k == b"ipv4")
-            .and_then(|(_, v)| v.as_bytes())
-            .and_then(|b| <[u8; 4]>::try_from(b).ok())
-            .map(Ipv4Addr::from);
-        let ipv6 = dict
-            .iter()
-            .find(|(k, _)| k == b"ipv6")
-            .and_then(|(_, v)| v.as_bytes())
-            .and_then(|b| <[u8; 16]>::try_from(b).ok())
-            .map(Ipv6Addr::from);
         let flag = |key: &[u8]| {
             dict.iter()
                 .find(|(k, _)| k == key)
@@ -215,8 +181,6 @@ impl ExtHandshake {
             yourip,
             reqq,
             port,
-            ipv4,
-            ipv6,
             prefers_encryption: flag(b"e"),
             upload_only: flag(b"upload_only"),
         })
@@ -228,15 +192,6 @@ impl ExtHandshake {
 
     pub fn ut_metadata_id(&self) -> Option<u8> {
         self.advertised_id(EXT_NAME_UT_METADATA)
-            .filter(|&id| id != 0)
-    }
-
-    pub fn ut_pex_id(&self) -> Option<u8> {
-        self.advertised_id(EXT_NAME_UT_PEX).filter(|&id| id != 0)
-    }
-
-    pub fn ut_holepunch_id(&self) -> Option<u8> {
-        self.advertised_id(EXT_NAME_UT_HOLEPUNCH)
             .filter(|&id| id != 0)
     }
 }
@@ -271,7 +226,6 @@ pub fn ut_metadata_reject(piece: i64) -> Bytes {
 pub struct UtMetadataMsg {
     pub msg_type: i64,
     pub piece: i64,
-    pub total_size: Option<i64>,
     pub block: Bytes,
 }
 
@@ -290,14 +244,9 @@ pub fn parse_ut_metadata(payload: Bytes) -> Option<UtMetadataMsg> {
         .iter()
         .find(|(k, _)| k == b"piece")
         .and_then(|(_, v)| v.as_int())?;
-    let total_size = dict
-        .iter()
-        .find(|(k, _)| k == b"total_size")
-        .and_then(|(_, v)| v.as_int());
     Some(UtMetadataMsg {
         msg_type,
         piece,
-        total_size,
         block,
     })
 }
@@ -567,7 +516,6 @@ mod tests {
         )]));
         let parsed = ExtHandshake::decode(&payload).unwrap();
         assert_eq!(parsed.advertised_id(EXT_NAME_UT_PEX), Some(0));
-        assert_eq!(parsed.ut_pex_id(), None);
         assert_eq!(parsed.ut_metadata_id(), Some(2));
         assert_eq!(parsed.advertised_id(EXT_NAME_UT_HOLEPUNCH), None);
         assert_eq!(parsed.upload_only, None);
@@ -593,7 +541,7 @@ mod tests {
         let bytes = out.encode();
         let parsed = ExtHandshake::decode(&bytes).unwrap();
         assert_eq!(parsed.ut_metadata_id(), Some(3));
-        assert_eq!(parsed.ut_pex_id(), Some(4));
+        assert_eq!(parsed.advertised_id(EXT_NAME_UT_PEX), Some(4));
         assert_eq!(parsed.metadata_size, Some(1024));
         assert!(parsed.client.is_some());
     }
@@ -662,7 +610,6 @@ mod tests {
         let parsed = parse_ut_metadata(bytes).unwrap();
         assert_eq!(parsed.msg_type, ut_metadata_type::DATA);
         assert_eq!(parsed.piece, 2);
-        assert_eq!(parsed.total_size, Some(1_000_000));
         assert_eq!(parsed.block.as_ref(), data.as_slice());
     }
 
@@ -705,15 +652,10 @@ mod tests {
     }
 
     #[test]
-    fn advertised_addresses_and_port_round_trip() {
-        let out = ExtHandshake::new_outgoing(3, 4, None)
-            .with_port(51413)
-            .with_ipv4("198.51.100.7".parse().unwrap())
-            .with_ipv6("2001:db8::7".parse().unwrap());
+    fn advertised_port_round_trip() {
+        let out = ExtHandshake::new_outgoing(3, 4, None).with_port(51413);
         let parsed = ExtHandshake::decode(&out.encode()).unwrap();
         assert_eq!(parsed.port, Some(51413));
-        assert_eq!(parsed.ipv4, Some("198.51.100.7".parse().unwrap()));
-        assert_eq!(parsed.ipv6, Some("2001:db8::7".parse().unwrap()));
     }
 
     #[test]
@@ -721,16 +663,16 @@ mod tests {
         let out = ExtHandshake::new_outgoing(3, 4, None).with_holepunch(5);
         let bytes = out.encode();
         let parsed = ExtHandshake::decode(&bytes).unwrap();
-        assert_eq!(parsed.ut_holepunch_id(), Some(5));
+        assert_eq!(parsed.advertised_id(EXT_NAME_UT_HOLEPUNCH), Some(5));
         assert_eq!(parsed.ut_metadata_id(), Some(3));
-        assert_eq!(parsed.ut_pex_id(), Some(4));
+        assert_eq!(parsed.advertised_id(EXT_NAME_UT_PEX), Some(4));
     }
 
     #[test]
     fn holepunch_handshake_absent_when_not_advertised() {
         let out = ExtHandshake::new_outgoing(3, 4, None);
         let parsed = ExtHandshake::decode(&out.encode()).unwrap();
-        assert_eq!(parsed.ut_holepunch_id(), None);
+        assert_eq!(parsed.advertised_id(EXT_NAME_UT_HOLEPUNCH), None);
     }
 
     #[test]

@@ -2,7 +2,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt};
 use hmac::digest::KeyInit;
 use hmac::{Hmac, Mac};
@@ -506,135 +505,142 @@ impl S3Sink {
     }
 }
 
-#[async_trait]
 impl UploadSink for S3Sink {
-    async fn upload(&self, file: &UploadFile, ctl: &UploadControl) -> Result<String, UploadError> {
-        if ctl.cancel.is_cancelled() {
-            return Err(UploadError::fatal("cancelled"));
-        }
-        let safe_rel =
-            validate_remote_relative(&file.remote_relative).map_err(UploadError::fatal)?;
-        ensure_local_readable(&file.local_path).await?;
+    fn upload<'a>(
+        &'a self,
+        file: &'a UploadFile,
+        ctl: &'a UploadControl,
+    ) -> super::sink::UploadFuture<'a> {
+        Box::pin(async move {
+            if ctl.cancel.is_cancelled() {
+                return Err(UploadError::fatal("cancelled"));
+            }
+            let safe_rel =
+                validate_remote_relative(&file.remote_relative).map_err(UploadError::fatal)?;
+            ensure_local_readable(&file.local_path).await?;
 
-        if file.size > MULTIPART_THRESHOLD {
-            let mut safe_file = file.clone();
-            safe_file.remote_relative = safe_rel;
-            return self.upload_multipart(&safe_file, ctl).await;
-        }
+            if file.size > MULTIPART_THRESHOLD {
+                let mut safe_file = file.clone();
+                safe_file.remote_relative = safe_rel;
+                return self.upload_multipart(&safe_file, ctl).await;
+            }
 
-        let key = self.object_key(&safe_rel);
-        let url = self.object_url(&key).map_err(UploadError::fatal)?;
+            let key = self.object_key(&safe_rel);
+            let url = self.object_url(&key).map_err(UploadError::fatal)?;
 
-        let now = chrono_now_utc();
-        let amz_date = now.0;
-        let datestamp = now.1;
+            let now = chrono_now_utc();
+            let amz_date = now.0;
+            let datestamp = now.1;
 
-        let auth = self.sign_put(&url, &amz_date, &datestamp);
-        let total = file.size;
-        let progress = ctl.clone();
-        let hb = Heartbeat::new();
-        let hb_cb = hb.clone();
-        let body = risuko_http::file_stream_body_with_progress(
-            file.local_path.clone(),
-            move |sent| {
-                hb_cb.touch();
-                progress.report(sent.min(total), total)
-            },
-            Some(ctl.cancel.clone()),
-        );
+            let auth = self.sign_put(&url, &amz_date, &datestamp);
+            let total = file.size;
+            let progress = ctl.clone();
+            let hb = Heartbeat::new();
+            let hb_cb = hb.clone();
+            let body = risuko_http::file_stream_body_with_progress(
+                file.local_path.clone(),
+                move |sent| {
+                    hb_cb.touch();
+                    progress.report(sent.min(total), total)
+                },
+                Some(ctl.cancel.clone()),
+            );
 
-        let req = self
-            .client
-            .put(url.as_str())
-            .stream_body(body)
-            .header("host", self.canonical_host())
-            .header("x-amz-content-sha256", UNSIGNED)
-            .header("x-amz-date", amz_date)
-            .header("authorization", auth)
-            .header("content-length", file.size.to_string());
+            let req = self
+                .client
+                .put(url.as_str())
+                .stream_body(body)
+                .header("host", self.canonical_host())
+                .header("x-amz-content-sha256", UNSIGNED)
+                .header("x-amz-date", amz_date)
+                .header("authorization", auth)
+                .header("content-length", file.size.to_string());
 
-        let send_fut = async { req.send().await.map_err(|e| format!("PUT failed: {e}")) };
-        let resp = tokio::select! {
-            _ = ctl.cancel.cancelled() => return Err(UploadError::fatal("cancelled")),
-            r = run_with_stall(send_fut, &hb, UPLOAD_STALL_TIMEOUT) => r.map_err(UploadError::transient)?,
-        };
+            let send_fut = async { req.send().await.map_err(|e| format!("PUT failed: {e}")) };
+            let resp = tokio::select! {
+                _ = ctl.cancel.cancelled() => return Err(UploadError::fatal("cancelled")),
+                r = run_with_stall(send_fut, &hb, UPLOAD_STALL_TIMEOUT) => r.map_err(UploadError::transient)?,
+            };
 
-        let status = resp.status();
-        if !status.is_success() {
-            let location = resp
-                .headers()
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .map(|l| format!(" (Location: {l})"))
-                .unwrap_or_default();
-            let body = resp.snippet(ERROR_SNIPPET_BYTES).await;
-            return Err(UploadError {
-                message: format!("S3 PUT {url} returned {status}{location}: {body}"),
-                retryable: !status.is_redirection()
-                    && is_retryable_response(status.as_u16(), &body),
-            });
-        }
+            let status = resp.status();
+            if !status.is_success() {
+                let location = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|l| format!(" (Location: {l})"))
+                    .unwrap_or_default();
+                let body = resp.snippet(ERROR_SNIPPET_BYTES).await;
+                return Err(UploadError {
+                    message: format!("S3 PUT {url} returned {status}{location}: {body}"),
+                    retryable: !status.is_redirection()
+                        && is_retryable_response(status.as_u16(), &body),
+                });
+            }
 
-        ctl.report(file.size, file.size);
-        Ok(url.to_string())
+            ctl.report(file.size, file.size);
+            Ok(url.to_string())
+        })
     }
 
-    async fn test(&self) -> Result<(), String> {
-        let url = if self.cfg.force_path_style {
-            let mut u = self.base_url.clone();
-            let path = format!(
-                "{}/{}",
-                u.path().trim_end_matches('/'),
-                uri_encode(&self.cfg.bucket, false)
-            );
-            u.set_path(&path);
-            u
-        } else {
-            self.object_url("")?
-        };
+    fn test<'a>(&'a self) -> super::sink::TestFuture<'a> {
+        Box::pin(async move {
+            let url = if self.cfg.force_path_style {
+                let mut u = self.base_url.clone();
+                let path = format!(
+                    "{}/{}",
+                    u.path().trim_end_matches('/'),
+                    uri_encode(&self.cfg.bucket, false)
+                );
+                u.set_path(&path);
+                u
+            } else {
+                self.object_url("")?
+            };
 
-        let now = chrono_now_utc();
-        let host = self.canonical_host();
-        let auth = self.sign_request("HEAD", &url, "", UNSIGNED, &now.0, &now.1);
-
-        let resp = self
-            .client
-            .request(risuko_http::Method::HEAD, url.as_str())
-            .header("host", host)
-            .header("x-amz-content-sha256", UNSIGNED)
-            .header("x-amz-date", now.0)
-            .header("authorization", auth)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|e| format!("HEAD bucket: {e}"))?;
-
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        if status.as_u16() == 403 {
             let now = chrono_now_utc();
-            let auth = self.sign_request("GET", &url, "", UNSIGNED, &now.0, &now.1);
+            let host = self.canonical_host();
+            let auth = self.sign_request("HEAD", &url, "", UNSIGNED, &now.0, &now.1);
+
             let resp = self
                 .client
-                .request(risuko_http::Method::GET, url.as_str())
-                .header("host", self.canonical_host())
+                .request(risuko_http::Method::HEAD, url.as_str())
+                .header("host", host)
                 .header("x-amz-content-sha256", UNSIGNED)
                 .header("x-amz-date", now.0)
                 .header("authorization", auth)
                 .timeout(Duration::from_secs(15))
                 .send()
                 .await
-                .map_err(|e| format!("GET bucket: {e}"))?;
-            let body = resp.snippet(ERROR_SNIPPET_BYTES).await;
-            if s3_error_is_credential_failure(&body) {
-                return Err(format!("S3 credentials rejected: {body}"));
+                .map_err(|e| format!("HEAD bucket: {e}"))?;
+
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(());
             }
-            return Ok(());
-        }
-        let body = resp.snippet(ERROR_SNIPPET_BYTES).await;
-        Err(format!("S3 HEAD bucket returned {status}: {body}"))
+            if status.as_u16() == 403 {
+                let now = chrono_now_utc();
+                let auth = self.sign_request("GET", &url, "", UNSIGNED, &now.0, &now.1);
+                let resp = self
+                    .client
+                    .request(risuko_http::Method::GET, url.as_str())
+                    .header("host", self.canonical_host())
+                    .header("x-amz-content-sha256", UNSIGNED)
+                    .header("x-amz-date", now.0)
+                    .header("authorization", auth)
+                    .timeout(Duration::from_secs(15))
+                    .send()
+                    .await
+                    .map_err(|e| format!("GET bucket: {e}"))?;
+                let body = resp.snippet(ERROR_SNIPPET_BYTES).await;
+                if s3_error_is_credential_failure(&body) {
+                    return Err(format!("S3 credentials rejected: {body}"));
+                }
+                return Ok(());
+            }
+            let body = resp.snippet(ERROR_SNIPPET_BYTES).await;
+            Err(format!("S3 HEAD bucket returned {status}: {body}"))
+        })
     }
 }
 
@@ -679,10 +685,7 @@ fn canonical_uri(path: &str) -> String {
 }
 
 fn chrono_now_utc() -> (String, String) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let secs = risuko_util::now_secs();
     let (y, mo, d, h, mi, s) = epoch_to_ymdhms(secs);
     let amz = format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z");
     let day = format!("{y:04}{mo:02}{d:02}");
@@ -1115,7 +1118,7 @@ mod tests {
 
         let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ok_port = ok_listener.local_addr().unwrap().port();
-        let captured_req = Arc::new(parking_lot::Mutex::new(String::new()));
+        let captured_req = Arc::new(risuko_util::sync::Mutex::new(String::new()));
         let captured_clone = Arc::clone(&captured_req);
         let ok_server = tokio::spawn(async move {
             let (mut sock, _) = ok_listener.accept().await.unwrap();

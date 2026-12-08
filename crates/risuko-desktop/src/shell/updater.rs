@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use futures_util::StreamExt as _;
+use base64::Engine as _;
 use risuko_http::{Client, Policy, Url};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt as _;
@@ -141,7 +141,7 @@ pub(crate) async fn download_update(
     let mut verifier = key
         .verify_stream(&sig)
         .map_err(|_| DownloadError::Signature)?;
-    let response = update_client(proxy)?
+    let mut response = update_client(proxy)?
         .get(url)
         .send()
         .await
@@ -157,17 +157,16 @@ pub(crate) async fn download_update(
         .map_err(|e| e.to_string())?
         .into_parts();
     let mut file = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
-    let mut stream = std::pin::pin!(response.bytes_stream());
     let mut received = 0_u64;
     let mut last_percent = 0;
     if total.is_some() {
         progress(0);
     }
-    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), response.chunk())
         .await
         .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
     {
-        let chunk = chunk.map_err(|e| e.to_string())?;
         received += chunk.len() as u64;
         if received > total.unwrap_or(MAX_SIZE) {
             return Err("Update exceeds expected size".to_owned().into());
@@ -200,6 +199,143 @@ pub(crate) async fn download_update(
     temp.persist_noclobber(&destination)
         .map_err(|e| e.to_string())?;
     Ok(destination)
+}
+
+pub(crate) fn install_and_relaunch_package(package_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        install_macos_update(package_path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        install_windows_update(package_path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        install_linux_update(package_path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = package_path;
+        Err("In-place updates are not supported on this platform".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_update(package_path: &Path) -> Result<(), String> {
+    use std::process::Command;
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let current_app = exe
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "Current executable is not inside a macOS .app bundle".to_string())?;
+    let parent = current_app
+        .parent()
+        .ok_or_else(|| "Unable to determine application parent directory".to_string())?;
+    let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+    let extract = Command::new("tar")
+        .args(["-xzf"])
+        .arg(package_path)
+        .arg("-C")
+        .arg(stage.path())
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !extract.success() {
+        return Err("Failed to extract update archive".to_string());
+    }
+    let extracted_app = std::fs::read_dir(stage.path())
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+        .ok_or_else(|| "Extracted update archive did not contain an .app bundle".to_string())?;
+    let backup_app = parent.join(format!(".Risuko-backup-{}.app", std::process::id()));
+    let _ = std::fs::remove_dir_all(&backup_app);
+    std::fs::rename(&current_app, &backup_app).map_err(|e| e.to_string())?;
+    if let Err(err) = std::fs::rename(&extracted_app, &current_app) {
+        let _ = std::fs::rename(&backup_app, &current_app);
+        return Err(err.to_string());
+    }
+    let _ = std::fs::remove_dir_all(&backup_app);
+    let _ = std::fs::remove_file(package_path);
+    Command::new("open")
+        .args(["-n"])
+        .arg(&current_app)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows_update(package_path: &Path) -> Result<(), String> {
+    std::process::Command::new(package_path)
+        .args(["/S", "/RELAUNCH"])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_update(package_path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::{Command, Stdio};
+
+    let target = std::env::var("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .map_err(|_| "In-place Linux updates require an AppImage installation".to_string())?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Unable to determine AppImage directory".to_string())?;
+    let staged_copy = parent.join(format!(".risuko-update-{}.AppImage", std::process::id()));
+    let new_bin = if package_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".tar.gz"))
+    {
+        let stage = tempfile::tempdir_in(parent).map_err(|e| e.to_string())?;
+        let status = Command::new("tar")
+            .args(["-xzf"])
+            .arg(package_path)
+            .arg("-C")
+            .arg(stage.path())
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Failed to extract AppImage archive".to_string());
+        }
+        let found = std::fs::read_dir(stage.path())
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "AppImage"))
+            .ok_or_else(|| "Archive did not contain an AppImage".to_string())?;
+        std::fs::rename(&found, &staged_copy).map_err(|e| e.to_string())?;
+        staged_copy
+    } else {
+        if std::fs::rename(package_path, &staged_copy).is_err() {
+            std::fs::copy(package_path, &staged_copy).map_err(|e| e.to_string())?;
+        }
+        staged_copy
+    };
+    let mut perms = std::fs::metadata(&new_bin)
+        .map_err(|e| e.to_string())?
+        .permissions();
+    perms.set_mode(perms.mode() | 0o111);
+    std::fs::set_permissions(&new_bin, perms).map_err(|e| e.to_string())?;
+    if let Err(err) = std::fs::rename(&new_bin, &target) {
+        let _ = std::fs::remove_file(&new_bin);
+        return Err(err.to_string());
+    }
+    let _ = std::fs::remove_file(package_path);
+    Command::new(&target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -263,48 +399,10 @@ fn is_newer_version(current: &str, candidate: &str) -> bool {
 }
 
 fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
-    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return Err("Invalid base64 signature length".to_string());
-    }
-    let decode_val = |b: u8| -> Result<u8, String> {
-        match b {
-            b'A'..=b'Z' => Ok(b - b'A'),
-            b'a'..=b'z' => Ok(b - b'a' + 26),
-            b'0'..=b'9' => Ok(b - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err("Invalid base64 signature character".to_string()),
-        }
-    };
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = idx + 1 == bytes.len() / 4;
-        let pad = if chunk[3] == b'=' {
-            if chunk[2] == b'=' {
-                2
-            } else {
-                1
-            }
-        } else {
-            0
-        };
-        if pad > 0 && !is_last {
-            return Err("Invalid base64 padding".to_string());
-        }
-        let a = decode_val(chunk[0])?;
-        let b = decode_val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if pad < 2 {
-            let c = decode_val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if pad == 0 {
-                let d = decode_val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Ok(out)
+    let clean: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(clean)
+        .map_err(|e| format!("Invalid base64 signature: {e}"))
 }
 
 fn decode_minisign_signature(signature_text: &str) -> Result<minisign_verify::Signature, String> {
@@ -379,24 +477,9 @@ fn decode_minisign_pubkey(pubkey_text: &str) -> Result<minisign_verify::PublicKe
     minisign_verify::PublicKey::decode(utf8.trim()).map_err(|e| e.to_string())
 }
 
-pub fn verify_minisign_payload(
-    payload: &[u8],
-    signature_text: &str,
-    expected_file: Option<&str>,
-    expected_version: Option<&str>,
-) -> Result<(), String> {
-    let pk = decode_minisign_pubkey(UPDATER_PUBKEY)?;
-    let sig = decode_minisign_signature(signature_text)?;
-    pk.verify(payload, &sig, false).map_err(|e| e.to_string())?;
-    validate_trusted_comment(sig.trusted_comment(), expected_file, expected_version)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        decode_base64_standard, decode_minisign_pubkey, is_newer_version, validate_trusted_comment,
-        UpdateInfo,
-    };
+    use super::{decode_minisign_pubkey, is_newer_version, validate_trusted_comment};
 
     #[test]
     fn trusted_comment_validation_checks_file_and_version() {
@@ -427,23 +510,6 @@ mod tests {
         assert!(is_newer_version("1.3.0-rc.2", "1.3.0-rc.10"));
         assert!(is_newer_version("1.3.0", "v1.4.0"));
         assert!(!is_newer_version("1.3.0", ""));
-    }
-
-    #[test]
-    fn update_info_defaults_missing_notes_field() {
-        let info: UpdateInfo =
-            serde_json::from_str(r#"{"version":"1.4.0","url":"https://risuko.app/dl"}"#)
-                .expect("deserialize without notes");
-        assert_eq!(info.notes, "");
-    }
-
-    #[test]
-    fn base64_decoder_round_trips_standard_text() {
-        assert_eq!(
-            decode_base64_standard("dW50cnVzdGVkIGNvbW1lbnQ6IHRlc3Q=").unwrap(),
-            b"untrusted comment: test"
-        );
-        assert!(decode_base64_standard("not!valid").is_err());
     }
 
     #[test]

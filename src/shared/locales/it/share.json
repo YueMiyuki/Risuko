@@ -1,6 +1,5 @@
 {
 	"title": "Condividi",
-	"mode": "Modalità di condivisione",
 	"login-required-title": "Accedi per condividere file",
 	"login-required-description": "La condivisione di file P2P richiede un account. Accedi per inviare e ricevere file in modo sicuro.",
 	"send": "Invia",
@@ -12,7 +11,6 @@
 	"generate-code": "Genera codice",
 	"remove": "Rimuovi",
 	"empty-hint": "Aggiungi file o una cartella per iniziare a condividere.",
-	"selected-files": "File selezionati",
 	"selected-count": "{{count}} selezionati",
 	"preparing-hint": "Preparazione dei file…",
 	"waiting-hint": "Condividi il codice o il link con il destinatario.",
@@ -26,9 +24,7 @@
 	"copy-code": "Copia codice",
 	"copy-url": "Copia link",
 	"copied": "Copiato negli appunti",
-	"qr-alt": "Codice QR del link di condivisione",
 	"qr-hint": "Scansiona per aprire su un altro dispositivo",
-	"unsupported-source": "Alcuni file non sono stati aggiunti. Scegli i file dalla memoria interna.",
 	"receive-title": "Ricevi file",
 	"receive-description": "Inserisci un codice dispositivo oppure apri un link di condivisione del mittente.",
 	"code-placeholder": "Inserisci il codice",
@@ -54,7 +50,5 @@
 	"status-completed": "Completato",
 	"status-terminated": "Terminato",
 	"status-error": "Fallito",
-	"status-cancelled": "Annullato",
-	"tools": "Strumenti",
-	"health-description": "Esegui controlli di connettività e dell'ambiente."
+	"status-cancelled": "Annullato"
 }

@@ -6,21 +6,34 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{Datelike, TimeZone};
 use risuko_engine::config::ConfigManager;
 use risuko_engine::engine;
+use risuko_engine::engine::options::json_bool;
 use risuko_engine::engine::stats::{
     DownloadStatsManager, DownloadStatsMinuteInput, DownloadStatsTaskInput,
 };
 use risuko_engine::traits::EventSink;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::broadcast;
 
 use crate::completion_script::{run_script, ApprovalStore, ScriptPair};
+use crate::preferences::record_history_directory;
 use crate::torrent_ops::rename_part_file;
 
 const MAX_SPEED_SAMPLES: usize = 60;
 const MAX_SPEED_HISTORY_GIDS: usize = 200;
 const UI_PAUSE_TTL: Duration = Duration::from_secs(5);
 const SHUTDOWN_COUNTDOWN_SECS: u32 = 60;
+const LOW_SPEED_RECOVER_COOLDOWN_MS: u64 = 30_000;
+const SESSION_SAVE_DEBOUNCE_MS: u64 = 250;
+const PAUSE_NOTICE_COALESCE_MS: u64 = 400;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissedScheduleItem {
+    pub gid: String,
+    pub name: String,
+    pub start_at: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -31,8 +44,14 @@ pub enum CoreEvent {
         upload_speed: u64,
         num_active: u64,
         num_waiting: u64,
+        #[serde(default)]
+        num_paused: u64,
         num_stopped: u64,
         num_scheduled: u64,
+        #[serde(default)]
+        num_completed: u64,
+        #[serde(default)]
+        num_stopped_error: u64,
         progress: f64,
     },
     DownloadStarted {
@@ -53,6 +72,8 @@ pub enum CoreEvent {
         gid: String,
         name: String,
         user_initiated: bool,
+        #[serde(default = "default_pause_count")]
+        count: u64,
     },
     DownloadError {
         gid: String,
@@ -60,6 +81,8 @@ pub enum CoreEvent {
         error_code: String,
         error_message: String,
         will_retry: bool,
+        #[serde(default)]
+        usenet_repair_failure: Option<Value>,
     },
     CloudflareChallenge {
         gid: String,
@@ -70,6 +93,8 @@ pub enum CoreEvent {
     },
     MissedSchedules {
         gids: Vec<String>,
+        #[serde(default)]
+        items: Vec<MissedScheduleItem>,
     },
     UploadChanged {
         event: String,
@@ -90,6 +115,10 @@ pub enum CoreEvent {
     DownloadActivityChanged {
         downloading: bool,
     },
+}
+
+fn default_pause_count() -> u64 {
+    1
 }
 
 #[derive(Debug, Clone, Default)]
@@ -114,12 +143,24 @@ struct StatsAccumState {
     tasks: HashMap<String, MinuteTaskAccum>,
 }
 
+#[derive(Debug, Clone)]
+struct PendingScriptRun {
+    command: String,
+    args: String,
+    gid: String,
+    path: String,
+    hash: String,
+    status: String,
+    timeout_ms: Option<u64>,
+}
+
 pub struct RuntimePolicies {
     tx: broadcast::Sender<CoreEvent>,
     config: Arc<Mutex<ConfigManager>>,
     stats: Arc<DownloadStatsManager>,
     approvals: Arc<ApprovalStore>,
     ui_pauses: Mutex<HashMap<String, Instant>>,
+    ui_pause_all_until: Mutex<Option<Instant>>,
     speed_history: Mutex<HashMap<String, SpeedHistory>>,
     speed_order: Mutex<VecDeque<String>>,
     stats_accum: Mutex<StatsAccumState>,
@@ -130,9 +171,17 @@ pub struct RuntimePolicies {
     low_speed_cooldown: Mutex<HashMap<String, u64>>,
     cloudflare_skip_hosts: Mutex<HashSet<String>>,
     cloudflare_retried_gids: Mutex<HashSet<String>>,
+    seeding_notified_gids: Mutex<HashSet<String>>,
+    pending_script_runs: Mutex<HashMap<ScriptPair, Vec<PendingScriptRun>>>,
+    paused_elsewhere: Mutex<Vec<String>>,
+    pause_notice_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    session_save_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_cancel: Mutex<Option<Arc<AtomicBool>>>,
     upload_sinks: std::sync::OnceLock<Arc<risuko_engine::engine::upload::UploadSinkManager>>,
+    on_stats_recorded: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     polling_active: AtomicBool,
+    saw_active_task: AtomicBool,
+    last_active: AtomicBool,
     last_downloading: AtomicBool,
 }
 
@@ -149,6 +198,7 @@ impl RuntimePolicies {
             stats,
             approvals,
             ui_pauses: Mutex::new(HashMap::new()),
+            ui_pause_all_until: Mutex::new(None),
             speed_history: Mutex::new(HashMap::new()),
             speed_order: Mutex::new(VecDeque::new()),
             stats_accum: Mutex::new(StatsAccumState::default()),
@@ -159,15 +209,27 @@ impl RuntimePolicies {
             low_speed_cooldown: Mutex::new(HashMap::new()),
             cloudflare_skip_hosts: Mutex::new(HashSet::new()),
             cloudflare_retried_gids: Mutex::new(HashSet::new()),
+            seeding_notified_gids: Mutex::new(HashSet::new()),
+            pending_script_runs: Mutex::new(HashMap::new()),
+            paused_elsewhere: Mutex::new(Vec::new()),
+            pause_notice_handle: Mutex::new(None),
+            session_save_handle: Mutex::new(None),
             shutdown_cancel: Mutex::new(None),
             upload_sinks: std::sync::OnceLock::new(),
+            on_stats_recorded: std::sync::OnceLock::new(),
             polling_active: AtomicBool::new(false),
+            saw_active_task: AtomicBool::new(false),
+            last_active: AtomicBool::new(false),
             last_downloading: AtomicBool::new(false),
         })
     }
 
     pub fn set_upload_sinks(&self, sinks: Arc<risuko_engine::engine::upload::UploadSinkManager>) {
         let _ = self.upload_sinks.set(sinks);
+    }
+
+    pub fn set_stats_recorded_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.on_stats_recorded.set(hook);
     }
 
     async fn has_pending_upload_jobs(&self) -> bool {
@@ -191,13 +253,32 @@ impl RuntimePolicies {
         }
     }
 
+    pub fn mark_all_ui_pauses(&self) {
+        if let Ok(mut guard) = self.ui_pause_all_until.lock() {
+            *guard = Some(Instant::now() + UI_PAUSE_TTL);
+        }
+    }
+
     fn take_ui_pause(&self, gid: &str) -> bool {
-        let Ok(mut map) = self.ui_pauses.lock() else {
-            return false;
-        };
         let now = Instant::now();
-        map.retain(|_, ts| now.duration_since(*ts) <= UI_PAUSE_TTL);
-        map.remove(gid).is_some()
+        let all_active = self
+            .ui_pause_all_until
+            .lock()
+            .ok()
+            .is_some_and(|mut guard| {
+                if let Some(until) = *guard {
+                    if now <= until {
+                        return true;
+                    }
+                    *guard = None;
+                }
+                false
+            });
+        let direct = self.ui_pauses.lock().ok().is_some_and(|mut map| {
+            map.retain(|_, ts| now.duration_since(*ts) <= UI_PAUSE_TTL);
+            map.remove(gid).is_some()
+        });
+        all_active || direct
     }
 
     pub fn skip_cloudflare_host(&self, host: &str) {
@@ -209,6 +290,118 @@ impl RuntimePolicies {
     pub fn mark_cloudflare_retried(&self, gid: &str) {
         if let Ok(mut set) = self.cloudflare_retried_gids.lock() {
             set.insert(gid.to_string());
+        }
+    }
+
+    pub fn clear_cloudflare_retried(&self, gid: &str) {
+        if let Ok(mut set) = self.cloudflare_retried_gids.lock() {
+            set.remove(gid);
+        }
+    }
+
+    pub fn clear_seeding_notified(&self, gid: &str) {
+        if let Ok(mut set) = self.seeding_notified_gids.lock() {
+            set.remove(gid);
+        }
+    }
+
+    pub fn evict_speed_history(&self, gid: &str) {
+        if let Ok(mut map) = self.speed_history.lock() {
+            map.remove(gid);
+        }
+        if let Ok(mut order) = self.speed_order.lock() {
+            order.retain(|g| g != gid);
+        }
+    }
+
+    pub fn clear_low_speed_state(&self) {
+        if let Ok(mut s) = self.low_speed_strikes.lock() {
+            s.clear();
+        }
+        if let Ok(mut c) = self.low_speed_cooldown.lock() {
+            c.clear();
+        }
+    }
+
+    pub fn cancel_all_retries(&self) {
+        if let Ok(mut handles) = self.retry_handles.lock() {
+            for (_, handle) in handles.drain() {
+                handle.abort();
+            }
+        }
+        if let Ok(mut attempts) = self.retry_attempts.lock() {
+            attempts.clear();
+        }
+        if let Ok(mut started) = self.retry_started_gids.lock() {
+            started.clear();
+        }
+    }
+
+    pub fn prevent_sleep_enabled(&self) -> bool {
+        self.config
+            .lock()
+            .ok()
+            .and_then(|cfg| {
+                cfg.get_user_config()
+                    .get("prevent-sleep-while-downloading")
+                    .and_then(json_bool)
+            })
+            .unwrap_or(true)
+    }
+
+    pub fn sync_sleep_inhibit_preference(&self) {
+        let desired = self.last_active.load(Ordering::Relaxed) && self.prevent_sleep_enabled();
+        if self.last_downloading.swap(desired, Ordering::Relaxed) != desired {
+            self.emit(CoreEvent::DownloadActivityChanged {
+                downloading: desired,
+            });
+        }
+    }
+
+    pub async fn run_pending_scripts_for_pair(&self, pair: &ScriptPair) {
+        let pending = self
+            .pending_script_runs
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(pair))
+            .unwrap_or_default();
+        for item in pending {
+            let res = run_script(
+                &item.command,
+                &item.args,
+                &item.path,
+                &item.hash,
+                &item.status,
+                item.timeout_ms,
+            )
+            .await;
+            if !res.success {
+                tracing::warn!(
+                    "[completion-script] exited with {:?}: {}",
+                    res.exit_code,
+                    res.stderr
+                );
+            }
+        }
+    }
+
+    pub fn discard_pending_scripts_for_pair(&self, pair: &ScriptPair) {
+        if let Ok(mut map) = self.pending_script_runs.lock() {
+            map.remove(pair);
+        }
+    }
+
+    fn schedule_session_save(&self, rt: &tokio::runtime::Handle) {
+        let handle = rt.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(SESSION_SAVE_DEBOUNCE_MS)).await;
+            if let Some(mgr) = engine::get_manager().await {
+                let _ = mgr.save_session().await;
+            }
+        });
+        if let Ok(mut guard) = self.session_save_handle.lock() {
+            if let Some(prev) = guard.replace(handle) {
+                prev.abort();
+            }
         }
     }
 
@@ -263,8 +456,15 @@ impl RuntimePolicies {
                 tasks,
             }
         };
-        if let Err(e) = self.stats.record_minute(pending).await {
-            tracing::warn!("Failed to record download stats minute: {e}");
+        match self.stats.record_minute(pending).await {
+            Ok(()) => {
+                if let Some(hook) = self.on_stats_recorded.get() {
+                    hook();
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Failed to record download stats minute: {e}");
+            }
         }
     }
 
@@ -277,6 +477,7 @@ impl RuntimePolicies {
         rt.spawn(async move {
             loop {
                 let Some(mgr) = engine::get_manager().await else {
+                    this.last_active.store(false, Ordering::Relaxed);
                     if this.last_downloading.swap(false, Ordering::Relaxed) {
                         this.emit(CoreEvent::DownloadActivityChanged { downloading: false });
                     }
@@ -288,6 +489,9 @@ impl RuntimePolicies {
                 let num_waiting = parse_u64(stat.get("numWaiting"));
                 let num_stopped = parse_u64(stat.get("numStopped"));
                 let num_scheduled = parse_u64(stat.get("numScheduled"));
+                let num_paused = parse_u64(stat.get("numPaused"));
+                let num_completed = parse_u64(stat.get("numCompleted"));
+                let num_stopped_error = parse_u64(stat.get("numStoppedError"));
                 let download_speed = parse_u64(stat.get("downloadSpeed"));
                 let upload_speed = parse_u64(stat.get("uploadSpeed"));
 
@@ -301,6 +505,7 @@ impl RuntimePolicies {
                         "downloadSpeed".into(),
                         "uploadSpeed".into(),
                         "seeder".into(),
+                        "bittorrent".into(),
                         "usenetStage".into(),
                     ])
                     .await
@@ -324,7 +529,11 @@ impl RuntimePolicies {
                     (completed_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
                 };
 
-                let downloading = num_active > 0;
+                if num_active > 0 {
+                    this.saw_active_task.store(true, Ordering::Relaxed);
+                }
+                this.last_active.store(num_active > 0, Ordering::Relaxed);
+                let downloading = num_active > 0 && this.prevent_sleep_enabled();
                 if this.last_downloading.swap(downloading, Ordering::Relaxed) != downloading {
                     this.emit(CoreEvent::DownloadActivityChanged { downloading });
                 }
@@ -338,18 +547,32 @@ impl RuntimePolicies {
                     upload_speed,
                     num_active,
                     num_waiting,
+                    num_paused,
                     num_stopped,
                     num_scheduled,
+                    num_completed,
+                    num_stopped_error,
                     progress,
                 });
 
-                if num_active == 0 && num_waiting == 0 {
+                let pending = num_waiting
+                    .saturating_sub(num_paused)
+                    .saturating_sub(num_scheduled);
+                if num_active == 0 && pending == 0 {
                     this.flush_stats().await;
+                    let finished_everything =
+                        this.saw_active_task.swap(false, Ordering::Relaxed) && num_waiting == 0;
+                    if finished_everything && this.is_shutdown_enabled() {
+                        this.maybe_trigger_shutdown_countdown(&rt_handle).await;
+                    }
                     this.polling_active.store(false, Ordering::SeqCst);
                     if let Some(mgr) = engine::get_manager().await {
                         let stat = mgr.get_global_stat().await;
-                        if (parse_u64(stat.get("numActive")) > 0
-                            || parse_u64(stat.get("numWaiting")) > 0)
+                        let next_active = parse_u64(stat.get("numActive"));
+                        let next_pending = parse_u64(stat.get("numWaiting"))
+                            .saturating_sub(parse_u64(stat.get("numPaused")))
+                            .saturating_sub(parse_u64(stat.get("numScheduled")));
+                        if (next_active > 0 || next_pending > 0)
                             && !this.polling_active.swap(true, Ordering::SeqCst)
                         {
                             continue;
@@ -397,8 +620,21 @@ impl RuntimePolicies {
             let Some(gid) = task.get("gid").and_then(Value::as_str) else {
                 continue;
             };
-            let dl = parse_u64(task.get("downloadSpeed"));
-            let ul = parse_u64(task.get("uploadSpeed"));
+            let is_seeder = task.get("seeder").and_then(Value::as_str) == Some("true")
+                || task.get("seeder").and_then(Value::as_bool) == Some(true);
+            let kind = infer_task_kind(task);
+            let uploads = matches!(kind.as_str(), "torrent" | "bt" | "ed2k")
+                || task.get("bittorrent").is_some();
+            let dl = if is_seeder {
+                0
+            } else {
+                parse_u64(task.get("downloadSpeed"))
+            };
+            let ul = if uploads {
+                parse_u64(task.get("uploadSpeed"))
+            } else {
+                0
+            };
             let completed = parse_u64(task.get("completedLength"));
 
             if !hist_map.contains_key(gid) {
@@ -417,19 +653,21 @@ impl RuntimePolicies {
             hist.download.push_back(dl);
             hist.upload.push_back(ul);
 
-            let kind = infer_task_kind(task);
             let entry = accum
                 .tasks
                 .entry(gid.to_string())
                 .or_insert_with(|| MinuteTaskAccum {
-                    kind,
+                    kind: kind.clone(),
                     first_completed: completed,
                     completed,
                     dl_speed_sum: 0,
                     ul_speed_sum: 0,
                     samples: 0,
                 });
-            entry.completed = completed;
+            if !kind.is_empty() {
+                entry.kind = kind;
+            }
+            entry.completed = entry.completed.max(completed);
             entry.dl_speed_sum = entry.dl_speed_sum.saturating_add(dl);
             entry.ul_speed_sum = entry.ul_speed_sum.saturating_add(ul);
             entry.samples += 1;
@@ -442,25 +680,40 @@ impl RuntimePolicies {
         mgr: &Arc<risuko_engine::engine::manager::TaskManager>,
         rt: &tokio::runtime::Handle,
     ) {
-        let (enabled, threshold_kb) = {
+        let (enabled, threshold_kb, strike_threshold) = {
             let Ok(cfg) = self.config.lock() else {
                 return;
             };
             let u = cfg.get_user_config();
             let en = u
                 .get("auto-detect-low-speed-tasks")
-                .and_then(Value::as_bool)
+                .and_then(json_bool)
                 .unwrap_or(false);
             let thr = u
                 .get("low-speed-threshold")
                 .and_then(|v| {
                     v.as_u64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
                 })
-                .unwrap_or(50);
-            (en, thr)
+                .unwrap_or(20)
+                .clamp(1, 10240);
+            let strikes = u
+                .get("low-speed-strike-threshold")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                })
+                .unwrap_or(5)
+                .clamp(1, 20) as u32;
+            (en, thr, strikes)
         };
-        if !enabled || tasks.is_empty() {
+        if !enabled {
+            self.clear_low_speed_state();
+            return;
+        }
+        let eligible_any = tasks.iter().any(is_low_speed_eligible);
+        if !eligible_any {
+            self.clear_low_speed_state();
             return;
         }
         let threshold_bytes = threshold_kb.saturating_mul(1024);
@@ -495,9 +748,14 @@ impl RuntimePolicies {
                 } else {
                     let count = strikes.get(gid).copied().unwrap_or(0).saturating_add(1);
                     strikes.insert(gid.to_string(), count);
-                    if count >= 15 && cooldown.get(gid).copied().unwrap_or(0) <= now_ms {
+                    if count >= strike_threshold
+                        && cooldown.get(gid).copied().unwrap_or(0) <= now_ms
+                    {
                         strikes.insert(gid.to_string(), 0);
-                        cooldown.insert(gid.to_string(), now_ms.saturating_add(60_000));
+                        cooldown.insert(
+                            gid.to_string(),
+                            now_ms.saturating_add(LOW_SPEED_RECOVER_COOLDOWN_MS),
+                        );
                         to_recover.push(gid.to_string());
                     }
                 }
@@ -521,8 +779,8 @@ impl RuntimePolicies {
                     .and_then(|t| t.get("status").and_then(Value::as_str).map(str::to_string))
                     .as_deref()
                     == Some("paused");
-                if still_paused {
-                    let _ = mgr.unpause(&gid).await;
+                if still_paused && mgr.unpause(&gid).await.is_ok() {
+                    let _ = mgr.save_session().await;
                 }
             });
         }
@@ -561,6 +819,8 @@ impl RuntimePolicies {
         match event {
             "engine:download-start" => {
                 self.cancel_shutdown_countdown();
+                self.saw_active_task.store(true, Ordering::Relaxed);
+                self.schedule_session_save(rt);
                 if !gid.is_empty() {
                     let self_started = self
                         .retry_started_gids
@@ -572,59 +832,169 @@ impl RuntimePolicies {
                     } else {
                         self.clear_retry_state(&gid);
                     }
-                    let this = self.clone();
-                    rt.spawn(async move {
-                        let Some(mgr) = engine::get_manager().await else {
-                            return;
-                        };
-                        let Ok(task) = mgr
-                            .tell_status(
-                                &gid,
-                                &["files".into(), "bittorrent".into(), "seeder".into()],
-                            )
-                            .await
-                        else {
-                            return;
-                        };
-                        if task["seeder"].as_str() == Some("true") {
-                            return;
-                        }
-                        if task["bittorrent"].is_object()
-                            && mgr.get_option(&gid).await.ok().is_some_and(|opts| {
-                                opts["risuko-seed-in-place"] == true
-                                    || opts["risuko-seed-in-place"] == "true"
-                            })
-                        {
-                            return;
-                        }
-                        let name = task_display_name(&task, &gid);
-                        this.emit(CoreEvent::DownloadStarted { gid, name });
-                    });
+                    let already_seeding = self
+                        .seeding_notified_gids
+                        .lock()
+                        .map(|set| set.contains(&gid))
+                        .unwrap_or(false);
+                    if !already_seeding {
+                        let this = self.clone();
+                        rt.spawn(async move {
+                            let Some(mgr) = engine::get_manager().await else {
+                                return;
+                            };
+                            let Ok(task) = mgr
+                                .tell_status(
+                                    &gid,
+                                    &[
+                                        "dir".into(),
+                                        "files".into(),
+                                        "bittorrent".into(),
+                                        "seeder".into(),
+                                    ],
+                                )
+                                .await
+                            else {
+                                return;
+                            };
+                            if task["seeder"].as_str() == Some("true") {
+                                return;
+                            }
+                            if task["bittorrent"].is_object()
+                                && mgr.get_option(&gid).await.ok().is_some_and(|opts| {
+                                    opts["risuko-seed-in-place"] == true
+                                        || opts["risuko-seed-in-place"] == "true"
+                                })
+                            {
+                                return;
+                            }
+                            if let Some(dir) = task
+                                .get("dir")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                this.record_history_dir_locally(dir);
+                            }
+                            let name = task_display_name(&task, &gid);
+                            this.emit(CoreEvent::DownloadStarted { gid, name });
+                        });
+                    }
                 }
                 self.ensure_active_sampler(rt);
                 self.emit(CoreEvent::TaskListChanged);
             }
             "engine:download-pause" => {
+                self.schedule_session_save(rt);
                 let user_initiated = self.take_ui_pause(&gid);
-                let this = self.clone();
-                let gid_clone = gid.clone();
-                rt.spawn(async move {
-                    let name = fetch_task_name(&gid_clone)
-                        .await
-                        .unwrap_or_else(|| gid_clone.clone());
-                    this.emit(CoreEvent::DownloadPaused {
-                        gid: gid_clone,
-                        name,
-                        user_initiated,
+                if user_initiated || gid.is_empty() {
+                    let this = self.clone();
+                    let gid_clone = gid.clone();
+                    rt.spawn(async move {
+                        let name = fetch_task_name(&gid_clone)
+                            .await
+                            .unwrap_or_else(|| gid_clone.clone());
+                        this.emit(CoreEvent::DownloadPaused {
+                            gid: gid_clone,
+                            name,
+                            user_initiated: true,
+                            count: 1,
+                        });
+                        this.emit(CoreEvent::TaskListChanged);
                     });
-                    this.emit(CoreEvent::TaskListChanged);
-                });
+                } else {
+                    self.emit(CoreEvent::TaskListChanged);
+                    if let Ok(mut list) = self.paused_elsewhere.lock() {
+                        list.push(gid);
+                    }
+                    let should_spawn = self
+                        .pause_notice_handle
+                        .lock()
+                        .ok()
+                        .is_some_and(|g| g.is_none());
+                    if should_spawn {
+                        let this = self.clone();
+                        let handle = rt.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(PAUSE_NOTICE_COALESCE_MS))
+                                .await;
+                            let mut gids = {
+                                if let Ok(mut g) = this.pause_notice_handle.lock() {
+                                    *g = None;
+                                }
+                                this.paused_elsewhere
+                                    .lock()
+                                    .map(|mut v| std::mem::take(&mut *v))
+                                    .unwrap_or_default()
+                            };
+                            if gids.is_empty() {
+                                return;
+                            }
+                            let Some(mgr) = engine::get_manager().await else {
+                                return;
+                            };
+                            if gids.len() > 1 {
+                                let mut still_paused = Vec::new();
+                                for id in gids {
+                                    if mgr
+                                        .tell_status(&id, &["status".into()])
+                                        .await
+                                        .ok()
+                                        .and_then(|t| {
+                                            t.get("status")
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string)
+                                        })
+                                        .as_deref()
+                                        == Some("paused")
+                                    {
+                                        still_paused.push(id);
+                                    }
+                                }
+                                gids = still_paused;
+                            }
+                            if gids.len() > 1 {
+                                this.emit(CoreEvent::DownloadPaused {
+                                    gid: gids[0].clone(),
+                                    name: String::new(),
+                                    user_initiated: false,
+                                    count: gids.len() as u64,
+                                });
+                            } else if let Some(first) = gids.into_iter().next() {
+                                if let Ok(task) = mgr
+                                    .tell_status(
+                                        &first,
+                                        &["status".into(), "bittorrent".into(), "files".into()],
+                                    )
+                                    .await
+                                {
+                                    if task.get("status").and_then(Value::as_str) == Some("paused")
+                                    {
+                                        let name = task_display_name(&task, &first);
+                                        this.emit(CoreEvent::DownloadPaused {
+                                            gid: first,
+                                            name,
+                                            user_initiated: false,
+                                            count: 1,
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                        if let Ok(mut g) = self.pause_notice_handle.lock() {
+                            *g = Some(handle);
+                        }
+                    }
+                }
             }
             "engine:download-stop" => {
                 if !gid.is_empty() {
                     self.clear_retry_state(&gid);
+                    self.clear_seeding_notified(&gid);
                     let this = self.clone();
                     rt.spawn(async move {
+                        if let Some(mgr) = engine::get_manager().await {
+                            let _ = mgr.save_session().await;
+                        }
                         if let Some(name) = fetch_task_name(&gid).await {
                             this.emit(CoreEvent::DownloadStopped { gid, name });
                         }
@@ -643,22 +1013,48 @@ impl RuntimePolicies {
                 let rt_handle = rt.clone();
                 rt.spawn(async move {
                     this.clear_retry_state(&gid);
-                    let (name, folder, final_path, info_hash) = finalize_completed_task(&gid).await;
-                    if (!is_bt_event && !seeded) || (is_bt_event && seeded) {
-                        this.spawn_completion_script(
-                            &rt_handle,
-                            gid.clone(),
-                            final_path,
-                            info_hash,
-                            "complete",
-                        );
-                        this.emit(CoreEvent::DownloadComplete {
-                            gid: gid.clone(),
-                            name,
-                            folder_path: folder,
-                            seeded,
-                        });
+                    if !is_bt_event {
+                        this.clear_seeding_notified(&gid);
+                        if seeded {
+                            if let Some(mgr) = engine::get_manager().await {
+                                let _ = mgr.save_session().await;
+                            }
+                            this.emit(CoreEvent::TaskListChanged);
+                            this.maybe_trigger_shutdown_countdown(&rt_handle).await;
+                            return;
+                        }
+                    } else {
+                        if !seeded {
+                            this.emit(CoreEvent::TaskListChanged);
+                            return;
+                        }
+                        let newly_inserted = this
+                            .seeding_notified_gids
+                            .lock()
+                            .map(|mut set| set.insert(gid.clone()))
+                            .unwrap_or(true);
+                        if !newly_inserted {
+                            this.emit(CoreEvent::TaskListChanged);
+                            return;
+                        }
                     }
+                    let (name, folder, final_path, info_hash) = finalize_completed_task(&gid).await;
+                    if let Some(mgr) = engine::get_manager().await {
+                        let _ = mgr.save_session().await;
+                    }
+                    this.spawn_completion_script(
+                        &rt_handle,
+                        gid.clone(),
+                        final_path,
+                        info_hash,
+                        "complete",
+                    );
+                    this.emit(CoreEvent::DownloadComplete {
+                        gid: gid.clone(),
+                        name,
+                        folder_path: folder,
+                        seeded: is_bt_event && seeded,
+                    });
                     this.emit(CoreEvent::TaskListChanged);
                     if !is_bt_event {
                         this.maybe_trigger_shutdown_countdown(&rt_handle).await;
@@ -669,50 +1065,98 @@ impl RuntimePolicies {
                 let this = self.clone();
                 let rt_handle = rt.clone();
                 rt.spawn(async move {
-                    let (name, error_code, error_message, uri, path, hash) =
+                    if let Some(mgr) = engine::get_manager().await {
+                        let _ = mgr.save_session().await;
+                    }
+                    let (name, error_code, error_message, uri, path, hash, usenet_repair_failure) =
                         fetch_error_details(&gid).await;
                     this.spawn_completion_script(&rt_handle, gid.clone(), path, hash, "error");
-                    let will_retry = if error_code == "315" {
-                        let host = risuko_http::Url::parse(&uri)
-                            .ok()
-                            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-                            .unwrap_or_default();
-                        let skipped = this
-                            .cloudflare_skip_hosts
-                            .lock()
-                            .map(|s| s.contains(&host))
-                            .unwrap_or(false);
-                        if !skipped && !host.is_empty() {
+                    if error_code == "315" {
+                        this.clear_retry_state(&gid);
+                        let host = extract_cloudflare_host(&error_message, &uri);
+                        let skipped = !host.is_empty()
+                            && this
+                                .cloudflare_skip_hosts
+                                .lock()
+                                .map(|s| s.contains(&host))
+                                .unwrap_or(false);
+                        if !skipped {
                             let retried = this
                                 .cloudflare_retried_gids
                                 .lock()
-                                .map(|mut s| s.remove(&gid))
+                                .map(|s| s.contains(&gid))
                                 .unwrap_or(false);
                             this.emit(CoreEvent::CloudflareChallenge {
                                 gid: gid.clone(),
                                 host,
                                 url: uri,
-                                task_name: name.clone(),
+                                task_name: name,
                                 retried,
                             });
+                            this.emit(CoreEvent::TaskListChanged);
+                            return;
                         }
-                        false
-                    } else {
-                        this.maybe_schedule_auto_retry(&gid, &error_code, &rt_handle)
-                    };
+                        this.emit(CoreEvent::DownloadError {
+                            gid,
+                            name,
+                            error_code,
+                            error_message,
+                            will_retry: false,
+                            usenet_repair_failure,
+                        });
+                        this.emit(CoreEvent::TaskListChanged);
+                        return;
+                    }
+                    let will_retry = this.maybe_schedule_auto_retry(
+                        &gid,
+                        &error_code,
+                        &error_message,
+                        &rt_handle,
+                    );
                     this.emit(CoreEvent::DownloadError {
                         gid,
                         name,
                         error_code,
                         error_message,
                         will_retry,
+                        usenet_repair_failure,
                     });
                     this.emit(CoreEvent::TaskListChanged);
+                    if !will_retry {
+                        this.maybe_trigger_shutdown_countdown(&rt_handle).await;
+                    }
                 });
             }
             _ => {
                 self.emit(CoreEvent::TaskListChanged);
             }
+        }
+    }
+
+    fn record_history_dir_locally(&self, dir: &str) {
+        let Ok(mut cfg) = self.config.lock() else {
+            return;
+        };
+        let mut hist: Vec<String> = cfg
+            .get_user_config()
+            .get("history-directories")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let before = hist.clone();
+        record_history_directory(&mut hist, dir);
+        if hist != before {
+            let mut updates = Map::new();
+            updates.insert(
+                "history-directories".into(),
+                Value::Array(hist.into_iter().map(Value::String).collect()),
+            );
+            let _ = cfg.set_user_config_map(&updates);
         }
     }
 
@@ -734,13 +1178,24 @@ impl RuntimePolicies {
         }
     }
 
+    fn auto_retry_enabled(&self) -> bool {
+        self.config
+            .lock()
+            .ok()
+            .and_then(|cfg| cfg.get_user_config().get("auto-retry").and_then(json_bool))
+            .unwrap_or(false)
+    }
+
     fn maybe_schedule_auto_retry(
         self: &Arc<Self>,
         gid: &str,
         error_code: &str,
+        error_message: &str,
         rt: &tokio::runtime::Handle,
     ) -> bool {
-        if engine::is_permanent_error(Some(error_code)) {
+        if engine::is_permanent_error(Some(error_code))
+            || is_missing_yt_dlp(error_code, error_message)
+        {
             return false;
         }
         let (enabled, strategy, interval_secs, max_attempts) = {
@@ -748,10 +1203,7 @@ impl RuntimePolicies {
                 return false;
             };
             let u = cfg.get_user_config();
-            let en = u
-                .get("auto-retry")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let en = u.get("auto-retry").and_then(json_bool).unwrap_or(false);
             let strat = u
                 .get("auto-retry-strategy")
                 .and_then(Value::as_str)
@@ -761,17 +1213,18 @@ impl RuntimePolicies {
                 .get("auto-retry-interval")
                 .and_then(|v| {
                     v.as_u64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
                 })
                 .unwrap_or(5)
-                .max(1);
+                .clamp(1, 300);
             let max_att = u
                 .get("auto-retry-max-attempts")
                 .and_then(|v| {
                     v.as_u64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
                 })
-                .unwrap_or(5) as u32;
+                .unwrap_or(5)
+                .clamp(0, 1000) as u32;
             (en, strat, interval, max_att)
         };
         if !enabled {
@@ -795,6 +1248,9 @@ impl RuntimePolicies {
         let gid_owned = gid.to_string();
         let handle = rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if !this.auto_retry_enabled() {
+                return;
+            }
             if let Some(mgr) = engine::get_manager().await {
                 let is_errored = mgr
                     .tell_status(&gid_owned, &["status".into()])
@@ -847,7 +1303,7 @@ impl RuntimePolicies {
             let u = cfg.get_user_config();
             (
                 u.get("completion-script-enabled")
-                    .and_then(Value::as_bool)
+                    .and_then(json_bool)
                     .unwrap_or(false),
                 u.get("completion-script-command")
                     .and_then(Value::as_str)
@@ -859,23 +1315,50 @@ impl RuntimePolicies {
                     .unwrap_or("")
                     .to_string(),
                 u.get("completion-script-timeout-ms")
-                    .and_then(Value::as_u64),
+                    .and_then(parse_positive_timeout_ms),
             )
         };
-        let task_opts = match engine::get_manager().await {
-            Some(mgr) => mgr.get_option(gid).await.ok(),
-            None => None,
+        let (task_opts, task_status) = match engine::get_manager().await {
+            Some(mgr) => (
+                mgr.get_option(gid).await.ok(),
+                mgr.tell_status(gid, &["status".into(), "seeder".into()])
+                    .await
+                    .ok(),
+            ),
+            None => (None, None),
         };
         let (enabled, command, args, timeout_ms) =
             resolve_completion_script_options(global, task_opts.as_ref());
         if !enabled || command.is_empty() {
             return;
         }
+        if let Some(ref live) = task_status {
+            if !completion_script_state_fits(live, status) {
+                return;
+            }
+        }
         let pair = ScriptPair::new(&command, &args);
         if pair.too_long() || self.approvals.is_declined(&pair) {
             return;
         }
         if !self.approvals.is_approved_async(&pair).await {
+            if let Ok(mut map) = self.pending_script_runs.lock() {
+                let entry = map.entry(pair).or_default();
+                if !entry
+                    .iter()
+                    .any(|item| item.gid == gid && item.status == status)
+                {
+                    entry.push(PendingScriptRun {
+                        command: command.clone(),
+                        args: args.clone(),
+                        gid: gid.to_string(),
+                        path: path.to_string(),
+                        hash: hash.to_string(),
+                        status: status.to_string(),
+                        timeout_ms,
+                    });
+                }
+            }
             self.emit(CoreEvent::ScriptApprovalRequired {
                 command,
                 args,
@@ -901,9 +1384,17 @@ impl RuntimePolicies {
             .and_then(|c| {
                 c.get_user_config()
                     .get("shutdown-when-complete")
-                    .and_then(Value::as_bool)
+                    .and_then(json_bool)
             })
             .unwrap_or(false)
+    }
+
+    fn reset_shutdown_flag(&self) {
+        if let Ok(mut cfg) = self.config.lock() {
+            let mut updates = Map::new();
+            updates.insert("shutdown-when-complete".into(), Value::Bool(false));
+            let _ = cfg.set_user_config_map(&updates);
+        }
     }
 
     async fn maybe_trigger_shutdown_countdown(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
@@ -975,6 +1466,7 @@ impl RuntimePolicies {
             if is_current {
                 this.emit(CoreEvent::ShutdownCountdown { seconds_left: None });
                 if still_should_shutdown {
+                    this.reset_shutdown_flag();
                     this.emit(CoreEvent::ShutdownTriggered);
                 }
             }
@@ -1008,14 +1500,16 @@ pub fn parse_u64(v: Option<&Value>) -> u64 {
 }
 
 fn infer_task_kind(task: &Value) -> String {
-    if let Some(kind) = task.get("kind").and_then(Value::as_str) {
-        return match kind {
-            "torrent" => "bt".to_string(),
-            other => other.to_string(),
-        };
+    if let Some(kind) = task
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return kind.to_ascii_lowercase();
     }
     if task.get("bittorrent").is_some() {
-        return "bt".to_string();
+        return "torrent".to_string();
     }
     if let Some(uri) = task
         .get("files")
@@ -1029,7 +1523,7 @@ fn infer_task_kind(task: &Value) -> String {
     {
         let lower = uri.to_ascii_lowercase();
         if lower.starts_with("magnet:") {
-            return "bt".to_string();
+            return "torrent".to_string();
         }
         if lower.starts_with("ed2k:") {
             return "ed2k".to_string();
@@ -1045,6 +1539,49 @@ fn infer_task_kind(task: &Value) -> String {
         }
     }
     "http".to_string()
+}
+
+fn extract_cloudflare_host(error_message: &str, uri: &str) -> String {
+    if let Some(idx) = error_message.find("host=") {
+        let rest = &error_message[idx + 5..];
+        let token = rest
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !token.is_empty() {
+            return token.to_ascii_lowercase();
+        }
+    }
+    risuko_http::Url::parse(uri)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default()
+}
+
+fn is_missing_yt_dlp(error_code: &str, error_message: &str) -> bool {
+    if error_code == "540" {
+        return true;
+    }
+    let lower = error_message.to_ascii_lowercase();
+    lower.contains("yt-dlp is not available")
+        || (lower.contains("yt-dlp") && lower.contains("command not found"))
+}
+
+fn parse_positive_timeout_ms(v: &Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return (n > 0).then_some(n);
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 1.0 {
+            return Some(f.floor() as u64);
+        }
+        return None;
+    }
+    v.as_str().and_then(|s| {
+        let f = s.trim().parse::<f64>().ok()?;
+        (f.is_finite() && f >= 1.0).then_some(f.floor() as u64)
+    })
 }
 
 async fn fetch_task_name(gid: &str) -> Option<String> {
@@ -1082,8 +1619,8 @@ async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, 
         .to_string();
 
     if let Some(files) = task.get("files").and_then(Value::as_array) {
-        if files.len() == 1 {
-            if let Some(p) = files[0].get("path").and_then(Value::as_str) {
+        for file in files {
+            if let Some(p) = file.get("path").and_then(Value::as_str) {
                 let _ = rename_part_file(p);
             }
         }
@@ -1098,7 +1635,17 @@ async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, 
     (name, folder, final_path, info_hash)
 }
 
-async fn fetch_error_details(gid: &str) -> (String, String, String, String, String, String) {
+async fn fetch_error_details(
+    gid: &str,
+) -> (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<Value>,
+) {
     let Some(mgr) = engine::get_manager().await else {
         return (
             gid.to_string(),
@@ -1107,6 +1654,7 @@ async fn fetch_error_details(gid: &str) -> (String, String, String, String, Stri
             String::new(),
             String::new(),
             String::new(),
+            None,
         );
     };
     let Ok(task) = mgr
@@ -1119,6 +1667,7 @@ async fn fetch_error_details(gid: &str) -> (String, String, String, String, Stri
                 "bittorrent".into(),
                 "infoHash".into(),
                 "dir".into(),
+                "usenetRepairFailure".into(),
             ],
         )
         .await
@@ -1130,6 +1679,7 @@ async fn fetch_error_details(gid: &str) -> (String, String, String, String, Stri
             String::new(),
             String::new(),
             String::new(),
+            None,
         );
     };
     let name = task_display_name(&task, gid);
@@ -1160,7 +1710,11 @@ async fn fetch_error_details(gid: &str) -> (String, String, String, String, Stri
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    (name, code, msg, uri, path, hash)
+    let usenet_repair_failure = task
+        .get("usenetRepairFailure")
+        .filter(|v| !v.is_null())
+        .cloned();
+    (name, code, msg, uri, path, hash, usenet_repair_failure)
 }
 
 pub fn task_display_name(task: &Value, fallback: &str) -> String {
@@ -1243,6 +1797,15 @@ fn is_low_speed_eligible(task: &Value) -> bool {
     matches!(kind.as_str(), "http" | "ftp" | "m3u8" | "media")
 }
 
+fn completion_script_state_fits(status: &Value, outcome: &str) -> bool {
+    let state = status.get("status").and_then(Value::as_str);
+    match (outcome, state) {
+        ("error", Some("error" | "paused")) | ("complete", Some("complete")) => true,
+        ("complete", Some("active")) => status.get("seeder").and_then(json_bool) == Some(true),
+        _ => false,
+    }
+}
+
 fn resolve_completion_script_options(
     global: (bool, String, String, Option<u64>),
     task_opts: Option<&Value>,
@@ -1251,7 +1814,7 @@ fn resolve_completion_script_options(
     if let Some(opts) = task_opts {
         let task_enabled = opts
             .get("risuko-completion-script-enabled")
-            .map(|en| en.as_bool().unwrap_or(en.as_str() == Some("true")));
+            .and_then(json_bool);
         if let Some(en) = task_enabled {
             enabled = en;
         }
@@ -1274,10 +1837,7 @@ fn resolve_completion_script_options(
         }
         if let Some(t) = opts
             .get("risuko-completion-script-timeout-ms")
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-            })
+            .and_then(parse_positive_timeout_ms)
         {
             timeout_ms = Some(t);
         }
@@ -1384,13 +1944,15 @@ mod tests {
         }));
         let rt = tokio::runtime::Handle::current();
 
-        assert!(!policies.maybe_schedule_auto_retry("g1", "401", &rt));
-        assert!(!policies.maybe_schedule_auto_retry("g1", "550", &rt));
-        assert!(!policies.maybe_schedule_auto_retry("g1", "315", &rt));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "401", "", &rt));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "550", "", &rt));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "315", "", &rt));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "540", "", &rt));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "503", "yt-dlp is not available", &rt));
 
-        assert!(policies.maybe_schedule_auto_retry("g1", "503", &rt));
-        assert!(policies.maybe_schedule_auto_retry("g1", "503", &rt));
-        assert!(!policies.maybe_schedule_auto_retry("g1", "503", &rt));
+        assert!(policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
+        assert!(policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
 
         policies
             .retry_started_gids
@@ -1398,12 +1960,41 @@ mod tests {
             .unwrap()
             .insert("g1".into());
         policies.handle_engine_event(&rt, "engine:download-start", json!({ "gid": "g1" }));
-        assert!(!policies.maybe_schedule_auto_retry("g1", "503", &rt));
+        assert!(!policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
 
         policies.handle_engine_event(&rt, "engine:download-start", json!({ "gid": "g1" }));
-        assert!(policies.maybe_schedule_auto_retry("g1", "503", &rt));
+        assert!(policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
         policies.clear_retry_state("g1");
         let _ = Map::new();
+    }
+
+    #[test]
+    fn cloudflare_host_prefers_error_message_over_uri() {
+        assert_eq!(
+            extract_cloudflare_host(
+                "Cloudflare challenge host=cdn.Example.com reason=403",
+                "https://other.example.com/file"
+            ),
+            "cdn.example.com"
+        );
+        assert_eq!(
+            extract_cloudflare_host("Cloudflare challenge", "https://Files.Example.org/a.zip"),
+            "files.example.org"
+        );
+    }
+
+    #[test]
+    fn completion_script_options_accept_numeric_and_ignore_non_positive_timeout() {
+        let global = (false, String::new(), String::new(), Some(60_000));
+        let opts = json!({
+            "risuko-completion-script-enabled": 1,
+            "risuko-completion-script-command": "/bin/echo",
+            "risuko-completion-script-timeout-ms": 0
+        });
+        let (en, cmd, _, timeout) = resolve_completion_script_options(global, Some(&opts));
+        assert!(en);
+        assert_eq!(cmd, "/bin/echo");
+        assert_eq!(timeout, Some(60_000));
     }
 
     #[test]

@@ -106,6 +106,176 @@ where
     Err(last)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct LocalIfaceAddr {
+    pub ip: IpAddr,
+    pub netmask: Option<IpAddr>,
+    pub index: u32,
+}
+
+#[cfg(unix)]
+pub(crate) fn local_interfaces() -> Vec<LocalIfaceAddr> {
+    use std::ptr;
+
+    struct IfAddrsGuard(*mut libc::ifaddrs);
+    impl Drop for IfAddrsGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: pointer was allocated by libc::getifaddrs
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+
+    let mut head: *mut libc::ifaddrs = ptr::null_mut();
+    // SAFETY: head is a valid writable out-pointer for getifaddrs
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+    let _guard = IfAddrsGuard(head);
+    let mut out = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: linked list nodes remain valid until freeifaddrs in _guard
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_addr.is_null() {
+            continue;
+        }
+        // SAFETY: ifa_addr is non-null and points to a sockaddr header
+        let family = unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int;
+        let index = if ifa.ifa_name.is_null() {
+            0
+        } else {
+            // SAFETY: ifa_name is a NUL-terminated C string from getifaddrs
+            unsafe { libc::if_nametoindex(ifa.ifa_name) }
+        };
+        if family == libc::AF_INET {
+            // SAFETY: sa_family == AF_INET guarantees sockaddr_in layout
+            let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let netmask = if ifa.ifa_netmask.is_null() {
+                None
+            } else {
+                // SAFETY: netmask for an AF_INET entry has sockaddr_in layout
+                let nm = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(nm.sin_addr.s_addr))))
+            };
+            out.push(LocalIfaceAddr {
+                ip: IpAddr::V4(ip),
+                netmask,
+                index,
+            });
+        } else if family == libc::AF_INET6 {
+            // SAFETY: sa_family == AF_INET6 guarantees sockaddr_in6 layout
+            let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let netmask = if ifa.ifa_netmask.is_null() {
+                None
+            } else {
+                // SAFETY: netmask for an AF_INET6 entry has sockaddr_in6 layout
+                let nm = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in6) };
+                Some(IpAddr::V6(Ipv6Addr::from(nm.sin6_addr.s6_addr)))
+            };
+            out.push(LocalIfaceAddr {
+                ip: IpAddr::V6(ip),
+                netmask,
+                index,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+pub(crate) fn local_interfaces() -> Vec<LocalIfaceAddr> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    let mut len: u32 = 16 * 1024;
+    let mut buf = vec![0u8; len as usize];
+    for _ in 0..3 {
+        // SAFETY: buf has capacity len bytes and receives IP_ADAPTER_ADDRESSES_LH records
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                GAA_FLAG_INCLUDE_PREFIX,
+                ptr::null(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut len,
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            break;
+        }
+        if rc == ERROR_BUFFER_OVERFLOW && len > 0 {
+            buf.resize(len as usize, 0);
+            continue;
+        }
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !adapter.is_null() {
+        // SAFETY: adapter points inside buf populated by GetAdaptersAddresses
+        let a = unsafe { &*adapter };
+        // SAFETY: Anonymous1.Anonymous holds the IPv4 interface index on Windows Vista+
+        let v4_index = unsafe { a.Anonymous1.Anonymous.IfIndex };
+        let v6_index = a.Ipv6IfIndex;
+        let mut unicast = a.FirstUnicastAddress;
+        while !unicast.is_null() {
+            // SAFETY: unicast node is owned by buf
+            let u = unsafe { &*unicast };
+            unicast = u.Next;
+            let sa = u.Address.lpSockaddr;
+            if sa.is_null() {
+                continue;
+            }
+            // SAFETY: lpSockaddr points to a valid SOCKADDR header
+            let family = unsafe { (*sa).sa_family };
+            if family == AF_INET {
+                // SAFETY: sa_family == AF_INET guarantees SOCKADDR_IN layout
+                let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                // SAFETY: S_addr reads the 32-bit IPv4 address from the IN_ADDR union
+                let raw = unsafe { sin.sin_addr.S_un.S_addr };
+                let ip = Ipv4Addr::from(u32::from_be(raw));
+                let mask = Ipv4Addr::from(ipv4_mask(u.OnLinkPrefixLength));
+                out.push(LocalIfaceAddr {
+                    ip: IpAddr::V4(ip),
+                    netmask: Some(IpAddr::V4(mask)),
+                    index: v4_index,
+                });
+            } else if family == AF_INET6 {
+                // SAFETY: sa_family == AF_INET6 guarantees SOCKADDR_IN6 layout
+                let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+                // SAFETY: Byte reads the 16-byte IPv6 address from the IN6_ADDR union
+                let raw = unsafe { sin6.sin6_addr.u.Byte };
+                let ip = Ipv6Addr::from(raw);
+                let mask = Ipv6Addr::from(ipv6_mask(u.OnLinkPrefixLength));
+                out.push(LocalIfaceAddr {
+                    ip: IpAddr::V6(ip),
+                    netmask: Some(IpAddr::V6(mask)),
+                    index: v6_index,
+                });
+            }
+        }
+        adapter = a.Next;
+    }
+    out
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn local_interfaces() -> Vec<LocalIfaceAddr> {
+    Vec::new()
+}
+
 pub(crate) fn bind_udp_v6_only(port: u16) -> io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;

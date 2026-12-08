@@ -186,6 +186,9 @@ fn match_tag(raw: &str) -> &'static str {
     if lower.starts_with("pt") {
         return "pt-BR";
     }
+    if lower == "no" || lower.starts_with("no-") {
+        return "nb";
+    }
     if lower.starts_with("en") {
         return "en-US";
     }
@@ -269,6 +272,17 @@ impl I18n {
         None
     }
 
+    pub fn fallback_raw(&self, key: &str) -> Option<&str> {
+        if let Some(v) = self.fallback.get(key) {
+            return Some(v.as_str());
+        }
+        if let Some((area, rest)) = key.split_once(':') {
+            let normalized = format!("{area}.{rest}");
+            return self.fallback.get(&normalized).map(String::as_str);
+        }
+        None
+    }
+
     pub fn t(&self, key: &str) -> String {
         self.raw(key).unwrap_or(key).to_string()
     }
@@ -320,6 +334,8 @@ mod tests {
         assert_eq!(match_tag("zh_TW"), "zh-TW");
         assert_eq!(match_tag("zh-Hans-CN"), "zh-CN");
         assert_eq!(match_tag("zh"), "zh-CN");
+        assert_eq!(match_tag("no"), "nb");
+        assert_eq!(match_tag("no-NO"), "nb");
         assert_eq!(match_tag("ar-SA"), "ar");
         assert!(is_rtl("ar"));
         assert!(is_rtl("fa"));

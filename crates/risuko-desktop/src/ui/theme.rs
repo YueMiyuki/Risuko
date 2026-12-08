@@ -1,17 +1,53 @@
+use std::sync::{Arc, LazyLock};
+
 use gpui_kit::base::LayoutDirection;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::Edges;
-use gpui_kit::{px, rgb, rgba, Anchor, App, Hsla, WindowAppearance};
+use gpui_kit::{
+    point, px, rems, rgb, rgba, Anchor, App, BoxShadow, FontFeatures, Hsla, Rems, Window,
+    WindowAppearance,
+};
 use risuko_core::i18n;
 use serde_json::Value;
+
+use super::toast::ToastKind;
+
+static TABULAR_NUMS: LazyLock<FontFeatures> =
+    LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+
+pub fn tabular_nums() -> FontFeatures {
+    TABULAR_NUMS.clone()
+}
+
+pub fn font_scale(cx: &App) -> f32 {
+    (f32::from(Theme::global(cx).font_size) / 14.0).clamp(0.85, 1.35)
+}
+
+pub fn sp(px_at_default: f32) -> Rems {
+    rems(px_at_default / 16.0)
+}
+
+pub fn sync_window_rem_size(window: &mut Window, cx: &App) {
+    let target = px(16.0 * font_scale(cx));
+    if (f32::from(window.rem_size()) - f32::from(target)).abs() > 0.01 {
+        window.set_rem_size(target);
+    }
+}
+
+pub fn mono_font_family() -> &'static str {
+    font_family_for_pref("mono")
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RisukoPalette {
     pub is_dark: bool,
     pub primary: Hsla,
+    pub primary_fg: Hsla,
     pub primary_hover: Hsla,
     pub primary_active: Hsla,
     pub primary_soft: Hsla,
+    pub primary_soft_hover: Hsla,
+    pub primary_soft_active: Hsla,
     pub primary_selected_border: Hsla,
     pub bg: Hsla,
     pub surface_1: Hsla,
@@ -24,8 +60,13 @@ pub struct RisukoPalette {
     pub text_2: Hsla,
     pub text_3: Hsla,
     pub success: Hsla,
+    pub success_soft: Hsla,
     pub warning: Hsla,
+    pub warning_soft: Hsla,
     pub danger: Hsla,
+    pub danger_soft: Hsla,
+    pub danger_hover: Hsla,
+    pub danger_active: Hsla,
     pub status_active: Hsla,
     pub status_waiting: Hsla,
     pub status_complete: Hsla,
@@ -42,9 +83,12 @@ impl RisukoPalette {
         Self {
             is_dark: false,
             primary: rgb(0x619eff).into(),
+            primary_fg: rgb(0xffffff).into(),
             primary_hover: rgb(0x578ee6).into(),
             primary_active: rgb(0x5082d1).into(),
             primary_soft: rgba(0x619eff1a).into(),
+            primary_soft_hover: rgba(0x619eff2b).into(),
+            primary_soft_active: rgba(0x619eff3b).into(),
             primary_selected_border: rgba(0x619eff59).into(),
             bg: rgb(0xffffff).into(),
             surface_1: rgb(0xf8f8f9).into(),
@@ -57,8 +101,13 @@ impl RisukoPalette {
             text_2: rgb(0x5c5f66).into(),
             text_3: rgb(0x9498a1).into(),
             success: rgb(0x22c55e).into(),
+            success_soft: rgba(0x22c55e24).into(),
             warning: rgb(0xf59e0b).into(),
+            warning_soft: rgba(0xf59e0b24).into(),
             danger: rgb(0xef4444).into(),
+            danger_soft: rgba(0xef444424).into(),
+            danger_hover: rgb(0xdc2626).into(),
+            danger_active: rgb(0xb91c1c).into(),
             status_active: rgb(0x619eff).into(),
             status_waiting: rgb(0xf59e0b).into(),
             status_complete: rgb(0x22c55e).into(),
@@ -73,7 +122,7 @@ impl RisukoPalette {
                 rgb(0x39d353).into(),
             ],
             graphic_outline: rgba(0x1b1f230f).into(),
-            graphic_bg: rgb(0xf8f8f9).into(),
+            graphic_bg: gpui_kit::transparent_black(),
         }
     }
 
@@ -81,9 +130,12 @@ impl RisukoPalette {
         Self {
             is_dark: true,
             primary: rgb(0x619eff).into(),
+            primary_fg: rgb(0xffffff).into(),
             primary_hover: rgb(0x74aaff).into(),
             primary_active: rgb(0x84b3ff).into(),
             primary_soft: rgba(0x619eff24).into(),
+            primary_soft_hover: rgba(0x619eff36).into(),
+            primary_soft_active: rgba(0x619eff48).into(),
             primary_selected_border: rgba(0x619eff59).into(),
             bg: rgb(0x111111).into(),
             surface_1: rgb(0x161616).into(),
@@ -96,8 +148,13 @@ impl RisukoPalette {
             text_2: rgb(0xa3a3a3).into(),
             text_3: rgb(0x6f6f6f).into(),
             success: rgb(0x22c55e).into(),
+            success_soft: rgba(0x22c55e26).into(),
             warning: rgb(0xf59e0b).into(),
+            warning_soft: rgba(0xf59e0b26).into(),
             danger: rgb(0xef4444).into(),
+            danger_soft: rgba(0xef444426).into(),
+            danger_hover: rgb(0xf87171).into(),
+            danger_active: rgb(0xdc2626).into(),
             status_active: rgb(0x619eff).into(),
             status_waiting: rgb(0xf59e0b).into(),
             status_complete: rgb(0x22c55e).into(),
@@ -123,6 +180,85 @@ impl RisukoPalette {
             Self::light()
         }
     }
+
+    pub fn badge_fg(self, kind: ToastKind) -> Hsla {
+        if self.is_dark {
+            match kind {
+                ToastKind::Success => rgb(0x9de7b2).into(),
+                ToastKind::Error => rgb(0xffb4b4).into(),
+                ToastKind::Warning => rgb(0xfbbf24).into(),
+                ToastKind::Info => rgb(0x7dd3fc).into(),
+            }
+        } else {
+            match kind {
+                ToastKind::Success => rgb(0x256f38).into(),
+                ToastKind::Error => rgb(0xa33232).into(),
+                ToastKind::Warning => rgb(0xb45309).into(),
+                ToastKind::Info => rgb(0x075985).into(),
+            }
+        }
+    }
+
+    pub fn shadow_2(self) -> Vec<BoxShadow> {
+        let alpha = if self.is_dark { 0.4 } else { 0.08 };
+        vec![BoxShadow {
+            color: gpui_kit::hsla(0., 0., 0., alpha),
+            offset: point(px(0.), px(4.)),
+            blur_radius: px(16.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
+    }
+
+    pub fn toast_colors(self, kind: ToastKind) -> (Hsla, Hsla, Hsla) {
+        if self.is_dark {
+            match kind {
+                ToastKind::Success => (
+                    rgb(0x001f0f).into(),
+                    rgb(0x003d1c).into(),
+                    rgb(0x59f3a6).into(),
+                ),
+                ToastKind::Info => (
+                    rgb(0x001429).into(),
+                    rgb(0x002952).into(),
+                    rgb(0x70b8ff).into(),
+                ),
+                ToastKind::Warning => (
+                    rgb(0x1f1500).into(),
+                    rgb(0x3d2900).into(),
+                    rgb(0xf3cf58).into(),
+                ),
+                ToastKind::Error => (
+                    rgb(0x2d0607).into(),
+                    rgb(0x4d0408).into(),
+                    rgb(0xff9ea1).into(),
+                ),
+            }
+        } else {
+            match kind {
+                ToastKind::Success => (
+                    rgb(0xecfdf3).into(),
+                    rgb(0xd3fde5).into(),
+                    rgb(0x008a2e).into(),
+                ),
+                ToastKind::Info => (
+                    rgb(0xf0f8ff).into(),
+                    rgb(0xd3e0fd).into(),
+                    rgb(0x0973dc).into(),
+                ),
+                ToastKind::Warning => (
+                    rgb(0xfffcf0).into(),
+                    rgb(0xfdf5d3).into(),
+                    rgb(0xdc7609).into(),
+                ),
+                ToastKind::Error => (
+                    rgb(0xfff0f0).into(),
+                    rgb(0xffe0e1).into(),
+                    rgb(0xe60000).into(),
+                ),
+            }
+        }
+    }
 }
 
 pub fn resolve_theme_mode(theme_pref: &str, appearance: WindowAppearance) -> ThemeMode {
@@ -143,9 +279,13 @@ pub fn font_family_for_pref(pref: &str) -> &'static str {
             {
                 "SF Pro Rounded"
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
             {
-                "ui-rounded"
+                "Segoe UI"
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                "DejaVu Sans"
             }
         }
         "serif" => "Georgia",
@@ -200,7 +340,7 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
     Theme::update(cx, |theme| {
         theme.colors.background = palette.bg;
         theme.colors.foreground = palette.text_1;
-        theme.colors.muted = palette.surface_1;
+        theme.colors.muted = palette.surface_2;
         theme.colors.muted_foreground = palette.text_2;
         theme.colors.border = palette.border;
         theme.colors.primary = palette.primary;
@@ -235,13 +375,24 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
         theme.colors.info_foreground = gpui_kit::white();
         theme.colors.popover = palette.popover;
         theme.colors.popover_foreground = palette.text_1;
-        theme.notification.placement = Anchor::BottomRight;
+        theme.colors.scrollbar = gpui_kit::transparent_black();
+        theme.colors.scrollbar_thumb = if palette.is_dark {
+            rgba(0xffffff1a).into()
+        } else {
+            rgba(0x00000026).into()
+        };
+        theme.colors.scrollbar_thumb_hover = if palette.is_dark {
+            rgba(0xffffff33).into()
+        } else {
+            rgba(0x0000004d).into()
+        };
+        theme.notification.placement = Anchor::TopCenter;
         theme.notification.max_items = 5;
-        theme.notification.width = px(340.0);
+        theme.notification.width = px(380.0);
         theme.notification.margins = Edges {
-            top: px(44.0),
+            top: px(8.0),
             right: px(16.0),
-            bottom: px(56.0),
+            bottom: px(16.0),
             left: px(16.0),
         };
         theme.font_family = font_family_for_pref(font_pref).into();
@@ -257,4 +408,5 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
         LayoutDirection::Ltr
     };
     LayoutDirection::set_global(dir, cx);
+    cx.refresh_windows();
 }

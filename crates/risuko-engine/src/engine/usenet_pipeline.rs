@@ -56,14 +56,6 @@ impl YencAssemblyLimits {
         }
     }
 
-    pub const fn max_file_bytes(self) -> u64 {
-        self.max_file_bytes
-    }
-
-    pub const fn max_task_bytes(self) -> u64 {
-        self.max_task_bytes
-    }
-
     fn validate_file_size(self, size: u64) -> Result<(), String> {
         if size > self.max_file_bytes {
             return Err(format!(
@@ -113,6 +105,7 @@ pub struct YencAssemblyBudget {
     reserved_bytes: u64,
 }
 
+#[cfg(test)]
 impl YencAssemblyBudget {
     pub const fn reserved_bytes(&self) -> u64 {
         self.reserved_bytes
@@ -929,36 +922,7 @@ fn fits_free_space(current_len: u64, expected_size: u64, available: u64) -> bool
 }
 
 fn write_all_at(file: &std::fs::File, data: &[u8], offset: u64) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.write_all_at(data, offset)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut data = data;
-        let mut offset = offset;
-        while !data.is_empty() {
-            let written = file.seek_write(data, offset)?;
-            if written == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "failed to write whole buffer",
-                ));
-            }
-            data = &data[written..];
-            offset += written as u64;
-        }
-        Ok(())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        use std::io::{Seek, Write};
-        let mut handle = file;
-        handle.seek(std::io::SeekFrom::Start(offset))?;
-        handle.write_all(data)
-    }
+    risuko_util::pwrite_all(file, offset, data)
 }
 
 async fn resize_assembled_part(
@@ -976,7 +940,7 @@ async fn resize_assembled_part(
             .map_err(|error| format!("read assembled part metadata: {error}"))?
             .len();
         if expected_size > current_len {
-            let available = fs4::available_space(&dir).ok();
+            let available = risuko_util::available_space(&dir).ok();
             if available
                 .is_some_and(|available| !fits_free_space(current_len, expected_size, available))
             {

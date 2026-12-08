@@ -1,11 +1,27 @@
 #[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
-use risuko_cookies::{cookies_for_url, list_browsers, BrowserInfo};
+#[cfg(not(target_os = "android"))]
+pub use risuko_cookies::BrowserInfo;
+#[cfg(not(target_os = "android"))]
+use risuko_cookies::{cookies_for_url, list_browsers};
 use risuko_engine::engine;
-use risuko_engine::engine::cookie_store::{eligible_cookies, CookieEntry, StoredCookie};
+use risuko_engine::engine::cookie_store::CookieEntry;
+#[cfg(not(target_os = "android"))]
+use risuko_engine::engine::cookie_store::{eligible_cookies, StoredCookie};
+#[cfg(not(target_os = "android"))]
 use risuko_http::Url;
 use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserInfo {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+    pub user_agent: String,
+}
 #[cfg(not(target_os = "android"))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(not(target_os = "android"))]
@@ -69,10 +85,35 @@ pub struct RetryWithCookiesPayload {
 }
 
 pub async fn available_browsers() -> Vec<BrowserInfo> {
-    list_browsers().await
+    #[cfg(target_os = "android")]
+    {
+        Vec::new()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        list_browsers().await
+    }
 }
 
 pub async fn import_browser_cookies(
+    browser: &str,
+    url: &str,
+    persist: bool,
+    user_agent: Option<String>,
+) -> Result<ImportedCookies, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (browser, url, persist, user_agent);
+        Err("Browser cookie import is not supported on Android".to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        import_browser_cookies_desktop(browser, url, persist, user_agent).await
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn import_browser_cookies_desktop(
     browser: &str,
     url: &str,
     persist: bool,
@@ -214,7 +255,9 @@ pub async fn capture_user_agent() -> Result<String, String> {
             .map_err(|e| format!("read local addr failed: {e}"))?
             .port();
         let url = format!("http://127.0.0.1:{port}/risuko-ua-capture");
-        open::that(&url).map_err(|e| format!("failed to open browser: {e}"))?;
+        if let Err(e) = open::that_detached(&url) {
+            tracing::warn!("failed to open browser for User-Agent capture ({url}): {e}");
+        }
         capture_user_agent_from_listener(listener, Duration::from_secs(60)).await
     }
 }

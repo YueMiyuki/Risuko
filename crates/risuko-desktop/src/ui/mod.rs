@@ -1,21 +1,21 @@
-pub mod action;
+pub(crate) mod action;
 pub mod clip_prompt_view;
-pub mod dialogs;
+pub(crate) mod dialogs;
 pub mod flyout_view;
-pub mod health_view;
-pub mod log_inspector;
-pub mod model;
-pub mod motion;
-pub mod preferences_view;
-pub mod share_view;
-pub mod sidebar;
-pub mod stats_view;
-pub mod task_detail;
-pub mod task_row;
-pub mod tasks_view;
+pub(crate) mod health_view;
+pub(crate) mod log_inspector;
+pub(crate) mod model;
+pub(crate) mod motion;
+pub(crate) mod preferences_view;
+pub(crate) mod share_view;
+pub(crate) mod sidebar;
+pub(crate) mod stats_view;
+pub(crate) mod task_detail;
+pub(crate) mod task_row;
+pub(crate) mod tasks_view;
 pub mod theme;
 pub mod toast;
-pub mod widgets;
+pub(crate) mod widgets;
 pub mod workspace_view;
 
 use std::future::Future;
@@ -25,11 +25,12 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{AnyInputState, Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::select::{Select, SelectItem, SelectState};
 use gpui_kit::component::{Icon, WindowExt as _};
 use gpui_kit::{px, App, Entity, Hsla, PathPromptOptions, Styled, Window};
 use risuko_core::RisukoCore;
 
-use crate::ui::theme::RisukoPalette;
+use crate::ui::theme::{sp, RisukoPalette};
 
 #[derive(Clone)]
 pub(super) struct Choice<T>(pub String, pub T);
@@ -46,7 +47,6 @@ impl<T: Clone + PartialEq> gpui_kit::component::select::SelectItem for Choice<T>
 
 pub type BoxUiAction = Box<dyn Fn(&mut Window, &mut App)>;
 pub type BoxUiActionArg<T> = Box<dyn Fn(T, &mut Window, &mut App)>;
-pub type BoxAppActionArg<T> = Box<dyn Fn(T, &mut App)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
@@ -63,13 +63,13 @@ pub enum TaskDensity {
     Card,
 }
 
-pub fn run_on_core<T, F, Fut>(core: &Arc<RisukoCore>, f: F) -> futures_channel::oneshot::Receiver<T>
+pub fn run_on_core<T, F, Fut>(core: &Arc<RisukoCore>, f: F) -> tokio::sync::oneshot::Receiver<T>
 where
     T: Send + 'static,
     F: FnOnce(Arc<RisukoCore>) -> Fut,
     Fut: Future<Output = T> + Send + 'static,
 {
-    let (tx, rx) = futures_channel::oneshot::channel();
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let fut = f(core.clone());
     core.runtime_handle().spawn(async move {
         let _ = tx.send(fut.await);
@@ -108,7 +108,15 @@ pub fn control_input(state: &Entity<InputState>, palette: RisukoPalette) -> Inpu
         .py_0()
         .bg(field_surface(palette))
         .border_color(palette.border)
-        .text_size(px(13.))
+        .text_size(sp(13.))
+}
+
+pub fn control_select<D>(state: &Entity<SelectState<D>>) -> Select<D>
+where
+    D: gpui_kit::component::select::SelectDelegate + 'static,
+    <D::Item as SelectItem>::Value: PartialEq + Clone,
+{
+    Select::new(state).w_full().h(px(34.)).py_0()
 }
 
 pub fn control_textarea(state: &Entity<TextareaState>, palette: RisukoPalette) -> Textarea {
@@ -116,7 +124,7 @@ pub fn control_textarea(state: &Entity<TextareaState>, palette: RisukoPalette) -
         .min_w_0()
         .min_h(px(64.))
         .bg(field_surface(palette))
-        .text_size(px(12.))
+        .text_size(sp(12.))
 }
 
 pub fn search_input(state: &Entity<InputState>, palette: RisukoPalette, height: f32) -> Input {
@@ -124,7 +132,7 @@ pub fn search_input(state: &Entity<InputState>, palette: RisukoPalette, height: 
         .min_w_0()
         .px(px(8.))
         .py_0()
-        .text_size(px(12.))
+        .text_size(sp(12.))
         .bg(palette.surface_1)
         .border_color(palette.border)
         .prefix(
@@ -155,27 +163,49 @@ pub(super) fn icon_button(id: impl Into<gpui_kit::ElementId>, label: String, siz
         .tooltip_show_delay(std::time::Duration::from_millis(300))
 }
 
+fn forward_prompt(
+    opts: PathPromptOptions,
+    cx: &mut App,
+) -> tokio::sync::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
+    let gpui_rx = cx.prompt_for_paths(opts);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    cx.background_executor()
+        .spawn(async move {
+            if let Ok(result) = gpui_rx.await {
+                let _ = tx.send(result);
+            }
+        })
+        .detach();
+    rx
+}
+
 pub fn prompt_directory(
     cx: &mut App,
-) -> futures_channel::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
-    cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: None,
-    })
+) -> tokio::sync::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
+    forward_prompt(
+        PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        },
+        cx,
+    )
 }
 
 pub fn prompt_files(
     multiple: bool,
     cx: &mut App,
-) -> futures_channel::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
-    cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple,
-        prompt: None,
-    })
+) -> tokio::sync::oneshot::Receiver<gpui_kit::Result<Option<Vec<PathBuf>>>> {
+    forward_prompt(
+        PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple,
+            prompt: None,
+        },
+        cx,
+    )
 }
 
 pub fn piece_heat_color(level: u8, dark: bool) -> Hsla {

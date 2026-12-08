@@ -585,7 +585,6 @@ struct StallWatchdog {
 }
 
 impl StallWatchdog {
-    #[cfg_attr(not(feature = "legacy-p2p"), allow(dead_code))]
     fn disabled() -> Self {
         Self {
             lowest_speed: 0,
@@ -918,7 +917,7 @@ fn build_client(
         .pool_max_idle_per_host(64);
 
     if decompress {
-        builder = builder.gzip(true).brotli(true).deflate(true);
+        builder = builder.gzip(true).deflate(true);
     }
 
     if let Some(proxy_url) = options
@@ -1217,7 +1216,7 @@ pub async fn run_http_download_multi(
     global_limiter: Arc<SpeedLimiter>,
     task_limiter: Arc<SpeedLimiter>,
     chunk_completed: Vec<Arc<AtomicU64>>,
-    adopted_filename: Arc<parking_lot::Mutex<Option<String>>>,
+    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
 ) -> Result<PathBuf, String> {
     let tracker = MirrorTracker::default();
     run_http_download_tracked(
@@ -1253,7 +1252,7 @@ pub async fn run_http_download_tracked(
     global_limiter: Arc<SpeedLimiter>,
     task_limiter: Arc<SpeedLimiter>,
     chunk_completed: Vec<Arc<AtomicU64>>,
-    adopted_filename: Arc<parking_lot::Mutex<Option<String>>>,
+    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
     tracker: &MirrorTracker,
 ) -> Result<PathBuf, String> {
     if uris.is_empty() {
@@ -1339,7 +1338,7 @@ async fn run_single_uri_download(
     cancel_token: CancellationToken,
     throttle: Throttle,
     chunk_completed: Vec<Arc<AtomicU64>>,
-    adopted_filename: Arc<parking_lot::Mutex<Option<String>>>,
+    adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
     is_stale_retry: bool,
     tracker: &MirrorTracker,
 ) -> Result<PathBuf, String> {
@@ -2213,14 +2212,14 @@ struct MirrorPool {
     uris: Vec<String>,
     keys: Vec<String>,
     strategy: super::uri_selector::Strategy,
-    stats: parking_lot::Mutex<super::uri_selector::ServerStats>,
-    active: parking_lot::Mutex<std::collections::HashMap<String, usize>>,
+    stats: risuko_util::sync::Mutex<super::uri_selector::ServerStats>,
+    active: risuko_util::sync::Mutex<std::collections::HashMap<String, usize>>,
     max_conn_per_server: usize,
-    resolved: parking_lot::Mutex<Vec<Option<String>>>,
+    resolved: risuko_util::sync::Mutex<Vec<Option<String>>>,
     changed: AtomicBool,
     rebalance: bool,
     endgame: AtomicBool,
-    leases: parking_lot::Mutex<std::collections::HashMap<usize, PieceLease>>,
+    leases: risuko_util::sync::Mutex<std::collections::HashMap<usize, PieceLease>>,
     settled: Vec<AtomicU64>,
 }
 
@@ -2245,17 +2244,17 @@ impl MirrorPool {
             .collect();
         let settled = uris.iter().map(|_| AtomicU64::new(0)).collect();
         Self {
-            resolved: parking_lot::Mutex::new(resolved),
+            resolved: risuko_util::sync::Mutex::new(resolved),
             changed: AtomicBool::new(false),
             uris,
             keys,
             strategy,
-            stats: parking_lot::Mutex::new(super::uri_selector::ServerStats::default()),
-            active: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            stats: risuko_util::sync::Mutex::new(super::uri_selector::ServerStats::default()),
+            active: risuko_util::sync::Mutex::new(std::collections::HashMap::new()),
             max_conn_per_server: max_conn_per_server.max(1),
             rebalance,
             endgame: AtomicBool::new(false),
-            leases: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            leases: risuko_util::sync::Mutex::new(std::collections::HashMap::new()),
             settled,
         }
     }
@@ -2564,9 +2563,9 @@ const MIRROR_SPEED_WINDOW: std::time::Duration = std::time::Duration::from_milli
 
 #[derive(Default)]
 pub struct MirrorTracker {
-    pool: parking_lot::Mutex<Option<Arc<MirrorPool>>>,
-    last: parking_lot::Mutex<Vec<MirrorStat>>,
-    sample: parking_lot::Mutex<Option<(std::time::Instant, Vec<u64>)>>,
+    pool: risuko_util::sync::Mutex<Option<Arc<MirrorPool>>>,
+    last: risuko_util::sync::Mutex<Vec<MirrorStat>>,
+    sample: risuko_util::sync::Mutex<Option<(std::time::Instant, Vec<u64>)>>,
 }
 
 struct MirrorTrackerAttachment<'a>(&'a MirrorTracker);
@@ -2581,7 +2580,7 @@ impl MirrorTracker {
     #[cfg(test)]
     pub(crate) fn with_stats(stats: Vec<MirrorStat>) -> Self {
         Self {
-            last: parking_lot::Mutex::new(stats),
+            last: risuko_util::sync::Mutex::new(stats),
             ..Self::default()
         }
     }
@@ -3581,27 +3580,8 @@ fn parse_size_option(value: Option<&Value>) -> Option<u64> {
     num.trim().parse::<u64>().ok()?.checked_mul(mult)
 }
 
-#[cfg(unix)]
 fn pwrite_all(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.write_all_at(buf, offset)
-}
-
-#[cfg(windows)]
-fn pwrite_all(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    let mut written = 0usize;
-    while written < buf.len() {
-        let n = file.seek_write(&buf[written..], offset + written as u64)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "failed to write whole buffer",
-            ));
-        }
-        written += n;
-    }
-    Ok(())
+    risuko_util::pwrite_all(file, offset, buf)
 }
 
 async fn sync_file(file: &Arc<std::fs::File>) -> Result<(), String> {
@@ -3623,8 +3603,8 @@ struct ChunkQueue {
 }
 
 struct ChunkChannel {
-    queue: parking_lot::Mutex<ChunkQueue>,
-    not_empty: parking_lot::Condvar,
+    queue: risuko_util::sync::Mutex<ChunkQueue>,
+    not_empty: risuko_util::sync::Condvar,
     permits: tokio::sync::Semaphore,
 }
 
@@ -3665,12 +3645,12 @@ impl ChunkWriter {
         piece_completed: Option<Arc<AtomicU32>>,
     ) -> Self {
         let channel = Arc::new(ChunkChannel {
-            queue: parking_lot::Mutex::new(ChunkQueue {
+            queue: risuko_util::sync::Mutex::new(ChunkQueue {
                 items: std::collections::VecDeque::with_capacity(CHUNK_CHANNEL_CAPACITY),
                 sender_closed: false,
                 receiver_closed: false,
             }),
-            not_empty: parking_lot::Condvar::new(),
+            not_empty: risuko_util::sync::Condvar::new(),
             permits: tokio::sync::Semaphore::new(CHUNK_CHANNEL_CAPACITY),
         });
         let tx = ChunkSender {
@@ -3769,14 +3749,22 @@ impl ChunkWriter {
                     if let Some(since) = buf_since {
                         let deadline = since + CHUNK_FLUSH_INTERVAL;
                         while q.items.is_empty() && !q.sender_closed {
-                            if channel.not_empty.wait_until(&mut q, deadline).timed_out() {
+                            let Some(remaining) =
+                                deadline.checked_duration_since(std::time::Instant::now())
+                            else {
+                                timed_out = true;
+                                break;
+                            };
+                            let (next_q, wait_res) = channel.not_empty.wait_timeout(q, remaining);
+                            q = next_q;
+                            if wait_res.timed_out() {
                                 timed_out = true;
                                 break;
                             }
                         }
                     } else {
                         while q.items.is_empty() && !q.sender_closed {
-                            channel.not_empty.wait(&mut q);
+                            q = channel.not_empty.wait(q);
                         }
                     }
                     batch.extend(q.items.drain(..));
@@ -4247,7 +4235,6 @@ async fn verify_part(
     verify_output(part_path, len, integrity.0, integrity.1).await
 }
 
-#[cfg_attr(not(feature = "usenet"), allow(dead_code))]
 pub(super) fn spawn_speed_tracker(
     completed: Arc<AtomicU64>,
     speed: Arc<AtomicU64>,

@@ -144,12 +144,11 @@ fn rule_port_matches(rule: Option<u16>, actual: Option<u16>) -> bool {
     rule.is_none() || rule == actual
 }
 
-fn normalize_host(host: &str) -> String {
+pub(crate) fn normalize_host(host: &str) -> String {
     host.trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .trim_start_matches('.')
-        .trim_end_matches('.')
+        .trim_matches('.')
         .to_ascii_lowercase()
 }
 

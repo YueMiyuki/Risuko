@@ -35,8 +35,16 @@ contents:
     dst: /usr/share/applications/app.risuko.Risuko.desktop
   - src: ${STAGE_DIR}/usr/share/metainfo/app.risuko.Risuko.metainfo.xml
     dst: /usr/share/metainfo/app.risuko.Risuko.metainfo.xml
+  - src: ${STAGE_DIR}/usr/share/icons/hicolor/32x32/apps/app.risuko.Risuko.png
+    dst: /usr/share/icons/hicolor/32x32/apps/app.risuko.Risuko.png
+  - src: ${STAGE_DIR}/usr/share/icons/hicolor/64x64/apps/app.risuko.Risuko.png
+    dst: /usr/share/icons/hicolor/64x64/apps/app.risuko.Risuko.png
   - src: ${STAGE_DIR}/usr/share/icons/hicolor/128x128/apps/app.risuko.Risuko.png
     dst: /usr/share/icons/hicolor/128x128/apps/app.risuko.Risuko.png
+  - src: ${STAGE_DIR}/usr/share/icons/hicolor/256x256/apps/app.risuko.Risuko.png
+    dst: /usr/share/icons/hicolor/256x256/apps/app.risuko.Risuko.png
+  - src: ${STAGE_DIR}/usr/share/icons/hicolor/scalable/apps/app.risuko.Risuko.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/app.risuko.Risuko.svg
   - src: ${ROOT_DIR}/LICENSE
     dst: /usr/share/licenses/risuko/LICENSE
     type: license
@@ -44,3 +52,6 @@ contents:
   - src: ${ROOT_DIR}/LICENSE
     dst: /usr/share/doc/risuko/copyright
     packager: deb
+scripts:
+  postinstall: ${ROOT_DIR}/crates/linux/postinstall.sh
+  postremove: ${ROOT_DIR}/crates/linux/postinstall.sh

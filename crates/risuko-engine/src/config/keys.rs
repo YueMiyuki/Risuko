@@ -70,13 +70,6 @@ mod tests {
     }
 
     #[test]
-    fn startup_only_keys_lists_the_registry_names() {
-        let keys = startup_only_keys();
-        assert_eq!(keys, REGISTRY.startup_only.as_slice());
-        assert!(keys.iter().all(|key| is_startup_only(key)));
-    }
-
-    #[test]
     fn scope_of_sorts_names() {
         assert_eq!(scope_of("theme"), Some(KeyScope::User));
         assert_eq!(scope_of("ftp-user"), Some(KeyScope::System));

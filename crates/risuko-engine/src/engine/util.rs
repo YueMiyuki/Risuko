@@ -1,20 +1,8 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+pub(crate) use risuko_util::{now_ms, now_secs, safe_filename};
 
-pub use risuko_util::is_windows_device_name;
-pub(crate) use risuko_util::safe_filename;
-
-#[cfg(any(feature = "upload-sinks", test))]
 pub(crate) const ERROR_SNIPPET_BYTES: usize = 512;
 
-#[cfg(any(feature = "upload-sinks", test))]
 pub(crate) const RESPONSE_BODY_LIMIT: usize = 64 * 1024;
-
-pub(crate) fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
 
 pub(crate) fn atomic_saturating_sub(counter: &std::sync::atomic::AtomicU64, amount: u64) {
     use std::sync::atomic::Ordering;
@@ -27,13 +15,6 @@ pub(crate) fn atomic_saturating_sub(counter: &std::sync::atomic::AtomicU64, amou
     ) {
         current = actual;
     }
-}
-
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 pub(crate) fn reserve_unique_path(

@@ -3,5 +3,6 @@
 	"close": "Close",
 	"minimize": "Minimize",
 	"zoom": "Zoom",
+	"toggle-fullscreen": "Toggle Full Screen",
 	"front": "Bring All to Front"
 }

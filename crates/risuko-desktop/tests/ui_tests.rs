@@ -29,6 +29,12 @@ struct TestCoreGuard {
     _dir: tempfile::TempDir,
 }
 
+fn pick_free_local_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|sock| sock.local_addr())
+        .map_or(16899, |addr| addr.port())
+}
+
 fn temp_core(accept_legal: bool) -> Result<(TestCoreGuard, Arc<RisukoCore>), String> {
     let lock = GLOBAL_ENGINE_TEST_LOCK
         .lock()
@@ -36,14 +42,16 @@ fn temp_core(accept_legal: bool) -> Result<(TestCoreGuard, Arc<RisukoCore>), Str
     let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     let paths = AppPaths::with_root(dir.path().to_path_buf());
     let core = RisukoCore::boot_with_paths(paths, false).map_err(|e| format!("boot core: {e}"))?;
-    if accept_legal {
-        let c = core.clone();
-        core.runtime_handle().block_on(async move {
-            let _ = c
-                .save_preference(json!({ "legal-accepted": true }), true)
-                .await;
-        });
-    }
+    let port = pick_free_local_port();
+    let patch = if accept_legal {
+        json!({ "legal-accepted": true, "rpc-listen-port": port })
+    } else {
+        json!({ "rpc-listen-port": port })
+    };
+    let c = core.clone();
+    core.runtime_handle().block_on(async move {
+        let _ = c.save_preference(patch, true).await;
+    });
     Ok((
         TestCoreGuard {
             _lock: lock,
@@ -63,7 +71,7 @@ fn open_workspace(
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
         cx.set_global(bus);
-        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
+        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n(), false);
         let core = core.clone();
         gpui_kit::open_window(opts, cx, move |window, cx| {
             cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
@@ -352,10 +360,7 @@ fn preferences_rtl_language_switches_layout_direction(cx: &mut TestAppContext) {
         window.click("nav-preferences", cx);
         window.render_frame(cx);
         assert!(window.try_find("preferences-view").is_some());
-
-        window.click("pref-tab-appearance", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("lang-ar").is_some());
+        assert!(window.try_find("pref-select-language").is_some());
 
         risuko_desktop::ui::theme::apply_risuko_theme(
             &json!({ "locale": "ar", "theme": "dark" }),
@@ -419,7 +424,7 @@ fn create_torrent_health_bounds_and_preferences_layout(cx: &mut TestAppContext) 
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
         cx.set_global(ShellBus::new());
-        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n());
+        risuko_desktop::shell::app_menu::install_app_menus_and_keys(cx, &core.i18n(), false);
         risuko_desktop::ui::theme::apply_risuko_theme(
             &json!({ "theme": "dark", "font-family": "mono" }),
             gpui_kit::WindowAppearance::Dark,
@@ -513,6 +518,12 @@ fn create_torrent_health_bounds_and_preferences_layout(cx: &mut TestAppContext) 
         window.click("pref-tab-advanced", cx);
         window.render_frame(cx);
         assert!(window.try_find("sw-doh-enable").is_some());
+        window.scroll(
+            "preferences-scroll",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-240.))),
+            cx,
+        );
+        window.render_frame(cx);
         window.click("sw-doh-enable", cx);
         window.render_frame(cx);
     })
@@ -664,24 +675,6 @@ fn wait_for_toast(
     }
 }
 
-fn wait_for_restart_requests(cx: &mut TestAppContext, expected: usize) -> usize {
-    for _ in 0..40 {
-        cx.executor().run_until_parked();
-        let count = cx.read(|cx| {
-            cx.try_global::<WindowRegistry>()
-                .map_or(0, |r| r.restart_requests)
-        });
-        if count >= expected {
-            return count;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    cx.read(|cx| {
-        cx.try_global::<WindowRegistry>()
-            .map_or(0, |r| r.restart_requests)
-    })
-}
-
 fn assert_no_restart_requests(cx: &mut TestAppContext) {
     for _ in 0..8 {
         cx.executor().run_until_parked();
@@ -699,7 +692,7 @@ fn tall_window_opts() -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(0.), px(0.)),
-            size(px(1100.), px(4800.)),
+            size(px(1100.), px(7200.)),
         ))),
         ..Default::default()
     }
@@ -784,6 +777,14 @@ fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true).expect("temp core");
     let _stop_guard = StopEngineOnDrop(core.clone());
+    {
+        let c = core.clone();
+        core.runtime_handle().block_on(async move {
+            let _ = c
+                .save_preference(json!({ "clipboard-watch-notice-seen": true }), true)
+                .await;
+        });
+    }
     let handle =
         open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
     let t = core.i18n();
@@ -797,6 +798,8 @@ fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
             window.render_frame(cx);
             let prev = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
             window.click("sw-doh-enable", cx);
+            window.render_frame(cx);
+            window.click("pref-save-all", cx);
             prev
         })
         .expect("toggle live pref");
@@ -806,10 +809,19 @@ fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
         live_toast.message.as_ref(),
         t.t("preferences.save-success-message")
     );
+    assert_eq!(
+        core.get_config()
+            .expect("cfg")
+            .get("doh-enable")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
     assert_no_restart_requests(cx);
 
     cx.update_window(handle, |_, window, cx| {
         window.click("sw-ed2k-kad", cx);
+        window.render_frame(cx);
+        window.click("pref-save-all", cx);
     })
     .expect("toggle engine startup-only pref");
     let engine_toast = wait_for_toast(cx, handle, live_toast.seq);
@@ -820,16 +832,563 @@ fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
     );
     assert_eq!(
         engine_toast.message.as_ref(),
-        t.t("app.mobile.engine-restarted")
+        t.t("preferences.save-success-message")
+    );
+    assert_eq!(
+        core.get_config()
+            .expect("cfg")
+            .get("ed2k-enable-kad")
+            .and_then(serde_json::Value::as_bool),
+        Some(false)
     );
     assert_no_restart_requests(cx);
 
     cx.update_window(handle, |_, window, cx| {
-        window.click("pref-log-level-debug", cx);
+        window.within("pref-select-log-level").click("input", cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
     })
-    .expect("change app-restart pref");
+    .expect("select debug log level");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("pref-save-all", cx);
+    })
+    .expect("save app-restart pref");
     let app_toast = wait_for_toast(cx, handle, engine_toast.seq);
-    assert_eq!(app_toast.kind, ToastKind::Info, "toast: {app_toast:?}");
-    assert_eq!(app_toast.message.as_ref(), t.t("app.update-relaunching"));
-    assert_eq!(wait_for_restart_requests(cx, 1), 1);
+    assert_eq!(app_toast.kind, ToastKind::Success, "toast: {app_toast:?}");
+    assert_eq!(
+        app_toast.message.as_ref(),
+        t.t("preferences.save-success-message")
+    );
+    assert_eq!(
+        core.get_config()
+            .expect("cfg")
+            .get("log-level")
+            .and_then(serde_json::Value::as_str),
+        Some("debug")
+    );
+    assert_no_restart_requests(cx);
+}
+
+#[gpui_kit::test]
+fn preferences_unsaved_guard_discard_usenet_cleanup_and_search(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+
+        window.click("cb-auto-retry", cx);
+        window.render_frame(cx);
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pref-unsaved-modal").is_some(),
+            "leaving dirty Basic tab must prompt unsaved confirmation"
+        );
+
+        window.click("pref-unsaved-modal-cancel", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pref-unsaved-modal").is_none());
+        assert!(window.try_find("cb-auto-retry").is_some());
+
+        window.click("pref-discard-all", cx);
+        window.render_frame(cx);
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pref-unsaved-modal").is_none());
+        assert!(window.try_find("theme-card-auto").is_some());
+
+        window.click("pref-tab-usenet", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pref-select-usenet-cleanup").is_some());
+        window
+            .within("pref-select-usenet-cleanup")
+            .click("input", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .expect("guard, discard, and usenet cleanup interactions");
+
+    cx.run_until_parked();
+    let before_toast = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            cx.try_global::<LastToast>().map_or(0, |t| t.seq)
+        })
+        .expect("check toast seq");
+    if before_toast == 0 {
+        let _ = wait_for_toast(cx, handle, 0);
+    }
+    assert_eq!(
+        core.get_config()
+            .expect("cfg")
+            .get("usenet-cleanup-mode")
+            .and_then(serde_json::Value::as_str),
+        Some("delete-par2"),
+        "usenet cleanup mode must persist exact pre-GPUI delete-par2 value"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("pref-search-box", cx);
+        window.input("proxy", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pref-hit-0").is_some(),
+            "searching proxy must display search results"
+        );
+        window.click("pref-hit-0", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("cb-http-proxy").is_some(),
+            "clicking proxy search hit must jump to Advanced tab"
+        );
+    })
+    .expect("preferences search and jump");
+}
+
+#[gpui_kit::test]
+fn secondary_views_stats_and_share_render_cleanly(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), WindowOptions::default()).expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-stats", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("stats-view").is_some());
+        assert!(window.try_find("stats-page-title").is_some());
+
+        window.click("nav-share", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("share-view").is_some());
+        assert!(window.try_find("share-login-btn").is_some());
+    })
+    .expect("secondary views assertions");
+}
+
+#[test]
+fn parity_regressions_issue_192_193_and_ms_timestamps() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ws_src = fs::read_to_string(manifest_dir.join("src/ui/workspace_view.rs"))
+        .expect("read workspace_view.rs")
+        .replace("\r\n", "\n");
+    assert!(
+        ws_src.contains("let drag_spacer = div()\n                .flex_1()\n                .h_full()\n                .window_control_area(WindowControlArea::Drag);"),
+        "issue #192: drag area must live on sibling spacer separate from min/max/close controls"
+    );
+
+    let clip_src = fs::read_to_string(manifest_dir.join("src/ui/clip_prompt_view.rs"))
+        .expect("read clip_prompt_view.rs")
+        .replace("\r\n", "\n");
+    assert!(
+        !clip_src.contains(
+            "h_flex()\n                    .window_control_area(WindowControlArea::Drag)"
+        ),
+        "issue #192: clip prompt header must not wrap close button in Drag area"
+    );
+
+    for rel in [
+        "src/ui/preferences/advanced.rs",
+        "src/ui/preferences/advanced_extra.rs",
+        "src/ui/preferences/sync.rs",
+    ] {
+        let src = fs::read_to_string(manifest_dir.join(rel)).expect("read pref source");
+        assert!(
+            !src.contains("format_local_datetime_with_secs(") || !src.contains("/ 1000)"),
+            "{rel} must pass epoch_ms directly to format_local_datetime_with_secs"
+        );
+    }
+    let dt = risuko_core::utils::format::format_local_datetime_with_secs(1_700_000_000_000);
+    assert!(dt.starts_with("2023-"), "unexpected ms datetime: {dt}");
+
+    assert_eq!(
+        risuko_core::utils::format::format_speed_precision(0, 1),
+        "0 KB/s"
+    );
+}
+
+#[gpui_kit::test]
+fn parity_regressions_issue_191_tracker_picker_remote_time_and_sync_url(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    {
+        let c = core.clone();
+        core.runtime_handle().block_on(async move {
+            let _ = c
+                .save_preference(json!({ "clipboard-watch-notice-seen": true }), true)
+                .await;
+        });
+    }
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+
+    let seq1 = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-preferences", cx);
+            window.render_frame(cx);
+
+            window.click("cb-remote-time", cx);
+            window.render_frame(cx);
+            let prev = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            window.click("pref-save-all", cx);
+            prev
+        })
+        .expect("save use-remote-file-time");
+    let t1 = wait_for_toast(cx, handle, seq1);
+    assert_eq!(t1.kind, ToastKind::Success);
+    assert_eq!(
+        core.get_config()
+            .expect("cfg")
+            .get("use-remote-file-time")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+
+    let seq2 = cx
+        .update_window(handle, |_, window, cx| {
+            window.click("pref-tab-advanced", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("tracker-source-toggle").is_some(),
+                "issue #191: tracker multi-picker must be rendered in Advanced preferences"
+            );
+            window.click("tracker-source-toggle", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("tr-opt-0").is_some(),
+                "issue #191: clicking tracker picker must reveal preset options"
+            );
+            window.click("tr-opt-0", cx);
+            window.render_frame(cx);
+            let prev = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            window.click("pref-save-all", cx);
+            prev
+        })
+        .expect("select tracker source and save");
+    let t2 = wait_for_toast(cx, handle, seq2);
+    assert_eq!(t2.kind, ToastKind::Success);
+    let saved_sources = core
+        .get_config()
+        .expect("cfg")
+        .get("tracker-source")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    assert!(
+        saved_sources >= 1,
+        "issue #191: tracker-source must persist"
+    );
+
+    let seq3 = cx
+        .update_window(handle, |_, window, cx| {
+            window.click("pref-tab-sync", cx);
+            window.render_frame(cx);
+            let prev = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            window.click("sync-server-save", cx);
+            prev
+        })
+        .expect("save sync server url");
+    let t3 = wait_for_toast(cx, handle, seq3);
+    assert_eq!(t3.kind, ToastKind::Success);
+    let cfg = core.get_config().expect("cfg");
+    assert_eq!(
+        cfg.get("cloud-sync-server-url")
+            .and_then(serde_json::Value::as_str),
+        Some(risuko_core::cloud_auth::DEFAULT_SYNC_SERVER_URL)
+    );
+    assert!(cfg.get("cloud-sync-server").is_none());
+}
+
+fn dialog_height(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> Option<f32> {
+    window.render_frame(cx);
+    window
+        .try_find("add-task-dialog")
+        .map(|el| f32::from(el.bounds().size.height))
+}
+
+#[gpui_kit::test]
+fn parity_ux_fixes_smooth_add_task_height_theme_switcher_and_toggles(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ctor_src = fs::read_to_string(manifest_dir.join("src/ui/dialogs/create_torrent.rs"))
+        .expect("read create_torrent.rs");
+    assert!(
+        !ctor_src.contains("bg(p.success_soft)"),
+        "create torrent header icon must be monochrome"
+    );
+    let sidebar_src =
+        fs::read_to_string(manifest_dir.join("src/ui/sidebar.rs")).expect("read sidebar.rs");
+    assert!(
+        !sidebar_src.contains(".focus("),
+        "sidebar items must not show click focus borders"
+    );
+
+    let (links_h, immediate_h) = cx
+        .update_window(handle, |_, window, cx| {
+            cx.set_reduce_motion(false);
+            window.render_frame(cx);
+            window.click("sidebar-add-task", cx);
+            window.render_frame(cx);
+            let links_h = dialog_height(window, cx).expect("links height");
+            window.click("add-tab-mirrors", cx);
+            let immediate_h = dialog_height(window, cx).expect("immediate height");
+            (links_h, immediate_h)
+        })
+        .expect("measure add task height transition");
+    assert!(
+        (immediate_h - links_h).abs() < 1.0,
+        "add-task dialog height must start animating smoothly from previous height instead of snapping: links={links_h}, immediate={immediate_h}"
+    );
+    cx.executor().advance_clock(Duration::from_millis(80));
+    let mid_h = cx
+        .update_window(handle, |_, w, cx| dialog_height(w, cx))
+        .expect("measure mid-transition height")
+        .expect("mid height");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    let mirrors_h = cx
+        .update_window(handle, |_, w, cx| dialog_height(w, cx))
+        .expect("measure settled mirrors height")
+        .expect("mirrors height");
+    assert!(
+        mirrors_h < links_h - 25.0,
+        "add-task dialog height must settle to shorter mirrors height: links={links_h}, mirrors={mirrors_h}"
+    );
+    assert!(
+        mid_h < links_h - 5.0 && mid_h > mirrors_h + 1.0,
+        "add-task dialog height must interpolate smoothly at 80ms: links={links_h}, mid={mid_h}, mirrors={mirrors_h}"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        cx.set_reduce_motion(true);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        let auto_bounds = window
+            .try_find("theme-card-auto")
+            .expect("theme-card-auto")
+            .bounds();
+        assert!(
+            f32::from(auto_bounds.size.width) <= 104.0,
+            "theme switcher options must match compact 88px pre-GPUI preview width, got {:?}",
+            auto_bounds.size
+        );
+        window.click("theme-card-dark", cx);
+        window.render_frame(cx);
+        window.click("sw-sidebar-collapsed", cx);
+        window.render_frame(cx);
+    })
+    .expect("test appearance theme switcher and checkbox");
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(80));
+    let cfg = core.get_config().expect("cfg");
+    assert_eq!(
+        cfg.get("theme").and_then(serde_json::Value::as_str),
+        Some("dark")
+    );
+    assert_eq!(
+        cfg.get("sidebar-collapsed")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+}
+
+fn find_bounds(window: &gpui_kit::Window, id: &str) -> Option<Bounds<gpui_kit::Pixels>> {
+    window.try_find(id.to_string()).map(|el| el.bounds())
+}
+
+#[gpui_kit::test]
+fn ux_parity_round_2_add_task_modals_and_toasts(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let about_src =
+        fs::read_to_string(manifest_dir.join("src/ui/dialogs/about.rs")).expect("read about.rs");
+    assert!(
+        !about_src.contains("0xa78bfa") && !about_src.contains("render_about_hero_bg"),
+        "about dialog must not paint background glow"
+    );
+    let appearance_src = fs::read_to_string(manifest_dir.join("src/ui/preferences/appearance.rs"))
+        .expect("read appearance.rs");
+    assert!(
+        appearance_src.contains("PreviewCorners"),
+        "theme preview shells must round inner corners to match outer rounded border"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        cx.set_reduce_motion(false);
+        window.render_frame(cx);
+        window.click("sidebar-add-task", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let dlg_w = f32::from(
+            find_bounds(window, "add-task-dialog")
+                .expect("dlg")
+                .size
+                .width,
+        );
+        let urls_w = f32::from(
+            find_bounds(window, "add-task-urls")
+                .expect("urls")
+                .size
+                .width,
+        );
+        let empty_w = f32::from(
+            find_bounds(window, "add-queue-empty")
+                .expect("empty")
+                .size
+                .width,
+        );
+        assert!((540.0..=590.0).contains(&dlg_w), "dialog width={dlg_w}");
+        assert!(urls_w >= dlg_w - 40.0, "urls={urls_w} vs dialog={dlg_w}");
+        assert!(empty_w >= dlg_w - 40.0, "empty={empty_w} vs dialog={dlg_w}");
+
+        window.click("add-tab-mirrors", cx);
+        window.render_frame(cx);
+    })
+    .expect("check add-task links width");
+
+    cx.executor().advance_clock(Duration::from_millis(260));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let mirrors_w = f32::from(
+            find_bounds(window, "add-task-mirrors")
+                .expect("mirrors")
+                .size
+                .width,
+        );
+        assert!(mirrors_w >= 520.0, "mirrors width={mirrors_w}");
+
+        cx.set_reduce_motion(true);
+        window.click_at("workspace-modal-backdrop", point(px(12.), px(12.)), cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("add-task-dialog").is_none());
+    })
+    .expect("check mirrors width and outside click");
+
+    let toast_seq = cx
+        .update_window(handle, |_, window, cx| {
+            window.click("nav-about", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("about-dialog").is_some());
+            window.click("about-copy-info", cx);
+            window.render_frame(cx);
+            let seq = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            let icon_b = find_bounds(window, &format!("toast-icon-{seq}")).expect("toast icon");
+            let text_b = find_bounds(window, &format!("toast-text-{seq}")).expect("toast text");
+            let dy = (f32::from(icon_b.center().y) - f32::from(text_b.center().y)).abs();
+            assert!(dy <= 3.0 && icon_b.right() <= text_b.left());
+
+            window.click_at("workspace-modal-backdrop", point(px(12.), px(12.)), cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("about-dialog").is_none());
+            seq
+        })
+        .expect("check toast alignment and about outside click");
+    assert!(toast_seq > 0);
+}
+
+#[gpui_kit::test]
+fn ux_parity_round_2_preferences_layout_and_stats(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let browse_h = f32::from(
+            find_bounds(window, "pref-pick-dir")
+                .expect("browse")
+                .size
+                .height,
+        );
+        assert!((browse_h - 34.0).abs() <= 1.0, "browse_h={browse_h}");
+
+        let ul_w = f32::from(
+            find_bounds(window, "pref-ul-limit-box")
+                .expect("ul")
+                .size
+                .width,
+        );
+        let dl_w = f32::from(
+            find_bounds(window, "pref-dl-limit-box")
+                .expect("dl")
+                .size
+                .width,
+        );
+        assert!(
+            ul_w >= 150.0 && dl_w >= 150.0 && (ul_w - dl_w).abs() <= 2.0,
+            "ul={ul_w}, dl={dl_w}"
+        );
+
+        window.click("cb-open-at-login", cx);
+        window.render_frame(cx);
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pref-unsaved-modal").is_some());
+        window.click_at("pref-modal-backdrop", point(px(12.), px(12.)), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pref-unsaved-modal").is_none());
+        window.click("pref-discard-all", cx);
+        window.render_frame(cx);
+
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        let sel_b = find_bounds(window, "pref-font-select").expect("font select");
+        let sample_b = find_bounds(window, "pref-font-sample").expect("font sample");
+        assert!(
+            (f32::from(sel_b.center().y) - f32::from(sample_b.center().y)).abs() <= 2.0
+                && sel_b.right() < sample_b.left(),
+            "sel={sel_b:?}, sample={sample_b:?}"
+        );
+
+        let cb_b = find_bounds(window, "sw-sidebar-collapsed").expect("checkbox");
+        let tab_b = find_bounds(window, "pref-tab-basic").expect("tab");
+        assert!(
+            f32::from(cb_b.origin.x) >= f32::from(tab_b.origin.x) + 40.0,
+            "cb={cb_b:?}, tab={tab_b:?}"
+        );
+
+        window.click("pref-tab-advanced", cx);
+        window.render_frame(cx);
+        let peers_b = find_bounds(window, "pref-bt-max-peers").expect("peers");
+        let out_b = find_bounds(window, "pref-bt-max-outstanding").expect("outstanding");
+        assert!(
+            (f32::from(peers_b.origin.y) - f32::from(out_b.origin.y)).abs() <= 1.5,
+            "peers={peers_b:?}, out={out_b:?}"
+        );
+
+        window.click("nav-stats", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("stats-page-title").is_some());
+        let kpi_b = find_bounds(window, "stats-kpi-strip").expect("kpi strip");
+        assert!(f32::from(kpi_b.size.width) >= 600.0 && f32::from(kpi_b.size.height) >= 60.0);
+        assert!(window.try_find("stats-protocol-card").is_some());
+    })
+    .expect("check preferences and stats layout");
 }

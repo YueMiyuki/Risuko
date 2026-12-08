@@ -21,9 +21,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Search
 import app.risuko.mobile.ui.RisukoIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -207,12 +204,12 @@ fun SettingsScreen(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 4.dp),
             singleLine = true,
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+            leadingIcon = { Icon(RisukoIcons.Search, contentDescription = null) },
             trailingIcon = {
                 if (searchQuery.isNotEmpty()) {
                     IconButton(onClick = { searchQuery = "" }) {
                         Icon(
-                            Icons.Default.Close,
+                            RisukoIcons.Close,
                             contentDescription = state.t("preferences.search-clear", "Clear search"),
                         )
                     }
@@ -822,16 +819,7 @@ fun SettingsScreen(
                                         enabled = !cloudSyncBusy,
                                         onClick = {
                                             cloudSyncBusy = true
-                                            scope.launch {
-                                                val res = RisukoBridge.call("sync_now", JSONObject().put("forceRestore", false))
-                                                cloudSyncBusy = false
-                                                if (res.isFailure) {
-                                                    viewModel.showToast(res.exceptionOrNull()?.message ?: state.t("sync.cloud-sync-fail", "Sync failed"))
-                                                } else {
-                                                    viewModel.loadConfigAndI18n()
-                                                    viewModel.showToast(state.t("sync.cloud-sync-success", "Settings synced successfully"))
-                                                }
-                                            }
+                                            viewModel.syncNow { cloudSyncBusy = false }
                                         },
                                     ) {
                                         if (cloudSyncBusy) {

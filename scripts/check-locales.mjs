@@ -134,36 +134,16 @@ export function checkLocales({ reference, locales, baseline, texts }) {
 	return { rows, failures };
 }
 
-let importCount = 0;
-
-export async function loadLocaleObjects(dir) {
-	const entries = readdirSync(dir).sort();
-	const jsonFiles = entries.filter((file) => file.endsWith(".json"));
-	const tsFiles = entries.filter(
-		(file) => file.endsWith(".ts") && file !== "index.ts",
+export function loadLocaleObjects(dir) {
+	const jsonFiles = readdirSync(dir)
+		.sort()
+		.filter((file) => file.endsWith(".json"));
+	return new Map(
+		jsonFiles.map((file) => [
+			basename(file, ".json"),
+			JSON.parse(readFileSync(join(dir, file), "utf8")),
+		]),
 	);
-	if (jsonFiles.length > 0 && tsFiles.length > 0) {
-		throw new Error(
-			`${dir}: mixed .json and .ts locale area files (${jsonFiles[0]}, ${tsFiles[0]})`,
-		);
-	}
-	if (jsonFiles.length > 0) {
-		return new Map(
-			jsonFiles.map((file) => [
-				basename(file, ".json"),
-				JSON.parse(readFileSync(join(dir, file), "utf8")),
-			]),
-		);
-	}
-	const loaded = await Promise.all(
-		tsFiles.map(async (file) => {
-			importCount += 1;
-			const url = `${pathToFileURL(join(dir, file)).href}?load=${importCount}`;
-			const module = await import(url);
-			return [basename(file, ".ts"), module.default];
-		}),
-	);
-	return new Map(loaded);
 }
 
 export function keysByArea(objects) {
@@ -179,10 +159,6 @@ export function textsByArea(objects) {
 			new Map(flattenEntries(object)),
 		]),
 	);
-}
-
-export async function loadLocale(dir) {
-	return keysByArea(await loadLocaleObjects(dir));
 }
 
 function formatTable(rows) {
@@ -211,15 +187,15 @@ function formatTable(rows) {
 		.join("\n");
 }
 
-async function main() {
+function main() {
 	const tags = readdirSync(LOCALES_DIR, { withFileTypes: true })
 		.filter((entry) => entry.isDirectory() && entry.name !== REFERENCE)
 		.map((entry) => entry.name)
 		.sort();
-	const [referenceObjects, ...tagObjects] = await Promise.all([
-		loadLocaleObjects(join(LOCALES_DIR, REFERENCE)),
-		...tags.map((tag) => loadLocaleObjects(join(LOCALES_DIR, tag))),
-	]);
+	const referenceObjects = loadLocaleObjects(join(LOCALES_DIR, REFERENCE));
+	const tagObjects = tags.map((tag) =>
+		loadLocaleObjects(join(LOCALES_DIR, tag)),
+	);
 	const reference = keysByArea(referenceObjects);
 	const locales = new Map();
 	const texts = {

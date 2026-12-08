@@ -51,7 +51,7 @@ struct ActiveStagingLease {
 #[derive(Default)]
 pub(crate) struct M3u8StagingLeases {
     next_id: AtomicU64,
-    active: parking_lot::Mutex<Vec<ActiveStagingLease>>,
+    active: risuko_util::sync::Mutex<Vec<ActiveStagingLease>>,
 }
 
 pub(crate) struct M3u8StagingLeaseGuard {
@@ -139,7 +139,7 @@ pub(crate) struct M3u8StagingResume {
     pub blocked_dirs: Vec<String>,
     pub can_adopt_source: bool,
     pub leases: Option<Arc<M3u8StagingLeases>>,
-    pub resolved_dir: Option<Arc<parking_lot::Mutex<Option<ResolvedM3u8TempDir>>>>,
+    pub resolved_dir: Option<Arc<risuko_util::sync::Mutex<Option<ResolvedM3u8TempDir>>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,39 +147,6 @@ pub(crate) struct ResolvedM3u8TempDir {
     pub dir_name: String,
     pub adopted_from_source: bool,
     pub used_own_gid: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_m3u8_download(
-    gid: &str,
-    uri: &str,
-    dir: &str,
-    out: &str,
-    options: &Map<String, Value>,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-    global_limiter: Arc<SpeedLimiter>,
-    task_limiter: Arc<SpeedLimiter>,
-) -> Result<PathBuf, String> {
-    run_m3u8_download_with_resume(
-        gid,
-        uri,
-        dir,
-        out,
-        options,
-        total,
-        completed,
-        speed,
-        connections,
-        cancel_token,
-        global_limiter,
-        task_limiter,
-        None,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -453,9 +420,11 @@ pub(super) struct RequestHeaders {
     base: risuko_http::header::HeaderMap,
     primary: String,
     options: Map<String, Value>,
-    cache:
-        Arc<parking_lot::Mutex<std::collections::HashMap<String, risuko_http::header::HeaderMap>>>,
-    netrc_cache: Arc<parking_lot::Mutex<Option<(NetrcStamp, Arc<crate::engine::netrc::Netrc>)>>>,
+    cache: Arc<
+        risuko_util::sync::Mutex<std::collections::HashMap<String, risuko_http::header::HeaderMap>>,
+    >,
+    netrc_cache:
+        Arc<risuko_util::sync::Mutex<Option<(NetrcStamp, Arc<crate::engine::netrc::Netrc>)>>>,
 }
 
 impl RequestHeaders {
@@ -464,8 +433,10 @@ impl RequestHeaders {
             base: http::build_headers(options),
             primary: primary.to_string(),
             options: options.clone(),
-            cache: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
-            netrc_cache: Arc::new(parking_lot::Mutex::new(None)),
+            cache: Arc::new(risuko_util::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            netrc_cache: Arc::new(risuko_util::sync::Mutex::new(None)),
         }
     }
 
@@ -1387,6 +1358,7 @@ pub(crate) fn remove_temp_dirs_for(
     }
 }
 
+#[cfg(test)]
 pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
     remove_temp_dirs_for(dir, uri, out, &[gid.to_string()], None, true);
 }

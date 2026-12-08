@@ -378,7 +378,6 @@ async fn a_download_shares_its_partial_and_returns_the_hashset() {
             ip: "127.0.0.1".into(),
             port: source.port(),
         }],
-        aich_hash: None,
     };
     let registry = ShareRegistry::new();
     let changes = registry.subscribe();
@@ -398,7 +397,7 @@ async fn a_download_shares_its_partial_and_returns_the_hashset() {
         0,
         None,
         None,
-        Arc::new(parking_lot::Mutex::new(None)),
+        Arc::new(risuko_util::sync::Mutex::new(None)),
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicU64::new(0)),

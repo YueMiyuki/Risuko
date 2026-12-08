@@ -223,23 +223,21 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeCall<'lo
         };
         let parsed_params: Value = serde_json::from_str(&params_str).unwrap_or_else(|_| json!({}));
 
-        let effective_params = if matches!(
-            method_str.as_str(),
-            "share_start_send" | "add_torrent_files" | "add_nzb_files" | "add_metalink_files"
-        ) {
-            match stage_paths_param(parsed_params) {
-                Ok(p) => p,
-                Err(err) => {
-                    if env.exception_check() {
-                        env.exception_clear();
+        let effective_params = match method_str.as_str() {
+            "share_start_send" | "add_torrent_files" | "add_nzb_files" | "add_metalink_files" => {
+                match stage_paths_param(parsed_params) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if env.exception_check() {
+                            env.exception_clear();
+                        }
+                        return env
+                            .new_string(json!({ "err": err }).to_string())
+                            .map(|js| js.into_raw());
                     }
-                    return env
-                        .new_string(json!({ "err": err }).to_string())
-                        .map(|js| js.into_raw());
                 }
             }
-        } else {
-            parsed_params
+            _ => parsed_params,
         };
 
         let result = core

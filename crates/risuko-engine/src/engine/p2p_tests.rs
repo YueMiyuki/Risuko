@@ -1,4 +1,5 @@
-use crate::engine::adc::{is_adc_uri, parse_adc_hub_uri, parse_dchub_file_uri, types::HubDialect};
+use crate::engine::adc::types::{parse_adc_hub_uri, HubDialect};
+use crate::engine::adc::{is_adc_uri, parse_dchub_file_uri};
 use crate::engine::g2::{is_g2_uri, parse_g2_uri};
 use crate::engine::gnutella::{is_gnutella_uri, parse_gnutella_uri};
 

@@ -198,19 +198,13 @@ fn upsert_cookie(store: &mut Vec<StoredCookie>, cookie: StoredCookie) {
     }
 }
 
+use crate::proxy::normalize_host;
+
 fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-fn normalize_host(host: &str) -> String {
-    host.trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_matches('.')
-        .to_ascii_lowercase()
 }
 
 fn default_path(url_path: &str) -> String {

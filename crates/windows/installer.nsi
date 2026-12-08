@@ -7,6 +7,7 @@ OutFile "@OUTPUT@"
 InstallDir ""
 !include MUI2.nsh
 !include LogicLib.nsh
+!include FileFunc.nsh
 @ICONS@
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -21,8 +22,16 @@ Var CurrentDir
 Var LegacyDir
 Var PrevDir
 Var StagedNewDir
+Var ShouldRelaunch
 
 Function .onInit
+  StrCpy $ShouldRelaunch "0"
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/RELAUNCH" $1
+  IfErrors +2 0
+    StrCpy $ShouldRelaunch "1"
+  ClearErrors
   ReadRegStr $CurrentDir HKCU "@UNINSTALL_KEY@" "InstallLocation"
   ReadRegStr $PrevDir HKCU "@UNINSTALL_KEY@" "PreviousInstallLocation"
   ReadRegStr $LegacyDir HKCU64 "@LEGACY_KEY@" "InstallLocation"
@@ -111,6 +120,14 @@ Section "Install"
   ${AndIf} $INSTDIR != $PrevDir
     StrCpy $StagedNewDir "$INSTDIR"
   ${EndIf}
+  ${If} $INSTDIR == $CurrentDir
+  ${OrIf} $INSTDIR == $LegacyDir
+  ${OrIf} $INSTDIR == $PrevDir
+    IfSilent 0 skip_wait_writable
+      StrCpy $0 "$INSTDIR\Risuko.exe"
+      Call WaitWritableSilent
+    skip_wait_writable:
+  ${EndIf}
   File "/oname=Risuko.exe" "@BINARY@"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfErrors failed
@@ -153,6 +170,8 @@ Section "Install"
   WriteRegStr HKCU "@PROTOCOL_KEY@" "URL Protocol" ""
   WriteRegStr HKCU "@PROTOCOL_KEY@\DefaultIcon" "" "$INSTDIR\Risuko.exe,0"
   WriteRegStr HKCU "@PROTOCOL_KEY@\shell\open\command" "" "$\"$INSTDIR\Risuko.exe$\" $\"%1$\""
+@EXTRA_PROTOCOLS_INSTALL@
+@FILE_ASSOCS_INSTALL@
   IfErrors failed
   ${If} $CurrentDir != ""
   ${AndIf} $CurrentDir != $INSTDIR
@@ -179,6 +198,9 @@ Section "Install"
   ${EndIf}
   DeleteRegValue HKCU "@UNINSTALL_KEY@" "PreviousInstallLocation"
   ClearErrors
+  ${If} $ShouldRelaunch == "1"
+    Exec '"$INSTDIR\Risuko.exe"'
+  ${EndIf}
   Goto done
   install_loc_failed:
     ${If} $PrevDir == ""
@@ -222,6 +244,23 @@ Function UninstallLegacy
     SetErrors
 FunctionEnd
 
+Function WaitWritableSilent
+  IfFileExists "$0" 0 wait_done
+  StrCpy $2 0
+  wait_loop:
+    ClearErrors
+    FileOpen $1 "$0" a
+    IfErrors wait_retry
+    FileClose $1
+    Goto wait_done
+  wait_retry:
+    IntOp $2 $2 + 1
+    IntCmp $2 20 wait_done 0 wait_done
+    Sleep 250
+    Goto wait_loop
+  wait_done:
+FunctionEnd
+
 Function CheckWritable
   IfFileExists "$0" 0 done
   retry:
@@ -250,7 +289,10 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Risuko.lnk"
   DeleteRegKey HKCU "@UNINSTALL_KEY@"
   ReadRegStr $0 HKCU "@PROTOCOL_KEY@\shell\open\command" ""
-  StrCmp $0 '$\"$INSTDIR\Risuko.exe$\" $\"%1$\"' 0 done
+  StrCmp $0 '$\"$INSTDIR\Risuko.exe$\" $\"%1$\"' 0 skip_risuko_proto
   DeleteRegKey HKCU "@PROTOCOL_KEY@"
+  skip_risuko_proto:
+@EXTRA_PROTOCOLS_UNINSTALL@
+@FILE_ASSOCS_UNINSTALL@
   done:
 SectionEnd

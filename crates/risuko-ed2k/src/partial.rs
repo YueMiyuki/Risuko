@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 
-use parking_lot::Mutex;
+use risuko_util::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::types::Ed2kFileLink;
@@ -295,7 +295,6 @@ mod tests {
             file_hash: hex::encode(hash),
             file_hash_bytes: hash,
             sources: Vec::new(),
-            aich_hash: None,
         }
     }
 

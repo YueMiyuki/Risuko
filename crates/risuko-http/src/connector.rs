@@ -26,7 +26,7 @@ use tower_service::Service;
 
 use crate::error::{Error, Result as HttpResult};
 use crate::proxy::{percent_decode_str, NoProxy, Proxy, ProxyScheme};
-use crate::resolver::{GlobalResolver, Resolve, SharedResolver};
+use crate::resolver::{GlobalResolver, SharedResolver};
 
 pub(crate) const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -157,25 +157,10 @@ impl ProxyConnector {
         self
     }
 
-    pub fn tcp_nodelay(mut self, enabled: bool) -> Self {
-        self.inner.tcp_nodelay = enabled;
-        if let Some(udp_inner) = self.udp_inner.as_mut() {
-            udp_inner.tcp_nodelay = enabled;
-        }
-        self
-    }
-
-    pub fn tcp_keepalive(mut self, keepalive: Option<Duration>) -> Self {
-        self.inner.tcp_keepalive = keepalive;
-        if let Some(udp_inner) = self.udp_inner.as_mut() {
-            udp_inner.tcp_keepalive = keepalive;
-        }
-        self
-    }
-
-    pub fn resolver<R>(mut self, resolver: R) -> Self
+    #[cfg(test)]
+    pub(crate) fn resolver<R>(mut self, resolver: R) -> Self
     where
-        R: Resolve + 'static,
+        R: crate::resolver::Resolve + 'static,
     {
         let resolver = Arc::new(resolver);
         self.inner.resolver = resolver.clone();
@@ -185,7 +170,8 @@ impl ProxyConnector {
         self
     }
 
-    pub fn resolver_arc(mut self, resolver: Arc<dyn Resolve>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn resolver_arc(mut self, resolver: SharedResolver) -> Self {
         self.inner.resolver = resolver.clone();
         if let Some(udp_inner) = self.udp_inner.as_mut() {
             udp_inner.resolver = resolver;
@@ -360,7 +346,6 @@ fn direct_datagram_source_allowed(no_proxy: &NoProxy, source: SocketAddr) -> boo
 pub(crate) fn clone_route_error(error: &Error) -> Error {
     match error {
         Error::Url(message) => Error::Url(message.clone()),
-        Error::Header(message) => Error::Header(message.clone()),
         Error::Builder(message) => Error::Builder(message.clone()),
         Error::Connect(message) => Error::Connect(message.clone()),
         Error::Socks5Required => Error::Socks5Required,
@@ -765,7 +750,8 @@ impl ProxyDatagram {
         }
     }
 
-    pub async fn recv_from(&self, buffer: &mut [u8]) -> HttpResult<(usize, SocketAddr)> {
+    #[cfg(test)]
+    pub(crate) async fn recv_from(&self, buffer: &mut [u8]) -> HttpResult<(usize, SocketAddr)> {
         let (n, source) = self.recv_from_target(buffer).await?;
         let source = match source {
             ProxyDatagramSource::Ip(addr) => addr,
@@ -1294,12 +1280,6 @@ impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}
 impl BoxedIo {
     pub fn new<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>(t: T) -> Self {
         Self { inner: Box::new(t) }
-    }
-}
-
-impl From<TcpStream> for BoxedIo {
-    fn from(stream: TcpStream) -> Self {
-        Self::new(stream)
     }
 }
 
@@ -2091,6 +2071,7 @@ fn socks5_reply_error(reply: u8) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Resolve;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::Arc;
     use tokio::net::TcpListener;

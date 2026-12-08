@@ -195,7 +195,6 @@ impl Default for KadLookupStatus {
 pub struct KadSource {
     pub client_hash: KadId,
     pub addr: SocketAddrV4,
-    pub source_type: u8,
 }
 
 pub struct KadLookup {
@@ -213,10 +212,6 @@ impl KadLookup {
         JoinHandle<Result<(), KadError>>,
     ) {
         (self.sources, self.status, self.completion)
-    }
-
-    pub async fn finish(self) -> Result<(), KadError> {
-        self.completion.await.unwrap_or(Err(KadError::Cancelled))
     }
 }
 
@@ -479,7 +474,7 @@ fn kad_source_matches(target: SocketAddr, source: &ProxyDatagramSource) -> bool 
 }
 
 struct KadTaskTracker {
-    state: parking_lot::Mutex<KadTaskTrackerState>,
+    state: risuko_util::sync::Mutex<KadTaskTrackerState>,
     active_tx: watch::Sender<usize>,
 }
 
@@ -495,7 +490,7 @@ impl KadTaskTracker {
     fn new() -> Arc<Self> {
         let (active_tx, _) = watch::channel(0);
         Arc::new(Self {
-            state: parking_lot::Mutex::new(KadTaskTrackerState::default()),
+            state: risuko_util::sync::Mutex::new(KadTaskTrackerState::default()),
             active_tx,
         })
     }
@@ -562,7 +557,7 @@ impl KadService {
                 "Kad UDP port must be in 1..=65535",
             )));
         }
-        let loaded = state::load(&config.config_dir, None).map_err(KadError::State)?;
+        let loaded = state::load(&config.config_dir).map_err(KadError::State)?;
         let needs_initial_save = loaded.kind != state::StateLoadKind::Existing;
         let loaded = if needs_initial_save {
             let config_dir = config.config_dir.clone();
@@ -1444,7 +1439,6 @@ impl KadService {
                     result = source_tx.send(KadSource {
                         client_hash: source.id,
                         addr,
-                        source_type: source.source_type().unwrap_or(0),
                     }) => result,
                 };
                 if delivered.is_err() || self.lookup_is_cancelled(cancel) {

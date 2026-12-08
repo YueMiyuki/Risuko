@@ -15,6 +15,7 @@ pub struct Netrc {
 }
 
 impl Netrc {
+    #[cfg(test)]
     pub fn lookup(&self, host: &str) -> Option<&NetrcEntry> {
         self.lookup_for_scheme(host, true)
     }

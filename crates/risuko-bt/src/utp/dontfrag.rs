@@ -2,7 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use risuko_util::sync::RwLock;
 use tokio::net::UdpSocket;
 
 pub(crate) struct UdpSender {

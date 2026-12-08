@@ -124,7 +124,7 @@ pub fn validate_member_path(path: &str) -> Result<(), ArchiveSafetyError> {
     if path.chars().any(|ch| ch.is_control()) {
         return Err(ArchiveSafetyError::UnsafePath);
     }
-    if path.split('/').any(super::util::is_windows_device_name) {
+    if path.split('/').any(risuko_util::is_windows_device_name) {
         return Err(ArchiveSafetyError::UnsafePath);
     }
     Ok(())

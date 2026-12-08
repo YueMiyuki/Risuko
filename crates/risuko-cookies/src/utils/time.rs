@@ -8,7 +8,7 @@ pub fn webkit_to_unix(micros: u64) -> Option<u64> {
     secs.checked_sub(WEBKIT_EPOCH_OFFSET)
 }
 
-#[allow(dead_code)]
+#[cfg(target_os = "macos")]
 pub fn safari_to_unix(timestamp: f64) -> Option<u64> {
     if timestamp <= 0.0 {
         return None;

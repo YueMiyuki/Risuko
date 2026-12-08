@@ -574,7 +574,6 @@ where
         our_peer_id,
         known.advertise_v2,
         known.advertise_dht,
-        true,
     );
     writer.write_all(&our_hs.to_bytes()).await?;
     write_ext_handshake_if_supported(
@@ -722,7 +721,6 @@ where
         spawn.our_peer_id,
         spawn.advertise_v2,
         spawn.advertise_dht,
-        true,
     );
     writer.write_all(&our_hs.to_bytes()).await?;
 
@@ -834,7 +832,6 @@ where
         spawn.our_peer_id,
         spawn.advertise_v2,
         spawn.advertise_dht,
-        true,
     )
     .to_bytes();
     let mut payload = mse::build_initiator_payload(crypto_provide, &pad_c, &our_hs_bytes)
@@ -1183,7 +1180,6 @@ where
         our_peer_id,
         known_info.advertise_v2,
         known_info.advertise_dht,
-        true,
     )
     .to_bytes();
     if crypto_select == mse::crypto::RC4 {
@@ -2618,10 +2614,9 @@ mod tests {
         let info_hash = Id20([0x61u8; 20]);
         let server = tokio::spawn(accept_one(listener, info_hash));
 
-        let mut ia =
-            Handshake::new_with_features(info_hash, Id20([0x63u8; 20]), false, false, true)
-                .to_bytes()
-                .to_vec();
+        let mut ia = Handshake::new_with_features(info_hash, Id20([0x63u8; 20]), false, false)
+            .to_bytes()
+            .to_vec();
         for _ in 0..400 {
             ia.extend_from_slice(&MessageEncoder::encode(&Message::Choke));
         }
@@ -2663,8 +2658,7 @@ mod tests {
             let mut initiator =
                 raw_mse_initiate(stream, info_hash, mse::crypto::PLAINTEXT, &[]).await;
             assert_eq!(initiator.crypto_select, mse::crypto::PLAINTEXT);
-            let ours =
-                Handshake::new_with_features(info_hash, Id20([0x65u8; 20]), false, false, true);
+            let ours = Handshake::new_with_features(info_hash, Id20([0x65u8; 20]), false, false);
             initiator.stream.write_all(&ours.to_bytes()).await.unwrap();
             let mut theirs = initiator.leftover.clone();
             read_until(

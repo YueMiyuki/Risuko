@@ -402,34 +402,6 @@ pub fn top_level_field_span(input: &[u8], key: &[u8]) -> Option<std::ops::Range<
     None
 }
 
-#[cfg(test)]
-pub fn decode_dict_field_raw<'a>(
-    input: &'a [u8],
-    key: &[u8],
-) -> Result<Option<(Value, &'a [u8])>, Error> {
-    let mut p = Parser::strict(input);
-    if p.peek()? != b'd' {
-        return Err(Error::UnexpectedByte {
-            byte: input[0],
-            pos: 0,
-        });
-    }
-    p.pos += 1;
-    while p.peek()? != b'e' {
-        let k = match p.parse_value(1)?.value {
-            Value::Bytes(b) => b,
-            _ => return Err(Error::NonStringDictKey(p.pos)),
-        };
-        let val_start = p.pos;
-        let v = p.parse_value(1)?;
-        if k == key {
-            let raw = &input[val_start..v.span.end];
-            return Ok(Some((v.value, raw)));
-        }
-    }
-    Ok(None)
-}
-
 pub fn encode_to_vec(v: &Value) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     encode_to_writer(v, &mut out).expect("Vec write is infallible");
@@ -621,14 +593,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_field_span() {
-        let doc = b"d4:infod6:pieces4:aaaae4:name4:abcde";
-        let (v, raw) = decode_dict_field_raw(doc, b"info").unwrap().unwrap();
-        assert!(matches!(v, Value::Dict(_)));
-        assert_eq!(raw, b"d6:pieces4:aaaae");
-    }
-
-    #[test]
     fn decode_records_spans() {
         let input = b"l4:spami42ee";
         let d = decode(input).unwrap();
@@ -639,8 +603,7 @@ mod tests {
     fn field_span_matches_raw_decode() {
         let input = b"d3:bar4:spam4:infod1:ai1e1:bl3:xyzee3:zzzi5ee";
         let span = top_level_field_span(input, b"info").unwrap();
-        let (_, raw) = decode_dict_field_raw(input, b"info").unwrap().unwrap();
-        assert_eq!(&input[span], raw);
+        assert_eq!(&input[span], b"d1:ai1e1:bl3:xyzee");
         assert!(top_level_field_span(input, b"nope").is_none());
     }
 }

@@ -28,10 +28,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -115,7 +111,13 @@ fun ShareScreen(
         lookupBusy = true
         resolvedSession = null
         scope.launch {
-            val res = RisukoBridge.call("share_lookup_code", JSONObject().put("input", trimmed))
+            val deepLinkId = RisukoViewModel.extractShareIdFromLink(trimmed)
+            val res = if (deepLinkId != null) {
+                val byId = RisukoBridge.call("share_resolve_id", JSONObject().put("shareId", deepLinkId))
+                if (byId.isSuccess) byId else RisukoBridge.call("share_lookup_code", JSONObject().put("input", trimmed))
+            } else {
+                RisukoBridge.call("share_lookup_code", JSONObject().put("input", trimmed))
+            }
             lookupBusy = false
             val obj = res.getOrNull() as? JSONObject
             if (obj != null) {
@@ -182,7 +184,7 @@ fun ShareScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                Icons.Default.Share,
+                                RisukoIcons.Share,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
                                 modifier = Modifier.size(26.dp),
@@ -271,17 +273,7 @@ fun ShareScreen(
                                             onPickFiles { paths ->
                                                 if (paths.isNotEmpty()) {
                                                     sendBusy = true
-                                                    scope.launch {
-                                                        val res = RisukoBridge.call(
-                                                            "share_start_send",
-                                                            JSONObject().put("paths", JSONArray(paths)),
-                                                        )
-                                                        sendBusy = false
-                                                        if (res.isFailure) {
-                                                            viewModel.showToast(res.exceptionOrNull()?.message ?: state.t("share.status-error", "Failed"))
-                                                        }
-                                                        viewModel.refreshShares()
-                                                    }
+                                                    viewModel.startShareSend(paths) { sendBusy = false }
                                                 }
                                             }
                                         },
@@ -319,17 +311,7 @@ fun ShareScreen(
                                                         return@onPickDirectory
                                                     }
                                                     sendBusy = true
-                                                    scope.launch {
-                                                        val res = RisukoBridge.call(
-                                                            "share_start_send",
-                                                            JSONObject().put("paths", JSONArray(listOf(dir))),
-                                                        )
-                                                        sendBusy = false
-                                                        if (res.isFailure) {
-                                                            viewModel.showToast(res.exceptionOrNull()?.message ?: state.t("share.status-error", "Failed"))
-                                                        }
-                                                        viewModel.refreshShares()
-                                                    }
+                                                    viewModel.startShareSend(listOf(dir)) { sendBusy = false }
                                                 }
                                             }
                                         },
@@ -640,7 +622,7 @@ private fun ShareTransferCard(
                 }
                 IconButton(onClick = if (active) onCancel else onRemove) {
                     Icon(
-                        imageVector = if (active) Icons.Default.Close else Icons.Default.Delete,
+                        imageVector = if (active) RisukoIcons.Close else RisukoIcons.Delete,
                         contentDescription = if (active) state.t("share.cancel", "Cancel") else state.t("share.remove", "Remove"),
                     )
                 }

@@ -3,10 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-	canonicalizeCargoTargetDir,
-	cleanAndroidJniLibs,
-} from "./android-jni-libs.mjs";
+import { canonicalizeCargoTargetDir } from "./android-jni-libs.mjs";
 import {
 	detectRustcInfo,
 	detectSccache,
@@ -18,7 +15,7 @@ import {
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-export const ANDROID_TARGETS = [
+const ANDROID_TARGETS = [
 	{
 		triple: "aarch64-linux-android",
 		clangPrefix: "aarch64-linux-android",
@@ -52,13 +49,6 @@ export function isDebugAndroidInvocation({
 		return !isReleaseCargoArgs(args);
 	}
 	return args.some((a) => /Debug/i.test(a));
-}
-
-export function shouldCleanAndroidJniLibs({
-	prebuildTargets = [],
-	args = [],
-} = {}) {
-	return prebuildTargets.length > 0 || args.some((a) => /gradlew/i.test(a));
 }
 
 export function buildAndroidTargetEnv({
@@ -208,10 +198,6 @@ function main() {
 		} else {
 			args.push(arg);
 		}
-	}
-
-	if (shouldCleanAndroidJniLibs({ prebuildTargets, args })) {
-		cleanAndroidJniLibs(join(projectRoot, "android/app/src/main/jniLibs"));
 	}
 
 	const sccache = detectSccache();

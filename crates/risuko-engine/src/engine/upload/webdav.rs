@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use risuko_http::{Client, ClientBuilder, StatusCode, Url};
 
@@ -158,75 +157,84 @@ impl WebdavSink {
     }
 }
 
-#[async_trait]
 impl UploadSink for WebdavSink {
-    async fn upload(&self, file: &UploadFile, ctl: &UploadControl) -> Result<String, UploadError> {
-        let target = self
-            .resolve(&file.remote_relative)
-            .map_err(UploadError::fatal)?;
+    fn upload<'a>(
+        &'a self,
+        file: &'a UploadFile,
+        ctl: &'a UploadControl,
+    ) -> super::sink::UploadFuture<'a> {
+        Box::pin(async move {
+            let target = self
+                .resolve(&file.remote_relative)
+                .map_err(UploadError::fatal)?;
 
-        if ctl.cancel.is_cancelled() {
-            return Err(UploadError::fatal("cancelled"));
-        }
-        ensure_local_readable(&file.local_path).await?;
+            if ctl.cancel.is_cancelled() {
+                return Err(UploadError::fatal("cancelled"));
+            }
+            ensure_local_readable(&file.local_path).await?;
 
-        let mut created_parents = false;
-        loop {
-            let resp = match self.put_file(&target, file, ctl).await {
-                Ok(r) => r,
-                Err(e) if e.retryable && !created_parents && !ctl.cancel.is_cancelled() => {
-                    created_parents = true;
-                    if self.ensure_parent_dirs(&target).await.is_err() {
-                        return Err(e);
+            let mut created_parents = false;
+            loop {
+                let resp = match self.put_file(&target, file, ctl).await {
+                    Ok(r) => r,
+                    Err(e) if e.retryable && !created_parents && !ctl.cancel.is_cancelled() => {
+                        created_parents = true;
+                        if self.ensure_parent_dirs(&target).await.is_err() {
+                            return Err(e);
+                        }
+                        continue;
                     }
+                    Err(e) => return Err(e),
+                };
+                let status = resp.status();
+                if matches!(status, StatusCode::CONFLICT | StatusCode::NOT_FOUND)
+                    && !created_parents
+                {
+                    created_parents = true;
+                    self.ensure_parent_dirs(&target).await?;
                     continue;
                 }
-                Err(e) => return Err(e),
-            };
-            let status = resp.status();
-            if matches!(status, StatusCode::CONFLICT | StatusCode::NOT_FOUND) && !created_parents {
-                created_parents = true;
-                self.ensure_parent_dirs(&target).await?;
-                continue;
+                if !status.is_success() {
+                    let location = resp
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|l| format!(" (Location: {l})"))
+                        .unwrap_or_default();
+                    let body = resp.snippet(ERROR_SNIPPET_BYTES).await;
+                    return Err(UploadError::http(
+                        status.as_u16(),
+                        format!("PUT {} returned {}{}: {}", target, status, location, body),
+                    ));
+                }
+                break;
             }
-            if !status.is_success() {
-                let location = resp
-                    .headers()
-                    .get("location")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|l| format!(" (Location: {l})"))
-                    .unwrap_or_default();
-                let body = resp.snippet(ERROR_SNIPPET_BYTES).await;
-                return Err(UploadError::http(
-                    status.as_u16(),
-                    format!("PUT {} returned {}{}: {}", target, status, location, body),
-                ));
-            }
-            break;
-        }
 
-        ctl.report(file.size, file.size);
+            ctl.report(file.size, file.size);
 
-        Ok(target.to_string())
+            Ok(target.to_string())
+        })
     }
 
-    async fn test(&self) -> Result<(), String> {
-        let mut req = self
-            .client
-            .request(risuko_http::Method::OPTIONS, self.base_url.as_str())
-            .timeout(Duration::from_secs(15));
-        if let Some(auth) = self.auth_header() {
-            req = req.header("authorization", auth);
-        }
-        let resp = req.send().await.map_err(|e| format!("OPTIONS: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!("WebDAV server returned {}", status));
-        }
-        if !resp.headers().contains_key("dav") {
-            tracing::warn!("WebDAV test: server reachable but missing DAV header");
-        }
-        Ok(())
+    fn test<'a>(&'a self) -> super::sink::TestFuture<'a> {
+        Box::pin(async move {
+            let mut req = self
+                .client
+                .request(risuko_http::Method::OPTIONS, self.base_url.as_str())
+                .timeout(Duration::from_secs(15));
+            if let Some(auth) = self.auth_header() {
+                req = req.header("authorization", auth);
+            }
+            let resp = req.send().await.map_err(|e| format!("OPTIONS: {e}"))?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(format!("WebDAV server returned {}", status));
+            }
+            if !resp.headers().contains_key("dav") {
+                tracing::warn!("WebDAV test: server reachable but missing DAV header");
+            }
+            Ok(())
+        })
     }
 }
 
