@@ -979,14 +979,16 @@ fn secondary_views_stats_and_share_render_cleanly(cx: &mut TestAppContext) {
 fn parity_regressions_issue_192_193_and_ms_timestamps() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ws_src = fs::read_to_string(manifest_dir.join("src/ui/workspace_view.rs"))
-        .expect("read workspace_view.rs");
+        .expect("read workspace_view.rs")
+        .replace("\r\n", "\n");
     assert!(
         ws_src.contains("let drag_spacer = div()\n                .flex_1()\n                .h_full()\n                .window_control_area(WindowControlArea::Drag);"),
         "issue #192: drag area must live on sibling spacer separate from min/max/close controls"
     );
 
     let clip_src = fs::read_to_string(manifest_dir.join("src/ui/clip_prompt_view.rs"))
-        .expect("read clip_prompt_view.rs");
+        .expect("read clip_prompt_view.rs")
+        .replace("\r\n", "\n");
     assert!(
         !clip_src.contains(
             "h_flex()\n                    .window_control_area(WindowControlArea::Drag)"

@@ -53,7 +53,7 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut selects = fields_row(cx).child(field_column(
+        let selects = fields_row(cx).child(field_column(
             t.t("preferences.language"),
             None,
             div()
@@ -65,14 +65,12 @@ impl PreferencesView {
             palette,
         ));
         #[cfg(target_os = "macos")]
-        {
-            selects = selects.child(field_column(
-                t.t("preferences.run-mode"),
-                None,
-                control_select(&self.basic_selects.run_mode).into_any_element(),
-                palette,
-            ));
-        }
+        let selects = selects.child(field_column(
+            t.t("preferences.run-mode"),
+            None,
+            control_select(&self.basic_selects.run_mode).into_any_element(),
+            palette,
+        ));
 
         let body = v_flex()
             .w_full()
