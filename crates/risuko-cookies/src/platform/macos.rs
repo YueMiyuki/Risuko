@@ -1,9 +1,8 @@
-use eyre::{bail, Result};
 use security_framework::passwords::get_generic_password;
 
-pub fn decrypt_value(encrypted: &[u8], key: &[u8]) -> Result<Vec<u8>> {
+pub fn decrypt_value(encrypted: &[u8], key: &[u8]) -> Result<Vec<u8>, String> {
     if encrypted.len() < 3 {
-        bail!("encrypted data too short");
+        return Err("encrypted data too short".to_string());
     }
 
     if &encrypted[..3] == b"v10" {
@@ -16,8 +15,8 @@ pub fn decrypt_value(encrypted: &[u8], key: &[u8]) -> Result<Vec<u8>> {
 pub fn extract_master_key(
     _local_state_path: &std::path::Path,
     (service, account): (&str, &str),
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>, String> {
     get_generic_password(service, account)
         .map(|pw| pw.to_vec())
-        .map_err(|e| eyre::eyre!("keychain access failed: {}", e))
+        .map_err(|e| format!("keychain access failed: {}", e))
 }

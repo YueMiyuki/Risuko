@@ -100,7 +100,7 @@ struct Peer {
 pub(super) struct Crypt {
     secret: u32,
     my_id: KadId,
-    peers: parking_lot::Mutex<HashMap<SocketAddrV4, Peer>>,
+    peers: risuko_util::sync::Mutex<HashMap<SocketAddrV4, Peer>>,
     #[cfg(test)]
     pub seen: testing::Seen,
 }
@@ -110,7 +110,7 @@ impl Crypt {
         Self {
             secret: rand::random(),
             my_id: my_wire_id,
-            peers: parking_lot::Mutex::new(HashMap::new()),
+            peers: risuko_util::sync::Mutex::new(HashMap::new()),
             #[cfg(test)]
             seen: testing::Seen::default(),
         }

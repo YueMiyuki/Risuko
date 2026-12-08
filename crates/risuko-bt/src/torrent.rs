@@ -8,10 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
 use bytes::{Bytes, BytesMut};
-use parking_lot::{Mutex, RwLock};
 use rand::RngExt;
+use risuko_util::sync::{Mutex, RwLock};
 use sha1::{Digest, Sha1};
 
 use super::blocklist::BlockList;
@@ -298,11 +297,27 @@ pub enum TorrentCommand {
     Stop(oneshot::Sender<()>),
 }
 
+pub struct MetadataSlot(Option<Arc<TorrentMeta>>);
+
+impl MetadataSlot {
+    pub fn new(meta: Option<Arc<TorrentMeta>>) -> Self {
+        Self(meta)
+    }
+
+    pub fn load(&self) -> &Option<Arc<TorrentMeta>> {
+        &self.0
+    }
+
+    pub fn load_full(&self) -> Option<Arc<TorrentMeta>> {
+        self.0.clone()
+    }
+}
+
 pub struct ManagedTorrent {
     pub id: usize,
     pub info_hash: Id20,
     pub name: Option<String>,
-    pub metadata: ArcSwapOption<TorrentMeta>,
+    pub metadata: MetadataSlot,
     pub create_subfolder: bool,
     pub root_dir: PathBuf,
     pub advertise_v2: Arc<AtomicBool>,
@@ -458,7 +473,7 @@ pub async fn spawn(
         file_lens,
     )));
     let meta_arc = Arc::new(init.meta.clone());
-    let metadata_swap = ArcSwapOption::new(Some(meta_arc));
+    let metadata_swap = MetadataSlot::new(Some(meta_arc));
     let upload_only_flag = Arc::new(AtomicBool::new(false));
     let ext_handshake_builder: crate::peer::ExtHandshakeBuilder = {
         let ext = OurExtHandshake {

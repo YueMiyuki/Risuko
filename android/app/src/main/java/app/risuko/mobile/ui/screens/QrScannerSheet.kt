@@ -41,12 +41,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.risuko.mobile.bridge.RisukoUiState
-import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
-import com.google.zxing.DecodeHintType
-import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -133,11 +131,7 @@ private fun CameraQrPreview(
     val disposed = remember { AtomicBoolean(false) }
     val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
     val boundUseCasesRef = remember { AtomicReference<List<UseCase>>(emptyList()) }
-    val reader = remember {
-        MultiFormatReader().apply {
-            setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
-        }
-    }
+    val reader = remember { QRCodeReader() }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -214,7 +208,7 @@ private fun CameraQrPreview(
     }
 }
 
-private fun decodeQrFrame(image: ImageProxy, reader: MultiFormatReader): String? {
+private fun decodeQrFrame(image: ImageProxy, reader: QRCodeReader): String? {
     val plane = image.planes.firstOrNull() ?: return null
     val buffer = plane.buffer
     val bytes = ByteArray(buffer.remaining())
@@ -230,7 +224,7 @@ private fun decodeQrFrame(image: ImageProxy, reader: MultiFormatReader): String?
         false,
     )
     return try {
-        reader.decodeWithState(BinaryBitmap(HybridBinarizer(source)))?.text?.takeIf { it.isNotBlank() }
+        reader.decode(BinaryBitmap(HybridBinarizer(source)))?.text?.takeIf { it.isNotBlank() }
     } catch (_: Throwable) {
         null
     } finally {

@@ -3,8 +3,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
 use rand::RngExt;
+use risuko_util::sync::Mutex;
 use sha1::{Digest, Sha1};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinSet;

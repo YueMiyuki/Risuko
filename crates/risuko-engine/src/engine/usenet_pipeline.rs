@@ -940,7 +940,7 @@ async fn resize_assembled_part(
             .map_err(|error| format!("read assembled part metadata: {error}"))?
             .len();
         if expected_size > current_len {
-            let available = fs4::available_space(&dir).ok();
+            let available = risuko_util::available_space(&dir).ok();
             if available
                 .is_some_and(|available| !fits_free_space(current_len, expected_size, available))
             {

@@ -18,13 +18,11 @@ serde_json = "1"
 tokio = { version = "1", features = ["process", "sync", "time", "rt", "net", "macros", "io-util", "fs"] }
 hex = "0.4"
 httpdate = "1"
-parking_lot = "0.13"
 thiserror = "2"
 percent-encoding = "2"
 tracing = "0.1"
-dirs = "7"
+dirs = "6"
 sha1 = "0.11"
-tiger = "0.2"
 data-encoding = "2"
 sha2 = "0.11"
 md-5 = "0.11"
@@ -36,30 +34,19 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-tokio-tungstenite = "0.29"
-uuid = { version = "1", features = ["v4"] }
 base64 = "0.23"
 futures-util = "0.3"
 rand = "0.10"
 risuko-http = { workspace = true }
 tokio-util = "0.7"
-async-trait = "0.1"
 bytes = "1"
-tempfile = "3"
 rust-par2 = "=0.2.0"
-fs4 = "1"
 url = "2"
-quick-xml = { version = "0.42", features = ["serialize"] }
 aes = "0.9"
 cbc = "0.2"
-glob = "0.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 russh = { version = "0.65", default-features = false, features = ["ring"] }
-same-file = "1"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", features = ["fs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -69,4 +56,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 rcgen = "0.14"
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

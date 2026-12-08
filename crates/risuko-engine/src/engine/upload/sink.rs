@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::pin::Pin;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -273,11 +274,13 @@ pub struct UploadSinkRecord {
     pub last_used_at: Option<u64>,
 }
 
-#[async_trait]
-pub trait UploadSink: Send + Sync {
-    async fn upload(&self, file: &UploadFile, ctl: &UploadControl) -> Result<String, UploadError>;
+pub type UploadFuture<'a> = Pin<Box<dyn Future<Output = Result<String, UploadError>> + Send + 'a>>;
+pub type TestFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
-    async fn test(&self) -> Result<(), String>;
+pub trait UploadSink: Send + Sync {
+    fn upload<'a>(&'a self, file: &'a UploadFile, ctl: &'a UploadControl) -> UploadFuture<'a>;
+
+    fn test<'a>(&'a self) -> TestFuture<'a>;
 }
 
 pub type BoxedSink = Arc<dyn UploadSink>;

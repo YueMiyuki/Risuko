@@ -11,10 +11,6 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -132,7 +128,7 @@ fun RisukoApp(
                             currentTab = MobileTab.Share
                             viewModel.refreshShares()
                         },
-                        icon = { Icon(Icons.Default.Share, contentDescription = null) },
+                        icon = { Icon(RisukoIcons.Share, contentDescription = null) },
                         label = { Text(state.t("app.nav-share", "Share")) },
                     )
                     NavigationBarItem(
@@ -147,7 +143,7 @@ fun RisukoApp(
                     NavigationBarItem(
                         selected = currentTab == MobileTab.Settings,
                         onClick = { currentTab = MobileTab.Settings },
-                        icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                        icon = { Icon(RisukoIcons.Settings, contentDescription = null) },
                         label = { Text(state.t("app.nav-settings", "Settings")) },
                     )
                 }
@@ -163,7 +159,7 @@ fun RisukoApp(
                         }
                         showAddSheet = true
                     },
-                    icon = { Icon(Icons.Default.Add, contentDescription = null) },
+                    icon = { Icon(RisukoIcons.Add, contentDescription = null) },
                     text = { Text(state.t("task.new-task", "Add")) },
                 )
             }

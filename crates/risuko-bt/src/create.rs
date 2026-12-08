@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
-use parking_lot::Mutex;
+use risuko_util::sync::Mutex;
 
 use percent_encoding::utf8_percent_encode;
 use sha1::{Digest, Sha1};

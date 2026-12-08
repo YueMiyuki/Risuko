@@ -1,4 +1,4 @@
-use parking_lot::{Mutex, MutexGuard, RwLock};
+use risuko_util::sync::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

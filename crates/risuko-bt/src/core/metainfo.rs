@@ -28,8 +28,7 @@ pub enum MetaError {
     UnsupportedMetaVersion(i64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetaVersion {
     V1,
     V2,
@@ -37,6 +36,15 @@ pub enum MetaVersion {
 }
 
 impl MetaVersion {
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "v1" => Some(Self::V1),
+            "v2" => Some(Self::V2),
+            "hybrid" => Some(Self::Hybrid),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::V1 => "v1",

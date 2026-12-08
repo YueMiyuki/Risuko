@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
-use parking_lot::{Mutex, RwLock as ParkingRwLock};
+use risuko_util::sync::{Mutex, RwLock as ParkingRwLock};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex as TokioMutex, RwLock};
 

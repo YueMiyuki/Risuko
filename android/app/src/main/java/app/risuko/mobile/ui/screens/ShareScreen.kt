@@ -28,10 +28,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -188,7 +184,7 @@ fun ShareScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                Icons.Default.Share,
+                                RisukoIcons.Share,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
                                 modifier = Modifier.size(26.dp),
@@ -626,7 +622,7 @@ private fun ShareTransferCard(
                 }
                 IconButton(onClick = if (active) onCancel else onRemove) {
                     Icon(
-                        imageVector = if (active) Icons.Default.Close else Icons.Default.Delete,
+                        imageVector = if (active) RisukoIcons.Close else RisukoIcons.Delete,
                         contentDescription = if (active) state.t("share.cancel", "Cancel") else state.t("share.remove", "Remove"),
                     )
                 }

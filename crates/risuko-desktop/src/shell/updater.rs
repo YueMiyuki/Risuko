@@ -2,7 +2,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use base64::Engine as _;
-use futures_util::StreamExt as _;
 use risuko_http::{Client, Policy, Url};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt as _;
@@ -142,7 +141,7 @@ pub(crate) async fn download_update(
     let mut verifier = key
         .verify_stream(&sig)
         .map_err(|_| DownloadError::Signature)?;
-    let response = update_client(proxy)?
+    let mut response = update_client(proxy)?
         .get(url)
         .send()
         .await
@@ -158,17 +157,16 @@ pub(crate) async fn download_update(
         .map_err(|e| e.to_string())?
         .into_parts();
     let mut file = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
-    let mut stream = std::pin::pin!(response.bytes_stream());
     let mut received = 0_u64;
     let mut last_percent = 0;
     if total.is_some() {
         progress(0);
     }
-    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), response.chunk())
         .await
         .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
     {
-        let chunk = chunk.map_err(|e| e.to_string())?;
         received += chunk.len() as u64;
         if received > total.unwrap_or(MAX_SIZE) {
             return Err("Update exceeds expected size".to_owned().into());

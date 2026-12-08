@@ -97,7 +97,7 @@ struct QueuedSource {
 }
 
 struct QueuedSources {
-    sources: parking_lot::Mutex<HashMap<SocketAddrV4, QueuedSource>>,
+    sources: risuko_util::sync::Mutex<HashMap<SocketAddrV4, QueuedSource>>,
     limit: usize,
     changed: Notify,
     wake: Arc<Notify>,
@@ -106,7 +106,7 @@ struct QueuedSources {
 impl QueuedSources {
     fn new(limit: usize, wake: Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
-            sources: parking_lot::Mutex::new(HashMap::new()),
+            sources: risuko_util::sync::Mutex::new(HashMap::new()),
             limit,
             changed: Notify::new(),
             wake,
@@ -264,7 +264,7 @@ fn kad_relookup_due(finished: Instant, idle_since: Option<Instant>, now: Instant
 }
 
 struct SourceScheduler {
-    sources: Arc<parking_lot::Mutex<SourceBook>>,
+    sources: Arc<risuko_util::sync::Mutex<SourceBook>>,
     queued: Arc<QueuedSources>,
     candidates: mpsc::Sender<SourceCandidate>,
     cancel_token: CancellationToken,
@@ -304,7 +304,7 @@ async fn collect_kad_sources(
     mut status: tokio::sync::watch::Receiver<KadLookupStatus>,
     completion: tokio::task::JoinHandle<Result<(), super::kad::KadError>>,
     scheduler: Arc<SourceScheduler>,
-    kad_status: Arc<parking_lot::Mutex<Option<KadLookupStatus>>>,
+    kad_status: Arc<risuko_util::sync::Mutex<Option<KadLookupStatus>>>,
     local_client_hash: [u8; 16],
 ) {
     let mut sources_open = true;
@@ -398,7 +398,7 @@ impl SourceScheduler {
         let peer_wake = wake.clone();
         let queued = QueuedSources::new(MAX_PENDING_PEER_SOURCES, wake.clone());
         let peer_queued = queued.clone();
-        let sources = Arc::new(parking_lot::Mutex::new(SourceBook::new(
+        let sources = Arc::new(risuko_util::sync::Mutex::new(SourceBook::new(
             MAX_TRACKED_SOURCES,
         )));
         let peer_sources = sources.clone();
@@ -452,7 +452,7 @@ impl SourceScheduler {
             dispatcher,
             wake,
             queued,
-            Arc::new(parking_lot::Mutex::new(SourceBook::new(
+            Arc::new(risuko_util::sync::Mutex::new(SourceBook::new(
                 MAX_TRACKED_SOURCES,
             ))),
             false,
@@ -467,7 +467,7 @@ impl SourceScheduler {
         dispatcher: CandidateDispatcher,
         wake: Arc<Notify>,
         queued: Arc<QueuedSources>,
-        sources: Arc<parking_lot::Mutex<SourceBook>>,
+        sources: Arc<risuko_util::sync::Mutex<SourceBook>>,
         allow_loopback_link: bool,
     ) -> Arc<Self> {
         let permits = Arc::new(Semaphore::new(max_active_dials));
@@ -633,7 +633,7 @@ pub async fn run_ed2k_download_with_proxy(
     client_port: u16,
     kad_udp_port: Option<u16>,
     kad: Option<Arc<KadService>>,
-    kad_status: Arc<parking_lot::Mutex<Option<KadLookupStatus>>>,
+    kad_status: Arc<risuko_util::sync::Mutex<Option<KadLookupStatus>>>,
     total: Arc<AtomicU64>,
     completed: Arc<AtomicU64>,
     speed: Arc<AtomicU64>,
@@ -681,7 +681,7 @@ async fn run_download(
     client_port: u16,
     kad_udp_port: Option<u16>,
     kad: Option<Arc<KadService>>,
-    kad_status: Arc<parking_lot::Mutex<Option<KadLookupStatus>>>,
+    kad_status: Arc<risuko_util::sync::Mutex<Option<KadLookupStatus>>>,
     total: Arc<AtomicU64>,
     completed: Arc<AtomicU64>,
     speed: Arc<AtomicU64>,
@@ -1113,7 +1113,8 @@ async fn restore_verified_parts(
             .clamp(1, 8)
             .min(jobs.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let verified_parts: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
+        let verified_parts: risuko_util::sync::Mutex<Vec<usize>> =
+            risuko_util::sync::Mutex::new(Vec::new());
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let file_ref = &file;
@@ -1257,7 +1258,7 @@ async fn verify_ready_parts(
 fn spawn_peer_task_with_permit(
     candidate: SourceCandidate,
     queued: Arc<QueuedSources>,
-    sources: Arc<parking_lot::Mutex<SourceBook>>,
+    sources: Arc<risuko_util::sync::Mutex<SourceBook>>,
     addr: SocketAddrV4,
     client_hash: [u8; 16],
     client_id: u32,
@@ -1991,7 +1992,7 @@ mod tests {
         drop(status_tx);
 
         let completion = tokio::spawn(async { Ok::<(), super::super::kad::KadError>(()) });
-        let kad_status = Arc::new(parking_lot::Mutex::new(None));
+        let kad_status = Arc::new(risuko_util::sync::Mutex::new(None));
         collect_kad_sources(
             source_rx, status_rx, completion, scheduler, kad_status, [9; 16],
         )
@@ -2023,7 +2024,7 @@ mod tests {
     async fn run_unreachable(
         link: &Ed2kFileLink,
         target: &Path,
-        kad_status: Arc<parking_lot::Mutex<Option<KadLookupStatus>>>,
+        kad_status: Arc<risuko_util::sync::Mutex<Option<KadLookupStatus>>>,
     ) -> Result<Ed2kCompleted, String> {
         run_ed2k_download_with_proxy(
             link,
@@ -2054,7 +2055,7 @@ mod tests {
         )
         .unwrap();
         let fin = directory.path().join("test.bin");
-        let kad_status = Arc::new(parking_lot::Mutex::new(None));
+        let kad_status = Arc::new(risuko_util::sync::Mutex::new(None));
         assert!(run_unreachable(&link, &fin, kad_status).await.is_err());
         assert!(partial::part_path(&fin).exists());
         assert!(partial::load_met(&partial::met_path(&fin), &link).is_some());
@@ -2069,7 +2070,7 @@ mod tests {
         .unwrap();
         let fin = directory.path().join("test.bin");
         std::fs::write(partial::part_path(&fin), b"foreign").unwrap();
-        let kad_status = Arc::new(parking_lot::Mutex::new(None));
+        let kad_status = Arc::new(risuko_util::sync::Mutex::new(None));
         let error = run_unreachable(&link, &fin, kad_status).await.unwrap_err();
         assert!(error.contains("belongs to another download"));
         assert_eq!(std::fs::read(partial::part_path(&fin)).unwrap(), b"foreign");
@@ -2083,7 +2084,7 @@ mod tests {
             "ed2k://|file|test.bin|1|0123456789abcdef0123456789abcdef|/",
         )
         .unwrap();
-        let kad_status = Arc::new(parking_lot::Mutex::new(Some(KadLookupStatus {
+        let kad_status = Arc::new(risuko_util::sync::Mutex::new(Some(KadLookupStatus {
             state: KadState::Error,
             queried_nodes: 0,
             discovered_sources: 0,

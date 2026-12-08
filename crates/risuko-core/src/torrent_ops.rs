@@ -57,11 +57,21 @@ pub struct ResolvedTorrentPayload {
     pub preview_reason: String,
 }
 
+fn deserialize_meta_version<'de, D>(deserializer: D) -> Result<MetaVersion, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    MetaVersion::from_name(&raw)
+        .ok_or_else(|| serde::de::Error::unknown_variant(&raw, &["v1", "v2", "hybrid"]))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTorrentRequest {
     pub path: String,
     pub output_dir: String,
+    #[serde(deserialize_with = "deserialize_meta_version")]
     pub version: MetaVersion,
     pub piece_length: Option<u32>,
     #[serde(default)]

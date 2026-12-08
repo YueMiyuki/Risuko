@@ -1,6 +1,5 @@
 use std::path::{Component, Path, PathBuf};
 
-use same_file::Handle;
 use serde_json::{Map, Value};
 
 use super::ftp::is_pasted_private_key;
@@ -207,8 +206,60 @@ fn dir_is_inside(dir: &str, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| resolved.starts_with(root)) || is_same_dir_or_below(&existing, &roots)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    vol: u32,
+    #[cfg(windows)]
+    idx_high: u32,
+    #[cfg(windows)]
+    idx_low: u32,
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    use std::mem::MaybeUninit;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: handle is valid for the duration of the call and info points to writable storage
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: GetFileInformationByHandle succeeded and initialized info
+    let info = unsafe { info.assume_init() };
+    Some(FileIdentity {
+        vol: info.dwVolumeSerialNumber,
+        idx_high: info.nFileIndexHigh,
+        idx_low: info.nFileIndexLow,
+    })
+}
+
 fn is_same_dir_or_below(existing: &Path, roots: &[PathBuf]) -> bool {
-    let roots: Vec<Handle> = roots.iter().filter_map(|root| open_dir(root)).collect();
+    let roots: Vec<FileIdentity> = roots.iter().filter_map(|root| open_dir(root)).collect();
     !roots.is_empty()
         && existing
             .ancestors()
@@ -216,9 +267,9 @@ fn is_same_dir_or_below(existing: &Path, roots: &[PathBuf]) -> bool {
             .any(|dir| roots.contains(&dir))
 }
 
-fn open_dir(path: &Path) -> Option<Handle> {
+fn open_dir(path: &Path) -> Option<FileIdentity> {
     if path.is_dir() {
-        Handle::from_path(path).ok()
+        file_identity(path)
     } else {
         None
     }
@@ -375,7 +426,10 @@ mod tests {
     fn ignores_case(tmp: &Path) -> bool {
         let probe = tmp.join("Probe");
         std::fs::create_dir(&probe).unwrap();
-        same_file::is_same_file(&probe, tmp.join("probe")).unwrap_or(false)
+        match (file_identity(&probe), file_identity(&tmp.join("probe"))) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
     }
 
     #[test]

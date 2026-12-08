@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use risuko_util::sync::Mutex;
 use tokio::sync::watch;
 
 const MIN_VOTER_NETWORKS: usize = 3;

@@ -5,7 +5,6 @@ use std::time::Duration;
 use crate::engine::ftp::sftp_wire::{
     Limits, OpenFlags, RawSftpSession, SftpError, StatusCode, LIMITS_EXT,
 };
-use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use russh::client;
 use tokio::io::AsyncReadExt;
@@ -210,193 +209,202 @@ impl SftpSink {
     }
 }
 
-#[async_trait]
 impl UploadSink for SftpSink {
-    async fn upload(&self, file: &UploadFile, ctl: &UploadControl) -> Result<String, UploadError> {
-        if ctl.cancel.is_cancelled() {
-            return Err(UploadError::fatal("cancelled"));
-        }
-        let safe_rel =
-            validate_remote_relative(&file.remote_relative).map_err(UploadError::fatal)?;
+    fn upload<'a>(
+        &'a self,
+        file: &'a UploadFile,
+        ctl: &'a UploadControl,
+    ) -> super::sink::UploadFuture<'a> {
+        Box::pin(async move {
+            if ctl.cancel.is_cancelled() {
+                return Err(UploadError::fatal("cancelled"));
+            }
+            let safe_rel =
+                validate_remote_relative(&file.remote_relative).map_err(UploadError::fatal)?;
 
-        let (_ssh, sftp, limits) = tokio::time::timeout(CONNECT_TIMEOUT, self.connect())
-            .await
-            .map_err(|_| UploadError::transient("SFTP connect timed out"))?
-            .inspect_err(|e| tracing::error!("SFTP connect failed: {e}"))?;
-        let remote = self.full_remote_path(&safe_rel);
-        tracing::debug!("SFTP upload starting: remote={remote}");
-        self.ensure_parent_dirs(&sftp, &remote)
-            .await
-            .inspect_err(|e| tracing::debug!("SFTP ensure_parent_dirs({remote}) failed: {e}"))
-            .map_err(UploadError::fatal)?;
+            let (_ssh, sftp, limits) = tokio::time::timeout(CONNECT_TIMEOUT, self.connect())
+                .await
+                .map_err(|_| UploadError::transient("SFTP connect timed out"))?
+                .inspect_err(|e| tracing::error!("SFTP connect failed: {e}"))?;
+            let remote = self.full_remote_path(&safe_rel);
+            tracing::debug!("SFTP upload starting: remote={remote}");
+            self.ensure_parent_dirs(&sftp, &remote)
+                .await
+                .inspect_err(|e| tracing::debug!("SFTP ensure_parent_dirs({remote}) failed: {e}"))
+                .map_err(UploadError::fatal)?;
 
-        let remote_tmp = format!("{remote}.part");
-        let handle: Arc<[u8]> = sftp
-            .open(
-                &remote_tmp,
-                OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
-            )
-            .await
-            .map_err(|e| {
-                tracing::debug!("SFTP open {remote_tmp}: {e}");
-                tracing::error!("SFTP open failed: {e}");
-                sftp_error("SFTP open failed", &e)
-            })?
-            .handle
-            .into();
+            let remote_tmp = format!("{remote}.part");
+            let handle: Arc<[u8]> = sftp
+                .open(
+                    &remote_tmp,
+                    OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
+                )
+                .await
+                .map_err(|e| {
+                    tracing::debug!("SFTP open {remote_tmp}: {e}");
+                    tracing::error!("SFTP open failed: {e}");
+                    sftp_error("SFTP open failed", &e)
+                })?
+                .handle
+                .into();
 
-        async fn discard_partial(handle: &[u8], sftp: &RawSftpSession, remote_tmp: &str) {
-            let cleanup = async {
-                let _ = sftp.close(handle).await;
-                if let Err(e) = sftp.remove(remote_tmp).await {
-                    tracing::debug!("SFTP cleanup of partial {remote_tmp} ignored: {e}");
+            async fn discard_partial(handle: &[u8], sftp: &RawSftpSession, remote_tmp: &str) {
+                let cleanup = async {
+                    let _ = sftp.close(handle).await;
+                    if let Err(e) = sftp.remove(remote_tmp).await {
+                        tracing::debug!("SFTP cleanup of partial {remote_tmp} ignored: {e}");
+                    }
+                };
+                let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, cleanup).await;
+            }
+
+            let max_write_len = match max_write_len_for_handle(limits, handle.len()) {
+                Ok(len) => len,
+                Err(e) => {
+                    discard_partial(&handle, &sftp, &remote_tmp).await;
+                    return Err(e);
                 }
             };
-            let _ = tokio::time::timeout(UPLOAD_CLEANUP_TIMEOUT, cleanup).await;
-        }
 
-        let max_write_len = match max_write_len_for_handle(limits, handle.len()) {
-            Ok(len) => len,
-            Err(e) => {
-                discard_partial(&handle, &sftp, &remote_tmp).await;
-                return Err(e);
-            }
-        };
-
-        let local: PathBuf = file.local_path.clone();
-        let mut local_file = match tokio::fs::File::open(&local).await {
-            Ok(file) => file,
-            Err(e) => {
-                discard_partial(&handle, &sftp, &remote_tmp).await;
-                return Err(UploadError::fatal(format!("open {}: {e}", local.display())));
-            }
-        };
-
-        let write_ahead = write_ahead_limit(max_write_len);
-        let mut offset: u64 = 0;
-        let mut sent: u64 = 0;
-        let mut eof = false;
-        let mut in_flight = FuturesUnordered::new();
-
-        while !eof || !in_flight.is_empty() {
-            while !eof && in_flight.len() < write_ahead {
-                if ctl.cancel.is_cancelled() {
-                    drop(in_flight);
+            let local: PathBuf = file.local_path.clone();
+            let mut local_file = match tokio::fs::File::open(&local).await {
+                Ok(file) => file,
+                Err(e) => {
                     discard_partial(&handle, &sftp, &remote_tmp).await;
-                    return Err(UploadError::fatal("cancelled"));
+                    return Err(UploadError::fatal(format!("open {}: {e}", local.display())));
                 }
-                let mut chunk = vec![0u8; max_write_len];
-                let mut filled = 0;
-                while filled < max_write_len {
-                    match local_file.read(&mut chunk[filled..]).await {
-                        Ok(0) => {
-                            eof = true;
-                            break;
-                        }
-                        Ok(n) => filled += n,
-                        Err(e) => {
-                            drop(in_flight);
-                            discard_partial(&handle, &sftp, &remote_tmp).await;
-                            return Err(UploadError::fatal(format!("local read: {e}")));
+            };
+
+            let write_ahead = write_ahead_limit(max_write_len);
+            let mut offset: u64 = 0;
+            let mut sent: u64 = 0;
+            let mut eof = false;
+            let mut in_flight = FuturesUnordered::new();
+
+            while !eof || !in_flight.is_empty() {
+                while !eof && in_flight.len() < write_ahead {
+                    if ctl.cancel.is_cancelled() {
+                        drop(in_flight);
+                        discard_partial(&handle, &sftp, &remote_tmp).await;
+                        return Err(UploadError::fatal("cancelled"));
+                    }
+                    let mut chunk = vec![0u8; max_write_len];
+                    let mut filled = 0;
+                    while filled < max_write_len {
+                        match local_file.read(&mut chunk[filled..]).await {
+                            Ok(0) => {
+                                eof = true;
+                                break;
+                            }
+                            Ok(n) => filled += n,
+                            Err(e) => {
+                                drop(in_flight);
+                                discard_partial(&handle, &sftp, &remote_tmp).await;
+                                return Err(UploadError::fatal(format!("local read: {e}")));
+                            }
                         }
                     }
+                    if filled == 0 {
+                        break;
+                    }
+                    chunk.truncate(filled);
+                    let chunk_offset = offset;
+                    let chunk_len = filled as u64;
+                    offset += chunk_len;
+                    let sftp_ref = Arc::clone(&sftp);
+                    let handle_ref = Arc::clone(&handle);
+                    in_flight.push(async move {
+                        sftp_ref
+                            .write(&handle_ref, chunk_offset, &chunk)
+                            .await
+                            .map(|_| chunk_len)
+                    });
                 }
-                if filled == 0 {
+
+                if in_flight.is_empty() {
                     break;
                 }
-                chunk.truncate(filled);
-                let chunk_offset = offset;
-                let chunk_len = filled as u64;
-                offset += chunk_len;
-                let sftp_ref = Arc::clone(&sftp);
-                let handle_ref = Arc::clone(&handle);
-                in_flight.push(async move {
-                    sftp_ref
-                        .write(&handle_ref, chunk_offset, &chunk)
-                        .await
-                        .map(|_| chunk_len)
-                });
-            }
 
-            if in_flight.is_empty() {
-                break;
-            }
-
-            let step = tokio::select! {
-                _ = ctl.cancel.cancelled() => {
-                    drop(in_flight);
-                    discard_partial(&handle, &sftp, &remote_tmp).await;
-                    return Err(UploadError::fatal("cancelled"));
-                }
-                res = tokio::time::timeout(UPLOAD_STALL_TIMEOUT, in_flight.next()) => res,
-            };
-            match step {
-                Ok(Some(Ok(n))) => {
-                    sent += n;
-                    ctl.report(sent, file.size.max(sent));
-                }
-                Ok(Some(Err(e))) => {
-                    drop(in_flight);
-                    discard_partial(&handle, &sftp, &remote_tmp).await;
-                    return Err(sftp_error("SFTP write", &e));
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    drop(in_flight);
-                    discard_partial(&handle, &sftp, &remote_tmp).await;
-                    return Err(UploadError::transient(stalled()));
+                let step = tokio::select! {
+                    _ = ctl.cancel.cancelled() => {
+                        drop(in_flight);
+                        discard_partial(&handle, &sftp, &remote_tmp).await;
+                        return Err(UploadError::fatal("cancelled"));
+                    }
+                    res = tokio::time::timeout(UPLOAD_STALL_TIMEOUT, in_flight.next()) => res,
+                };
+                match step {
+                    Ok(Some(Ok(n))) => {
+                        sent += n;
+                        ctl.report(sent, file.size.max(sent));
+                    }
+                    Ok(Some(Err(e))) => {
+                        drop(in_flight);
+                        discard_partial(&handle, &sftp, &remote_tmp).await;
+                        return Err(sftp_error("SFTP write", &e));
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        drop(in_flight);
+                        discard_partial(&handle, &sftp, &remote_tmp).await;
+                        return Err(UploadError::transient(stalled()));
+                    }
                 }
             }
-        }
 
-        if let Err(e) = sftp.close(&handle).await {
-            if let Err(re) = sftp.remove(&remote_tmp).await {
-                tracing::debug!("SFTP cleanup after close failure ignored: {re}");
+            if let Err(e) = sftp.close(&handle).await {
+                if let Err(re) = sftp.remove(&remote_tmp).await {
+                    tracing::debug!("SFTP cleanup after close failure ignored: {re}");
+                }
+                return Err(sftp_error("SFTP close", &e));
             }
-            return Err(sftp_error("SFTP close", &e));
-        }
 
-        // Some servers' SFTPv3 `rename` fails if the destination exists
-        if let Err(e) = sftp.rename(&remote_tmp, &remote).await {
-            tracing::debug!(
-                "SFTP rename {remote_tmp} -> {remote} failed ({e}); retrying after unlink"
-            );
-            let _ = sftp.remove(&remote).await;
-            if let Err(e2) = sftp.rename(&remote_tmp, &remote).await {
-                let _ = sftp.remove(&remote_tmp).await;
-                return Err(sftp_error(
-                    &format!("SFTP rename {remote_tmp} -> {remote}"),
-                    &e2,
-                ));
+            // Some servers' SFTPv3 `rename` fails if the destination exists
+            if let Err(e) = sftp.rename(&remote_tmp, &remote).await {
+                tracing::debug!(
+                    "SFTP rename {remote_tmp} -> {remote} failed ({e}); retrying after unlink"
+                );
+                let _ = sftp.remove(&remote).await;
+                if let Err(e2) = sftp.rename(&remote_tmp, &remote).await {
+                    let _ = sftp.remove(&remote_tmp).await;
+                    return Err(sftp_error(
+                        &format!("SFTP rename {remote_tmp} -> {remote}"),
+                        &e2,
+                    ));
+                }
             }
-        }
 
-        ctl.report(file.size, file.size);
-        let remote_for_url = remote.trim_start_matches('/');
-        Ok(format!(
-            "sftp://{}@{}:{}/{}",
-            self.cfg.username, self.cfg.host, self.cfg.port, remote_for_url
-        ))
+            ctl.report(file.size, file.size);
+            let remote_for_url = remote.trim_start_matches('/');
+            Ok(format!(
+                "sftp://{}@{}:{}/{}",
+                self.cfg.username, self.cfg.host, self.cfg.port, remote_for_url
+            ))
+        })
     }
 
-    async fn test(&self) -> Result<(), String> {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let (_ssh, sftp, _) = self.connect().await.map_err(|e| e.message)?;
-            let probe = if self.cfg.base_path.trim().is_empty() {
-                "/".to_string()
-            } else {
-                self.cfg.base_path.clone()
-            };
-            match sftp.stat(&probe).await {
-                Ok(_) => Ok::<_, String>(()),
-                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                    Ok(())
+    fn test<'a>(&'a self) -> super::sink::TestFuture<'a> {
+        Box::pin(async move {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                let (_ssh, sftp, _) = self.connect().await.map_err(|e| e.message)?;
+                let probe = if self.cfg.base_path.trim().is_empty() {
+                    "/".to_string()
+                } else {
+                    self.cfg.base_path.clone()
+                };
+                match sftp.stat(&probe).await {
+                    Ok(_) => Ok::<_, String>(()),
+                    Err(SftpError::Status(status))
+                        if status.status_code == StatusCode::NoSuchFile =>
+                    {
+                        Ok(())
+                    }
+                    Err(e) => Err(format!("stat {probe}: {e}")),
                 }
-                Err(e) => Err(format!("stat {probe}: {e}")),
-            }
+            })
+            .await
+            .map_err(|_| "SFTP test timed out".to_string())?
         })
-        .await
-        .map_err(|_| "SFTP test timed out".to_string())?
     }
 }
 

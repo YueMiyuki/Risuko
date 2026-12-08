@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use parking_lot::Mutex;
+use risuko_util::sync::Mutex;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 

@@ -11,8 +11,10 @@ const MAX_CLIPBOARD_BYTES: usize = 8 * 1024;
 pub struct ClipboardWatcherHandle {
     #[cfg(target_os = "macos")]
     stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     stop: Mutex<Option<clipboard_rs::WatcherShutdown>>,
+    #[cfg(target_os = "windows")]
+    hwnd: Arc<std::sync::atomic::AtomicIsize>,
 }
 
 impl ClipboardWatcherHandle {
@@ -30,12 +32,12 @@ impl ClipboardWatcherHandle {
                 });
             Self { stop }
         }
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         {
             use clipboard_rs::{ClipboardWatcher, ClipboardWatcherContext};
             let shutdown = ClipboardWatcherContext::new().ok().and_then(|mut watcher| {
                 let ch = watcher
-                    .add_handler(NativeClipboardHandler {
+                    .add_handler(LinuxClipboardHandler {
                         core,
                         bus,
                         last_seen,
@@ -51,6 +53,17 @@ impl ClipboardWatcherHandle {
                 stop: Mutex::new(shutdown),
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+            let hwnd_bg = hwnd.clone();
+            let _ = std::thread::Builder::new()
+                .name("risuko-clipboard-watch".into())
+                .spawn(move || {
+                    win_watch::run(core, bus, last_seen, hwnd_bg);
+                });
+            Self { hwnd }
+        }
     }
 
     pub fn stop(&self) {
@@ -62,13 +75,15 @@ impl ClipboardWatcherHandle {
                 cv.notify_all();
             }
         }
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         {
-            if let Ok(mut g) = self.stop.lock() {
-                if let Some(ch) = g.take() {
-                    ch.stop();
-                }
+            if let Some(ch) = self.stop.lock().ok().and_then(|mut g| g.take()) {
+                ch.stop();
             }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            win_watch::stop(&self.hwnd);
         }
     }
 }
@@ -186,21 +201,159 @@ fn watch_macos(
     }
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-struct NativeClipboardHandler {
+#[cfg(target_os = "linux")]
+struct LinuxClipboardHandler {
     core: Arc<RisukoCore>,
     bus: ShellBus,
     last_seen: Arc<Mutex<Option<String>>>,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-impl clipboard_rs::ClipboardHandler for NativeClipboardHandler {
+#[cfg(target_os = "linux")]
+impl clipboard_rs::ClipboardHandler for LinuxClipboardHandler {
     fn on_clipboard_change(&mut self) {
         if !self.core.clipboard_watch_enabled() {
             return;
         }
         if let Some(text) = super::os_services::read_clipboard_text() {
             handle_clipboard_text(&self.core, &self.bus, &self.last_seen, &text);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_watch {
+    use std::ptr;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use risuko_core::RisukoCore;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::DataExchange::{
+        AddClipboardFormatListener, RemoveClipboardFormatListener,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        PostMessageW, PostQuitMessage, RegisterClassW, HWND_MESSAGE, MSG, WM_CLIPBOARDUPDATE,
+        WM_CLOSE, WM_DESTROY, WNDCLASSW,
+    };
+
+    use super::{handle_clipboard_text, ShellBus};
+
+    struct WatchContext {
+        core: Arc<RisukoCore>,
+        bus: ShellBus,
+        last_seen: Arc<Mutex<Option<String>>>,
+    }
+
+    fn active_context() -> &'static Mutex<Option<WatchContext>> {
+        static CTX: OnceLock<Mutex<Option<WatchContext>>> = OnceLock::new();
+        CTX.get_or_init(|| Mutex::new(None))
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_CLIPBOARDUPDATE => {
+                if let Ok(guard) = active_context().lock() {
+                    if let Some(ctx) = guard.as_ref().filter(|c| c.core.clipboard_watch_enabled()) {
+                        if let Some(text) = super::super::os_services::read_clipboard_text() {
+                            handle_clipboard_text(&ctx.core, &ctx.bus, &ctx.last_seen, &text);
+                        }
+                    }
+                }
+                0
+            }
+            WM_CLOSE => {
+                // SAFETY: hwnd is a valid window owned by this message loop thread
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                0
+            }
+            WM_DESTROY => {
+                // SAFETY: terminates this watcher thread's message loop cleanly
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                0
+            }
+            _ => {
+                // SAFETY: forwards unhandled messages to Win32 default window procedure
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+
+    pub(super) fn run(
+        core: Arc<RisukoCore>,
+        bus: ShellBus,
+        last_seen: Arc<Mutex<Option<String>>>,
+        hwnd_slot: Arc<AtomicIsize>,
+    ) {
+        if let Ok(mut guard) = active_context().lock() {
+            *guard = Some(WatchContext {
+                core,
+                bus,
+                last_seen,
+            });
+        }
+        let class_name: Vec<u16> = "RisukoClipboardWatch\0".encode_utf16().collect();
+        // SAFETY: Win32 message-only window setup and message pump on dedicated watcher thread
+        unsafe {
+            let hinst = GetModuleHandleW(ptr::null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst,
+                lpszClassName: class_name.as_ptr(),
+                ..WNDCLASSW::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                ptr::null_mut(),
+                hinst,
+                ptr::null(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            if AddClipboardFormatListener(hwnd) == 0 {
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
+            hwnd_slot.store(hwnd as isize, Ordering::SeqCst);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            }
+            hwnd_slot.store(0, Ordering::SeqCst);
+            let _ = RemoveClipboardFormatListener(hwnd);
+        }
+        if let Ok(mut guard) = active_context().lock() {
+            *guard = None;
+        }
+    }
+
+    pub(super) fn stop(hwnd_slot: &AtomicIsize) {
+        let raw = hwnd_slot.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            // SAFETY: raw was stored from a valid HWND created by run()
+            unsafe {
+                let _ = PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
+            }
         }
     }
 }
@@ -248,19 +401,19 @@ pub fn remember_prev_focus() {
 }
 
 #[cfg(target_os = "linux")]
-pub fn check_on_focus(core: &RisukoCore, bus: &ShellBus) {
+pub fn check_on_focus(core: &RisukoCore, bus: &ShellBus, gpui_text: Option<String>) {
     if std::env::var_os("WAYLAND_DISPLAY").is_none() || !core.clipboard_watch_enabled() {
         return;
     }
     static LAST_FOCUS_SEEN: std::sync::OnceLock<Mutex<Option<String>>> = std::sync::OnceLock::new();
     let seen = LAST_FOCUS_SEEN.get_or_init(|| Mutex::new(None));
-    if let Some(text) = super::os_services::read_clipboard_text() {
+    if let Some(text) = gpui_text.or_else(super::os_services::read_clipboard_text) {
         handle_clipboard_text(core, bus, seen, &text);
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn check_on_focus(_core: &RisukoCore, _bus: &ShellBus) {}
+pub fn check_on_focus(_core: &RisukoCore, _bus: &ShellBus, _gpui_text: Option<String>) {}
 
 pub fn clear_prev_focus() {
     #[cfg(target_os = "macos")]

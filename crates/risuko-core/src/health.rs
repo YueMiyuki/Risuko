@@ -2,13 +2,17 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+#[cfg(not(target_os = "android"))]
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_os = "android"))]
+use std::time::Instant;
 
+#[cfg(not(target_os = "android"))]
+use risuko_engine::engine::media;
 use risuko_engine::engine::{
     self,
     ed2k::kad::{KadHealthSnapshot, KadState},
-    media,
     options::{json_bool, EngineOptions},
     torrent::BtHealthSnapshot,
 };
@@ -23,7 +27,9 @@ const PROXY_PROBE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const PROXY_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const PER_TRACKER_TIMEOUT: Duration = Duration::from_secs(3);
 const LOG_TAIL_BYTES: u64 = 1024 * 1024;
+#[cfg(not(target_os = "android"))]
 const TOOLS_CACHE_TTL: Duration = Duration::from_secs(300);
+#[cfg(not(target_os = "android"))]
 const TOOLS_MISSING_RETRY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -1027,7 +1033,10 @@ fn unusable_dir_reason(path: &Path) -> Option<&'static str> {
 }
 
 fn probe_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".risuko-health-probe-{}", uuid::Uuid::new_v4()));
+    let probe = dir.join(format!(
+        ".risuko-health-probe-{}",
+        risuko_util::format_uuid_v4(rand::random())
+    ));
     let ok = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1072,7 +1081,10 @@ fn probe_dir(id: &str, path: &str) -> HealthCheck {
         );
     }
 
-    let (free, total) = (fs4::available_space(p).ok(), fs4::total_space(p).ok());
+    let (free, total) = (
+        risuko_util::available_space(p).ok(),
+        risuko_util::total_space(p).ok(),
+    );
     let mut details = json!({ "path": path });
     if let (Some(free_b), Some(total_b)) = (free, total) {
         details["freeBytes"] = json!(free_b);

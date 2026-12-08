@@ -1,6 +1,8 @@
-use quick_xml::de::from_str;
-use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
+
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,9 +28,11 @@ pub struct UsenetCredentials {
     pub password: Option<String>,
 }
 
-#[async_trait::async_trait]
+pub type ResolveFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<UsenetCredentials>, String>> + Send + 'a>>;
+
 pub trait UsenetCredentialResolver: Send + Sync {
-    async fn resolve(&self, profile_id: &str) -> Result<Option<UsenetCredentials>, String>;
+    fn resolve<'a>(&'a self, profile_id: &'a str) -> ResolveFuture<'a>;
 }
 
 pub fn validate_provider_profile(profile: &UsenetProviderProfile) -> Result<(), String> {
@@ -90,59 +94,487 @@ pub struct NzbDocument {
     pub files: Vec<NzbFile>,
 }
 
-#[derive(Debug, Deserialize)]
 struct RawNzb {
     head: Option<RawHead>,
-    #[serde(rename = "file", default)]
     files: Vec<RawFile>,
 }
 
-#[derive(Debug, Deserialize)]
 struct RawHead {
-    #[serde(rename = "meta", default)]
     meta: Vec<RawMeta>,
 }
 
-#[derive(Debug, Deserialize)]
 struct RawMeta {
-    #[serde(rename = "@type")]
     kind: Option<String>,
-    #[serde(rename = "$text")]
     value: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
 struct RawFile {
-    #[serde(rename = "@poster", default)]
     poster: Option<String>,
-    #[serde(rename = "@date", default)]
     date: Option<String>,
-    #[serde(rename = "@subject", default)]
     subject: String,
     groups: Option<RawGroups>,
     segments: Option<RawSegments>,
 }
 
-#[derive(Debug, Deserialize)]
 struct RawGroups {
-    #[serde(rename = "group", default)]
     groups: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
 struct RawSegments {
-    #[serde(rename = "segment", default)]
     segments: Vec<RawSegment>,
 }
 
-#[derive(Debug, Deserialize)]
 struct RawSegment {
-    #[serde(rename = "@bytes")]
     bytes: u64,
-    #[serde(rename = "@number")]
     number: u32,
-    #[serde(rename = "$text")]
     message_id: Option<String>,
+}
+
+fn xml_local_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+fn xml_unescape(raw: &str) -> Result<String, String> {
+    if !raw.contains('&') {
+        return Ok(raw.to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            return Err("unterminated XML entity".into());
+        };
+        let entity = &after[..semi];
+        match entity {
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "amp" => out.push('&'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            s if s.starts_with('#') => {
+                let code = if let Some(hex) = s.strip_prefix("#x").or_else(|| s.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(hex, 16)
+                        .map_err(|_| format!("invalid XML hex entity &{entity};"))?
+                } else {
+                    s[1..]
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid XML numeric entity &{entity};"))?
+                };
+                let ch = char::from_u32(code)
+                    .ok_or_else(|| format!("invalid Unicode scalar in entity &{entity};"))?;
+                out.push(ch);
+            }
+            _ => return Err(format!("unsupported XML entity &{entity};")),
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+struct XmlAttr {
+    name: String,
+    value: String,
+}
+
+enum XmlEvent {
+    Start {
+        name: String,
+        attrs: Vec<XmlAttr>,
+        self_closing: bool,
+    },
+    End(String),
+    Text(String),
+}
+
+fn tokenize_xml(input: &str) -> Result<Vec<XmlEvent>, String> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut events = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'<' {
+                i += 1;
+            }
+            let text = xml_unescape(&input[start..i])?;
+            events.push(XmlEvent::Text(text));
+            continue;
+        }
+        let rest = &input[i..];
+        if rest.starts_with("<!--") {
+            let Some(end) = rest.find("-->") else {
+                return Err("unterminated XML comment".into());
+            };
+            i += end + 3;
+            continue;
+        }
+        if rest.starts_with("<![CDATA[") {
+            let Some(end) = rest.find("]]>") else {
+                return Err("unterminated CDATA section".into());
+            };
+            events.push(XmlEvent::Text(rest[9..end].to_string()));
+            i += end + 3;
+            continue;
+        }
+        if rest.starts_with("<?") {
+            let Some(end) = rest.find("?>") else {
+                return Err("unterminated XML processing instruction".into());
+            };
+            i += end + 2;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            let mut j = i + 2;
+            let mut bracket_depth = 0usize;
+            let mut quote: Option<u8> = None;
+            let mut found = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'[' {
+                    bracket_depth += 1;
+                } else if b == b']' && bracket_depth > 0 {
+                    bracket_depth -= 1;
+                } else if b == b'>' && bracket_depth == 0 {
+                    j += 1;
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found {
+                return Err("unterminated XML declaration".into());
+            }
+            i = j;
+            continue;
+        }
+        if rest.starts_with("</") {
+            i += 2;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let name_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            let name = xml_local_name(&input[name_start..i]).to_string();
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'>' {
+                return Err(format!("malformed closing tag </{name}>"));
+            }
+            i += 1;
+            let Some(opened) = stack.pop() else {
+                return Err(format!("unexpected closing tag </{name}>"));
+            };
+            if opened != name {
+                return Err(format!("mismatched closing tag </{name}> for <{opened}>"));
+            }
+            events.push(XmlEvent::End(name));
+            continue;
+        }
+
+        i += 1;
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if i == name_start {
+            return Err("empty XML tag name".into());
+        }
+        let name = xml_local_name(&input[name_start..i]).to_string();
+        let mut attrs = Vec::new();
+        let mut self_closing = false;
+
+        loop {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(format!("unterminated tag <{name}>"));
+            }
+            if bytes[i] == b'>' {
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'/' {
+                if i + 1 >= bytes.len() || bytes[i + 1] != b'>' {
+                    return Err(format!("malformed self-closing tag <{name}/>"));
+                }
+                i += 2;
+                self_closing = true;
+                break;
+            }
+            let key_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'>'
+                && bytes[i] != b'/'
+            {
+                i += 1;
+            }
+            if i == key_start {
+                return Err(format!("invalid attribute in <{name}>"));
+            }
+            let key = xml_local_name(&input[key_start..i]).to_string();
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                return Err(format!("missing '=' after attribute {key}"));
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+                return Err(format!("unquoted attribute value for {key}"));
+            }
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(format!("unterminated attribute value for {key}"));
+            }
+            let val = xml_unescape(&input[val_start..i])?;
+            i += 1;
+            attrs.push(XmlAttr {
+                name: key,
+                value: val,
+            });
+        }
+
+        if !self_closing {
+            stack.push(name.clone());
+        }
+        events.push(XmlEvent::Start {
+            name,
+            attrs,
+            self_closing,
+        });
+    }
+
+    if let Some(unclosed) = stack.pop() {
+        return Err(format!("unclosed XML tag <{unclosed}>"));
+    }
+    Ok(events)
+}
+
+fn find_attr<'a>(attrs: &'a [XmlAttr], key: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|a| a.name == key)
+        .map(|a| a.value.as_str())
+}
+
+fn parse_raw_nzb(xml: &str) -> Result<RawNzb, String> {
+    let events = tokenize_xml(xml)?;
+    let mut nzb: Option<RawNzb> = None;
+    let mut in_head = false;
+    let mut cur_meta: Option<(Option<String>, String)> = None;
+    let mut cur_file: Option<RawFile> = None;
+    let mut in_groups = false;
+    let mut cur_group: Option<String> = None;
+    let mut in_segments = false;
+    let mut cur_segment: Option<(u64, u32, String)> = None;
+    let mut depth = 0usize;
+
+    for ev in events {
+        match ev {
+            XmlEvent::Start {
+                name,
+                attrs,
+                self_closing,
+            } => {
+                if depth == 0 {
+                    if name != "nzb" {
+                        return Err(format!("expected <nzb> root element, found <{name}>"));
+                    }
+                    nzb = Some(RawNzb {
+                        head: None,
+                        files: Vec::new(),
+                    });
+                } else if depth == 1 {
+                    match name.as_str() {
+                        "head" => {
+                            if let Some(ref mut doc) = nzb {
+                                doc.head.get_or_insert(RawHead { meta: Vec::new() });
+                            }
+                            if !self_closing {
+                                in_head = true;
+                            }
+                        }
+                        "file" => {
+                            let file = RawFile {
+                                poster: find_attr(&attrs, "poster").map(str::to_string),
+                                date: find_attr(&attrs, "date").map(str::to_string),
+                                subject: find_attr(&attrs, "subject")
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                groups: None,
+                                segments: None,
+                            };
+                            if self_closing {
+                                if let Some(ref mut doc) = nzb {
+                                    doc.files.push(file);
+                                }
+                            } else {
+                                cur_file = Some(file);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if depth == 2 {
+                    if in_head && name == "meta" {
+                        let kind = find_attr(&attrs, "type").map(str::to_string);
+                        if self_closing {
+                            if let Some(head) = nzb.as_mut().and_then(|d| d.head.as_mut()) {
+                                head.meta.push(RawMeta { kind, value: None });
+                            }
+                        } else {
+                            cur_meta = Some((kind, String::new()));
+                        }
+                    } else if let Some(ref mut file) = cur_file {
+                        match name.as_str() {
+                            "groups" => {
+                                file.groups.get_or_insert(RawGroups { groups: Vec::new() });
+                                if !self_closing {
+                                    in_groups = true;
+                                }
+                            }
+                            "segments" => {
+                                file.segments.get_or_insert(RawSegments {
+                                    segments: Vec::new(),
+                                });
+                                if !self_closing {
+                                    in_segments = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if depth == 3 {
+                    if in_groups && name == "group" {
+                        if self_closing {
+                            if let Some(groups) = cur_file.as_mut().and_then(|f| f.groups.as_mut())
+                            {
+                                groups.groups.push(String::new());
+                            }
+                        } else {
+                            cur_group = Some(String::new());
+                        }
+                    } else if in_segments && name == "segment" {
+                        let bytes = find_attr(&attrs, "bytes")
+                            .ok_or_else(|| "missing @bytes on <segment>".to_string())?
+                            .trim()
+                            .parse::<u64>()
+                            .map_err(|_| "invalid @bytes on <segment>".to_string())?;
+                        let number = find_attr(&attrs, "number")
+                            .ok_or_else(|| "missing @number on <segment>".to_string())?
+                            .trim()
+                            .parse::<u32>()
+                            .map_err(|_| "invalid @number on <segment>".to_string())?;
+                        if self_closing {
+                            if let Some(segs) = cur_file.as_mut().and_then(|f| f.segments.as_mut())
+                            {
+                                segs.segments.push(RawSegment {
+                                    bytes,
+                                    number,
+                                    message_id: None,
+                                });
+                            }
+                        } else {
+                            cur_segment = Some((bytes, number, String::new()));
+                        }
+                    }
+                }
+                if !self_closing {
+                    depth += 1;
+                }
+            }
+            XmlEvent::Text(text) => {
+                if let Some((_, ref mut buf)) = cur_meta {
+                    buf.push_str(&text);
+                } else if let Some(ref mut buf) = cur_group {
+                    buf.push_str(&text);
+                } else if let Some((_, _, ref mut buf)) = cur_segment {
+                    buf.push_str(&text);
+                }
+            }
+            XmlEvent::End(name) => {
+                depth = depth.saturating_sub(1);
+                if depth == 3 {
+                    if name == "group" {
+                        if let Some(val) = cur_group.take() {
+                            if let Some(groups) = cur_file.as_mut().and_then(|f| f.groups.as_mut())
+                            {
+                                groups.groups.push(val);
+                            }
+                        }
+                    } else if name == "segment" {
+                        if let Some((bytes, number, val)) = cur_segment.take() {
+                            if let Some(segs) = cur_file.as_mut().and_then(|f| f.segments.as_mut())
+                            {
+                                segs.segments.push(RawSegment {
+                                    bytes,
+                                    number,
+                                    message_id: if val.is_empty() { None } else { Some(val) },
+                                });
+                            }
+                        }
+                    }
+                } else if depth == 2 {
+                    if in_head && name == "meta" {
+                        if let Some((kind, val)) = cur_meta.take() {
+                            if let Some(head) = nzb.as_mut().and_then(|d| d.head.as_mut()) {
+                                head.meta.push(RawMeta {
+                                    kind,
+                                    value: if val.is_empty() { None } else { Some(val) },
+                                });
+                            }
+                        }
+                    } else if name == "groups" {
+                        in_groups = false;
+                    } else if name == "segments" {
+                        in_segments = false;
+                    }
+                } else if depth == 1 {
+                    if name == "head" {
+                        in_head = false;
+                    } else if name == "file" {
+                        if let Some(file) = cur_file.take() {
+                            if let Some(ref mut doc) = nzb {
+                                doc.files.push(file);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    nzb.ok_or_else(|| "missing <nzb> root element".into())
 }
 
 pub fn parse(bytes: &[u8]) -> Result<NzbDocument, String> {
@@ -153,7 +585,7 @@ pub fn parse(bytes: &[u8]) -> Result<NzbDocument, String> {
         return Err(format!("NZB payload exceeds {} bytes", MAX_NZB_BYTES));
     }
     let xml = std::str::from_utf8(bytes).map_err(|e| format!("NZB is not UTF-8: {e}"))?;
-    let raw: RawNzb = from_str(xml).map_err(|e| format!("NZB parse error: {e}"))?;
+    let raw = parse_raw_nzb(xml).map_err(|e| format!("NZB parse error: {e}"))?;
     if raw.files.is_empty() {
         return Err("NZB has no files".into());
     }

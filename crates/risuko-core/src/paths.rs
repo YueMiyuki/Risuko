@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use risuko_engine::standalone::gui_config_dir;
 use risuko_engine::traits::ConfigDirProvider;
 
+#[cfg(not(target_os = "android"))]
 const APP_IDENTIFIER: &str = "app.risuko.Risuko";
 
 #[derive(Debug, Clone)]
@@ -78,48 +79,60 @@ impl ConfigDirProvider for AppConfigDir {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn desktop_data_dir(fallback: &std::path::Path) -> PathBuf {
-    if let Some(base) = directories::BaseDirs::new() {
-        return base.data_dir().join(APP_IDENTIFIER);
+    if let Some(dir) = dirs::data_dir() {
+        return dir.join(APP_IDENTIFIER);
     }
     fallback.to_path_buf()
 }
 
+#[cfg(target_os = "android")]
+fn desktop_data_dir(fallback: &std::path::Path) -> PathBuf {
+    fallback.to_path_buf()
+}
+
+#[cfg(not(target_os = "android"))]
 fn desktop_cache_dir(fallback: &std::path::Path) -> PathBuf {
-    if let Some(base) = directories::BaseDirs::new() {
-        return base.cache_dir().join(APP_IDENTIFIER);
+    if let Some(dir) = dirs::cache_dir() {
+        return dir.join(APP_IDENTIFIER);
     }
     fallback.join("cache")
 }
 
+#[cfg(target_os = "android")]
+fn desktop_cache_dir(fallback: &std::path::Path) -> PathBuf {
+    fallback.join("cache")
+}
+
+#[cfg(not(target_os = "android"))]
 fn desktop_log_dir(data_dir: &std::path::Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        if let Some(base) = directories::BaseDirs::new() {
-            return base
-                .home_dir()
-                .join("Library")
-                .join("Logs")
-                .join(APP_IDENTIFIER);
+        if let Some(home) = dirs::home_dir() {
+            return home.join("Library").join("Logs").join(APP_IDENTIFIER);
         }
         data_dir.join("logs")
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(base) = directories::BaseDirs::new() {
-            return base.data_local_dir().join(APP_IDENTIFIER).join("logs");
+        if let Some(dir) = dirs::data_local_dir() {
+            return dir.join(APP_IDENTIFIER).join("logs");
         }
         data_dir.join("logs")
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        if let Some(base) = directories::BaseDirs::new() {
-            if let Some(state_dir) = base.state_dir() {
-                return state_dir.join(APP_IDENTIFIER).join("logs");
-            }
+        if let Some(state_dir) = dirs::state_dir() {
+            return state_dir.join(APP_IDENTIFIER).join("logs");
         }
         data_dir.join("logs")
     }
+}
+
+#[cfg(target_os = "android")]
+fn desktop_log_dir(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("logs")
 }
 
 #[cfg(test)]

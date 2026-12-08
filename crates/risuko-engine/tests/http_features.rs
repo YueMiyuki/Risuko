@@ -205,7 +205,7 @@ async fn mirror_failover_with_checksum_verify() {
         gl,
         tl,
         cc,
-        std::sync::Arc::new(parking_lot::Mutex::new(None)),
+        std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect("download should succeed via failover to good mirror");
@@ -246,7 +246,7 @@ async fn two_downloads_with_one_name_both_arrive_intact() {
             gl,
             tl,
             cc,
-            std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
         )
     };
     let (first, second) = tokio::join!(fetch(), fetch());
@@ -271,7 +271,7 @@ async fn another_downloads_partial_file_is_left_alone() {
         json!([theirs.to_string_lossy()]),
     )]);
     let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
-    let adopted = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let adopted = std::sync::Arc::new(risuko_util::sync::Mutex::new(None));
 
     let saved = run_http_download_multi(
         &uris,
@@ -324,7 +324,7 @@ async fn checksum_mismatch_deletes_file() {
         gl,
         tl,
         cc,
-        std::sync::Arc::new(parking_lot::Mutex::new(None)),
+        std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect_err("checksum mismatch must fail");
@@ -480,7 +480,7 @@ async fn run_mirrors(
         gl,
         tl,
         cc,
-        std::sync::Arc::new(parking_lot::Mutex::new(None)),
+        std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
 }
@@ -665,7 +665,7 @@ async fn adopts_filename_from_content_disposition() {
     let uris = vec![format!("http://{}/resources/foo/download?version=42", addr)];
     let options = options_with(vec![]);
     let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
-    let adopted = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let adopted = std::sync::Arc::new(risuko_util::sync::Mutex::new(None));
 
     let result = run_http_download_multi(
         &uris,
@@ -712,7 +712,7 @@ async fn keeps_user_supplied_filename_over_content_disposition() {
     let uris = vec![format!("http://{}/foo", addr)];
     let options = options_with(vec![]);
     let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
-    let adopted = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let adopted = std::sync::Arc::new(risuko_util::sync::Mutex::new(None));
 
     let result = run_http_download_multi(
         &uris,
@@ -801,7 +801,7 @@ async fn adopts_filename_when_server_doesnt_support_ranges() {
     let uris = vec![format!("http://{}/resources/foo/download?version=1", addr)];
     let options = options_with(vec![]);
     let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
-    let adopted = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let adopted = std::sync::Arc::new(risuko_util::sync::Mutex::new(None));
 
     let result = run_http_download_multi(
         &uris,
@@ -910,7 +910,7 @@ async fn small_file_reuses_probe_range_shape_on_412_cdn() {
         gl,
         tl,
         cc,
-        std::sync::Arc::new(parking_lot::Mutex::new(None)),
+        std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect("small-file download should succeed by reusing the Range request");
@@ -1059,7 +1059,7 @@ async fn restarts_from_scratch_when_server_ignores_range_resume() {
         gl,
         tl,
         cc,
-        std::sync::Arc::new(parking_lot::Mutex::new(None)),
+        std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect("download should succeed by restarting from scratch");
@@ -1096,7 +1096,7 @@ async fn single_connection_auto_retries_and_resumes_on_reset() {
         gl,
         tl,
         cc,
-        std::sync::Arc::new(parking_lot::Mutex::new(None)),
+        std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect("download should succeed after auto-retry/resume");
@@ -1225,7 +1225,7 @@ async fn multi_chunk_partial_errors_keep_progressing_mirror_alive() {
         gl,
         tl,
         cc,
-        std::sync::Arc::new(parking_lot::Mutex::new(None)),
+        std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect("partial progress must reset both retry and mirror failure budgets");
@@ -1306,7 +1306,7 @@ async fn range_end_overrun_is_capped_and_file_stays_correct() {
         gl,
         tl,
         cc,
-        std::sync::Arc::new(parking_lot::Mutex::new(None)),
+        std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect("overrunning server must still yield a correct file");
@@ -1392,7 +1392,7 @@ async fn pieces_reuse_the_redirect_target() {
         gl,
         tl,
         cc,
-        Arc::new(parking_lot::Mutex::new(None)),
+        Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect("download through a redirect");
@@ -1436,7 +1436,7 @@ async fn content_encoded_download_is_stored_verbatim() {
         gl,
         tl,
         cc,
-        Arc::new(parking_lot::Mutex::new(None)),
+        Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect("single download");
@@ -1496,7 +1496,7 @@ async fn changed_resource_restarts_once_without_burning_retries() {
         gl,
         tl,
         cc,
-        Arc::new(parking_lot::Mutex::new(None)),
+        Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect("restart picks up the new version");
@@ -1552,7 +1552,7 @@ async fn refused_resume_probe_keeps_the_partial() {
             gl,
             tl,
             cc,
-            Arc::new(parking_lot::Mutex::new(None)),
+            Arc::new(risuko_util::sync::Mutex::new(None)),
         )
     };
 
@@ -1582,7 +1582,7 @@ async fn refused_resume_probe_keeps_the_partial() {
 async fn error_page_with_its_own_etag_does_not_discard_progress() {
     let payload = Arc::new(make_payload());
     let requests = Arc::new(AtomicU32::new(0));
-    let served = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let served = Arc::new(risuko_util::sync::Mutex::new(Vec::new()));
     let (p, n, s) = (payload.clone(), requests.clone(), served.clone());
     let addr = serve_with(move |req| {
         let len = p.len() as u64;
@@ -1628,7 +1628,7 @@ async fn error_page_with_its_own_etag_does_not_discard_progress() {
         gl,
         tl,
         cc,
-        Arc::new(parking_lot::Mutex::new(None)),
+        Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
     .expect("a transient error page must not fail the download");
@@ -1672,8 +1672,8 @@ fn validated_response(
 async fn spawn_validating_server(
     payload: Arc<Vec<u8>>,
     etag: &'static str,
-) -> (SocketAddr, Arc<parking_lot::Mutex<Option<String>>>) {
-    let seen = Arc::new(parking_lot::Mutex::new(None));
+) -> (SocketAddr, Arc<risuko_util::sync::Mutex<Option<String>>>) {
+    let seen = Arc::new(risuko_util::sync::Mutex::new(None));
     let last_if_range = seen.clone();
     let addr = serve_with(move |req| {
         let if_range = req
@@ -1755,7 +1755,7 @@ async fn fetch_single(
         gl,
         tl,
         cc,
-        Arc::new(parking_lot::Mutex::new(None)),
+        Arc::new(risuko_util::sync::Mutex::new(None)),
     )
     .await
 }
@@ -1914,7 +1914,7 @@ struct ThrottledState {
     bytes_per_sec: usize,
     range_hits: AtomicU64,
     in_flight: AtomicU64,
-    hit_times: parking_lot::Mutex<Vec<std::time::Instant>>,
+    hit_times: risuko_util::sync::Mutex<Vec<std::time::Instant>>,
 }
 
 impl ThrottledState {
@@ -1924,7 +1924,7 @@ impl ThrottledState {
             bytes_per_sec,
             range_hits: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
-            hit_times: parking_lot::Mutex::new(Vec::new()),
+            hit_times: risuko_util::sync::Mutex::new(Vec::new()),
         })
     }
 }
@@ -2031,7 +2031,7 @@ async fn slow_mirror_hands_its_pieces_to_a_fast_one() {
             gl,
             tl,
             cc,
-            std::sync::Arc::new(parking_lot::Mutex::new(None)),
+            std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
         ),
     )
     .await
@@ -2239,7 +2239,7 @@ async fn each_mirror_reports_the_bytes_it_served() {
         gl,
         tl,
         cc,
-        std::sync::Arc::new(parking_lot::Mutex::new(None)),
+        std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
         &tracker,
     )
     .await
@@ -2330,7 +2330,7 @@ async fn a_resume_on_the_second_mirror_keeps_the_pieces_already_downloaded() {
             gl,
             Arc::new(SpeedLimiter::new(2 * PIECE_SIZE)),
             cc,
-            Arc::new(parking_lot::Mutex::new(None)),
+            Arc::new(risuko_util::sync::Mutex::new(None)),
         ),
     )
     .await
@@ -2364,7 +2364,7 @@ async fn a_resume_on_the_second_mirror_keeps_the_pieces_already_downloaded() {
             gl,
             tl,
             cc,
-            Arc::new(parking_lot::Mutex::new(None)),
+            Arc::new(risuko_util::sync::Mutex::new(None)),
         ),
     )
     .await

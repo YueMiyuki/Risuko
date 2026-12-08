@@ -70,14 +70,133 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
         return false;
     }
 
-    let normalized_pattern = pattern.to_ascii_lowercase();
-    let normalized_text = text.to_ascii_lowercase();
-
-    let pat = match glob::Pattern::new(&normalized_pattern) {
-        Ok(p) => p,
-        Err(_) => return false,
+    let pat_chars: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let txt_chars: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let Some(tokens) = parse_glob_tokens(&pat_chars) else {
+        return false;
     };
-    pat.matches(&normalized_text)
+    match_glob_tokens(&tokens, &txt_chars)
+}
+
+enum GlobToken {
+    Star,
+    Any,
+    Literal(char),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+fn parse_glob_tokens(pat: &[char]) -> Option<Vec<GlobToken>> {
+    let mut tokens = Vec::with_capacity(pat.len());
+    let mut i = 0usize;
+    while i < pat.len() {
+        match pat[i] {
+            '*' => {
+                if !matches!(tokens.last(), Some(GlobToken::Star)) {
+                    tokens.push(GlobToken::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                tokens.push(GlobToken::Any);
+                i += 1;
+            }
+            '[' => {
+                i += 1;
+                if i >= pat.len() {
+                    return None;
+                }
+                let negated = if pat[i] == '!' {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                let mut ranges = Vec::new();
+                let mut closed = false;
+                while i < pat.len() {
+                    if pat[i] == ']' && !ranges.is_empty() {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    let start = pat[i];
+                    if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+                        let end = pat[i + 2];
+                        if start > end {
+                            return None;
+                        }
+                        ranges.push((start, end));
+                        i += 3;
+                    } else {
+                        ranges.push((start, start));
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                tokens.push(GlobToken::Class { negated, ranges });
+            }
+            c => {
+                tokens.push(GlobToken::Literal(c));
+                i += 1;
+            }
+        }
+    }
+    Some(tokens)
+}
+
+fn match_glob_tokens(tokens: &[GlobToken], text: &[char]) -> bool {
+    let (mut ti, mut si) = (0usize, 0usize);
+    let mut star_ti: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < text.len() {
+        if ti < tokens.len() {
+            match &tokens[ti] {
+                GlobToken::Star => {
+                    star_ti = Some(ti);
+                    star_si = si;
+                    ti += 1;
+                    continue;
+                }
+                GlobToken::Any => {
+                    ti += 1;
+                    si += 1;
+                    continue;
+                }
+                GlobToken::Literal(c) if *c == text[si] => {
+                    ti += 1;
+                    si += 1;
+                    continue;
+                }
+                GlobToken::Class { negated, ranges } => {
+                    let ch = text[si];
+                    let hit = ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&ch));
+                    if hit != *negated {
+                        ti += 1;
+                        si += 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(st) = star_ti {
+            star_si += 1;
+            si = star_si;
+            ti = st + 1;
+        } else {
+            return false;
+        }
+    }
+    while ti < tokens.len() && matches!(tokens[ti], GlobToken::Star) {
+        ti += 1;
+    }
+    ti == tokens.len()
 }
 
 #[cfg(test)]

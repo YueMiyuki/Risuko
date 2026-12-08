@@ -31,13 +31,11 @@ percent-encoding = "2"
 futures-util = "0.3"
 tower-service = "0.3"
 thiserror = "2"
-async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib"] }
 flate2 = "1"
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
-socket2 = { version = "0.6", features = ["all"] }
+socket2 = "0.6"
 base64 = "0.23"
-async-stream = "0.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }

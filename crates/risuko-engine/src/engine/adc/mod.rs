@@ -3,6 +3,7 @@ mod hub;
 mod net;
 mod peer;
 pub mod proto;
+mod tiger;
 pub mod types;
 
 pub use download::run_adc_download;

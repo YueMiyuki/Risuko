@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::traits::{EventSink, StorageBackend};
 
@@ -188,7 +187,7 @@ impl UploadSinkManager {
 
     pub async fn add_sink(&self, mut record: UploadSinkRecord) -> Result<UploadSinkRecord, String> {
         if record.id.is_empty() {
-            record.id = Uuid::new_v4().to_string();
+            record.id = risuko_util::format_uuid_v4(rand::random());
         }
         record.created_at = now_secs();
         let _ = build_sink_runtime(&record.config)?;
@@ -252,7 +251,7 @@ impl UploadSinkManager {
 
     pub async fn add_rule(&self, mut rule: UploadRule) -> Result<UploadRule, String> {
         if rule.id.is_empty() {
-            rule.id = Uuid::new_v4().to_string();
+            rule.id = risuko_util::format_uuid_v4(rand::random());
         }
         let mut s = self.store.write().await;
         if !s.sinks.iter().any(|x| x.id == rule.sink_id) {
@@ -381,7 +380,7 @@ impl UploadSinkManager {
             sink_record.post_action = PostUploadAction::Keep;
         }
 
-        let job_id = Uuid::new_v4().to_string();
+        let job_id = risuko_util::format_uuid_v4(rand::random());
         let job = UploadJob {
             id: job_id.clone(),
             gid: gid.to_string(),
@@ -734,7 +733,10 @@ async fn free_destination(path: PathBuf) -> PathBuf {
             return candidate;
         }
     }
-    path.with_file_name(format!("{stem}.{}", Uuid::new_v4().simple()))
+    path.with_file_name(format!(
+        "{stem}.{}",
+        risuko_util::format_uuid_v4_simple(rand::random())
+    ))
 }
 
 fn upload_retry_delay(attempt: u32) -> std::time::Duration {
@@ -1581,29 +1583,30 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
     impl UploadSink for ScriptedSink {
-        async fn upload(
-            &self,
-            file: &UploadFile,
-            ctl: &UploadControl,
-        ) -> Result<String, UploadError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let reply = self.script.lock().unwrap().pop_front();
-            match reply {
-                Some(Reply::Done) => Ok(format!("scripted://{}", file.remote_relative)),
-                Some(Reply::Transient) => Err(UploadError::transient("connection reset")),
-                Some(Reply::Fatal) => Err(UploadError::fatal("permission denied")),
-                Some(Reply::Hang) => {
-                    ctl.cancel.cancelled().await;
-                    Err(UploadError::fatal("cancelled"))
+        fn upload<'a>(
+            &'a self,
+            file: &'a UploadFile,
+            ctl: &'a UploadControl,
+        ) -> crate::engine::upload::sink::UploadFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let reply = self.script.lock().unwrap().pop_front();
+                match reply {
+                    Some(Reply::Done) => Ok(format!("scripted://{}", file.remote_relative)),
+                    Some(Reply::Transient) => Err(UploadError::transient("connection reset")),
+                    Some(Reply::Fatal) => Err(UploadError::fatal("permission denied")),
+                    Some(Reply::Hang) => {
+                        ctl.cancel.cancelled().await;
+                        Err(UploadError::fatal("cancelled"))
+                    }
+                    None => Err(UploadError::fatal("unscripted upload")),
                 }
-                None => Err(UploadError::fatal("unscripted upload")),
-            }
+            })
         }
 
-        async fn test(&self) -> Result<(), String> {
-            Ok(())
+        fn test<'a>(&'a self) -> crate::engine::upload::sink::TestFuture<'a> {
+            Box::pin(async { Ok(()) })
         }
     }
 

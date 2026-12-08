@@ -1,5 +1,6 @@
 use data_encoding::BASE32_NOPAD;
-use tiger::{Digest, Tiger};
+
+use super::tiger::Tiger;
 
 pub const HASH_LEN: usize = 24;
 const LEAF_BYTES: usize = 1024;
@@ -124,7 +125,7 @@ pub fn base32_hash(text: &str) -> Option<[u8; HASH_LEN]> {
 }
 
 pub fn tiger(data: &[u8]) -> [u8; HASH_LEN] {
-    Tiger::digest(data).into()
+    Tiger::digest(data)
 }
 
 pub struct TigerTree {
@@ -161,11 +162,11 @@ impl TigerTree {
 
     fn push_leaf(&mut self) {
         let mut hasher = Tiger::new();
-        hasher.update([0u8]);
+        hasher.update(&[0u8]);
         hasher.update(&self.leaf);
         self.leaf.clear();
         self.any = true;
-        let mut node: [u8; HASH_LEN] = hasher.finalize().into();
+        let mut node: [u8; HASH_LEN] = hasher.finalize();
         let mut level = 0;
         while self.stack.last().is_some_and(|(top, _)| *top == level) {
             let (_, left) = self.stack.pop().expect("checked above");
@@ -177,10 +178,10 @@ impl TigerTree {
 
     fn join(left: &[u8; HASH_LEN], right: &[u8; HASH_LEN]) -> [u8; HASH_LEN] {
         let mut hasher = Tiger::new();
-        hasher.update([1u8]);
+        hasher.update(&[1u8]);
         hasher.update(left);
         hasher.update(right);
-        hasher.finalize().into()
+        hasher.finalize()
     }
 
     pub fn finalize(mut self) -> [u8; HASH_LEN] {
