@@ -22,88 +22,6 @@ const USAGE = `Usage:
       Existing translations are kept unless --overwrite is given.
       The files are written unformatted: run pnpm fmt afterwards.`;
 
-const STRING_LITERAL = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g;
-
-export function parseAreaOrder(indexSource) {
-	return [
-		...indexSource.matchAll(
-			/^import\s+[\w$]+\s+from\s+["']\.\/([\w$]+)["'];?[ \t]*$/gm,
-		),
-	].map((match) => match[1]);
-}
-
-function unquote(key) {
-	if (key.startsWith('"')) {
-		return JSON.parse(key);
-	}
-	if (key.startsWith("'")) {
-		return key.slice(1, -1).replace(/\\(.)/g, "$1");
-	}
-	return key;
-}
-
-export function blankLineKeys(source) {
-	const keys = new Set();
-	const path = [];
-	let afterBlank = false;
-	for (const line of source.split("\n")) {
-		const match = /^(\t+)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[\w$]+)\s*:/.exec(
-			line,
-		);
-		if (match) {
-			path.length = match[1].length - 1;
-			path.push(unquote(match[2]));
-			if (afterBlank) {
-				keys.add(path.join("."));
-			}
-		}
-		afterBlank = line.trim() === "";
-	}
-	return keys;
-}
-
-function renderObject(object, breaks, prefix, depth) {
-	const entries = Object.entries(object);
-	if (entries.length === 0) {
-		return "{}";
-	}
-	const indent = "\t".repeat(depth);
-	const lines = entries.map(([key, value], index) => {
-		const path = prefix ? `${prefix}.${key}` : key;
-		const text = isPlainObject(value)
-			? renderObject(value, breaks, path, depth + 1)
-			: JSON.stringify(value);
-		const gap = index > 0 && breaks.has(path) ? "\n" : "";
-		return `${gap}${indent}${JSON.stringify(key)}: ${text}`;
-	});
-	return `{\n${lines.join(",\n")}\n${"\t".repeat(depth - 1)}}`;
-}
-
-export function renderArea(object, breaks = new Set()) {
-	return `export default ${renderObject(object, breaks, "", 1)};\n`;
-}
-
-export function renderIndex(areas) {
-	const imports = areas
-		.map((area) => `import ${area} from "./${area}";\n`)
-		.join("");
-	const names = areas.map((area) => `\t${area},\n`).join("");
-	return `${imports}\nexport default {\n${names}};\n`;
-}
-
-export function isPlainAreaSource(source) {
-	const stripped = source.replace(STRING_LITERAL, '""');
-	return /^\s*export default \{[\s\w$":,{}]*\};?\s*$/.test(stripped);
-}
-
-function isPlainIndexSource(source) {
-	const stripped = source.replace(
-		/^import\s+[\w$]+\s+from\s+["']\.\/[\w$]+["'];?[ \t]*$/gm,
-		"",
-	);
-	return /^\s*export default \{[\s\w$,]*\};?\s*$/.test(stripped);
-}
-
 export function missingTranslations(reference, locale) {
 	const missing = {};
 	for (const [area, entries] of reference) {
@@ -224,30 +142,6 @@ function localeDir(root, tag) {
 	return tags.includes(tag) ? join(root, tag) : undefined;
 }
 
-function isJsonLocaleDir(dir) {
-	return readdirSync(dir).some((file) => file.endsWith(".json"));
-}
-
-async function loadReference(root) {
-	const dir = join(root, REFERENCE);
-	const objects = await loadLocaleObjects(dir);
-	if (isJsonLocaleDir(dir)) {
-		return objects;
-	}
-	const order = parseAreaOrder(readFileSync(join(dir, "index.ts"), "utf8"));
-	if (order.length === 0) {
-		throw new Error(`${REFERENCE}/index.ts imports no areas`);
-	}
-	return new Map(
-		order.map((area) => {
-			if (!objects.has(area)) {
-				throw new Error(`${REFERENCE}/${area}.ts is missing`);
-			}
-			return [area, objects.get(area)];
-		}),
-	);
-}
-
 export async function exportLocale(root, tag) {
 	if (tag === REFERENCE) {
 		throw new Error(`${REFERENCE} is the reference locale`);
@@ -256,8 +150,8 @@ export async function exportLocale(root, tag) {
 	if (!dir) {
 		throw new Error(`${tag}: no such locale`);
 	}
-	const reference = await loadReference(root);
-	const locale = await loadLocaleObjects(dir);
+	const reference = loadLocaleObjects(join(root, REFERENCE));
+	const locale = loadLocaleObjects(dir);
 	return missingTranslations(textsByArea(reference), keysByArea(locale));
 }
 
@@ -275,33 +169,12 @@ function nonStringLeaves(tag, locale) {
 
 function sourceProblems(tag, dir, reference) {
 	const problems = [];
-	const jsonMode = isJsonLocaleDir(dir);
 	for (const file of readdirSync(dir).sort()) {
-		if (jsonMode) {
-			if (!file.endsWith(".json")) {
-				continue;
-			}
-			if (!reference.has(basename(file, ".json"))) {
-				problems.push(`${tag}/${file}: not an ${REFERENCE} area`);
-			}
+		if (!file.endsWith(".json")) {
 			continue;
 		}
-		if (!file.endsWith(".ts")) {
-			continue;
-		}
-		const source = readFileSync(join(dir, file), "utf8");
-		if (file === "index.ts") {
-			if (!isPlainIndexSource(source)) {
-				problems.push(
-					`${tag}/index.ts: not a plain list of area imports; edit it by hand`,
-				);
-			}
-		} else if (!reference.has(basename(file, ".ts"))) {
+		if (!reference.has(basename(file, ".json"))) {
 			problems.push(`${tag}/${file}: not an ${REFERENCE} area`);
-		} else if (!isPlainAreaSource(source)) {
-			problems.push(
-				`${tag}/${file}: not a plain object of strings; edit it by hand`,
-			);
 		}
 	}
 	return problems;
@@ -315,8 +188,8 @@ export async function applyLocale(root, tag, translations, options = {}) {
 	if (!dir) {
 		return { problems: [`${tag}: no such locale`] };
 	}
-	const reference = await loadReference(root);
-	const locale = await loadLocaleObjects(dir);
+	const reference = loadLocaleObjects(join(root, REFERENCE));
+	const locale = loadLocaleObjects(dir);
 	const problems = [
 		...sourceProblems(tag, dir, reference),
 		...compareLocale(keysByArea(reference), keysByArea(locale)).extra.map(
@@ -334,33 +207,17 @@ export async function applyLocale(root, tag, translations, options = {}) {
 		translations,
 		options,
 	);
-	const jsonMode = isJsonLocaleDir(join(root, REFERENCE));
-	const files = [...areas].map(([area, object]) => {
-		if (jsonMode) {
-			return [
-				join(dir, `${area}.json`),
-				`${JSON.stringify(object, null, "\t")}\n`,
-			];
-		}
-		const english = readFileSync(join(root, REFERENCE, `${area}.ts`), "utf8");
-		return [
-			join(dir, `${area}.ts`),
-			renderArea(object, blankLineKeys(english)),
-		];
-	});
-	if (!jsonMode) {
-		files.push([join(dir, "index.ts"), renderIndex([...areas.keys()])]);
+	for (const [area, object] of areas) {
+		writeFileSync(
+			join(dir, `${area}.json`),
+			`${JSON.stringify(object, null, "\t")}\n`,
+		);
 	}
-	for (const [file, content] of files) {
-		writeFileSync(file, content);
-	}
-	return { problems: [], applied, kept, areas: [...areas.keys()], jsonMode };
+	return { problems: [], applied, kept, areas: [...areas.keys()] };
 }
 
 export function formatApplyWrittenMessage(tag, result) {
-	return result.jsonMode
-		? `${tag}: wrote ${result.areas.length} JSON area file(s); run pnpm fmt`
-		: `${tag}: wrote ${result.areas.length} area file(s) and index.ts; run pnpm fmt`;
+	return `${tag}: wrote ${result.areas.length} JSON area file(s); run pnpm fmt`;
 }
 
 function takeOption(args, name) {

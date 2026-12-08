@@ -199,23 +199,6 @@ pub fn push(kind: ToastKind, msg: impl Into<SharedString>, window: &mut Window, 
 
 type ToastActionCb = Rc<dyn Fn(&mut Window, &mut App)>;
 
-pub fn error_with_action(
-    msg: impl Into<SharedString>,
-    action_label: impl Into<SharedString>,
-    on_action: impl Fn(&mut Window, &mut App) + 'static,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    error_with_action_for(
-        msg,
-        action_label,
-        Duration::from_secs(5),
-        on_action,
-        window,
-        cx,
-    );
-}
-
 pub fn error_with_action_for(
     msg: impl Into<SharedString>,
     action_label: impl Into<SharedString>,

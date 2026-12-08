@@ -297,10 +297,6 @@ pub fn detect_uri_protocol_opt(uri: &str) -> Option<&'static str> {
     None
 }
 
-pub fn detect_uri_protocol(uri: &str) -> &'static str {
-    detect_uri_protocol_opt(uri).unwrap_or("URI")
-}
-
 pub fn is_clipboard_download_candidate_with_config(
     text: &str,
     allowed_extensions: Option<&[String]>,
@@ -358,15 +354,6 @@ pub fn is_clipboard_download_candidate_with_config(
     }
 }
 
-pub fn is_clipboard_download_candidate(text: &str, allowed_extensions: &[String]) -> bool {
-    let opt = if allowed_extensions.is_empty() {
-        None
-    } else {
-        Some(allowed_extensions)
-    };
-    is_clipboard_download_candidate_with_config(text, opt)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,29 +371,38 @@ mod tests {
 
     #[test]
     fn detects_protocols_and_clipboard_candidates() {
-        assert_eq!(detect_uri_protocol("magnet:?xt=urn:btih:abc"), "Magnet");
         assert_eq!(
-            detect_uri_protocol("https://x.com/live.m3u8?a=1"),
-            "Media (yt-dlp)"
+            detect_uri_protocol_opt("magnet:?xt=urn:btih:abc"),
+            Some("Magnet")
         );
         assert_eq!(
-            detect_uri_protocol("https://cdn.example.com/live.m3u8?a=1"),
-            "M3U8 / HLS"
-        );
-        assert_eq!(detect_uri_protocol("https://youtu.be/abc"), "YouTube");
-        assert_eq!(
-            detect_uri_protocol("https://www.youtube-nocookie.com/embed/abc"),
-            "YouTube"
+            detect_uri_protocol_opt("https://x.com/live.m3u8?a=1"),
+            Some("Media (yt-dlp)")
         );
         assert_eq!(
-            detect_uri_protocol("https://vimeo.com/12345"),
-            "Media (yt-dlp)"
+            detect_uri_protocol_opt("https://cdn.example.com/live.m3u8?a=1"),
+            Some("M3U8 / HLS")
         );
         assert_eq!(
-            detect_uri_protocol("adc://hub.example:1511"),
-            "ADC / Direct Connect"
+            detect_uri_protocol_opt("https://youtu.be/abc"),
+            Some("YouTube")
         );
-        assert_eq!(detect_uri_protocol("g2:?xt=urn:sha1:abc"), "Gnutella2 (G2)");
+        assert_eq!(
+            detect_uri_protocol_opt("https://www.youtube-nocookie.com/embed/abc"),
+            Some("YouTube")
+        );
+        assert_eq!(
+            detect_uri_protocol_opt("https://vimeo.com/12345"),
+            Some("Media (yt-dlp)")
+        );
+        assert_eq!(
+            detect_uri_protocol_opt("adc://hub.example:1511"),
+            Some("ADC / Direct Connect")
+        );
+        assert_eq!(
+            detect_uri_protocol_opt("g2:?xt=urn:sha1:abc"),
+            Some("Gnutella2 (G2)")
+        );
         assert!(is_clipboard_download_candidate_with_config(
             "https://example.com/release.tar.gz",
             None

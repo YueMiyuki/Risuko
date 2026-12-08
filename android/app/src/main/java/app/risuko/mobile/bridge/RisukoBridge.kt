@@ -87,21 +87,8 @@ object RisukoBridge {
         }
     }
 
-    internal fun parseCallEnvelope(raw: String?): Result<Any?> {
-        if (raw == null) {
-            return Result.failure(IllegalStateException("JNI returned null response"))
-        }
-        return try {
-            val obj = JSONObject(raw)
-            if (obj.has("err")) {
-                Result.failure(IllegalStateException(obj.optString("err", "Unknown error")))
-            } else {
-                Result.success(obj.opt("ok"))
-            }
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
-    }
+    internal fun parseCallEnvelope(raw: String?): Result<Any?> =
+        parseEnvelope(raw).map { it.opt("ok") }
 }
 
 fun JSONObject.optCleanString(key: String, fallback: String = ""): String {

@@ -1,6 +1,6 @@
-use crate::browser::chromium::Cookie;
 use crate::utils::host::cookie_covers_host;
 use crate::utils::{paths, time};
+use crate::Cookie;
 use eyre::{bail, Result};
 
 pub fn is_available() -> bool {
@@ -14,7 +14,7 @@ fn find_cookie_file() -> Option<std::path::PathBuf> {
     ])
 }
 
-pub fn extract_cookies(host: Option<&str>) -> Result<Vec<Cookie>> {
+pub fn extract_cookies(host: &str) -> Result<Vec<Cookie>> {
     let cookie_db = match find_cookie_file() {
         Some(p) => p,
         None => bail!("safari cookie file not found"),
@@ -30,23 +30,13 @@ pub fn extract_cookies(host: Option<&str>) -> Result<Vec<Cookie>> {
     let mut skipped_domain = 0usize;
 
     for raw in raw_cookies {
-        if let Some(request_host) = host {
-            if !cookie_covers_host(request_host, &raw.domain) {
-                tracing::trace!(target: "risuko_cookies", "safari: skip cookie '{}' domain={} (does not cover {})", raw.name, raw.domain, request_host);
-                skipped_domain += 1;
-                continue;
-            }
+        if !cookie_covers_host(host, &raw.domain) {
+            tracing::trace!(target: "risuko_cookies", "safari: skip cookie '{}' domain={} (does not cover {})", raw.name, raw.domain, host);
+            skipped_domain += 1;
+            continue;
         }
         tracing::trace!(target: "risuko_cookies", "safari: keep cookie '{}' domain={} value_len={}", raw.name, raw.domain, raw.value.len());
-        cookies.push(Cookie {
-            name: raw.name,
-            value: raw.value,
-            domain: raw.domain,
-            path: raw.path,
-            secure: raw.secure,
-            http_only: raw.http_only,
-            expires: raw.expires,
-        });
+        cookies.push(raw);
     }
 
     tracing::debug!(target: "risuko_cookies",
@@ -57,17 +47,7 @@ pub fn extract_cookies(host: Option<&str>) -> Result<Vec<Cookie>> {
     Ok(cookies)
 }
 
-struct RawSafariCookie {
-    name: String,
-    value: String,
-    domain: String,
-    path: String,
-    secure: bool,
-    http_only: bool,
-    expires: Option<u64>,
-}
-
-fn parse_binary_cookies(data: &[u8]) -> Result<Vec<RawSafariCookie>> {
+fn parse_binary_cookies(data: &[u8]) -> Result<Vec<Cookie>> {
     if data.len() < 8 {
         bail!("binary cookies file too short");
     }
@@ -110,7 +90,7 @@ fn parse_binary_cookies(data: &[u8]) -> Result<Vec<RawSafariCookie>> {
     Ok(cookies)
 }
 
-fn parse_page(page: &[u8], cookies: &mut Vec<RawSafariCookie>) -> Result<()> {
+fn parse_page(page: &[u8], cookies: &mut Vec<Cookie>) -> Result<()> {
     if page.len() < 8 {
         bail!("page too short");
     }
@@ -148,7 +128,7 @@ fn parse_page(page: &[u8], cookies: &mut Vec<RawSafariCookie>) -> Result<()> {
     Ok(())
 }
 
-fn parse_cookie(cookie: &[u8], cookies: &mut Vec<RawSafariCookie>) -> Result<()> {
+fn parse_cookie(cookie: &[u8], cookies: &mut Vec<Cookie>) -> Result<()> {
     if cookie.len() < 56 {
         bail!("cookie record too short");
     }
@@ -174,7 +154,7 @@ fn parse_cookie(cookie: &[u8], cookies: &mut Vec<RawSafariCookie>) -> Result<()>
     let path = read_cstr(slice, path_offset)?;
     let value = read_cstr(slice, value_offset)?;
 
-    cookies.push(RawSafariCookie {
+    cookies.push(Cookie {
         name,
         value,
         domain,

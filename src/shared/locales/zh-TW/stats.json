@@ -12,9 +12,7 @@
 	"expand": "+ 展開 {{count}} 項",
 	"loading": "載入中…",
 	"empty": "此時間範圍內沒有統計資料",
-	"monthly-chart-label": "各通訊協定每月接收流量",
 	"volume-chart-label": "接收流量",
-	"period": "日期",
 	"month": "月份",
 	"protocol": "通訊協定",
 	"speed": "速度",
@@ -25,10 +23,8 @@
 	"both": "全部",
 	"labels": "標籤",
 	"speed-empty": "此時間範圍內沒有速度取樣",
-	"time": "時間",
 	"protocol-media": "媒體",
 	"protocol-unknown": "未知",
 	"protocol-other": "其他",
-	"load-failed": "統計資料載入失敗",
-	"refreshed": "統計資料已重新整理"
+	"load-failed": "統計資料載入失敗"
 }

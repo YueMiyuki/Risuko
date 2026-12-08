@@ -6,7 +6,7 @@ import { walkFiles } from "./walk-files.mjs";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
-export const DOC_COMMENT_ALLOWLIST = new Set([
+const DOC_COMMENT_ALLOWLIST = new Set([
 	"crates/risuko-cli/src/args.rs",
 	"crates/risuko-cli/src/main.rs",
 	"crates/risuko-core/src/cli.rs",

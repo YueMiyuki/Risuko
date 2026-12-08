@@ -606,14 +606,6 @@ pub fn build_v2_tables(meta: &TorrentMeta) -> Option<Result<Vec<MerkleProofTable
     )
 }
 
-pub fn supports_v2_wire(meta: &TorrentMeta) -> bool {
-    meta.info_v2.as_ref().is_some_and(|v2| {
-        v2.files
-            .iter()
-            .all(|file| build_v2_table(meta, v2.piece_length, file).is_ok())
-    })
-}
-
 #[derive(Debug, Clone)]
 pub enum PieceVerifier {
     V1Sha1 {
@@ -1308,8 +1300,7 @@ mod tests {
 
     #[test]
     fn v2_wire_support_requires_every_file_table_to_build() {
-        assert!(supports_v2_wire(&v2_meta_with_layer(false)));
-        assert!(!supports_v2_wire(&v2_meta_with_layer(true)));
+        assert!(build_v2_tables(&v2_meta_with_layer(true)).unwrap().is_err());
         assert_eq!(
             build_v2_tables(&v2_meta_with_layer(false))
                 .unwrap()

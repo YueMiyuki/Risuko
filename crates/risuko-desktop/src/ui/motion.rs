@@ -50,10 +50,6 @@ pub fn rtl_icon(icon: IconName, rtl: bool) -> Icon {
     }
 }
 
-pub fn share_ease_out() -> impl Fn(f32) -> f32 + 'static {
-    cubic_bezier(0.22, 0.61, 0.36, 1.0)
-}
-
 pub fn risuko_ease_out() -> impl Fn(f32) -> f32 + 'static {
     cubic_bezier(0.25, 1.0, 0.5, 1.0)
 }

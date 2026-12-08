@@ -1,6 +1,5 @@
 use base64::Engine as _;
 use bytes::Bytes;
-#[cfg(feature = "ws-rpc")]
 use futures_util::{SinkExt, StreamExt};
 use http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -13,7 +12,6 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::watch;
-#[cfg(feature = "ws-rpc")]
 use tokio_tungstenite::{tungstenite, WebSocketStream};
 
 use super::events::EventBroadcaster;
@@ -126,7 +124,6 @@ pub struct RpcServer {
     secret: String,
     session_id: String,
     manager: Arc<TaskManager>,
-    #[cfg(feature = "ws-rpc")]
     events: EventBroadcaster,
     shutdown_tx: Option<watch::Sender<()>>,
     rpc_shutdown_tx: tokio::sync::mpsc::Sender<()>,
@@ -136,7 +133,6 @@ pub struct RpcServer {
 #[derive(Clone)]
 struct RpcState {
     manager: Arc<TaskManager>,
-    #[cfg(feature = "ws-rpc")]
     events: EventBroadcaster,
     secret: String,
     session_id: String,
@@ -181,7 +177,7 @@ impl RpcServer {
         port: u16,
         secret: String,
         manager: Arc<TaskManager>,
-        #[cfg_attr(not(feature = "ws-rpc"), allow(unused_variables))] events: EventBroadcaster,
+        events: EventBroadcaster,
         rpc_shutdown_tx: tokio::sync::mpsc::Sender<()>,
         compat: RpcCompatMode,
     ) -> Self {
@@ -193,7 +189,6 @@ impl RpcServer {
             secret,
             session_id,
             manager,
-            #[cfg(feature = "ws-rpc")]
             events,
             shutdown_tx: None,
             rpc_shutdown_tx,
@@ -210,7 +205,6 @@ impl RpcServer {
 
         let state = RpcState {
             manager: self.manager.clone(),
-            #[cfg(feature = "ws-rpc")]
             events: self.events.clone(),
             secret: self.secret.clone(),
             session_id: self.session_id.clone(),
@@ -256,10 +250,8 @@ impl RpcServer {
                         let mut stopped = rx.clone();
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
-                            #[cfg(feature = "ws-rpc")]
                             let ws_stopped = stopped.clone();
                             let svc = service_fn(move |req: Request<Incoming>| {
-                                #[cfg(feature = "ws-rpc")]
                                 let req = {
                                     let mut req = req;
                                     if req.headers().contains_key(header::UPGRADE) {
@@ -271,7 +263,6 @@ impl RpcServer {
                                 async move { Ok::<_, Infallible>(handle_http_request(state, req, loopback).await) }
                             });
                             let conn = http1::Builder::new().serve_connection(io, svc);
-                            #[cfg(feature = "ws-rpc")]
                             let conn = conn.with_upgrades();
                             tokio::select! {
                                 biased;
@@ -565,59 +556,49 @@ async fn handle_http_get_or_ws(state: RpcState, req: Request<Incoming>) -> HttpR
         .unwrap_or(false);
 
     if is_upgrade {
-        #[cfg(feature = "ws-rpc")]
-        {
-            use sha1::{Digest, Sha1};
-            let Some(ws_key) = req
-                .headers()
-                .get(header::SEC_WEBSOCKET_KEY)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-            else {
-                return text_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key");
-            };
-            let mut sha = Sha1::new();
-            sha.update(ws_key.as_bytes());
-            sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-            let accept = base64::engine::general_purpose::STANDARD.encode(sha.finalize());
-            let Ok(accept_val) = HeaderValue::from_str(&accept) else {
-                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "");
-            };
-            let mut req = req;
-            let Some(mut stopped) = req.extensions_mut().remove::<watch::Receiver<()>>() else {
-                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "");
-            };
-            let upgrade_fut = hyper::upgrade::on(req);
-            tokio::spawn(async move {
-                if let Ok(upgraded) = upgrade_fut.await {
-                    let ws = WebSocketStream::from_raw_socket(
-                        TokioIo::new(upgraded),
-                        tungstenite::protocol::Role::Server,
-                        None,
-                    )
-                    .await;
-                    tokio::select! {
-                        biased;
-                        _ = stopped.changed() => {}
-                        _ = handle_ws_connection(state, ws) => {}
-                    }
+        use sha1::{Digest, Sha1};
+        let Some(ws_key) = req
+            .headers()
+            .get(header::SEC_WEBSOCKET_KEY)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            return text_response(StatusCode::BAD_REQUEST, "Missing Sec-WebSocket-Key");
+        };
+        let mut sha = Sha1::new();
+        sha.update(ws_key.as_bytes());
+        sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let accept = base64::engine::general_purpose::STANDARD.encode(sha.finalize());
+        let Ok(accept_val) = HeaderValue::from_str(&accept) else {
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "");
+        };
+        let mut req = req;
+        let Some(mut stopped) = req.extensions_mut().remove::<watch::Receiver<()>>() else {
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "");
+        };
+        let upgrade_fut = hyper::upgrade::on(req);
+        tokio::spawn(async move {
+            if let Ok(upgraded) = upgrade_fut.await {
+                let ws = WebSocketStream::from_raw_socket(
+                    TokioIo::new(upgraded),
+                    tungstenite::protocol::Role::Server,
+                    None,
+                )
+                .await;
+                tokio::select! {
+                    biased;
+                    _ = stopped.changed() => {}
+                    _ = handle_ws_connection(state, ws) => {}
                 }
-            });
-            let mut resp = text_response(StatusCode::SWITCHING_PROTOCOLS, Bytes::new());
-            let headers = resp.headers_mut();
-            headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
-            headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-            headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept_val);
-            return resp;
-        }
-        #[cfg(not(feature = "ws-rpc"))]
-        {
-            return text_response(
-                StatusCode::NOT_IMPLEMENTED,
-                "WebSocket RPC is not enabled in this build",
-            );
-        }
+            }
+        });
+        let mut resp = text_response(StatusCode::SWITCHING_PROTOCOLS, Bytes::new());
+        let headers = resp.headers_mut();
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept_val);
+        return resp;
     }
 
     let query_str = req.uri().query().unwrap_or("");
@@ -738,7 +719,6 @@ fn maybe_jsonp(body: Value, callback: Option<String>) -> HttpResponse {
     resp
 }
 
-#[cfg(feature = "ws-rpc")]
 fn uses_aria2_namespace(request: &Value) -> bool {
     match request {
         Value::Array(batch) => batch.iter().any(uses_aria2_namespace),
@@ -749,10 +729,8 @@ fn uses_aria2_namespace(request: &Value) -> bool {
     }
 }
 
-#[cfg(feature = "ws-rpc")]
 type WsStream = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 
-#[cfg(feature = "ws-rpc")]
 async fn ws_send_json(socket: &mut WsStream, value: &Value) -> bool {
     let text = serde_json::to_string(value).unwrap_or_default();
     socket
@@ -761,7 +739,6 @@ async fn ws_send_json(socket: &mut WsStream, value: &Value) -> bool {
         .is_ok()
 }
 
-#[cfg(feature = "ws-rpc")]
 fn request_passes_auth(secret: &str, value: &Value) -> bool {
     if secret.is_empty() {
         return true;
@@ -796,7 +773,6 @@ fn request_passes_auth(secret: &str, value: &Value) -> bool {
     }
 }
 
-#[cfg(feature = "ws-rpc")]
 async fn handle_ws_connection(state: RpcState, mut socket: WsStream) {
     let mut event_rx = state.events.subscribe();
     let mut aria2_namespace = matches!(state.compat, RpcCompatMode::Aria2Next);
@@ -1559,7 +1535,6 @@ fn dispatch_method<'a>(
                 Ok(Value::String(gid))
             }
 
-            #[cfg(feature = "usenet")]
             "risuko.addNzb" => {
                 let nzb_b64 = params
                     .first()
@@ -1987,7 +1962,6 @@ pub fn enabled_features() -> Vec<&'static str> {
         "HTTPS",
         "FTP",
         "FTPS",
-        #[cfg(feature = "sftp")]
         "SFTP",
         "BitTorrent",
         "JSON-RPC",
@@ -2000,7 +1974,6 @@ fn list_methods() -> Value {
         "addMedia",
         "addTorrent",
         "addMetalink",
-        #[cfg(feature = "usenet")]
         "addNzb",
         "addEd2k",
         "remove",
@@ -2557,7 +2530,6 @@ mod tests {
         assert!(keys.is_empty());
     }
 
-    #[cfg(feature = "usenet")]
     #[test]
     fn list_methods_advertises_nzb_endpoint() {
         let methods = list_methods();
@@ -3310,7 +3282,6 @@ mod tests {
                 vec![json!("AAAA"), json!([]), options.clone()],
             ),
             ("aria2.addMetalink", vec![json!("AAAA"), options.clone()]),
-            #[cfg(feature = "usenet")]
             ("risuko.addNzb", vec![json!("AAAA"), options.clone()]),
             (
                 "risuko.addMedia",
@@ -4114,7 +4085,6 @@ mod tests {
                 vec![json!("AAAA"), json!([]), proxy_opt.clone()],
             ),
             ("aria2.addMetalink", vec![json!("AAAA"), proxy_opt.clone()]),
-            #[cfg(feature = "usenet")]
             ("risuko.addNzb", vec![json!("AAAA"), proxy_opt.clone()]),
         ];
         for (method, params) in open_calls {
@@ -4284,7 +4254,6 @@ mod tests {
             "addMedia",
             "addTorrent",
             "addMetalink",
-            #[cfg(feature = "usenet")]
             "addNzb",
             "addEd2k",
             "remove",
@@ -4361,15 +4330,8 @@ mod tests {
                 }
             }
         }
-        let expected_dispatched: std::collections::BTreeSet<&str> = expected
-            .iter()
-            .copied()
-            .chain(if cfg!(feature = "usenet") {
-                None
-            } else {
-                Some("addNzb")
-            })
-            .collect();
+        let expected_dispatched: std::collections::BTreeSet<&str> =
+            expected.iter().copied().collect();
         assert_eq!(dispatched, expected_dispatched);
 
         let (state, _dir) = make_rpc_state("secret").await;

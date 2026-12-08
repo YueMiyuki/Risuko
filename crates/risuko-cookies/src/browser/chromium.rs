@@ -1,20 +1,10 @@
 use crate::utils::host::{cookie_covers_host, host_key_candidates};
 use crate::utils::{paths, time};
+use crate::Cookie;
 use eyre::Result;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::PathBuf;
-
-#[derive(Clone)]
-pub struct Cookie {
-    pub name: String,
-    pub value: String,
-    pub domain: String,
-    pub path: String,
-    pub secure: bool,
-    pub http_only: bool,
-    pub expires: Option<u64>,
-}
 
 pub struct BrowserConfig {
     pub cookie_paths: Vec<&'static str>,
@@ -161,22 +151,8 @@ impl BrowserConfig {
     }
 }
 
-pub fn find_cookie_dbs(config: &BrowserConfig) -> Vec<PathBuf> {
-    let mut all_dbs = Vec::new();
-    for pattern in &config.cookie_paths {
-        if let Ok(paths) = paths::find_matching(pattern) {
-            for p in paths {
-                if p.exists() {
-                    all_dbs.push(p);
-                }
-            }
-        }
-    }
-    all_dbs
-}
-
 pub fn is_available(config: &BrowserConfig) -> bool {
-    !find_cookie_dbs(config).is_empty()
+    !paths::find_cookie_dbs(&config.cookie_paths).is_empty()
 }
 
 fn load_master_key(config: &BrowserConfig, ls: &std::path::Path) -> Option<Vec<u8>> {
@@ -207,8 +183,8 @@ fn load_master_key(config: &BrowserConfig, ls: &std::path::Path) -> Option<Vec<u
     }
 }
 
-pub fn extract_cookies(config: &BrowserConfig, host: Option<&str>) -> Result<Vec<Cookie>> {
-    let all_dbs = find_cookie_dbs(config);
+pub fn extract_cookies(config: &BrowserConfig, host: &str) -> Result<Vec<Cookie>> {
+    let all_dbs = paths::find_cookie_dbs(&config.cookie_paths);
     if all_dbs.is_empty() {
         return Err(eyre::eyre!("cookie database not found"));
     }
@@ -280,7 +256,7 @@ fn merge_db_reads(reads: impl IntoIterator<Item = Result<DbRead>>) -> Result<Vec
 fn read_cookies_from_db(
     db_path: &std::path::Path,
     master_key: Option<&[u8]>,
-    host: Option<&str>,
+    host: &str,
 ) -> Result<DbRead> {
     let temp = paths::copy_db_snapshot(db_path)?;
 
@@ -297,15 +273,11 @@ fn read_cookies_from_db(
     let total_count: i64 = conn.query_row("SELECT COUNT(*) FROM cookies", [], |row| row.get(0))?;
     tracing::debug!(target: "risuko_cookies", "chromium: total rows in db = {}", total_count);
 
-    let mut sql = String::from(
-        "SELECT name, encrypted_value, value, host_key, path, is_secure, is_httponly, expires_utc FROM cookies",
+    let candidates = host_key_candidates(host);
+    let placeholders = vec!["?"; candidates.len()].join(",");
+    let sql = format!(
+        "SELECT name, encrypted_value, value, host_key, path, is_secure, is_httponly, expires_utc FROM cookies WHERE host_key IN ({placeholders})"
     );
-    let candidates = host.map(host_key_candidates).unwrap_or_default();
-    if host.is_some() {
-        sql.push_str(" WHERE host_key IN (");
-        sql.push_str(&vec!["?"; candidates.len()].join(","));
-        sql.push(')');
-    }
     let mut stmt = conn.prepare(&sql)?;
     let cookie_iter = stmt.query_map(rusqlite::params_from_iter(candidates.iter()), parse_row)?;
 
@@ -323,12 +295,10 @@ fn read_cookies_from_db(
             continue;
         }
 
-        if let Some(request_host) = host {
-            if !cookie_covers_host(request_host, &raw.domain) {
-                tracing::trace!(target: "risuko_cookies", "chromium: skip cookie '{}' host_key={} (does not cover {})", raw.name, raw.domain, request_host);
-                skipped_domain += 1;
-                continue;
-            }
+        if !cookie_covers_host(host, &raw.domain) {
+            tracing::trace!(target: "risuko_cookies", "chromium: skip cookie '{}' host_key={} (does not cover {})", raw.name, raw.domain, host);
+            skipped_domain += 1;
+            continue;
         }
 
         let value = if !raw.raw_value.is_empty() {
@@ -486,8 +456,7 @@ mod tests {
     #[test]
     fn app_bound_cookies_in_one_profile_are_not_hidden_by_an_empty_one() {
         let refused = merge_db_reads(vec![only_app_bound(3), nothing()])
-            .err()
-            .expect("no cookies were readable")
+            .expect_err("no cookies were readable")
             .to_string();
         assert!(refused.contains(crate::APP_BOUND_UNSUPPORTED));
 
@@ -496,8 +465,7 @@ mod tests {
             only_app_bound(1),
             Err(eyre::eyre!("locked")),
         ])
-        .err()
-        .expect("no cookies were readable")
+        .expect_err("no cookies were readable")
         .to_string();
         assert!(refused.contains(crate::APP_BOUND_UNSUPPORTED));
     }
@@ -517,8 +485,7 @@ mod tests {
             .unwrap()
             .is_empty());
         let err = merge_db_reads(vec![Err(eyre::eyre!("first")), Err(eyre::eyre!("last"))])
-            .err()
-            .expect("every profile failed");
+            .expect_err("every profile failed");
         assert_eq!(err.to_string(), "last");
     }
 

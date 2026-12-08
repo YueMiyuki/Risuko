@@ -585,7 +585,6 @@ struct StallWatchdog {
 }
 
 impl StallWatchdog {
-    #[cfg_attr(not(feature = "legacy-p2p"), allow(dead_code))]
     fn disabled() -> Self {
         Self {
             lowest_speed: 0,
@@ -918,7 +917,7 @@ fn build_client(
         .pool_max_idle_per_host(64);
 
     if decompress {
-        builder = builder.gzip(true).brotli(true).deflate(true);
+        builder = builder.gzip(true).deflate(true);
     }
 
     if let Some(proxy_url) = options
@@ -3581,27 +3580,8 @@ fn parse_size_option(value: Option<&Value>) -> Option<u64> {
     num.trim().parse::<u64>().ok()?.checked_mul(mult)
 }
 
-#[cfg(unix)]
 fn pwrite_all(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.write_all_at(buf, offset)
-}
-
-#[cfg(windows)]
-fn pwrite_all(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    let mut written = 0usize;
-    while written < buf.len() {
-        let n = file.seek_write(&buf[written..], offset + written as u64)?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "failed to write whole buffer",
-            ));
-        }
-        written += n;
-    }
-    Ok(())
+    risuko_util::pwrite_all(file, offset, buf)
 }
 
 async fn sync_file(file: &Arc<std::fs::File>) -> Result<(), String> {
@@ -4247,7 +4227,6 @@ async fn verify_part(
     verify_output(part_path, len, integrity.0, integrity.1).await
 }
 
-#[cfg_attr(not(feature = "usenet"), allow(dead_code))]
 pub(super) fn spawn_speed_tracker(
     completed: Arc<AtomicU64>,
     speed: Arc<AtomicU64>,

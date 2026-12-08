@@ -150,39 +150,6 @@ pub(crate) struct ResolvedM3u8TempDir {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_m3u8_download(
-    gid: &str,
-    uri: &str,
-    dir: &str,
-    out: &str,
-    options: &Map<String, Value>,
-    total: Arc<AtomicU64>,
-    completed: Arc<AtomicU64>,
-    speed: Arc<AtomicU64>,
-    connections: Arc<AtomicU32>,
-    cancel_token: CancellationToken,
-    global_limiter: Arc<SpeedLimiter>,
-    task_limiter: Arc<SpeedLimiter>,
-) -> Result<PathBuf, String> {
-    run_m3u8_download_with_resume(
-        gid,
-        uri,
-        dir,
-        out,
-        options,
-        total,
-        completed,
-        speed,
-        connections,
-        cancel_token,
-        global_limiter,
-        task_limiter,
-        None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_m3u8_download_with_resume(
     gid: &str,
     uri: &str,
@@ -1387,6 +1354,7 @@ pub(crate) fn remove_temp_dirs_for(
     }
 }
 
+#[cfg(test)]
 pub fn remove_temp_dirs(gid: &str, dir: &str, uri: &str, out: &str) {
     remove_temp_dirs_for(dir, uri, out, &[gid.to_string()], None, true);
 }

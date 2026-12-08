@@ -474,22 +474,15 @@ impl TaskDetailPanel {
         palette: RisukoPalette,
     ) -> gpui_kit::AnyElement {
         let op = task.status.primary_toggle_op();
-        let (toggle_icon, toggle_key) = match op {
-            TaskToggleOp::StopSeeding => (IconName::Square, "task.stop-seeding"),
-            TaskToggleOp::Pause => (IconName::Pause, "task.pause-task"),
-            TaskToggleOp::StartNow => (IconName::Play, "task.start-now"),
-            TaskToggleOp::Resume => (IconName::Play, "task.resume-task"),
-            TaskToggleOp::Restart => (IconName::RotateCcw, "task.restart-task"),
-        };
         let (d_tog, g_tog, n_tog, is_comp) = (
             self.dispatch.clone(),
             task.gid.clone(),
             task.name.clone(),
             matches!(task.status, TaskStatus::Complete),
         );
-        IconBtn::new("detail-act-toggle", toggle_icon)
+        IconBtn::new("detail-act-toggle", op.icon())
             .size_px(28., 14.)
-            .tooltip(t.t(toggle_key))
+            .tooltip(t.t(op.label_key()))
             .on_click(move |ev, w, cx| {
                 d_tog(
                     WorkspaceAction::ToggleTask {

@@ -1,41 +1,24 @@
 use std::path::{Path, PathBuf};
 
 pub fn expand(path: &str) -> eyre::Result<PathBuf> {
-    let expanded = if cfg!(windows) {
-        expand_windows(path)
-    } else {
-        expand_unix(path)
+    #[cfg(windows)]
+    let expanded = {
+        use regex::Regex;
+        let re = Regex::new(r"%([^%]+)%").unwrap();
+        let mut result = path.to_string();
+        for cap in re.captures_iter(path) {
+            if let Ok(val) = std::env::var(&cap[1]) {
+                result = result.replace(&cap[0], &val);
+            }
+        }
+        result
+    };
+    #[cfg(not(windows))]
+    let expanded = {
+        let home = std::env::var("HOME").unwrap_or_default();
+        path.replace('~', &home).replace("$HOME", &home)
     };
     Ok(PathBuf::from(expanded))
-}
-
-#[cfg(unix)]
-fn expand_unix(path: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    path.replace('~', &home).replace("$HOME", &home)
-}
-
-#[cfg(not(unix))]
-fn expand_unix(_path: &str) -> String {
-    String::new()
-}
-
-#[cfg(windows)]
-fn expand_windows(path: &str) -> String {
-    use regex::Regex;
-    let re = Regex::new(r"%([^%]+)%").unwrap();
-    let mut result = path.to_string();
-    for cap in re.captures_iter(path) {
-        if let Ok(val) = std::env::var(&cap[1]) {
-            result = result.replace(&cap[0], &val);
-        }
-    }
-    result
-}
-
-#[cfg(not(windows))]
-fn expand_windows(_path: &str) -> String {
-    String::new()
 }
 
 pub fn find_matching(pattern: &str) -> eyre::Result<Vec<PathBuf>> {
@@ -49,6 +32,20 @@ pub fn find_matching(pattern: &str) -> eyre::Result<Vec<PathBuf>> {
         results.push(p);
     }
     Ok(results)
+}
+
+pub fn find_cookie_dbs(patterns: &[&str]) -> Vec<PathBuf> {
+    let mut all_dbs = Vec::new();
+    for pattern in patterns {
+        if let Ok(paths) = find_matching(pattern) {
+            for p in paths {
+                if p.exists() {
+                    all_dbs.push(p);
+                }
+            }
+        }
+    }
+    all_dbs
 }
 
 #[cfg(target_os = "macos")]

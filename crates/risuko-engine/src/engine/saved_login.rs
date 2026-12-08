@@ -1,37 +1,28 @@
-#[cfg(feature = "upload-sinks")]
 use std::sync::{Arc, LazyLock, RwLock};
-#[cfg(feature = "upload-sinks")]
 use std::time::Duration;
 
 use serde_json::{Map, Value};
-#[cfg(feature = "upload-sinks")]
 use tokio::sync::watch;
 
 use super::ftp::{FtpProtocol, FtpUri};
 use super::upload::SinkConfig;
-#[cfg(feature = "upload-sinks")]
 use super::upload::UploadSinkManager;
 
 pub const OPTION: &str = "saved-login";
 
 const UNAVAILABLE: &str = "Saved logins are only available in the desktop and Android apps";
-#[cfg(feature = "upload-sinks")]
 const REMOVED: &str =
     "The destination whose saved login this download uses was removed; add the login to the link instead";
 
-#[cfg(feature = "upload-sinks")]
 const LOADING_WAIT: Duration = Duration::from_secs(20);
 
-#[cfg(feature = "upload-sinks")]
 static SINKS: RwLock<Option<Arc<UploadSinkManager>>> = RwLock::new(None);
-#[cfg(feature = "upload-sinks")]
 static LOADING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
 
 pub struct SecretsLoading(());
 
 impl SecretsLoading {
     pub fn begin() -> Self {
-        #[cfg(feature = "upload-sinks")]
         LOADING.send_replace(true);
         Self(())
     }
@@ -39,18 +30,15 @@ impl SecretsLoading {
 
 impl Drop for SecretsLoading {
     fn drop(&mut self) {
-        #[cfg(feature = "upload-sinks")]
         LOADING.send_replace(false);
     }
 }
 
 // a download resumed at start would otherwise sign in before the keychain has given the password back
-#[cfg(feature = "upload-sinks")]
 async fn loaded(mut loading: watch::Receiver<bool>, limit: Duration) {
     let _ = tokio::time::timeout(limit, loading.wait_for(|loading| !*loading)).await;
 }
 
-#[cfg(feature = "upload-sinks")]
 pub(crate) fn set_sinks(sinks: Option<Arc<UploadSinkManager>>) {
     *SINKS
         .write()
@@ -152,31 +140,22 @@ pub(crate) async fn for_download(
         .get(OPTION)
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty());
-    let Some(_id) = chosen else {
+    let Some(id) = chosen else {
         return Ok(None);
     };
-    #[cfg(not(feature = "upload-sinks"))]
-    {
-        let _ = link;
-        Err(UNAVAILABLE.into())
-    }
-    #[cfg(feature = "upload-sinks")]
-    {
-        let id = _id;
-        let sinks = SINKS
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let Some(sinks) = sinks else {
-            return Err(UNAVAILABLE.into());
-        };
-        loaded(LOADING.subscribe(), LOADING_WAIT).await;
-        let destinations = sinks.list_sinks().await;
-        let Some(destination) = destinations.iter().find(|sink| sink.id == id) else {
-            return Err(REMOVED.into());
-        };
-        Ok(login_for(&destination.config, link))
-    }
+    let sinks = SINKS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(sinks) = sinks else {
+        return Err(UNAVAILABLE.into());
+    };
+    loaded(LOADING.subscribe(), LOADING_WAIT).await;
+    let destinations = sinks.list_sinks().await;
+    let Some(destination) = destinations.iter().find(|sink| sink.id == id) else {
+        return Err(REMOVED.into());
+    };
+    Ok(login_for(&destination.config, link))
 }
 
 #[cfg(test)]
@@ -281,7 +260,6 @@ mod tests {
         assert_eq!(offered(&odd, "ftps://files.example/a"), None);
     }
 
-    #[cfg(feature = "upload-sinks")]
     #[tokio::test(start_paused = true)]
     async fn a_download_waits_for_the_keychain_but_not_for_ever() {
         let (loading, seen) = watch::channel(true);

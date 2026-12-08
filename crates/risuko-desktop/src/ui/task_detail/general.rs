@@ -13,7 +13,7 @@ use risuko_core::i18n::I18n;
 use risuko_core::utils::format::{bytes_to_size, format_duration_localized, format_eta_localized};
 
 use super::TaskDetailPanel;
-use crate::ui::model::{format_creation_date, format_scheduled_start, TaskItem, TaskStatus};
+use crate::ui::model::{format_epoch_local, TaskItem, TaskStatus};
 use crate::ui::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
 use crate::ui::toast;
 use crate::ui::widgets::{card_box, pill_badge, BtnSize, IconBtn, UiBtn};
@@ -250,7 +250,7 @@ fn render_bt_card(
         ))
         .child(kv_row(
             t.t("task.task-bittorrent-creation-date"),
-            format_creation_date(task.creation_date).unwrap_or_else(|| "—".to_string()),
+            format_epoch_local(task.creation_date).unwrap_or_else(|| "—".to_string()),
             false,
             None,
             palette,
@@ -403,7 +403,7 @@ fn append_optional_general_rows(
             cx,
         ));
     }
-    if let Some(when) = format_scheduled_start(task.status.scheduled_start()) {
+    if let Some(when) = format_epoch_local(task.status.scheduled_start()) {
         info = info.child(kv_row(
             t.t("task.schedule-start-at"),
             when,

@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import {
 	checkLocales,
 	compareLocale,
 	flattenEntries,
 	flattenKeys,
-	loadLocaleObjects,
 	placeholders,
 } from "./check-locales.mjs";
 
@@ -270,18 +266,4 @@ test("placeholders are checked for locales with a baseline too", () => {
 	assert.deepEqual(failures, [
 		"zh-CN: task:x placeholders differ (en-US: count; zh-CN: anzahl)",
 	]);
-});
-
-test("loadLocaleObjects fails fast when a locale directory mixes .json and .ts area files", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "check-locales-mixed-"));
-	try {
-		writeFileSync(join(dir, "app.json"), '{"yes": "Yes"}\n');
-		writeFileSync(join(dir, "task.ts"), 'export default { start: "Start" };\n');
-		await assert.rejects(
-			loadLocaleObjects(dir),
-			/mixed \.json and \.ts locale area files/,
-		);
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
 });

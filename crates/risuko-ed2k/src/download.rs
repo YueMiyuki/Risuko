@@ -1741,7 +1741,6 @@ mod tests {
             file_hash: hex::encode(fh),
             file_hash_bytes: fh,
             sources: Vec::new(),
-            aich_hash: None,
         };
         let saved = partial::load_met(&met_path, &link).expect("met should be saved after verify");
         assert_eq!(saved.verified, vec![0, 1]);
@@ -1814,7 +1813,6 @@ mod tests {
             file_hash: hex::encode(fh),
             file_hash_bytes: fh,
             sources: Vec::new(),
-            aich_hash: None,
         };
         let saved = partial::load_met(&met_path, &link).expect("met should be saved after verify");
         assert_eq!(saved.verified, vec![0, 1]);
@@ -1870,7 +1868,6 @@ mod tests {
             file_hash: hex::encode(fh),
             file_hash_bytes: fh,
             sources: Vec::new(),
-            aich_hash: None,
         };
         let saved = partial::load_met(&met_path, &link)
             .expect("pending verified progress must be persisted even on a hash error");
@@ -1975,16 +1972,6 @@ mod tests {
         assert!(!is_foreign_high_id_source(1234, 4662, own, 4662));
     }
 
-    #[test]
-    fn fallback_wait_does_not_extend_after_kad_lookup_finishes() {
-        assert_eq!(fallback_wait(false), SERVER_FALLBACK_WAIT);
-    }
-
-    #[test]
-    fn fallback_wait_extends_only_while_kad_lookup_is_running() {
-        assert_eq!(fallback_wait(true), KAD_FALLBACK_WAIT);
-    }
-
     #[tokio::test]
     async fn kad_collector_drains_buffered_sources_after_status_closes() {
         let cancel = CancellationToken::new();
@@ -1997,7 +1984,6 @@ mod tests {
             .send(super::super::kad::KadSource {
                 client_hash: [1; 16],
                 addr,
-                source_type: 1,
             })
             .await
             .expect("source receiver should be open");

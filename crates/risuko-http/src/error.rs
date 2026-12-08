@@ -4,8 +4,6 @@ use thiserror::Error;
 pub enum Error {
     #[error("invalid url: {0}")]
     Url(String),
-    #[error("invalid header value: {0}")]
-    Header(String),
     #[error("builder error: {0}")]
     Builder(String),
     #[error("connection error: {0}")]
@@ -42,18 +40,6 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-impl From<url::ParseError> for Error {
-    fn from(e: url::ParseError) -> Self {
-        Error::Url(e.to_string())
-    }
-}
-
-impl From<http::Error> for Error {
-    fn from(e: http::Error) -> Self {
-        Error::Builder(e.to_string())
-    }
-}
-
 impl From<hyper::Error> for Error {
     fn from(e: hyper::Error) -> Self {
         Error::Request(e.to_string())
@@ -73,23 +59,5 @@ impl From<hyper_util::client::legacy::Error> for Error {
             source = cause.source();
         }
         Error::Request(message)
-    }
-}
-
-impl From<serde_json::Error> for Error {
-    fn from(e: serde_json::Error) -> Self {
-        Error::Decode(e.to_string())
-    }
-}
-
-impl From<http::header::InvalidHeaderName> for Error {
-    fn from(e: http::header::InvalidHeaderName) -> Self {
-        Error::Header(e.to_string())
-    }
-}
-
-impl From<http::header::InvalidHeaderValue> for Error {
-    fn from(e: http::header::InvalidHeaderValue) -> Self {
-        Error::Header(e.to_string())
     }
 }

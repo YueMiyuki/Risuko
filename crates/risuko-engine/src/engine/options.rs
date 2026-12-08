@@ -219,6 +219,7 @@ impl EngineOptions {
         parse_port(value, "pbh-listen-port")
     }
 
+    #[cfg(test)]
     pub fn pbh_listen_port(&self) -> u16 {
         self.pbh_listen_port_checked()
             .unwrap_or(DEFAULT_PBH_LISTEN_PORT)

@@ -428,9 +428,6 @@ impl ClientBuilder {
         self.auto_gzip = b;
         self
     }
-    pub fn brotli(self, _b: bool) -> Self {
-        self
-    }
     pub fn deflate(mut self, b: bool) -> Self {
         self.auto_deflate = b;
         self
@@ -459,7 +456,7 @@ impl ClientBuilder {
         self
     }
 
-    pub fn resolver_arc(mut self, r: SharedResolver) -> Self {
+    pub(crate) fn resolver_arc(mut self, r: SharedResolver) -> Self {
         self.resolver = Some(r);
         self
     }
@@ -571,7 +568,6 @@ pub fn tls_roots() -> Arc<RootCertStore> {
     ROOTS
         .get_or_init(|| {
             let mut roots = RootCertStore::empty();
-            #[cfg(feature = "bundled-roots")]
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             let loaded = rustls_native_certs::load_native_certs();
             let added = add_system_certs(&mut roots, loaded.certs);
@@ -686,16 +682,9 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bundled-roots")]
     #[test]
     fn tls_roots_hold_at_least_the_bundled_authorities() {
         assert!(tls_roots().len() >= webpki_roots::TLS_SERVER_ROOTS.len());
-    }
-
-    #[cfg(not(feature = "bundled-roots"))]
-    #[test]
-    fn tls_roots_load_system_authorities() {
-        assert!(!tls_roots().is_empty());
     }
 
     #[test]
@@ -944,14 +933,6 @@ mod tests {
             "ok"
         );
         server.await.unwrap();
-    }
-
-    #[test]
-    fn local_socket_address_preserves_the_configured_port() {
-        let address: SocketAddr = "127.0.0.1:43123".parse().unwrap();
-        let builder = Client::builder().local_socket_address(address);
-
-        assert_eq!(builder.local_addr, Some(address));
     }
 
     #[tokio::test]

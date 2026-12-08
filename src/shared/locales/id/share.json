@@ -1,6 +1,5 @@
 {
 	"title": "Bagikan",
-	"mode": "Mode berbagi",
 	"login-required-title": "Masuk untuk membagikan berkas",
 	"login-required-description": "Berbagi berkas P2P memerlukan akun. Masuk untuk mengirim dan menerima berkas dengan aman.",
 	"send": "Kirim",
@@ -12,7 +11,6 @@
 	"generate-code": "Buat kode",
 	"remove": "Hapus",
 	"empty-hint": "Tambahkan berkas atau folder untuk mulai berbagi.",
-	"selected-files": "Berkas terpilih",
 	"selected-count": "{{count}} dipilih",
 	"preparing-hint": "Menyiapkan berkas Anda…",
 	"waiting-hint": "Bagikan kode atau tautan ini kepada penerima.",
@@ -26,9 +24,7 @@
 	"copy-code": "Salin kode",
 	"copy-url": "Salin tautan",
 	"copied": "Disalin ke papan klip",
-	"qr-alt": "Kode QR untuk tautan berbagi",
 	"qr-hint": "Pindai untuk membuka di perangkat lain",
-	"unsupported-source": "Beberapa berkas tidak dapat ditambahkan. Pilih berkas dari penyimpanan internal.",
 	"receive-title": "Terima berkas",
 	"receive-description": "Masukkan kode perangkat, atau buka tautan berbagi dari pengirim.",
 	"code-placeholder": "Masukkan kode",
@@ -54,7 +50,5 @@
 	"status-completed": "Selesai",
 	"status-terminated": "Dihentikan",
 	"status-error": "Gagal",
-	"status-cancelled": "Dibatalkan",
-	"tools": "Alat",
-	"health-description": "Jalankan pemeriksaan konektivitas dan lingkungan."
+	"status-cancelled": "Dibatalkan"
 }

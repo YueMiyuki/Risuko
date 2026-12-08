@@ -1,61 +1,50 @@
 pub(crate) mod boot_id;
 pub mod cookie_store;
-pub mod dns;
+pub(crate) mod dns;
 pub use risuko_ed2k as ed2k;
-pub mod error_code;
+pub(crate) mod error_code;
 pub mod events;
-pub mod falloc;
-pub mod ftp;
-pub mod hasher;
+pub(crate) mod falloc;
+pub(crate) mod ftp;
+pub(crate) mod hasher;
 pub(crate) mod headless_policy;
 pub mod http;
-pub mod m3u8;
+pub(crate) mod m3u8;
 pub mod manager;
 pub mod media;
-pub mod metalink;
-pub mod netrc;
+pub(crate) mod metalink;
+pub(crate) mod netrc;
 pub mod options;
 pub(crate) mod part_claim;
 pub(crate) mod resume_meta;
 pub mod routing;
 pub mod rpc;
-pub mod rpc_paths;
+pub(crate) mod rpc_paths;
 pub mod saved_login;
-pub mod session;
+pub(crate) mod session;
 pub mod speed_limiter;
-#[cfg(feature = "sftp")]
 pub(crate) mod ssh_auth;
-#[cfg(feature = "sftp")]
-pub mod ssh_known_hosts;
+pub(crate) mod ssh_known_hosts;
 pub mod stats;
 pub mod task;
 pub mod torrent;
 pub mod upload;
-pub mod uri_selector;
+pub(crate) mod uri_selector;
 pub mod usenet;
-#[cfg(feature = "usenet")]
-pub mod usenet_par2;
-#[cfg(feature = "usenet")]
-pub mod usenet_pipeline;
-#[cfg(feature = "usenet")]
+pub(crate) mod usenet_par2;
+pub(crate) mod usenet_pipeline;
 pub mod usenet_transport;
-#[cfg(feature = "usenet")]
 pub mod usenet_worker;
 pub(crate) mod util;
 
-#[cfg(feature = "legacy-p2p")]
-pub mod adc;
-#[cfg(feature = "usenet")]
-pub mod archive_pipeline;
-pub mod archive_safety;
-#[cfg(feature = "legacy-p2p")]
+pub(crate) mod adc;
+pub(crate) mod archive_pipeline;
+pub(crate) mod archive_safety;
 mod blockcheck;
-#[cfg(feature = "legacy-p2p")]
-pub mod g2;
-#[cfg(feature = "legacy-p2p")]
-pub mod gnutella;
+pub(crate) mod g2;
+pub(crate) mod gnutella;
 
-#[cfg(all(test, feature = "legacy-p2p"))]
+#[cfg(test)]
 mod p2p_tests;
 
 pub use headless_policy::{is_permanent_error, task_path_from_status};
@@ -63,7 +52,6 @@ pub use part_claim::is_part_claimed;
 pub use session::SESSION_FILENAME;
 
 pub const USER_AGENT: &str = concat!("Risuko/", env!("CARGO_PKG_VERSION"));
-pub use util::is_windows_device_name;
 
 pub const CHUNK_META_SUFFIX: &str = ".chunks";
 pub const RESUME_META_SUFFIX: &str = ".resume";
@@ -71,26 +59,18 @@ pub const RESUME_META_SUFFIX: &str = ".resume";
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-#[cfg(feature = "upload-sinks")]
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
 
-#[cfg(feature = "upload-sinks")]
 use crate::config::ConfigManager;
-#[cfg(feature = "upload-sinks")]
 use crate::traits::EventSink;
 
-#[cfg(feature = "upload-sinks")]
 use self::events::EventBroadcaster;
 use self::manager::TaskManager;
-#[cfg(feature = "upload-sinks")]
 use self::options::EngineOptions;
-#[cfg(feature = "upload-sinks")]
 use self::rpc::{RpcCompatMode, RpcServer};
-#[cfg(feature = "upload-sinks")]
 use self::upload::UploadSinkManager;
 
-#[cfg(feature = "upload-sinks")]
 static ENGINE_INSTANCE: std::sync::LazyLock<Mutex<Option<EngineInstance>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 
@@ -104,11 +84,11 @@ pub async fn set_usenet_credential_resolver(
     *USENET_CREDENTIAL_RESOLVER.write().await = Some(resolver);
 }
 
-pub async fn set_file_usenet_credential_resolver(config_dir: impl Into<PathBuf>) {
+pub(crate) async fn set_file_usenet_credential_resolver(config_dir: impl Into<PathBuf>) {
     set_usenet_credential_resolver(Arc::new(FileUsenetCredentialResolver::new(config_dir))).await;
 }
 
-pub async fn ensure_file_usenet_credential_resolver(config_dir: impl Into<PathBuf>) {
+async fn ensure_file_usenet_credential_resolver(config_dir: impl Into<PathBuf>) {
     let mut guard = USENET_CREDENTIAL_RESOLVER.write().await;
     if guard.is_none() {
         *guard = Some(Arc::new(FileUsenetCredentialResolver::new(config_dir)));
@@ -166,7 +146,7 @@ impl usenet::UsenetCredentialResolver for FileUsenetCredentialResolver {
     }
 }
 
-struct EmptyUsenetCredentialResolver;
+pub(crate) struct EmptyUsenetCredentialResolver;
 
 #[async_trait::async_trait]
 impl usenet::UsenetCredentialResolver for EmptyUsenetCredentialResolver {
@@ -203,7 +183,6 @@ pub fn startup_snapshot() -> Option<std::collections::HashMap<String, serde_json
     STARTUP_SNAPSHOT.lock().ok().and_then(|g| g.clone())
 }
 
-#[cfg(feature = "upload-sinks")]
 struct EngineInstance {
     manager: Arc<TaskManager>,
     rpc_server: RpcServer,
@@ -294,7 +273,6 @@ pub(crate) fn spawn_maintenance_loops(
     (progress_task, auto_save_task)
 }
 
-#[cfg(feature = "upload-sinks")]
 pub(crate) fn spawn_task_list_notifier(
     manager: &Arc<TaskManager>,
     sink: Arc<dyn EventSink>,
@@ -310,7 +288,6 @@ pub(crate) fn spawn_task_list_notifier(
     })
 }
 
-#[cfg(any(feature = "upload-sinks", test))]
 fn upload_trigger(event: &events::EngineEvent) -> Option<bool> {
     match event {
         events::EngineEvent::BtDownloadComplete { seeding: true, .. } => Some(true),
@@ -319,7 +296,6 @@ fn upload_trigger(event: &events::EngineEvent) -> Option<bool> {
     }
 }
 
-#[cfg(feature = "upload-sinks")]
 pub async fn start_engine(
     config: &ConfigManager,
     event_sink: Arc<dyn EventSink>,
@@ -512,7 +488,6 @@ pub async fn start_engine(
     Ok(())
 }
 
-#[cfg(feature = "upload-sinks")]
 pub async fn stop_engine() -> Result<(), Box<dyn std::error::Error>> {
     let mut guard = ENGINE_INSTANCE.lock().await;
     let instance = guard.take();
@@ -538,19 +513,6 @@ pub async fn stop_engine() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(feature = "upload-sinks")]
-pub async fn restart_engine(
-    config: &ConfigManager,
-    event_sink: Arc<dyn EventSink>,
-    upload_sinks: Option<Arc<UploadSinkManager>>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    stop_engine().await?;
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    start_engine(config, event_sink, upload_sinks).await?;
-    Ok(())
-}
-
-#[cfg(feature = "upload-sinks")]
 pub async fn reload_p2p_profile(config: &ConfigManager) -> Result<(), Box<dyn std::error::Error>> {
     let Some(manager) = get_manager().await else {
         tracing::info!("Skipping P2P profile reload because the engine manager is unavailable");
@@ -563,7 +525,6 @@ pub async fn reload_p2p_profile(config: &ConfigManager) -> Result<(), Box<dyn st
         .map_err(|error| error.into())
 }
 
-#[cfg(feature = "upload-sinks")]
 pub async fn get_manager() -> Option<Arc<TaskManager>> {
     let guard = ENGINE_INSTANCE.lock().await;
     guard.as_ref().map(|i| i.manager.clone())

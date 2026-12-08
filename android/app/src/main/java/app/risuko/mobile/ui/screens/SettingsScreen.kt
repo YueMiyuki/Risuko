@@ -822,16 +822,7 @@ fun SettingsScreen(
                                         enabled = !cloudSyncBusy,
                                         onClick = {
                                             cloudSyncBusy = true
-                                            scope.launch {
-                                                val res = RisukoBridge.call("sync_now", JSONObject().put("forceRestore", false))
-                                                cloudSyncBusy = false
-                                                if (res.isFailure) {
-                                                    viewModel.showToast(res.exceptionOrNull()?.message ?: state.t("sync.cloud-sync-fail", "Sync failed"))
-                                                } else {
-                                                    viewModel.loadConfigAndI18n()
-                                                    viewModel.showToast(state.t("sync.cloud-sync-success", "Settings synced successfully"))
-                                                }
-                                            }
+                                            viewModel.syncNow { cloudSyncBusy = false }
                                         },
                                     ) {
                                         if (cloudSyncBusy) {

@@ -11,7 +11,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
@@ -38,6 +37,7 @@ import androidx.lifecycle.lifecycleScope
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.ui.RisukoApp
 import app.risuko.mobile.ui.theme.RisukoTheme
+import app.risuko.mobile.ui.theme.isDarkTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,7 +46,6 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
@@ -113,11 +112,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by viewModel.state.collectAsState()
-            val dark = when (uiState.themePref.lowercase(Locale.ROOT)) {
-                "dark" -> true
-                "light" -> false
-                else -> androidx.compose.foundation.isSystemInDarkTheme()
-            }
+            val dark = isDarkTheme(uiState.themePref)
             LaunchedEffect(dark) {
                 setSystemBarsForTheme(dark)
             }
@@ -333,7 +328,6 @@ class MainActivity : ComponentActivity() {
         private const val MAX_METADATA_STAGE_BYTES = 64L * 1024L * 1024L
         private const val MAX_SHARE_STAGE_BYTES = 2L * 1024L * 1024L * 1024L
 
-        @JvmStatic
         fun requestNotificationPermissionIfActive() {
             current?.runOnUiThread {
                 current?.ensureNotificationPermission()
@@ -469,61 +463,27 @@ class MainActivity : ComponentActivity() {
             return null
         }
 
-        @JvmStatic
-        fun openFile(path: String, mime: String): String {
+        fun openFile(path: String): String {
             val activity = current ?: return "no_activity"
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                return try {
-                    tryOpenFile(activity, path, mime)
-                } catch (e: Throwable) {
-                    Log.w(OPEN_TAG, "openFile threw", e)
-                    "error: ${e.message}"
-                }
+            return try {
+                tryOpenFile(activity, path)
+            } catch (e: Throwable) {
+                Log.w(OPEN_TAG, "openFile threw", e)
+                "error: ${e.message}"
             }
-            val resultRef = java.util.concurrent.atomic.AtomicReference("ok")
-            val latch = CountDownLatch(1)
-            activity.runOnUiThread {
-                try {
-                    resultRef.set(tryOpenFile(activity, path, mime))
-                } catch (e: Throwable) {
-                    Log.w(OPEN_TAG, "openFile threw", e)
-                    resultRef.set("error: ${e.message}")
-                }
-                latch.countDown()
-            }
-            if (!latch.await(5, TimeUnit.SECONDS)) return "timeout"
-            return resultRef.get()
         }
 
-        @JvmStatic
         fun revealFolder(path: String): String {
             val activity = current ?: return "no_activity"
-            if (Looper.myLooper() == Looper.getMainLooper()) {
-                return try {
-                    tryRevealFolder(activity, path)
-                } catch (e: Throwable) {
-                    Log.w(REVEAL_TAG, "revealFolder threw", e)
-                    "error: ${e.message}"
-                }
+            return try {
+                tryRevealFolder(activity, path)
+            } catch (e: Throwable) {
+                Log.w(REVEAL_TAG, "revealFolder threw", e)
+                "error: ${e.message}"
             }
-            val resultRef = java.util.concurrent.atomic.AtomicReference("ok")
-            val latch = CountDownLatch(1)
-            activity.runOnUiThread {
-                try {
-                    resultRef.set(tryRevealFolder(activity, path))
-                } catch (e: Throwable) {
-                    Log.w(REVEAL_TAG, "revealFolder threw", e)
-                    resultRef.set("error: ${e.message}")
-                }
-                latch.countDown()
-            }
-            if (!latch.await(5, TimeUnit.SECONDS)) return "timeout"
-            return resultRef.get()
         }
 
-        private fun resolveMimeType(path: String, mime: String): String {
-            val trimmed = mime.trim()
-            if (trimmed.isNotEmpty() && trimmed != "*/*") return trimmed
+        private fun resolveMimeType(path: String): String {
             val ext = path.substringAfterLast('/', path)
                 .substringAfterLast('.', "")
                 .lowercase(Locale.ROOT)
@@ -533,10 +493,10 @@ class MainActivity : ComponentActivity() {
             return "*/*"
         }
 
-        private fun tryOpenFile(activity: MainActivity, path: String, mime: String): String {
+        private fun tryOpenFile(activity: MainActivity, path: String): String {
             if (path.isBlank()) return "empty_path"
             val uri = buildOpenFileUri(activity, path)
-            val normalizedMime = resolveMimeType(path, mime)
+            val normalizedMime = resolveMimeType(path)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, normalizedMime)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)

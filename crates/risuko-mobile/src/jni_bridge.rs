@@ -237,30 +237,6 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeCall<'lo
                     }
                 }
             }
-            "resolve_torrent_path" | "inspect_torrent_source" => {
-                match stage_single_path_param(parsed_params, "path") {
-                    Ok(p) => p,
-                    Err(err) => {
-                        if env.exception_check() {
-                            env.exception_clear();
-                        }
-                        return env
-                            .new_string(json!({ "err": err }).to_string())
-                            .map(|js| js.into_raw());
-                    }
-                }
-            }
-            "create_torrent" => match stage_create_torrent_param(parsed_params) {
-                Ok(p) => p,
-                Err(err) => {
-                    if env.exception_check() {
-                        env.exception_clear();
-                    }
-                    return env
-                        .new_string(json!({ "err": err }).to_string())
-                        .map(|js| js.into_raw());
-                }
-            },
             _ => parsed_params,
         };
 
@@ -286,26 +262,4 @@ fn stage_paths_param(mut params: Value) -> Result<Value, String> {
         }
     }
     Ok(params)
-}
-
-fn stage_single_path_param(mut params: Value, key: &str) -> Result<Value, String> {
-    if let Some(slot) = params.get_mut(key) {
-        if let Some(s) = slot.as_str() {
-            let staged = stage_content_uri(s)?;
-            *slot = Value::String(staged);
-        }
-    }
-    Ok(params)
-}
-
-fn stage_create_torrent_param(mut params: Value) -> Result<Value, String> {
-    if let Some(req) = params.get_mut("request") {
-        if let Some(slot) = req.get_mut("path") {
-            if let Some(s) = slot.as_str() {
-                let staged = stage_content_uri(s)?;
-                *slot = Value::String(staged);
-            }
-        }
-    }
-    stage_single_path_param(params, "path")
 }

@@ -17,7 +17,7 @@ use gpui_kit::{
     TestSupportExt as _, TextRun, Window,
 };
 use risuko_core::i18n::I18n;
-use risuko_core::utils::downsample::{bucket_by_time as downsample_by_time, TimeBucket};
+use risuko_core::utils::downsample::{bucket_by_time, TimeBucket};
 use risuko_core::utils::format::{bytes_to_size, epoch_to_year_month, format_short_date_time};
 use risuko_core::RisukoCore;
 use risuko_engine::engine::stats::{
@@ -650,7 +650,12 @@ impl StatsView {
             .as_ref()
             .map(|d| d.speed.as_slice())
             .unwrap_or(&[]);
-        let buckets = bucket_by_time(raw_speed, MAX_SPEED_POINTS, SPEED_STEP_SECONDS);
+        let buckets = bucket_by_time(
+            raw_speed,
+            MAX_SPEED_POINTS,
+            SPEED_STEP_SECONDS as f64,
+            |p| p.minute as f64,
+        );
         let (lines, speed_max) = build_speed_lines(
             &buckets,
             self.split_mode,
@@ -1894,14 +1899,6 @@ fn paint_small_label(
     );
 }
 
-fn bucket_by_time(
-    items: &[SpeedPoint],
-    max_points: usize,
-    step_secs: i64,
-) -> Vec<TimeBucket<SpeedPoint>> {
-    downsample_by_time(items, max_points, step_secs as f64, |p| p.minute as f64)
-}
-
 fn nearest_bucket_index(times: &[f64], target: f64) -> usize {
     if times.len() <= 1 {
         return 0;
@@ -2049,39 +2046,7 @@ fn color_for_protocol(proto: &str, metric: SpeedMetric, order: &[String]) -> Hsl
 
 #[cfg(test)]
 mod tests {
-    use risuko_engine::engine::stats::ProtocolSpeedPoint;
-
     use super::*;
-
-    #[test]
-    fn bucket_by_time_inserts_zero_gap_boundaries() {
-        let pts = vec![
-            SpeedPoint {
-                minute: 1000,
-                protocols: vec![ProtocolSpeedPoint {
-                    protocol: "http".into(),
-                    download_speed: 500,
-                    upload_speed: 0,
-                    received_bytes: 500,
-                    samples: 1,
-                }],
-            },
-            SpeedPoint {
-                minute: 2000,
-                protocols: vec![ProtocolSpeedPoint {
-                    protocol: "http".into(),
-                    download_speed: 900,
-                    upload_speed: 0,
-                    received_bytes: 900,
-                    samples: 1,
-                }],
-            },
-        ];
-        let buckets = bucket_by_time(&pts, 1000, 60);
-        assert_eq!(buckets.len(), 4);
-        assert!(buckets[1].items.is_empty());
-        assert!(buckets[2].items.is_empty());
-    }
 
     #[test]
     fn localized_protocol_labels_match_pre_gpui() {

@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use risuko_engine::traits::{write_file_atomically, StorageBackend};
 use serde_json::Value;
@@ -42,10 +41,7 @@ impl AppStorage {
 }
 
 fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    risuko_util::now_secs()
 }
 
 impl StorageBackend for AppStorage {

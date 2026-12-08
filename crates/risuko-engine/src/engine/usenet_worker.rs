@@ -16,6 +16,8 @@ use crate::engine::usenet_transport::{
     canonical_message_id, NntpConnection, NntpError, ProviderConnectionCapacityRegistry,
     ProviderConnectionLease, ProviderPool,
 };
+#[cfg(test)]
+use crate::engine::EmptyUsenetCredentialResolver;
 use fs4::{FileExt, TryLockError};
 use risuko_bt::limiter::Throttle;
 use serde_json::{Map, Value};
@@ -29,16 +31,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
-
-#[derive(Default)]
-pub struct AnonymousCredentialResolver;
-
-#[async_trait::async_trait]
-impl UsenetCredentialResolver for AnonymousCredentialResolver {
-    async fn resolve(&self, _profile_id: &str) -> Result<Option<UsenetCredentials>, String> {
-        Ok(None)
-    }
-}
 
 const WARNING_CLEANUP_INCOMPLETE: &str = "cleanup-incomplete";
 const WARNING_PAR2_UNVERIFIED: &str = "par2-unverified";
@@ -3605,7 +3597,7 @@ mod tests {
                 total.clone(),
                 Arc::new(AtomicU64::new(0)),
                 CancellationToken::new(),
-                Arc::new(AnonymousCredentialResolver),
+                Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
                 Throttle::unlimited(),
                 None,
@@ -3677,7 +3669,7 @@ mod tests {
                 Arc::new(AtomicU64::new(0)),
                 received.clone(),
                 CancellationToken::new(),
-                Arc::new(AnonymousCredentialResolver),
+                Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
                 Throttle::unlimited(),
                 None,
@@ -4026,7 +4018,7 @@ mod tests {
                         Arc::new(AtomicU64::new(0)),
                         Arc::new(AtomicU64::new(0)),
                         CancellationToken::new(),
-                        Arc::new(AnonymousCredentialResolver),
+                        Arc::new(EmptyUsenetCredentialResolver),
                         Arc::new(ProviderConnectionCapacityRegistry::default()),
                         Throttle::unlimited(),
                         None,

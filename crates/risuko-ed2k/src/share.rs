@@ -308,7 +308,7 @@ impl SharedFile {
             }
         }
         let mut buf = vec![0u8; (end - start) as usize];
-        read_exact_at(&file, &mut buf, start)?;
+        risuko_util::pread_exact(&file, start, &mut buf)?;
         Ok(buf)
     }
 
@@ -364,29 +364,6 @@ impl ShareContext {
 
 fn ed2k_part_count(file_size: u64) -> u16 {
     u16::try_from(part_hash_count(file_size)).unwrap_or(u16::MAX)
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match file.seek_read(buf, offset) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => {
-                buf = &mut buf[n..];
-                offset += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 pub struct ShareRegistry {
@@ -520,7 +497,7 @@ fn hash_part_range(
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         let want = left.min(buf.len() as u64) as usize;
-        read_exact_at(file, &mut buf[..want], offset)?;
+        risuko_util::pread_exact(file, offset, &mut buf[..want])?;
         hasher.update(&buf[..want]);
         offset += want as u64;
         left -= want as u64;

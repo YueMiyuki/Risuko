@@ -1,19 +1,18 @@
 use crate::engine::usenet::{UsenetCredentials, UsenetProviderProfile};
 use parking_lot::Mutex;
 use risuko_bt::limiter::Throttle;
+use risuko_http::BoxedIo;
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io;
 use std::net::IpAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -97,6 +96,7 @@ pub struct NntpCapabilities {
     pub capabilities: Vec<String>,
 }
 
+#[cfg(test)]
 impl NntpCapabilities {
     pub fn supports(&self, value: &str) -> bool {
         self.capabilities
@@ -105,41 +105,8 @@ impl NntpCapabilities {
     }
 }
 
-trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncReadWrite for T {}
-
-struct BoxedStream(Box<dyn AsyncReadWrite>);
-
-impl AsyncRead for BoxedStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for BoxedStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.0).poll_write(cx, bytes)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.0).poll_shutdown(cx)
-    }
-}
-
 pub struct NntpConnection {
-    reader: BufReader<BoxedStream>,
+    reader: BufReader<BoxedIo>,
     profile_id: String,
     greeted: bool,
     throttle: Option<Throttle>,
@@ -157,11 +124,33 @@ impl fmt::Debug for NntpConnection {
     }
 }
 
-impl NntpConnection {
-    pub fn profile_id(&self) -> &str {
-        &self.profile_id
+async fn dial_nntp_stream(
+    profile: &UsenetProviderProfile,
+    proxy: Option<&risuko_http::ProxyConnector>,
+) -> Result<BoxedIo, NntpError> {
+    match proxy {
+        Some(proxy) => timeout(
+            CONNECT_TIMEOUT,
+            proxy.connect_tcp(&profile.host, profile.port),
+        )
+        .await
+        .map_err(|_| NntpError::Timeout)?
+        .map_err(proxy_connection_error),
+        None => {
+            let tcp = timeout(
+                CONNECT_TIMEOUT,
+                TcpStream::connect((profile.host.as_str(), profile.port)),
+            )
+            .await
+            .map_err(|_| NntpError::Timeout)?
+            .map_err(NntpError::Io)
+            .and_then(nodelay)?;
+            Ok(BoxedIo::new(tcp))
+        }
     }
+}
 
+impl NntpConnection {
     pub fn set_throttle(&mut self, throttle: Throttle) {
         self.throttle = Some(throttle);
     }
@@ -170,6 +159,7 @@ impl NntpConnection {
         self.received = Some(received);
     }
 
+    #[cfg(test)]
     pub async fn connect(
         profile: &UsenetProviderProfile,
         credentials: Option<UsenetCredentials>,
@@ -190,27 +180,7 @@ impl NntpConnection {
             }
             return Ok(connection);
         }
-        let stream: BoxedStream = match proxy {
-            Some(proxy) => BoxedStream(Box::new(
-                timeout(
-                    CONNECT_TIMEOUT,
-                    proxy.connect_tcp(&profile.host, profile.port),
-                )
-                .await
-                .map_err(|_| NntpError::Timeout)?
-                .map_err(proxy_connection_error)?,
-            )),
-            None => BoxedStream(Box::new(
-                timeout(
-                    CONNECT_TIMEOUT,
-                    TcpStream::connect((profile.host.as_str(), profile.port)),
-                )
-                .await
-                .map_err(|_| NntpError::Timeout)?
-                .map_err(NntpError::Io)
-                .and_then(nodelay)?,
-            )),
-        };
+        let stream = dial_nntp_stream(profile, proxy).await?;
         let mut connection = Self {
             reader: BufReader::with_capacity(READ_BUFFER_BYTES, stream),
             profile_id: profile.id.clone(),
@@ -242,27 +212,7 @@ impl NntpConnection {
         profile: &UsenetProviderProfile,
         proxy: Option<&risuko_http::ProxyConnector>,
     ) -> Result<Self, NntpError> {
-        let stream: BoxedStream = match proxy {
-            Some(proxy) => BoxedStream(Box::new(
-                timeout(
-                    CONNECT_TIMEOUT,
-                    proxy.connect_tcp(&profile.host, profile.port),
-                )
-                .await
-                .map_err(|_| NntpError::Timeout)?
-                .map_err(proxy_connection_error)?,
-            )),
-            None => BoxedStream(Box::new(
-                timeout(
-                    CONNECT_TIMEOUT,
-                    TcpStream::connect((profile.host.as_str(), profile.port)),
-                )
-                .await
-                .map_err(|_| NntpError::Timeout)?
-                .map_err(NntpError::Io)
-                .and_then(nodelay)?,
-            )),
-        };
+        let stream = dial_nntp_stream(profile, proxy).await?;
         let tls = timeout(
             IO_TIMEOUT,
             tls_connector().connect(server_name(&profile.host)?, stream),
@@ -271,7 +221,7 @@ impl NntpConnection {
         .map_err(|_| NntpError::Timeout)?
         .map_err(|e| NntpError::Tls(e.to_string()))?;
         let mut connection = Self {
-            reader: BufReader::with_capacity(READ_BUFFER_BYTES, BoxedStream(Box::new(tls))),
+            reader: BufReader::with_capacity(READ_BUFFER_BYTES, BoxedIo::new(tls)),
             profile_id: profile.id.clone(),
             greeted: false,
             throttle: None,
@@ -295,12 +245,12 @@ impl NntpConnection {
         let stream = self.reader.into_inner();
         let tls = timeout(
             IO_TIMEOUT,
-            tls_connector().connect(server_name(host)?, stream.0),
+            tls_connector().connect(server_name(host)?, stream),
         )
         .await
         .map_err(|_| NntpError::Timeout)?
         .map_err(|e| NntpError::Tls(e.to_string()))?;
-        self.reader = BufReader::with_capacity(READ_BUFFER_BYTES, BoxedStream(Box::new(tls)));
+        self.reader = BufReader::with_capacity(READ_BUFFER_BYTES, BoxedIo::new(tls));
         Ok(self)
     }
 
@@ -346,6 +296,7 @@ impl NntpConnection {
         })
     }
 
+    #[cfg(test)]
     pub async fn group(&mut self, group: &str) -> Result<NntpResponse, NntpError> {
         if group.trim().is_empty()
             || group
@@ -364,6 +315,7 @@ impl NntpConnection {
         Ok(response)
     }
 
+    #[cfg(test)]
     pub async fn article(&mut self, message_id: &str) -> Result<Vec<u8>, NntpError> {
         self.send_article_requests(&[message_id.to_string()])
             .await?;
@@ -1038,54 +990,6 @@ impl ProviderPool {
             state.unhealthy_until = Some(Instant::now() + HEALTH_COOLDOWN);
         }
     }
-
-    #[cfg(test)]
-    pub async fn run_with_failover<T, F, Fut>(&self, operation: F) -> Result<T, NntpError>
-    where
-        F: Fn(UsenetProviderProfile) -> Fut,
-        Fut: std::future::Future<Output = Result<T, NntpError>>,
-    {
-        self.run_with_failover_preferring(None, operation)
-            .await
-            .map(|(_, value)| value)
-    }
-
-    pub async fn run_with_failover_preferring<T, F, Fut>(
-        &self,
-        preferred_profile_id: Option<&str>,
-        operation: F,
-    ) -> Result<(String, T), NntpError>
-    where
-        F: Fn(UsenetProviderProfile) -> Fut,
-        Fut: std::future::Future<Output = Result<T, NntpError>>,
-    {
-        let candidates = self.ordered_profiles_with_preference(preferred_profile_id);
-        if candidates.is_empty() {
-            return Err(NntpError::InvalidProfile(
-                "no enabled Usenet providers".into(),
-            ));
-        }
-        let mut last_error = None;
-        for profile in candidates {
-            let result = operation(profile.clone()).await;
-            match result {
-                Ok(value) => {
-                    self.mark_success(&profile.id);
-                    return Ok((profile.id, value));
-                }
-                Err(error) => {
-                    let class = error.failover_class();
-                    self.mark_failure(&profile.id, &error);
-                    last_error = Some(error);
-                    if class == FailoverClass::Permanent {
-                        break;
-                    }
-                }
-            }
-        }
-        Err(last_error
-            .unwrap_or_else(|| NntpError::InvalidProfile("no provider candidates".into())))
-    }
 }
 
 #[cfg(test)]
@@ -1456,7 +1360,7 @@ mod tests {
 
         let received = Arc::new(AtomicU64::new(0));
         let mut connection = NntpConnection {
-            reader: BufReader::with_capacity(64, BoxedStream(Box::new(stream))),
+            reader: BufReader::with_capacity(64, BoxedIo::new(stream)),
             profile_id: "cancel".into(),
             greeted: true,
             throttle: None,
@@ -1479,7 +1383,7 @@ mod tests {
 
         let received = Arc::new(AtomicU64::new(0));
         let mut connection = NntpConnection {
-            reader: BufReader::with_capacity(4096, BoxedStream(Box::new(stream))),
+            reader: BufReader::with_capacity(4096, BoxedIo::new(stream)),
             profile_id: "oversized".into(),
             greeted: true,
             throttle: None,
@@ -1563,7 +1467,7 @@ mod tests {
         let (mut peer, stream) = tokio::io::duplex(64);
         peer.write_all(b"pending plaintext").await.unwrap();
         let mut connection = NntpConnection {
-            reader: BufReader::new(BoxedStream(Box::new(stream))),
+            reader: BufReader::new(BoxedIo::new(stream)),
             profile_id: "buffered".into(),
             greeted: true,
             throttle: None,
@@ -1602,7 +1506,7 @@ mod tests {
             let _ = tokio::io::AsyncReadExt::read(&mut peer, &mut sink).await;
         });
         let mut connection = NntpConnection {
-            reader: BufReader::with_capacity(16, BoxedStream(Box::new(stream))),
+            reader: BufReader::with_capacity(16, BoxedIo::new(stream)),
             profile_id: "article".into(),
             greeted: true,
             throttle: None,
@@ -1624,31 +1528,5 @@ mod tests {
             registry.acquire(&p).await,
             Err(NntpError::InvalidProfile(_))
         ));
-    }
-
-    #[tokio::test]
-    async fn failover_retries_transient_provider_errors() {
-        let pool = ProviderPool::new(vec![profile("a", 0), profile("b", 1)]).unwrap();
-        let attempts = Arc::new(Mutex::new(Vec::new()));
-        let seen = attempts.clone();
-        let value = pool
-            .run_with_failover(|provider| {
-                let seen = seen.clone();
-                async move {
-                    seen.lock().push(provider.id.clone());
-                    if provider.id == "a" {
-                        Err(NntpError::ServiceUnavailable {
-                            code: 400,
-                            message: "offline".into(),
-                        })
-                    } else {
-                        Ok("article")
-                    }
-                }
-            })
-            .await
-            .unwrap();
-        assert_eq!(value, "article");
-        assert_eq!(&*attempts.lock(), &["a", "b"]);
     }
 }

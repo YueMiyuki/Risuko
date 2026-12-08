@@ -36,6 +36,7 @@ impl SessionManager {
         }
     }
 
+    #[cfg(test)]
     pub fn load(&self) -> Vec<DownloadTask> {
         self.load_with_clean_flag().0
     }
@@ -125,10 +126,7 @@ impl SessionManager {
     }
 
     fn set_aside(&self) {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let secs = risuko_util::now_secs();
         let mut aside = self.path.clone().into_os_string();
         aside.push(format!(".unreadable-{secs}"));
         let aside = PathBuf::from(aside);
@@ -192,6 +190,7 @@ impl SessionManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn save(&self, tasks: &[DownloadTask]) -> Result<(), String> {
         self.write(&Self::encode(tasks)?)
     }

@@ -49,25 +49,7 @@ impl Drop for WriteTicket {
     }
 }
 
-#[cfg(unix)]
-fn write_all_at(file: &std::fs::File, data: &[u8], offset: u64) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.write_all_at(data, offset)
-}
-
-#[cfg(windows)]
-fn write_all_at(file: &std::fs::File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !data.is_empty() {
-        let n = file.seek_write(data, offset)?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::WriteZero.into());
-        }
-        data = &data[n..];
-        offset += n as u64;
-    }
-    Ok(())
-}
+use risuko_util::{mark_sparse, pread_exact, pwrite_all};
 
 pub fn hash_part_from_file(
     file: &std::fs::File,
@@ -80,35 +62,12 @@ pub fn hash_part_from_file(
     let mut remaining = end - start;
     while remaining > 0 {
         let want = remaining.min(buf.len() as u64) as usize;
-        read_exact_at(file, &mut buf[..want], offset)?;
+        pread_exact(file, offset, &mut buf[..want])?;
         hasher.update(&buf[..want]);
         offset += want as u64;
         remaining -= want as u64;
     }
     Ok(hasher.finalize())
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)
-}
-
-#[cfg(windows)]
-fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match file.seek_read(buf, offset) {
-            Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => {
-                buf = &mut buf[n..];
-                offset += n as u64;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
 }
 
 pub fn hash_part_from_disk(job: &VerifyJob) -> std::io::Result<[u8; 16]> {
@@ -155,7 +114,7 @@ pub async fn write_block(
         return Ok(false);
     };
     let (ticket, result) = tokio::task::spawn_blocking(move || {
-        let result = write_all_at(&ticket.file, &data, offset);
+        let result = pwrite_all(&ticket.file, offset, &data);
         (ticket, result)
     })
     .await
@@ -754,29 +713,6 @@ impl ChunkManager {
     }
 }
 
-#[cfg(windows)]
-fn mark_sparse(file: &std::fs::File) {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
-    let mut returned = 0u32;
-    // SAFETY: valid OS handle and null pointers paired with zero sizes
-    unsafe {
-        DeviceIoControl(
-            file.as_raw_handle() as _,
-            FSCTL_SET_SPARSE,
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            &mut returned,
-            std::ptr::null_mut(),
-        );
-    }
-}
-
-#[cfg(not(windows))]
-fn mark_sparse(_file: &std::fs::File) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,7 +728,7 @@ mod tests {
         let Some(ticket) = cm.begin_write(peer, offset, data.len()).unwrap() else {
             return false;
         };
-        write_all_at(&ticket.file, data, offset).unwrap();
+        pwrite_all(&ticket.file, offset, data).unwrap();
         cm.commit_write(peer, &ticket)
     }
 

@@ -563,15 +563,12 @@ impl FlyoutView {
                 let gid_tog = gid.clone();
                 let name_tog = task.name.clone();
                 row = row.child(
-                    IconBtn::new(
-                        SharedString::from(format!("fly-tog-{gid}")),
-                        toggle_icon(op),
-                    )
-                    .tooltip(t.t(toggle_label_key(op)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_task(gid_tog.clone(), name_tog.clone(), op, window, cx);
-                    }))
-                    .render(palette),
+                    IconBtn::new(SharedString::from(format!("fly-tog-{gid}")), op.icon())
+                        .tooltip(t.t(toggle_label_key(op)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_task(gid_tog.clone(), name_tog.clone(), op, window, cx);
+                        }))
+                        .render(palette),
                 );
             }
             TaskStatus::Complete => {
@@ -1229,15 +1226,6 @@ fn split_quick_add_uris(raw: &str) -> Vec<String> {
         rest = rest[len..].trim_start();
     }
     uris
-}
-
-fn toggle_icon(op: TaskToggleOp) -> IconName {
-    match op {
-        TaskToggleOp::StopSeeding => IconName::Square,
-        TaskToggleOp::Pause => IconName::Pause,
-        TaskToggleOp::StartNow | TaskToggleOp::Resume => IconName::Play,
-        TaskToggleOp::Restart => IconName::RotateCcw,
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

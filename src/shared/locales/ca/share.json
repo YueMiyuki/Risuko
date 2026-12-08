@@ -1,6 +1,5 @@
 {
 	"title": "Comparteix",
-	"mode": "Mode de compartició",
 	"login-required-title": "Inicia sessió per compartir fitxers",
 	"login-required-description": "La compartició de fitxers P2P requereix un compte. Inicia sessió per enviar i rebre fitxers de manera segura.",
 	"send": "Envia",
@@ -12,7 +11,6 @@
 	"generate-code": "Genera un codi",
 	"remove": "Elimina",
 	"empty-hint": "Afegeix fitxers o una carpeta per començar a compartir.",
-	"selected-files": "Fitxers seleccionats",
 	"selected-count": "{{count}} seleccionats",
 	"preparing-hint": "Preparant els fitxers…",
 	"waiting-hint": "Comparteix el codi o l'enllaç amb el receptor.",
@@ -26,9 +24,7 @@
 	"copy-code": "Copia el codi",
 	"copy-url": "Copia l'enllaç",
 	"copied": "Copiat al porta-retalls",
-	"qr-alt": "Codi QR de l'enllaç per compartir",
 	"qr-hint": "Escaneja'l per obrir-lo en un altre dispositiu",
-	"unsupported-source": "Alguns fitxers no s'han pogut afegir. Tria fitxers de l'emmagatzematge intern.",
 	"receive-title": "Rep fitxers",
 	"receive-description": "Introdueix un codi de dispositiu o obre un enllaç de compartició de l'emissor.",
 	"code-placeholder": "Introdueix el codi",
@@ -54,7 +50,5 @@
 	"status-completed": "Completada",
 	"status-terminated": "Interrompuda",
 	"status-error": "Fallida",
-	"status-cancelled": "Cancel·lada",
-	"tools": "Eines",
-	"health-description": "Executa comprovacions de connectivitat i de l'entorn."
+	"status-cancelled": "Cancel·lada"
 }

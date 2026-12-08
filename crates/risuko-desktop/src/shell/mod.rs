@@ -1,12 +1,12 @@
 pub mod app_menu;
-pub mod clipboard_watcher;
-pub mod os_services;
-pub mod protocol_handlers;
-pub mod single_instance;
+pub(crate) mod clipboard_watcher;
+pub(crate) mod os_services;
+pub(crate) mod protocol_handlers;
+pub(crate) mod single_instance;
 #[cfg(target_os = "macos")]
-pub mod speedometer;
-pub mod tray;
-pub mod updater;
+pub(crate) mod speedometer;
+pub(crate) mod tray;
+pub(crate) mod updater;
 pub mod windows;
 
 use gpui_kit::Global;

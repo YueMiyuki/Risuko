@@ -59,7 +59,7 @@ export const FILE_ASSOCIATIONS = [
 	},
 ];
 
-export function readWorkspaceVersion(root = ROOT) {
+function readWorkspaceVersion(root = ROOT) {
 	const toml = readFileSync(join(root, "crates", "Cargo.toml"), "utf8");
 	const section =
 		toml.match(/\[workspace\.package\][\s\S]*?(?=\n\[|$)/)?.[0] ?? toml;
@@ -78,7 +78,7 @@ export function resolveCargoTargetDir(root = ROOT) {
 	return join(root, "crates", "target");
 }
 
-function escapeXml(value) {
+export function escapeXml(value) {
 	return String(value)
 		.replace(/&/g, "&amp;")
 		.replace(/</g, "&lt;")
@@ -205,10 +205,7 @@ ${utiEntries}
 `;
 }
 
-export function detectTargetPlatform(
-	target,
-	fallbackPlatform = process.platform,
-) {
+function detectTargetPlatform(target, fallbackPlatform = process.platform) {
 	if (!target) {
 		return fallbackPlatform;
 	}
@@ -224,7 +221,7 @@ export function detectTargetPlatform(
 	return fallbackPlatform;
 }
 
-export function detectTargetArch(target, fallbackArch = process.arch) {
+function detectTargetArch(target, fallbackArch = process.arch) {
 	if (!target) {
 		return fallbackArch;
 	}

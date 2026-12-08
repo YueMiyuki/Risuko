@@ -218,15 +218,6 @@ pub struct TorrentLimits {
     pub up: Throttle,
 }
 
-impl TorrentLimits {
-    pub fn unlimited() -> Self {
-        Self {
-            down: Throttle::unlimited(),
-            up: Throttle::unlimited(),
-        }
-    }
-}
-
 pub fn tightest(a: u64, b: u64) -> u64 {
     match (a, b) {
         (0, x) | (x, 0) => x,
@@ -359,7 +350,7 @@ mod tests {
     async fn waiters_are_served_in_order_with_one_sleep_each() {
         let l = Arc::new(RateLimiter::new(10 * KIB as u64));
         l.acquire(10 * KIB).await;
-        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let before = Instant::now();
         let mut tasks = Vec::new();
         for i in 0..100usize {
@@ -367,14 +358,14 @@ mod tests {
             let order = order.clone();
             tasks.push(tokio::spawn(async move {
                 l.acquire(KIB).await;
-                order.lock().push(i);
+                order.lock().unwrap().push(i);
             }));
             tokio::task::yield_now().await;
         }
         for t in tasks {
             t.await.unwrap();
         }
-        let got = order.lock().clone();
+        let got = order.lock().unwrap().clone();
         assert_eq!(got, (0..100).collect::<Vec<_>>());
         let waited = before.elapsed();
         assert!(waited >= Duration::from_millis(9900), "waited {waited:?}");

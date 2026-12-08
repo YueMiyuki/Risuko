@@ -120,7 +120,6 @@ impl StandaloneEngine {
         std::fs::create_dir_all(&config_dir)
             .map_err(|e| format!("Failed to create config dir: {e}"))?;
         tracing::debug!("Config directory: {}", config_dir.display());
-        #[cfg(feature = "usenet")]
         crate::engine::set_file_usenet_credential_resolver(config_dir.clone()).await;
 
         let mut options = load_options_with_rpc_secret(&config_dir, cfg.enable_rpc);

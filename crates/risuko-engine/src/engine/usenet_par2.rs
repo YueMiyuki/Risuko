@@ -100,6 +100,7 @@ impl From<io::Error> for Par2Error {
     }
 }
 
+#[cfg(test)]
 pub fn verify_or_repair(request: &Par2RepairRequest) -> Result<Par2RepairResult, Par2Error> {
     verify_or_repair_with_cancel(request, None)
 }

@@ -326,7 +326,6 @@ impl FtpClient {
         self.open_data_transfer(&format!("RETR {path}")).await
     }
 
-    #[cfg(any(feature = "upload-sinks", test))]
     pub async fn put_with_stream(&mut self, path: &str) -> FtpResult<DataStream> {
         check_clean_arg(path)?;
         self.open_data_transfer(&format!("STOR {path}")).await
@@ -341,21 +340,18 @@ impl FtpClient {
         Ok(())
     }
 
-    #[cfg(any(feature = "upload-sinks", test))]
     pub async fn mkdir(&mut self, path: &str) -> FtpResult<()> {
         check_clean_arg(path)?;
         self.command(&format!("MKD {path}"), &[257]).await?;
         Ok(())
     }
 
-    #[cfg(any(feature = "upload-sinks", test))]
     pub async fn rm(&mut self, path: &str) -> FtpResult<()> {
         check_clean_arg(path)?;
         self.command(&format!("DELE {path}"), &[250]).await?;
         Ok(())
     }
 
-    #[cfg(any(feature = "upload-sinks", test))]
     pub async fn rename(&mut self, from: &str, to: &str) -> FtpResult<()> {
         check_clean_arg(from)?;
         check_clean_arg(to)?;
@@ -364,7 +360,6 @@ impl FtpClient {
         Ok(())
     }
 
-    #[cfg(any(feature = "upload-sinks", test))]
     pub async fn pwd(&mut self) -> FtpResult<String> {
         let resp = self.command("PWD", &[257]).await?;
         let text = resp.text();

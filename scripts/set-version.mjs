@@ -17,9 +17,7 @@ export function normalizeVersion(raw) {
 }
 
 function isRisukoPackage(name) {
-	return (
-		name.startsWith("@risuko/") || name === "risuko-js" || name === "risuko-cli"
-	);
+	return name.startsWith("@risuko/");
 }
 
 function updateJson(path, version, changes) {

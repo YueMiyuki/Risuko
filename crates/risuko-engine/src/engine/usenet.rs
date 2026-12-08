@@ -1,7 +1,5 @@
-#[cfg(feature = "usenet")]
 use quick_xml::de::from_str;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "usenet")]
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +90,6 @@ pub struct NzbDocument {
     pub files: Vec<NzbFile>,
 }
 
-#[cfg(feature = "usenet")]
 #[derive(Debug, Deserialize)]
 struct RawNzb {
     head: Option<RawHead>,
@@ -100,14 +97,12 @@ struct RawNzb {
     files: Vec<RawFile>,
 }
 
-#[cfg(feature = "usenet")]
 #[derive(Debug, Deserialize)]
 struct RawHead {
     #[serde(rename = "meta", default)]
     meta: Vec<RawMeta>,
 }
 
-#[cfg(feature = "usenet")]
 #[derive(Debug, Deserialize)]
 struct RawMeta {
     #[serde(rename = "@type")]
@@ -116,7 +111,6 @@ struct RawMeta {
     value: Option<String>,
 }
 
-#[cfg(feature = "usenet")]
 #[derive(Debug, Deserialize)]
 struct RawFile {
     #[serde(rename = "@poster", default)]
@@ -129,21 +123,18 @@ struct RawFile {
     segments: Option<RawSegments>,
 }
 
-#[cfg(feature = "usenet")]
 #[derive(Debug, Deserialize)]
 struct RawGroups {
     #[serde(rename = "group", default)]
     groups: Vec<String>,
 }
 
-#[cfg(feature = "usenet")]
 #[derive(Debug, Deserialize)]
 struct RawSegments {
     #[serde(rename = "segment", default)]
     segments: Vec<RawSegment>,
 }
 
-#[cfg(feature = "usenet")]
 #[derive(Debug, Deserialize)]
 struct RawSegment {
     #[serde(rename = "@bytes")]
@@ -154,12 +145,6 @@ struct RawSegment {
     message_id: Option<String>,
 }
 
-#[cfg(not(feature = "usenet"))]
-pub fn parse(_bytes: &[u8]) -> Result<NzbDocument, String> {
-    Err("Usenet support is not enabled in this build".into())
-}
-
-#[cfg(feature = "usenet")]
 pub fn parse(bytes: &[u8]) -> Result<NzbDocument, String> {
     if bytes.is_empty() {
         return Err("NZB payload is empty".into());
@@ -281,7 +266,6 @@ pub fn parse(bytes: &[u8]) -> Result<NzbDocument, String> {
     })
 }
 
-#[cfg(feature = "usenet")]
 fn last_quoted(subject: &str) -> Option<&str> {
     let parts: Vec<&str> = subject.split('"').collect();
     parts
@@ -292,7 +276,6 @@ fn last_quoted(subject: &str) -> Option<&str> {
         .map(|(_, part)| part.trim())
 }
 
-#[cfg(feature = "usenet")]
 fn unquoted_tail(subject: &str) -> &str {
     let mut value = subject.trim();
     if let Some((_, suffix)) = value.rsplit_once(" - ") {
@@ -306,7 +289,6 @@ fn unquoted_tail(subject: &str) -> &str {
     value
 }
 
-#[cfg(feature = "usenet")]
 fn has_extension(name: &str) -> bool {
     name.trim_matches(['"', '\''])
         .rsplit_once('.')
@@ -317,7 +299,6 @@ fn has_extension(name: &str) -> bool {
         })
 }
 
-#[cfg(feature = "usenet")]
 fn subject_filename(subject: &str) -> Option<String> {
     let tail = unquoted_tail(subject);
     let mut value = match last_quoted(subject) {
@@ -393,7 +374,7 @@ pub fn deferred_par2_volumes<S: AsRef<str>>(names: &[S]) -> Vec<usize> {
     deferred
 }
 
-#[cfg(all(test, feature = "usenet"))]
+#[cfg(test)]
 mod tests {
     #[test]
     fn deferral_keeps_one_volume_when_the_set_has_no_index() {

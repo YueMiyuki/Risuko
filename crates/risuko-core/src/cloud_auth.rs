@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use base64::Engine as _;
 use rand::RngExt;
@@ -52,16 +52,8 @@ struct PendingLogin {
 }
 
 fn is_loopback_host(url: &risuko_http::Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") {
-        return true;
-    }
-    host.trim_matches(['[', ']'])
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    url.host_str()
+        .is_some_and(risuko_engine::engine::rpc::is_loopback_host)
 }
 
 pub fn sends_token_unencrypted(raw: &str) -> bool {
@@ -96,10 +88,7 @@ pub fn normalize_sync_server_url(raw: Option<&str>) -> String {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    risuko_util::now_ms()
 }
 
 fn sha256_base64url(input: &str) -> String {

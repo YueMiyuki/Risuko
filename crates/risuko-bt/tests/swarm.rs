@@ -78,8 +78,6 @@ fn write_payload(dir: &std::path::Path, name: &str, payload: &[u8]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leecher_downloads_from_seeder() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
     let payload = make_payload();
     let meta = build_meta(&payload);
 
@@ -166,8 +164,6 @@ async fn leecher_downloads_from_seeder() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pause_if_halted_leaves_a_healthy_torrent_running() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
     let payload = make_payload();
     let meta = build_meta(&payload);
 
@@ -977,8 +973,6 @@ mod v2 {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn pure_v2_leecher_downloads_from_seeder() {
-        let _ = env_logger::builder().is_test(true).try_init();
-
         let payload = make_v2_payload();
         let bytes = build_pure_v2_torrent("payload-v2.bin", &payload);
         let meta = parse_torrent(&bytes).expect("pure-v2 torrent parses");
@@ -1066,8 +1060,6 @@ mod v2 {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn pure_v2_magnet_leecher_resolves_and_downloads_from_seeder() {
-        let _ = env_logger::builder().is_test(true).try_init();
-
         let payload = make_v2_payload();
         let bytes = build_pure_v2_torrent("payload-v2-magnet.bin", &payload);
         let meta = parse_torrent(&bytes).expect("pure-v2 torrent parses");

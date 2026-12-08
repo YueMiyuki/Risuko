@@ -27,5 +27,4 @@ pub use facade::{
     BatchAddResult, RisukoCore, TaskCounts, TaskDetailSnapshot, TaskListSnapshot, TaskSortBy,
     TaskViewFilter,
 };
-pub use risuko_engine::config;
 pub use risuko_engine::engine;

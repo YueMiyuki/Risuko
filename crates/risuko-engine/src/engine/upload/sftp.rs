@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::engine::ftp::sftp_wire::{
-    FileAttributes, Limits, OpenFlags, RawSftpSession, SftpError, StatusCode, LIMITS_EXT,
+    Limits, OpenFlags, RawSftpSession, SftpError, StatusCode, LIMITS_EXT,
 };
 use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -189,7 +189,7 @@ impl SftpSink {
             if sftp.stat(&accum).await.is_ok() {
                 continue;
             }
-            if let Err(e) = sftp.mkdir(&accum, FileAttributes::empty()).await {
+            if let Err(e) = sftp.mkdir(&accum).await {
                 tracing::debug!("SFTP mkdir {accum} ignored: {e}");
             }
         }
@@ -235,7 +235,6 @@ impl UploadSink for SftpSink {
             .open(
                 &remote_tmp,
                 OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
-                FileAttributes::empty(),
             )
             .await
             .map_err(|e| {
@@ -418,10 +417,8 @@ mod tests {
 
     fn status(code: StatusCode) -> SftpError {
         SftpError::Status(crate::engine::ftp::sftp_wire::Status {
-            id: 1,
             status_code: code,
             error_message: "server said".into(),
-            language_tag: "en".into(),
         })
     }
 

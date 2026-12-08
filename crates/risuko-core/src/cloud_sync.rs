@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use risuko_engine::engine::stats::DownloadStatsManager;
 use serde::{Deserialize, Serialize};
@@ -741,10 +741,7 @@ impl CloudSyncHttp {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    risuko_util::now_secs()
 }
 
 #[cfg(test)]

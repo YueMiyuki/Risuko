@@ -201,10 +201,6 @@ pub fn bytes_to_size_precision(bytes: u64, precision: usize) -> String {
     }
 }
 
-pub fn format_speed(bytes_per_sec: u64) -> String {
-    format!("{}/s", bytes_to_size(bytes_per_sec))
-}
-
 pub fn format_speed_precision(bytes_per_sec: u64, precision: usize) -> String {
     format!("{}/s", bytes_to_size_precision(bytes_per_sec, precision))
 }
@@ -216,29 +212,6 @@ pub fn format_progress_percent(total: u64, completed: u64) -> String {
         format!("{:.0}%", rounded.round())
     } else {
         format!("{rounded:.1}%")
-    }
-}
-
-pub fn format_eta(remaining_bytes: u64, download_speed: u64) -> String {
-    if download_speed == 0 || remaining_bytes == 0 {
-        return "--".to_string();
-    }
-    let secs = remaining_bytes.div_ceil(download_speed);
-    if secs >= 86_400 * 99 {
-        return ">99d".to_string();
-    }
-    let days = secs / 86_400;
-    let hours = (secs % 86_400) / 3600;
-    let mins = (secs % 3600) / 60;
-    let rem_s = secs % 60;
-    if days > 0 {
-        format!("{days}d {hours}h")
-    } else if hours > 0 {
-        format!("{hours}h {mins}m")
-    } else if mins > 0 {
-        format!("{mins}m {rem_s}s")
-    } else {
-        format!("{rem_s}s")
     }
 }
 
@@ -330,49 +303,12 @@ pub fn heat_level_for_percent(pct: f64) -> u8 {
     }
 }
 
-pub fn parse_bitfield_grid(bitfield_hex: &str, num_pieces: usize, cells: usize) -> Vec<u8> {
-    let cells = cells.max(1);
-    if bitfield_hex.is_empty() || num_pieces == 0 {
-        return Vec::new();
-    }
-    let bytes: Vec<u8> = (0..bitfield_hex.len())
-        .step_by(2)
-        .filter_map(|i| bitfield_hex.get(i..i + 2))
-        .filter_map(|pair| u8::from_str_radix(pair, 16).ok())
-        .collect();
-    if bytes.is_empty() {
-        return Vec::new();
-    }
-    let bucket_count = cells.min(num_pieces).max(1);
-    let mut out = vec![0u8; bucket_count];
-    for (cell_idx, slot) in out.iter_mut().enumerate() {
-        let start = (cell_idx * num_pieces) / bucket_count;
-        let end = (((cell_idx + 1) * num_pieces) / bucket_count)
-            .max(start + 1)
-            .min(num_pieces);
-        let mut done = 0usize;
-        let mut count = 0usize;
-        for piece in start..end {
-            let byte_idx = piece / 8;
-            let bit_idx = 7 - (piece % 8);
-            if let Some(&b) = bytes.get(byte_idx) {
-                count += 1;
-                if (b >> bit_idx) & 1 == 1 {
-                    done += 1;
-                }
-            }
-        }
-        *slot = if count == 0 || done == 0 {
-            0
-        } else {
-            let pct = (done as f64 / count as f64) * 100.0;
-            heat_level_for_percent(pct)
-        };
-    }
-    out
-}
-
-pub fn parse_bitfield_percents(bitfield_hex: &str, num_pieces: usize, buckets: usize) -> Vec<u8> {
+fn aggregate_bitfield(
+    bitfield_hex: &str,
+    num_pieces: usize,
+    buckets: usize,
+    map_bucket: impl Fn(usize, usize) -> u8,
+) -> Vec<u8> {
     if bitfield_hex.is_empty() || num_pieces == 0 || buckets == 0 {
         return Vec::new();
     }
@@ -403,15 +339,31 @@ pub fn parse_bitfield_percents(bitfield_hex: &str, num_pieces: usize, buckets: u
                 }
             }
         }
-        *slot = if count == 0 {
+        *slot = map_bucket(done, count);
+    }
+    out
+}
+
+pub fn parse_bitfield_grid(bitfield_hex: &str, num_pieces: usize, cells: usize) -> Vec<u8> {
+    aggregate_bitfield(bitfield_hex, num_pieces, cells.max(1), |done, count| {
+        if count == 0 || done == 0 {
+            0
+        } else {
+            heat_level_for_percent((done as f64 / count as f64) * 100.0)
+        }
+    })
+}
+
+pub fn parse_bitfield_percents(bitfield_hex: &str, num_pieces: usize, buckets: usize) -> Vec<u8> {
+    aggregate_bitfield(bitfield_hex, num_pieces, buckets, |done, count| {
+        if count == 0 {
             0
         } else {
             ((done as f64 / count as f64) * 100.0)
                 .round()
                 .clamp(0.0, 100.0) as u8
-        };
-    }
-    out
+        }
+    })
 }
 
 pub fn chunk_progress_to_grid(chunk_percents: &[u8]) -> Vec<u8> {
@@ -535,9 +487,6 @@ mod tests {
     fn formats_sizes_eta_and_bitfield() {
         assert_eq!(bytes_to_size(0), "0 B");
         assert_eq!(bytes_to_size(1536), "1.50 KB");
-        assert_eq!(format_speed(1024 * 1024), "1.00 MB/s");
-        assert_eq!(format_eta(3661, 1), "1h 1m");
-        assert_eq!(format_eta(5, 10), "1s");
         assert_eq!(format_progress_percent(1000, 425), "42.5%");
         assert_eq!(format_speed_precision(0, 1), "0 KB/s");
         assert_eq!(format_speed_precision(1536, 1), "1.5 KB/s");

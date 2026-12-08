@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
 import {
 	appendFileSync,
 	copyFileSync,
@@ -10,18 +9,13 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveCargoTargetDir } from "./bundle-desktop.mjs";
 import { walkFiles } from "./walk-files.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(SCRIPT_DIR, "..");
 
-export function resolveCargoTargetDir(root = ROOT) {
-	const fromEnv = process.env.CARGO_TARGET_DIR?.trim();
-	if (fromEnv) {
-		return resolve(fromEnv);
-	}
-	return join(root, "crates", "target");
-}
+export { resolveCargoTargetDir };
 
 const PLATFORM_INFO = {
 	"darwin/arm64": { os: "darwin", arch: "arm64" },
@@ -96,13 +90,6 @@ function assertFile(path, description) {
 	return path;
 }
 
-function assertDirectory(path, description) {
-	if (!existsSync(path) || !statSync(path).isDirectory()) {
-		throw new Error(`Missing ${description}: ${path}`);
-	}
-	return path;
-}
-
 function copyAsset(source, outputDir, name) {
 	mkdirSync(outputDir, { recursive: true });
 	copyFileSync(source, join(outputDir, name));
@@ -122,20 +109,6 @@ function sourceFromSignature(signature, description) {
 		throw new Error(`Invalid ${description} signature path: ${signature}`);
 	}
 	return assertFile(signature.slice(0, -4), description);
-}
-
-function createMacTarball(appBundle, outputPath) {
-	const result = spawnSync(
-		"tar",
-		["-czf", outputPath, "-C", dirname(appBundle), "Risuko.app"],
-		{ stdio: "inherit" },
-	);
-	if (result.error) {
-		throw result.error;
-	}
-	if (result.status !== 0) {
-		throw new Error(`tar failed while packaging ${appBundle}`);
-	}
 }
 
 function copyLinuxPackage(bundleDir, outputDir, version, arch, extension) {
@@ -187,7 +160,6 @@ export function packageReleaseAssets(options = {}) {
 		arch,
 		appAsset: "",
 		updaterSignature: "",
-		plainAppImageAsset: "",
 		dmgAsset: "",
 		portableAsset: "",
 		extraAssets,
@@ -223,11 +195,11 @@ export function packageReleaseAssets(options = {}) {
 			result.dmgAsset = dmgName;
 			extraAssets.push(dmgName, `${dmgName}.sha256`);
 		} else {
-			const appBundle = assertDirectory(
-				join(bundleDir, "macos", "Risuko.app"),
-				"macOS app bundle",
+			const tarball = assertFile(
+				join(bundleDir, "macos", "Risuko.app.tar.gz"),
+				"macOS app tarball",
 			);
-			createMacTarball(appBundle, join(outputDir, appAsset));
+			copyAsset(tarball, outputDir, appAsset);
 		}
 		result.appAsset = appAsset;
 	} else if (os === "linux") {
@@ -246,54 +218,28 @@ export function packageReleaseAssets(options = {}) {
 				(path) => path.endsWith(".AppImage"),
 				"Linux AppImage",
 			);
-
+			result.appAsset = canonicalAssetName(version, os, arch, "AppImage");
 			if (tagged) {
-				const bundleFiles = listFiles(bundleDir);
-				const updaterSignatures = bundleFiles.filter((path) =>
-					path.endsWith(".AppImage.tar.gz.sig"),
+				const updaterSignature = findOne(
+					bundleDir,
+					(path) => path.endsWith(".AppImage.sig"),
+					"Linux updater signature",
 				);
-				const fallbackSignatures = bundleFiles.filter((path) =>
-					path.endsWith(".AppImage.sig"),
-				);
-				const signatures =
-					updaterSignatures.length > 0 ? updaterSignatures : fallbackSignatures;
-				if (signatures.length !== 1) {
-					const found =
-						signatures.length === 0 ? "none" : signatures.join(", ");
-					throw new Error(
-						`Expected exactly one Linux updater signature; found ${found}`,
-					);
-				}
-				const updaterSignature = signatures[0];
 				const updaterSource = sourceFromSignature(
 					updaterSignature,
 					"Linux updater",
 				);
-				const extension = updaterSource.endsWith(".AppImage.tar.gz")
-					? "AppImage.tar.gz"
-					: "AppImage";
-				const appAsset = canonicalAssetName(version, os, arch, extension);
-				copyAsset(updaterSource, outputDir, appAsset);
+				copyAsset(updaterSource, outputDir, result.appAsset);
 				result.updaterSignature = copySignature(
 					updaterSource,
 					outputDir,
-					appAsset,
+					result.appAsset,
 				);
-				result.appAsset = appAsset;
-
-				const plainAppImage = canonicalAssetName(version, os, arch, "AppImage");
-				if (plainAppImage !== appAsset) {
-					copyAsset(appImage, outputDir, plainAppImage);
-					result.plainAppImageAsset = plainAppImage;
-					extraAssets.push(plainAppImage, `${plainAppImage}.sha256`);
-				}
-
 				result.linuxPackages = [
 					copyLinuxPackage(bundleDir, outputDir, version, arch, "deb"),
 					copyLinuxPackage(bundleDir, outputDir, version, arch, "rpm"),
 				];
 			} else {
-				result.appAsset = canonicalAssetName(version, os, arch, "AppImage");
 				copyAsset(appImage, outputDir, result.appAsset);
 			}
 		}
@@ -354,7 +300,6 @@ export function writeGithubEnvironment(
 		APP_ASSET: result.appAsset,
 		APP_PLATFORM_LABEL: `${result.os}-${result.arch}`,
 		UPDATER_SIG_FILE: result.updaterSignature,
-		PLAIN_APPIMAGE_ASSET: result.plainAppImageAsset,
 		DMG_ASSET: result.dmgAsset,
 		PORTABLE_ASSET: result.portableAsset,
 		EXTRA_APP_ASSETS: result.extraAssets.join("\n"),
@@ -381,7 +326,6 @@ function run() {
 			{
 				appAsset: result.appAsset,
 				updaterSignature: result.updaterSignature,
-				plainAppImageAsset: result.plainAppImageAsset,
 				portableAsset: result.portableAsset,
 				extraAssets: result.extraAssets,
 				linuxPackages: result.linuxPackages,

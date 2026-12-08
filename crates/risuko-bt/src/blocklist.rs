@@ -52,7 +52,7 @@ impl BlockList {
         if self.is_empty() {
             return false;
         }
-        let canonical = canonicalize_ip(ip);
+        let canonical = ip.to_canonical();
         if self.exact.contains(&canonical) || self.banned.contains(&canonical) {
             return true;
         }
@@ -70,7 +70,7 @@ impl BlockList {
     }
 
     pub fn ban(&mut self, ip: IpAddr) -> bool {
-        let ip = canonicalize_ip(ip);
+        let ip = ip.to_canonical();
         if !self.banned.insert(ip) {
             return false;
         }
@@ -117,7 +117,7 @@ impl PreparedRules {
         for entry in entries {
             match parse_entry(entry) {
                 Some(ParsedEntry::Exact(ip)) => {
-                    rules.exact.insert(canonicalize_ip(ip));
+                    rules.exact.insert(ip.to_canonical());
                 }
                 Some(ParsedEntry::Prefix(prefix)) => rules.prefixes.push(prefix),
                 None => {}
@@ -157,13 +157,6 @@ fn range_contains<T: Copy + Ord>(ranges: &[(T, T)], value: T) -> bool {
 enum ParsedEntry {
     Exact(IpAddr),
     Prefix(Prefix),
-}
-
-fn canonicalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        IpAddr::V4(_) => ip,
-    }
 }
 
 fn parse_entry(raw: &str) -> Option<ParsedEntry> {

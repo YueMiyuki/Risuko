@@ -1,6 +1,6 @@
 use super::super::core::hash::sha1;
 use super::super::core::Id20;
-use super::super::wire::rc4::Rc4;
+use risuko_util::Rc4;
 
 const DISCARD: usize = 768;
 const MAX_KEYSTREAM_PEERS: u32 = 100_000;

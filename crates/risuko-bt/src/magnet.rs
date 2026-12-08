@@ -2059,7 +2059,7 @@ mod tests {
         assert_eq!(meta.meta_version.as_str(), "hybrid");
         assert!(meta.piece_layers.is_empty());
         assert!(meta.info_v2.is_some());
-        assert!(!crate::core::supports_v2_wire(&meta));
+        assert!(crate::core::build_v2_tables(&meta).unwrap().is_err());
     }
 
     #[test]

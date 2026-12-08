@@ -30,7 +30,6 @@ keyring-core = "1"
 fs4 = "1"
 async-trait = "0.1"
 futures-util = "0.3"
-futures-channel = "0.3"
 directories = "6"
 flate2 = "1"
 qrcode = { version = "0.15", default-features = false }
@@ -44,7 +43,6 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = "1"
 windows-sys = { version = "0.61", features = [
-	"Win32_Foundation",
 	"Win32_Storage_FileSystem",
 ] }
 

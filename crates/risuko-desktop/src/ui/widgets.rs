@@ -9,15 +9,13 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    canvas, div, hsla, point, px, radians, white, AnyElement, App, Bounds, ClickEvent, Div,
-    ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels,
-    Rems, ShapedLine, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, TextAlign, TextRun, Window,
+    div, hsla, point, px, white, AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, Rems,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
-use risuko_core::stats_timeline::select_axis_labels;
 
 use super::motion::{rtl_icon, segmented_pill_overlay, smooth_f32, spinning_icon};
-use super::theme::{font_scale, sp, RisukoPalette};
+use super::theme::{sp, RisukoPalette};
 
 pub type ClickCb = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -55,7 +53,6 @@ pub struct UiBtn {
     height_override: Option<Pixels>,
     icon: Option<IconName>,
     badge: Option<SharedString>,
-    tooltip: Option<SharedString>,
     loading: bool,
     disabled: bool,
     test_support: bool,
@@ -72,7 +69,6 @@ impl UiBtn {
             height_override: None,
             icon: None,
             badge: None,
-            tooltip: None,
             loading: false,
             disabled: false,
             test_support: false,
@@ -100,11 +96,6 @@ impl UiBtn {
         self
     }
 
-    pub fn tone(mut self, tone: BtnTone) -> Self {
-        self.tone = tone;
-        self
-    }
-
     pub fn size(mut self, size: BtnSize) -> Self {
         self.size = size;
         self
@@ -122,11 +113,6 @@ impl UiBtn {
 
     pub fn badge(mut self, badge: impl Into<SharedString>) -> Self {
         self.badge = Some(badge.into());
-        self
-    }
-
-    pub fn tooltip(mut self, tip: impl Into<SharedString>) -> Self {
-        self.tooltip = Some(tip.into());
         self
     }
 
@@ -207,10 +193,6 @@ impl UiBtn {
             .font_medium()
             .text_color(fg)
             .when_some(border, |el, bc| el.border_1().border_color(bc))
-            .when_some(self.tooltip, |el, tip| {
-                el.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .tooltip_show_delay(Duration::from_millis(300))
-            })
             .when(inactive, |el| el.opacity(0.55))
             .when(!inactive, |el| {
                 el.focusable()
@@ -277,7 +259,6 @@ pub struct IconBtn {
     chrome: IconBtnChrome,
     tone: IconBtnTone,
     disabled: bool,
-    rotate_rad: Option<f32>,
     tooltip: Option<SharedString>,
     test_support: bool,
     on_click: Option<ClickCb>,
@@ -293,7 +274,6 @@ impl IconBtn {
             chrome: IconBtnChrome::Ghost,
             tone: IconBtnTone::Normal,
             disabled: false,
-            rotate_rad: None,
             tooltip: None,
             test_support: false,
             on_click: None,
@@ -323,11 +303,6 @@ impl IconBtn {
         self
     }
 
-    pub fn rotate(mut self, rad: Option<f32>) -> Self {
-        self.rotate_rad = rad;
-        self
-    }
-
     pub fn tooltip(mut self, tip: impl Into<SharedString>) -> Self {
         self.tooltip = Some(tip.into());
         self
@@ -348,10 +323,7 @@ impl IconBtn {
     }
 
     pub fn render_dir(self, palette: RisukoPalette, rtl: bool) -> AnyElement {
-        let mut ic = rtl_icon(self.icon, rtl).size(px(self.icon_px));
-        if let Some(rad) = self.rotate_rad {
-            ic = ic.rotate(radians(rad));
-        }
+        let ic = rtl_icon(self.icon, rtl).size(px(self.icon_px));
         let hover_fg = match self.tone {
             IconBtnTone::Danger => palette.danger,
             IconBtnTone::Normal => palette.text_1,
@@ -729,7 +701,6 @@ pub struct ModalFrame {
     width: Pixels,
     title: SharedString,
     icon_badge: Option<(IconName, Hsla, Hsla)>,
-    header_extra: Option<AnyElement>,
     on_close: Option<(ElementId, ClickCb)>,
     body: AnyElement,
     footer: Option<AnyElement>,
@@ -748,7 +719,6 @@ impl ModalFrame {
             width,
             title: title.into(),
             icon_badge: None,
-            header_extra: None,
             on_close: None,
             body: body.into_any_element(),
             footer: None,
@@ -767,11 +737,6 @@ impl ModalFrame {
             palette.warning,
             palette.warning.opacity(0.12),
         )
-    }
-
-    pub fn header_extra(mut self, extra: impl IntoElement) -> Self {
-        self.header_extra = Some(extra.into_any_element());
-        self
     }
 
     pub fn closable(
@@ -836,21 +801,18 @@ impl ModalFrame {
                                     .child(self.title),
                             ),
                     )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .when_some(self.header_extra, |el, x| el.child(x))
-                            .when_some(self.on_close, |el, (cid, cb)| {
-                                el.child(
-                                    IconBtn::new(cid, IconName::X)
-                                        .size_px(24., 13.)
-                                        .tooltip("Close")
-                                        .on_click(cb)
-                                        .render(palette),
-                                )
-                            }),
-                    ),
+                    .child(h_flex().items_center().gap(px(6.)).when_some(
+                        self.on_close,
+                        |el, (cid, cb)| {
+                            el.child(
+                                IconBtn::new(cid, IconName::X)
+                                    .size_px(24., 13.)
+                                    .tooltip("Close")
+                                    .on_click(cb)
+                                    .render(palette),
+                            )
+                        },
+                    )),
             )
             .child(self.body)
             .when_some(self.footer, |el, f| {
@@ -999,7 +961,6 @@ pub struct ChartFrame {
     pub bounds: Bounds<Pixels>,
     pub width: f32,
     pub plot_top: Pixels,
-    pub plot_top_off: f32,
     pub plot_h: f32,
 }
 
@@ -1013,7 +974,6 @@ impl ChartFrame {
             bounds,
             width,
             plot_top: bounds.origin.y + px(plot_top_off),
-            plot_top_off,
             plot_h,
         }
     }
@@ -1029,127 +989,4 @@ impl ChartFrame {
             }
         }
     }
-
-    pub fn paint_polyline(
-        &self,
-        values: &[u64],
-        scale_max: u64,
-        color: Hsla,
-        dashed: bool,
-        window: &mut Window,
-    ) {
-        if values.len() < 2 {
-            return;
-        }
-        let mut pb = PathBuilder::stroke(px(1.75));
-        if dashed {
-            pb = pb.dash_array(&[px(5.), px(3.)]);
-        }
-        let denom = (values.len() - 1) as f32;
-        let max_f = scale_max.max(1) as f32;
-        for (i, &val) in values.iter().enumerate() {
-            let x = self.bounds.origin.x + px(self.width * (i as f32 / denom));
-            let norm = (val as f32 / max_f).clamp(0.0, 1.0);
-            let y = self.plot_top + px(self.plot_h - norm * (self.plot_h - 4.0) - 2.0);
-            if i == 0 {
-                pb.move_to(point(x, y));
-            } else {
-                pb.line_to(point(x, y));
-            }
-        }
-        if let Ok(path) = pb.build() {
-            window.paint_path(path, color);
-        }
-    }
-
-    pub fn paint_x_axis(
-        &self,
-        centers: &[f32],
-        labels: &[String],
-        color: Hsla,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let mut shaped: Vec<ShapedLine> = Vec::with_capacity(labels.len());
-        let mut widths: Vec<f32> = Vec::with_capacity(labels.len());
-        let mut refs: Vec<&str> = Vec::with_capacity(labels.len());
-        let label_px = px(10.5 * font_scale(cx));
-        for label in labels {
-            let line = shape_axis_label(label, label_px, color, window);
-            widths.push(f32::from(line.width));
-            shaped.push(line);
-            refs.push(label.as_str());
-        }
-        let visible = select_axis_labels(centers, &widths, &refs, self.width, 8.0);
-        let label_y = self.plot_top + px(self.plot_h + 7.0);
-        for (idx, left) in visible {
-            if let Some(line) = shaped.get(idx) {
-                let _ = line.paint(
-                    point(self.bounds.origin.x + px(left), label_y),
-                    px(14.),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-        }
-    }
-}
-
-pub fn shape_axis_label(
-    text: &str,
-    font_size: Pixels,
-    color: Hsla,
-    window: &mut Window,
-) -> ShapedLine {
-    let s = SharedString::from(text.to_string());
-    let run = TextRun {
-        len: s.len(),
-        font: window.text_style().font(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window.text_system().shape_line(s, font_size, &[run], None)
-}
-
-pub fn speed_line_chart(
-    dl_hist: &[u64],
-    ul_hist: &[u64],
-    dl_color: Hsla,
-    ul_color: Hsla,
-    grid_color: Hsla,
-    height: Pixels,
-) -> Div {
-    let scale_max = dl_hist
-        .iter()
-        .chain(ul_hist.iter())
-        .copied()
-        .max()
-        .unwrap_or(0)
-        .max(1024);
-    let dl_pts = if dl_hist.len() >= 2 {
-        dl_hist.to_vec()
-    } else {
-        vec![0, 0]
-    };
-    let ul_pts = if ul_hist.len() >= 2 {
-        ul_hist.to_vec()
-    } else {
-        vec![0, 0]
-    };
-    div().w_full().h(height).child(
-        canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let frame = ChartFrame::compute(bounds, 0.0);
-                frame.paint_grid(&[0.0, 0.5, 1.0], grid_color, window);
-                frame.paint_polyline(&ul_pts, scale_max, ul_color, false, window);
-                frame.paint_polyline(&dl_pts, scale_max, dl_color, false, window);
-            },
-        )
-        .size_full(),
-    )
 }

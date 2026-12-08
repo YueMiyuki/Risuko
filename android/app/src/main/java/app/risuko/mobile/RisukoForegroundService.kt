@@ -218,20 +218,12 @@ class RisukoForegroundService : Service() {
         return
       }
       ensureChannels(appCtx)
-      val launchIntent = appCtx.packageManager.getLaunchIntentForPackage(appCtx.packageName)
-        ?: Intent(appCtx, MainActivity::class.java)
-      val pendingIntent = PendingIntent.getActivity(
-        appCtx,
-        0,
-        launchIntent,
-        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-      )
       val notification = NotificationCompat.Builder(appCtx, EVENTS_CHANNEL_ID)
         .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle(title)
         .setContentText(body)
         .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-        .setContentIntent(pendingIntent)
+        .setContentIntent(launchPendingIntent(appCtx))
         .setAutoCancel(true)
         .setOngoing(false)
         .setCategory(NotificationCompat.CATEGORY_STATUS)
@@ -248,8 +240,18 @@ class RisukoForegroundService : Service() {
 
     internal fun eventNotificationId(gid: String): Int {
       val hash = gid.hashCode() and 0x7fffffff
-      val id = 10_000 + (hash % 1_000_000)
-      return if (id == NOTIFICATION_ID) id + 1 else id
+      return 10_000 + (hash % 1_000_000)
+    }
+
+    private fun launchPendingIntent(context: Context): PendingIntent {
+      val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+        ?: Intent(context, MainActivity::class.java)
+      return PendingIntent.getActivity(
+        context,
+        0,
+        launchIntent,
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+      )
     }
 
     private fun ensureChannels(context: Context) {
@@ -283,14 +285,6 @@ class RisukoForegroundService : Service() {
       activeCount: Int,
       detail: String,
     ): Notification {
-      val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
-        ?: Intent(context, MainActivity::class.java)
-      val pendingIntent = PendingIntent.getActivity(
-        context,
-        0,
-        launchIntent,
-        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-      )
       val indeterminate = progress < 0
       val clampedProgress = progress.coerceIn(0, 100)
       val title = if (activeCount == 1) {
@@ -306,7 +300,7 @@ class RisukoForegroundService : Service() {
         .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle(title)
         .setContentText(text)
-        .setContentIntent(pendingIntent)
+        .setContentIntent(launchPendingIntent(context))
         .setOngoing(true)
         .setOnlyAlertOnce(true)
         .setShowWhen(false)

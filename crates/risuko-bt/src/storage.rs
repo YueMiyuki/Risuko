@@ -57,6 +57,7 @@ pub fn set_handle_budget(budget: usize) {
     HandleQuota::process().set_limit(budget);
 }
 
+#[cfg(test)]
 pub fn cached_handle_count() -> usize {
     HandleQuota::process().cached()
 }
@@ -828,6 +829,7 @@ impl FilesystemStorage {
             .await
     }
 
+    #[cfg(test)]
     pub async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
         let data = self.read_owned(offset, buf.len()).await?;
         buf.copy_from_slice(&data);
@@ -941,6 +943,7 @@ impl FilesystemStorage {
         self.read_cache.invalidate_all();
     }
 
+    #[cfg(test)]
     pub fn read_cache_loads(&self) -> u64 {
         self.read_cache.loads()
     }
@@ -1132,28 +1135,7 @@ fn evict_lru(slots: &mut [Option<HandleSlot>], keep: usize, cap: usize) -> Vec<P
         .collect()
 }
 
-#[cfg(windows)]
-fn mark_sparse(file: &std::fs::File) {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
-    let mut returned = 0u32;
-    // SAFETY: the handle is valid for the call and the null buffers match the zero sizes passed
-    unsafe {
-        DeviceIoControl(
-            file.as_raw_handle() as _,
-            FSCTL_SET_SPARSE,
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            &mut returned,
-            std::ptr::null_mut(),
-        );
-    }
-}
-
-#[cfg(not(windows))]
-fn mark_sparse(_file: &std::fs::File) {}
+use risuko_util::{mark_sparse, pread_exact, pwrite_all};
 
 fn has_payload(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
@@ -1177,49 +1159,6 @@ fn boundary_ranges(offset: u64, length: u64, piece_length: u64) -> Vec<(u64, u64
     } else {
         vec![(0, first_end), (last_start, length - last_start)]
     }
-}
-
-fn pwrite_all(file: &std::fs::File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        #[cfg(unix)]
-        let r = std::os::unix::fs::FileExt::write_at(file, buf, offset);
-        #[cfg(windows)]
-        let r = std::os::windows::fs::FileExt::seek_write(file, buf, offset);
-        let n = match r {
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "pwrite returned 0",
-            ));
-        }
-        buf = &buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
-}
-
-fn pread_exact(file: &std::fs::File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        #[cfg(unix)]
-        let r = std::os::unix::fs::FileExt::read_at(file, buf, offset);
-        #[cfg(windows)]
-        let r = std::os::windows::fs::FileExt::seek_read(file, buf, offset);
-        let n = match r {
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "pread at EOF"));
-        }
-        buf = &mut buf[n..];
-        offset += n as u64;
-    }
-    Ok(())
 }
 
 fn open_part_file(path: &Path) -> io::Result<Option<std::fs::File>> {

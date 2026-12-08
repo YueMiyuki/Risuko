@@ -3,7 +3,7 @@ mod client;
 mod connector;
 mod cookies;
 mod decompress;
-pub mod doh;
+mod doh;
 mod error;
 mod into_url;
 mod proxy;
@@ -20,16 +20,16 @@ pub use connector::{
 };
 pub use cookies::Jar;
 pub use doh::{DohConfig, DohResolver};
-pub use error::{Error, Result};
+pub use error::Error;
 pub use into_url::IntoUrl;
 pub use proxy::{NoProxy, Proxy};
 pub use redirect::Policy;
 pub use request::RequestBuilder;
-pub use resolver::{set_global_resolver, Addrs, GaiResolver, Resolve, Resolving};
+pub use resolver::{set_global_resolver, Addrs, Resolve, Resolving};
 pub use response::Response;
 
 pub use http::header;
-pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+pub use http::{HeaderValue, Method, StatusCode};
 pub use url::Url;
 
 pub fn file_stream_body_with_progress<F>(

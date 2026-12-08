@@ -5,7 +5,7 @@ use num_bigint::BigUint;
 use rand::{Rng, RngExt};
 use sha1::{Digest, Sha1};
 
-use super::rc4::Rc4;
+use risuko_util::Rc4;
 
 const P_HEX: &str = concat!(
     "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1",

@@ -128,10 +128,6 @@ impl RpcClient {
             Err(e) => EngineStatus::Unreachable(e.to_string()),
         }
     }
-
-    pub async fn is_engine_running(&self) -> bool {
-        self.engine_status().await.is_present()
-    }
 }
 
 #[derive(Debug)]
@@ -165,8 +161,9 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let client = RpcClient::new_with_host("127.0.0.1", port, None);
-        assert_eq!(client.engine_status().await, EngineStatus::NotRunning);
-        assert!(!client.is_engine_running().await);
+        let status = client.engine_status().await;
+        assert_eq!(status, EngineStatus::NotRunning);
+        assert!(!status.is_present());
     }
 
     #[tokio::test]
@@ -176,12 +173,10 @@ mod tests {
         let missing = RpcClient::new_with_host("127.0.0.1", port, None);
         let right = RpcClient::new_with_host("127.0.0.1", port, Some("right-secret".into()));
 
-        assert!(matches!(
-            wrong.engine_status().await,
-            EngineStatus::AuthFailed(_)
-        ));
-        assert!(wrong.is_engine_running().await);
-        assert!(wrong.engine_status().await.problem().is_some());
+        let wrong_status = wrong.engine_status().await;
+        assert!(matches!(wrong_status, EngineStatus::AuthFailed(_)));
+        assert!(wrong_status.is_present());
+        assert!(wrong_status.problem().is_some());
         assert!(matches!(
             missing.engine_status().await,
             EngineStatus::AuthFailed(_)

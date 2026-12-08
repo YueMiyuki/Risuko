@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::sftp_wire::{
-    FileAttributes, OpenFlags, RawSftpSession, SftpError, StatusCode, LIMITS_EXT,
-};
+use super::sftp_wire::{OpenFlags, RawSftpSession, SftpError, StatusCode, LIMITS_EXT};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use risuko_bt::limiter::Throttle;
 use russh::client;
@@ -492,7 +490,7 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
     }
 
     let handle: Arc<[u8]> = sftp
-        .open(remote_path, OpenFlags::READ, FileAttributes::empty())
+        .open(remote_path, OpenFlags::READ)
         .await
         .map_err(|e| format!("SFTP open failed: {e}"))?
         .handle

@@ -1,6 +1,5 @@
 {
 	"title": "المشاركة",
-	"mode": "وضع المشاركة",
 	"login-required-title": "سجّل الدخول لمشاركة الملفات",
 	"login-required-description": "تتطلب مشاركة الملفات عبر P2P حسابًا. سجّل الدخول لإرسال الملفات واستلامها بأمان.",
 	"send": "إرسال",
@@ -12,7 +11,6 @@
 	"generate-code": "إنشاء رمز",
 	"remove": "إزالة",
 	"empty-hint": "أضف ملفات أو مجلدًا لبدء المشاركة.",
-	"selected-files": "الملفات المحددة",
 	"selected-count": "تم تحديد {{count}}",
 	"preparing-hint": "جارٍ تجهيز ملفاتك…",
 	"waiting-hint": "شارك الرمز أو الرابط مع المستلم.",
@@ -26,9 +24,7 @@
 	"copy-code": "نسخ الرمز",
 	"copy-url": "نسخ الرابط",
 	"copied": "تم النسخ إلى الحافظة",
-	"qr-alt": "رمز QR لرابط المشاركة",
 	"qr-hint": "امسحه ضوئيًا لفتحه على جهاز آخر",
-	"unsupported-source": "تعذّرت إضافة بعض الملفات. اختر ملفات من التخزين الداخلي.",
 	"receive-title": "استلام الملفات",
 	"receive-description": "أدخل رمز الجهاز، أو افتح رابط مشاركة من المرسل.",
 	"code-placeholder": "أدخل الرمز",
@@ -54,7 +50,5 @@
 	"status-completed": "مكتمل",
 	"status-terminated": "تم الإنهاء",
 	"status-error": "فشل",
-	"status-cancelled": "ملغى",
-	"tools": "الأدوات",
-	"health-description": "تشغيل فحوصات الاتصال والبيئة."
+	"status-cancelled": "ملغى"
 }
