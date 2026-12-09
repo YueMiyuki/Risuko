@@ -1,8 +1,9 @@
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::{
-    canvas, div, fill, point, px, relative, rgb, size, App, Bounds, Div, Hsla, ParentElement as _,
-    PathBuilder, Styled as _,
+    canvas, div, fill, point, px, relative, rgb, size, App, Bounds, Div, Hsla,
+    InteractiveElement as _, ParentElement as _, PathBuilder, Pixels, Styled as _,
+    TestSupportExt as _,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::{
@@ -16,6 +17,13 @@ use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::widgets::{card_box, progress_bar, ChartFrame};
 
 const SPEED_HISTORY_WINDOW: usize = 60;
+const SPEED_CHART_HEIGHT: f32 = 104.0;
+const SPEED_CHART_BOTTOM_PAD: f32 = 4.0;
+
+fn series_point_y(frame: &ChartFrame, val: u64, scale_max: u64) -> Pixels {
+    let norm = (val as f32 / scale_max.max(1) as f32).clamp(0.0, 1.0);
+    frame.plot_top + px(frame.plot_h * (1.0 - norm))
+}
 
 fn paint_aligned_series(
     frame: &ChartFrame,
@@ -31,12 +39,10 @@ fn paint_aligned_series(
     let slice = &values[values.len() - len..];
     let denom = (SPEED_HISTORY_WINDOW - 1) as f32;
     let start_offset = SPEED_HISTORY_WINDOW - len;
-    let max_f = scale_max.max(1) as f32;
     let mut pb = PathBuilder::stroke(px(1.75));
     for (i, &val) in slice.iter().enumerate() {
         let x = frame.bounds.origin.x + px(frame.width * ((start_offset + i) as f32 / denom));
-        let norm = (val as f32 / max_f).clamp(0.0, 1.0);
-        let y = frame.plot_top + px(frame.plot_h - norm * (frame.plot_h - 4.0) - 2.0);
+        let y = series_point_y(frame, val, scale_max);
         if i == 0 {
             pb.move_to(point(x, y));
         } else {
@@ -59,32 +65,38 @@ fn render_speed_plot(
     let dl_col: Hsla = rgb(0x39d353).into();
     let ul_col = palette.primary;
     let grid_col = palette.border;
-    let chart_canvas = div().flex_1().min_w_0().h(px(104.)).child(
-        canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let frame = ChartFrame::compute(bounds, 0.0);
-                frame.paint_grid(&[0.0, 0.5, 1.0], grid_col, window);
-                for idx in 0..=6 {
-                    let x = frame.bounds.origin.x + px(frame.width * (idx as f32 / 6.0));
-                    let mut vline = PathBuilder::stroke(px(1.)).dash_array(&[px(3.), px(3.)]);
-                    vline.move_to(point(x, frame.plot_top));
-                    vline.line_to(point(x, frame.plot_top + px(frame.plot_h)));
-                    if let Ok(path) = vline.build() {
-                        window.paint_path(path, grid_col);
+    let chart_canvas = div()
+        .id("detail-speed-canvas")
+        .w_full()
+        .h(px(SPEED_CHART_HEIGHT))
+        .flex_shrink_0()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let frame = ChartFrame::compute(bounds, SPEED_CHART_BOTTOM_PAD);
+                    frame.paint_grid(&[0.0, 0.5, 1.0], grid_col, window);
+                    for idx in 0..=6 {
+                        let x = frame.bounds.origin.x + px(frame.width * (idx as f32 / 6.0));
+                        let mut vline = PathBuilder::stroke(px(1.)).dash_array(&[px(3.), px(3.)]);
+                        vline.move_to(point(x, frame.plot_top));
+                        vline.line_to(point(x, frame.plot_top + px(frame.plot_h)));
+                        if let Ok(path) = vline.build() {
+                            window.paint_path(path, grid_col);
+                        }
                     }
-                }
-                if uploads {
-                    paint_aligned_series(&frame, &ul_pts, scale_max, ul_col, window);
-                }
-                paint_aligned_series(&frame, &dl_pts, scale_max, dl_col, window);
-            },
+                    if uploads {
+                        paint_aligned_series(&frame, &ul_pts, scale_max, ul_col, window);
+                    }
+                    paint_aligned_series(&frame, &dl_pts, scale_max, dl_col, window);
+                },
+            )
+            .size_full(),
         )
-        .size_full(),
-    );
+        .test_support();
     let y_axis = v_flex()
         .w(px(64.))
-        .h(px(104.))
+        .h(px(SPEED_CHART_HEIGHT))
         .flex_shrink_0()
         .justify_between()
         .items_end()
@@ -446,4 +458,108 @@ pub(super) fn render_activity(
     }
     col.child(render_progress_section(&model.task, t, palette, cx))
         .child(render_activity_stats(&model.task, t, palette, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        div, point, px, size, AppContext as _, Bounds, Context, IntoElement, Render,
+        TestAppContext, Window, WindowBounds, WindowOptions,
+    };
+    use risuko_core::i18n::I18n;
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::ui::model::{TaskDetailModel, TaskItem};
+    use crate::ui::theme::RisukoPalette;
+
+    struct ActivityHarness {
+        model: TaskDetailModel,
+        i18n: I18n,
+    }
+
+    impl Render for ActivityHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = RisukoPalette::current(cx);
+            div().w(px(620.)).p(px(16.)).child(render_activity(
+                &self.model,
+                false,
+                &self.i18n,
+                palette,
+                cx,
+            ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn speed_plot_canvas_preserves_explicit_height_and_width(cx: &mut TestAppContext) {
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(640.), px(480.)),
+            ))),
+            ..Default::default()
+        };
+        let task = TaskItem::from_value(&json!({
+            "gid": "g1",
+            "status": "active",
+            "totalLength": "5368709120",
+            "completedLength": "14617149",
+            "downloadSpeed": "7370000",
+            "connections": "16",
+            "files": [{ "path": "/dl/5GB.zip", "length": "5368709120", "completedLength": "14617149" }]
+        }));
+        let model = TaskDetailModel {
+            task,
+            peers: Vec::new(),
+            options: Value::Null,
+            download_history: vec![1_000_000, 3_500_000, 7_370_000],
+            upload_history: Vec::new(),
+            piece_grid: Vec::new(),
+        };
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(opts, cx, |_, cx| {
+                cx.new(|_| ActivityHarness {
+                    model,
+                    i18n: I18n::new("en-US"),
+                })
+            })
+            .expect("open window")
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let canvas_el = window
+                .try_find("detail-speed-canvas")
+                .expect("detail-speed-canvas must exist");
+            let bounds = canvas_el.bounds();
+            assert!(
+                f32::from(bounds.size.width) >= 400.0,
+                "canvas width collapsed: {:?}",
+                bounds
+            );
+            assert!(
+                (f32::from(bounds.size.height) - SPEED_CHART_HEIGHT).abs() <= 1.0,
+                "canvas height collapsed: {:?}",
+                bounds
+            );
+        })
+        .expect("check speed plot bounds");
+    }
+
+    #[test]
+    fn series_point_y_maps_speed_range_onto_plot_frame() {
+        let bounds = Bounds::new(
+            point(px(10.), px(20.)),
+            size(px(480.), px(SPEED_CHART_HEIGHT)),
+        );
+        let frame = ChartFrame::compute(bounds, SPEED_CHART_BOTTOM_PAD);
+        assert_eq!(f32::from(frame.plot_top), 24.0);
+        assert_eq!(frame.plot_h, 96.0);
+        assert_eq!(f32::from(series_point_y(&frame, 100, 100)), 24.0);
+        assert_eq!(f32::from(series_point_y(&frame, 50, 100)), 72.0);
+        assert_eq!(f32::from(series_point_y(&frame, 0, 100)), 120.0);
+    }
 }
