@@ -33,6 +33,7 @@
 		"default-client-off",
 		"proxy",
 		"purge-record-on-start",
+		"refresh-in-background",
 		"resume-all-when-app-launched",
 		"rpc-host",
 		"run-mode",

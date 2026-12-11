@@ -117,11 +117,18 @@ impl ReorderPage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowMotion {
+    Live,
+    Paused,
+}
+
 pub struct TaskRowProps<'a> {
     pub task: &'a TaskItem,
     pub selected: bool,
     pub files_collapsed: bool,
     pub density: TaskDensity,
+    pub motion: RowMotion,
     pub reorder: Option<(ReorderPage, usize)>,
     pub suppress_click: Option<Rc<Cell<bool>>>,
 }
@@ -658,7 +665,8 @@ fn render_row_header(
     cx: &App,
 ) -> Div {
     let task = props.task;
-    let should_pulse = matches!(task.status, TaskStatus::Active { seeding: false })
+    let should_pulse = props.motion == RowMotion::Live
+        && matches!(task.status, TaskStatus::Active { seeding: false })
         && (task.download_speed > 0 || task.upload_speed > 0);
     let display_name = if task.name.is_empty() {
         t.t("task.get-task-name")

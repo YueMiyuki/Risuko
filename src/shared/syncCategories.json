@@ -47,7 +47,8 @@
 				"tray-speedometer",
 				"show-progress-bar",
 				"task-list-style",
-				"sidebar-collapsed"
+				"sidebar-collapsed",
+				"refresh-in-background"
 			]
 		},
 		{

@@ -1390,3 +1390,53 @@ fn ux_parity_round_2_preferences_layout_and_stats(cx: &mut TestAppContext) {
     })
     .expect("check preferences and stats layout");
 }
+
+#[gpui_kit::test]
+fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    assert_eq!(
+        core.get_config()
+            .expect("initial cfg")
+            .get("refresh-in-background")
+            .and_then(serde_json::Value::as_bool),
+        Some(false)
+    );
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sw-refresh-in-background").is_some());
+        window.click("sw-refresh-in-background", cx);
+        window.render_frame(cx);
+    })
+    .expect("enable refresh-in-background");
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        core.get_config()
+            .expect("enabled cfg")
+            .get("refresh-in-background")
+            .and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("sw-refresh-in-background", cx);
+        window.render_frame(cx);
+    })
+    .expect("disable refresh-in-background");
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        core.get_config()
+            .expect("disabled cfg")
+            .get("refresh-in-background")
+            .and_then(serde_json::Value::as_bool),
+        Some(false)
+    );
+}

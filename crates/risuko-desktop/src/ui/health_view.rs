@@ -21,6 +21,7 @@ use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
 
+use super::model::{BackgroundRefreshMode, DesktopConfig};
 use super::motion::{inline_presence, mo_enter, spinning_icon, EnterPreset};
 use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::toast;
@@ -71,6 +72,7 @@ pub struct HealthView {
     now_ms: u64,
     poll: PollState,
     poll_gen: u64,
+    background_refresh: BackgroundRefreshMode,
     on_open_pref: BoxUiActionArg<String>,
     on_open_logs: BoxUiAction,
 }
@@ -88,6 +90,7 @@ impl HealthView {
         on_open_pref: impl Fn(String, &mut Window, &mut App) + 'static,
         on_open_logs: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
+        let background_refresh = DesktopConfig::load(&core).background_refresh;
         Self {
             core,
             report: None,
@@ -99,8 +102,29 @@ impl HealthView {
             now_ms: current_epoch_ms(),
             poll: PollState::Hidden,
             poll_gen: 0,
+            background_refresh,
             on_open_pref: Box::new(on_open_pref),
             on_open_logs: Box::new(on_open_logs),
+        }
+    }
+
+    pub fn set_background_refresh(&mut self, mode: BackgroundRefreshMode) {
+        self.background_refresh = mode;
+    }
+
+    pub fn refresh_if_stale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.poll == PollState::Hidden {
+            return;
+        }
+        self.now_ms = current_epoch_ms();
+        let stale = self
+            .report
+            .as_ref()
+            .is_none_or(|r| self.now_ms.saturating_sub(r.generated_at_ms) >= 15_000);
+        if !self.loading_all && !self.restarting_engine && stale {
+            self.run_check(None, false, window, cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -121,11 +145,13 @@ impl HealthView {
                         if v.poll_gen != gen || v.poll == PollState::Hidden {
                             return false;
                         }
-                        v.now_ms = current_epoch_ms();
-                        if trigger_refresh && !v.loading_all && !v.restarting_engine {
-                            v.run_check(None, false, window, cx);
-                        } else {
-                            cx.notify();
+                        if v.background_refresh.should_refresh_window(window) {
+                            v.now_ms = current_epoch_ms();
+                            if trigger_refresh && !v.loading_all && !v.restarting_engine {
+                                v.run_check(None, false, window, cx);
+                            } else {
+                                cx.notify();
+                            }
                         }
                         true
                     })

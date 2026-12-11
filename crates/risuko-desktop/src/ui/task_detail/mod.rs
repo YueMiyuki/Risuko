@@ -22,7 +22,9 @@ use risuko_core::RisukoCore;
 use serde_json::{Map, Value};
 
 use crate::ui::action::{Dispatch, WorkspaceAction};
-use crate::ui::model::{TaskDetailModel, TaskItem, TaskStatus, TaskToggleOp};
+use crate::ui::model::{
+    BackgroundRefreshMode, DesktopConfig, TaskDetailModel, TaskItem, TaskStatus, TaskToggleOp,
+};
 use crate::ui::motion::{mo_enter, EnterPreset};
 use crate::ui::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_outcome, spawn_core_result, CoreOutcome};
@@ -65,6 +67,7 @@ pub struct TaskDetailPanel {
     inline_mode: bool,
     poll_running: bool,
     closed: bool,
+    background_refresh: BackgroundRefreshMode,
     dispatch: Dispatch,
     on_close: BoxUiAction,
     on_mutated: BoxUiAction,
@@ -105,6 +108,7 @@ impl TaskDetailPanel {
         } else {
             (None, BTreeSet::new(), 0)
         };
+        let background_refresh = DesktopConfig::load(&core).background_refresh;
         let mut panel = Self {
             core,
             gid,
@@ -120,6 +124,7 @@ impl TaskDetailPanel {
             inline_mode: false,
             poll_running: false,
             closed: false,
+            background_refresh,
             dispatch,
             on_close: Box::new(on_close),
             on_mutated: Box::new(on_mutated),
@@ -144,6 +149,10 @@ impl TaskDetailPanel {
 
     pub fn set_inline_mode(&mut self, inline: bool) {
         self.inline_mode = inline;
+    }
+
+    pub fn set_background_refresh(&mut self, mode: BackgroundRefreshMode) {
+        self.background_refresh = mode;
     }
 
     pub fn stop_polling(&mut self) {
@@ -183,10 +192,12 @@ impl TaskDetailPanel {
                         p.poll_running = false;
                         return false;
                     }
-                    if p.pending_refresh.is_none() {
-                        p.refresh(w, cx);
-                    } else {
-                        cx.notify();
+                    if p.background_refresh.should_refresh_window(w) {
+                        if p.pending_refresh.is_none() {
+                            p.refresh(w, cx);
+                        } else {
+                            cx.notify();
+                        }
                     }
                     true
                 })

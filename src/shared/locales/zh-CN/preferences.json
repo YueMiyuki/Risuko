@@ -407,5 +407,7 @@
 	"task-list-style-compact": "紧凑",
 	"task-list-style-card": "卡片",
 	"sidebar-collapsed": "收起侧边栏",
-	"sidebar-collapsed-description": "侧边栏仅显示图标。"
+	"sidebar-collapsed-description": "侧边栏仅显示图标。",
+	"refresh-in-background": "后台刷新界面",
+	"refresh-in-background-description": "即使窗口不在屏幕最前，也持续更新进度条和其他界面组件。"
 }

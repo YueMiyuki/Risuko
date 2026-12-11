@@ -407,5 +407,7 @@
 	"task-list-style-compact": "Compact",
 	"task-list-style-card": "Cards",
 	"sidebar-collapsed": "Collapse sidebar",
-	"sidebar-collapsed-description": "Show icons only in the sidebar."
+	"sidebar-collapsed-description": "Show icons only in the sidebar.",
+	"refresh-in-background": "Refresh UI in background",
+	"refresh-in-background-description": "Keep updating progress bars and other UI components even when the window is not in front."
 }

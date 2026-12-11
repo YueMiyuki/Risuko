@@ -37,6 +37,7 @@ use crate::shell::{
     protocol_handlers::{self, DefaultProtocolClients},
 };
 use crate::ui::dialogs::modals::{render_script_approval_body, script_approval_copy};
+use crate::ui::model::BackgroundRefreshMode;
 use crate::ui::motion::page_swap;
 use crate::ui::theme::RisukoPalette;
 use crate::ui::toast::{self, spawn_core_result};
@@ -820,19 +821,33 @@ impl PreferencesView {
         );
     }
 
+    fn has_active_upload_jobs(&self) -> bool {
+        self.tab == PreferenceTab::CloudSinks
+            && self
+                .upload_jobs
+                .iter()
+                .any(|j| matches!(j.status.as_str(), "active" | "queued"))
+    }
+
+    pub fn refresh_active_uploads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_active_upload_jobs() {
+            self.refresh_cloud_sinks_data(window, cx);
+        }
+    }
+
     fn start_upload_jobs_poller(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            let should_poll = this
-                .read_with(cx, |v, _| {
-                    v.tab == PreferenceTab::CloudSinks
-                        && v.upload_jobs
-                            .iter()
-                            .any(|j| matches!(j.status.as_str(), "active" | "queued"))
+            let alive = this
+                .update_in(cx, |v, w, cx| {
+                    let mode = BackgroundRefreshMode::from_value(&v.config);
+                    if v.has_active_upload_jobs() && mode.should_refresh_window(w) {
+                        v.refresh_cloud_sinks_data(w, cx);
+                    }
                 })
-                .unwrap_or(false);
-            if should_poll {
-                let _ = this.update_in(cx, |v, w, cx| v.refresh_cloud_sinks_data(w, cx));
+                .is_ok();
+            if !alive {
+                break;
             }
         })
         .detach();

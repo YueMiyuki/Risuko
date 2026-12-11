@@ -543,6 +543,13 @@ const RAW_ENTRIES: &[RawEntry] = &[
         Availability::Desktop,
     ),
     entry(
+        "preferences.refresh-in-background",
+        "preferences.refresh-in-background",
+        PreferenceTab::Appearance,
+        "window",
+        Availability::Desktop,
+    ),
+    entry(
         "preferences.hide-app-menu",
         "preferences.hide-app-menu",
         PreferenceTab::Appearance,
@@ -1938,6 +1945,18 @@ mod tests {
         let android = search_preferences("clipboard", &i18n, false);
         assert!(!desktop.is_empty());
         assert!(android.is_empty());
+
+        let bg_desktop = search_preferences("refresh in background", &i18n, true);
+        assert!(bg_desktop
+            .iter()
+            .any(|e| e.target == "preferences.refresh-in-background"
+                && e.tab == PreferenceTab::Appearance
+                && e.section == "window"
+                && e.desktop_only));
+        let bg_android = search_preferences("refresh in background", &i18n, false);
+        assert!(bg_android
+            .iter()
+            .all(|e| e.target != "preferences.refresh-in-background"));
     }
 
     #[test]
