@@ -1,0 +1,64 @@
+name: Sync dev with main
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  DEV_BRANCH: dev
+
+concurrency:
+  group: sync-dev-${{ github.repository }}
+
+jobs:
+  sync:
+    name: Merge main into dev
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Merge into dev
+        run: |
+          set -euo pipefail
+          if [[ "$DEV_BRANCH" == "$BRANCH" ]] || ! git ls-remote --exit-code --heads origin "$DEV_BRANCH" >/dev/null; then
+            echo "::notice::No separate $DEV_BRANCH branch to sync"
+            exit 0
+          fi
+          git fetch origin "$BRANCH" "$DEV_BRANCH"
+          main_sha="$(git rev-parse "origin/$BRANCH")"
+          if git merge-base --is-ancestor "$main_sha" "origin/$DEV_BRANCH"; then
+            echo "$DEV_BRANCH already contains $BRANCH"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --detach "origin/$DEV_BRANCH"
+          if git merge --no-edit -m "chore: merge $BRANCH into $DEV_BRANCH" "$main_sha"; then
+            if git push origin "HEAD:$DEV_BRANCH"; then
+              exit 0
+            fi
+          else
+            git merge --abort
+          fi
+          pr_branch="sync/$BRANCH-into-$DEV_BRANCH"
+          git push --force origin "$main_sha:refs/heads/$pr_branch"
+          if [[ -n "$(gh pr list --base "$DEV_BRANCH" --head "$pr_branch" --state open --json number --jq '.[].number')" ]]; then
+            exit 0
+          fi
+          gh pr create --base "$DEV_BRANCH" --head "$pr_branch" \
+            --title "chore: merge $BRANCH into $DEV_BRANCH" \
+            --body "Brings $DEV_BRANCH up to date with $BRANCH so pull requests from $DEV_BRANCH only list new commits. Opened because the merge conflicted or the direct push was rejected. Merge it with a merge commit."
