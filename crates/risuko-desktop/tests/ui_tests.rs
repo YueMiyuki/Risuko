@@ -763,6 +763,59 @@ fn actions_push_toast_notifications(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn seeding_preferences_preserve_inactive_limits(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    core.runtime_handle()
+        .block_on(core.save_preference(json!({ "seed-ratio": 2.5, "seed-time": 45 }), true))
+        .expect("save initial limits");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+
+    let before_save = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-preferences", cx);
+            window.render_frame(cx);
+            window.click("pref-tab-advanced", cx);
+            window.render_frame(cx);
+            window.click("pref-search-box", cx);
+            window.input("seed ratio", cx);
+            window.render_frame(cx);
+            window.click("pref-hit-0", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("cb-keep-seeding").is_none());
+            assert!(window.try_find("pref-seeding-limits").is_none());
+            window.click("sw-enable-seeding", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("pref-seeding-limits").is_some());
+            window.click("cb-keep-seeding", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("pref-seeding-limits").is_none());
+            window.click("sw-enable-seeding", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("cb-keep-seeding").is_none());
+            window.click("sw-enable-seeding", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("cb-keep-seeding").is_some());
+            assert!(window.try_find("pref-seeding-limits").is_none());
+            let prev = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            window.click("pref-save-all", cx);
+            prev
+        })
+        .expect("search, toggle and save seeding preferences");
+    assert_eq!(
+        wait_for_toast(cx, handle, before_save).kind,
+        ToastKind::Success
+    );
+    let cfg = core.get_config().expect("saved config");
+    assert_eq!(cfg["enable-seeding"], true);
+    assert_eq!(cfg["keep-seeding"], true);
+    assert_eq!(cfg["seed-ratio"], 2.5);
+    assert_eq!(cfg["seed-time"], 45);
+}
+
+#[gpui_kit::test]
 fn preference_restart_engine_vs_app_relaunch(cx: &mut TestAppContext) {
     struct StopEngineOnDrop(Arc<RisukoCore>);
     impl Drop for StopEngineOnDrop {

@@ -3651,6 +3651,45 @@ mod tests {
         assert!(!core.search_preferences("proxy", true).is_empty());
     }
 
+    #[tokio::test]
+    async fn seeding_switches_preserve_saved_limits_across_restarts() {
+        use risuko_engine::engine::options::SeedGoal;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_root(tmp.path().to_path_buf());
+        let core = RisukoCore::boot_with_paths(paths.clone(), false).unwrap();
+        let saved_goal = || {
+            let cfg = ConfigManager::with_dir(paths.config_dir.clone()).unwrap();
+            EngineOptions::from_config(cfg.get_system_config(), cfg.get_user_config()).seed_goal()
+        };
+        assert_eq!(saved_goal(), SeedGoal::Off);
+        for (patch, expected) in [
+            (
+                json!({ "enable-seeding": true }),
+                SeedGoal::Limited {
+                    ratio: 1.0,
+                    minutes: 0,
+                },
+            ),
+            (
+                json!({ "keep-seeding": true, "seed-ratio": 2.5, "seed-time": 45 }),
+                SeedGoal::Forever,
+            ),
+            (json!({ "enable-seeding": false }), SeedGoal::Off),
+            (json!({ "enable-seeding": true }), SeedGoal::Forever),
+            (
+                json!({ "keep-seeding": false }),
+                SeedGoal::Limited {
+                    ratio: 2.5,
+                    minutes: 45,
+                },
+            ),
+        ] {
+            core.save_preference(patch, true).await.unwrap();
+            assert_eq!(saved_goal(), expected);
+        }
+    }
+
     #[test]
     fn dropping_last_arc_on_own_tokio_worker_does_not_panic() {
         let tmp = tempfile::tempdir().unwrap();

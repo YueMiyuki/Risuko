@@ -10594,6 +10594,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_disabled_inherited_torrent_completes_without_a_seeding_event() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        mgr.change_global_option(
+            [
+                ("keep-seeding".into(), Value::Bool(true)),
+                ("seed-ratio".into(), Value::from(2)),
+                ("seed-time".into(), Value::from(20)),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .await;
+        let mut events = mgr.events.subscribe();
+        let (gid, _) = add_complete_torrent_with_rule(&mgr, dir.path(), &[]).await;
+        wait_for("the torrent to complete without seeding", async || {
+            mgr.update_progress().await;
+            seeding_state(&mgr, &gid).await == (TaskStatus::Complete, false)
+        })
+        .await;
+        let mut completions = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                EngineEvent::BtDownloadComplete { seeding, .. } => {
+                    completions.push(("bt", seeding))
+                }
+                EngineEvent::DownloadComplete { seeded, .. } => completions.push(("done", seeded)),
+                _ => {}
+            }
+        }
+        assert_eq!(completions, [("bt", false), ("done", false)]);
+    }
+
+    #[tokio::test]
+    async fn switching_from_forever_to_limited_applies_the_saved_goal_to_a_running_torrent() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        mgr.change_global_option(
+            [
+                ("enable-seeding".into(), Value::Bool(true)),
+                ("keep-seeding".into(), Value::Bool(true)),
+                ("seed-time".into(), Value::from(1)),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .await;
+        let gid = seed_complete_torrent(&mgr, dir.path(), &[]).await;
+        mgr.tasks
+            .write()
+            .await
+            .iter_mut()
+            .find(|t| t.gid == gid)
+            .unwrap()
+            .seeded_ms = 60_000;
+        mgr.update_progress().await;
+        assert_eq!(seeding_state(&mgr, &gid).await, (TaskStatus::Active, true));
+        mgr.change_global_option(
+            [("keep-seeding".into(), Value::from("false"))]
+                .into_iter()
+                .collect(),
+        )
+        .await;
+        mgr.update_progress().await;
+        assert_eq!(
+            seeding_state(&mgr, &gid).await,
+            (TaskStatus::Complete, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_submitted_seed_time_overrides_global_off_until_the_task_reverts_to_global() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let gid = seed_complete_torrent(&mgr, dir.path(), &[("seed-time", "45")]).await;
+        let reset = ["keep-seeding", "seed-ratio", "seed-time"]
+            .into_iter()
+            .map(|key| (key.into(), Value::Null))
+            .collect();
+        mgr.update_task(
+            &gid,
+            TaskPatch {
+                options: Some(reset),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        mgr.update_progress().await;
+        assert_eq!(
+            seeding_state(&mgr, &gid).await,
+            (TaskStatus::Complete, false)
+        );
+    }
+
+    #[tokio::test]
     async fn a_torrent_seeder_stops_when_its_rule_turns_seeding_off() {
         let (mgr, dir) = make_test_manager_with_engine().await;
         switch_seeding(&mgr, true).await;
