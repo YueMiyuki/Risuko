@@ -834,6 +834,7 @@ impl RisukoCore {
             "usenet-profiles",
             "usenet-archive-limits",
             "usenet-cleanup-mode",
+            "enable-seeding",
             "keep-seeding",
             "m3u8-output-format",
         ] {
@@ -1806,8 +1807,7 @@ impl RisukoCore {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         mgr.pause(gid).await?;
         let mut opts = Map::new();
-        opts.insert("seed-time".into(), Value::String("0".into()));
-        opts.insert("seed-ratio".into(), Value::String("0".into()));
+        crate::utils::seeding_rule::SeedingRule::NoSeed.apply_to_options(&mut opts);
         mgr.change_option(gid, opts).await?;
         let _ = mgr.save_session().await;
         self.policies.clear_seeding_notified(gid);
@@ -3649,6 +3649,45 @@ mod tests {
         assert!(cfg.get("rpc-secret").and_then(Value::as_str).is_some());
         assert!(!core.i18n().t("app:yes").is_empty());
         assert!(!core.search_preferences("proxy", true).is_empty());
+    }
+
+    #[tokio::test]
+    async fn seeding_switches_preserve_saved_limits_across_restarts() {
+        use risuko_engine::engine::options::SeedGoal;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_root(tmp.path().to_path_buf());
+        let core = RisukoCore::boot_with_paths(paths.clone(), false).unwrap();
+        let saved_goal = || {
+            let cfg = ConfigManager::with_dir(paths.config_dir.clone()).unwrap();
+            EngineOptions::from_config(cfg.get_system_config(), cfg.get_user_config()).seed_goal()
+        };
+        assert_eq!(saved_goal(), SeedGoal::Off);
+        for (patch, expected) in [
+            (
+                json!({ "enable-seeding": true }),
+                SeedGoal::Limited {
+                    ratio: 1.0,
+                    minutes: 0,
+                },
+            ),
+            (
+                json!({ "keep-seeding": true, "seed-ratio": 2.5, "seed-time": 45 }),
+                SeedGoal::Forever,
+            ),
+            (json!({ "enable-seeding": false }), SeedGoal::Off),
+            (json!({ "enable-seeding": true }), SeedGoal::Forever),
+            (
+                json!({ "keep-seeding": false }),
+                SeedGoal::Limited {
+                    ratio: 2.5,
+                    minutes: 45,
+                },
+            ),
+        ] {
+            core.save_preference(patch, true).await.unwrap();
+            assert_eq!(saved_goal(), expected);
+        }
     }
 
     #[test]

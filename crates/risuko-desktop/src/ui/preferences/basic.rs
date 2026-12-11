@@ -19,7 +19,7 @@ use crate::ui::widgets::{card_box, BtnSize, IconBtn, UiBtn};
 use crate::ui::{control_input, control_select, control_textarea, prompt_directory};
 
 use super::helpers::{
-    cfg_str, checkbox_row, field_column, field_column_icon, fields_row, section_card, toggle_row,
+    cfg_str, field_column, field_column_icon, fields_row, section_card, toggle_row,
     SectionHeaderSpec, FILE_CATEGORIES,
 };
 use super::state::{make_input, set_input_value, RoutingRuleDraft};
@@ -478,38 +478,76 @@ impl PreferencesView {
         )
     }
 
+    fn render_seeding_controls(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let enabled = self.draft.flag("enable-seeding");
+        let mut controls = v_flex().w_full().gap(px(8.)).child(toggle_row(
+            "sw-enable-seeding",
+            t.t("preferences.enable-seeding"),
+            None,
+            enabled,
+            palette,
+            cx,
+            cx.listener(|v, val: &bool, _, cx| {
+                v.draft.set_flag("enable-seeding", *val);
+                cx.notify();
+            }),
+        ));
+        if !enabled {
+            return controls;
+        }
+        controls = controls.child(self.draft_checkbox_row(
+            "cb-keep-seeding",
+            "keep-seeding",
+            t.t("preferences.keep-seeding"),
+            None,
+            palette,
+            cx,
+        ));
+        if self.draft.flag("keep-seeding") {
+            return controls;
+        }
+        controls
+            .child(
+                fields_row(cx)
+                    .id("pref-seeding-limits")
+                    .test_support()
+                    .child(field_column(
+                        t.t("preferences.seed-ratio"),
+                        None,
+                        control_input(&self.basic_inputs.seed_ratio, palette).into_any_element(),
+                        palette,
+                    ))
+                    .child(field_column(
+                        format!(
+                            "{} ({})",
+                            t.t("preferences.seed-time"),
+                            t.t("preferences.seed-time-unit")
+                        ),
+                        None,
+                        control_input(&self.basic_inputs.seed_time, palette).into_any_element(),
+                        palette,
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(sp(12.))
+                    .text_color(palette.text_2)
+                    .child(t.t("preferences.seeding-limits-hint")),
+            )
+    }
+
     fn render_basic_bt_section(
         &self,
         t: &I18n,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let keep_seeding = self.draft.flag("keep-seeding");
-        let keep_seeding_row = checkbox_row(
-            "cb-keep-seeding",
-            t.t("preferences.keep-seeding"),
-            None,
-            keep_seeding,
-            palette,
-            cx,
-            cx.listener(|v, val: &bool, w, cx| {
-                let on = *val;
-                v.draft.set_flag("keep-seeding", on);
-                if on {
-                    if v.basic_inputs.seed_time.read(cx).value().trim() == "0"
-                        || v.basic_inputs.seed_time.read(cx).value().trim().is_empty()
-                    {
-                        set_input_value(&v.basic_inputs.seed_time, "525600", w, cx);
-                    }
-                } else {
-                    set_input_value(&v.basic_inputs.seed_ratio, "0", w, cx);
-                    set_input_value(&v.basic_inputs.seed_time, "0", w, cx);
-                }
-                cx.notify();
-            }),
-        );
-
-        let mut body = v_flex()
+        let body = v_flex()
             .w_full()
             .gap(px(8.))
             .child(self.draft_checkbox_row(
@@ -528,31 +566,9 @@ impl PreferencesView {
                 palette,
                 cx,
             ))
-            .child(keep_seeding_row);
+            .child(self.render_seeding_controls(t, palette, cx));
 
-        if keep_seeding {
-            body = body.child(
-                fields_row(cx)
-                    .child(field_column(
-                        t.t("preferences.seed-ratio"),
-                        None,
-                        control_input(&self.basic_inputs.seed_ratio, palette).into_any_element(),
-                        palette,
-                    ))
-                    .child(field_column(
-                        format!(
-                            "{} ({})",
-                            t.t("preferences.seed-time"),
-                            t.t("preferences.seed-time-unit")
-                        ),
-                        None,
-                        control_input(&self.basic_inputs.seed_time, palette).into_any_element(),
-                        palette,
-                    )),
-            );
-        }
-
-        body = body.child(field_column_icon(
+        let body = body.child(field_column_icon(
             IconName::ArrowUp,
             t.t("preferences.bt-upload-rate-limit"),
             Some(t.t("preferences.bt-upload-rate-limit-tips")),
@@ -585,7 +601,7 @@ impl PreferencesView {
                 subtitle: None,
                 highlighted: self.is_highlighted("preferences.bt-save-metadata")
                     || self.is_highlighted("preferences.bt-force-encryption")
-                    || self.is_highlighted("preferences.keep-seeding")
+                    || self.is_highlighted("preferences.enable-seeding")
                     || self.is_highlighted("preferences.bt-upload-rate-limit"),
                 action: None,
             },
