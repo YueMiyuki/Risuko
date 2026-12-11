@@ -479,17 +479,32 @@ impl PreferencesView {
         cx: &mut Context<Self>,
     ) -> Div {
         let sidebar_collapsed = cfg_bool(&self.config, "sidebar-collapsed", false);
-        let mut body = v_flex().w_full().gap(px(6.)).child(checkbox_row(
-            "sw-sidebar-collapsed",
-            t.t("preferences.sidebar-collapsed"),
-            Some(t.t("preferences.sidebar-collapsed-description")),
-            sidebar_collapsed,
-            palette,
-            cx,
-            cx.listener(|v, val: &bool, w, cx| {
-                v.save_immediate_patch(json!({ "sidebar-collapsed": *val }), w, cx);
-            }),
-        ));
+        let refresh_in_bg = cfg_bool(&self.config, "refresh-in-background", false);
+        let mut body = v_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(checkbox_row(
+                "sw-sidebar-collapsed",
+                t.t("preferences.sidebar-collapsed"),
+                Some(t.t("preferences.sidebar-collapsed-description")),
+                sidebar_collapsed,
+                palette,
+                cx,
+                cx.listener(|v, val: &bool, w, cx| {
+                    v.save_immediate_patch(json!({ "sidebar-collapsed": *val }), w, cx);
+                }),
+            ))
+            .child(checkbox_row(
+                "sw-refresh-in-background",
+                t.t("preferences.refresh-in-background"),
+                Some(t.t("preferences.refresh-in-background-description")),
+                refresh_in_bg,
+                palette,
+                cx,
+                cx.listener(|v, val: &bool, w, cx| {
+                    v.save_immediate_patch(json!({ "refresh-in-background": *val }), w, cx);
+                }),
+            ));
 
         #[cfg(not(target_os = "macos"))]
         {
@@ -530,6 +545,7 @@ impl PreferencesView {
                 subtitle: None,
                 highlighted: self.is_highlighted("preferences.appearance-window")
                     || self.is_highlighted("preferences.sidebar-collapsed")
+                    || self.is_highlighted("preferences.refresh-in-background")
                     || self.is_highlighted("preferences.hide-app-menu")
                     || self.is_highlighted("preferences.tray-speedometer"),
                 action: None,

@@ -166,6 +166,7 @@ pub fn user_defaults() -> Map<String, Value> {
     );
     m.insert("rpc-host".into(), json!("127.0.0.1"));
     m.insert("purge-record-on-start".into(), json!(false));
+    m.insert("refresh-in-background".into(), json!(false));
     m.insert("resume-all-when-app-launched".into(), json!(false));
     m.insert("run-mode".into(), json!(1));
     m.insert("show-progress-bar".into(), json!(true));
@@ -316,6 +317,7 @@ mod tests {
         assert_eq!(user.get("rpc-host").unwrap(), "127.0.0.1");
         assert_eq!(user.get("m3u8-output-format").unwrap(), "ts");
         assert_eq!(user.get("purge-record-on-start").unwrap(), false);
+        assert_eq!(user.get("refresh-in-background").unwrap(), false);
         assert_eq!(user.get("doh-provider").unwrap(), "cloudflare");
     }
 

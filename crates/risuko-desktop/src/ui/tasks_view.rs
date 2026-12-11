@@ -21,11 +21,11 @@ use risuko_core::utils::format::{bytes_to_size_precision, format_progress_percen
 use risuko_core::{TaskSortBy, TaskViewFilter};
 
 use super::action::{Dispatch, WorkspaceAction};
-use super::model::{filter_title_key, sort_label_key, TaskItem};
+use super::model::{filter_title_key, sort_label_key, BackgroundRefreshMode, TaskItem};
 use super::motion::{
     inline_presence, mo_enter, popover_presence, risuko_ease_out, smooth_px, EnterPreset,
 };
-use super::task_row::{render_task_row, DraggedTasks, ReorderPage, TaskRowProps};
+use super::task_row::{render_task_row, DraggedTasks, ReorderPage, RowMotion, TaskRowProps};
 use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::widgets::{
     dropdown_menu, loading_overlay, DropdownOption, DropdownSpec, IconBtn, UiBtn,
@@ -54,6 +54,7 @@ pub struct TasksViewProps<'a> {
     pub page: usize,
     pub page_size: usize,
     pub density: TaskDensity,
+    pub background_refresh: BackgroundRefreshMode,
     pub search_input: &'a Entity<InputState>,
     pub can_reorder: bool,
     pub open_menu: Option<TaskToolbarMenu>,
@@ -968,6 +969,12 @@ fn render_task_list(
         2.
     }));
 
+    let row_motion = if props.background_refresh.should_refresh_window(window) {
+        RowMotion::Live
+    } else {
+        RowMotion::Paused
+    };
+
     for (index, task) in current_page.iter().enumerate() {
         let gid_b = task.gid.clone();
         let rb = row_bounds.clone();
@@ -977,6 +984,7 @@ fn render_task_list(
                 selected: props.selected.contains(&task.gid),
                 files_collapsed: props.collapsed_files.contains(&task.gid),
                 density: props.density,
+                motion: row_motion,
                 reorder: reorder.clone().map(|page| (page, index)),
                 suppress_click: Some(suppress_click.clone()),
             },

@@ -407,5 +407,7 @@
 	"task-list-style-compact": "精簡",
 	"task-list-style-card": "卡片",
 	"sidebar-collapsed": "收合側邊欄",
-	"sidebar-collapsed-description": "側邊欄只顯示圖示。"
+	"sidebar-collapsed-description": "側邊欄只顯示圖示。",
+	"refresh-in-background": "背景重新整理介面",
+	"refresh-in-background-description": "即使視窗不在螢幕最前，也持續更新進度條和其他介面元件。"
 }

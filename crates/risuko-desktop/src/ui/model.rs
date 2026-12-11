@@ -545,6 +545,33 @@ pub enum AppMenuMode {
     Hidden,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundRefreshMode {
+    ForegroundOnly,
+    AllowBackground,
+}
+
+impl BackgroundRefreshMode {
+    pub fn from_value(cfg: &Value) -> Self {
+        if cfg_bool(cfg, "refresh-in-background", false) {
+            Self::AllowBackground
+        } else {
+            Self::ForegroundOnly
+        }
+    }
+
+    pub fn should_refresh_window(self, window: &gpui_kit::Window) -> bool {
+        self.should_refresh(window.is_window_active(), window.is_visible())
+    }
+
+    pub fn should_refresh(self, window_active: bool, window_visible: bool) -> bool {
+        match self {
+            Self::ForegroundOnly => window_active,
+            Self::AllowBackground => window_active || window_visible,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DesktopConfig {
     pub run_mode: i64,
@@ -555,6 +582,7 @@ pub struct DesktopConfig {
     pub tray_speedometer: SpeedometerMode,
     pub progress_bar: ProgressBarMode,
     pub app_menu: AppMenuMode,
+    pub background_refresh: BackgroundRefreshMode,
     pub task_notification: NotifyMode,
     pub delete_confirm: DeleteConfirm,
     pub new_task_show_downloading: bool,
@@ -631,6 +659,7 @@ impl DesktopConfig {
             } else {
                 AppMenuMode::Visible
             },
+            background_refresh: BackgroundRefreshMode::from_value(cfg),
             task_notification: if cfg_bool(cfg, "task-notification", true) {
                 NotifyMode::Enabled
             } else {
@@ -1106,7 +1135,10 @@ fn parse_trackers(bt: Option<&Value>) -> Vec<String> {
 mod tests {
     use serde_json::json;
 
-    use super::{format_epoch_local, TaskItem, TaskProtocol, TaskStatus, TaskToggleOp};
+    use super::{
+        format_epoch_local, BackgroundRefreshMode, DesktopConfig, TaskItem, TaskProtocol,
+        TaskStatus, TaskToggleOp,
+    };
 
     #[test]
     fn formats_start_at_epoch_seconds() {
@@ -1177,5 +1209,27 @@ mod tests {
             bt.copy_uri.as_deref(),
             Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=movie.mkv")
         );
+    }
+
+    #[test]
+    fn background_refresh_mode_defaults_off_and_gates_inactive_windows() {
+        let default_cfg = DesktopConfig::from_value(&json!({}));
+        assert_eq!(
+            default_cfg.background_refresh,
+            BackgroundRefreshMode::ForegroundOnly
+        );
+        assert!(BackgroundRefreshMode::ForegroundOnly.should_refresh(true, true));
+        assert!(BackgroundRefreshMode::ForegroundOnly.should_refresh(true, false));
+        assert!(!BackgroundRefreshMode::ForegroundOnly.should_refresh(false, true));
+        assert!(!BackgroundRefreshMode::ForegroundOnly.should_refresh(false, false));
+
+        let enabled_cfg = DesktopConfig::from_value(&json!({ "refresh-in-background": true }));
+        assert_eq!(
+            enabled_cfg.background_refresh,
+            BackgroundRefreshMode::AllowBackground
+        );
+        assert!(BackgroundRefreshMode::AllowBackground.should_refresh(true, true));
+        assert!(BackgroundRefreshMode::AllowBackground.should_refresh(false, true));
+        assert!(!BackgroundRefreshMode::AllowBackground.should_refresh(false, false));
     }
 }

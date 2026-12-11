@@ -15,8 +15,8 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, px, AnyElement, AppContext as _, Context, Entity, ExternalPaths, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers,
+    div, hsla, px, ActivityGuard, AnyElement, AppContext as _, Context, Entity, ExternalPaths,
+    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, WeakEntity, Window, WindowControlArea,
 };
@@ -44,8 +44,8 @@ use super::dialogs::schedule::{MissedScheduleDialogView, ScheduleDialogView};
 use super::health_view::HealthView;
 use super::log_inspector::LogInspectorView;
 use super::model::{
-    AppMenuMode, DeleteConfirm, DesktopConfig, SidebarLayout, SpeedometerMode, TaskItem,
-    TaskStatus, TaskToggleOp, TaskViewState,
+    AppMenuMode, BackgroundRefreshMode, DeleteConfirm, DesktopConfig, SidebarLayout,
+    SpeedometerMode, TaskItem, TaskStatus, TaskToggleOp, TaskViewState,
 };
 use super::motion::{inline_presence, modal_presence, overlay_opacity, page_swap, sheet_presence};
 use super::preferences_view::{PreferencesCallbacks, PreferencesView};
@@ -168,6 +168,15 @@ struct PendingAddTask {
     files: Vec<String>,
 }
 
+struct InitialViewState {
+    section: NavSection,
+    criteria: TaskListCriteria,
+    page: usize,
+    page_size: usize,
+    page_map: HashMap<String, usize>,
+    pending_update: Option<updater::UpdateInfo>,
+}
+
 #[derive(Default, Clone, Copy)]
 struct TabByteTotals {
     total: u64,
@@ -195,6 +204,7 @@ pub struct WorkspaceView {
     page_map: HashMap<String, usize>,
     task_action_loading: Option<String>,
     density: TaskDensity,
+    background_refresh: BackgroundRefreshMode,
     open_toolbar_menu: Option<TaskToolbarMenu>,
     refresh_spin_at: Option<Instant>,
     tasks: Vec<TaskItem>,
@@ -226,6 +236,7 @@ pub struct WorkspaceView {
     pending_add_task: Option<PendingAddTask>,
     pending_script_approvals: VecDeque<(String, String)>,
     poll_running: bool,
+    app_nap_guard: Option<ActivityGuard>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -353,7 +364,63 @@ impl WorkspaceView {
                     cx.notify();
                 }
             }),
+            cx.observe_window_activation(window, |this, w, cx| {
+                this.handle_window_focus_or_visibility_change(w, cx);
+            }),
+            cx.observe_window_visibility(window, |this, _, w, cx| {
+                this.handle_window_focus_or_visibility_change(w, cx);
+            }),
         ]
+    }
+
+    fn load_initial_view_state(
+        core: &RisukoCore,
+        search_input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> InitialViewState {
+        let view_state = TaskViewState::load(core);
+        let sort_by = view_state.parsed_sort_by();
+        let sort_dir = if view_state.sort_asc {
+            SortDir::Asc
+        } else {
+            SortDir::Desc
+        };
+        let default_page = view_state
+            .page_map
+            .get(TaskViewState::filter_key(TaskViewFilter::All))
+            .copied()
+            .unwrap_or(1)
+            .max(1);
+        let (saved_ws, pending_update) = Self::restore_saved_inputs(search_input, window, cx);
+        let section = saved_ws
+            .as_ref()
+            .map(|s| s.section)
+            .unwrap_or(NavSection::Tasks);
+        let filter = saved_ws
+            .as_ref()
+            .map(|s| s.filter)
+            .unwrap_or(TaskViewFilter::All);
+        let page = saved_ws
+            .as_ref()
+            .map(|s| s.page.max(1))
+            .unwrap_or(default_page);
+        let tag = saved_ws.as_ref().and_then(|s| s.selected_tag.clone());
+        let query = saved_ws.map(|s| s.search).unwrap_or_default();
+        InitialViewState {
+            section,
+            criteria: TaskListCriteria {
+                filter,
+                query,
+                tag,
+                sort_by,
+                sort_dir,
+            },
+            page,
+            page_size: view_state.page_size,
+            page_map: view_state.page_map,
+            pending_update,
+        }
     }
 
     pub fn new(core: Arc<RisukoCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -374,63 +441,30 @@ impl WorkspaceView {
         let (share_view, stats_view, health_view, preferences_view) =
             build_child_views(&core, &weak, window, cx);
         let subs = Self::build_subscriptions(&search_input, window, cx);
-
-        let view_state = TaskViewState::load(&core);
-        let init_sort_by = view_state.parsed_sort_by();
-        let init_sort_dir = if view_state.sort_asc {
-            SortDir::Asc
-        } else {
-            SortDir::Desc
-        };
-        let init_page = view_state
-            .page_map
-            .get(TaskViewState::filter_key(TaskViewFilter::All))
-            .copied()
-            .unwrap_or(1)
-            .max(1);
-        let (saved_ws, pending_update) = Self::restore_saved_inputs(&search_input, window, cx);
-        let init_section = saved_ws
-            .as_ref()
-            .map(|s| s.section)
-            .unwrap_or(NavSection::Tasks);
-        let init_filter = saved_ws
-            .as_ref()
-            .map(|s| s.filter)
-            .unwrap_or(TaskViewFilter::All);
-        let init_page = saved_ws
-            .as_ref()
-            .map(|s| s.page.max(1))
-            .unwrap_or(init_page);
-        let init_tag = saved_ws.as_ref().and_then(|s| s.selected_tag.clone());
-        let init_query = saved_ws.map(|s| s.search).unwrap_or_default();
+        let init = Self::load_initial_view_state(&core, &search_input, window, cx);
 
         let mut ws = Self {
             core,
             focus_handle: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
             detail_focus: cx.focus_handle(),
-            section: init_section,
+            section: init.section,
             sidebar_layout: cfg.sidebar_layout,
-            filter: init_filter,
-            tasks_criteria: TaskListCriteria {
-                filter: init_filter,
-                query: init_query,
-                tag: init_tag.clone(),
-                sort_by: init_sort_by,
-                sort_dir: init_sort_dir,
-            },
+            filter: init.criteria.filter,
+            selected_tag: init.criteria.tag.clone(),
+            sort_by: init.criteria.sort_by,
+            sort_dir: init.criteria.sort_dir,
+            tasks_criteria: init.criteria,
             refresh_seq: 0,
             last_top_pill_y: 0.0,
             last_bottom_pill_y: 0.0,
-            selected_tag: init_tag,
-            sort_by: init_sort_by,
-            sort_dir: init_sort_dir,
-            page: init_page,
+            page: init.page,
             pending_filter_page: None,
-            page_size: view_state.page_size,
-            page_map: view_state.page_map,
+            page_size: init.page_size,
+            page_map: init.page_map,
             task_action_loading: None,
             density: cfg.density,
+            background_refresh: cfg.background_refresh,
             open_toolbar_menu: None,
             refresh_spin_at: None,
             tasks: Vec::new(),
@@ -462,11 +496,12 @@ impl WorkspaceView {
             pending_add_task: None,
             pending_script_approvals: VecDeque::new(),
             poll_running: false,
+            app_nap_guard: None,
             _subscriptions: subs,
         };
         windows::register_main_window(window.window_handle(), weak, cx);
         windows::install_shell_runtime(ws.core.clone(), cx);
-        ws.finish_boot_setup(pending_update, window, cx);
+        ws.finish_boot_setup(init.pending_update, window, cx);
         ws
     }
 
@@ -538,6 +573,55 @@ impl WorkspaceView {
         self.health_view.update(cx, |h, cx| {
             h.set_visible(next == NavSection::Health, window, cx)
         });
+        self.sync_background_refresh_guard(window, cx);
+    }
+
+    fn has_live_background_activity(&self) -> bool {
+        self.poll_running
+            || self.counts.active > 0
+            || self.counts.pending_waiting() > 0
+            || self.detail.is_open()
+            || self.section == NavSection::Health
+    }
+
+    fn sync_background_refresh_guard(&mut self, window: &Window, cx: &Context<Self>) {
+        let needed = self.background_refresh == BackgroundRefreshMode::AllowBackground
+            && window.is_visible()
+            && !window.is_window_active()
+            && self.has_live_background_activity();
+        if needed {
+            if self.app_nap_guard.is_none() {
+                self.app_nap_guard = Some(
+                    cx.background_executor()
+                        .prevent_app_nap("Refreshing visible window in background"),
+                );
+            }
+        } else {
+            self.app_nap_guard = None;
+        }
+    }
+
+    fn handle_window_focus_or_visibility_change(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_background_refresh_guard(window, cx);
+        if self.background_refresh.should_refresh_window(window) {
+            if self.counts.active > 0 || self.counts.pending_waiting() > 0 {
+                self.refresh_tasks(window, cx);
+                self.refresh_open_detail(window, cx);
+            }
+            if self.section == NavSection::Health {
+                self.health_view
+                    .update(cx, |h, cx| h.refresh_if_stale(window, cx));
+            }
+            if self.section == NavSection::Preferences {
+                self.preferences_view
+                    .update(cx, |p, cx| p.refresh_active_uploads(window, cx));
+            }
+        }
+        cx.notify();
     }
 
     fn refresh_open_detail(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -674,9 +758,16 @@ impl WorkspaceView {
             self.legal_accepted = cfg.legal_accepted;
             self.sidebar_layout = cfg.sidebar_layout;
             self.density = cfg.density;
+            self.background_refresh = cfg.background_refresh;
             self.engine_mode = cfg.engine_mode;
+            self.health_view
+                .update(cx, |h, _| h.set_background_refresh(cfg.background_refresh));
+            if let Some(panel) = self.detail.value() {
+                panel.update(cx, |p, _| p.set_background_refresh(cfg.background_refresh));
+            }
             os_services::set_macos_activation_policy(cfg.run_mode, true);
         }
+        self.sync_background_refresh_guard(window, cx);
         let ph = self.core.i18n().t("task.filter-placeholder");
         self.search_input
             .update(cx, |s, cx| s.set_placeholder(ph, window, cx));
@@ -687,6 +778,7 @@ impl WorkspaceView {
             return;
         }
         self.poll_running = true;
+        self.sync_background_refresh_guard(window, cx);
         cx.spawn_in(window, async move |this, cx| loop {
             let interval = this
                 .read_with(cx, |ws, _| {
@@ -700,12 +792,13 @@ impl WorkspaceView {
             let keep = this
                 .update_in(cx, |ws, w, cx| {
                     if ws.counts.active > 0 || ws.counts.pending_waiting() > 0 {
-                        if w.is_window_active() {
+                        if ws.background_refresh.should_refresh_window(w) {
                             ws.refresh_tasks(w, cx);
                         }
                         true
                     } else {
                         ws.poll_running = false;
+                        ws.sync_background_refresh_guard(w, cx);
                         false
                     }
                 })
@@ -771,6 +864,7 @@ impl WorkspaceView {
         download_speed: u64,
         upload_speed: u64,
         counts: [u64; 6],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.download_speed = download_speed;
@@ -792,7 +886,11 @@ impl WorkspaceView {
             stopped,
             scheduled,
         };
-        cx.notify();
+        self.ensure_active_poll(window, cx);
+        self.sync_background_refresh_guard(window, cx);
+        if self.background_refresh.should_refresh_window(window) {
+            cx.notify();
+        }
     }
 
     pub(crate) fn handle_ui_core_event(
@@ -825,7 +923,7 @@ impl WorkspaceView {
                     num_completed,
                     num_stopped_error,
                 ];
-                self.apply_global_stat(download_speed, upload_speed, c, cx);
+                self.apply_global_stat(download_speed, upload_speed, c, window, cx);
             }
             CoreEvent::DownloadStarted { name, .. } => {
                 self.toast_task_name("task.download-start-message", &name, window, cx);
@@ -2519,6 +2617,7 @@ impl WorkspaceView {
                 move |w, cx| {
                     let _ = w1.update(cx, |ws, cx| {
                         ws.detail.begin_close();
+                        ws.sync_background_refresh_guard(w, cx);
                         ws.focus_handle.focus(w, cx);
                         cx.notify();
                     });
@@ -2529,6 +2628,7 @@ impl WorkspaceView {
             )
         });
         self.detail = OverlaySlot::Open(panel);
+        self.sync_background_refresh_guard(window, cx);
         if window.viewport_size().width < px(1100.0) {
             self.detail_focus.focus(window, cx);
         }
@@ -2902,6 +3002,7 @@ impl WorkspaceView {
                     page: self.page,
                     page_size: self.page_size,
                     density: self.density,
+                    background_refresh: self.background_refresh,
                     search_input: &self.search_input,
                     can_reorder: self.can_reorder(cx),
                     open_menu: self.open_toolbar_menu,
@@ -2993,6 +3094,7 @@ impl WorkspaceView {
                                 p.update(cx, |p, _| p.stop_polling());
                             }
                             ws.detail.begin_close();
+                            ws.sync_background_refresh_guard(w, cx);
                             ws.focus_handle.focus(w, cx);
                             cx.notify();
                         });
@@ -3266,6 +3368,7 @@ impl WorkspaceView {
                     p.update(cx, |p, _| p.stop_polling());
                 }
                 self.detail.begin_close();
+                self.sync_background_refresh_guard(w, cx);
                 self.focus_handle.focus(w, cx);
                 cx.notify();
             }
@@ -3438,5 +3541,180 @@ fn push_error_toast(
         );
     } else {
         toast::error_for(text, duration, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use gpui_kit::{
+        px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext,
+        VisualTestContext, WindowBounds, WindowOptions, WindowVisibility,
+    };
+    use risuko_core::paths::AppPaths;
+    use risuko_core::runtime_policies::CoreEvent;
+    use risuko_core::RisukoCore;
+    use serde_json::json;
+
+    use crate::shell::{app_menu, ShellBus};
+    use crate::ui::model::BackgroundRefreshMode;
+
+    use super::WorkspaceView;
+
+    fn open_test_workspace(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Arc<RisukoCore>,
+        AnyWindowHandle,
+        Entity<WorkspaceView>,
+    ) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(dir.path().to_path_buf()), false)
+                .expect("boot core");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|s| s.local_addr())
+            .map_or(16898, |a| a.port());
+        let c = core.clone();
+        core.runtime_handle().block_on(async move {
+            let _ = c
+                .save_preference(
+                    json!({ "legal-accepted": true, "rpc-listen-port": port }),
+                    true,
+                )
+                .await;
+        });
+
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                gpui_kit::point(px(0.), px(0.)),
+                size(px(1024.), px(768.)),
+            ))),
+            ..Default::default()
+        };
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(ShellBus::new());
+            app_menu::install_app_menus_and_keys(cx, &core.i18n(), false);
+            gpui_kit::open_window(opts, cx, |window, cx| {
+                cx.new(|cx| WorkspaceView::new(core.clone(), window, cx))
+            })
+            .expect("open window")
+        });
+        cx.run_until_parked();
+        (dir, core, handle, view)
+    }
+
+    fn emit_active_stat(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<WorkspaceView>,
+    ) {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |ws, cx| {
+                ws.handle_ui_core_event(
+                    CoreEvent::GlobalStatUpdated {
+                        download_speed: 1024,
+                        upload_speed: 0,
+                        num_active: 1,
+                        num_waiting: 0,
+                        num_paused: 0,
+                        num_stopped: 0,
+                        num_scheduled: 0,
+                        num_completed: 0,
+                        num_stopped_error: 0,
+                        progress: 0.25,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .expect("emit active stat");
+    }
+
+    #[gpui_kit::test]
+    fn active_poll_respects_background_refresh_mode_and_window_visibility(cx: &mut TestAppContext) {
+        let (_dir, core, handle, view) = open_test_workspace(cx);
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+
+        vcx.deactivate_window();
+        emit_active_stat(&mut vcx, handle, &view);
+        let seq_before_inactive = vcx.update(|_, cx| {
+            let ws = view.read(cx);
+            assert_eq!(ws.background_refresh, BackgroundRefreshMode::ForegroundOnly);
+            assert!(ws.poll_running);
+            assert!(ws.app_nap_guard.is_none());
+            ws.refresh_seq
+        });
+        vcx.executor().advance_clock(Duration::from_secs(2));
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).refresh_seq),
+            seq_before_inactive,
+            "inactive window should not poll tasks when refresh-in-background is off"
+        );
+
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| view.read(cx).refresh_seq) > seq_before_inactive,
+            "activating window should immediately refresh tasks"
+        );
+
+        let c_enable = core.clone();
+        core.runtime_handle().block_on(async move {
+            let _ = c_enable
+                .save_preference(json!({ "refresh-in-background": true }), true)
+                .await;
+        });
+        vcx.deactivate_window();
+        vcx.update(|window, cx| {
+            view.update(cx, |ws, cx| ws.sync_config_ui(window, cx));
+        });
+        emit_active_stat(&mut vcx, handle, &view);
+        let seq_before_bg = vcx.update(|_, cx| {
+            let ws = view.read(cx);
+            assert_eq!(
+                ws.background_refresh,
+                BackgroundRefreshMode::AllowBackground
+            );
+            assert!(ws.app_nap_guard.is_some());
+            ws.refresh_seq
+        });
+        vcx.executor().advance_clock(Duration::from_secs(2));
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| view.read(cx).refresh_seq) > seq_before_bg,
+            "inactive visible window should keep polling tasks when refresh-in-background is on"
+        );
+
+        vcx.simulate_visibility_change(WindowVisibility::Hidden);
+        vcx.run_until_parked();
+        emit_active_stat(&mut vcx, handle, &view);
+        let seq_before_hidden = vcx.update(|_, cx| {
+            let ws = view.read(cx);
+            assert!(ws.app_nap_guard.is_none());
+            ws.refresh_seq
+        });
+        vcx.executor().advance_clock(Duration::from_secs(2));
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| view.read(cx).refresh_seq),
+            seq_before_hidden,
+            "hidden window should pause polling even when refresh-in-background is on"
+        );
+
+        vcx.simulate_visibility_change(WindowVisibility::Visible);
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| view.read(cx).refresh_seq) > seq_before_hidden,
+            "becoming visible again should immediately refresh tasks"
+        );
     }
 }
