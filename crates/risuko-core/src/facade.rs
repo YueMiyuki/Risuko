@@ -563,16 +563,20 @@ impl RisukoCore {
         }
     }
 
-    pub async fn restart_engine(self: &Arc<Self>) -> Result<(), String> {
-        let stop_res = self.stop_engine().await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let start_res = self.start_engine().await;
-        match (stop_res, start_res) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(stop_err), Ok(())) => Err(stop_err),
-            (Ok(()), Err(start_err)) => Err(start_err),
-            (Err(stop_err), Err(start_err)) => Err(format!("{stop_err}; {start_err}")),
-        }
+    pub fn restart_engine<'a>(
+        self: &'a Arc<Self>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            let stop_res = self.stop_engine().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let start_res = self.start_engine().await;
+            match (stop_res, start_res) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(stop_err), Ok(())) => Err(stop_err),
+                (Ok(()), Err(start_err)) => Err(start_err),
+                (Err(stop_err), Err(start_err)) => Err(format!("{stop_err}; {start_err}")),
+            }
+        })
     }
 
     pub async fn reset_session(self: &Arc<Self>) -> Result<(), String> {

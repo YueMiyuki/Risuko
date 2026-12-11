@@ -9,7 +9,9 @@ use gpui_kit::SystemNotification;
 use gpui_kit::{ActivityGuard, App};
 
 pub const RUN_MODE_STANDARD: i64 = 1;
+#[cfg(target_os = "macos")]
 pub const RUN_MODE_TRAY: i64 = 2;
+#[cfg(target_os = "macos")]
 pub const RUN_MODE_HIDE_TRAY: i64 = 3;
 
 const AUTOSTART_APP_NAME: &str = "Risuko";
@@ -650,7 +652,7 @@ async fn send_linux_notification(
         let id = format!("risuko-{}-{seq}", std::process::id());
         let notif = Notification::new(title)
             .body(body)
-            .icon(PortalIcon::with_names(&["app.risuko.Risuko"]));
+            .icon(PortalIcon::with_names(["app.risuko.Risuko"]));
         return proxy
             .add_notification(&id, notif)
             .await
