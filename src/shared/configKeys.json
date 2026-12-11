@@ -20,6 +20,7 @@
 		"engine-mode",
 		"hide-app-menu",
 		"history-directories",
+		"enable-seeding",
 		"keep-seeding",
 		"last-check-update-time",
 		"last-sync-tracker-time",

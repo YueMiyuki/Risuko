@@ -18,7 +18,7 @@ use super::error_code::classify_error;
 use super::events::{EngineEvent, EventBroadcaster};
 use super::http;
 use super::media;
-use super::options::EngineOptions;
+use super::options::{json_bool, parse_seed_ratio, parse_seed_time, EngineOptions, SeedGoal};
 use super::part_claim::RESERVED_PARTS_OPTION;
 use super::routing::{resolve_routing, strip_part_suffix, TaskRoutingRule};
 use super::session::SessionManager;
@@ -465,7 +465,10 @@ fn apply_task_patch(
     }
 
     let mut options_need_restart = false;
-    if let Some(opts) = patch_options {
+    if let Some(mut opts) = patch_options {
+        if matches!(task.kind, TaskKind::Ed2k | TaskKind::Torrent) {
+            normalize_seed_limits(&mut opts, Some(&task.options));
+        }
         for (k, v) in opts {
             if v.is_null() {
                 if UPDATE_RESTART_OPTION_KEYS.contains(&k.as_str()) && task.options.contains_key(&k)
@@ -963,22 +966,14 @@ async fn begin_ed2k_seeding(
     worker_epoch: u64,
     path: &Path,
 ) -> bool {
-    let is_current = active
-        .read()
-        .await
-        .get(gid)
-        .is_some_and(|ad| ad.epoch == worker_epoch);
-    if !is_current {
-        return false;
-    }
-    let (g_manual, g_seed_time, g_seed_ratio) = {
-        let options = options.read().await;
-        (
-            options.keep_seeding(),
-            options.seed_time(),
-            options.seed_ratio(),
-        )
+    let uploaded = {
+        let active = active.read().await;
+        let Some(ad) = active.get(gid).filter(|ad| ad.epoch == worker_epoch) else {
+            return false;
+        };
+        ad.ed2k_upload.as_ref().map(|upload| upload.uploaded())
     };
+    let global = options.read().await.seed_goal();
     let mut tasks = tasks.write().await;
     let Some(task) = tasks
         .iter_mut()
@@ -986,7 +981,10 @@ async fn begin_ed2k_seeding(
     else {
         return false;
     };
-    if !resolve_seed_goal(&task.options, g_manual, g_seed_time, g_seed_ratio).0 {
+    if let Some(uploaded) = uploaded {
+        task.upload_length = uploaded;
+    }
+    if !should_seed(task, global) {
         return false;
     }
     start_seeding(task);
@@ -2604,6 +2602,7 @@ impl TaskManager {
             .resolve_routing_for_task(&options, &filename_hint)
             .await;
         options.insert("dir".into(), Value::String(dir.clone()));
+        normalize_seed_limits(&mut options, None);
         let merged = self.options.read().await.merge_task_options(&options);
 
         let mut task = DownloadTask::new_torrent(gid.clone(), dir.clone(), tag, options.clone());
@@ -2974,6 +2973,7 @@ impl TaskManager {
             .resolve_routing_for_task(&options, &filename_hint)
             .await;
         options.insert("dir".into(), Value::String(dir.clone()));
+        normalize_seed_limits(&mut options, None);
         let merged = self.options.read().await.merge_task_options(&options);
 
         let mut task = DownloadTask::new_torrent(gid.clone(), dir.clone(), tag, options.clone());
@@ -3319,9 +3319,10 @@ impl TaskManager {
     pub async fn add_ed2k_task(
         &self,
         uri: &str,
-        options: Map<String, Value>,
+        mut options: Map<String, Value>,
     ) -> Result<String, String> {
         let link = super::ed2k::parse_ed2k_link(uri)?;
+        normalize_seed_limits(&mut options, None);
         let gid = generate_gid();
         let file_name = link.file_name.clone();
         let file_size = link.file_size;
@@ -3827,6 +3828,9 @@ impl TaskManager {
                 self.spawn_m3u8_download(task, merged);
                 self.send_download_start(&task.gid);
             } else if task.kind == TaskKind::Ed2k {
+                if finish_seeding_if_due(task, options_snapshot.seed_goal(), &self.events) {
+                    continue;
+                }
                 task.status = TaskStatus::Active;
                 resume_seed_clock(task, crate::engine::util::now_ms());
                 self.spawn_ed2k_download(task);
@@ -4959,14 +4963,11 @@ impl TaskManager {
         }
 
         {
-            let (g_manual, g_seed_time, g_seed_ratio, bt_create_subfolder_default) = {
+            let (global_seed_goal, bt_create_subfolder_default) = {
                 let opts = self.options.read().await;
-                let csub_default = opts.get_bool("bt-create-subfolder").unwrap_or(true);
                 (
-                    opts.keep_seeding(),
-                    opts.seed_time(),
-                    opts.seed_ratio(),
-                    csub_default,
+                    opts.seed_goal(),
+                    opts.get_bool("bt-create-subfolder").unwrap_or(true),
                 )
             };
 
@@ -5020,15 +5021,9 @@ impl TaskManager {
                                 task.upload_speed = upload.speed();
                                 if task.seeder {
                                     task.connections = upload.peers();
-                                    if seeding_should_end(task, g_manual, g_seed_time, g_seed_ratio)
-                                    {
-                                        task.status = TaskStatus::Complete;
-                                        clear_seeding(task);
+                                    if !should_seed(task, global_seed_goal) {
+                                        finish_seeding(task, &self.events);
                                         ad.cancel_token.cancel();
-                                        self.events.send(EngineEvent::DownloadComplete {
-                                            gid: task.gid.clone(),
-                                            seeded: true,
-                                        });
                                         continue;
                                     }
                                 }
@@ -5279,12 +5274,16 @@ impl TaskManager {
                             to_stamp.push(task.gid.clone());
                         }
 
-                        let (keep, _, _) =
-                            resolve_seed_goal(&task.options, g_manual, g_seed_time, g_seed_ratio);
-                        let downloaded = !seeds_in_place(&task.options);
-
-                        if stats.is_finished && !task.seeder && task.status == TaskStatus::Active {
-                            if keep {
+                        if !stats.is_finished || task.status != TaskStatus::Active {
+                            continue;
+                        }
+                        if task.seeder {
+                            if finish_seeding_if_due(task, global_seed_goal, &self.events) {
+                                halted.push(task.gid.clone());
+                            }
+                        } else {
+                            let downloaded = !seeds_in_place(&task.options);
+                            if should_seed(task, global_seed_goal) {
                                 start_seeding(task);
                                 if downloaded {
                                     self.events.send(EngineEvent::BtDownloadComplete {
@@ -5307,20 +5306,6 @@ impl TaskManager {
                                         seeded: false,
                                     });
                                 }
-                            }
-                        }
-
-                        if task.seeder
-                            && seeding_should_end(task, g_manual, g_seed_time, g_seed_ratio)
-                        {
-                            task.status = TaskStatus::Complete;
-                            clear_seeding(task);
-                            halted.push(task.gid.clone());
-                            if downloaded {
-                                self.events.send(EngineEvent::DownloadComplete {
-                                    gid: task.gid.clone(),
-                                    seeded: true,
-                                });
                             }
                         }
                     } else {
@@ -5687,12 +5672,18 @@ impl TaskManager {
         tracing::info!("[task:{}] Resuming", gid);
         let resumable =
             |status: &TaskStatus| matches!(status, TaskStatus::Paused | TaskStatus::Error);
+        let global_seed_goal = self.options.read().await.seed_goal();
         let is_torrent = {
-            let tasks = self.tasks.read().await;
+            let mut tasks = self.tasks.write().await;
             let task = tasks
-                .iter()
+                .iter_mut()
                 .find(|t| t.gid == gid && resumable(&t.status))
                 .ok_or_else(|| format!("Task {} not found or not paused", gid))?;
+            if task.status == TaskStatus::Paused
+                && finish_seeding_if_due(task, global_seed_goal, &self.events)
+            {
+                return Ok(());
+            }
             task.kind == TaskKind::Torrent
         };
 
@@ -6934,14 +6925,10 @@ impl TaskManager {
             if task.seeder && requests_stop_seeding(&opts, &task.options) {
                 // The engine torrent is paused after tasks.write() is released to avoid nesting torrent-engine locks
                 stop_seeding = true;
-                clear_seeding(task);
-                task.status = TaskStatus::Complete;
-                if !seeds_in_place(&task.options) {
-                    self.events.send(EngineEvent::DownloadComplete {
-                        gid: task.gid.clone(),
-                        seeded: true,
-                    });
-                }
+                finish_seeding(task, &self.events);
+            }
+            if matches!(task.kind, TaskKind::Ed2k | TaskKind::Torrent) {
+                normalize_seed_limits(&mut opts, Some(&task.options));
             }
             let touches_limits = ["max-download-limit", "max-upload-limit"]
                 .iter()
@@ -7257,6 +7244,7 @@ impl TaskManager {
         }
 
         let mut torrent_to_resume = Vec::new();
+        let global_seed_goal = self.options.read().await.seed_goal();
         {
             let mut tasks = self.tasks.write().await;
             for (gid, kind) in &active_p2p {
@@ -7269,6 +7257,9 @@ impl TaskManager {
                 task.error_code = None;
                 task.error_message = None;
                 if *kind == TaskKind::Torrent {
+                    if finish_seeding_if_due(task, global_seed_goal, &self.events) {
+                        continue;
+                    }
                     task.status = TaskStatus::Active;
                     resume_seed_clock(task, crate::engine::util::now_ms());
                     torrent_to_resume.push(gid.clone());
@@ -8203,13 +8194,18 @@ impl TaskManager {
     }
 
     pub async fn unpause_all(&self) {
-        let torrent_gids: HashSet<String> = {
-            let tasks = self.tasks.read().await;
-            tasks
-                .iter()
-                .filter(|t| t.status == TaskStatus::Paused && t.kind == TaskKind::Torrent)
-                .map(|t| t.gid.clone())
-                .collect()
+        let global_seed_goal = self.options.read().await.seed_goal();
+        let torrent_gids = {
+            let mut tasks = self.tasks.write().await;
+            let mut gids = HashSet::new();
+            for task in tasks.iter_mut().filter(|t| t.status == TaskStatus::Paused) {
+                if !finish_seeding_if_due(task, global_seed_goal, &self.events)
+                    && task.kind == TaskKind::Torrent
+                {
+                    gids.insert(task.gid.clone());
+                }
+            }
+            gids
         };
         if let Some((te, tids)) = self.torrent_targets(&torrent_gids).await {
             futures_util::future::join_all(tids.into_iter().map(|tid| {
@@ -8539,66 +8535,102 @@ fn seed_goal_met(task: &DownloadTask, seed_time_minutes: u64, seed_ratio: f64, n
         && task.upload_length as f64 / task.total_length as f64 >= seed_ratio
 }
 
-fn seeding_should_end(
-    task: &DownloadTask,
-    g_manual: bool,
-    g_seed_time: u64,
-    g_seed_ratio: f64,
+fn finish_seeding(task: &mut DownloadTask, events: &EventBroadcaster) {
+    clear_seeding(task);
+    task.status = TaskStatus::Complete;
+    task.error_code = None;
+    task.error_message = None;
+    if !seeds_in_place(&task.options) {
+        events.send(EngineEvent::DownloadComplete {
+            gid: task.gid.clone(),
+            seeded: true,
+        });
+    }
+}
+
+fn finish_seeding_if_due(
+    task: &mut DownloadTask,
+    global: SeedGoal,
+    events: &EventBroadcaster,
 ) -> bool {
-    let (keep, seed_time_minutes, seed_ratio) =
-        resolve_seed_goal(&task.options, g_manual, g_seed_time, g_seed_ratio);
-    let now = crate::engine::util::now_ms();
-    !keep || seed_goal_met(task, seed_time_minutes, seed_ratio, now)
+    if task.seeder && !should_seed(task, global) {
+        finish_seeding(task, events);
+        true
+    } else {
+        false
+    }
+}
+
+fn should_seed(task: &DownloadTask, global: SeedGoal) -> bool {
+    match resolve_seed_goal(&task.options, global) {
+        SeedGoal::Off => false,
+        SeedGoal::Forever => true,
+        SeedGoal::Limited { minutes, ratio } => {
+            !seed_goal_met(task, minutes, ratio, crate::engine::util::now_ms())
+        }
+    }
 }
 
 fn requests_stop_seeding(change: &Map<String, Value>, own: &Map<String, Value>) -> bool {
-    let seed_time = change.get("seed-time").and_then(|v| {
-        v.as_u64()
-            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-    });
-    let keeps_seeding = change
-        .get("keep-seeding")
-        .and_then(super::options::json_bool)
-        == Some(true);
+    let seed_time = change.get("seed-time").and_then(parse_seed_time);
+    let keeps_seeding = change.get("keep-seeding").and_then(json_bool) == Some(true);
     let ratio = change
         .get("seed-ratio")
-        .or_else(|| own.get("seed-ratio"))
-        .and_then(|r| {
-            r.as_f64()
-                .or_else(|| r.as_str().and_then(|s| s.parse().ok()))
-        });
-    seed_time == Some(0) && !keeps_seeding && ratio.is_none_or(|r| r <= 0.0)
+        .or_else(|| {
+            own.get("keep-seeding").and_then(json_bool)?;
+            own.get("seed-ratio")
+        })
+        .and_then(parse_seed_ratio);
+    seed_time == Some(0) && !keeps_seeding && ratio.unwrap_or(0.0) == 0.0
 }
 
-fn resolve_seed_goal(
-    opts: &Map<String, Value>,
-    g_manual: bool,
-    g_seed_time: u64,
-    g_seed_ratio: f64,
-) -> (bool, u64, f64) {
+fn resolve_seed_goal(opts: &Map<String, Value>, global: SeedGoal) -> SeedGoal {
     if seeds_in_place(opts) {
-        return (true, 0, 0.0);
+        return SeedGoal::Forever;
     }
-    let manual = opts
-        .get("keep-seeding")
-        .and_then(super::options::json_bool)
-        .unwrap_or(g_manual);
-    let seed_time = opts
-        .get("seed-time")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-        })
-        .unwrap_or(g_seed_time);
-    let seed_ratio = opts
+    let Some(keep) = opts.get("keep-seeding").and_then(json_bool) else {
+        return global;
+    };
+    let minutes = opts.get("seed-time").and_then(parse_seed_time).unwrap_or(0);
+    let ratio = opts
         .get("seed-ratio")
-        .and_then(|v| {
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        })
-        .unwrap_or(g_seed_ratio);
-    let keep = manual || seed_time > 0 || seed_ratio > 0.0;
-    (keep, seed_time, seed_ratio)
+        .and_then(parse_seed_ratio)
+        .unwrap_or(0.0);
+    if minutes > 0 || ratio > 0.0 {
+        SeedGoal::Limited { ratio, minutes }
+    } else if keep {
+        SeedGoal::Forever
+    } else {
+        SeedGoal::Off
+    }
+}
+
+fn normalize_seed_limits(change: &mut Map<String, Value>, own: Option<&Map<String, Value>>) {
+    if own
+        .and_then(|opts| opts.get("keep-seeding"))
+        .and_then(json_bool)
+        .is_some()
+    {
+        return;
+    }
+    match change.get("keep-seeding") {
+        Some(value) if json_bool(value).is_none() => return,
+        Some(_) => {}
+        None => {
+            let ratio = change.get("seed-ratio").and_then(parse_seed_ratio);
+            let minutes = change.get("seed-time").and_then(parse_seed_time);
+            if ratio.is_none() && minutes.is_none() {
+                return;
+            }
+            // Bare limits in a new request are intentional; older stored tasks without a rule inherit
+            change.insert(
+                "keep-seeding".into(),
+                Value::Bool(ratio.unwrap_or(0.0) > 0.0 || minutes.unwrap_or(0) > 0),
+            );
+        }
+    }
+    change.entry("seed-ratio").or_insert(Value::from(0));
+    change.entry("seed-time").or_insert(Value::from(0));
 }
 
 fn sync_peer_infos(target: &mut Vec<PeerInfo>, peers: &[torrent::PeerSnapshot], num_pieces: u32) {
@@ -8944,92 +8976,40 @@ mod tests {
     }
 
     #[test]
-    fn per_task_seed_goal_overrides_global() {
-        let mut opts = Map::new();
-        opts.insert("seed-time".into(), serde_json::json!(30));
-        let (keep, time, ratio) = resolve_seed_goal(&opts, false, 0, 0.0);
-        assert!(keep);
-        assert_eq!(time, 30);
-        assert_eq!(ratio, 0.0);
-
-        let mut opts = Map::new();
-        opts.insert("seed-time".into(), serde_json::json!("45"));
-        let (keep, time, _) = resolve_seed_goal(&opts, false, 0, 0.0);
-        assert!(keep);
-        assert_eq!(time, 45);
-
-        let (keep, time, ratio) = resolve_seed_goal(&Map::new(), false, 10, 1.5);
-        assert!(keep);
-        assert_eq!(time, 10);
-        assert_eq!(ratio, 1.5);
-
-        let mut opts = Map::new();
-        opts.insert("keep-seeding".into(), serde_json::json!(true));
-        assert_eq!(resolve_seed_goal(&opts, false, 99, 9.0), (true, 99, 9.0));
-        assert_eq!(
-            resolve_seed_goal(&Map::new(), true, 525600, 1.0),
-            (true, 525600, 1.0)
-        );
-        assert_eq!(resolve_seed_goal(&Map::new(), true, 0, 0.0), (true, 0, 0.0));
-
-        opts.insert("seed-time".into(), serde_json::json!(0));
-        opts.insert("seed-ratio".into(), serde_json::json!(0));
-        assert_eq!(resolve_seed_goal(&opts, true, 525600, 1.0), (true, 0, 0.0));
-
-        let mut opts = Map::new();
-        opts.insert("keep-seeding".into(), serde_json::json!("true"));
-        assert_eq!(resolve_seed_goal(&opts, false, 99, 9.0), (true, 99, 9.0));
-        opts.insert("keep-seeding".into(), serde_json::json!("false"));
-        assert_eq!(resolve_seed_goal(&opts, true, 0, 0.0), (false, 0, 0.0));
-
-        let mut opts = Map::new();
-        opts.insert("seed-ratio".into(), serde_json::json!("2.0"));
-        let (keep, _t, ratio) = resolve_seed_goal(&opts, false, 0, 0.0);
-        assert!(keep);
-        assert_eq!(ratio, 2.0);
-
-        let (keep, _t, _r) = resolve_seed_goal(&Map::new(), false, 0, 0.0);
-        assert!(!keep);
+    fn stored_tasks_without_a_rule_ignore_leftover_limits() {
+        let stale = serde_json::json!({"seed-time": "30", "seed-ratio": "2"});
+        let mut task = make_torrent_task("s", TaskStatus::Active);
+        task.options = stale.as_object().unwrap().clone();
+        task.total_length = 100;
+        task.upload_length = 100;
+        task.seeded_ms = 60_000;
+        assert!(!should_seed(&task, SeedGoal::Off));
+        assert!(should_seed(&task, SeedGoal::Forever));
+        assert!(!should_seed(&task, SeedGoal::global(true, false, 1.0, 0)));
+        assert!(!should_seed(&task, SeedGoal::global(true, false, 0.0, 1)));
     }
 
     #[test]
-    fn a_torrent_seeded_in_place_seeds_without_limit() {
-        assert_eq!(
-            resolve_seed_goal(&TaskManager::seed_in_place_options("/x"), true, 525600, 1.0),
-            (true, 0, 0.0)
-        );
-    }
-
-    #[test]
-    fn a_torrent_seeded_in_place_ignores_limits_written_into_it() {
-        for (time, ratio) in [
-            (serde_json::json!(30), serde_json::json!(1.5)),
-            (serde_json::json!("30"), serde_json::json!("1.5")),
-        ] {
-            let mut opts = TaskManager::seed_in_place_options("/x");
-            opts.insert("seed-time".into(), time);
-            opts.insert("seed-ratio".into(), ratio);
-            assert_eq!(resolve_seed_goal(&opts, true, 525600, 1.0), (true, 0, 0.0));
-        }
-    }
-
-    #[test]
-    fn a_torrent_seeded_in_place_by_an_earlier_version_still_seeds_without_limit() {
-        let mut opts = TaskManager::seed_in_place_options("/x");
-        opts.remove("seed-time");
-        opts.remove("seed-ratio");
-        assert_eq!(resolve_seed_goal(&opts, true, 525600, 1.0), (true, 0, 0.0));
-    }
-
-    #[tokio::test]
-    async fn the_keep_seeding_switch_reaches_the_running_engine() {
-        let mgr = make_test_manager(Vec::new());
-        for (sent, expected) in [("true", true), ("false", false)] {
-            let mut opts = Map::new();
-            opts.insert("keep-seeding".into(), Value::from(sent));
-            mgr.change_global_option(opts).await;
-            assert_eq!(mgr.options.read().await.keep_seeding(), expected);
-        }
+    fn task_rules_take_precedence_over_global_seeding() {
+        let mut task = make_torrent_task("s", TaskStatus::Active);
+        task.total_length = 100;
+        task.upload_length = 200;
+        task.options
+            .insert("keep-seeding".into(), Value::from("false"));
+        assert!(!should_seed(&task, SeedGoal::Forever));
+        task.options
+            .insert("keep-seeding".into(), Value::Bool(true));
+        assert!(should_seed(&task, SeedGoal::Off));
+        task.options.insert("seed-ratio".into(), Value::from("3"));
+        assert!(should_seed(&task, SeedGoal::Off));
+        task.upload_length = 300;
+        assert!(!should_seed(&task, SeedGoal::Forever));
+        task.options = TaskManager::seed_in_place_options("/x");
+        task.options.insert("seed-ratio".into(), Value::from(1));
+        assert!(should_seed(&task, SeedGoal::Off));
+        task.options.remove("seed-time");
+        task.options.remove("seed-ratio");
+        assert!(should_seed(&task, SeedGoal::Off));
     }
 
     use tokio::sync::RwLock;
@@ -9159,38 +9139,59 @@ mod tests {
     }
 
     #[test]
-    fn seeding_stops_at_its_goal_or_when_keep_seeding_is_off() {
-        let mut task = DownloadTask::new_simple_protocol(
-            "seed".into(),
-            TaskKind::Ed2k,
-            "ed2k://|file|f.bin|1000|0123456789abcdef0123456789abcdef|/".into(),
-            "f.bin".into(),
-            1000,
-            "/dl".into(),
-            None,
+    fn inherited_seeding_stops_at_the_first_enabled_limit() {
+        let mut task = make_torrent_task("s", TaskStatus::Active);
+        task.total_length = 100;
+        let mut system = Map::new();
+        system.insert("seed-ratio".into(), Value::from("1.5"));
+        system.insert("seed-time".into(), Value::from(20));
+        let mut user = Map::new();
+        user.insert("keep-seeding".into(), Value::Bool(true));
+        assert!(!should_seed(
+            &task,
+            EngineOptions::from_config(&system, &user).seed_goal()
+        ));
+        user.insert("enable-seeding".into(), Value::from("true"));
+        let forever = EngineOptions::from_config(&system, &user).seed_goal();
+        user.insert("keep-seeding".into(), Value::from("false"));
+        let limited = EngineOptions::from_config(&system, &user).seed_goal();
+        assert!(should_seed(&task, limited));
+        task.seeded_ms = 20 * 60_000;
+        assert!(!should_seed(&task, limited));
+        task.seeded_ms = 0;
+        task.upload_length = 150;
+        assert!(!should_seed(&task, limited));
+        task.seeded_ms = 20 * 60_000;
+        assert!(should_seed(&task, forever));
+
+        system.insert("seed-ratio".into(), Value::from(0));
+        task.seeded_ms = 0;
+        assert!(should_seed(
+            &task,
+            EngineOptions::from_config(&system, &user).seed_goal()
+        ));
+        for empty in [
             Map::new(),
-        );
-        task.total_length = 1000;
-        task.seeding_since = crate::engine::util::now_ms();
-        assert!(seeding_should_end(&task, false, 0, 0.0));
-        assert!(!seeding_should_end(&task, true, 0, 0.0));
-        assert!(!seeding_should_end(&task, false, 60, 0.0));
-        task.seeding_since -= 61 * 60 * 1000;
-        assert!(seeding_should_end(&task, false, 60, 0.0));
-        assert!(!seeding_should_end(&task, false, 0, 1.5));
-        task.upload_length = 1500;
-        assert!(seeding_should_end(&task, false, 0, 1.5));
-        task.options
-            .insert("keep-seeding".into(), Value::Bool(true));
-        assert!(seeding_should_end(&task, false, 0, 1.5));
-        task.options
-            .insert("seed-ratio".into(), serde_json::json!(0));
-        assert!(!seeding_should_end(&task, false, 0, 1.5));
+            [
+                ("seed-ratio".into(), Value::from(0)),
+                ("seed-time".into(), Value::from(0)),
+            ]
+            .into_iter()
+            .collect(),
+        ] {
+            let goal = EngineOptions::from_config(&empty, &user).seed_goal();
+            task.upload_length = 99;
+            assert!(should_seed(&task, goal));
+            task.upload_length = 100;
+            assert!(!should_seed(&task, goal));
+        }
     }
 
     fn seeder_with_earlier_seeding(start: u64) -> DownloadTask {
         let mut task = make_torrent_task("s", TaskStatus::Active);
         task.seeder = true;
+        task.options
+            .insert("keep-seeding".into(), Value::Bool(true));
         task.seeded_ms = 5 * 60_000;
         resume_seed_clock(&mut task, start);
         task
@@ -9354,7 +9355,9 @@ mod tests {
         {
             let mut options = mgr.options.write().await;
             options.set("ed2k-server".into(), Value::from("127.0.0.1:1"));
+            options.set("enable-seeding".into(), Value::Bool(true));
             options.set("keep-seeding".into(), Value::Bool(true));
+            options.set("seed-ratio".into(), Value::from(2));
             let out = dir.path().join("out");
             options.set("dir".into(), Value::from(out.to_str().unwrap()));
         }
@@ -9427,10 +9430,7 @@ mod tests {
             assert_eq!(task.completed_length, data.len() as u64);
             assert_eq!(task.files[0].completed_length, full);
         }
-        mgr.options
-            .write()
-            .await
-            .set("keep-seeding".into(), Value::Bool(false));
+        switch_seeding(&mgr, false).await;
         mgr.update_progress().await;
         wait_for("the share to be withdrawn at the goal", async || {
             mgr.ed2k_shares.get(&hash).is_none() && mgr.active_downloads.read().await.is_empty()
@@ -9482,6 +9482,7 @@ mod tests {
             paused_seeder("failed"),
             paused_seeder("missing"),
         ]);
+        switch_seeding(&mgr, true).await;
         let mut events = mgr.events.subscribe();
         let settled = async |gid: &str, status: TaskStatus| {
             mgr.unpause(gid).await.unwrap();
@@ -10550,9 +10551,7 @@ mod tests {
 
     async fn switch_seeding(mgr: &TaskManager, on: bool) {
         let mut opts = Map::new();
-        opts.insert("keep-seeding".into(), Value::String(on.to_string()));
-        opts.insert("seed-time".into(), Value::String("0".into()));
-        opts.insert("seed-ratio".into(), Value::String("0".into()));
+        opts.insert("enable-seeding".into(), Value::String(on.to_string()));
         mgr.change_global_option(opts).await;
     }
 
@@ -10572,18 +10571,7 @@ mod tests {
     }
 
     async fn seed_complete_torrent(mgr: &TaskManager, dir: &Path, rule: &[(&str, &str)]) -> String {
-        let (gid, _) = add_complete_torrent(mgr, dir).await;
-        {
-            let mut tasks = mgr.tasks.write().await;
-            let task = tasks.iter_mut().find(|t| t.gid == gid).unwrap();
-            for key in ["keep-seeding", "seed-time", "seed-ratio"] {
-                task.options.remove(key);
-            }
-            for (key, value) in rule {
-                task.options
-                    .insert((*key).into(), Value::String((*value).into()));
-            }
-        }
+        let (gid, _) = add_complete_torrent_with_rule(mgr, dir, rule).await;
         tick_until_seeding(mgr, &gid).await;
         gid
     }
@@ -10949,6 +10937,7 @@ mod tests {
     #[tokio::test]
     async fn unpause_clears_a_failed_torrent_and_marks_the_resume() {
         let mut failed = make_torrent_task("t", TaskStatus::Error);
+        failed.seeder = true;
         failed.error_code = Some("1".into());
         failed.error_message = Some("Disk write failed: No space left on device".into());
         let mgr = make_test_manager(vec![failed]);
@@ -13920,7 +13909,12 @@ mod tests {
 
     #[tokio::test]
     async fn stop_seeding_ends_a_seeder_that_has_a_ratio_of_its_own() {
-        let mgr = seeding_manager(&[("seed-ratio", serde_json::json!("2"))]);
+        let mgr = seeding_manager(&[("seed-time", Value::from("1"))]);
+        let mut task = change_seeder(&mgr, &[("seed-ratio", Value::from("2"))]).await;
+        task.total_length = 100;
+        assert!(should_seed(&task, SeedGoal::Off));
+        task.upload_length = 200;
+        assert!(!should_seed(&task, SeedGoal::Forever));
         let task = change_seeder(&mgr, &[("seed-time", serde_json::json!(0))]).await;
         assert_eq!((task.status, task.seeder), (TaskStatus::Active, true));
         let task = change_seeder(
@@ -13937,6 +13931,14 @@ mod tests {
     const STAMPED_PIECE: usize = 16 * 1024;
 
     async fn add_complete_torrent(mgr: &TaskManager, dir: &Path) -> (String, PathBuf) {
+        add_complete_torrent_with_rule(mgr, dir, &[("keep-seeding", "true")]).await
+    }
+
+    async fn add_complete_torrent_with_rule(
+        mgr: &TaskManager,
+        dir: &Path,
+        rule: &[(&str, &str)],
+    ) -> (String, PathBuf) {
         use risuko_bt::create::{create_torrent, CreateOptions};
         let source = dir.join("source");
         let pack = source.join("pack");
@@ -13953,8 +13955,12 @@ mod tests {
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
-        let mut options = TaskManager::seed_in_place_options(&source.to_string_lossy());
-        options.remove(SEED_IN_PLACE_KEY);
+        let mut options = Map::new();
+        options.insert("dir".into(), Value::from(source.to_string_lossy().as_ref()));
+        options.extend(
+            rule.iter()
+                .map(|&(key, value)| (key.to_string(), Value::from(value))),
+        );
         let gid = mgr.add_torrent_task(created.bytes, options).await.unwrap();
         (gid, pack)
     }

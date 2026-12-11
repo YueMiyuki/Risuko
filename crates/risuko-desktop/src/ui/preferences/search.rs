@@ -56,7 +56,7 @@ pub fn section_index_for_target(
             | "preferences.transfer-speed-download" => 4,
             "preferences.bt-save-metadata"
             | "preferences.bt-force-encryption"
-            | "preferences.keep-seeding"
+            | "preferences.enable-seeding"
             | "preferences.bt-upload-rate-limit" => 5,
             _ => 6,
         },

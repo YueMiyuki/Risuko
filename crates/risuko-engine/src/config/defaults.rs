@@ -1,5 +1,7 @@
 use serde_json::{json, Map, Value};
 
+pub const DEFAULT_SEED_RATIO: f64 = 1.0;
+
 pub fn system_defaults() -> Map<String, Value> {
     let downloads_dir = default_download_dir().to_string_lossy().to_string();
     let file_allocation = if cfg!(target_os = "android") {
@@ -56,7 +58,7 @@ pub fn system_defaults() -> Map<String, Value> {
     m.insert("pbh-rpc-secret".into(), json!(""));
     m.insert("remote-time".into(), json!(false));
     m.insert("rpc-allow-any-dir".into(), json!(false));
-    m.insert("seed-ratio".into(), json!(0));
+    m.insert("seed-ratio".into(), json!(DEFAULT_SEED_RATIO));
     m.insert("seed-time".into(), json!(0));
     m.insert("split".into(), json!(16));
     m.insert(
@@ -132,6 +134,7 @@ pub fn user_defaults() -> Map<String, Value> {
     m.insert("font-size".into(), json!("default"));
     m.insert("hide-app-menu".into(), json!(is_not_macos));
     m.insert("history-directories".into(), json!([]));
+    m.insert("enable-seeding".into(), json!(false));
     m.insert("keep-seeding".into(), json!(false));
     m.insert("last-check-update-time".into(), json!(0));
     m.insert("last-sync-tracker-time".into(), json!(0));

@@ -84,6 +84,7 @@
 			"id": "download",
 			"keys": [
 				"run-mode",
+				"enable-seeding",
 				"keep-seeding",
 				"new-task-show-downloading",
 				"auto-retry",

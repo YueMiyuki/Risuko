@@ -834,6 +834,7 @@ impl RisukoCore {
             "usenet-profiles",
             "usenet-archive-limits",
             "usenet-cleanup-mode",
+            "enable-seeding",
             "keep-seeding",
             "m3u8-output-format",
         ] {
@@ -1806,8 +1807,7 @@ impl RisukoCore {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         mgr.pause(gid).await?;
         let mut opts = Map::new();
-        opts.insert("seed-time".into(), Value::String("0".into()));
-        opts.insert("seed-ratio".into(), Value::String("0".into()));
+        crate::utils::seeding_rule::SeedingRule::NoSeed.apply_to_options(&mut opts);
         mgr.change_option(gid, opts).await?;
         let _ = mgr.save_session().await;
         self.policies.clear_seeding_notified(gid);

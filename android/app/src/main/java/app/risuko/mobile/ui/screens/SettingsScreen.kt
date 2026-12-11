@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import app.risuko.mobile.ui.RisukoIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -54,6 +55,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoBridge
@@ -101,8 +103,14 @@ fun SettingsScreen(
     var ulLimit by remember(cfg) { mutableStateOf(cfg.optCleanString("max-overall-upload-limit", "0")) }
     var proxyServer by remember(cfg) { mutableStateOf(httpProxy?.optCleanString("server", "") ?: "") }
     var proxyBypass by remember(cfg) { mutableStateOf(httpProxy?.optCleanString("bypass", "") ?: "") }
-    var btTracker by remember(cfg) { mutableStateOf(cfg.optCleanString("bt-tracker", "")) }
-    var listenPort by remember(cfg) { mutableStateOf(cfg.optCleanString("listen-port", "21301")) }
+    val savedTracker = cfg.optCleanString("bt-tracker", "")
+    val savedListenPort = cfg.optCleanString("listen-port", "21301")
+    var btTracker by remember(savedTracker) { mutableStateOf(savedTracker) }
+    var listenPort by remember(savedListenPort) { mutableStateOf(savedListenPort) }
+    val savedSeedRatio = cfg.optCleanString("seed-ratio", "1")
+    val savedSeedTime = cfg.optCleanString("seed-time", "0")
+    var seedRatio by remember(savedSeedRatio) { mutableStateOf(savedSeedRatio) }
+    var seedTime by remember(savedSeedTime) { mutableStateOf(savedSeedTime) }
     var rpcPort by remember(cfg) { mutableStateOf(cfg.optCleanString("rpc-listen-port", "16800")) }
     var rpcSecret by remember(cfg) { mutableStateOf(cfg.optCleanString("rpc-secret", "")) }
     var userAgent by remember(cfg) { mutableStateOf(cfg.optCleanString("user-agent", "")) }
@@ -237,7 +245,7 @@ fun SettingsScreen(
                     val hit = searchHits[idx]
                     val hitId = hit.optString("id")
                     val targetTab = when (hitId) {
-                        "keep-seeding", "bt-tracker", "listen-port" -> SettingsTab.BitTorrent
+                        "enable-seeding", "keep-seeding", "seed-ratio", "seed-time", "bt-tracker", "listen-port" -> SettingsTab.BitTorrent
                         "app-log-path" -> SettingsTab.Maintenance
                         "rpc-listen-port",
                         "rpc-allow-any-dir",
@@ -561,11 +569,48 @@ fun SettingsScreen(
                 SettingsTab.BitTorrent -> {
                     item {
                         SectionCard(state.t("preferences.bt-settings", "BitTorrent")) {
+                            val seedingEnabled = cfg.optBoolean("enable-seeding", false)
+                            val keepSeeding = cfg.optBoolean("keep-seeding", false)
+                            val useLimits = seedingEnabled && !keepSeeding
                             ToggleRow(
-                                label = state.t("preferences.keep-seeding", "Keep seeding until manually stopped"),
-                                checked = cfg.optBoolean("keep-seeding", false),
-                                onCheckedChange = { viewModel.savePreference(JSONObject().put("keep-seeding", it)) },
+                                label = state.t("preferences.enable-seeding", "Seed after downloading"),
+                                checked = seedingEnabled,
+                                onCheckedChange = { viewModel.savePreference(JSONObject().put("enable-seeding", it)) },
                             )
+                            if (seedingEnabled) {
+                                ToggleRow(
+                                    label = state.t("preferences.keep-seeding", "Keep seeding until manually stopped"),
+                                    checked = keepSeeding,
+                                    onCheckedChange = { viewModel.savePreference(JSONObject().put("keep-seeding", it)) },
+                                )
+                            }
+                            if (useLimits) {
+                                OutlinedTextField(
+                                    value = seedRatio,
+                                    onValueChange = { seedRatio = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    label = { Text(state.t("preferences.seed-ratio", "Seed Ratio")) },
+                                )
+                                OutlinedTextField(
+                                    value = seedTime,
+                                    onValueChange = { seedTime = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    label = {
+                                        val label = state.t("preferences.seed-time", "Seed Time")
+                                        val unit = state.t("preferences.seed-time-unit", "minutes")
+                                        Text("$label ($unit)")
+                                    },
+                                )
+                                Text(
+                                    state.t("preferences.seeding-limits-hint", "Seeding stops at the first limit reached. Set a limit to 0 to ignore it. If both are 0, seeding stops at a 1:1 ratio."),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             ToggleRow(
                                 label = state.t("preferences.auto-sync-tracker", "Update tracker list every day automatically"),
                                 checked = cfg.optBoolean("auto-sync-tracker", true),
@@ -588,11 +633,20 @@ fun SettingsScreen(
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(onClick = {
-                                    viewModel.savePreference(
-                                        JSONObject()
-                                            .put("listen-port", listenPort.toIntOrNull() ?: 21301)
-                                            .put("bt-tracker", btTracker),
-                                    ) {
+                                    val patch = JSONObject()
+                                        .put("listen-port", listenPort.toIntOrNull() ?: 21301)
+                                        .put("bt-tracker", btTracker)
+                                    if (useLimits && seedRatio != savedSeedRatio) {
+                                        val ratio = seedRatio.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() } ?: 0.0
+                                        patch.put("seed-ratio", ratio.coerceIn(0.0, 100.0))
+                                    }
+                                    if (useLimits && seedTime != savedSeedTime) {
+                                        val minutes = seedTime.trim().toLongOrNull() ?: 0L
+                                        patch.put("seed-time", minutes.coerceIn(0L, 525600L))
+                                    }
+                                    viewModel.savePreference(patch) {
+                                        if (patch.has("seed-ratio")) seedRatio = patch.optCleanString("seed-ratio")
+                                        if (patch.has("seed-time")) seedTime = patch.optCleanString("seed-time")
                                         viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
                                     }
                                 }) {
