@@ -1,0 +1,66 @@
+name: Setup Apple code signing
+description: Import the Developer ID identity into a temporary keychain and stage the notarization key
+
+inputs:
+  certificate-p12-base64:
+    description: Base64-encoded .p12 holding the Developer ID Application identity
+    required: true
+  certificate-password:
+    description: Password of the .p12
+    required: true
+  api-key-p8-base64:
+    description: Base64-encoded App Store Connect API key used by notarytool
+    required: true
+  api-key-id:
+    description: App Store Connect API key ID
+    required: true
+  api-issuer:
+    description: App Store Connect API issuer ID
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Import signing identity and notarization key
+      shell: bash
+      env:
+        CERTIFICATE_P12_BASE64: ${{ inputs.certificate-p12-base64 }}
+        CERTIFICATE_PASSWORD: ${{ inputs.certificate-password }}
+        API_KEY_P8_BASE64: ${{ inputs.api-key-p8-base64 }}
+        API_KEY_ID: ${{ inputs.api-key-id }}
+        API_ISSUER: ${{ inputs.api-issuer }}
+      run: |
+        set -euo pipefail
+        for name in CERTIFICATE_P12_BASE64 CERTIFICATE_PASSWORD API_KEY_P8_BASE64 API_KEY_ID API_ISSUER; do
+          if [[ -z "${!name// }" ]]; then
+            echo "::error::Apple signing input $name is empty; set the APPLE_* repository secrets"
+            exit 1
+          fi
+        done
+        umask 077
+        work="$RUNNER_TEMP/apple-signing"
+        mkdir -p "$work"
+        keychain="$work/signing.keychain-db"
+        keychain_password=$(openssl rand -hex 24)
+        printf '%s' "$CERTIFICATE_P12_BASE64" | base64 --decode > "$work/identity.p12"
+        printf '%s' "$API_KEY_P8_BASE64" | base64 --decode > "$work/notary.p8"
+        security create-keychain -p "$keychain_password" "$keychain"
+        security set-keychain-settings -lut 21600 "$keychain"
+        security unlock-keychain -p "$keychain_password" "$keychain"
+        security import "$work/identity.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+        rm -f "$work/identity.p12"
+        security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+        existing=$(security list-keychains -d user | tr -d '"' | xargs)
+        security list-keychains -d user -s "$keychain" $existing
+        identity=$(security find-identity -v -p codesigning "$keychain" | awk -F'"' '/Developer ID Application/ { print $2; exit }')
+        if [[ -z "$identity" ]]; then
+          echo "::error::The imported certificate has no valid Developer ID Application identity"
+          exit 1
+        fi
+        {
+          echo "APPLE_SIGNING_IDENTITY=$identity"
+          echo "APPLE_SIGNING_KEYCHAIN=$keychain"
+          echo "APPLE_API_KEY_PATH=$work/notary.p8"
+          echo "APPLE_API_KEY_ID=$API_KEY_ID"
+          echo "APPLE_API_ISSUER=$API_ISSUER"
+        } >> "$GITHUB_ENV"

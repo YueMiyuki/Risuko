@@ -517,6 +517,16 @@ jobs:
         working-directory: crates
         run: cargo metadata --locked --format-version 1 > /dev/null
 
+      - name: Setup Apple code signing
+        if: runner.os == 'macOS' && github.event_name == 'release'
+        uses: ./.github/actions/setup-apple-signing
+        with:
+          certificate-p12-base64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          api-key-p8-base64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+
       - name: Build native desktop binary
         working-directory: crates
         run: node ../scripts/cargo-env.mjs cargo build --profile ${{ needs.meta.outputs.cargo_profile }} --locked --target ${{ matrix.target }} --bin risuko
@@ -649,6 +659,15 @@ jobs:
         shell: bash
         run: rm -f "${RISUKO_MINISIGN_KEY_PATH:-$RUNNER_TEMP/minisign.key}"
 
+      - name: Clean up Apple signing keychain
+        if: always() && runner.os == 'macOS' && github.event_name == 'release'
+        shell: bash
+        run: |
+          if [[ -n "${APPLE_SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$APPLE_SIGNING_KEYCHAIN" || true
+          fi
+          rm -rf "$RUNNER_TEMP/apple-signing"
+
       - name: Upload Windows portable exe for release
         if: runner.os == 'Windows' && github.event_name == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -727,6 +746,29 @@ jobs:
         with:
           target: ${{ matrix.target }}
           profile: ${{ needs.meta.outputs.cargo_profile }}
+
+      - name: Setup Apple code signing
+        if: runner.os == 'macOS' && github.event_name == 'release'
+        uses: ./.github/actions/setup-apple-signing
+        with:
+          certificate-p12-base64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          api-key-p8-base64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+
+      - name: Sign and notarize risuko-cli (macOS)
+        if: runner.os == 'macOS' && github.event_name == 'release'
+        run: node scripts/macos-sign.mjs "crates/target/${{ matrix.target }}/${{ needs.meta.outputs.cargo_profile }}/risuko"
+
+      - name: Clean up Apple signing keychain
+        if: always() && runner.os == 'macOS' && github.event_name == 'release'
+        shell: bash
+        run: |
+          if [[ -n "${APPLE_SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$APPLE_SIGNING_KEYCHAIN" || true
+          fi
+          rm -rf "$RUNNER_TEMP/apple-signing"
 
       - name: Package risuko-cli binary (unix)
         if: runner.os != 'Windows'

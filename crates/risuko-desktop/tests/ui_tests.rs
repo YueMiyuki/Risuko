@@ -8,8 +8,8 @@ use gpui_kit::component::theme::Theme;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    point, px, size, AppContext as _, Bounds, ClipboardItem, TestAppContext, WindowBounds,
-    WindowOptions,
+    point, px, size, AppContext as _, Bounds, ClipboardItem, ScrollDelta, TestAppContext,
+    WindowBounds, WindowOptions,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::paths::AppPaths;
@@ -643,6 +643,94 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         assert!(window.try_find("confirm-quit-dialog").is_none());
     })
     .expect("quit dialog dismissed");
+}
+
+fn sized_window_opts(height: f32) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1024.), px(height)),
+        ))),
+        ..Default::default()
+    }
+}
+
+#[gpui_kit::test]
+fn add_task_body_scrolls_instead_of_spilling_under_footer(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), sized_window_opts(768.)).expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-add-task", cx);
+        window.render_frame(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "https://example.com/large.zip".to_string(),
+        ));
+        press_mod(window, "v", cx);
+    })
+    .expect("paste link");
+    cx.executor().run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("add-queued-item-0").is_some());
+        let footer_top = window.find("add-submit-btn").bounds().top();
+        let dir = window.find("add-task-dir-hist-btn");
+        assert!(
+            !dir.visible() || dir.bounds().bottom() <= footer_top,
+            "{dir:?}"
+        );
+
+        window.scroll(
+            "add-pick-files",
+            ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            cx,
+        );
+        window.render_frame(cx);
+        let dir = window.find("add-task-dir-hist-btn");
+        assert!(
+            dir.visible() && dir.bounds().bottom() <= footer_top,
+            "{dir:?}"
+        );
+    })
+    .expect("add task body scrolls");
+}
+
+#[gpui_kit::test]
+fn create_torrent_body_scrolls_instead_of_spilling_under_footer(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), sized_window_opts(480.)).expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-add-task", cx);
+        window.render_frame(cx);
+        window.click("add-open-create-torrent", cx);
+        window.render_frame(cx);
+        let footer_top = window.find("ctor-submit").bounds().top();
+        let seed = window.find("ctor-seed");
+        assert!(
+            !seed.visible() || seed.bounds().bottom() <= footer_top,
+            "{seed:?}"
+        );
+
+        window.scroll(
+            "ctor-pick-file",
+            ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            cx,
+        );
+        window.render_frame(cx);
+        let seed = window.find("ctor-seed");
+        assert!(
+            seed.visible() && seed.bounds().bottom() <= footer_top,
+            "{seed:?}"
+        );
+    })
+    .expect("create torrent body scrolls");
 }
 
 fn wait_for_toast(

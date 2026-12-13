@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { signForDistribution } from "./macos-sign.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(SCRIPT_DIR, "..");
@@ -508,7 +509,7 @@ export function bundleDesktop(options = {}) {
 			process.platform === "darwin" &&
 			hasCommand("codesign")
 		) {
-			runCommand("codesign", ["--force", "--deep", "--sign", "-", appDir]);
+			signForDistribution(appDir);
 		}
 
 		const tarball = join(macosDir, "Risuko.app.tar.gz");
@@ -554,6 +555,7 @@ export function bundleDesktop(options = {}) {
 			} finally {
 				rmSync(stagingDir, { recursive: true, force: true });
 			}
+			signForDistribution(dmgPath);
 		}
 
 		return { platform, version, bundleDir, appDir, tarball, dmgPath };

@@ -945,15 +945,15 @@ impl Render for CreateTorrentView {
                     ),
             )
             .child(
-                div().flex_1().min_h_0().child(
-                    div()
-                        .id("ctor-body")
-                        .size_full()
-                        .px(px(16.))
-                        .py(px(12.))
-                        .child(body)
-                        .overflow_y_scrollbar(),
-                ),
+                div()
+                    .id("ctor-body")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .child(body)
+                    .overflow_y_scrollbar(),
             )
             .when(self.add_task_waiting, |col| {
                 col.child(
