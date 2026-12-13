@@ -5289,7 +5289,10 @@ impl TaskManager {
                             to_stamp.push(task.gid.clone());
                         }
 
-                        if !stats.is_finished || task.status != TaskStatus::Active {
+                        if resumed_since_snapshot
+                            || !stats.is_finished
+                            || task.status != TaskStatus::Active
+                        {
                             continue;
                         }
                         if task.seeder {
