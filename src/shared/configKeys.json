@@ -45,6 +45,8 @@
 		"theme",
 		"color-scheme-light",
 		"color-scheme-dark",
+		"color-scheme-custom-light",
+		"color-scheme-custom-dark",
 		"tracker-source",
 		"tray-speedometer",
 		"low-speed-threshold",

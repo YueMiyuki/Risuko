@@ -1,3 +1,5 @@
+use serde_json::{Map, Value};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LightColorScheme {
     #[default]
@@ -26,6 +28,45 @@ pub enum DarkColorScheme {
 pub enum ActiveColorScheme {
     Light(LightColorScheme),
     Dark(DarkColorScheme),
+    Custom(CustomColorScheme),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltInColorScheme {
+    Light(LightColorScheme),
+    Dark(DarkColorScheme),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemePolarity {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorRole {
+    Accent,
+    Background,
+    Text,
+    Success,
+    Warning,
+    Danger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyColors {
+    pub accent: u32,
+    pub background: u32,
+    pub text: u32,
+    pub success: u32,
+    pub warning: u32,
+    pub danger: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomColorScheme {
+    base: BuiltInColorScheme,
+    colors: KeyColors,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,7 +216,11 @@ impl DarkColorScheme {
 
 impl ActiveColorScheme {
     pub fn is_dark(self) -> bool {
-        matches!(self, Self::Dark(_))
+        match self {
+            Self::Light(_) => false,
+            Self::Dark(_) => true,
+            Self::Custom(custom) => custom.is_dark(),
+        }
     }
 
     pub fn is_default(self) -> bool {
@@ -189,7 +234,324 @@ impl ActiveColorScheme {
         match self {
             Self::Light(scheme) => scheme.seed(),
             Self::Dark(scheme) => scheme.seed(),
+            Self::Custom(custom) => custom.seed(),
         }
+    }
+
+    pub fn to_custom(self) -> CustomColorScheme {
+        match self {
+            Self::Light(scheme) => CustomColorScheme::copy_of(BuiltInColorScheme::Light(scheme)),
+            Self::Dark(scheme) => CustomColorScheme::copy_of(BuiltInColorScheme::Dark(scheme)),
+            Self::Custom(custom) => custom,
+        }
+    }
+}
+
+impl From<BuiltInColorScheme> for ActiveColorScheme {
+    fn from(scheme: BuiltInColorScheme) -> Self {
+        match scheme {
+            BuiltInColorScheme::Light(s) => Self::Light(s),
+            BuiltInColorScheme::Dark(s) => Self::Dark(s),
+        }
+    }
+}
+
+impl BuiltInColorScheme {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Light(s) => s.id(),
+            Self::Dark(s) => s.id(),
+        }
+    }
+
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Light(s) => s.label(),
+            Self::Dark(s) => s.label(),
+        }
+    }
+
+    pub fn seed(self) -> PaletteSeed {
+        match self {
+            Self::Light(s) => s.seed(),
+            Self::Dark(s) => s.seed(),
+        }
+    }
+}
+
+pub const CUSTOM_SCHEME_ID: &str = "custom";
+
+impl SchemePolarity {
+    pub fn select_key(self) -> &'static str {
+        match self {
+            Self::Light => "color-scheme-light",
+            Self::Dark => "color-scheme-dark",
+        }
+    }
+
+    pub fn custom_key(self) -> &'static str {
+        match self {
+            Self::Light => "color-scheme-custom-light",
+            Self::Dark => "color-scheme-custom-dark",
+        }
+    }
+
+    fn built_in(self, raw: &str) -> BuiltInColorScheme {
+        match self {
+            Self::Light => BuiltInColorScheme::Light(LightColorScheme::parse(raw)),
+            Self::Dark => BuiltInColorScheme::Dark(DarkColorScheme::parse(raw)),
+        }
+    }
+
+    fn selected(self, cfg: &Value) -> &str {
+        cfg.get(self.select_key())
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+    }
+
+    pub fn active_from_config(self, cfg: &Value) -> ActiveColorScheme {
+        let raw = self.selected(cfg);
+        if is_custom_id(raw) {
+            ActiveColorScheme::Custom(self.custom_from_config(cfg))
+        } else {
+            self.built_in(raw).into()
+        }
+    }
+
+    pub fn has_saved_custom(self, cfg: &Value) -> bool {
+        cfg.get(self.custom_key()).is_some_and(Value::is_object)
+    }
+
+    pub fn custom_from_config(self, cfg: &Value) -> CustomColorScheme {
+        if let Some(saved) = cfg.get(self.custom_key()).and_then(Value::as_object) {
+            return CustomColorScheme::from_map(self, saved);
+        }
+        let raw = self.selected(cfg);
+        let base = if is_custom_id(raw) {
+            self.built_in("default")
+        } else {
+            self.built_in(raw)
+        };
+        CustomColorScheme::copy_of(base)
+    }
+}
+
+fn is_custom_id(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case(CUSTOM_SCHEME_ID)
+}
+
+impl ColorRole {
+    pub const ALL: [Self; 6] = [
+        Self::Accent,
+        Self::Background,
+        Self::Text,
+        Self::Success,
+        Self::Warning,
+        Self::Danger,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Accent => "accent",
+            Self::Background => "background",
+            Self::Text => "text",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Danger => "danger",
+        }
+    }
+}
+
+impl KeyColors {
+    pub fn of(seed: PaletteSeed) -> Self {
+        Self {
+            accent: seed.primary,
+            background: seed.bg,
+            text: seed.text_1,
+            success: seed.success,
+            warning: seed.warning,
+            danger: seed.danger,
+        }
+    }
+
+    pub fn get(self, role: ColorRole) -> u32 {
+        match role {
+            ColorRole::Accent => self.accent,
+            ColorRole::Background => self.background,
+            ColorRole::Text => self.text,
+            ColorRole::Success => self.success,
+            ColorRole::Warning => self.warning,
+            ColorRole::Danger => self.danger,
+        }
+    }
+
+    fn set(&mut self, role: ColorRole, rgb: u32) {
+        let slot = match role {
+            ColorRole::Accent => &mut self.accent,
+            ColorRole::Background => &mut self.background,
+            ColorRole::Text => &mut self.text,
+            ColorRole::Success => &mut self.success,
+            ColorRole::Warning => &mut self.warning,
+            ColorRole::Danger => &mut self.danger,
+        };
+        *slot = rgb & 0x00ff_ffff;
+    }
+}
+
+impl CustomColorScheme {
+    pub fn copy_of(base: BuiltInColorScheme) -> Self {
+        Self {
+            base,
+            colors: KeyColors::of(base.seed()),
+        }
+    }
+
+    fn from_map(polarity: SchemePolarity, saved: &Map<String, Value>) -> Self {
+        let base_raw = saved
+            .get("base")
+            .and_then(Value::as_str)
+            .unwrap_or("default");
+        let mut scheme = Self::copy_of(polarity.built_in(base_raw));
+        for role in ColorRole::ALL {
+            if let Some(rgb) = saved
+                .get(role.key())
+                .and_then(Value::as_str)
+                .and_then(parse_hex_rgb)
+            {
+                scheme.colors.set(role, rgb);
+            }
+        }
+        scheme
+    }
+
+    pub fn to_value(self) -> Value {
+        let mut map = Map::new();
+        map.insert("base".into(), Value::from(self.base.id()));
+        for role in ColorRole::ALL {
+            map.insert(
+                role.key().into(),
+                Value::from(format_hex_rgb(self.colors.get(role))),
+            );
+        }
+        Value::Object(map)
+    }
+
+    pub fn base(self) -> BuiltInColorScheme {
+        self.base
+    }
+
+    pub fn colors(self) -> KeyColors {
+        self.colors
+    }
+
+    pub fn with_color(mut self, role: ColorRole, rgb: u32) -> Self {
+        self.colors.set(role, rgb);
+        self
+    }
+
+    pub fn reset(self) -> Self {
+        Self::copy_of(self.base)
+    }
+
+    pub fn is_dark(self) -> bool {
+        matches!(self.base, BuiltInColorScheme::Dark(_))
+    }
+
+    pub fn seed(self) -> PaletteSeed {
+        let base = self.base.seed();
+        let c = self.colors;
+        let mut seed = base;
+        if c.background != base.bg || c.text != base.text_1 {
+            let (s1, s2, border_a, strong_a) = if base.is_dark {
+                (0.025, 0.06, 0x14, 0x29)
+            } else {
+                (0.03, 0.065, 0x12, 0x24)
+            };
+            seed.bg = c.background;
+            seed.text_1 = c.text;
+            seed.surface_1 = mix_rgb(c.background, c.text, s1);
+            seed.surface_2 = mix_rgb(c.background, c.text, s2);
+            seed.card = if base.is_dark {
+                seed.surface_1
+            } else {
+                c.background
+            };
+            seed.popover = if base.is_dark {
+                seed.surface_2
+            } else {
+                c.background
+            };
+            seed.border_rgba = (c.text << 8) | border_a;
+            seed.border_strong_rgba = (c.text << 8) | strong_a;
+            seed.text_2 = mix_rgb(c.text, c.background, 0.31);
+            seed.text_3 = mix_rgb(c.text, c.background, 0.55);
+        }
+        if c.accent != base.primary {
+            seed.primary = c.accent;
+            seed.on_accent = readable_on(c.accent, base.on_accent);
+        }
+        if c.danger != base.danger {
+            seed.danger = c.danger;
+            seed.danger_fg = readable_on(c.danger, base.danger_fg);
+        }
+        seed.success = c.success;
+        seed.warning = c.warning;
+        seed
+    }
+}
+
+pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+pub fn format_hex_rgb(rgb: u32) -> String {
+    format!("#{:06x}", rgb & 0x00ff_ffff)
+}
+
+fn channels(rgb: u32) -> [f32; 3] {
+    [16, 8, 0].map(|shift| ((rgb >> shift) & 0xff) as f32)
+}
+
+fn mix_rgb(from: u32, to: u32, amount: f32) -> u32 {
+    let a = channels(from);
+    let b = channels(to);
+    (0..3).fold(0, |acc, i| {
+        let v = (a[i] + (b[i] - a[i]) * amount).round().clamp(0.0, 255.0) as u32;
+        (acc << 8) | v
+    })
+}
+
+fn luminance(rgb: u32) -> f32 {
+    let [r, g, b] = channels(rgb).map(|c| {
+        let c = c / 255.0;
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn contrast(a: u32, b: u32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn readable_on(fill: u32, preferred: u32) -> u32 {
+    const LIGHT_INK: u32 = 0xffffff;
+    const DARK_INK: u32 = 0x111111;
+    if contrast(preferred, fill) >= 2.5 {
+        preferred
+    } else if contrast(LIGHT_INK, fill) >= contrast(DARK_INK, fill) {
+        LIGHT_INK
+    } else {
+        DARK_INK
     }
 }
 
@@ -528,3 +890,117 @@ const ROSE_PINE_MAIN: PaletteSeed = PaletteSeed {
     chart_download: 0x9ccfd8,
     chart_upload: 0xf6c177,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_fresh_copy_keeps_the_built_in_palette() {
+        for scheme in LightColorScheme::ALL {
+            let custom = ActiveColorScheme::Light(scheme).to_custom();
+            assert_eq!(custom.seed(), scheme.seed());
+            assert!(!custom.is_dark());
+        }
+        for scheme in DarkColorScheme::ALL {
+            let custom = ActiveColorScheme::Dark(scheme).to_custom();
+            assert_eq!(custom.seed(), scheme.seed());
+            assert!(custom.is_dark());
+        }
+    }
+
+    #[test]
+    fn without_a_saved_scheme_custom_copies_the_selected_one() {
+        let cfg = json!({ "color-scheme-dark": "nord" });
+        assert!(!SchemePolarity::Dark.has_saved_custom(&cfg));
+        assert_eq!(
+            SchemePolarity::Dark.custom_from_config(&cfg),
+            CustomColorScheme::copy_of(BuiltInColorScheme::Dark(DarkColorScheme::Nord))
+        );
+        let cfg = json!({ "color-scheme-light": "custom" });
+        assert_eq!(
+            SchemePolarity::Light.active_from_config(&cfg),
+            ActiveColorScheme::Custom(CustomColorScheme::copy_of(BuiltInColorScheme::Light(
+                LightColorScheme::Default
+            )))
+        );
+    }
+
+    #[test]
+    fn a_saved_scheme_round_trips_through_the_config() {
+        let custom = CustomColorScheme::copy_of(BuiltInColorScheme::Light(
+            LightColorScheme::CatppuccinLatte,
+        ))
+        .with_color(ColorRole::Accent, 0x8839ef);
+        let cfg = json!({
+            "color-scheme-light": "Custom",
+            "color-scheme-custom-light": custom.to_value(),
+        });
+        assert_eq!(cfg["color-scheme-custom-light"]["accent"], "#8839ef");
+        assert_eq!(cfg["color-scheme-custom-light"]["base"], "catppuccin-latte");
+        assert_eq!(
+            SchemePolarity::Light.active_from_config(&cfg),
+            ActiveColorScheme::Custom(custom)
+        );
+        assert_eq!(
+            SchemePolarity::Dark.active_from_config(&cfg),
+            ActiveColorScheme::Dark(DarkColorScheme::Default)
+        );
+        assert_eq!(custom.reset().colors(), KeyColors::of(CATPPUCCIN_LATTE));
+    }
+
+    #[test]
+    fn unreadable_saved_values_fall_back_to_the_base() {
+        let cfg = json!({
+            "color-scheme-dark": "custom",
+            "color-scheme-custom-dark": {
+                "base": "nope",
+                "accent": "blue",
+                "background": "#12345",
+                "text": 7,
+                "danger": "  #ABCDEF ",
+            },
+        });
+        let custom = SchemePolarity::Dark.custom_from_config(&cfg);
+        assert_eq!(
+            custom.base(),
+            BuiltInColorScheme::Dark(DarkColorScheme::Default)
+        );
+        let expected = KeyColors {
+            danger: 0xabcdef,
+            ..KeyColors::of(DEFAULT_DARK)
+        };
+        assert_eq!(custom.colors(), expected);
+    }
+
+    #[test]
+    fn changed_key_colors_derive_the_colors_around_them() {
+        let base = BuiltInColorScheme::Dark(DarkColorScheme::Default);
+        let seed = CustomColorScheme::copy_of(base)
+            .with_color(ColorRole::Background, 0x000000)
+            .with_color(ColorRole::Text, 0xffffff)
+            .with_color(ColorRole::Accent, 0xffff66)
+            .seed();
+        assert_eq!(seed.bg, 0x000000);
+        assert_eq!(seed.text_1, 0xffffff);
+        assert_eq!(seed.surface_1, 0x060606);
+        assert_eq!(seed.card, seed.surface_1);
+        assert_eq!(seed.popover, seed.surface_2);
+        assert_eq!(seed.border_rgba, 0xffffff14);
+        assert_eq!(seed.primary, 0xffff66);
+        assert_eq!(seed.on_accent, 0x111111);
+        assert_eq!(seed.danger_fg, DEFAULT_DARK.danger_fg);
+        assert_eq!(seed.seeding, DEFAULT_DARK.seeding);
+        assert!(seed.text_3 < seed.text_2 && seed.text_2 < seed.text_1);
+    }
+
+    #[test]
+    fn hex_colors_parse_and_format() {
+        assert_eq!(parse_hex_rgb("#1e66f5"), Some(0x1e66f5));
+        assert_eq!(parse_hex_rgb("1E66F5"), Some(0x1e66f5));
+        assert_eq!(parse_hex_rgb("#1e66f5ff"), None);
+        assert_eq!(parse_hex_rgb("#+e66f5"), None);
+        assert_eq!(format_hex_rgb(0xff1e66f5), "#1e66f5");
+    }
+}

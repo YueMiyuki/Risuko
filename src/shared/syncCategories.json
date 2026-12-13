@@ -43,6 +43,8 @@
 				"theme",
 				"color-scheme-light",
 				"color-scheme-dark",
+				"color-scheme-custom-light",
+				"color-scheme-custom-dark",
 				"font-family",
 				"font-size",
 				"hide-app-menu",

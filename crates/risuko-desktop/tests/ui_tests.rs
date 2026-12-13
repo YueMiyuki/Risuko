@@ -8,12 +8,15 @@ use gpui_kit::component::theme::Theme;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    point, px, rgb, size, AppContext as _, Bounds, ClipboardItem, ScrollDelta, TestAppContext,
-    WindowAppearance, WindowBounds, WindowOptions,
+    point, px, rgb, size, AppContext as _, Bounds, ClipboardItem, ScrollDelta, SharedString,
+    TestAppContext, WindowAppearance, WindowBounds, WindowOptions,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::paths::AppPaths;
-use risuko_core::theme::{ActiveColorScheme, DarkColorScheme, LightColorScheme};
+use risuko_core::theme::{
+    ActiveColorScheme, BuiltInColorScheme, ColorRole, CustomColorScheme, DarkColorScheme,
+    LightColorScheme,
+};
 use risuko_core::RisukoCore;
 use risuko_desktop::shell::windows::WindowRegistry;
 use risuko_desktop::shell::ShellBus;
@@ -1586,16 +1589,17 @@ fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext
     );
 }
 
-const LIGHT_SCHEME_TILES: [&str; 6] = [
+const LIGHT_SCHEME_TILES: [&str; 7] = [
     "color-scheme-light-default",
     "color-scheme-light-catppuccin-latte",
     "color-scheme-light-tokyo-night-day",
     "color-scheme-light-nord-light",
     "color-scheme-light-gruvbox-light",
     "color-scheme-light-rose-pine-dawn",
+    "color-scheme-light-custom",
 ];
 
-const DARK_SCHEME_TILES: [&str; 8] = [
+const DARK_SCHEME_TILES: [&str; 9] = [
     "color-scheme-dark-default",
     "color-scheme-dark-catppuccin-mocha",
     "color-scheme-dark-catppuccin-macchiato",
@@ -1604,6 +1608,7 @@ const DARK_SCHEME_TILES: [&str; 8] = [
     "color-scheme-dark-nord",
     "color-scheme-dark-gruvbox-dark",
     "color-scheme-dark-rose-pine",
+    "color-scheme-dark-custom",
 ];
 
 fn wait_until_app(cx: &mut TestAppContext, cond: &dyn Fn(&gpui_kit::App) -> bool) {
@@ -1791,4 +1796,88 @@ fn appearance_color_scheme_picker_switches_and_persists(cx: &mut TestAppContext)
 
     let persisted = core.get_config().expect("auto cfg");
     assert_auto_and_unknown_fallbacks(&persisted, cx);
+}
+
+fn custom_dark_scheme(core: &RisukoCore) -> serde_json::Value {
+    core.get_config()
+        .ok()
+        .and_then(|c| c.get("color-scheme-custom-dark").cloned())
+        .unwrap_or_default()
+}
+
+#[gpui_kit::test]
+fn appearance_custom_color_scheme_copies_and_resets(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let c = core.clone();
+    core.runtime_handle()
+        .block_on(async move {
+            c.save_preference(
+                json!({ "theme": "dark", "color-scheme-dark": "nord" }),
+                true,
+            )
+            .await
+        })
+        .expect("start from dark nord");
+    let nord = CustomColorScheme::copy_of(BuiltInColorScheme::Dark(DarkColorScheme::Nord));
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("color-scheme-custom-dark-accent").is_none());
+        window.click("color-scheme-dark-custom", cx);
+        window.render_frame(cx);
+    })
+    .expect("select the custom dark scheme");
+    wait_until_app(cx, &|app| {
+        RisukoPalette::current(app).scheme == ActiveColorScheme::Custom(nord)
+    });
+    assert_eq!(
+        core_cfg_str(&core, "color-scheme-dark").as_deref(),
+        Some("custom")
+    );
+    assert_eq!(custom_dark_scheme(&core), nord.to_value());
+    cx.read(|app| {
+        assert_eq!(
+            RisukoPalette::current(app).scheme,
+            ActiveColorScheme::Custom(nord)
+        );
+        assert_eq!(Theme::global(app).colors.background, rgb(0x2e3440).into());
+    });
+
+    let edited = nord.with_color(ColorRole::Accent, 0xff00ff);
+    let c = core.clone();
+    core.runtime_handle()
+        .block_on(async move {
+            c.save_preference(
+                json!({ "color-scheme-custom-dark": edited.to_value() }),
+                true,
+            )
+            .await
+        })
+        .expect("save an edited accent");
+    assert_eq!(custom_dark_scheme(&core)["accent"], "#ff00ff");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for role in ColorRole::ALL {
+            let id = SharedString::from(format!("color-scheme-custom-dark-{}", role.key()));
+            assert!(window.try_find(id).is_some(), "missing {role:?} field");
+        }
+        window.click("color-scheme-custom-dark-reset", cx);
+        window.render_frame(cx);
+    })
+    .expect("reset the custom scheme");
+    wait_until_app(cx, &|_| custom_dark_scheme(&core) == nord.to_value());
+    assert_eq!(custom_dark_scheme(&core), nord.to_value());
+    cx.read(|app| {
+        assert_eq!(
+            RisukoPalette::current(app).scheme,
+            ActiveColorScheme::Custom(nord)
+        );
+    });
 }

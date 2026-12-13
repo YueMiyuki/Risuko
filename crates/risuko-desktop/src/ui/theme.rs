@@ -8,7 +8,9 @@ use gpui_kit::{
     Window, WindowAppearance,
 };
 use risuko_core::i18n;
-use risuko_core::theme::{ActiveColorScheme, DarkColorScheme, LightColorScheme, PaletteSeed};
+use risuko_core::theme::{
+    ActiveColorScheme, DarkColorScheme, LightColorScheme, PaletteSeed, SchemePolarity,
+};
 use serde_json::Value;
 
 use super::toast::ToastKind;
@@ -254,6 +256,7 @@ impl RisukoPalette {
         match scheme {
             ActiveColorScheme::Light(s) => Self::from_light(s),
             ActiveColorScheme::Dark(s) => Self::from_dark(s),
+            ActiveColorScheme::Custom(custom) => Self::from_seed(scheme, custom.seed()),
         }
     }
 
@@ -531,14 +534,6 @@ pub fn font_size_for_pref(pref: &str) -> f32 {
 
 pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut App) {
     let theme_pref = cfg.get("theme").and_then(Value::as_str).unwrap_or("auto");
-    let light_pref = cfg
-        .get("color-scheme-light")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
-    let dark_pref = cfg
-        .get("color-scheme-dark")
-        .and_then(Value::as_str)
-        .unwrap_or("default");
     let font_pref = cfg
         .get("font-family")
         .and_then(Value::as_str)
@@ -552,11 +547,12 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
     let mode = resolve_theme_mode(theme_pref, appearance);
     Theme::change(mode, None, cx);
 
-    let palette = if mode.is_dark() {
-        RisukoPalette::from_dark(DarkColorScheme::parse(dark_pref))
+    let polarity = if mode.is_dark() {
+        SchemePolarity::Dark
     } else {
-        RisukoPalette::from_light(LightColorScheme::parse(light_pref))
+        SchemePolarity::Light
     };
+    let palette = RisukoPalette::from_active(polarity.active_from_config(cfg));
     cx.set_global(palette);
 
     Theme::update(cx, |theme| {

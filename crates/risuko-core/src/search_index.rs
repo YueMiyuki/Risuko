@@ -448,7 +448,7 @@ const RAW_ENTRIES: &[RawEntry] = &[
         "preferences.color-scheme",
         "preferences.appearance-theme",
         PreferenceTab::Appearance,
-        "theme color scheme palette catppuccin mocha macchiato frappe latte tokyo night day storm nord gruvbox rose pine dawn",
+        "theme color scheme palette custom picker accent catppuccin mocha macchiato frappe latte tokyo night day storm nord gruvbox rose pine dawn",
         Availability::Desktop,
     ),
     entry(
