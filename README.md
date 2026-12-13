@@ -120,6 +120,8 @@ pnpm run dev
 pnpm run build
 ```
 
+On macOS the app is signed ad-hoc unless `APPLE_SIGNING_IDENTITY` names a Developer ID Application identity. With it, `APPLE_NOTARY_PROFILE` (a `notarytool store-credentials` profile) or `APPLE_API_KEY_PATH`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER` also notarize and staple the app and DMG. See `scripts/macos-sign.mjs`.
+
 ### Android
 
 Requires Android SDK 36, build-tools 36.0.0, NDK 27.2.12479018, JDK 17+, and Rust Android targets.

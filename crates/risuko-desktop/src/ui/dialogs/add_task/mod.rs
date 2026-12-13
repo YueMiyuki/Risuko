@@ -2012,37 +2012,37 @@ impl Render for AddTaskView {
             .overflow_hidden()
             .child(self.render_dialog_header(&t, palette, cx))
             .child(
-                div().flex_1().min_h_0().w_full().child(
-                    v_flex()
-                        .id("add-task-scroll")
-                        .size_full()
-                        .p(px(16.))
-                        .gap(px(12.))
-                        .child(segmented_tabs(
-                            "add-tab-pill",
-                            active_idx,
-                            tabs,
-                            t.is_rtl(),
-                            palette,
-                            window,
+                v_flex()
+                    .id("add-task-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p(px(16.))
+                    .gap(px(12.))
+                    .child(segmented_tabs(
+                        "add-tab-pill",
+                        active_idx,
+                        tabs,
+                        t.is_rtl(),
+                        palette,
+                        window,
+                        cx,
+                    ))
+                    .child(SmoothHeight::new(
+                        SharedString::from(format!("add-tab-h-{}", cx.entity_id().as_u64())),
+                        200,
+                        mo_enter(
+                            tab_body,
+                            SharedString::from(format!("add-tab-body-{:?}", self.tab)),
+                            EnterPreset::Fade,
                             cx,
-                        ))
-                        .child(SmoothHeight::new(
-                            SharedString::from(format!("add-tab-h-{}", cx.entity_id().as_u64())),
-                            200,
-                            mo_enter(
-                                tab_body,
-                                SharedString::from(format!("add-tab-body-{:?}", self.tab)),
-                                EnterPreset::Fade,
-                                cx,
-                            ),
-                        ))
-                        .child(render_shared_options(self, &t, palette, window, cx))
-                        .when_some(self.status_msg.clone(), |col, msg| {
-                            col.child(status_banner(msg, true, palette))
-                        })
-                        .overflow_y_scrollbar(),
-                ),
+                        ),
+                    ))
+                    .child(render_shared_options(self, &t, palette, window, cx))
+                    .when_some(self.status_msg.clone(), |col, msg| {
+                        col.child(status_banner(msg, true, palette))
+                    })
+                    .overflow_y_scrollbar(),
             )
             .child(self.render_dialog_footer(submit_label, can_submit, &t, palette, cx))
             .when_some(

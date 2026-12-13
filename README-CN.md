@@ -122,6 +122,8 @@ pnpm run dev
 pnpm run build
 ```
 
+macOS 上默认使用 ad-hoc 签名；设置 `APPLE_SIGNING_IDENTITY` 为 Developer ID Application 身份后改用该证书签名，再配上 `APPLE_NOTARY_PROFILE`（`notarytool store-credentials` 保存的配置）或 `APPLE_API_KEY_PATH`、`APPLE_API_KEY_ID`、`APPLE_API_ISSUER`，还会对应用和 DMG 进行公证并装订票据。详见 `scripts/macos-sign.mjs`。
+
 ### Android
 
 需要 Android SDK 36、build-tools 36.0.0、NDK 27.2.12479018、JDK 17+，以及 Rust 的 Android 目标
