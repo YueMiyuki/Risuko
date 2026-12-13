@@ -108,6 +108,12 @@ mod tests {
         }
         assert!(EFFECTIVE_SYNC_CATEGORIES.len() >= 20);
         assert_eq!(categories_for_key("theme"), vec!["appearance"]);
+        assert_eq!(categories_for_key("color-scheme-light"), vec!["appearance"]);
+        assert_eq!(categories_for_key("color-scheme-dark"), vec!["appearance"]);
+        assert_eq!(
+            categories_for_key("color-scheme-custom-dark"),
+            vec!["appearance"]
+        );
         assert_eq!(categories_for_key("locale"), vec!["language"]);
     }
 }

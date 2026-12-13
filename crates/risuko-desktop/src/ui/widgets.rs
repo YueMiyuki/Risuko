@@ -9,7 +9,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, point, px, white, AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla,
+    div, hsla, point, px, AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, Rems,
     SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
@@ -145,14 +145,14 @@ impl UiBtn {
                 palette.primary,
                 palette.primary_hover,
                 palette.primary_active,
-                white(),
+                palette.primary_fg,
                 None,
             ),
             BtnTone::Danger => (
                 palette.danger,
                 palette.danger_hover,
                 palette.danger_active,
-                white(),
+                palette.danger_fg,
                 None,
             ),
             BtnTone::Soft => (
@@ -226,7 +226,7 @@ impl UiBtn {
                         .px(px(5.))
                         .py(px(1.))
                         .rounded(px(4.))
-                        .bg(gpui_kit::hsla(0.0, 0.0, 1.0, 0.2))
+                        .bg(fg.opacity(0.2))
                         .text_size(sp(10.))
                         .child(b),
                 )

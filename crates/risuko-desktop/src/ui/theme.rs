@@ -4,10 +4,13 @@ use gpui_kit::base::LayoutDirection;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::Edges;
 use gpui_kit::{
-    point, px, rems, rgb, rgba, Anchor, App, BoxShadow, FontFeatures, Hsla, Rems, Window,
-    WindowAppearance,
+    point, px, rems, rgb, rgba, Anchor, App, BoxShadow, FontFeatures, Global, Hsla, Rems, Rgba,
+    Window, WindowAppearance,
 };
 use risuko_core::i18n;
+use risuko_core::theme::{
+    ActiveColorScheme, DarkColorScheme, LightColorScheme, PaletteSeed, SchemePolarity,
+};
 use serde_json::Value;
 
 use super::toast::ToastKind;
@@ -41,6 +44,7 @@ pub fn mono_font_family() -> &'static str {
 #[derive(Debug, Clone, Copy)]
 pub struct RisukoPalette {
     pub is_dark: bool,
+    pub scheme: ActiveColorScheme,
     pub primary: Hsla,
     pub primary_fg: Hsla,
     pub primary_hover: Hsla,
@@ -60,28 +64,62 @@ pub struct RisukoPalette {
     pub text_2: Hsla,
     pub text_3: Hsla,
     pub success: Hsla,
+    pub success_fg: Hsla,
     pub success_soft: Hsla,
     pub warning: Hsla,
+    pub warning_fg: Hsla,
     pub warning_soft: Hsla,
     pub danger: Hsla,
+    pub danger_fg: Hsla,
     pub danger_soft: Hsla,
     pub danger_hover: Hsla,
     pub danger_active: Hsla,
+    pub info_fg: Hsla,
     pub status_active: Hsla,
     pub status_waiting: Hsla,
     pub status_complete: Hsla,
     pub status_error: Hsla,
     pub status_seeding: Hsla,
     pub status_scheduled: Hsla,
+    pub chart_download: Hsla,
+    pub chart_upload: Hsla,
+    pub chart_other_download: Hsla,
+    pub chart_other_upload: Hsla,
+    pub detail_download: Hsla,
+    pub marquee_fill: Hsla,
+    pub marquee_border: Hsla,
+    pub scrollbar_thumb: Hsla,
+    pub scrollbar_thumb_hover: Hsla,
     pub graphic: [Hsla; 5],
     pub graphic_outline: Hsla,
     pub graphic_bg: Hsla,
+}
+
+impl Global for RisukoPalette {}
+
+fn shift_lightness(color: Hsla, delta: f32) -> Hsla {
+    gpui_kit::hsla(color.h, color.s, (color.l + delta).clamp(0.0, 1.0), color.a)
+}
+
+fn mix_hsla(base: Hsla, tint: Hsla, factor: f32) -> Hsla {
+    let t = factor.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let a = Rgba::from(base);
+    let b = Rgba::from(tint);
+    Rgba {
+        r: a.r * inv + b.r * t,
+        g: a.g * inv + b.g * t,
+        b: a.b * inv + b.b * t,
+        a: a.a * inv + b.a * t,
+    }
+    .into()
 }
 
 impl RisukoPalette {
     pub fn light() -> Self {
         Self {
             is_dark: false,
+            scheme: ActiveColorScheme::Light(LightColorScheme::Default),
             primary: rgb(0x619eff).into(),
             primary_fg: rgb(0xffffff).into(),
             primary_hover: rgb(0x578ee6).into(),
@@ -101,19 +139,32 @@ impl RisukoPalette {
             text_2: rgb(0x5c5f66).into(),
             text_3: rgb(0x9498a1).into(),
             success: rgb(0x22c55e).into(),
+            success_fg: rgb(0xffffff).into(),
             success_soft: rgba(0x22c55e24).into(),
             warning: rgb(0xf59e0b).into(),
+            warning_fg: rgb(0xffffff).into(),
             warning_soft: rgba(0xf59e0b24).into(),
             danger: rgb(0xef4444).into(),
+            danger_fg: rgb(0xffffff).into(),
             danger_soft: rgba(0xef444424).into(),
             danger_hover: rgb(0xdc2626).into(),
             danger_active: rgb(0xb91c1c).into(),
+            info_fg: rgb(0xffffff).into(),
             status_active: rgb(0x619eff).into(),
             status_waiting: rgb(0xf59e0b).into(),
             status_complete: rgb(0x22c55e).into(),
             status_error: rgb(0xef4444).into(),
             status_seeding: rgb(0xa78bfa).into(),
             status_scheduled: rgb(0x38bdf8).into(),
+            chart_download: rgb(0x14b8a6).into(),
+            chart_upload: rgb(0xfb923c).into(),
+            chart_other_download: rgb(0x64748b).into(),
+            chart_other_upload: rgb(0x94a3b8).into(),
+            detail_download: rgb(0x39d353).into(),
+            marquee_fill: Hsla::from(rgb(0xbad7fb)).opacity(0.7),
+            marquee_border: gpui_kit::transparent_black(),
+            scrollbar_thumb: rgba(0x00000026).into(),
+            scrollbar_thumb_hover: rgba(0x0000004d).into(),
             graphic: [
                 rgb(0xebedf0).into(),
                 rgb(0x9be9a8).into(),
@@ -129,6 +180,7 @@ impl RisukoPalette {
     pub fn dark() -> Self {
         Self {
             is_dark: true,
+            scheme: ActiveColorScheme::Dark(DarkColorScheme::Default),
             primary: rgb(0x619eff).into(),
             primary_fg: rgb(0xffffff).into(),
             primary_hover: rgb(0x74aaff).into(),
@@ -148,19 +200,32 @@ impl RisukoPalette {
             text_2: rgb(0xa3a3a3).into(),
             text_3: rgb(0x6f6f6f).into(),
             success: rgb(0x22c55e).into(),
+            success_fg: rgb(0xffffff).into(),
             success_soft: rgba(0x22c55e26).into(),
             warning: rgb(0xf59e0b).into(),
+            warning_fg: rgb(0xffffff).into(),
             warning_soft: rgba(0xf59e0b26).into(),
             danger: rgb(0xef4444).into(),
+            danger_fg: rgb(0xffffff).into(),
             danger_soft: rgba(0xef444426).into(),
             danger_hover: rgb(0xf87171).into(),
             danger_active: rgb(0xdc2626).into(),
+            info_fg: rgb(0xffffff).into(),
             status_active: rgb(0x619eff).into(),
             status_waiting: rgb(0xf59e0b).into(),
             status_complete: rgb(0x22c55e).into(),
             status_error: rgb(0xef4444).into(),
             status_seeding: rgb(0xa78bfa).into(),
             status_scheduled: rgb(0x38bdf8).into(),
+            chart_download: rgb(0x14b8a6).into(),
+            chart_upload: rgb(0xfb923c).into(),
+            chart_other_download: rgb(0x64748b).into(),
+            chart_other_upload: rgb(0x94a3b8).into(),
+            detail_download: rgb(0x39d353).into(),
+            marquee_fill: Hsla::from(rgb(0xbad7fb)).opacity(0.7),
+            marquee_border: gpui_kit::transparent_black(),
+            scrollbar_thumb: rgba(0xffffff1a).into(),
+            scrollbar_thumb_hover: rgba(0xffffff33).into(),
             graphic: [
                 rgb(0x080808).into(),
                 rgb(0x0e4429).into(),
@@ -173,15 +238,132 @@ impl RisukoPalette {
         }
     }
 
-    pub fn current(cx: &App) -> Self {
-        if Theme::global(cx).is_dark() {
-            Self::dark()
-        } else {
-            Self::light()
+    pub fn from_light(scheme: LightColorScheme) -> Self {
+        if scheme == LightColorScheme::Default {
+            return Self::light();
+        }
+        Self::from_seed(ActiveColorScheme::Light(scheme), scheme.seed())
+    }
+
+    pub fn from_dark(scheme: DarkColorScheme) -> Self {
+        if scheme == DarkColorScheme::Default {
+            return Self::dark();
+        }
+        Self::from_seed(ActiveColorScheme::Dark(scheme), scheme.seed())
+    }
+
+    pub fn from_active(scheme: ActiveColorScheme) -> Self {
+        match scheme {
+            ActiveColorScheme::Light(s) => Self::from_light(s),
+            ActiveColorScheme::Dark(s) => Self::from_dark(s),
+            ActiveColorScheme::Custom(custom) => Self::from_seed(scheme, custom.seed()),
         }
     }
 
-    pub fn badge_fg(self, kind: ToastKind) -> Hsla {
+    fn from_seed(scheme: ActiveColorScheme, seed: PaletteSeed) -> Self {
+        let primary: Hsla = rgb(seed.primary).into();
+        let on_accent: Hsla = rgb(seed.on_accent).into();
+        let danger: Hsla = rgb(seed.danger).into();
+        let success: Hsla = rgb(seed.success).into();
+        let warning: Hsla = rgb(seed.warning).into();
+        let surface_1: Hsla = rgb(seed.surface_1).into();
+        let surface_2: Hsla = rgb(seed.surface_2).into();
+        let border: Hsla = rgba(seed.border_rgba).into();
+        let text_3: Hsla = rgb(seed.text_3).into();
+        let (hover_delta, active_delta) = if seed.is_dark {
+            (0.05, 0.09)
+        } else {
+            (-0.05, -0.09)
+        };
+        let (soft_a, soft_hover_a, soft_active_a, sel_border_a) = if seed.is_dark {
+            (0.16, 0.22, 0.30, 0.42)
+        } else {
+            (0.12, 0.18, 0.24, 0.38)
+        };
+        Self {
+            is_dark: seed.is_dark,
+            scheme,
+            primary,
+            primary_fg: on_accent,
+            primary_hover: shift_lightness(primary, hover_delta),
+            primary_active: shift_lightness(primary, active_delta),
+            primary_soft: primary.opacity(soft_a),
+            primary_soft_hover: primary.opacity(soft_hover_a),
+            primary_soft_active: primary.opacity(soft_active_a),
+            primary_selected_border: primary.opacity(sel_border_a),
+            bg: rgb(seed.bg).into(),
+            surface_1,
+            surface_2,
+            card: rgb(seed.card).into(),
+            popover: rgb(seed.popover).into(),
+            border,
+            border_strong: rgba(seed.border_strong_rgba).into(),
+            text_1: rgb(seed.text_1).into(),
+            text_2: rgb(seed.text_2).into(),
+            text_3,
+            success,
+            success_fg: on_accent,
+            success_soft: success.opacity(0.16),
+            warning,
+            warning_fg: on_accent,
+            warning_soft: warning.opacity(0.16),
+            danger,
+            danger_fg: rgb(seed.danger_fg).into(),
+            danger_soft: danger.opacity(0.16),
+            danger_hover: shift_lightness(danger, hover_delta),
+            danger_active: shift_lightness(danger, active_delta),
+            info_fg: on_accent,
+            status_active: primary,
+            status_waiting: warning,
+            status_complete: success,
+            status_error: danger,
+            status_seeding: rgb(seed.seeding).into(),
+            status_scheduled: rgb(seed.scheduled).into(),
+            chart_download: rgb(seed.chart_download).into(),
+            chart_upload: rgb(seed.chart_upload).into(),
+            chart_other_download: text_3,
+            chart_other_upload: rgb(seed.text_2).into(),
+            detail_download: rgb(seed.chart_download).into(),
+            marquee_fill: primary.opacity(0.28),
+            marquee_border: primary.opacity(sel_border_a),
+            scrollbar_thumb: text_3.opacity(0.28),
+            scrollbar_thumb_hover: text_3.opacity(0.48),
+            graphic: [
+                surface_2,
+                mix_hsla(surface_2, success, 0.30),
+                mix_hsla(surface_2, success, 0.55),
+                mix_hsla(surface_2, success, 0.78),
+                success,
+            ],
+            graphic_outline: border,
+            graphic_bg: if seed.is_dark {
+                surface_1
+            } else {
+                gpui_kit::transparent_black()
+            },
+        }
+    }
+
+    pub fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_else(|| {
+            if Theme::global(cx).is_dark() {
+                Self::dark()
+            } else {
+                Self::light()
+            }
+        })
+    }
+
+    fn kind_accent(self, kind: ToastKind) -> Hsla {
+        match kind {
+            ToastKind::Success => self.success,
+            ToastKind::Error => self.danger,
+            ToastKind::Warning => self.warning,
+            ToastKind::Info => self.primary,
+        }
+    }
+
+    fn default_badge_fg(self, kind: ToastKind) -> Hsla {
         if self.is_dark {
             match kind {
                 ToastKind::Success => rgb(0x9de7b2).into(),
@@ -199,6 +381,18 @@ impl RisukoPalette {
         }
     }
 
+    pub fn badge_fg(self, kind: ToastKind) -> Hsla {
+        if self.scheme.is_default() {
+            return self.default_badge_fg(kind);
+        }
+        let accent = self.kind_accent(kind);
+        if self.is_dark {
+            accent
+        } else {
+            mix_hsla(accent, self.text_1, 0.20)
+        }
+    }
+
     pub fn shadow_2(self) -> Vec<BoxShadow> {
         let alpha = if self.is_dark { 0.4 } else { 0.08 };
         vec![BoxShadow {
@@ -210,7 +404,7 @@ impl RisukoPalette {
         }]
     }
 
-    pub fn toast_colors(self, kind: ToastKind) -> (Hsla, Hsla, Hsla) {
+    fn default_toast_colors(self, kind: ToastKind) -> (Hsla, Hsla, Hsla) {
         if self.is_dark {
             match kind {
                 ToastKind::Success => (
@@ -258,6 +452,28 @@ impl RisukoPalette {
                 ),
             }
         }
+    }
+
+    pub fn toast_colors(self, kind: ToastKind) -> (Hsla, Hsla, Hsla) {
+        if self.scheme.is_default() {
+            return self.default_toast_colors(kind);
+        }
+        let accent = self.kind_accent(kind);
+        let base = if self.is_dark {
+            self.surface_1
+        } else {
+            self.bg
+        };
+        let (bg_mix, border_mix, fg) = if self.is_dark {
+            (0.14, 0.32, accent)
+        } else {
+            (0.12, 0.28, mix_hsla(accent, self.text_1, 0.16))
+        };
+        (
+            mix_hsla(base, accent, bg_mix),
+            mix_hsla(base, accent, border_mix),
+            fg,
+        )
     }
 }
 
@@ -331,11 +547,13 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
     let mode = resolve_theme_mode(theme_pref, appearance);
     Theme::change(mode, None, cx);
 
-    let palette = if mode.is_dark() {
-        RisukoPalette::dark()
+    let polarity = if mode.is_dark() {
+        SchemePolarity::Dark
     } else {
-        RisukoPalette::light()
+        SchemePolarity::Light
     };
+    let palette = RisukoPalette::from_active(polarity.active_from_config(cfg));
+    cx.set_global(palette);
 
     Theme::update(cx, |theme| {
         theme.colors.background = palette.bg;
@@ -346,16 +564,16 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
         theme.colors.primary = palette.primary;
         theme.colors.primary_hover = palette.primary_hover;
         theme.colors.primary_active = palette.primary_active;
-        theme.colors.primary_foreground = gpui_kit::white();
+        theme.colors.primary_foreground = palette.primary_fg;
         theme.colors.button_primary = palette.primary;
         theme.colors.button_primary_hover = palette.primary_hover;
         theme.colors.button_primary_active = palette.primary_active;
-        theme.colors.button_primary_foreground = gpui_kit::white();
+        theme.colors.button_primary_foreground = palette.primary_fg;
         theme.colors.input = palette.border_strong;
         theme.colors.caret = palette.text_1;
         theme.colors.selection = palette.primary.opacity(0.25);
         theme.colors.switch = palette.border_strong;
-        theme.colors.switch_thumb = gpui_kit::white();
+        theme.colors.switch_thumb = palette.primary_fg;
         theme.colors.secondary = palette.surface_2;
         theme.colors.secondary_foreground = palette.text_1;
         theme.colors.sidebar = palette.surface_1;
@@ -366,26 +584,18 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
         theme.colors.sidebar_primary = palette.primary;
         theme.colors.ring = palette.primary;
         theme.colors.danger = palette.danger;
-        theme.colors.danger_foreground = gpui_kit::white();
+        theme.colors.danger_foreground = palette.danger_fg;
         theme.colors.success = palette.success;
-        theme.colors.success_foreground = gpui_kit::white();
+        theme.colors.success_foreground = palette.success_fg;
         theme.colors.warning = palette.warning;
-        theme.colors.warning_foreground = gpui_kit::white();
+        theme.colors.warning_foreground = palette.warning_fg;
         theme.colors.info = palette.primary;
-        theme.colors.info_foreground = gpui_kit::white();
+        theme.colors.info_foreground = palette.info_fg;
         theme.colors.popover = palette.popover;
         theme.colors.popover_foreground = palette.text_1;
         theme.colors.scrollbar = gpui_kit::transparent_black();
-        theme.colors.scrollbar_thumb = if palette.is_dark {
-            rgba(0xffffff1a).into()
-        } else {
-            rgba(0x00000026).into()
-        };
-        theme.colors.scrollbar_thumb_hover = if palette.is_dark {
-            rgba(0xffffff33).into()
-        } else {
-            rgba(0x0000004d).into()
-        };
+        theme.colors.scrollbar_thumb = palette.scrollbar_thumb;
+        theme.colors.scrollbar_thumb_hover = palette.scrollbar_thumb_hover;
         theme.notification.placement = Anchor::TopCenter;
         theme.notification.max_items = 5;
         theme.notification.width = px(380.0);
@@ -409,4 +619,33 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
     };
     LayoutDirection::set_global(dir, cx);
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_schemes_keep_the_original_chart_and_selection_colors() {
+        for palette in [
+            RisukoPalette::from_light(LightColorScheme::Default),
+            RisukoPalette::from_dark(DarkColorScheme::Default),
+        ] {
+            let colors = [
+                palette.detail_download,
+                palette.chart_other_download,
+                palette.chart_other_upload,
+                palette.marquee_fill,
+                palette.marquee_border,
+            ];
+            let expected: [Hsla; 5] = [
+                rgb(0x39d353).into(),
+                rgb(0x64748b).into(),
+                rgb(0x94a3b8).into(),
+                Hsla::from(rgb(0xbad7fb)).opacity(0.7),
+                gpui_kit::transparent_black(),
+            ];
+            assert_eq!(colors, expected);
+        }
+    }
 }

@@ -1,44 +1,68 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::LogicalStyledExt as _;
-use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
+use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
+use gpui_kit::component::{h_flex, v_flex, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, point, px, relative, rgb, rgba, App, BoxShadow, Context, Div, Hsla,
-    InteractiveElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    div, point, px, relative, rgb, App, AppContext as _, BoxShadow, Context, Div, Entity, Hsla,
+    InteractiveElement as _, ParentElement as _, Rgba, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Toggled,
+    Window,
 };
 use risuko_core::i18n::I18n;
-use serde_json::json;
+use risuko_core::theme::{
+    ActiveColorScheme, BuiltInColorScheme, ColorRole, CustomColorScheme, DarkColorScheme,
+    LightColorScheme, SchemePolarity, CUSTOM_SCHEME_ID,
+};
+use serde_json::{json, Map, Value};
+use std::time::Duration;
 
 use crate::ui::control_select;
-use crate::ui::theme::{font_family_for_pref, sp, RisukoPalette};
-use crate::ui::widgets::{segmented_tabs, SegTabItem};
+use crate::ui::theme::{apply_risuko_theme, font_family_for_pref, sp, RisukoPalette};
+use crate::ui::widgets::{chip_btn, segmented_tabs, SegTabItem};
 
 use super::helpers::{
     cfg_bool, cfg_str, checkbox_row, section_card, section_card_full, SectionHeaderSpec,
 };
 use super::PreferencesView;
 
+#[derive(Clone, Copy)]
 struct PreviewPalette {
-    bg: u32,
-    side: u32,
-    bar: u32,
-    divider: u32,
+    bg: Hsla,
+    side: Hsla,
+    bar: Hsla,
+    divider: Hsla,
+    accent: Hsla,
 }
 
-const LIGHT_PREVIEW: PreviewPalette = PreviewPalette {
-    bg: 0xffffff,
-    side: 0xf8f8f9,
-    bar: 0xdcdce1,
-    divider: 0x00000012,
-};
+impl PreviewPalette {
+    fn from_palette(p: RisukoPalette) -> Self {
+        Self {
+            bg: p.bg,
+            side: p.surface_1,
+            bar: p.border_strong,
+            divider: p.border,
+            accent: p.primary,
+        }
+    }
+}
 
-const DARK_PREVIEW: PreviewPalette = PreviewPalette {
-    bg: 0x111111,
-    side: 0x161616,
-    bar: 0x2e2e2e,
-    divider: 0xffffff14,
-};
+struct ThemePreviewSpec {
+    mode: &'static str,
+    active: bool,
+    group_id: &'static str,
+    light_scheme: ActiveColorScheme,
+    dark_scheme: ActiveColorScheme,
+    rtl: bool,
+}
+
+struct SchemeTileSpec {
+    tile_id: SharedString,
+    patch: Value,
+    label: String,
+    active: bool,
+    sample: RisukoPalette,
+}
 
 #[derive(Clone, Copy)]
 enum PreviewCorners {
@@ -70,7 +94,6 @@ fn render_preview_shell(
     rtl: bool,
     cx: &App,
 ) -> Div {
-    let divider: Hsla = rgba(c.divider).into();
     let inner_r = px(4.);
     let round_start = matches!(corners, PreviewCorners::Full | PreviewCorners::StartHalf);
     let round_end = matches!(corners, PreviewCorners::Full | PreviewCorners::EndHalf);
@@ -86,18 +109,12 @@ fn render_preview_shell(
         .px(px(3.))
         .py(px(5.))
         .gap(px(3.))
-        .bg(rgb(c.side))
+        .bg(c.side)
         .border_e(px(1.), cx)
-        .border_color(divider)
+        .border_color(c.divider)
         .when(round_start, |el| round_start_corners(el, inner_r, rtl));
     for &w in bar_widths {
-        side = side.child(
-            div()
-                .h(px(3.))
-                .w(relative(w))
-                .rounded(px(2.))
-                .bg(rgb(c.bar)),
-        );
+        side = side.child(div().h(px(3.)).w(relative(w)).rounded(px(2.)).bg(c.bar));
     }
 
     let row_count = if split { 2 } else { 3 };
@@ -115,7 +132,7 @@ fn render_preview_shell(
                 .w_full()
                 .h(px(12.))
                 .border_b_1()
-                .border_color(divider)
+                .border_color(c.divider)
                 .when(idx == 0, |row| {
                     row.child(
                         div()
@@ -126,7 +143,7 @@ fn render_preview_shell(
                             .w(relative(0.62))
                             .h(px(2.))
                             .rounded(px(1.))
-                            .bg(rgb(0x619eff)),
+                            .bg(c.accent),
                     )
                 }),
         );
@@ -137,21 +154,16 @@ fn render_preview_shell(
         .flex_1()
         .min_w_0()
         .h_full()
-        .bg(rgb(c.bg))
+        .bg(c.bg)
         .when(round_start, |el| round_start_corners(el, inner_r, rtl))
         .when(round_end, |el| round_end_corners(el, inner_r, rtl))
         .child(side)
         .child(main)
 }
 
-fn render_theme_preview(
-    mode: &str,
-    active: bool,
-    group_id: &'static str,
-    rtl: bool,
-    palette: RisukoPalette,
-    cx: &App,
-) -> Div {
+fn render_theme_preview(spec: ThemePreviewSpec, palette: RisukoPalette, cx: &App) -> Div {
+    let light_preview = PreviewPalette::from_palette(RisukoPalette::from_active(spec.light_scheme));
+    let dark_preview = PreviewPalette::from_palette(RisukoPalette::from_active(spec.dark_scheme));
     let box_el = h_flex()
         .flex_row_dir(cx)
         .w(px(88.))
@@ -159,12 +171,12 @@ fn render_theme_preview(
         .rounded(px(6.))
         .border_2()
         .overflow_hidden()
-        .border_color(if active {
+        .border_color(if spec.active {
             palette.primary
         } else {
             palette.border_strong
         })
-        .when(active, |el| {
+        .when(spec.active, |el| {
             el.shadow(vec![BoxShadow {
                 color: palette.primary_soft,
                 offset: point(px(0.), px(0.)),
@@ -173,37 +185,39 @@ fn render_theme_preview(
                 inset: false,
             }])
         })
-        .when(!active, |el| {
-            el.group_hover(group_id, |s| s.border_color(palette.primary.opacity(0.5)))
+        .when(!spec.active, |el| {
+            el.group_hover(spec.group_id, |s| {
+                s.border_color(palette.primary.opacity(0.5))
+            })
         });
-    match mode {
+    match spec.mode {
         "light" => box_el.child(render_preview_shell(
-            LIGHT_PREVIEW,
+            light_preview,
             false,
             PreviewCorners::Full,
-            rtl,
+            spec.rtl,
             cx,
         )),
         "dark" => box_el.child(render_preview_shell(
-            DARK_PREVIEW,
+            dark_preview,
             false,
             PreviewCorners::Full,
-            rtl,
+            spec.rtl,
             cx,
         )),
         _ => box_el
             .child(render_preview_shell(
-                LIGHT_PREVIEW,
+                light_preview,
                 true,
                 PreviewCorners::StartHalf,
-                rtl,
+                spec.rtl,
                 cx,
             ))
             .child(render_preview_shell(
-                DARK_PREVIEW,
+                dark_preview,
                 true,
                 PreviewCorners::EndHalf,
-                rtl,
+                spec.rtl,
                 cx,
             )),
     }
@@ -219,7 +233,7 @@ impl PreferencesView {
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
         vec![
-            self.render_theme_section(t, palette, rtl, cx),
+            self.render_theme_section(t, palette, rtl, window, cx),
             self.render_typography_section(t, palette, rtl, window, cx),
             self.render_task_list_style_section(t, palette, rtl, window, cx),
             self.render_window_section(t, palette, cx),
@@ -231,9 +245,12 @@ impl PreferencesView {
         t: &I18n,
         palette: RisukoPalette,
         rtl: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let cur_theme = cfg_str(&self.config, "theme", "auto");
+        let cur_light = SchemePolarity::Light.active_from_config(&self.config);
+        let cur_dark = SchemePolarity::Dark.active_from_config(&self.config);
         let cards = [
             ("auto", "theme-card-auto", t.t("preferences.theme-auto")),
             ("light", "theme-card-light", t.t("preferences.theme-light")),
@@ -247,6 +264,14 @@ impl PreferencesView {
         for (val, id, label) in cards {
             let active = cur_theme == val;
             let val_s = val.to_string();
+            let spec = ThemePreviewSpec {
+                mode: val,
+                active,
+                group_id: id,
+                light_scheme: cur_light,
+                dark_scheme: cur_dark,
+                rtl,
+            };
             let card = v_flex()
                 .id(id)
                 .group(id)
@@ -255,7 +280,7 @@ impl PreferencesView {
                 .on_click(cx.listener(move |v, _, w, cx| {
                     v.save_immediate_patch(json!({ "theme": val_s }), w, cx);
                 }))
-                .child(render_theme_preview(val, active, id, rtl, palette, cx))
+                .child(render_theme_preview(spec, palette, cx))
                 .child(
                     div()
                         .mt(px(8.))
@@ -267,6 +292,41 @@ impl PreferencesView {
                 .test_support();
             row = row.child(card);
         }
+        let scheme_picker = match cur_theme.as_str() {
+            "light" => {
+                self.render_scheme_picker(SchemePolarity::Light, cur_light, t, palette, window, cx)
+            }
+            "dark" => {
+                self.render_scheme_picker(SchemePolarity::Dark, cur_dark, t, palette, window, cx)
+            }
+            _ => v_flex()
+                .w_full()
+                .gap(px(12.))
+                .child(self.render_scheme_picker(
+                    SchemePolarity::Light,
+                    cur_light,
+                    t,
+                    palette,
+                    window,
+                    cx,
+                ))
+                .child(self.render_scheme_picker(
+                    SchemePolarity::Dark,
+                    cur_dark,
+                    t,
+                    palette,
+                    window,
+                    cx,
+                )),
+        };
+        let body = v_flex().w_full().gap(px(14.)).child(row).child(
+            div()
+                .w_full()
+                .border_t_1()
+                .border_color(palette.border)
+                .pt(px(14.))
+                .child(scheme_picker),
+        );
         section_card_full(
             SectionHeaderSpec {
                 icon: IconName::Palette,
@@ -275,10 +335,290 @@ impl PreferencesView {
                 highlighted: self.is_highlighted("preferences.appearance-theme"),
                 action: None,
             },
-            row,
+            body,
             palette,
             cx,
         )
+    }
+
+    fn render_scheme_tile(
+        &self,
+        spec: SchemeTileSpec,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        let swatch = h_flex()
+            .items_center()
+            .gap(px(3.))
+            .px(px(5.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .bg(spec.sample.bg)
+            .border_1()
+            .border_color(spec.sample.border_strong)
+            .child(div().size(px(8.)).rounded_full().bg(spec.sample.primary))
+            .child(
+                div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(spec.sample.status_seeding),
+            )
+            .child(div().size(px(8.)).rounded_full().bg(spec.sample.success));
+        let patch = spec.patch;
+        h_flex()
+            .id(spec.tile_id)
+            .flex_row_dir(cx)
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(6.))
+            .border_1()
+            .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .role(Role::RadioButton)
+            .aria_label(spec.label.clone())
+            .aria_toggled(if spec.active {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .when(spec.active, |el| {
+                el.border_color(palette.primary)
+                    .bg(palette.primary_soft)
+                    .text_color(palette.primary)
+                    .font_semibold()
+            })
+            .when(!spec.active, |el| {
+                el.border_color(palette.border)
+                    .bg(palette.surface_1)
+                    .text_color(palette.text_1)
+                    .hover(move |s| s.bg(palette.surface_2).border_color(palette.border_strong))
+            })
+            .focus_visible(move |s| s.border_color(palette.primary))
+            .on_click(cx.listener(move |v, _, w, cx| {
+                v.save_immediate_patch(patch.clone(), w, cx);
+            }))
+            .child(swatch)
+            .child(
+                div()
+                    .text_size(sp(12.))
+                    .whitespace_nowrap()
+                    .child(spec.label),
+            )
+            .test_support()
+    }
+
+    fn render_scheme_picker_group(
+        &self,
+        title: String,
+        specs: impl IntoIterator<Item = SchemeTileSpec>,
+        editor: Option<Div>,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut tiles = h_flex().flex_row_dir(cx).flex_wrap().w_full().gap(px(8.));
+        for spec in specs {
+            tiles = tiles.child(self.render_scheme_tile(spec, palette, cx));
+        }
+        v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(sp(12.))
+                    .font_medium()
+                    .text_color(palette.text_2)
+                    .child(title),
+            )
+            .child(tiles)
+            .when_some(editor, |el, editor| el.child(editor))
+    }
+
+    fn render_scheme_picker(
+        &self,
+        polarity: SchemePolarity,
+        current: ActiveColorScheme,
+        t: &I18n,
+        palette: RisukoPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let select_key = polarity.select_key();
+        let built_ins: Vec<BuiltInColorScheme> = match polarity {
+            SchemePolarity::Light => LightColorScheme::ALL
+                .into_iter()
+                .map(BuiltInColorScheme::Light)
+                .collect(),
+            SchemePolarity::Dark => DarkColorScheme::ALL
+                .into_iter()
+                .map(BuiltInColorScheme::Dark)
+                .collect(),
+        };
+        let mut specs: Vec<SchemeTileSpec> = built_ins
+            .into_iter()
+            .map(|scheme| {
+                let scheme_id = scheme.id();
+                SchemeTileSpec {
+                    tile_id: SharedString::from(format!("{select_key}-{scheme_id}")),
+                    patch: json!({ select_key: scheme_id }),
+                    label: scheme
+                        .label()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| t.t("preferences.color-scheme-default")),
+                    active: current == ActiveColorScheme::from(scheme),
+                    sample: RisukoPalette::from_active(scheme.into()),
+                }
+            })
+            .collect();
+        let custom = polarity.custom_from_config(&self.config);
+        specs.push(SchemeTileSpec {
+            tile_id: SharedString::from(format!("{select_key}-{CUSTOM_SCHEME_ID}")),
+            patch: self.select_custom_patch(polarity, custom),
+            label: t.t("preferences.color-scheme-custom"),
+            active: matches!(current, ActiveColorScheme::Custom(_)),
+            sample: RisukoPalette::from_active(ActiveColorScheme::Custom(custom)),
+        });
+        let editor = match current {
+            ActiveColorScheme::Custom(active) => {
+                Some(self.render_custom_scheme_editor(polarity, active, t, palette, window, cx))
+            }
+            ActiveColorScheme::Light(_) | ActiveColorScheme::Dark(_) => None,
+        };
+        let title = match polarity {
+            SchemePolarity::Light => t.t("preferences.color-scheme-light"),
+            SchemePolarity::Dark => t.t("preferences.color-scheme-dark"),
+        };
+        self.render_scheme_picker_group(title, specs, editor, palette, cx)
+    }
+
+    fn select_custom_patch(&self, polarity: SchemePolarity, custom: CustomColorScheme) -> Value {
+        let mut patch = Map::new();
+        patch.insert(polarity.select_key().into(), Value::from(CUSTOM_SCHEME_ID));
+        if !polarity.has_saved_custom(&self.config) {
+            patch.insert(polarity.custom_key().into(), custom.to_value());
+        }
+        Value::Object(patch)
+    }
+
+    fn render_custom_scheme_editor(
+        &self,
+        polarity: SchemePolarity,
+        custom: CustomColorScheme,
+        t: &I18n,
+        palette: RisukoPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.sync_custom_scheme_pickers(polarity, custom, window, cx);
+        let prefix = polarity.custom_key();
+        let mut fields = h_flex().flex_row_dir(cx).flex_wrap().w_full().gap(px(12.));
+        for (role, state) in self.custom_schemes.pickers(polarity) {
+            let label = t.t(color_role_label_key(role));
+            fields = fields.child(
+                v_flex()
+                    .id(SharedString::from(format!("{prefix}-{}", role.key())))
+                    .w(px(132.))
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(sp(11.))
+                            .font_medium()
+                            .text_color(palette.text_2)
+                            .child(label.clone()),
+                    )
+                    .child(ColorSelect::new(state).small().accessibility_label(label))
+                    .test_support(),
+            );
+        }
+        let base_label = custom
+            .base()
+            .label()
+            .map(str::to_string)
+            .unwrap_or_else(|| t.t("preferences.color-scheme-default"));
+        let reset = chip_btn(
+            SharedString::from(format!("{prefix}-reset")),
+            t.t_args("preferences.color-scheme-reset", &[("name", &base_label)]),
+            false,
+            true,
+            palette,
+            cx.listener(move |v, _, w, cx| v.reset_custom_scheme(polarity, w, cx)),
+        );
+        v_flex()
+            .w_full()
+            .gap(px(12.))
+            .mt(px(4.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(palette.surface_1)
+            .border_1()
+            .border_color(palette.border)
+            .child(fields)
+            .child(h_flex().flex_row_dir(cx).child(reset))
+    }
+
+    fn sync_custom_scheme_pickers(
+        &self,
+        polarity: SchemePolarity,
+        custom: CustomColorScheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (role, state) in self.custom_schemes.pickers(polarity) {
+            let want = custom.colors().get(role);
+            if state.read(cx).value().map(hsla_to_rgb) != Some(want) {
+                state.update(cx, |picker, cx| picker.set_value(rgb(want), window, cx));
+            }
+        }
+    }
+
+    fn preview_custom_color(
+        &mut self,
+        polarity: SchemePolarity,
+        role: ColorRole,
+        color: Hsla,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let custom = polarity.custom_from_config(&self.config);
+        let value = hsla_to_rgb(color);
+        if custom.colors().get(role) == value {
+            return;
+        }
+        let staged = custom.with_color(role, value).to_value();
+        let key = polarity.custom_key();
+        if let Some(cfg) = self.config.as_object_mut() {
+            cfg.insert(key.into(), staged.clone());
+        }
+        self.pending_scheme_patch.insert(key.into(), staged);
+        apply_risuko_theme(&self.config, window.appearance(), cx);
+        self.pending_scheme_save = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = this.update_in(cx, |v, w, cx| v.flush_custom_scheme(w, cx));
+        }));
+        cx.notify();
+    }
+
+    fn flush_custom_scheme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let patch = std::mem::take(&mut self.pending_scheme_patch);
+        if !patch.is_empty() {
+            self.save_immediate_patch(Value::Object(patch), window, cx);
+        }
+    }
+
+    fn reset_custom_scheme(
+        &mut self,
+        polarity: SchemePolarity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = polarity.custom_key();
+        self.pending_scheme_patch.remove(key);
+        let reset = polarity.custom_from_config(&self.config).reset();
+        self.save_immediate_patch(json!({ key: reset.to_value() }), window, cx);
     }
 
     fn render_font_row(
@@ -555,4 +895,71 @@ impl PreferencesView {
             cx,
         )
     }
+}
+
+pub(super) struct CustomSchemePickers {
+    light: [Entity<ColorPickerState>; 6],
+    dark: [Entity<ColorPickerState>; 6],
+}
+
+impl CustomSchemePickers {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<PreferencesView>) -> Self {
+        let mut make = || -> [Entity<ColorPickerState>; 6] {
+            std::array::from_fn(|_| cx.new(|cx| ColorPickerState::new(window, cx)))
+        };
+        let light = make();
+        let dark = make();
+        Self { light, dark }
+    }
+
+    fn pickers(
+        &self,
+        polarity: SchemePolarity,
+    ) -> impl Iterator<Item = (ColorRole, &Entity<ColorPickerState>)> {
+        let states = match polarity {
+            SchemePolarity::Light => &self.light,
+            SchemePolarity::Dark => &self.dark,
+        };
+        ColorRole::ALL.into_iter().zip(states.iter())
+    }
+
+    pub(super) fn subscribe(
+        &self,
+        subs: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<PreferencesView>,
+    ) {
+        for polarity in [SchemePolarity::Light, SchemePolarity::Dark] {
+            for (role, state) in self.pickers(polarity) {
+                subs.push(cx.subscribe_in(
+                    state,
+                    window,
+                    move |v, _, ev: &ColorPickerEvent, w, cx| {
+                        let ColorPickerEvent::Change(Some(color)) = ev else {
+                            return;
+                        };
+                        v.preview_custom_color(polarity, role, *color, w, cx);
+                    },
+                ));
+            }
+        }
+    }
+}
+
+fn color_role_label_key(role: ColorRole) -> &'static str {
+    match role {
+        ColorRole::Accent => "preferences.color-scheme-accent",
+        ColorRole::Background => "preferences.color-scheme-background",
+        ColorRole::Text => "preferences.color-scheme-text",
+        ColorRole::Success => "preferences.color-scheme-success",
+        ColorRole::Warning => "preferences.color-scheme-warning",
+        ColorRole::Danger => "preferences.color-scheme-danger",
+    }
+}
+
+fn hsla_to_rgb(color: Hsla) -> u32 {
+    let c = Rgba::from(color);
+    [c.r, c.g, c.b].into_iter().fold(0, |acc, channel| {
+        (acc << 8) | (channel.clamp(0.0, 1.0) * 255.0).round() as u32
+    })
 }

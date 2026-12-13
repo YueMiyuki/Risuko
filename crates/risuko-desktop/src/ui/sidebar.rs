@@ -491,7 +491,7 @@ pub fn render_sidebar(
         .focus_visible(move |s| s.border_2().border_color(palette.text_1))
         .hover(|s| s.bg(palette.primary_hover))
         .active(|s| s.bg(palette.primary_active))
-        .text_color(gpui_kit::white())
+        .text_color(palette.primary_fg)
         .items_center()
         .justify_center()
         .gap(px(6.))

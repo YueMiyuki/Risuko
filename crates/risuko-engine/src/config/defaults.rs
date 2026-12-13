@@ -191,6 +191,8 @@ pub fn user_defaults() -> Map<String, Value> {
         );
     }
     m.insert("theme".into(), json!("auto"));
+    m.insert("color-scheme-light".into(), json!("default"));
+    m.insert("color-scheme-dark".into(), json!("default"));
     m.insert(
         "tracker-source".into(),
         json!([
@@ -294,6 +296,8 @@ mod tests {
         let user = user_defaults();
         let required = [
             "theme",
+            "color-scheme-light",
+            "color-scheme-dark",
             "font-family",
             "font-size",
             "locale",
@@ -313,6 +317,8 @@ mod tests {
     fn user_defaults_sensible_values() {
         let user = user_defaults();
         assert_eq!(user.get("theme").unwrap(), "auto");
+        assert_eq!(user.get("color-scheme-light").unwrap(), "default");
+        assert_eq!(user.get("color-scheme-dark").unwrap(), "default");
         assert_eq!(user.get("font-family").unwrap(), "system");
         assert_eq!(user.get("font-size").unwrap(), "default");
         assert_eq!(user.get("locale").unwrap(), "auto");

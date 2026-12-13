@@ -146,6 +146,9 @@ pub struct PreferencesView {
     pub(super) rpc_reveal_seq: u64,
     pub(super) pbh_reveal_seq: u64,
     pub(super) last_locale_tag: String,
+    custom_schemes: appearance::CustomSchemePickers,
+    pending_scheme_patch: serde_json::Map<String, Value>,
+    pending_scheme_save: Option<gpui_kit::Task<()>>,
     pub(super) on_config_changed: BoxUiAction,
     pub(super) on_open_login: BoxUiAction,
     pub(super) on_leave_section: BoxUiActionArg<NavSection>,
@@ -184,6 +187,8 @@ impl PreferencesView {
             }),
         );
         Self::wire_basic_select_subs(&basic_selects, &mut subs, window, cx);
+        let custom_schemes = appearance::CustomSchemePickers::new(window, cx);
+        custom_schemes.subscribe(&mut subs, window, cx);
         Self::wire_adv_select_subs(&adv_selects, &mut subs, window, cx);
         Self::wire_modal_select_subs(
             &usenet_inputs,
@@ -236,6 +241,9 @@ impl PreferencesView {
             rpc_reveal_seq: 0,
             pbh_reveal_seq: 0,
             last_locale_tag,
+            custom_schemes,
+            pending_scheme_patch: serde_json::Map::new(),
+            pending_scheme_save: None,
             on_config_changed: callbacks.on_config_changed,
             on_open_login: callbacks.on_open_login,
             on_leave_section: callbacks.on_leave_section,
