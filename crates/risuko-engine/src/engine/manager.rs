@@ -6947,13 +6947,13 @@ impl TaskManager {
             .iter()
             .any(|t| t.gid == gid && t.kind == TaskKind::Torrent);
         if let Some(task) = tasks.iter_mut().find(|t| t.gid == gid) {
+            if matches!(task.kind, TaskKind::Ed2k | TaskKind::Torrent) {
+                normalize_seed_limits(&mut opts, Some(&task.options));
+            }
             if task.seeder && requests_stop_seeding(&opts, &task.options) {
                 // The engine torrent is paused after tasks.write() is released to avoid nesting torrent-engine locks
                 stop_seeding = true;
                 finish_seeding(task, &self.events);
-            }
-            if matches!(task.kind, TaskKind::Ed2k | TaskKind::Torrent) {
-                normalize_seed_limits(&mut opts, Some(&task.options));
             }
             let touches_limits = ["max-download-limit", "max-upload-limit"]
                 .iter()
@@ -8604,8 +8604,14 @@ fn finish_resumed_seeding_if_due(
     global: SeedGoal,
     events: &EventBroadcaster,
 ) -> bool {
-    !selects_unfinished_files(&task.files, &task.options)
-        && finish_seeding_if_due(task, global, events)
+    if task.kind == TaskKind::Torrent
+        && task.seeder
+        && selects_unfinished_files(&task.files, &task.options)
+    {
+        clear_seeding(task);
+        return false;
+    }
+    finish_seeding_if_due(task, global, events)
 }
 
 fn should_seed(task: &DownloadTask, global: SeedGoal) -> bool {
@@ -8679,9 +8685,9 @@ fn normalize_seed_limits(change: &mut Map<String, Value>, own: Option<&Map<Strin
     {
         return;
     }
-    match change.get("keep-seeding") {
+    let leftovers = match change.get("keep-seeding") {
         Some(value) if json_bool(value).is_none() => return,
-        Some(_) => {}
+        Some(_) => None,
         None => {
             let ratio = change.get("seed-ratio").and_then(parse_seed_ratio);
             let minutes = change.get("seed-time").and_then(parse_seed_time);
@@ -8693,10 +8699,18 @@ fn normalize_seed_limits(change: &mut Map<String, Value>, own: Option<&Map<Strin
                 "keep-seeding".into(),
                 Value::Bool(ratio.unwrap_or(0.0) > 0.0 || minutes.unwrap_or(0) > 0),
             );
+            own
+        }
+    };
+    for key in ["seed-ratio", "seed-time"] {
+        if !change.contains_key(key) {
+            let value = leftovers
+                .and_then(|opts| opts.get(key))
+                .cloned()
+                .unwrap_or_else(|| Value::from(0));
+            change.insert(key.into(), value);
         }
     }
-    change.entry("seed-ratio").or_insert(Value::from(0));
-    change.entry("seed-time").or_insert(Value::from(0));
 }
 
 fn sync_peer_infos(target: &mut Vec<PeerInfo>, peers: &[torrent::PeerSnapshot], num_pieces: u32) {
@@ -11172,11 +11186,30 @@ mod tests {
         assert_eq!(
             states,
             [
-                (TaskStatus::Active, true),
+                (TaskStatus::Active, false),
                 (TaskStatus::Complete, false),
-                (TaskStatus::Active, true),
+                (TaskStatus::Active, false),
             ]
         );
+    }
+
+    #[test]
+    fn a_partial_limit_change_keeps_the_other_leftover_limit() {
+        let own = serde_json::json!({"seed-ratio": "2", "seed-time": "30"});
+        let own = own.as_object().unwrap();
+        let mut change: Map<String, Value> = [("seed-ratio".into(), Value::from("3"))]
+            .into_iter()
+            .collect();
+        normalize_seed_limits(&mut change, Some(own));
+        assert_eq!(change.get("keep-seeding"), Some(&Value::Bool(true)));
+        assert_eq!(change.get("seed-time"), Some(&Value::from("30")));
+
+        let mut explicit: Map<String, Value> = [("keep-seeding".into(), Value::Bool(false))]
+            .into_iter()
+            .collect();
+        normalize_seed_limits(&mut explicit, Some(own));
+        assert_eq!(explicit.get("seed-ratio"), Some(&Value::from(0)));
+        assert_eq!(explicit.get("seed-time"), Some(&Value::from(0)));
     }
 
     #[tokio::test]
@@ -14138,7 +14171,9 @@ mod tests {
     async fn stop_seeding_ends_a_seeder_that_has_a_ratio_of_its_own() {
         let mgr = seeding_manager(&[("seed-time", Value::from("1"))]);
         let mut task = change_seeder(&mgr, &[("seed-ratio", Value::from("2"))]).await;
+        assert_eq!(task.options.get("seed-time"), Some(&Value::from("1")));
         task.total_length = 100;
+        task.seeding_since = 0;
         assert!(should_seed(&task, SeedGoal::Off));
         task.upload_length = 200;
         assert!(!should_seed(&task, SeedGoal::Forever));
