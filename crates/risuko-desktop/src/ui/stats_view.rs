@@ -11,8 +11,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    canvas, div, fill, hsla, point, px, relative, rgb, size, App, AppContext as _, Bounds, Context,
-    Div, Entity, Hsla, InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _,
+    canvas, div, fill, hsla, point, px, relative, size, App, AppContext as _, Bounds, Context, Div,
+    Entity, Hsla, InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _,
     PathBuilder, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, TextRun, Window,
 };
@@ -663,6 +663,7 @@ impl StatsView {
             visible_protos,
             color_order,
             t,
+            palette,
         );
         let controls = self.render_speed_controls(t, palette, window, cx);
         let head = h_flex()
@@ -1010,13 +1011,13 @@ fn render_kpi_strip(
     palette: RisukoPalette,
     cx: &App,
 ) -> impl IntoElement {
-    let dl_accent: Hsla = rgb(0x14b8a6).into();
-    let ul_accent: Hsla = rgb(0xfb923c).into();
+    let dl_accent = palette.chart_download;
+    let ul_accent = palette.chart_upload;
     let (top_val, top_sub, top_accent) = match &summary.top_protocol {
         Some((proto, bytes, pct)) => (
             protocol_label(proto, t),
             format!("{} · {pct}%", bytes_to_size(*bytes)),
-            color_for_protocol(proto, SpeedMetric::Download, color_order),
+            color_for_protocol(proto, SpeedMetric::Download, color_order, palette),
         ),
         None => ("—".to_string(), t.t("stats.empty"), palette.text_3),
     };
@@ -1217,6 +1218,7 @@ fn render_month_bar_row(
                     proto,
                     SpeedMetric::Download,
                     color_order,
+                    palette,
                 ))
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                 .tooltip_show_delay(Duration::from_millis(120)),
@@ -1241,6 +1243,7 @@ fn render_month_bar_row(
                         "other",
                         SpeedMetric::Download,
                         color_order,
+                        palette,
                     ))
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .tooltip_show_delay(Duration::from_millis(120)),
@@ -1388,6 +1391,7 @@ fn render_protocol_share_card(
             proto,
             SpeedMetric::Download,
             props.color_order,
+            palette,
         )));
     }
 
@@ -1421,7 +1425,7 @@ fn render_protocol_share_row(
 ) -> Div {
     let frac = (bytes as f32 / total_received.max(1) as f32).clamp(0.0, 1.0);
     let pct = (frac * 100.0).round() as u32;
-    let col = color_for_protocol(proto, SpeedMetric::Download, color_order);
+    let col = color_for_protocol(proto, SpeedMetric::Download, color_order, palette);
     v_flex()
         .w_full()
         .gap(px(4.))
@@ -1927,6 +1931,7 @@ fn build_speed_lines(
     visible_protos: &[String],
     color_order: &[String],
     t: &I18n,
+    palette: RisukoPalette,
 ) -> (Vec<SpeedLine>, u64) {
     if buckets.is_empty() {
         return (Vec::new(), 1);
@@ -1987,7 +1992,7 @@ fn build_speed_lines(
             lines.push(SpeedLine {
                 label: format!("{} {dir_lbl}", protocol_label(proto, t)),
                 metric,
-                color: color_for_protocol(proto, metric, color_order),
+                color: color_for_protocol(proto, metric, color_order, palette),
                 values,
                 peak,
             });
@@ -2015,17 +2020,22 @@ fn protocol_label(proto: &str, t: &I18n) -> String {
     }
 }
 
-fn color_for_protocol(proto: &str, metric: SpeedMetric, order: &[String]) -> Hsla {
+fn color_for_protocol(
+    proto: &str,
+    metric: SpeedMetric,
+    order: &[String],
+    palette: RisukoPalette,
+) -> Hsla {
     if proto == "overall" {
         return match metric {
-            SpeedMetric::Upload => rgb(0xfb923c).into(),
-            SpeedMetric::Download => rgb(0x14b8a6).into(),
+            SpeedMetric::Upload => palette.chart_upload,
+            SpeedMetric::Download => palette.chart_download,
         };
     }
     if proto == "other" {
         return match metric {
-            SpeedMetric::Upload => rgb(0x94a3b8).into(),
-            SpeedMetric::Download => rgb(0x64748b).into(),
+            SpeedMetric::Upload => palette.text_2,
+            SpeedMetric::Download => palette.text_3,
         };
     }
     let hue_deg = if let Some(idx) = order.iter().position(|p| p == proto) {

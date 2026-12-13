@@ -10,11 +10,10 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, radians, rgb, Animation, AnimationExt as _, AnyElement, App, Bounds, Div,
-    DragMoveEvent, Entity, Focusable as _, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    Window,
+    div, px, radians, Animation, AnimationExt as _, AnyElement, App, Bounds, Div, DragMoveEvent,
+    Entity, Focusable as _, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::{ltr_value, I18n};
 use risuko_core::utils::format::{bytes_to_size_precision, format_progress_percent};
@@ -803,6 +802,7 @@ fn render_empty_state(
 fn render_marquee_overlay(
     marquee: &Entity<MarqueeState>,
     scroll: &ScrollHandle,
+    palette: RisukoPalette,
     cx: &App,
 ) -> Option<Div> {
     let st = marquee.read(cx);
@@ -822,7 +822,9 @@ fn render_marquee_overlay(
             .top(top)
             .w((right - left).max(px(1.)))
             .h((bottom - top).max(px(1.)))
-            .bg(gpui_kit::Hsla::from(rgb(0xbad7fb)).opacity(0.7)),
+            .bg(palette.primary.opacity(0.28))
+            .border_1()
+            .border_color(palette.primary_selected_border),
     )
 }
 
@@ -1016,7 +1018,7 @@ fn render_task_list(
             ))
         };
     }
-    let overlay = render_marquee_overlay(&marquee, &scroll, cx);
+    let overlay = render_marquee_overlay(&marquee, &scroll, palette, cx);
     div()
         .relative()
         .flex_1()

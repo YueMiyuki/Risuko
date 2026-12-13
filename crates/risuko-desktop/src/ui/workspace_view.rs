@@ -2865,7 +2865,7 @@ fn win_ctrl_btn(
         .tooltip_show_delay(Duration::from_millis(300))
         .hover(move |s| {
             if spec.danger {
-                s.bg(palette.danger).text_color(gpui_kit::white())
+                s.bg(palette.danger).text_color(palette.danger_fg)
             } else {
                 s.bg(palette.surface_2).text_color(palette.text_1)
             }

@@ -1,9 +1,8 @@
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::{
-    canvas, div, fill, point, px, relative, rgb, size, App, Bounds, Div, Hsla,
-    InteractiveElement as _, ParentElement as _, PathBuilder, Pixels, Styled as _,
-    TestSupportExt as _,
+    canvas, div, fill, point, px, relative, size, App, Bounds, Div, Hsla, InteractiveElement as _,
+    ParentElement as _, PathBuilder, Pixels, Styled as _, TestSupportExt as _,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::{
@@ -12,7 +11,6 @@ use risuko_core::utils::format::{
 
 use super::general::stat_tile;
 use crate::ui::model::{TaskDetailModel, TaskItem, TaskStatus};
-use crate::ui::piece_heat_color;
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::widgets::{card_box, progress_bar, ChartFrame};
 
@@ -62,7 +60,7 @@ fn render_speed_plot(
     t: &I18n,
     palette: RisukoPalette,
 ) -> Div {
-    let dl_col: Hsla = rgb(0x39d353).into();
+    let dl_col = palette.chart_download;
     let ul_col = palette.primary;
     let grid_col = palette.border;
     let chart_canvas = div()
@@ -135,7 +133,7 @@ fn render_speed_plot(
 
 fn render_speed_trend(model: &TaskDetailModel, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
     let task = &model.task;
-    let dl_col: Hsla = rgb(0x39d353).into();
+    let dl_col = palette.chart_download;
     let ul_col = palette.primary;
     let uploads = task.uploads;
     let max_dl = model.download_history.iter().copied().max().unwrap_or(0);
@@ -238,7 +236,7 @@ fn render_piece_graphic(
     } else {
         18.0
     };
-    let is_dark = palette.is_dark;
+    let graphic_ramp = palette.graphic;
     let outline = palette.graphic_outline;
     let graphic = div().w_full().h(px(height)).child(
         canvas(
@@ -255,7 +253,7 @@ fn render_piece_graphic(
                     let y = oy + 4.0 + (i / grid_cols) as f32 * 13.0;
                     let rect = Bounds::new(point(px(x), px(y)), size(px(10.), px(10.)));
                     window.paint_quad(
-                        fill(rect, piece_heat_color(lvl, is_dark))
+                        fill(rect, graphic_ramp[(lvl as usize).min(4)])
                             .corner_radii(px(2.))
                             .border_color(outline)
                             .border_widths(px(1.)),

@@ -207,12 +207,3 @@ pub fn prompt_files(
         cx,
     )
 }
-
-pub fn piece_heat_color(level: u8, dark: bool) -> Hsla {
-    let palette = if dark {
-        RisukoPalette::dark()
-    } else {
-        RisukoPalette::light()
-    };
-    palette.graphic[(level as usize).min(4)]
-}
