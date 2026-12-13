@@ -86,6 +86,16 @@ sudo dnf install risuko
 sudo dnf install risuko-cli
 ```
 
+### AUR (Arch Linux)
+Available on the AUR as [`risuko-bin`](https://aur.archlinux.org/packages/risuko-bin) and [`risuko-cli-bin`](https://aur.archlinux.org/packages/risuko-cli-bin), installable with any AUR helper (such as `yay` or `paru`):
+```bash
+# Desktop app
+yay -S risuko-bin
+
+# CLI (installed as risuko-cli)
+yay -S risuko-cli-bin
+```
+
 
 ## 🖥 User Interface
 
