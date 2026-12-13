@@ -1291,26 +1291,41 @@ fn normalize_select_file(value: &Value) -> Result<Option<String>, String> {
     Ok(Some(selection))
 }
 
-fn apply_select_file(files: &mut [DownloadFile], options: &Map<String, Value>) {
+fn wanted_files(options: &Map<String, Value>, file_count: usize) -> Option<HashSet<usize>> {
     let raw = options
         .get("select-file")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
     if raw.is_empty() {
-        for f in files.iter_mut() {
-            f.selected = "true".to_string();
-        }
-        return;
+        return None;
     }
-    let wanted = torrent::parse_select_file(raw)
-        .and_then(|indices| torrent::selection_within(indices, files.len()));
+    torrent::parse_select_file(raw)
+        .and_then(|indices| torrent::selection_within(indices, file_count))
+}
+
+fn apply_select_file(files: &mut [DownloadFile], options: &Map<String, Value>) {
+    let wanted = wanted_files(options, files.len());
     for (i, f) in files.iter_mut().enumerate() {
         f.selected = wanted
             .as_ref()
             .is_none_or(|set| set.contains(&i))
             .to_string();
     }
+}
+
+fn selects_unfinished_files(files: &[DownloadFile], options: &Map<String, Value>) -> bool {
+    let wanted = wanted_files(options, files.len());
+    files
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| wanted.as_ref().is_none_or(|set| set.contains(i)))
+        .any(|(_, f)| {
+            matches!(
+                (f.completed_length.parse::<u64>(), f.length.parse::<u64>()),
+                (Ok(done), Ok(len)) if done < len
+            )
+        })
 }
 
 struct GidIndex {
@@ -5680,7 +5695,7 @@ impl TaskManager {
                 .find(|t| t.gid == gid && resumable(&t.status))
                 .ok_or_else(|| format!("Task {} not found or not paused", gid))?;
             if task.status == TaskStatus::Paused
-                && finish_seeding_if_due(task, global_seed_goal, &self.events)
+                && finish_resumed_seeding_if_due(task, global_seed_goal, &self.events)
             {
                 return Ok(());
             }
@@ -5702,10 +5717,20 @@ impl TaskManager {
 
         {
             let mut tasks = self.tasks.write().await;
-            let task = tasks
+            let Some(task) = tasks
                 .iter_mut()
                 .find(|t| t.gid == gid && resumable(&t.status))
-                .ok_or_else(|| format!("Task {} not found or not paused", gid))?;
+            else {
+                let finished = tasks
+                    .iter()
+                    .any(|t| t.gid == gid && t.status == TaskStatus::Complete);
+                drop(tasks);
+                if has_torrent && finished {
+                    self.pause_finished_torrents(&HashSet::from([gid.to_string()]))
+                        .await;
+                }
+                return Err(format!("Task {} not found or not paused", gid));
+            };
             task.error_code = None;
             task.error_message = None;
             task.usenet_repair_failure = None;
@@ -7244,7 +7269,6 @@ impl TaskManager {
         }
 
         let mut torrent_to_resume = Vec::new();
-        let global_seed_goal = self.options.read().await.seed_goal();
         {
             let mut tasks = self.tasks.write().await;
             for (gid, kind) in &active_p2p {
@@ -7257,9 +7281,6 @@ impl TaskManager {
                 task.error_code = None;
                 task.error_message = None;
                 if *kind == TaskKind::Torrent {
-                    if finish_seeding_if_due(task, global_seed_goal, &self.events) {
-                        continue;
-                    }
                     task.status = TaskStatus::Active;
                     resume_seed_clock(task, crate::engine::util::now_ms());
                     torrent_to_resume.push(gid.clone());
@@ -8199,7 +8220,7 @@ impl TaskManager {
             let mut tasks = self.tasks.write().await;
             let mut gids = HashSet::new();
             for task in tasks.iter_mut().filter(|t| t.status == TaskStatus::Paused) {
-                if !finish_seeding_if_due(task, global_seed_goal, &self.events)
+                if !finish_resumed_seeding_if_due(task, global_seed_goal, &self.events)
                     && task.kind == TaskKind::Torrent
                 {
                     gids.insert(task.gid.clone());
@@ -8217,10 +8238,14 @@ impl TaskManager {
             .await;
         }
         self.torrent_resume_seq.fetch_add(1, Ordering::SeqCst);
+        let mut finished = HashSet::new();
         {
             let mut tasks = self.tasks.write().await;
             let now = crate::engine::util::now_ms();
             for task in tasks.iter_mut() {
+                if task.status == TaskStatus::Complete && torrent_gids.contains(&task.gid) {
+                    finished.insert(task.gid.clone());
+                }
                 if task.status != TaskStatus::Paused {
                     continue;
                 }
@@ -8239,7 +8264,20 @@ impl TaskManager {
                 task.usenet_warning = None;
             }
         }
+        self.pause_finished_torrents(&finished).await;
         self.try_start_next().await;
+    }
+
+    async fn pause_finished_torrents(&self, gids: &HashSet<String>) {
+        if let Some((te, tids)) = self.torrent_targets(gids).await {
+            futures_util::future::join_all(tids.into_iter().map(|tid| {
+                let te = te.clone();
+                async move {
+                    te.pause(tid).await.ok();
+                }
+            }))
+            .await;
+        }
     }
 
     pub async fn resolve_gid(&self, prefix: &str) -> Result<String, String> {
@@ -8561,6 +8599,15 @@ fn finish_seeding_if_due(
     }
 }
 
+fn finish_resumed_seeding_if_due(
+    task: &mut DownloadTask,
+    global: SeedGoal,
+    events: &EventBroadcaster,
+) -> bool {
+    !selects_unfinished_files(&task.files, &task.options)
+        && finish_seeding_if_due(task, global, events)
+}
+
 fn should_seed(task: &DownloadTask, global: SeedGoal) -> bool {
     match resolve_seed_goal(&task.options, global) {
         SeedGoal::Off => false,
@@ -8588,20 +8635,39 @@ fn resolve_seed_goal(opts: &Map<String, Value>, global: SeedGoal) -> SeedGoal {
     if seeds_in_place(opts) {
         return SeedGoal::Forever;
     }
-    let Some(keep) = opts.get("keep-seeding").and_then(json_bool) else {
-        return global;
-    };
     let minutes = opts.get("seed-time").and_then(parse_seed_time).unwrap_or(0);
     let ratio = opts
         .get("seed-ratio")
         .and_then(parse_seed_ratio)
         .unwrap_or(0.0);
-    if minutes > 0 || ratio > 0.0 {
-        SeedGoal::Limited { ratio, minutes }
-    } else if keep {
-        SeedGoal::Forever
-    } else {
-        SeedGoal::Off
+    let limited = minutes > 0 || ratio > 0.0;
+    match opts.get("keep-seeding").and_then(json_bool) {
+        None if limited => capped_by_leftover_limits(global, ratio, minutes),
+        None => global,
+        Some(_) if limited => SeedGoal::Limited { ratio, minutes },
+        Some(true) => SeedGoal::Forever,
+        Some(false) => SeedGoal::Off,
+    }
+}
+
+fn capped_by_leftover_limits(global: SeedGoal, ratio: f64, minutes: u64) -> SeedGoal {
+    fn earliest<T: PartialOrd + Default>(own: T, other: T) -> T {
+        if own == T::default() || (other != T::default() && other < own) {
+            other
+        } else {
+            own
+        }
+    }
+    match global {
+        SeedGoal::Off => SeedGoal::Off,
+        SeedGoal::Forever => SeedGoal::Limited { ratio, minutes },
+        SeedGoal::Limited {
+            ratio: global_ratio,
+            minutes: global_minutes,
+        } => SeedGoal::Limited {
+            ratio: earliest(ratio, global_ratio),
+            minutes: earliest(minutes, global_minutes),
+        },
     }
 }
 
@@ -8976,7 +9042,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_tasks_without_a_rule_ignore_leftover_limits() {
+    fn stored_tasks_without_a_rule_keep_leftover_limits_as_a_cap() {
         let stale = serde_json::json!({"seed-time": "30", "seed-ratio": "2"});
         let mut task = make_torrent_task("s", TaskStatus::Active);
         task.options = stale.as_object().unwrap().clone();
@@ -8987,6 +9053,28 @@ mod tests {
         assert!(should_seed(&task, SeedGoal::Forever));
         assert!(!should_seed(&task, SeedGoal::global(true, false, 1.0, 0)));
         assert!(!should_seed(&task, SeedGoal::global(true, false, 0.0, 1)));
+        task.seeded_ms = 30 * 60_000;
+        assert!(!should_seed(&task, SeedGoal::Forever));
+
+        let limited = |ratio, minutes| SeedGoal::Limited { ratio, minutes };
+        assert_eq!(
+            resolve_seed_goal(&task.options, SeedGoal::Forever),
+            limited(2.0, 30)
+        );
+        assert_eq!(
+            resolve_seed_goal(&task.options, limited(3.0, 10)),
+            limited(2.0, 10)
+        );
+        assert_eq!(
+            resolve_seed_goal(&task.options, limited(1.0, 0)),
+            limited(1.0, 30)
+        );
+        task.options.insert("seed-ratio".into(), Value::from(0));
+        task.options.insert("seed-time".into(), Value::from(0));
+        assert_eq!(
+            resolve_seed_goal(&task.options, SeedGoal::Forever),
+            SeedGoal::Forever
+        );
     }
 
     #[test]
@@ -11043,6 +11131,52 @@ mod tests {
         assert_eq!(mgr.torrent_resume_seq.load(Ordering::SeqCst), 1);
         drop(tasks);
         assert!(mgr.unpause("t").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn resuming_a_seeder_with_newly_selected_files_downloads_them() {
+        let paused_seeder = |gid: &str, selection: &str| {
+            let mut task = make_torrent_task(gid, TaskStatus::Paused);
+            task.seeder = true;
+            task.files = [("10", "10"), ("10", "0")]
+                .iter()
+                .enumerate()
+                .map(|(i, (length, done))| DownloadFile {
+                    index: (i + 1).to_string(),
+                    path: format!("/dl/{i}"),
+                    length: (*length).into(),
+                    completed_length: (*done).into(),
+                    selected: "true".into(),
+                    uris: Vec::new(),
+                })
+                .collect();
+            task.options
+                .insert("select-file".into(), Value::from(selection));
+            task
+        };
+        let mgr = make_test_manager(vec![
+            paused_seeder("more", "1,2"),
+            paused_seeder("same", "1"),
+            paused_seeder("all", "1,2"),
+        ]);
+        mgr.unpause("more").await.unwrap();
+        mgr.unpause("same").await.unwrap();
+        mgr.unpause_all().await;
+        let states: Vec<_> = mgr
+            .tasks
+            .read()
+            .await
+            .iter()
+            .map(|t| (t.status, t.seeder))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (TaskStatus::Active, true),
+                (TaskStatus::Complete, false),
+                (TaskStatus::Active, true),
+            ]
+        );
     }
 
     #[tokio::test]

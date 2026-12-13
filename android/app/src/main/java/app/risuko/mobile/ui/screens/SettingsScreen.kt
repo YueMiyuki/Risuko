@@ -644,9 +644,11 @@ fun SettingsScreen(
                                         val minutes = seedTime.trim().toLongOrNull() ?: 0L
                                         patch.put("seed-time", minutes.coerceIn(0L, 525600L))
                                     }
+                                    val submittedRatio = seedRatio
+                                    val submittedTime = seedTime
                                     viewModel.savePreference(patch) {
-                                        if (patch.has("seed-ratio")) seedRatio = patch.optCleanString("seed-ratio")
-                                        if (patch.has("seed-time")) seedTime = patch.optCleanString("seed-time")
+                                        if (patch.has("seed-ratio") && seedRatio == submittedRatio) seedRatio = patch.optCleanString("seed-ratio")
+                                        if (patch.has("seed-time") && seedTime == submittedTime) seedTime = patch.optCleanString("seed-time")
                                         viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
                                     }
                                 }) {
