@@ -38,6 +38,45 @@ pub struct PbhRpcConfig {
     pub secret: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SeedGoal {
+    Off,
+    Forever,
+    Limited { ratio: f64, minutes: u64 },
+}
+
+impl SeedGoal {
+    pub fn global(enabled: bool, keep: bool, ratio: f64, minutes: u64) -> Self {
+        if !enabled {
+            return Self::Off;
+        }
+        if keep {
+            return Self::Forever;
+        }
+        let ratio = if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else if minutes == 0 {
+            crate::config::defaults::DEFAULT_SEED_RATIO
+        } else {
+            0.0
+        };
+        Self::Limited { ratio, minutes }
+    }
+}
+
+pub fn parse_seed_ratio(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .filter(|r| r.is_finite() && *r >= 0.0)
+}
+
+pub fn parse_seed_time(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineOptions {
     pub global: Map<String, Value>,
@@ -50,6 +89,7 @@ impl EngineOptions {
         for key in [
             "rpc-host",
             "m3u8-output-format",
+            "enable-seeding",
             "keep-seeding",
             "bt-create-subfolder",
             "bt-enable-upnp",
@@ -249,15 +289,24 @@ impl EngineOptions {
     pub fn seed_ratio(&self) -> f64 {
         self.global
             .get("seed-ratio")
-            .and_then(|v| {
-                v.as_f64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-            })
+            .and_then(parse_seed_ratio)
             .unwrap_or(0.0)
     }
 
     pub fn seed_time(&self) -> u64 {
-        self.get_u64("seed-time").unwrap_or(0)
+        self.global
+            .get("seed-time")
+            .and_then(parse_seed_time)
+            .unwrap_or(0)
+    }
+
+    pub fn seed_goal(&self) -> SeedGoal {
+        SeedGoal::global(
+            self.get_bool("enable-seeding").unwrap_or(false),
+            self.keep_seeding(),
+            self.seed_ratio(),
+            self.seed_time(),
+        )
     }
 
     pub fn keep_seeding(&self) -> bool {

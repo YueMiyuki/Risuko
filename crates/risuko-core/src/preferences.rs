@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::RngExt as _;
-use risuko_engine::config::parse_keep_seeding_option;
 use risuko_engine::engine::options::{json_bool, EngineOptions};
 use risuko_http::{NoProxy, Url};
 use serde::{Deserialize, Serialize};
@@ -422,14 +421,6 @@ pub fn prepare_preference_patch(params: Value) -> Result<Value, String> {
         Value::Object(map) => map,
         _ => Map::new(),
     };
-
-    if matches!(
-        parse_keep_seeding_option(map.get("keep-seeding")),
-        Some(false)
-    ) {
-        map.insert("seed-time".to_string(), Value::from(0));
-        map.insert("seed-ratio".to_string(), Value::from(0));
-    }
 
     if let Some(val) = map.get("use-remote-file-time").cloned() {
         let enabled = json_bool(&val).unwrap_or(false);

@@ -1,4 +1,4 @@
-use risuko_engine::engine::options::json_bool;
+use risuko_engine::engine::options::{json_bool, parse_seed_ratio, parse_seed_time, SeedGoal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -42,21 +42,6 @@ pub struct GlobalSeedingSummary {
     pub minutes: u64,
 }
 
-fn read_limit(value: Option<&Value>) -> f64 {
-    let parsed = value.and_then(|v| {
-        v.as_f64()
-            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-    });
-    match parsed {
-        Some(n) if n.is_finite() && n > 0.0 => n,
-        _ => 0.0,
-    }
-}
-
-fn read_minutes(value: Option<&Value>) -> u64 {
-    read_limit(value).round() as u64
-}
-
 fn is_present(value: Option<&Value>) -> bool {
     value.is_some_and(|v| !v.is_null())
 }
@@ -82,8 +67,8 @@ impl SeedingRule {
         let ratio_val = read_option(options, "seed-ratio", "seedRatio");
         let time_val = read_option(options, "seed-time", "seedTime");
         let keep_val = read_option(options, "keep-seeding", "keepSeeding");
-        let ratio = read_limit(ratio_val);
-        let minutes = read_minutes(time_val);
+        let ratio = ratio_val.and_then(parse_seed_ratio).unwrap_or(0.0);
+        let minutes = time_val.and_then(parse_seed_time).unwrap_or(0);
         let keep = keep_val.and_then(json_bool);
         if keep.is_none() {
             return SeedingState {
@@ -165,25 +150,35 @@ impl SeedingRule {
 }
 
 pub fn global_seeding_summary(config: &Value) -> GlobalSeedingSummary {
-    let obj = config.as_object();
-    let ratio = read_limit(obj.and_then(|m| read_option(m, "seed-ratio", "seedRatio")));
-    let minutes = read_minutes(obj.and_then(|m| read_option(m, "seed-time", "seedTime")));
-    let keep = obj
-        .and_then(|m| read_option(m, "keep-seeding", "keepSeeding"))
-        .and_then(json_bool)
-        .unwrap_or(false)
-        || ratio > 0.0
-        || minutes > 0;
-    let kind = if !keep {
-        GlobalSeedingKind::Off
-    } else if ratio > 0.0 && minutes > 0 {
-        GlobalSeedingKind::Both
-    } else if ratio > 0.0 {
-        GlobalSeedingKind::Ratio
-    } else if minutes > 0 {
-        GlobalSeedingKind::Minutes
-    } else {
-        GlobalSeedingKind::Forever
+    let option = |kebab, camel| {
+        config
+            .as_object()
+            .and_then(|m| read_option(m, kebab, camel))
+    };
+    let flag = |kebab, camel| option(kebab, camel).and_then(json_bool).unwrap_or(false);
+    let goal = SeedGoal::global(
+        flag("enable-seeding", "enableSeeding"),
+        flag("keep-seeding", "keepSeeding"),
+        option("seed-ratio", "seedRatio")
+            .and_then(parse_seed_ratio)
+            .unwrap_or(0.0),
+        option("seed-time", "seedTime")
+            .and_then(parse_seed_time)
+            .unwrap_or(0),
+    );
+    let (kind, ratio, minutes) = match goal {
+        SeedGoal::Off => (GlobalSeedingKind::Off, 0.0, 0),
+        SeedGoal::Forever => (GlobalSeedingKind::Forever, 0.0, 0),
+        SeedGoal::Limited { ratio, minutes } => {
+            let kind = if ratio == 0.0 {
+                GlobalSeedingKind::Minutes
+            } else if minutes == 0 {
+                GlobalSeedingKind::Ratio
+            } else {
+                GlobalSeedingKind::Both
+            };
+            (kind, ratio, minutes)
+        }
     };
     GlobalSeedingSummary {
         kind,
@@ -267,14 +262,31 @@ mod tests {
         let st = SeedingRule::state_from_options(&in_place);
         assert!(st.in_place);
         assert_eq!(st.rule, SeedingRule::Forever);
+    }
 
-        let summary = global_seeding_summary(&json!({
-            "keep-seeding": true,
-            "seed-ratio": 1.5,
-            "seed-time": 60
-        }));
+    #[test]
+    fn global_summary_reports_effective_limits() {
+        let mut cfg = json!({ "keep-seeding": true, "seed-ratio": 1.5, "seed-time": 60 });
+        assert_eq!(global_seeding_summary(&cfg).kind, GlobalSeedingKind::Off);
+
+        cfg["enable-seeding"] = json!(true);
+        let summary = global_seeding_summary(&cfg);
+        assert_eq!(summary.kind, GlobalSeedingKind::Forever);
+        assert_eq!((summary.ratio, summary.minutes), (0.0, 0));
+
+        cfg["keep-seeding"] = json!(false);
+        let summary = global_seeding_summary(&cfg);
         assert_eq!(summary.kind, GlobalSeedingKind::Both);
-        assert_eq!(summary.ratio, 1.5);
-        assert_eq!(summary.minutes, 60);
+        assert_eq!((summary.ratio, summary.minutes), (1.5, 60));
+
+        cfg["seed-ratio"] = json!(0);
+        assert_eq!(
+            global_seeding_summary(&cfg).kind,
+            GlobalSeedingKind::Minutes
+        );
+        cfg["seed-time"] = json!(0);
+        let summary = global_seeding_summary(&cfg);
+        assert_eq!(summary.kind, GlobalSeedingKind::Ratio);
+        assert_eq!(summary.ratio, 1.0);
     }
 }

@@ -90,6 +90,7 @@ impl PreferencesView {
             "purge-record-on-start",
             "bt-save-metadata",
             "bt-force-encryption",
+            "enable-seeding",
             "keep-seeding",
             "auto-retry",
             "auto-detect-low-speed-tasks",
@@ -180,20 +181,14 @@ impl PreferencesView {
             format_speed_limit(bt_ul_amt, self.draft.bt_ul_unit),
         );
 
-        let keep = self.draft.flag("keep-seeding");
-        let (seed_ratio, seed_time) = if keep {
-            (
-                parse_f64_clamped(
-                    &self.basic_inputs.seed_ratio.read(cx).value(),
-                    0.0,
-                    100.0,
-                    0.0,
-                ),
-                parse_u64_clamped(&self.basic_inputs.seed_time.read(cx).value(), 0, 525600, 0),
-            )
-        } else {
-            (0.0, 0)
-        };
+        let seed_ratio = parse_f64_clamped(
+            &self.basic_inputs.seed_ratio.read(cx).value(),
+            0.0,
+            100.0,
+            0.0,
+        );
+        let seed_time =
+            parse_u64_clamped(&self.basic_inputs.seed_time.read(cx).value(), 0, 525600, 0);
         let ratio_val = if seed_ratio.fract().abs() < 1e-9 {
             json!(seed_ratio as u64)
         } else {

@@ -13,6 +13,7 @@ use risuko_core::preferences::{
     DOH_PROVIDERS,
 };
 use risuko_core::search_index::PreferenceTab;
+use risuko_engine::config::defaults::DEFAULT_SEED_RATIO;
 use serde_json::Value;
 
 use crate::ui::Choice;
@@ -800,6 +801,7 @@ fn extract_draft_bools(cfg: &Value) -> BTreeMap<&'static str, bool> {
         ("purge-record-on-start", false),
         ("bt-save-metadata", true),
         ("bt-force-encryption", false),
+        ("enable-seeding", false),
         ("keep-seeding", false),
         ("auto-retry", false),
         ("auto-detect-low-speed-tasks", false),
@@ -911,7 +913,7 @@ pub fn create_basic_inputs(t: &I18n, window: &mut Window, cx: &mut App) -> Basic
         dl_limit: make_input("0", window, cx),
         ul_limit: make_input("0", window, cx),
         bt_ul_limit: make_input("0", window, cx),
-        seed_ratio: make_input("0", window, cx),
+        seed_ratio: make_input(DEFAULT_SEED_RATIO.to_string(), window, cx),
         seed_time: make_input("0", window, cx),
         max_concurrent: make_input("5", window, cx),
         split: make_input("16", window, cx),
@@ -1079,7 +1081,7 @@ pub fn sync_basic_inputs_from_config(
     set_input_value(&inputs.bt_ul_limit, &bt_ul_val.to_string(), window, cx);
     set_input_value(
         &inputs.seed_ratio,
-        &cfg_str(cfg, "seed-ratio", "0"),
+        &cfg_str(cfg, "seed-ratio", &DEFAULT_SEED_RATIO.to_string()),
         window,
         cx,
     );
