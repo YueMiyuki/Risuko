@@ -41,6 +41,8 @@
 			"id": "appearance",
 			"keys": [
 				"theme",
+				"color-scheme-light",
+				"color-scheme-dark",
 				"font-family",
 				"font-size",
 				"hide-app-menu",

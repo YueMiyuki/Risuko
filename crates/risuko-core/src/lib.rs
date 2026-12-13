@@ -17,6 +17,7 @@ pub mod search_index;
 pub mod share_service;
 pub mod stats_timeline;
 pub mod storage;
+pub mod theme;
 pub mod torrent_ops;
 pub mod upload_ops;
 pub mod usenet_ops;

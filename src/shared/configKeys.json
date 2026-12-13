@@ -43,6 +43,8 @@
 		"task-list-style",
 		"sidebar-collapsed",
 		"theme",
+		"color-scheme-light",
+		"color-scheme-dark",
 		"tracker-source",
 		"tray-speedometer",
 		"low-speed-threshold",
