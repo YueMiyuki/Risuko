@@ -449,7 +449,7 @@ const RAW_ENTRIES: &[RawEntry] = &[
         "preferences.appearance-theme",
         PreferenceTab::Appearance,
         "theme color scheme palette catppuccin mocha macchiato frappe latte tokyo night day storm nord gruvbox rose pine dawn",
-        Availability::All,
+        Availability::Desktop,
     ),
     entry(
         "preferences.font-family",
@@ -1971,6 +1971,9 @@ mod tests {
         assert!(bg_android
             .iter()
             .all(|e| e.target != "preferences.refresh-in-background"));
+
+        assert!(!search_preferences("catppuccin", &i18n, true).is_empty());
+        assert!(search_preferences("catppuccin", &i18n, false).is_empty());
     }
 
     #[test]

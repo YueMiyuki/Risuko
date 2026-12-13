@@ -4,8 +4,8 @@ use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, point, px, relative, App, BoxShadow, Context, Div, Hsla, InteractiveElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Toggled, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::theme::{DarkColorScheme, LightColorScheme};
@@ -356,6 +356,13 @@ impl PreferencesView {
             .cursor_pointer()
             .focusable()
             .tab_stop(true)
+            .role(Role::RadioButton)
+            .aria_label(spec.label.clone())
+            .aria_toggled(if spec.active {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
             .when(spec.active, |el| {
                 el.border_color(palette.primary)
                     .bg(palette.primary_soft)

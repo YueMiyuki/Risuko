@@ -2034,8 +2034,8 @@ fn color_for_protocol(
     }
     if proto == "other" {
         return match metric {
-            SpeedMetric::Upload => palette.text_2,
-            SpeedMetric::Download => palette.text_3,
+            SpeedMetric::Upload => palette.chart_other_upload,
+            SpeedMetric::Download => palette.chart_other_download,
         };
     }
     let hue_deg = if let Some(idx) = order.iter().position(|p| p == proto) {

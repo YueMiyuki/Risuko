@@ -822,9 +822,9 @@ fn render_marquee_overlay(
             .top(top)
             .w((right - left).max(px(1.)))
             .h((bottom - top).max(px(1.)))
-            .bg(palette.primary.opacity(0.28))
+            .bg(palette.marquee_fill)
             .border_1()
-            .border_color(palette.primary_selected_border),
+            .border_color(palette.marquee_border),
     )
 }
 

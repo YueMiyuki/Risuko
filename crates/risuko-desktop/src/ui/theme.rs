@@ -81,6 +81,11 @@ pub struct RisukoPalette {
     pub status_scheduled: Hsla,
     pub chart_download: Hsla,
     pub chart_upload: Hsla,
+    pub chart_other_download: Hsla,
+    pub chart_other_upload: Hsla,
+    pub detail_download: Hsla,
+    pub marquee_fill: Hsla,
+    pub marquee_border: Hsla,
     pub scrollbar_thumb: Hsla,
     pub scrollbar_thumb_hover: Hsla,
     pub graphic: [Hsla; 5],
@@ -151,6 +156,11 @@ impl RisukoPalette {
             status_scheduled: rgb(0x38bdf8).into(),
             chart_download: rgb(0x14b8a6).into(),
             chart_upload: rgb(0xfb923c).into(),
+            chart_other_download: rgb(0x64748b).into(),
+            chart_other_upload: rgb(0x94a3b8).into(),
+            detail_download: rgb(0x39d353).into(),
+            marquee_fill: Hsla::from(rgb(0xbad7fb)).opacity(0.7),
+            marquee_border: gpui_kit::transparent_black(),
             scrollbar_thumb: rgba(0x00000026).into(),
             scrollbar_thumb_hover: rgba(0x0000004d).into(),
             graphic: [
@@ -207,6 +217,11 @@ impl RisukoPalette {
             status_scheduled: rgb(0x38bdf8).into(),
             chart_download: rgb(0x14b8a6).into(),
             chart_upload: rgb(0xfb923c).into(),
+            chart_other_download: rgb(0x64748b).into(),
+            chart_other_upload: rgb(0x94a3b8).into(),
+            detail_download: rgb(0x39d353).into(),
+            marquee_fill: Hsla::from(rgb(0xbad7fb)).opacity(0.7),
+            marquee_border: gpui_kit::transparent_black(),
             scrollbar_thumb: rgba(0xffffff1a).into(),
             scrollbar_thumb_hover: rgba(0xffffff33).into(),
             graphic: [
@@ -303,6 +318,11 @@ impl RisukoPalette {
             status_scheduled: rgb(seed.scheduled).into(),
             chart_download: rgb(seed.chart_download).into(),
             chart_upload: rgb(seed.chart_upload).into(),
+            chart_other_download: text_3,
+            chart_other_upload: rgb(seed.text_2).into(),
+            detail_download: rgb(seed.chart_download).into(),
+            marquee_fill: primary.opacity(0.28),
+            marquee_border: primary.opacity(sel_border_a),
             scrollbar_thumb: text_3.opacity(0.28),
             scrollbar_thumb_hover: text_3.opacity(0.48),
             graphic: [
@@ -603,4 +623,33 @@ pub fn apply_risuko_theme(cfg: &Value, appearance: WindowAppearance, cx: &mut Ap
     };
     LayoutDirection::set_global(dir, cx);
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_schemes_keep_the_original_chart_and_selection_colors() {
+        for palette in [
+            RisukoPalette::from_light(LightColorScheme::Default),
+            RisukoPalette::from_dark(DarkColorScheme::Default),
+        ] {
+            let colors = [
+                palette.detail_download,
+                palette.chart_other_download,
+                palette.chart_other_upload,
+                palette.marquee_fill,
+                palette.marquee_border,
+            ];
+            let expected: [Hsla; 5] = [
+                rgb(0x39d353).into(),
+                rgb(0x64748b).into(),
+                rgb(0x94a3b8).into(),
+                Hsla::from(rgb(0xbad7fb)).opacity(0.7),
+                gpui_kit::transparent_black(),
+            ];
+            assert_eq!(colors, expected);
+        }
+    }
 }

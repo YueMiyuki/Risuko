@@ -60,7 +60,7 @@ fn render_speed_plot(
     t: &I18n,
     palette: RisukoPalette,
 ) -> Div {
-    let dl_col = palette.chart_download;
+    let dl_col = palette.detail_download;
     let ul_col = palette.primary;
     let grid_col = palette.border;
     let chart_canvas = div()
@@ -133,7 +133,7 @@ fn render_speed_plot(
 
 fn render_speed_trend(model: &TaskDetailModel, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
     let task = &model.task;
-    let dl_col = palette.chart_download;
+    let dl_col = palette.detail_download;
     let ul_col = palette.primary;
     let uploads = task.uploads;
     let max_dl = model.download_history.iter().copied().max().unwrap_or(0);
