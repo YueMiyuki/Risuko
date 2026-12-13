@@ -8,16 +8,18 @@ use gpui_kit::component::theme::Theme;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    point, px, size, AppContext as _, Bounds, ClipboardItem, ScrollDelta, TestAppContext,
-    WindowBounds, WindowOptions,
+    point, px, rgb, size, AppContext as _, Bounds, ClipboardItem, ScrollDelta, TestAppContext,
+    WindowAppearance, WindowBounds, WindowOptions,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::paths::AppPaths;
+use risuko_core::theme::{ActiveColorScheme, DarkColorScheme, LightColorScheme};
 use risuko_core::RisukoCore;
 use risuko_desktop::shell::windows::WindowRegistry;
 use risuko_desktop::shell::ShellBus;
 use risuko_desktop::ui::clip_prompt_view::ClipPromptView;
 use risuko_desktop::ui::flyout_view::FlyoutView;
+use risuko_desktop::ui::theme::{apply_risuko_theme, RisukoPalette};
 use risuko_desktop::ui::toast::{LastToast, ToastKind};
 use risuko_desktop::ui::workspace_view::WorkspaceView;
 use serde_json::json;
@@ -1582,4 +1584,211 @@ fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext
             .and_then(serde_json::Value::as_bool),
         Some(false)
     );
+}
+
+const LIGHT_SCHEME_TILES: [&str; 6] = [
+    "color-scheme-light-default",
+    "color-scheme-light-catppuccin-latte",
+    "color-scheme-light-tokyo-night-day",
+    "color-scheme-light-nord-light",
+    "color-scheme-light-gruvbox-light",
+    "color-scheme-light-rose-pine-dawn",
+];
+
+const DARK_SCHEME_TILES: [&str; 8] = [
+    "color-scheme-dark-default",
+    "color-scheme-dark-catppuccin-mocha",
+    "color-scheme-dark-catppuccin-macchiato",
+    "color-scheme-dark-catppuccin-frappe",
+    "color-scheme-dark-tokyo-night-storm",
+    "color-scheme-dark-nord",
+    "color-scheme-dark-gruvbox-dark",
+    "color-scheme-dark-rose-pine",
+];
+
+fn wait_until_app(cx: &mut TestAppContext, cond: &dyn Fn(&gpui_kit::App) -> bool) {
+    for _ in 0..40 {
+        cx.run_until_parked();
+        if cx.read(cond) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    cx.run_until_parked();
+}
+
+fn core_cfg_str(core: &RisukoCore, key: &str) -> Option<String> {
+    core.get_config()
+        .ok()
+        .and_then(|c| c.get(key).and_then(|v| v.as_str()).map(str::to_string))
+}
+
+fn assert_tiles_present(window: &gpui_kit::Window, tiles: &[&'static str], context: &str) {
+    for &tile_id in tiles {
+        assert!(
+            window.try_find(tile_id).is_some(),
+            "missing {context} color scheme tile {tile_id}"
+        );
+    }
+}
+
+fn assert_auto_and_unknown_fallbacks(persisted: &serde_json::Value, cx: &mut TestAppContext) {
+    cx.update(|app| {
+        apply_risuko_theme(persisted, WindowAppearance::Light, app);
+        assert_eq!(
+            RisukoPalette::current(app).scheme,
+            ActiveColorScheme::Light(LightColorScheme::CatppuccinLatte)
+        );
+        assert_eq!(Theme::global(app).colors.background, rgb(0xeff1f5).into());
+
+        apply_risuko_theme(persisted, WindowAppearance::Dark, app);
+        assert_eq!(
+            RisukoPalette::current(app).scheme,
+            ActiveColorScheme::Dark(DarkColorScheme::CatppuccinFrappe)
+        );
+        assert_eq!(Theme::global(app).colors.background, rgb(0x303446).into());
+
+        apply_risuko_theme(
+            &json!({ "theme": "light", "color-scheme-light": "unknown-value" }),
+            WindowAppearance::Light,
+            app,
+        );
+        assert_eq!(
+            RisukoPalette::current(app).scheme,
+            ActiveColorScheme::Light(LightColorScheme::Default)
+        );
+        assert_eq!(Theme::global(app).colors.background, rgb(0xffffff).into());
+
+        apply_risuko_theme(
+            &json!({ "theme": "dark", "color-scheme-dark": "unknown-value" }),
+            WindowAppearance::Dark,
+            app,
+        );
+        assert_eq!(
+            RisukoPalette::current(app).scheme,
+            ActiveColorScheme::Dark(DarkColorScheme::Default)
+        );
+        assert_eq!(Theme::global(app).colors.background, rgb(0x111111).into());
+    });
+}
+
+#[gpui_kit::test]
+fn appearance_color_scheme_picker_switches_and_persists(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let handle =
+        open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        assert_tiles_present(window, &LIGHT_SCHEME_TILES, "auto-mode light");
+        assert_tiles_present(window, &DARK_SCHEME_TILES, "auto-mode dark");
+        window.click("theme-card-light", cx);
+        window.render_frame(cx);
+    })
+    .expect("open appearance tab in auto mode and switch to light");
+    wait_until_app(cx, &|_| {
+        core_cfg_str(&core, "theme").as_deref() == Some("light")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_tiles_present(window, &LIGHT_SCHEME_TILES, "light-mode");
+        assert!(window
+            .try_find("color-scheme-dark-catppuccin-mocha")
+            .is_none());
+        window.click("color-scheme-light-catppuccin-latte", cx);
+        window.render_frame(cx);
+    })
+    .expect("verify light tiles and select catppuccin latte");
+    wait_until_app(cx, &|app| {
+        RisukoPalette::current(app).scheme
+            == ActiveColorScheme::Light(LightColorScheme::CatppuccinLatte)
+    });
+    assert_eq!(
+        core_cfg_str(&core, "color-scheme-light").as_deref(),
+        Some("catppuccin-latte")
+    );
+    cx.read(|app| {
+        assert_eq!(
+            RisukoPalette::current(app).scheme,
+            ActiveColorScheme::Light(LightColorScheme::CatppuccinLatte)
+        );
+        assert_eq!(Theme::global(app).colors.background, rgb(0xeff1f5).into());
+        assert_eq!(
+            Theme::global(app).colors.primary_foreground,
+            gpui_kit::white()
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("theme-card-dark", cx);
+        window.render_frame(cx);
+    })
+    .expect("switch to dark mode");
+    wait_until_app(cx, &|app| RisukoPalette::current(app).is_dark);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_tiles_present(window, &DARK_SCHEME_TILES, "dark-mode");
+        assert!(window
+            .try_find("color-scheme-light-catppuccin-latte")
+            .is_none());
+        window.click("color-scheme-dark-catppuccin-mocha", cx);
+        window.render_frame(cx);
+    })
+    .expect("verify dark tiles and select catppuccin mocha");
+    wait_until_app(cx, &|app| {
+        RisukoPalette::current(app).scheme
+            == ActiveColorScheme::Dark(DarkColorScheme::CatppuccinMocha)
+    });
+    assert_eq!(
+        core_cfg_str(&core, "color-scheme-dark").as_deref(),
+        Some("catppuccin-mocha")
+    );
+    cx.read(|app| {
+        assert_eq!(Theme::global(app).colors.background, rgb(0x1e1e2e).into());
+        assert_eq!(
+            Theme::global(app).colors.primary_foreground,
+            rgb(0x11111b).into()
+        );
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("color-scheme-dark-catppuccin-frappe", cx);
+        window.render_frame(cx);
+    })
+    .expect("select catppuccin frappe");
+    wait_until_app(cx, &|app| {
+        RisukoPalette::current(app).scheme
+            == ActiveColorScheme::Dark(DarkColorScheme::CatppuccinFrappe)
+    });
+    assert_eq!(
+        core_cfg_str(&core, "color-scheme-dark").as_deref(),
+        Some("catppuccin-frappe")
+    );
+    cx.read(|app| {
+        assert_eq!(Theme::global(app).colors.background, rgb(0x303446).into());
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("theme-card-auto", cx);
+        window.render_frame(cx);
+    })
+    .expect("switch back to auto mode");
+    wait_until_app(cx, &|_| {
+        core_cfg_str(&core, "theme").as_deref() == Some("auto")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_tiles_present(window, &LIGHT_SCHEME_TILES, "auto-mode light");
+        assert_tiles_present(window, &DARK_SCHEME_TILES, "auto-mode dark");
+    })
+    .expect("verify both pickers reappear in auto mode");
+
+    let persisted = core.get_config().expect("auto cfg");
+    assert_auto_and_unknown_fallbacks(&persisted, cx);
 }

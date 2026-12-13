@@ -3,11 +3,12 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, point, px, relative, rgb, rgba, App, BoxShadow, Context, Div, Hsla,
-    InteractiveElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    div, point, px, relative, App, BoxShadow, Context, Div, Hsla, InteractiveElement as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
+use risuko_core::theme::{DarkColorScheme, LightColorScheme};
 use serde_json::json;
 
 use crate::ui::control_select;
@@ -19,26 +20,44 @@ use super::helpers::{
 };
 use super::PreferencesView;
 
+#[derive(Clone, Copy)]
 struct PreviewPalette {
-    bg: u32,
-    side: u32,
-    bar: u32,
-    divider: u32,
+    bg: Hsla,
+    side: Hsla,
+    bar: Hsla,
+    divider: Hsla,
+    accent: Hsla,
 }
 
-const LIGHT_PREVIEW: PreviewPalette = PreviewPalette {
-    bg: 0xffffff,
-    side: 0xf8f8f9,
-    bar: 0xdcdce1,
-    divider: 0x00000012,
-};
+impl PreviewPalette {
+    fn from_palette(p: RisukoPalette) -> Self {
+        Self {
+            bg: p.bg,
+            side: p.surface_1,
+            bar: p.border_strong,
+            divider: p.border,
+            accent: p.primary,
+        }
+    }
+}
 
-const DARK_PREVIEW: PreviewPalette = PreviewPalette {
-    bg: 0x111111,
-    side: 0x161616,
-    bar: 0x2e2e2e,
-    divider: 0xffffff14,
-};
+struct ThemePreviewSpec {
+    mode: &'static str,
+    active: bool,
+    group_id: &'static str,
+    light_scheme: LightColorScheme,
+    dark_scheme: DarkColorScheme,
+    rtl: bool,
+}
+
+struct SchemeTileSpec {
+    tile_id: SharedString,
+    config_key: &'static str,
+    scheme_id: &'static str,
+    label: String,
+    active: bool,
+    sample: RisukoPalette,
+}
 
 #[derive(Clone, Copy)]
 enum PreviewCorners {
@@ -70,7 +89,6 @@ fn render_preview_shell(
     rtl: bool,
     cx: &App,
 ) -> Div {
-    let divider: Hsla = rgba(c.divider).into();
     let inner_r = px(4.);
     let round_start = matches!(corners, PreviewCorners::Full | PreviewCorners::StartHalf);
     let round_end = matches!(corners, PreviewCorners::Full | PreviewCorners::EndHalf);
@@ -86,18 +104,12 @@ fn render_preview_shell(
         .px(px(3.))
         .py(px(5.))
         .gap(px(3.))
-        .bg(rgb(c.side))
+        .bg(c.side)
         .border_e(px(1.), cx)
-        .border_color(divider)
+        .border_color(c.divider)
         .when(round_start, |el| round_start_corners(el, inner_r, rtl));
     for &w in bar_widths {
-        side = side.child(
-            div()
-                .h(px(3.))
-                .w(relative(w))
-                .rounded(px(2.))
-                .bg(rgb(c.bar)),
-        );
+        side = side.child(div().h(px(3.)).w(relative(w)).rounded(px(2.)).bg(c.bar));
     }
 
     let row_count = if split { 2 } else { 3 };
@@ -115,7 +127,7 @@ fn render_preview_shell(
                 .w_full()
                 .h(px(12.))
                 .border_b_1()
-                .border_color(divider)
+                .border_color(c.divider)
                 .when(idx == 0, |row| {
                     row.child(
                         div()
@@ -126,7 +138,7 @@ fn render_preview_shell(
                             .w(relative(0.62))
                             .h(px(2.))
                             .rounded(px(1.))
-                            .bg(rgb(0x619eff)),
+                            .bg(c.accent),
                     )
                 }),
         );
@@ -137,21 +149,16 @@ fn render_preview_shell(
         .flex_1()
         .min_w_0()
         .h_full()
-        .bg(rgb(c.bg))
+        .bg(c.bg)
         .when(round_start, |el| round_start_corners(el, inner_r, rtl))
         .when(round_end, |el| round_end_corners(el, inner_r, rtl))
         .child(side)
         .child(main)
 }
 
-fn render_theme_preview(
-    mode: &str,
-    active: bool,
-    group_id: &'static str,
-    rtl: bool,
-    palette: RisukoPalette,
-    cx: &App,
-) -> Div {
+fn render_theme_preview(spec: ThemePreviewSpec, palette: RisukoPalette, cx: &App) -> Div {
+    let light_preview = PreviewPalette::from_palette(RisukoPalette::from_light(spec.light_scheme));
+    let dark_preview = PreviewPalette::from_palette(RisukoPalette::from_dark(spec.dark_scheme));
     let box_el = h_flex()
         .flex_row_dir(cx)
         .w(px(88.))
@@ -159,12 +166,12 @@ fn render_theme_preview(
         .rounded(px(6.))
         .border_2()
         .overflow_hidden()
-        .border_color(if active {
+        .border_color(if spec.active {
             palette.primary
         } else {
             palette.border_strong
         })
-        .when(active, |el| {
+        .when(spec.active, |el| {
             el.shadow(vec![BoxShadow {
                 color: palette.primary_soft,
                 offset: point(px(0.), px(0.)),
@@ -173,37 +180,39 @@ fn render_theme_preview(
                 inset: false,
             }])
         })
-        .when(!active, |el| {
-            el.group_hover(group_id, |s| s.border_color(palette.primary.opacity(0.5)))
+        .when(!spec.active, |el| {
+            el.group_hover(spec.group_id, |s| {
+                s.border_color(palette.primary.opacity(0.5))
+            })
         });
-    match mode {
+    match spec.mode {
         "light" => box_el.child(render_preview_shell(
-            LIGHT_PREVIEW,
+            light_preview,
             false,
             PreviewCorners::Full,
-            rtl,
+            spec.rtl,
             cx,
         )),
         "dark" => box_el.child(render_preview_shell(
-            DARK_PREVIEW,
+            dark_preview,
             false,
             PreviewCorners::Full,
-            rtl,
+            spec.rtl,
             cx,
         )),
         _ => box_el
             .child(render_preview_shell(
-                LIGHT_PREVIEW,
+                light_preview,
                 true,
                 PreviewCorners::StartHalf,
-                rtl,
+                spec.rtl,
                 cx,
             ))
             .child(render_preview_shell(
-                DARK_PREVIEW,
+                dark_preview,
                 true,
                 PreviewCorners::EndHalf,
-                rtl,
+                spec.rtl,
                 cx,
             )),
     }
@@ -234,6 +243,10 @@ impl PreferencesView {
         cx: &mut Context<Self>,
     ) -> Div {
         let cur_theme = cfg_str(&self.config, "theme", "auto");
+        let cur_light =
+            LightColorScheme::parse(&cfg_str(&self.config, "color-scheme-light", "default"));
+        let cur_dark =
+            DarkColorScheme::parse(&cfg_str(&self.config, "color-scheme-dark", "default"));
         let cards = [
             ("auto", "theme-card-auto", t.t("preferences.theme-auto")),
             ("light", "theme-card-light", t.t("preferences.theme-light")),
@@ -247,6 +260,14 @@ impl PreferencesView {
         for (val, id, label) in cards {
             let active = cur_theme == val;
             let val_s = val.to_string();
+            let spec = ThemePreviewSpec {
+                mode: val,
+                active,
+                group_id: id,
+                light_scheme: cur_light,
+                dark_scheme: cur_dark,
+                rtl,
+            };
             let card = v_flex()
                 .id(id)
                 .group(id)
@@ -255,7 +276,7 @@ impl PreferencesView {
                 .on_click(cx.listener(move |v, _, w, cx| {
                     v.save_immediate_patch(json!({ "theme": val_s }), w, cx);
                 }))
-                .child(render_theme_preview(val, active, id, rtl, palette, cx))
+                .child(render_theme_preview(spec, palette, cx))
                 .child(
                     div()
                         .mt(px(8.))
@@ -267,6 +288,23 @@ impl PreferencesView {
                 .test_support();
             row = row.child(card);
         }
+        let scheme_picker = match cur_theme.as_str() {
+            "light" => self.render_light_scheme_picker(cur_light, t, palette, cx),
+            "dark" => self.render_dark_scheme_picker(cur_dark, t, palette, cx),
+            _ => v_flex()
+                .w_full()
+                .gap(px(12.))
+                .child(self.render_light_scheme_picker(cur_light, t, palette, cx))
+                .child(self.render_dark_scheme_picker(cur_dark, t, palette, cx)),
+        };
+        let body = v_flex().w_full().gap(px(14.)).child(row).child(
+            div()
+                .w_full()
+                .border_t_1()
+                .border_color(palette.border)
+                .pt(px(14.))
+                .child(scheme_picker),
+        );
         section_card_full(
             SectionHeaderSpec {
                 icon: IconName::Palette,
@@ -275,10 +313,145 @@ impl PreferencesView {
                 highlighted: self.is_highlighted("preferences.appearance-theme"),
                 action: None,
             },
-            row,
+            body,
             palette,
             cx,
         )
+    }
+
+    fn render_scheme_tile(
+        &self,
+        spec: SchemeTileSpec,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        let swatch = h_flex()
+            .items_center()
+            .gap(px(3.))
+            .px(px(5.))
+            .py(px(3.))
+            .rounded(px(4.))
+            .bg(spec.sample.bg)
+            .border_1()
+            .border_color(spec.sample.border_strong)
+            .child(div().size(px(8.)).rounded_full().bg(spec.sample.primary))
+            .child(
+                div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(spec.sample.status_seeding),
+            )
+            .child(div().size(px(8.)).rounded_full().bg(spec.sample.success));
+        let config_key = spec.config_key;
+        let scheme_id = spec.scheme_id;
+        h_flex()
+            .id(spec.tile_id)
+            .flex_row_dir(cx)
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(6.))
+            .border_1()
+            .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .when(spec.active, |el| {
+                el.border_color(palette.primary)
+                    .bg(palette.primary_soft)
+                    .text_color(palette.primary)
+                    .font_semibold()
+            })
+            .when(!spec.active, |el| {
+                el.border_color(palette.border)
+                    .bg(palette.surface_1)
+                    .text_color(palette.text_1)
+                    .hover(move |s| s.bg(palette.surface_2).border_color(palette.border_strong))
+            })
+            .focus_visible(move |s| s.border_color(palette.primary))
+            .on_click(cx.listener(move |v, _, w, cx| {
+                v.save_immediate_patch(json!({ config_key: scheme_id }), w, cx);
+            }))
+            .child(swatch)
+            .child(
+                div()
+                    .text_size(sp(12.))
+                    .whitespace_nowrap()
+                    .child(spec.label),
+            )
+            .test_support()
+    }
+
+    fn render_scheme_picker_group(
+        &self,
+        title: String,
+        specs: impl IntoIterator<Item = SchemeTileSpec>,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut tiles = h_flex().flex_row_dir(cx).flex_wrap().w_full().gap(px(8.));
+        for spec in specs {
+            tiles = tiles.child(self.render_scheme_tile(spec, palette, cx));
+        }
+        v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(sp(12.))
+                    .font_medium()
+                    .text_color(palette.text_2)
+                    .child(title),
+            )
+            .child(tiles)
+    }
+
+    fn render_light_scheme_picker(
+        &self,
+        cur_light: LightColorScheme,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let specs = LightColorScheme::ALL.into_iter().map(|scheme| {
+            let scheme_id = scheme.id();
+            SchemeTileSpec {
+                tile_id: SharedString::from(format!("color-scheme-light-{scheme_id}")),
+                config_key: "color-scheme-light",
+                scheme_id,
+                label: scheme
+                    .label()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| t.t("preferences.color-scheme-default")),
+                active: cur_light == scheme,
+                sample: RisukoPalette::from_light(scheme),
+            }
+        });
+        self.render_scheme_picker_group(t.t("preferences.color-scheme-light"), specs, palette, cx)
+    }
+
+    fn render_dark_scheme_picker(
+        &self,
+        cur_dark: DarkColorScheme,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let specs = DarkColorScheme::ALL.into_iter().map(|scheme| {
+            let scheme_id = scheme.id();
+            SchemeTileSpec {
+                tile_id: SharedString::from(format!("color-scheme-dark-{scheme_id}")),
+                config_key: "color-scheme-dark",
+                scheme_id,
+                label: scheme
+                    .label()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| t.t("preferences.color-scheme-default")),
+                active: cur_dark == scheme,
+                sample: RisukoPalette::from_dark(scheme),
+            }
+        });
+        self.render_scheme_picker_group(t.t("preferences.color-scheme-dark"), specs, palette, cx)
     }
 
     fn render_font_row(

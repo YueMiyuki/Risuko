@@ -445,6 +445,13 @@ const RAW_ENTRIES: &[RawEntry] = &[
         Availability::All,
     ),
     entry(
+        "preferences.color-scheme",
+        "preferences.appearance-theme",
+        PreferenceTab::Appearance,
+        "theme color scheme palette catppuccin mocha macchiato frappe latte tokyo night day storm nord gruvbox rose pine dawn",
+        Availability::All,
+    ),
+    entry(
         "preferences.font-family",
         "preferences.font-family",
         PreferenceTab::Appearance,
