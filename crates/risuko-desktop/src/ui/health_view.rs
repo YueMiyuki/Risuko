@@ -309,10 +309,6 @@ impl HealthView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        #[cfg(not(target_os = "macos"))]
-        let header_pr = px(128.);
-        #[cfg(target_os = "macos")]
-        let header_pr = px(0.);
         let run_label = if self.loading_all {
             t.t("health.loading")
         } else {
@@ -323,7 +319,6 @@ impl HealthView {
             .mx(side_px)
             .pt(px(8.))
             .pb(px(12.))
-            .pe(header_pr, cx)
             .border_b_1()
             .border_color(palette.border)
             .gap(px(6.))
