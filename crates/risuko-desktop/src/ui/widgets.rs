@@ -613,16 +613,11 @@ pub fn page_header(
     cx: &App,
 ) -> Div {
     let mx = if win_w < px(568.) { px(16.) } else { px(36.) };
-    #[cfg(not(target_os = "macos"))]
-    let pe = px(128.);
-    #[cfg(target_os = "macos")]
-    let pe = px(0.);
     h_flex()
         .flex_row_dir(cx)
         .mx(mx)
         .pt(px(8.))
         .pb(px(10.))
-        .pe(pe, cx)
         .border_b_1()
         .border_color(palette.border)
         .items_center()

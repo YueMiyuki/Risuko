@@ -279,10 +279,6 @@ fn render_header(
     } else {
         px(36.)
     };
-    #[cfg(not(target_os = "macos"))]
-    let pr = px(128.);
-    #[cfg(target_os = "macos")]
-    let pr = px(0.);
 
     mo_enter(
         h_flex()
@@ -290,7 +286,6 @@ fn render_header(
             .mx(mx)
             .pt(px(8.))
             .pb(px(8.))
-            .pe(pr, cx)
             .border_b_1()
             .border_color(palette.border)
             .items_center()
