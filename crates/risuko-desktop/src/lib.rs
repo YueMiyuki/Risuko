@@ -15,6 +15,7 @@ use crate::shell::{
 use crate::ui::model::{AppMenuMode, DesktopConfig, SpeedometerMode};
 use crate::ui::theme::apply_risuko_theme;
 
+const APP_IDENTIFIER: &str = "app.risuko.Risuko";
 const LOGO_SVG: &[u8] = include_bytes!("../../../static/logo.svg");
 
 gpui_kit::assets::icon_assets!(
@@ -130,8 +131,8 @@ fn sync_boot_os_settings(cfg: &Value) {
         .get("open-at-login")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if os_services::is_autostart_enabled() != open_at_login {
-        let _ = os_services::set_autostart(open_at_login);
+    if let Err(err) = os_services::sync_autostart(open_at_login) {
+        tracing::warn!("Could not sync login item: {err}");
     }
 }
 
@@ -202,7 +203,7 @@ pub fn run() {
     app.on_reopen(move |_cx| reopen_bus.send(ShellCommand::ShowMain));
     app.run(move |cx| {
         gpui_kit::init(cx);
-        cx.set_app_identity("app.risuko.Risuko", "Risuko");
+        cx.set_app_identity(APP_IDENTIFIER, "Risuko");
         cx.set_global(bus.clone());
         windows::install_app_lifecycle(lifecycle_guard.clone(), cx);
         let quit_core = core.clone();

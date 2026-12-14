@@ -189,11 +189,16 @@ pub fn relaunch_current_exe() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 mod autostart {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+
+    use plist::{Dictionary, Value};
 
     use super::{current_app_executable, AUTOSTART_APP_NAME, AUTOSTART_LOGIN_ARG};
+    use crate::APP_IDENTIFIER;
 
-    fn plist_path() -> Result<PathBuf, String> {
+    const BUNDLE_IDS: &str = "AssociatedBundleIdentifiers";
+
+    pub(super) fn plist_path() -> Result<PathBuf, String> {
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .ok_or_else(|| "HOME is not set".to_string())?;
@@ -203,31 +208,38 @@ mod autostart {
             .join(format!("{AUTOSTART_APP_NAME}.plist")))
     }
 
-    fn xml_escape(value: &str) -> String {
-        value
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
+    fn write_plist(file: &Path, mut agent: Dictionary) -> Result<(), String> {
+        agent.insert(BUNDLE_IDS.into(), Value::Array(vec![APP_IDENTIFIER.into()]));
+        let parent = file.parent().ok_or("Missing LaunchAgents directory")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        plist::to_writer_xml(&mut temp, &agent).map_err(|e| e.to_string())?;
+        temp.persist(file).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
-    pub(super) fn build_plist(app_path: &str) -> String {
-        let escaped = xml_escape(app_path);
-        format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-            <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-            <plist version=\"1.0\">\n  \
-            <dict>\n  \
-            <key>Label</key>\n  \
-            <string>{AUTOSTART_APP_NAME}</string>\n  \
-            <key>AssociatedBundleIdentifiers</key>\n  \
-            <array></array>\n  \
-            <key>ProgramArguments</key>\n  \
-            <array><string>{escaped}</string><string>{AUTOSTART_LOGIN_ARG}</string></array>\n  \
-            <key>RunAtLoad</key>\n  \
-            <true/>\n  \
-            </dict>\n\
-            </plist>"
-        )
+    pub(super) fn install(file: &Path, app_path: &str) -> Result<(), String> {
+        let mut agent = Dictionary::new();
+        agent.insert("Label".into(), AUTOSTART_APP_NAME.into());
+        agent.insert(
+            "ProgramArguments".into(),
+            Value::Array(vec![app_path.into(), AUTOSTART_LOGIN_ARG.into()]),
+        );
+        agent.insert("RunAtLoad".into(), true.into());
+        write_plist(file, agent)
+    }
+
+    pub(super) fn repair_plist(file: &Path) -> Result<(), String> {
+        let agent: Dictionary = plist::from_file(file).map_err(|e| e.to_string())?;
+        if agent.get("Label").and_then(Value::as_string) != Some(AUTOSTART_APP_NAME) {
+            return Ok(());
+        }
+        match agent.get(BUNDLE_IDS) {
+            None => (),
+            Some(Value::Array(ids)) if ids.is_empty() => (),
+            Some(_) => return Ok(()),
+        }
+        write_plist(file, agent)
     }
 
     pub(super) fn set(enabled: bool) -> Result<(), String> {
@@ -242,11 +254,7 @@ mod autostart {
         if !exe.is_absolute() || !exe.exists() {
             return Err("executable path does not exist".to_string());
         }
-        if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let content = build_plist(&exe.to_string_lossy());
-        std::fs::write(&file, content.as_bytes()).map_err(|e| e.to_string())
+        install(&file, &exe.to_string_lossy())
     }
 
     pub(super) fn is_enabled() -> bool {
@@ -399,6 +407,17 @@ mod autostart {
     pub(super) fn is_enabled() -> bool {
         false
     }
+}
+
+pub fn sync_autostart(enabled: bool) -> Result<(), String> {
+    if is_autostart_enabled() != enabled {
+        return set_autostart(enabled);
+    }
+    #[cfg(target_os = "macos")]
+    if enabled {
+        return autostart::repair_plist(&autostart::plist_path()?);
+    }
+    Ok(())
 }
 
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
@@ -845,12 +864,58 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_autostart_plist_escapes_xml() {
-        let plist =
-            super::autostart::build_plist("/Applications/R&D/Risuko.app/Contents/MacOS/risuko");
-        assert!(plist.contains("<string>Risuko</string>"));
-        assert!(plist.contains("/Applications/R&amp;D/Risuko.app/Contents/MacOS/risuko"));
-        assert!(plist.contains("<string>--opened-at-login=1</string>"));
-        assert!(plist.contains("<key>RunAtLoad</key>"));
+    fn macos_autostart_associates_app_and_escapes_path() {
+        use plist::{Dictionary, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("LaunchAgents/Risuko.plist");
+        let exe = "/Applications/R&D/Risuko.app/Contents/MacOS/Risuko";
+        super::autostart::install(&file, exe).unwrap();
+        let agent: Dictionary = plist::from_file(file).unwrap();
+        assert_eq!(agent["Label"], Value::from("Risuko"));
+        assert_eq!(
+            agent["AssociatedBundleIdentifiers"],
+            Value::Array(vec!["app.risuko.Risuko".into()])
+        );
+        assert_eq!(
+            agent["ProgramArguments"],
+            Value::Array(vec![exe.into(), "--opened-at-login=1".into()])
+        );
+        assert_eq!(agent["RunAtLoad"], Value::from(true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_autostart_repairs_only_missing_association_once() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+
+        use plist::{Dictionary, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Risuko.plist");
+        for association in ["", "<key>AssociatedBundleIdentifiers</key><array></array>"] {
+            let old = format!(
+                r#"<plist version="1.0"><dict>
+                <key>Label</key><string>Risuko</string>{association}
+                <key>ProgramArguments</key><array>
+                <string>/Applications/Risuko.app/Contents/MacOS/Risuko</string>
+                <string>--opened-at-login=1</string></array>
+                <key>RunAtLoad</key><true/><key>Disabled</key><true/>
+                </dict></plist>"#
+            );
+            fs::write(&file, old).unwrap();
+            let mut expected: Dictionary = plist::from_file(&file).unwrap();
+            expected.insert(
+                "AssociatedBundleIdentifiers".into(),
+                Value::Array(vec!["app.risuko.Risuko".into()]),
+            );
+            super::autostart::repair_plist(&file).unwrap();
+            let repaired: Dictionary = plist::from_file(&file).unwrap();
+            assert_eq!(repaired, expected);
+            let inode = fs::metadata(&file).unwrap().ino();
+            super::autostart::repair_plist(&file).unwrap();
+            assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+        }
     }
 }
