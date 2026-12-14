@@ -220,6 +220,6 @@ Translations into versions for other languages are welcome 🧐! Please read the
 
 ## 📜 License
 
-[MIT](https://opensource.org/licenses/MIT) Copyright (c) 2026-present YueMiyuki
+[MIT](https://opensource.org/licenses/MIT) Copyright (c) 2018-present Dr_rOot, Copyright (c) 2026-present YueMiyuki
 
 Original project from [agalwood](https://github.com/agalwood/Motrix)
