@@ -56,6 +56,18 @@
   <url type="vcs-browser">https://github.com/YueMiyuki/Risuko</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="2.0.4" date="2026-12-14">
+      <description>
+        <ul>
+          <li>fix(ui): Task info chart flat &amp; background refersh</li>
+          <li>feat(core): Signed apple release</li>
+          <li>feat: add opt-in seeding with limited and manual-stop modes</li>
+          <li>docs(readme): add AUR installation instructions</li>
+          <li>feat(desktop): add built-in light and dark color schemes</li>
+          <li>fix(license): restore Motrix copyright notice and ship LICENSE</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.3" date="2026-12-08">
       <description>
         <ul>
