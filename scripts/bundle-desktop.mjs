@@ -373,6 +373,7 @@ export function renderNsisScript({
 	version,
 	arch,
 	binaryPath,
+	licensePath = join(ROOT, "LICENSE"),
 	outFile,
 	iconPath = "",
 }) {
@@ -441,6 +442,7 @@ export function renderNsisScript({
 			? `!define MUI_ICON "${escapeNsis(iconPath)}"\n!define MUI_UNICON "${escapeNsis(iconPath)}"`
 			: "",
 		LEGACY_KEY: `${uninstall}\\Risuko`,
+		LICENSE: escapeNsis(licensePath),
 		OUTPUT: escapeNsis(outFile),
 		PROTOCOL_KEY: "Software\\Classes\\risuko",
 		UNINSTALL_KEY: `${uninstall}\\app.risuko.Risuko`,
@@ -498,6 +500,7 @@ export function bundleDesktop(options = {}) {
 		if (existsSync(icnsSrc)) {
 			copyFileSync(icnsSrc, join(resDir, "icon.icns"));
 		}
+		copyFileSync(join(root, "LICENSE"), join(resDir, "LICENSE"));
 
 		writeFileSync(
 			join(contentsDir, "Info.plist"),
@@ -680,6 +683,9 @@ export function bundleDesktop(options = {}) {
 		chmodSync(appRunPath, 0o755);
 		copyFileSync(destBin, join(appDir, "usr", "bin", "risuko"));
 		chmodSync(join(appDir, "usr", "bin", "risuko"), 0o755);
+		const appDirLicenseDir = join(appDir, "usr", "share", "licenses", "risuko");
+		mkdirSync(appDirLicenseDir, { recursive: true });
+		copyFileSync(join(root, "LICENSE"), join(appDirLicenseDir, "LICENSE"));
 		if (existsSync(desktopFile)) {
 			copyFileSync(desktopFile, join(appDir, "app.risuko.Risuko.desktop"));
 			copyFileSync(
@@ -814,6 +820,7 @@ export function bundleDesktop(options = {}) {
 			version,
 			arch,
 			binaryPath: portableDest,
+			licensePath: join(root, "LICENSE"),
 			outFile: setupFallback,
 			iconPath: existsSync(iconIco) ? iconIco : "",
 		}),

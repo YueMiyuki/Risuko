@@ -37,6 +37,7 @@ function withFixture(callback) {
 			join(root, "crates", "Cargo.toml"),
 			'[workspace]\nmembers = []\n\n[workspace.package]\nversion = "1.3.0"\n',
 		);
+		write(join(root, "LICENSE"), "MIT\n");
 		write(join(root, "crates", "icons", "icon.icns"), "icns");
 		write(join(root, "crates", "icons", "128x128.png"), "png");
 		write(
@@ -87,7 +88,7 @@ test("renderMacInfoPlist includes identifier, executable, all 11 schemes, and al
 	}
 });
 
-test("bundleDesktop creates macOS Risuko.app with Info.plist, icon, and Risuko executable", () => {
+test("bundleDesktop creates macOS Risuko.app with Info.plist, icon, LICENSE, and Risuko executable", () => {
 	withFixture((root) => {
 		const targetDir = join(root, "crates", "target");
 		const bin = join(targetDir, "aarch64-apple-darwin", "release", "risuko");
@@ -109,6 +110,10 @@ test("bundleDesktop creates macOS Risuko.app with Info.plist, icon, and Risuko e
 			existsSync(join(res.appDir, "Contents", "Resources", "icon.icns")),
 			true,
 		);
+		assert.equal(
+			existsSync(join(res.appDir, "Contents", "Resources", "LICENSE")),
+			true,
+		);
 		const plist = readFileSync(
 			join(res.appDir, "Contents", "Info.plist"),
 			"utf8",
@@ -117,7 +122,7 @@ test("bundleDesktop creates macOS Risuko.app with Info.plist, icon, and Risuko e
 	});
 });
 
-test("bundleDesktop creates Linux staging tree with binary, desktop file, metainfo, and icon", () => {
+test("bundleDesktop creates Linux staging tree with binary, desktop file, metainfo, icon, and LICENSE", () => {
 	withFixture((root) => {
 		const targetDir = join(root, "crates", "target");
 		const bin = join(
@@ -178,6 +183,12 @@ test("bundleDesktop creates Linux staging tree with binary, desktop file, metain
 		);
 		assert.equal(existsSync(join(res.appDir, "AppRun")), true);
 		assert.equal(existsSync(join(res.appDir, "app.risuko.Risuko.png")), true);
+		assert.equal(
+			existsSync(
+				join(res.appDir, "usr", "share", "licenses", "risuko", "LICENSE"),
+			),
+			true,
+		);
 	});
 });
 
@@ -206,6 +217,9 @@ test("bundleDesktop copies Windows executable to Risuko.exe and writes NSIS inst
 		const nsi = readFileSync(res.nsisScriptPath, "utf8");
 		assert.match(nsi, /SetCompressor \/SOLID lzma/);
 		assert.match(nsi, /Uninstall\.exe/);
+		assert.ok(
+			nsi.includes(`File "/oname=LICENSE.txt" "${join(root, "LICENSE")}"`),
+		);
 	});
 });
 
@@ -232,12 +246,16 @@ test("renderNsisScript escapes special characters, writes Windows uninstall key,
 		version: "1.4.0",
 		arch: "x64",
 		binaryPath: "C:\\$build\\Risuko.exe",
+		licensePath: "C:\\$build\\LICENSE",
 		outFile: "C:\\out\\Risuko_1.4.0_x64-setup.exe",
 	});
 	assert.match(nsi, /Unicode True/);
 	assert.match(nsi, /RequestExecutionLevel user/);
 	assert.match(nsi, /DisplayVersion" "1\.4\.0"/);
 	assert.match(nsi, /File "\/oname=Risuko\.exe" "C:\\\$\$build\\Risuko\.exe"/);
+	assert.match(nsi, /File "\/oname=LICENSE\.txt" "C:\\\$\$build\\LICENSE"/);
+	assert.match(nsi, /Delete "\$INSTDIR\\LICENSE\.txt"/);
+	assert.doesNotMatch(nsi, /@[A-Z_]+@|undefined/);
 	assert.match(
 		nsi,
 		/Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\app\.risuko\.Risuko/,

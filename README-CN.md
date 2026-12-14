@@ -223,6 +223,6 @@ Risuko 的安装包比原始版本小得多，空闲时占用的内存和 CPU �
 
 ## 📜 开源许可
 
-基于 [MIT license](https://opensource.org/licenses/MIT) 许可进行开源。
+基于 [MIT license](https://opensource.org/licenses/MIT) 许可进行开源。Copyright (c) 2018-present Dr_rOot, Copyright (c) 2026-present YueMiyuki
 
 原项目来自[agalwood](https://github.com/agalwood/Motrix)

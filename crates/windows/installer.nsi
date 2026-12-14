@@ -129,6 +129,7 @@ Section "Install"
     skip_wait_writable:
   ${EndIf}
   File "/oname=Risuko.exe" "@BINARY@"
+  File "/oname=LICENSE.txt" "@LICENSE@"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfErrors failed
   ${If} $LegacyDir != ""
@@ -181,6 +182,7 @@ Section "Install"
     IfErrors failed
     Delete "$CurrentDir\Uninstall.exe"
     IfErrors failed
+    Delete "$CurrentDir\LICENSE.txt"
     RMDir "$CurrentDir"
     skip_retire_current:
   ${EndIf}
@@ -193,6 +195,7 @@ Section "Install"
     IfErrors failed
     Delete "$PrevDir\Uninstall.exe"
     IfErrors failed
+    Delete "$PrevDir\LICENSE.txt"
     RMDir "$PrevDir"
     skip_retire_prev:
   ${EndIf}
@@ -216,6 +219,7 @@ Section "Install"
     ${If} $StagedNewDir != ""
       Delete "$StagedNewDir\Risuko.exe"
       Delete "$StagedNewDir\Uninstall.exe"
+      Delete "$StagedNewDir\LICENSE.txt"
       RMDir "$StagedNewDir"
     ${EndIf}
     SetErrorLevel 1
@@ -285,6 +289,7 @@ Section "Uninstall"
     SetErrorLevel 1
     Abort
   Delete "$INSTDIR\Uninstall.exe"
+  Delete "$INSTDIR\LICENSE.txt"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Risuko.lnk"
   DeleteRegKey HKCU "@UNINSTALL_KEY@"
