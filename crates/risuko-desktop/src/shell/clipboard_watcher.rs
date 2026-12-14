@@ -45,7 +45,11 @@ impl ClipboardWatcherHandle {
                     .get_shutdown_channel();
                 std::thread::Builder::new()
                     .name("risuko-clipboard-watch".into())
-                    .spawn(move || watcher.start_watch())
+                    .spawn(move || {
+                        if linux_watcher_reachable(&watcher) {
+                            watcher.start_watch();
+                        }
+                    })
                     .ok()
                     .map(|_| ch)
             });
@@ -198,6 +202,17 @@ fn watch_macos(
                 handle_clipboard_text(&core, &bus, &last_seen, &text);
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_watcher_reachable(
+    watcher: &clipboard_rs::ClipboardWatcherContext<LinuxClipboardHandler>,
+) -> bool {
+    match watcher {
+        clipboard_rs::ClipboardWatcherContext::Wayland(_) => true,
+        // the X11 watcher thread panics without an X server, as in Flatpak on GNOME Wayland
+        clipboard_rs::ClipboardWatcherContext::X11(_) => x11rb::connect(None).is_ok(),
     }
 }
 

@@ -356,6 +356,10 @@ export function buildCargoEnv({
 			}
 		}
 
+		if (releaseBuild && target.endsWith("-windows-msvc")) {
+			extraFlags.push("-C", "target-feature=+crt-static");
+		}
+
 		if (releaseBuild && env.RISUKO_NO_SIZE_FLAGS !== "1") {
 			if (!target.includes("windows")) {
 				extraFlags.push("-C", "force-unwind-tables=no");
