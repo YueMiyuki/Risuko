@@ -35,23 +35,24 @@ impl ClipboardWatcherHandle {
         #[cfg(target_os = "linux")]
         {
             use clipboard_rs::{ClipboardWatcher, ClipboardWatcherContext};
-            let shutdown = ClipboardWatcherContext::new()
-                .ok()
-                .filter(linux_watcher_reachable)
-                .and_then(|mut watcher| {
-                    let ch = watcher
-                        .add_handler(LinuxClipboardHandler {
-                            core,
-                            bus,
-                            last_seen,
-                        })
-                        .get_shutdown_channel();
-                    std::thread::Builder::new()
-                        .name("risuko-clipboard-watch".into())
-                        .spawn(move || watcher.start_watch())
-                        .ok()
-                        .map(|_| ch)
-                });
+            let shutdown = ClipboardWatcherContext::new().ok().and_then(|mut watcher| {
+                let ch = watcher
+                    .add_handler(LinuxClipboardHandler {
+                        core,
+                        bus,
+                        last_seen,
+                    })
+                    .get_shutdown_channel();
+                std::thread::Builder::new()
+                    .name("risuko-clipboard-watch".into())
+                    .spawn(move || {
+                        if linux_watcher_reachable(&watcher) {
+                            watcher.start_watch();
+                        }
+                    })
+                    .ok()
+                    .map(|_| ch)
+            });
             Self {
                 stop: Mutex::new(shutdown),
             }

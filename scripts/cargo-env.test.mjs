@@ -267,7 +267,39 @@ test("applies release size flags only on release and release-fast builds", () =>
 	});
 	assert.equal(
 		winRel.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS,
-		"-Z threads=0 -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none",
+		"-Z threads=0 -C target-feature=+crt-static -Z merge-functions=aliases -Z fmt-debug=shallow -Z location-detail=none",
+	);
+
+	const winDbg = buildCargoEnv({
+		baseEnv: {},
+		argv: ["cargo", "build"],
+		platform: "win32",
+		host: "x86_64-pc-windows-msvc",
+		isNightly: true,
+		linkerResolver: () => null,
+	});
+	assert.equal(
+		winDbg.CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS,
+		"-Z threads=0",
+	);
+
+	const winArmRel = buildCargoEnv({
+		baseEnv: { RISUKO_NO_SIZE_FLAGS: "1" },
+		argv: [
+			"cargo",
+			"build",
+			"--release",
+			"--target",
+			"aarch64-pc-windows-msvc",
+		],
+		platform: "win32",
+		host: "x86_64-pc-windows-msvc",
+		isNightly: false,
+		linkerResolver: () => null,
+	});
+	assert.equal(
+		winArmRel.CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS,
+		"-C target-feature=+crt-static",
 	);
 
 	const androidX86Rel = buildCargoEnv({
