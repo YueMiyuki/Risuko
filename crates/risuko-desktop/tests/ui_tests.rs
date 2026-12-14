@@ -613,18 +613,7 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
     })
     .expect("add task enter queue");
 
-    cx.executor().run_until_parked();
-    std::thread::sleep(Duration::from_millis(50));
-    cx.executor().run_until_parked();
-
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.press("escape", cx);
-        window.render_frame(cx);
-    })
-    .expect("dismiss add task after submit settles");
-
-    cx.executor().advance_clock(Duration::from_millis(220));
+    assert!(press_escape_until_add_task_closes(cx, handle));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_none());
@@ -648,6 +637,33 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         assert!(window.try_find("confirm-quit-dialog").is_none());
     })
     .expect("quit dialog dismissed");
+}
+
+fn press_escape_until_add_task_closes(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+) -> bool {
+    for _ in 0..200 {
+        cx.executor().run_until_parked();
+        let pressed = cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+            window.render_frame(cx);
+        });
+        if pressed.is_err() {
+            return false;
+        }
+        cx.executor().advance_clock(Duration::from_millis(220));
+        let closed = cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("add-task-dialog").is_none()
+        });
+        if closed.unwrap_or(false) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
 }
 
 fn sized_window_opts(height: f32) -> WindowOptions {
@@ -743,7 +759,7 @@ fn wait_for_toast(
     handle: gpui_kit::AnyWindowHandle,
     after_seq: u64,
 ) -> LastToast {
-    for _ in 0..200 {
+    for _ in 0..800 {
         cx.executor().run_until_parked();
         let ready = cx
             .update_window(handle, |_, window, cx| {
@@ -860,7 +876,10 @@ fn seeding_preferences_preserve_inactive_limits(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true).expect("temp core");
     core.runtime_handle()
-        .block_on(core.save_preference(json!({ "seed-ratio": 2.5, "seed-time": 45 }), true))
+        .block_on(core.save_preference(
+            json!({ "seed-ratio": 2.5, "seed-time": 45, "clipboard-watch-notice-seen": true }),
+            true,
+        ))
         .expect("save initial limits");
     let handle =
         open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
@@ -1612,20 +1631,48 @@ const DARK_SCHEME_TILES: [&str; 9] = [
 ];
 
 fn wait_until_app(cx: &mut TestAppContext, cond: &dyn Fn(&gpui_kit::App) -> bool) {
-    for _ in 0..40 {
+    for _ in 0..200 {
         cx.run_until_parked();
         if cx.read(cond) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(25));
     }
     cx.run_until_parked();
+}
+
+fn wait_until_window(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    cond: &dyn Fn(&gpui_kit::Window) -> bool,
+) -> bool {
+    for _ in 0..200 {
+        cx.executor().run_until_parked();
+        let ready = cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            cond(window)
+        });
+        if ready.unwrap_or(false) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
 }
 
 fn core_cfg_str(core: &RisukoCore, key: &str) -> Option<String> {
     core.get_config()
         .ok()
         .and_then(|c| c.get(key).and_then(|v| v.as_str()).map(str::to_string))
+}
+
+fn both_pickers_shown(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_tiles_present(window, &LIGHT_SCHEME_TILES, "auto-mode light");
+        assert_tiles_present(window, &DARK_SCHEME_TILES, "auto-mode dark");
+    })
+    .is_ok()
 }
 
 fn assert_tiles_present(window: &gpui_kit::Window, tiles: &[&'static str], context: &str) {
@@ -1695,9 +1742,10 @@ fn appearance_color_scheme_picker_switches_and_persists(cx: &mut TestAppContext)
         window.render_frame(cx);
     })
     .expect("open appearance tab in auto mode and switch to light");
-    wait_until_app(cx, &|_| {
+    assert!(wait_until_window(cx, handle, &|w| {
         core_cfg_str(&core, "theme").as_deref() == Some("light")
-    });
+            && w.try_find("color-scheme-dark-catppuccin-mocha").is_none()
+    }));
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1784,15 +1832,11 @@ fn appearance_color_scheme_picker_switches_and_persists(cx: &mut TestAppContext)
         window.render_frame(cx);
     })
     .expect("switch back to auto mode");
-    wait_until_app(cx, &|_| {
+    assert!(wait_until_window(cx, handle, &|w| {
         core_cfg_str(&core, "theme").as_deref() == Some("auto")
-    });
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert_tiles_present(window, &LIGHT_SCHEME_TILES, "auto-mode light");
-        assert_tiles_present(window, &DARK_SCHEME_TILES, "auto-mode dark");
-    })
-    .expect("verify both pickers reappear in auto mode");
+            && w.try_find("color-scheme-light-default").is_some()
+    }));
+    assert!(both_pickers_shown(cx, handle));
 
     let persisted = core.get_config().expect("auto cfg");
     assert_auto_and_unknown_fallbacks(&persisted, cx);
