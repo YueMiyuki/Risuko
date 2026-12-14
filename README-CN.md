@@ -59,6 +59,15 @@ brew install yuemiyuki/risuko/risuko-cli
 brew install --cask yuemiyuki/risuko/risuko-app
 ```
 
+### WinGet (Windows)
+```powershell
+# 桌面应用
+winget install -e --id YueMiyuki.Risuko
+
+# CLI
+winget install -e --id YueMiyuki.Risuko.CLI
+```
+
 ### APT (Debian / Ubuntu)
 ```bash
 sudo curl -fsSLo /usr/share/keyrings/risuko.gpg https://dl.risuko.app/apt/risuko.gpg
