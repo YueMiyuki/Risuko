@@ -17,6 +17,10 @@ function findAsset(assets, pattern) {
 	return assets.find((name) => pattern.test(name)) ?? "";
 }
 
+const WINGET_APP = "`winget install -e --id YueMiyuki.Risuko`";
+const LINUX_NOTES =
+	"Also via [APT / DNF](https://risuko.app/download), [Flathub](https://flathub.org/en/apps/app.risuko.Risuko) & [AUR](https://aur.archlinux.org/packages/risuko-bin)";
+
 export function renderDownloadSection({ repo, tag, assets }) {
 	const list = [...assets].sort();
 	const appRows = [];
@@ -54,7 +58,7 @@ export function renderDownloadSection({ repo, tag, assets }) {
 			"**Windows**",
 			"64-bit (x64)",
 			links.join(" · "),
-			"Recommended",
+			`Recommended · ${WINGET_APP}`,
 		]);
 	}
 
@@ -72,7 +76,7 @@ export function renderDownloadSection({ repo, tag, assets }) {
 			"**Windows**",
 			"32-bit (x86)",
 			links.join(" · "),
-			"Legacy 32-bit Windows",
+			`Legacy 32-bit Windows · ${WINGET_APP}`,
 		]);
 	}
 
@@ -82,7 +86,7 @@ export function renderDownloadSection({ repo, tag, assets }) {
 			"**Linux**",
 			"x64 (x86_64)",
 			link("AppImage", repo, tag, linuxX64),
-			"Also via [APT / DNF](https://risuko.app/download) & [Flathub](https://flathub.org/en/apps/app.risuko.Risuko)",
+			LINUX_NOTES,
 		]);
 	}
 	const linuxArm64 = findAsset(list, /^Risuko_.+_linux_arm64\.AppImage$/);
@@ -91,7 +95,7 @@ export function renderDownloadSection({ repo, tag, assets }) {
 			"**Linux**",
 			"ARM64 (aarch64)",
 			link("AppImage", repo, tag, linuxArm64),
-			"Also via [APT / DNF](https://risuko.app/download) & [Flathub](https://flathub.org/en/apps/app.risuko.Risuko)",
+			LINUX_NOTES,
 		]);
 	}
 
@@ -181,7 +185,7 @@ export function renderDownloadSection({ repo, tag, assets }) {
 			"| --- | --- | --- |",
 			...cliRows.map((cols) => `| ${cols.join(" | ")} |`),
 			"",
-			"Or install via `brew install yuemiyuki/risuko/risuko-cli` / `npx @risuko/cli`.",
+			"Or install via `brew install yuemiyuki/risuko/risuko-cli` / `winget install -e --id YueMiyuki.Risuko.CLI` / `yay -S risuko-cli-bin` / `npx @risuko/cli`.",
 			"",
 			"</details>",
 			"",

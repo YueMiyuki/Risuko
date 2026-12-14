@@ -61,7 +61,17 @@ test("renderDownloadSection builds desktop, android, and CLI tables without upda
 	assert.match(md, /risuko-cli-android-arm\.tar\.gz/);
 	assert.match(md, /risuko-cli-android-x64\.tar\.gz/);
 	assert.match(md, /risuko-cli-android-x86\.tar\.gz/);
-	assert.doesNotMatch(md, /winget/i);
+	assert.match(md, /Recommended · `winget install -e --id YueMiyuki\.Risuko`/);
+	assert.match(
+		md,
+		/Legacy 32-bit Windows · `winget install -e --id YueMiyuki\.Risuko`/,
+	);
+	assert.match(md, /`winget install -e --id YueMiyuki\.Risuko\.CLI`/);
+	assert.match(
+		md,
+		/\[AUR\]\(https:\/\/aur\.archlinux\.org\/packages\/risuko-bin\)/,
+	);
+	assert.match(md, /`yay -S risuko-cli-bin`/);
 	assert.doesNotMatch(md, /app\.tar\.gz/);
 	assert.doesNotMatch(md, /latest\.json/);
 });
@@ -74,6 +84,8 @@ test("renderDownloadSection omits missing platforms and returns empty when no as
 	});
 	assert.match(partial, /Apple Silicon/);
 	assert.doesNotMatch(partial, /Windows/);
+	assert.doesNotMatch(partial, /winget/);
+	assert.doesNotMatch(partial, /AUR/);
 	assert.doesNotMatch(partial, /Standalone CLI/);
 	assert.equal(
 		renderDownloadSection({
