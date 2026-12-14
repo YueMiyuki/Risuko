@@ -485,7 +485,7 @@ jobs:
             archive="minisign-0.12-win64.zip"
             curl -fsSL -o "$RUNNER_TEMP/$archive" "https://github.com/jedisct1/minisign/releases/download/0.12/$archive"
             (cd "$RUNNER_TEMP" && verify_sha256 "37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479" "$archive")
-            unzip -ojq "$RUNNER_TEMP/$archive" "minisign-win64/${minisign_arch}/minisign.exe" -d "$minisign_dir"
+            /c/Windows/System32/tar.exe -xf "$(cygpath -w "$RUNNER_TEMP/$archive")" -C "$(cygpath -w "$minisign_dir")" --strip-components=2 "minisign-win64/${minisign_arch}/minisign.exe"
             "$minisign_dir/minisign.exe" -v
             win_dir=$(cygpath -w "$minisign_dir" 2>/dev/null || printf '%s' "$minisign_dir")
             echo "$win_dir" >> "$GITHUB_PATH"
