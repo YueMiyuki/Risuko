@@ -2,9 +2,6 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-#[cfg(target_os = "macos")]
-const APP_IDENTIFIER: &str = "app.risuko.Risuko";
-
 pub const PROTOCOL_GROUPS: [(&str, &[&str]); 6] = [
     ("magnet", &["magnet"]),
     ("thunder", &["thunder"]),
@@ -80,7 +77,7 @@ mod platform {
     use core_foundation::base::{OSStatus, TCFType};
     use core_foundation::string::{CFString, CFStringRef};
 
-    use super::APP_IDENTIFIER;
+    use crate::APP_IDENTIFIER;
 
     pub const RESET_BY_INSTALLER: bool = false;
 
