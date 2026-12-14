@@ -56,6 +56,15 @@
   <url type="vcs-browser">https://github.com/YueMiyuki/Risuko</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="2.0.5" date="2026-12-14">
+      <description>
+        <ul>
+          <li>chore(deps): bump the actions group across 1 directory with 3 updates</li>
+          <li>fix(desktop): skip the X11 clipboard watcher when no X server is reachable</li>
+          <li>fix(desktop): remove redundant right header padding on non-macOS</li>
+        </ul>
+      </description>
+    </release>
     <release version="2.0.4" date="2026-12-14">
       <description>
         <ul>
