@@ -449,9 +449,15 @@ where
 {
     let tz = now.timezone();
     let (start, end) = (start.min(end), start.max(end));
-    let span = end - start;
     // Minute samples are pruned after a year, only the monthly totals remain
-    let sampled_from = now.timestamp() - SPEED_RETENTION_SECS - EDGE_SLACK_SECS;
+    let sampled_from = now.timestamp() - SPEED_RETENTION_SECS;
+    let just_pruned = (sampled_from - EDGE_SLACK_SECS..sampled_from).contains(&start);
+    let start = if just_pruned && end > sampled_from {
+        sampled_from
+    } else {
+        start
+    };
+    let span = end - start;
     let has_samples = start >= sampled_from;
     let mut covered = (start, end);
     let slots = if has_samples && span <= HOURLY_MAX_SPAN {
@@ -839,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn a_year_picked_just_before_loading_still_counts_exact_days() {
+    fn a_year_picked_just_before_loading_starts_at_the_oldest_kept_sample() {
         let tz = offset_plus_8();
         let now = tz.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
         let end = now.timestamp() - 5;
@@ -852,6 +858,11 @@ mod tests {
         let view = received_breakdown_at(&raw, start, end, &now);
         assert_eq!(view.buckets[0].total, 3);
         assert_eq!(view.buckets[12].total, 20);
-        assert_eq!((view.start, view.end), (start, end));
+        assert_eq!((view.start, view.end), (start + 5, end));
+
+        let week = received_breakdown_at(&raw, start, start + 7 * DAY_SECS, &now);
+        assert_eq!((week.buckets.len(), week.start), (8, start + 5));
+        let gone = received_breakdown_at(&raw, start - 60, start, &now);
+        assert_eq!((gone.buckets.len(), gone.buckets[0].total), (1, 800));
     }
 }
