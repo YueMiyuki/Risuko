@@ -32,7 +32,12 @@ const RPC_BLOCKED_OPTION_NAMES: [&str; 6] = [
     "risukoresumed",
     "risukocookiemirrors",
 ];
-const ALLOW_ORIGIN_ALL_KEY: &str = "rpc-allow-origin-all";
+pub const ALLOW_ORIGIN_ALL_KEY: &str = "rpc-allow-origin-all";
+const WEBSITE_BLOCKED_METHODS: [&str; 3] = [
+    "risuko.shutdown",
+    "risuko.forceShutdown",
+    "risuko.setBtPeerBlocklist",
+];
 const RPC_SECRET_MASK: &str = "********";
 const RPC_SECRET_OPTIONS: [&str; 7] = [
     "ftp-passwd",
@@ -138,6 +143,7 @@ struct RpcState {
     session_id: String,
     bind_host: String,
     allow_origin_all: bool,
+    from_website: bool,
     rpc_shutdown_tx: tokio::sync::mpsc::Sender<()>,
     compat: RpcCompatMode,
 }
@@ -219,6 +225,7 @@ impl RpcServer {
                     .get(ALLOW_ORIGIN_ALL_KEY)
                     .and_then(super::options::json_bool)
                     .unwrap_or(false),
+            from_website: false,
             rpc_shutdown_tx: self.rpc_shutdown_tx.clone(),
             compat: self.compat,
         };
@@ -321,7 +328,7 @@ fn apply_cors_headers(
 }
 
 async fn handle_http_request(
-    state: RpcState,
+    mut state: RpcState,
     req: Request<Incoming>,
     loopback: bool,
 ) -> HttpResponse {
@@ -341,12 +348,12 @@ async fn handle_http_request(
         );
     }
     let origin = headers.get(header::ORIGIN);
-    let blocked = state.secret.is_empty()
-        && !state.allow_origin_all
+    state.from_website = state.secret.is_empty()
         && !origin
             .and_then(|v| v.to_str().ok())
             .is_some_and(local_app_origin)
         && browser_request_blocked(headers);
+    let blocked = state.from_website && !state.allow_origin_all;
     let allowed_origin = origin.filter(|_| !blocked).cloned();
 
     if req.method() == Method::OPTIONS {
@@ -1427,6 +1434,12 @@ fn dispatch_method<'a>(
                 message: format!("Method not available on this listener: {method}"),
             });
         }
+        if state.from_website && WEBSITE_BLOCKED_METHODS.contains(&method) {
+            return Err(RpcError {
+                code: 1,
+                message: format!("Calling {method} from a website needs an rpc-secret"),
+            });
+        }
 
         match method {
             "risuko.addUri" => {
@@ -2151,6 +2164,7 @@ mod tests {
                 session_id: "test-session".to_string(),
                 bind_host: "127.0.0.1".to_string(),
                 allow_origin_all: false,
+                from_website: false,
                 rpc_shutdown_tx,
                 compat: RpcCompatMode::Standard,
             },
@@ -2868,6 +2882,47 @@ mod tests {
         let path = get_path("aria2.addUri", add["params"].clone());
         let (_, body) = http(port, "GET", &path, &[cross_site], "").await;
         assert!(body.contains("need an rpc-secret"), "{body}");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn opted_in_websites_cannot_stop_the_engine_or_replace_peer_rules() {
+        let (state, _dir) = make_rpc_state("").await;
+        enable_web_origins(&state).await;
+        let (mut server, port) = serve_state(&state, "").await;
+        let site = ("Origin", "https://ariang.example");
+        let post = |headers: Vec<(&'static str, &'static str)>, method: &str, params: Value| {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            async move {
+                let (status, text) =
+                    http(port, "POST", "/jsonrpc", &headers, &body.to_string()).await;
+                assert_eq!(status, 200);
+                serde_json::from_str::<Value>(&text).unwrap()
+            }
+        };
+
+        for method in [
+            "aria2.shutdown",
+            "aria2.forceShutdown",
+            "risuko.shutdown",
+            "aria2.setBtPeerBlocklist",
+        ] {
+            let response = post(vec![site], method, json!([[]])).await;
+            assert!(
+                error_message(&response).contains("rpc-secret"),
+                "{response}"
+            );
+            let nested = json!([[{ "methodName": method, "params": [[]] }]]);
+            let response = post(vec![site], "system.multicall", nested).await;
+            let message = response["result"][0]["message"].as_str().unwrap_or("");
+            assert!(message.contains("rpc-secret"), "{response}");
+        }
+
+        let limit = json!([{ "max-overall-download-limit": "2048" }]);
+        let response = post(vec![site], "aria2.changeGlobalOption", limit).await;
+        assert_eq!(response["result"], "OK");
+        let response = post(vec![], "aria2.setBtPeerBlocklist", json!([[]])).await;
+        assert!(response.get("error").is_none(), "{response}");
         server.stop();
     }
 
