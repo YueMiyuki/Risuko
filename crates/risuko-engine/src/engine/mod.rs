@@ -445,6 +445,7 @@ pub async fn start_engine(
         }
     });
 
+    let own_manager = Arc::downgrade(&manager);
     let instance = EngineInstance {
         manager,
         rpc_server,
@@ -476,9 +477,7 @@ pub async fn start_engine(
     tokio::spawn(async move {
         if rpc_shutdown_rx.recv().await.is_some() {
             tracing::info!("Shutdown requested via RPC");
-            if let Err(e) = stop_engine().await {
-                tracing::error!("Failed to stop engine via RPC shutdown: {}", e);
-            }
+            stop_engine_if(|manager| own_manager.as_ptr() == Arc::as_ptr(manager)).await;
         }
     });
 
@@ -487,7 +486,15 @@ pub async fn start_engine(
 }
 
 pub async fn stop_engine() -> Result<(), Box<dyn std::error::Error>> {
+    stop_engine_if(|_| true).await;
+    Ok(())
+}
+
+async fn stop_engine_if(is_target: impl Fn(&Arc<TaskManager>) -> bool) {
     let mut guard = ENGINE_INSTANCE.lock().await;
+    if guard.as_ref().is_some_and(|i| !is_target(&i.manager)) {
+        return;
+    }
     let instance = guard.take();
     if let Ok(mut g) = ENGINE_STARTED_AT.lock() {
         *g = None;
@@ -508,7 +515,6 @@ pub async fn stop_engine() -> Result<(), Box<dyn std::error::Error>> {
     drop(guard);
 
     tracing::info!("Risuko engine stopped");
-    Ok(())
 }
 
 pub async fn reload_p2p_profile(config: &ConfigManager) -> Result<(), Box<dyn std::error::Error>> {
@@ -559,7 +565,43 @@ mod credential_tests {
 #[cfg(test)]
 mod tests {
     use super::events::EngineEvent;
-    use super::upload_trigger;
+    use super::{get_manager, start_engine, stop_engine, stop_engine_if, upload_trigger};
+    use crate::config::ConfigManager;
+    use crate::traits::NoopEventSink;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_late_shutdown_leaves_the_replacement_engine_running() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let mut config = ConfigManager::with_dir(dir.path().to_path_buf()).unwrap();
+        let settings = json!({
+            "rpc-listen-port": port,
+            "bt-enable-upnp": false,
+            "bt-enable-lsd": false,
+        });
+        config
+            .set_system_config_map(settings.as_object().unwrap())
+            .unwrap();
+
+        start_engine(&config, Arc::new(NoopEventSink), None)
+            .await
+            .unwrap();
+        let first = get_manager().await.unwrap();
+        stop_engine().await.unwrap();
+        start_engine(&config, Arc::new(NoopEventSink), None)
+            .await
+            .unwrap();
+        let second = get_manager().await.unwrap();
+
+        stop_engine_if(|manager| Arc::ptr_eq(manager, &first)).await;
+        assert!(get_manager().await.is_some());
+        stop_engine_if(|manager| Arc::ptr_eq(manager, &second)).await;
+        assert!(get_manager().await.is_none());
+    }
 
     #[test]
     fn uploads_start_once_when_the_data_is_complete() {

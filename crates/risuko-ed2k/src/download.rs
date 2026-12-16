@@ -2826,32 +2826,35 @@ mod tests {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
-            let mut scratch = [0u8; 256];
-            let _ = stream.read(&mut scratch).await;
-            let mut status = file_hash.to_vec();
-            status.extend_from_slice(&2u16.to_le_bytes());
-            status.push(0b11);
-            let packets = [
-                Ed2kPacket::new(PROTO_EDONKEY, OP_HELLO_ANSWER, vec![0; 26]),
-                Ed2kPacket::new(PROTO_EDONKEY, OP_FILE_STATUS, status),
-                Ed2kPacket::new(
-                    PROTO_EMULE,
-                    OP_EMULE_QUEUE_RANKING,
-                    rank.to_le_bytes().to_vec(),
-                ),
-            ];
-            for packet in packets {
-                if stream.write_all(&packet.encode()).await.is_err() {
-                    return;
+            let mut buf = bytes::BytesMut::new();
+            while stream.read_buf(&mut buf).await.is_ok_and(|n| n > 0) {
+                while let Some(request) = Ed2kPacket::decode(&mut buf).expect("decode request") {
+                    let reply = match (request.protocol, request.opcode) {
+                        (PROTO_EDONKEY, OP_HELLO_CLIENT) => {
+                            Ed2kPacket::new(PROTO_EDONKEY, OP_HELLO_ANSWER, vec![0; 26])
+                        }
+                        (PROTO_EDONKEY, OP_FILE_STATUS_REQUEST) if request.payload == file_hash => {
+                            let mut status = file_hash.to_vec();
+                            status.extend_from_slice(&2u16.to_le_bytes());
+                            status.push(0b11);
+                            Ed2kPacket::new(PROTO_EDONKEY, OP_FILE_STATUS, status)
+                        }
+                        (PROTO_EDONKEY, OP_SLOT_REQUEST) if request.payload == file_hash => {
+                            Ed2kPacket::new(
+                                PROTO_EMULE,
+                                OP_EMULE_QUEUE_RANKING,
+                                rank.to_le_bytes().to_vec(),
+                            )
+                        }
+                        _ => continue,
+                    };
+                    if stream.write_all(&reply.encode()).await.is_err() {
+                        return;
+                    }
+                    if request.opcode == OP_SLOT_REQUEST && matches!(end, FakePeerEnd::Close) {
+                        return;
+                    }
                 }
-            }
-            if let FakePeerEnd::Hold = end {
-                while stream
-                    .read(&mut scratch)
-                    .await
-                    .map(|n| n > 0)
-                    .unwrap_or(false)
-                {}
             }
         });
         addr
@@ -3031,7 +3034,12 @@ mod tests {
         let (_data, _hashes, file_hash) = two_part_fixture();
         let addr = fake_queueing_peer(42, FakePeerEnd::Close, file_hash).await;
         let dir = tempfile::tempdir().expect("tempdir");
-        let outcome = session_against(addr, dir.path(), PeerTimeouts::default()).await;
+        let outcome = timeout(
+            Duration::from_secs(5),
+            session_against(addr, dir.path(), PeerTimeouts::default()),
+        )
+        .await
+        .expect("disconnect should end the session before the queue timeout");
         assert_eq!(outcome, Ok(PeerOutcome::Queued(42)));
     }
 

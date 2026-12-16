@@ -398,6 +398,14 @@ impl PreferencesView {
             .child(self.render_adv_rpc_port_and_secret(t, palette, cx))
             .child(self.render_adv_rpc_actions(t, palette, cx))
             .child(self.draft_checkbox_row(
+                "cb-rpc-allow-origin-all",
+                "rpc-allow-origin-all",
+                t.t("preferences.rpc-allow-origin-all"),
+                Some(t.t("preferences.rpc-allow-origin-all-tips")),
+                palette,
+                cx,
+            ))
+            .child(self.draft_checkbox_row(
                 "cb-rpc-any-dir",
                 "rpc-allow-any-dir",
                 t.t("preferences.rpc-allow-any-dir"),

@@ -14,6 +14,7 @@ use risuko_engine::engine::{
     self,
     ed2k::kad::{KadHealthSnapshot, KadState},
     options::{json_bool, EngineOptions},
+    rpc::ALLOW_ORIGIN_ALL_KEY,
     torrent::BtHealthSnapshot,
 };
 use serde::Serialize;
@@ -197,9 +198,14 @@ pub async fn run_health_checks(
 
     let mut cats = Vec::new();
     if want("general") {
+        let locale = user_cfg
+            .get("locale")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        let live = engine_running.then(engine::startup_snapshot).flatten();
         cats.push(HealthCategory::from_checks(
             "general",
-            check_general(&options, engine_running),
+            check_general(&options, live.as_ref(), engine_running, locale),
         ));
     }
 
@@ -284,7 +290,17 @@ fn parse_boolish(v: Option<&Value>, default: bool) -> bool {
     v.and_then(json_bool).unwrap_or(default)
 }
 
-fn check_general(options: &EngineOptions, running: bool) -> Vec<HealthCheck> {
+fn started_open_to_websites(live: &HashMap<String, Value>) -> bool {
+    let secret = live.get("rpc-secret").and_then(Value::as_str);
+    parse_boolish(live.get(ALLOW_ORIGIN_ALL_KEY), false) && secret.unwrap_or("").is_empty()
+}
+
+fn check_general(
+    options: &EngineOptions,
+    live: Option<&HashMap<String, Value>>,
+    running: bool,
+    locale: &str,
+) -> Vec<HealthCheck> {
     let mut out = Vec::new();
     if running {
         let secs = engine::engine_uptime().map(|d| d.as_secs()).unwrap_or(0);
@@ -312,11 +328,20 @@ fn check_general(options: &EngineOptions, running: bool) -> Vec<HealthCheck> {
             .with_details(json!({ "host": host, "port": port })),
     );
 
-    if options.rpc_secret().is_empty() && !risuko_engine::engine::rpc::is_loopback_host(&host) {
+    let no_secret = options.rpc_secret().is_empty();
+    if no_secret && !risuko_engine::engine::rpc::is_loopback_host(&host) {
         out.push(HealthCheck::warn(
             "rpc-secret",
             "RPC secret is empty and host is not loopback",
             Some(HealthFix::open_pref("advanced")),
+        ));
+    } else if (no_secret && options.get_bool(ALLOW_ORIGIN_ALL_KEY).unwrap_or(false))
+        || live.is_some_and(started_open_to_websites)
+    {
+        out.push(HealthCheck::warn(
+            "rpc-secret",
+            crate::i18n::I18n::new(locale).t("preferences.rpc-allow-origin-all-warning"),
+            Some(HealthFix::open_pref("rpc-allow-origin-all")),
         ));
     } else {
         out.push(HealthCheck::ok(
@@ -1422,8 +1447,35 @@ mod tests {
         assert!(serialized.contains("http://proxy.example:8080"));
     }
 
+    #[test]
+    fn web_origin_opt_in_warns_only_without_a_secret() {
+        let mut options = EngineOptions::from_config(&Map::new(), &Map::new());
+        options.set("rpc-allow-origin-all".into(), json!(true));
+        for (secret, expected) in [("", HealthStatus::Warn), ("secret", HealthStatus::Ok)] {
+            options.set("rpc-secret".into(), json!(secret));
+            let checks = check_general(&options, None, true, "en-US");
+            let rpc = checks.iter().find(|c| c.id == "rpc-secret").unwrap();
+            assert_eq!(rpc.status, expected);
+        }
+    }
+
+    #[test]
+    fn web_origin_warning_stays_until_the_open_listener_is_gone() {
+        let options = EngineOptions::from_config(&Map::new(), &Map::new());
+        for (secret, expected) in [("", HealthStatus::Warn), ("secret", HealthStatus::Ok)] {
+            let live = HashMap::from([
+                (ALLOW_ORIGIN_ALL_KEY.to_string(), json!(true)),
+                ("rpc-secret".to_string(), json!(secret)),
+            ]);
+            let checks = check_general(&options, Some(&live), true, "en-US");
+            let rpc = checks.iter().find(|c| c.id == "rpc-secret").unwrap();
+            assert_eq!(rpc.status, expected);
+        }
+    }
+
     #[tokio::test]
     async fn general_checks_include_app_version_and_loopback_rpc() {
+        let _turn = crate::ENGINE_TESTS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let report = run_health_checks(
             &Map::new(),

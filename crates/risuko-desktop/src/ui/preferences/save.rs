@@ -277,6 +277,7 @@ impl PreferencesView {
             "ed2k-enable-kad",
             "ed2k-enable-upload",
             "auto-check-update",
+            "rpc-allow-origin-all",
             "rpc-allow-any-dir",
             "pbh-enable",
             "no-netrc",

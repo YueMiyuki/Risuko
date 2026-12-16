@@ -115,6 +115,7 @@ fun SettingsScreen(
     var seedTime by remember(savedSeedTime) { mutableStateOf(savedSeedTime) }
     var rpcPort by remember(cfg) { mutableStateOf(cfg.optCleanString("rpc-listen-port", "16800")) }
     var rpcSecret by remember(cfg) { mutableStateOf(cfg.optCleanString("rpc-secret", "")) }
+    var rpcAllowOriginAll by remember(cfg) { mutableStateOf(cfg.optBoolean("rpc-allow-origin-all", false)) }
     var userAgent by remember(cfg) { mutableStateOf(cfg.optCleanString("user-agent", "")) }
     var logLevel by remember(cfg) { mutableStateOf(cfg.optCleanString("log-level", "warn")) }
     var archiveMaxEntries by remember(cfg) {
@@ -250,6 +251,7 @@ fun SettingsScreen(
                         "enable-seeding", "keep-seeding", "seed-ratio", "seed-time", "bt-tracker", "listen-port" -> SettingsTab.BitTorrent
                         "app-log-path" -> SettingsTab.Maintenance
                         "rpc-listen-port",
+                        "rpc-allow-origin-all",
                         "rpc-allow-any-dir",
                         "proxy",
                         "doh-enable",
@@ -547,6 +549,16 @@ fun SettingsScreen(
                                 visualTransformation = PasswordVisualTransformation(),
                                 label = { Text(state.t("preferences.rpc-secret", "RPC Secret")) },
                             )
+                            ToggleRow(
+                                label = state.t("preferences.rpc-allow-origin-all"),
+                                checked = rpcAllowOriginAll,
+                                onCheckedChange = { rpcAllowOriginAll = it },
+                            )
+                            Text(
+                                state.t("preferences.rpc-allow-origin-all-tips"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                             Button(onClick = {
                                 val p = buildProxyPatch(
                                     httpProxy?.optBoolean("enable", false) ?: false,
@@ -557,7 +569,8 @@ fun SettingsScreen(
                                     JSONObject()
                                         .put("proxy", p)
                                         .put("rpc-listen-port", rpcPort.toIntOrNull() ?: 16800)
-                                        .put("rpc-secret", rpcSecret),
+                                        .put("rpc-secret", rpcSecret)
+                                        .put("rpc-allow-origin-all", rpcAllowOriginAll),
                                 ) {
                                     viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
                                 }

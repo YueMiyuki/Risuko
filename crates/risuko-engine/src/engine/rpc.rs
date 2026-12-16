@@ -32,6 +32,15 @@ const RPC_BLOCKED_OPTION_NAMES: [&str; 6] = [
     "risukoresumed",
     "risukocookiemirrors",
 ];
+pub const ALLOW_ORIGIN_ALL_KEY: &str = "rpc-allow-origin-all";
+const WEBSITE_BLOCKED_METHODS: [&str; 6] = [
+    "risuko.shutdown",
+    "risuko.forceShutdown",
+    "risuko.setBtPeerBlocklist",
+    "risuko.addRoutingRule",
+    "risuko.updateRoutingRule",
+    "risuko.removeRoutingRule",
+];
 const RPC_SECRET_MASK: &str = "********";
 const RPC_SECRET_OPTIONS: [&str; 7] = [
     "ftp-passwd",
@@ -136,6 +145,8 @@ struct RpcState {
     secret: String,
     session_id: String,
     bind_host: String,
+    allow_origin_all: bool,
+    from_website: bool,
     rpc_shutdown_tx: tokio::sync::mpsc::Sender<()>,
     compat: RpcCompatMode,
 }
@@ -208,6 +219,16 @@ impl RpcServer {
             secret: self.secret.clone(),
             session_id: self.session_id.clone(),
             bind_host: self.host.clone(),
+            allow_origin_all: self.secret.is_empty()
+                && self.compat == RpcCompatMode::Standard
+                && self
+                    .manager
+                    .get_global_option()
+                    .await
+                    .get(ALLOW_ORIGIN_ALL_KEY)
+                    .and_then(super::options::json_bool)
+                    .unwrap_or(false),
+            from_website: false,
             rpc_shutdown_tx: self.rpc_shutdown_tx.clone(),
             compat: self.compat,
         };
@@ -310,7 +331,7 @@ fn apply_cors_headers(
 }
 
 async fn handle_http_request(
-    state: RpcState,
+    mut state: RpcState,
     req: Request<Incoming>,
     loopback: bool,
 ) -> HttpResponse {
@@ -323,12 +344,19 @@ async fn handle_http_request(
             return text_response(StatusCode::FORBIDDEN, "Forbidden: invalid Host header");
         }
     }
+    if state.secret.is_empty() && !loopback {
+        return text_response(
+            StatusCode::FORBIDDEN,
+            "Forbidden: RPC requires a loopback connection or a secret",
+        );
+    }
     let origin = headers.get(header::ORIGIN);
-    let local_app = loopback
-        && origin
+    state.from_website = state.secret.is_empty()
+        && !origin
             .and_then(|v| v.to_str().ok())
-            .is_some_and(local_app_origin);
-    let blocked = state.secret.is_empty() && !local_app && browser_request_blocked(headers);
+            .is_some_and(local_app_origin)
+        && browser_request_blocked(headers);
+    let blocked = state.from_website && !state.allow_origin_all;
     let allowed_origin = origin.filter(|_| !blocked).cloned();
 
     if req.method() == Method::OPTIONS {
@@ -1205,6 +1233,11 @@ fn validate_rpc_network_options(
     secret_empty: bool,
     allow_any_dir: bool,
 ) -> Result<(), RpcError> {
+    if opts.contains_key(ALLOW_ORIGIN_ALL_KEY) {
+        return Err(invalid_params(format!(
+            "{ALLOW_ORIGIN_ALL_KEY} can only be changed in the app's settings or the settings file, not over RPC"
+        )));
+    }
     if secret_empty {
         if let Some(key) = opts
             .keys()
@@ -1276,9 +1309,14 @@ fn validate_rpc_network_options(
     Ok(())
 }
 
+// "Let RPC clients use any local path" trusts local apps, never websites
+fn caller_may_use_any_dir(state: &RpcState, options: &EngineOptions) -> bool {
+    !state.from_website && rpc_paths::allows_any_dir(options)
+}
+
 async fn stamp_rpc_untrusted(state: &RpcState, options: &mut Map<String, Value>) {
     let current = current_options(state).await;
-    if !rpc_paths::allows_any_dir(&current) {
+    if !caller_may_use_any_dir(state, &current) {
         options.insert("risuko-rpc-untrusted".into(), Value::Bool(true));
     }
 }
@@ -1325,7 +1363,7 @@ async fn check_save_options(
         .chain(rpc_paths::FILE_OPTIONS)
         .any(|key| options.contains_key(key));
     let current = current_options(state).await;
-    let allow_any_dir = rpc_paths::allows_any_dir(&current);
+    let allow_any_dir = caller_may_use_any_dir(state, &current);
     validate_rpc_network_options(options, state.secret.is_empty(), allow_any_dir)?;
     if !names_a_path || allow_any_dir {
         return Ok(());
@@ -1358,7 +1396,7 @@ async fn check_routing_rule(
     rule: &super::routing::TaskRoutingRule,
 ) -> Result<(), RpcError> {
     let current = current_options(state).await;
-    if rpc_paths::allows_any_dir(&current) {
+    if caller_may_use_any_dir(state, &current) {
         return Ok(());
     }
     rpc_paths::check_save_dir(&rule.dir, &rpc_paths::download_roots(&current))
@@ -1402,6 +1440,12 @@ fn dispatch_method<'a>(
             return Err(RpcError {
                 code: METHOD_NOT_FOUND,
                 message: format!("Method not available on this listener: {method}"),
+            });
+        }
+        if state.from_website && WEBSITE_BLOCKED_METHODS.contains(&method) {
+            return Err(RpcError {
+                code: 1,
+                message: format!("Calling {method} from a website needs an rpc-secret"),
             });
         }
 
@@ -1685,7 +1729,7 @@ fn dispatch_method<'a>(
                     }
                 }
                 refuse_saved_login(&opts)?;
-                let allow_any_dir = rpc_paths::allows_any_dir(&current_options(state).await);
+                let allow_any_dir = caller_may_use_any_dir(state, &current_options(state).await);
                 rpc_paths::check_global_options(&opts, allow_any_dir).map_err(invalid_params)?;
                 validate_rpc_network_options(&opts, state.secret.is_empty(), allow_any_dir)?;
                 state.manager.change_global_option(opts).await;
@@ -2127,6 +2171,8 @@ mod tests {
                 secret: secret.to_string(),
                 session_id: "test-session".to_string(),
                 bind_host: "127.0.0.1".to_string(),
+                allow_origin_all: false,
+                from_website: false,
                 rpc_shutdown_tx,
                 compat: RpcCompatMode::Standard,
             },
@@ -2743,11 +2789,28 @@ mod tests {
         headers: &[(&str, &str)],
         body: &str,
     ) -> (u16, String) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (status, _, body) = http_with_headers(port, method, path, headers, body).await;
+        (status, body)
+    }
+
+    async fn http_with_headers(
+        port: u16,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String, String) {
+        use tokio::io::AsyncWriteExt;
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n",
             body.len()
         );
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        {
+            req.push_str("Connection: close\r\n");
+        }
         for (k, v) in headers {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -2757,16 +2820,7 @@ mod tests {
             .await
             .unwrap();
         stream.write_all(req.as_bytes()).await.unwrap();
-        let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).await.unwrap();
-        let text = String::from_utf8_lossy(&raw).to_string();
-        let status = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-        (status, body)
+        read_http_response(&mut stream).await
     }
 
     fn get_path(method: &str, params: Value) -> String {
@@ -2780,6 +2834,200 @@ mod tests {
 
     const VERSION_POST: &str =
         r#"{"jsonrpc":"2.0","id":"1","method":"aria2.getVersion","params":[]}"#;
+
+    async fn enable_web_origins(state: &RpcState) {
+        let mut opts = Map::new();
+        opts.insert(ALLOW_ORIGIN_ALL_KEY.into(), json!(true));
+        state.manager.change_global_option(opts).await;
+    }
+
+    #[tokio::test]
+    async fn loopback_web_origins_opt_in_allows_preflight_and_add_uri() {
+        let (state, _dir) = make_rpc_state("").await;
+        enable_web_origins(&state).await;
+        let (mut server, port) = serve_state(&state, "").await;
+        let origin = ("Origin", "https://ariang.example");
+        let cross_site = ("Sec-Fetch-Site", "cross-site");
+        let (status, headers, _) = http_with_headers(
+            port,
+            "OPTIONS",
+            "/jsonrpc",
+            &[
+                origin,
+                cross_site,
+                ("Access-Control-Request-Method", "POST"),
+                ("Access-Control-Request-Headers", "content-type"),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let cors = "access-control-allow-origin: https://ariang.example";
+        assert!(headers.to_ascii_lowercase().contains(cors), "{headers}");
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("access-control-allow-headers: content-type"));
+
+        let add = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "aria2.addUri",
+            "params": [["https://example.org/file.bin"], {"pause": "true"}]
+        });
+        let (status, headers, body) = http_with_headers(
+            port,
+            "POST",
+            "/jsonrpc",
+            &[origin, cross_site, ("Content-Type", "application/json")],
+            &add.to_string(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains(cors), "{headers}");
+        let response: Value = serde_json::from_str(&body).unwrap();
+        let gid = response["result"].as_str().unwrap();
+        let task = state.manager.tell_status(gid, &[]).await.unwrap();
+        assert_eq!(task["status"], "paused");
+
+        let path = get_path("aria2.addUri", add["params"].clone());
+        let (_, body) = http(port, "GET", &path, &[cross_site], "").await;
+        assert!(body.contains("need an rpc-secret"), "{body}");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn opted_in_websites_cannot_stop_the_engine_or_change_shared_rules() {
+        let (state, _dir) = make_rpc_state("").await;
+        enable_web_origins(&state).await;
+        let (mut server, port) = serve_state(&state, "").await;
+        let site = ("Origin", "https://ariang.example");
+        let post = |headers: Vec<(&'static str, &'static str)>, method: &str, params: Value| {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            async move {
+                let (status, text) =
+                    http(port, "POST", "/jsonrpc", &headers, &body.to_string()).await;
+                assert_eq!(status, 200);
+                serde_json::from_str::<Value>(&text).unwrap()
+            }
+        };
+
+        for method in [
+            "aria2.shutdown",
+            "aria2.forceShutdown",
+            "risuko.shutdown",
+            "aria2.setBtPeerBlocklist",
+            "risuko.addRoutingRule",
+            "risuko.updateRoutingRule",
+            "risuko.removeRoutingRule",
+        ] {
+            let response = post(vec![site], method, json!([[]])).await;
+            assert!(
+                error_message(&response).contains("rpc-secret"),
+                "{response}"
+            );
+            let nested = json!([[{ "methodName": method, "params": [[]] }]]);
+            let response = post(vec![site], "system.multicall", nested).await;
+            let message = response["result"][0]["message"].as_str().unwrap_or("");
+            assert!(message.contains("rpc-secret"), "{response}");
+        }
+
+        let limit = json!([{ "max-overall-download-limit": "2048" }]);
+        let response = post(vec![site], "aria2.changeGlobalOption", limit).await;
+        assert_eq!(response["result"], "OK");
+        let response = post(vec![], "aria2.setBtPeerBlocklist", json!([[]])).await;
+        assert!(response.get("error").is_none(), "{response}");
+
+        let any_dir = json!({ "rpc-allow-any-dir": true });
+        let any_dir = any_dir.as_object().unwrap().clone();
+        state.manager.change_global_option(any_dir).await;
+        let rules = json!([{ "task-routing-rules": [] }]);
+        let response = post(vec![site], "aria2.changeGlobalOption", rules.clone()).await;
+        assert!(
+            error_message(&response).contains("task-routing-rules"),
+            "{response}"
+        );
+        let response = post(vec![], "aria2.changeGlobalOption", rules).await;
+        assert_eq!(response["result"], "OK");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn opted_in_websites_never_inherit_the_any_path_setting() {
+        let (state, dir) = make_rpc_state("").await;
+        enable_web_origins(&state).await;
+        let any_dir = json!({ "rpc-allow-any-dir": true });
+        let any_dir = any_dir.as_object().unwrap().clone();
+        state.manager.change_global_option(any_dir).await;
+        let (mut server, port) = serve_state(&state, "").await;
+        let site = ("Origin", "https://ariang.example");
+        let elsewhere = dir.path().join("elsewhere").to_string_lossy().to_string();
+        let add = |headers: Vec<(&'static str, &'static str)>, options: Value| {
+            let params = json!([["http://127.0.0.1:9/file.bin"], options]);
+            let body =
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "aria2.addUri", "params": params });
+            async move {
+                let (_, text) = http(port, "POST", "/jsonrpc", &headers, &body.to_string()).await;
+                serde_json::from_str::<Value>(&text).unwrap()
+            }
+        };
+        let untrusted = |response: Value| {
+            let manager = state.manager.clone();
+            async move {
+                let gid = response["result"].as_str().unwrap().to_string();
+                let options = manager.get_option(&gid).await.unwrap();
+                options.get("risuko-rpc-untrusted").is_some()
+            }
+        };
+
+        let outside = json!({ "dir": elsewhere, "pause": "true" });
+        let response = add(vec![site], outside.clone()).await;
+        assert!(error_message(&response).contains("outside"), "{response}");
+        let cookies = json!({ "load-cookies": elsewhere, "pause": "true" });
+        let response = add(vec![site], cookies).await;
+        assert!(
+            error_message(&response).contains("load-cookies"),
+            "{response}"
+        );
+
+        let response = add(vec![site], json!({ "pause": "true" })).await;
+        assert!(untrusted(response).await);
+        let response = add(vec![], outside).await;
+        assert!(!untrusted(response).await);
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn loopback_web_origins_opt_in_allows_websocket_and_null_origin() {
+        let (state, _dir) = make_rpc_state("").await;
+        enable_web_origins(&state).await;
+        let (mut server, port) = serve_state(&state, "").await;
+        let (status, headers, _) = http_with_headers(
+            port,
+            "POST",
+            "/jsonrpc",
+            &[("Origin", "null")],
+            VERSION_POST,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin: null"));
+        let (status, _) = http(
+            port,
+            "GET",
+            "/jsonrpc",
+            &[
+                ("Origin", "https://ariang.example"),
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Version", "13"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ],
+            "",
+        )
+        .await;
+        assert_eq!(status, 101);
+        server.stop();
+    }
 
     #[tokio::test]
     async fn empty_secret_rejects_web_origins_and_mutating_get() {
@@ -2902,6 +3150,7 @@ mod tests {
     #[tokio::test]
     async fn non_loopback_rpc_requires_secret() {
         let (state, _dir) = make_rpc_state("").await;
+        enable_web_origins(&state).await;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let mut server = RpcServer::new(
             "0.0.0.0".into(),
@@ -2929,6 +3178,19 @@ mod tests {
             VERSION_POST
         );
         stream.write_all(req.as_bytes()).await.unwrap();
+        let (status, _, _) = read_http_response(&mut stream).await;
+        assert_eq!(status, 200);
+        server.stop();
+        let mut buf = [0u8; 1];
+        let eof = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(eof, 0);
+    }
+
+    async fn read_http_response(stream: &mut tokio::net::TcpStream) -> (u16, String, String) {
+        use tokio::io::AsyncReadExt;
         let mut raw = Vec::new();
         let mut buf = [0u8; 512];
         let body_start = loop {
@@ -2942,7 +3204,8 @@ mod tests {
                 break pos + 4;
             }
         };
-        let headers = String::from_utf8_lossy(&raw[..body_start]);
+        let headers = String::from_utf8_lossy(&raw[..body_start]).into_owned();
+        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
         let content_len: usize = headers
             .lines()
             .find_map(|line| {
@@ -2951,7 +3214,7 @@ mod tests {
                     .then(|| v.trim().parse().ok())
                     .flatten()
             })
-            .expect("content-length header");
+            .unwrap_or(0);
         while raw.len() < body_start + content_len {
             let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
                 .await
@@ -2960,17 +3223,14 @@ mod tests {
             assert!(n > 0);
             raw.extend_from_slice(&buf[..n]);
         }
-        server.stop();
-        let eof = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(eof, 0);
+        let body = String::from_utf8_lossy(&raw[body_start..]).into_owned();
+        (status, headers, body)
     }
 
     #[tokio::test]
     async fn secret_keeps_web_origins_but_requires_token() {
         let (state, _dir) = make_rpc_state("s3cret").await;
+        enable_web_origins(&state).await;
         let (mut server, port) = serve_state(&state, "s3cret").await;
         let origin = [("Origin", "https://ariang.example")];
 
@@ -3409,24 +3669,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_switch_itself_cannot_be_changed_over_rpc() {
+    async fn rpc_access_switches_cannot_be_changed_over_rpc() {
         for allowed in [false, true] {
             let (state, _config_dir) = make_rpc_state("secret").await;
             if allowed {
                 allow_any_dir(&state).await;
             }
-            for value in [json!(true), json!("true"), json!(false)] {
-                let response = call(
-                    &state,
-                    "aria2.changeGlobalOption",
-                    vec![json!({ ALLOW_ANY_DIR_KEY: value })],
-                )
-                .await;
-                assert!(refused(&response), "{allowed} {value}: {response}");
-                assert!(
-                    error_message(&response).contains(ALLOW_ANY_DIR_KEY),
-                    "{response}"
-                );
+            for key in [ALLOW_ANY_DIR_KEY, ALLOW_ORIGIN_ALL_KEY] {
+                for value in [json!(true), json!("true"), json!(false)] {
+                    let response = call(
+                        &state,
+                        "aria2.changeGlobalOption",
+                        vec![json!({ key: value })],
+                    )
+                    .await;
+                    assert!(refused(&response), "{allowed} {value}: {response}");
+                    assert!(error_message(&response).contains(key), "{response}");
+                }
             }
             let response = call(
                 &state,
