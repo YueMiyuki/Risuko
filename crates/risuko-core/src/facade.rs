@@ -177,6 +177,7 @@ pub struct RisukoCore {
     auto_sync_attempt: AtomicU32,
     scrubbed_revs: Mutex<HashMap<String, u64>>,
     purged_retired: Mutex<HashSet<String>>,
+    saving: tokio::sync::Mutex<()>,
 }
 
 impl Drop for RisukoCore {
@@ -324,6 +325,7 @@ impl RisukoCore {
             auto_sync_attempt: AtomicU32::new(0),
             scrubbed_revs: Mutex::new(HashMap::new()),
             purged_retired: Mutex::new(HashSet::new()),
+            saving: tokio::sync::Mutex::new(()),
         });
 
         if let Some(legacy_list) = legacy_saved_creds {
@@ -697,6 +699,8 @@ impl RisukoCore {
             );
         }
 
+        // A save that finds nothing changed must not report success while an earlier one is still restarting
+        let _saving = self.saving.lock().await;
         let (
             prev_sys,
             prev_usr,
@@ -4161,8 +4165,28 @@ mod tests {
         );
     }
 
+    // The engine is one per process, so tests that restart it take turns
+    static ENGINE_RESTARTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn core_open_to_websites(tmp: &tempfile::TempDir) -> (Arc<RisukoCore>, u16) {
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
+                .unwrap();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let free_port = free.local_addr().unwrap().port();
+        drop(free);
+        let opened = json!({
+            "rpc-secret": "",
+            "rpc-allow-origin-all": true,
+            "rpc-listen-port": free_port,
+        });
+        core.save_preference(opened, true).await.unwrap();
+        (core, free_port)
+    }
+
     #[tokio::test]
     async fn save_preference_requires_secret_for_non_loopback_rpc_host() {
+        let _turn = ENGINE_RESTARTS.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let core =
             RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
@@ -4207,20 +4231,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_restart_does_not_reopen_website_access() {
+    async fn a_repeated_save_waits_for_the_restart_it_depends_on() {
+        let _turn = ENGINE_RESTARTS.lock().await;
         let tmp = tempfile::tempdir().unwrap();
-        let core =
-            RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
-                .unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let free_port = free.local_addr().unwrap().port();
-        drop(free);
-        let opened = json!({
-            "rpc-secret": "",
-            "rpc-allow-origin-all": true,
-            "rpc-listen-port": free_port,
-        });
-        core.save_preference(opened, true).await.unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+
+        let closed = json!({ "rpc-allow-origin-all": false });
+        let restarted = AtomicBool::new(false);
+        tokio::join!(
+            async {
+                assert!(core.save_preference(closed.clone(), true).await.unwrap());
+                restarted.store(true, Ordering::SeqCst);
+            },
+            async {
+                assert!(!core.save_preference(closed.clone(), true).await.unwrap());
+                assert!(restarted.load(Ordering::SeqCst));
+            }
+        );
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_restart_does_not_reopen_website_access() {
+        let _turn = ENGINE_RESTARTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, free_port) = core_open_to_websites(&tmp).await;
 
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken_port = taken.local_addr().unwrap().port();

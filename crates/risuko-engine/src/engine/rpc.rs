@@ -33,10 +33,13 @@ const RPC_BLOCKED_OPTION_NAMES: [&str; 6] = [
     "risukocookiemirrors",
 ];
 pub const ALLOW_ORIGIN_ALL_KEY: &str = "rpc-allow-origin-all";
-const WEBSITE_BLOCKED_METHODS: [&str; 3] = [
+const WEBSITE_BLOCKED_METHODS: [&str; 6] = [
     "risuko.shutdown",
     "risuko.forceShutdown",
     "risuko.setBtPeerBlocklist",
+    "risuko.addRoutingRule",
+    "risuko.updateRoutingRule",
+    "risuko.removeRoutingRule",
 ];
 const RPC_SECRET_MASK: &str = "********";
 const RPC_SECRET_OPTIONS: [&str; 7] = [
@@ -1722,7 +1725,8 @@ fn dispatch_method<'a>(
                 }
                 refuse_saved_login(&opts)?;
                 let allow_any_dir = rpc_paths::allows_any_dir(&current_options(state).await);
-                rpc_paths::check_global_options(&opts, allow_any_dir).map_err(invalid_params)?;
+                rpc_paths::check_global_options(&opts, allow_any_dir && !state.from_website)
+                    .map_err(invalid_params)?;
                 validate_rpc_network_options(&opts, state.secret.is_empty(), allow_any_dir)?;
                 state.manager.change_global_option(opts).await;
                 Ok(Value::String("OK".into()))
@@ -2886,7 +2890,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opted_in_websites_cannot_stop_the_engine_or_replace_peer_rules() {
+    async fn opted_in_websites_cannot_stop_the_engine_or_change_shared_rules() {
         let (state, _dir) = make_rpc_state("").await;
         enable_web_origins(&state).await;
         let (mut server, port) = serve_state(&state, "").await;
@@ -2906,6 +2910,9 @@ mod tests {
             "aria2.forceShutdown",
             "risuko.shutdown",
             "aria2.setBtPeerBlocklist",
+            "risuko.addRoutingRule",
+            "risuko.updateRoutingRule",
+            "risuko.removeRoutingRule",
         ] {
             let response = post(vec![site], method, json!([[]])).await;
             assert!(
@@ -2923,6 +2930,18 @@ mod tests {
         assert_eq!(response["result"], "OK");
         let response = post(vec![], "aria2.setBtPeerBlocklist", json!([[]])).await;
         assert!(response.get("error").is_none(), "{response}");
+
+        let any_dir = json!({ "rpc-allow-any-dir": true });
+        let any_dir = any_dir.as_object().unwrap().clone();
+        state.manager.change_global_option(any_dir).await;
+        let rules = json!([{ "task-routing-rules": [] }]);
+        let response = post(vec![site], "aria2.changeGlobalOption", rules.clone()).await;
+        assert!(
+            error_message(&response).contains("task-routing-rules"),
+            "{response}"
+        );
+        let response = post(vec![], "aria2.changeGlobalOption", rules).await;
+        assert_eq!(response["result"], "OK");
         server.stop();
     }
 
