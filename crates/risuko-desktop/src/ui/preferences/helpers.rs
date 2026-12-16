@@ -15,6 +15,7 @@ use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
 use serde_json::{json, Value};
 
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
 use crate::ui::widgets::{card_box, ModalFrame, UiBtn};
 
@@ -408,7 +409,7 @@ fn render_section_card(
     palette: RisukoPalette,
     cx: &App,
 ) -> Div {
-    let mut card = card_box(palette).p(px(14.)).gap(px(10.));
+    let mut card = card_box(palette).p(inset::CARD).gap(gap::GROUP);
     if spec.highlighted {
         card = card
             .border_color(palette.primary)
@@ -420,8 +421,8 @@ fn render_section_card(
         .w_full()
         .when(has_sub, |el| el.items_start())
         .when(!has_sub, |el| el.items_center())
-        .gap(px(12.))
-        .pb(px(8.))
+        .gap(gap::GROUP)
+        .pb(gap::PEER)
         .border_b_1()
         .border_color(palette.border)
         .child(
@@ -440,7 +441,7 @@ fn render_section_card(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.))
+                .gap(gap::BOUND)
                 .child(
                     div()
                         .text_size(sp(13.5))
@@ -460,7 +461,7 @@ fn render_section_card(
         .when_some(spec.action, |el, act| el.child(act));
     let body_wrap = div()
         .w_full()
-        .when(indent_body, |el| el.ps(px(40.), cx))
+        .when(indent_body, |el| el.ps(px(28.) + gap::GROUP, cx))
         .child(body);
     card.child(header).child(body_wrap)
 }
@@ -488,16 +489,16 @@ pub fn fields_row(cx: &App) -> Div {
         .flex_row_dir(cx)
         .w_full()
         .items_start()
-        .gap(px(12.))
+        .gap(gap::GROUP)
 }
 
 pub fn pref_banner(icon: IconName, text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
     h_flex()
         .w_full()
         .items_start()
-        .gap(px(8.))
-        .px(px(10.))
-        .py(px(8.))
+        .gap(gap::PEER)
+        .px(inset::WELL)
+        .py(inset::CONTROL)
         .rounded(px(6.))
         .bg(bg)
         .border_1()
@@ -533,7 +534,7 @@ pub fn checkbox_row(
     let label_block = v_flex()
         .flex_1()
         .min_w_0()
-        .gap(px(2.))
+        .gap(gap::BOUND)
         .child(
             div()
                 .text_size(sp(13.))
@@ -544,10 +545,10 @@ pub fn checkbox_row(
         .when_some(desc, |el, d| {
             el.child(div().text_size(sp(12.)).text_color(palette.text_2).child(d))
         });
-    div().w_full().py(px(4.)).child(
+    div().w_full().py(inset::CHIP).child(
         Checkbox::new(id)
             .w_full()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .cursor_pointer()
             .checked(checked)
             .on_click(on_toggle)
@@ -567,14 +568,14 @@ pub fn control_row(
         .w_full()
         .items_center()
         .justify_start()
-        .gap(px(12.))
-        .py(px(6.))
+        .gap(gap::GROUP)
+        .py(inset::CHIP)
         .child(div().flex_shrink_0().child(control))
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.))
+                .gap(gap::BOUND)
                 .child(
                     div()
                         .text_size(sp(13.))
@@ -597,7 +598,7 @@ pub fn field_column(
     v_flex()
         .flex_1()
         .min_w_0()
-        .gap(px(6.))
+        .gap(gap::BOUND)
         .child(
             div()
                 .text_size(sp(11.5))
@@ -622,12 +623,12 @@ pub fn field_column_icon(
     v_flex()
         .flex_1()
         .min_w_0()
-        .gap(px(6.))
+        .gap(gap::BOUND)
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
-                .gap(px(4.))
+                .gap(gap::BOUND)
                 .text_size(sp(11.5))
                 .font_medium()
                 .text_color(palette.text_2)
@@ -658,7 +659,7 @@ pub fn render_confirm_modal(
     on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let body = v_flex()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(
             div()
                 .text_size(sp(13.))
@@ -668,8 +669,8 @@ pub fn render_confirm_modal(
         .when_some(spec.detail, |el, detail| {
             el.child(
                 div()
-                    .px(px(10.))
-                    .py(px(8.))
+                    .px(inset::WELL)
+                    .py(inset::CONTROL)
                     .rounded(px(6.))
                     .bg(palette.surface_2)
                     .border_1()
@@ -689,7 +690,7 @@ pub fn render_confirm_modal(
     };
     let footer = h_flex()
         .flex_row_dir(cx)
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(
             UiBtn::new(format!("{}-cancel", spec.id), spec.cancel_label)
                 .test_support()

@@ -39,6 +39,7 @@ use crate::shell::{
 use crate::ui::dialogs::modals::{render_script_approval_body, script_approval_copy};
 use crate::ui::model::BackgroundRefreshMode;
 use crate::ui::motion::page_swap;
+use crate::ui::spacing::{gap, inset, page_inset};
 use crate::ui::theme::RisukoPalette;
 use crate::ui::toast::{self, spawn_core_result};
 use crate::ui::widgets::{page_header, segmented_tabs, BtnSize, ModalFrame, SegTabItem, UiBtn};
@@ -1003,6 +1004,7 @@ impl PreferencesView {
     pub(super) fn render_form_footer(
         &self,
         t: &risuko_core::i18n::I18n,
+        side: gpui_kit::Pixels,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1010,9 +1012,9 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .justify_end()
-            .gap(px(8.))
-            .px(px(20.))
-            .py(px(10.))
+            .gap(gap::PEER)
+            .px(side)
+            .py(inset::WELL)
             .bg(palette.surface_1)
             .border_t_1()
             .border_color(palette.border)
@@ -1312,7 +1314,7 @@ impl PreferencesView {
         let body = render_script_approval_body(command, args, t, palette, cx);
         let footer = h_flex()
             .flex_row_dir(cx)
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 UiBtn::new("pref-approve-script-modal-cancel", copy.deny)
                     .on_click(cx.listener(|v, _, w, cx| {
@@ -1469,9 +1471,9 @@ impl PreferencesView {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.content_scroll)
-            .px(px(20.))
-            .py(px(12.))
-            .gap(px(12.));
+            .px(page_inset(window.viewport_size().width))
+            .py(inset::WELL)
+            .gap(gap::SECTION);
 
         let narrow = window.viewport_size().width <= px(791.);
         if !query.is_empty() {
@@ -1492,7 +1494,7 @@ impl PreferencesView {
                 PreferenceTab::Advanced => self.render_advanced_tab(t, palette, cx),
                 PreferenceTab::Usenet => self.render_usenet_tab(t, palette, cx),
                 PreferenceTab::CloudSinks => self.render_cloud_sinks_tab(t, palette, cx),
-                PreferenceTab::Sync => self.render_sync_tab(t, palette, cx),
+                PreferenceTab::Sync => self.render_sync_tab(narrow, t, palette, cx),
             };
             for sec in sections {
                 scroller = scroller.child(
@@ -1540,8 +1542,8 @@ impl PreferencesView {
             .collect();
         div()
             .w_full()
-            .px(px(20.))
-            .py(px(8.))
+            .px(page_inset(window.viewport_size().width))
+            .py(inset::CONTROL)
             .border_b_1()
             .border_color(palette.border)
             .child(
@@ -1633,7 +1635,12 @@ impl Render for PreferencesView {
             .child(tabs_bar)
             .child(scroll_area)
             .when(show_footer, |el| {
-                el.child(self.render_form_footer(&t, palette, cx))
+                el.child(self.render_form_footer(
+                    &t,
+                    page_inset(window.viewport_size().width),
+                    palette,
+                    cx,
+                ))
             })
             .when_some(modal_overlay, |el, overlay| el.child(overlay))
             .test_support()

@@ -14,6 +14,7 @@ use risuko_core::i18n::I18n;
 use risuko_core::preferences::{default_usenet_archive_limits, UsenetArchiveLimits};
 use serde_json::{json, Value};
 
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
 use crate::ui::widgets::{pill_badge, BtnSize, IconBtn, ModalFrame, UiBtn};
@@ -116,9 +117,9 @@ impl PreferencesView {
         let body = if profiles.is_empty() {
             v_flex()
                 .w_full()
-                .py(px(22.))
+                .py(inset::EMPTY)
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(
                     Icon::new(IconName::ServerOff)
                         .size(px(28.))
@@ -145,7 +146,7 @@ impl PreferencesView {
                         .render(palette, cx),
                 )
         } else {
-            let mut list = v_flex().w_full().gap(px(8.));
+            let mut list = v_flex().w_full().gap(gap::PEER);
             for (idx, p) in profiles.into_iter().enumerate() {
                 list = list.child(self.render_usenet_profile_card(idx, p, t, palette, cx));
             }
@@ -191,8 +192,8 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .gap(px(12.))
-            .p(px(12.))
+            .gap(gap::GROUP)
+            .p(inset::WELL)
             .rounded(px(8.))
             .bg(palette.surface_1)
             .border_1()
@@ -214,12 +215,12 @@ impl PreferencesView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
+                    .gap(gap::BOUND)
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
                             .items_center()
-                            .gap(px(6.))
+                            .gap(gap::PEER)
                             .child(
                                 div()
                                     .text_size(sp(13.))
@@ -248,7 +249,7 @@ impl PreferencesView {
                             .flex_row_dir(cx)
                             .flex_wrap()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(gap::GROUP)
                             .text_size(sp(11.))
                             .text_color(palette.text_3)
                             .child(t.t_args(
@@ -263,7 +264,7 @@ impl PreferencesView {
                                 h_flex()
                                     .flex_row_dir(cx)
                                     .items_center()
-                                    .gap(px(4.))
+                                    .gap(gap::BOUND)
                                     .child(Icon::new(IconName::KeyRound).size(px(11.)))
                                     .child(cred_label),
                             ),
@@ -288,7 +289,7 @@ impl PreferencesView {
         h_flex()
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(6.))
+            .gap(gap::PEER)
             .child(
                 Switch::new(SharedString::from(format!("usenet-en-{idx}")))
                     .checked(profile.enabled)
@@ -406,7 +407,7 @@ impl PreferencesView {
             ],
         );
 
-        let mut body = v_flex().w_full().gap(px(10.));
+        let mut body = v_flex().w_full().gap(gap::GROUP);
         if adjusted {
             body = body.child(pref_banner(
                 IconName::TriangleAlert,
@@ -426,12 +427,12 @@ impl PreferencesView {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .gap(px(12.))
+                .gap(gap::GROUP)
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(2.))
+                        .gap(gap::BOUND)
                         .child(
                             div()
                                 .text_size(sp(12.5))
@@ -500,15 +501,14 @@ impl PreferencesView {
     ) -> Div {
         v_flex()
             .w_full()
-            .p(px(12.))
-            .gap(px(10.))
+            .p(inset::WELL)
+            .gap(gap::GROUP)
             .rounded(px(8.))
             .bg(palette.surface_1)
             .border_1()
             .border_color(palette.border)
             .child(
                 fields_row(cx)
-                    .gap(px(10.))
                     .child(field_column(
                         format!(
                             "{} ({})",
@@ -537,7 +537,6 @@ impl PreferencesView {
             )
             .child(
                 fields_row(cx)
-                    .gap(px(10.))
                     .child(field_column(
                         format!("{} (: 1)", t.t("preferences.usenet-max-ratio")),
                         None,
@@ -570,7 +569,7 @@ impl PreferencesView {
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(gap::GROUP)
                     .child(
                         div()
                             .flex_1()
@@ -581,7 +580,7 @@ impl PreferencesView {
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
-                            .gap(px(6.))
+                            .gap(gap::PEER)
                             .child(
                                 UiBtn::new(
                                     "usenet-restore-limits",
@@ -626,7 +625,7 @@ impl PreferencesView {
 
         let mut body = v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(
                 div()
                     .text_size(sp(12.))
@@ -647,7 +646,7 @@ impl PreferencesView {
 
         let footer = h_flex()
             .flex_row_dir(cx)
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 UiBtn::new("usenet-dlg-cancel", t.t("app.cancel"))
                     .disabled(dlg.saving)
@@ -681,7 +680,7 @@ impl PreferencesView {
     ) -> Div {
         v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(field_column(
                 t.t("preferences.usenet-profile-name"),
                 None,
@@ -690,7 +689,6 @@ impl PreferencesView {
             ))
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("preferences.usenet-profile-host"),
                         None,
@@ -706,7 +704,6 @@ impl PreferencesView {
             )
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("preferences.usenet-security"),
                         None,
@@ -735,11 +732,10 @@ impl PreferencesView {
             .copied()
             .flatten()
             .unwrap_or(false);
-        let mut col = v_flex().w_full().gap(px(10.));
+        let mut col = v_flex().w_full().gap(gap::GROUP);
         if dlg.auth == UsenetAuthMode::Credentials {
             col = col.child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("preferences.usenet-username"),
                         None,
@@ -761,7 +757,7 @@ impl PreferencesView {
                     h_flex()
                         .flex_row_dir(cx)
                         .items_center()
-                        .gap(px(6.))
+                        .gap(gap::BOUND)
                         .text_size(sp(11.5))
                         .text_color(palette.text_3)
                         .child(Icon::new(IconName::KeyRound).size(px(12.)))
@@ -772,7 +768,6 @@ impl PreferencesView {
         col = col
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("preferences.usenet-priority"),
                         Some(t.t("preferences.usenet-priority-tips")),
@@ -795,7 +790,7 @@ impl PreferencesView {
                     .justify_between()
                     .child(
                         v_flex()
-                            .gap(px(2.))
+                            .gap(gap::BOUND)
                             .child(
                                 div()
                                     .text_size(sp(12.5))
@@ -833,8 +828,8 @@ impl PreferencesView {
     ) -> Div {
         v_flex()
             .w_full()
-            .p(px(10.))
-            .gap(px(6.))
+            .p(inset::WELL)
+            .gap(gap::BOUND)
             .rounded(px(6.))
             .bg(palette.warning_soft)
             .border_1()

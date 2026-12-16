@@ -5,6 +5,7 @@ use gpui_kit::{div, px, App, Div, IntoElement, ParentElement as _, Styled as _};
 use risuko_core::i18n::I18n;
 
 use crate::ui::action::{Dispatch, ModalAction, WorkspaceAction};
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::widgets::{ModalFrame, UiBtn};
 
@@ -67,7 +68,7 @@ pub fn render_script_approval_body(
     };
     let mono = mono_font_family();
     v_flex()
-        .gap(px(10.))
+        .gap(gap::GROUP)
         .child(
             div()
                 .text_size(sp(12.5))
@@ -76,8 +77,8 @@ pub fn render_script_approval_body(
         )
         .child(
             v_flex()
-                .p(px(10.))
-                .gap(px(6.))
+                .p(inset::WELL)
+                .gap(gap::PEER)
                 .rounded(px(6.))
                 .bg(palette.surface_1)
                 .border_1()
@@ -87,7 +88,7 @@ pub fn render_script_approval_body(
                     h_flex()
                         .flex_row_dir(cx)
                         .items_start()
-                        .gap(px(6.))
+                        .gap(gap::PEER)
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -108,7 +109,7 @@ pub fn render_script_approval_body(
                     h_flex()
                         .flex_row_dir(cx)
                         .items_start()
-                        .gap(px(6.))
+                        .gap(gap::PEER)
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -180,7 +181,7 @@ pub fn render_confirm_delete(
     let d_can = dispatch.clone();
     let d_ok = dispatch.clone();
     let body = v_flex()
-        .gap(px(12.))
+        .gap(gap::GROUP)
         .child(
             div()
                 .text_size(sp(13.))
@@ -201,7 +202,7 @@ pub fn render_confirm_delete(
         );
     let footer = h_flex()
         .flex_row_dir(cx)
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(
             UiBtn::new("del-cancel", t.t("app.no"))
                 .test_support()
@@ -247,7 +248,7 @@ pub fn render_confirm_quit(
     let d_can = dispatch.clone();
     let d_ok = dispatch.clone();
     let body = v_flex()
-        .gap(px(5.))
+        .gap(gap::BOUND)
         .child(
             div()
                 .text_size(sp(13.))
@@ -271,7 +272,7 @@ pub fn render_confirm_quit(
     };
     let footer = h_flex()
         .flex_row_dir(cx)
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(
             UiBtn::new("quit-cancel", t.t("app.no"))
                 .test_support()
@@ -305,7 +306,7 @@ pub fn render_confirm_update(
         .child(body_text);
     let footer = h_flex()
         .flex_row_dir(cx)
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(
             UiBtn::new("update-confirm-no", t.t("app.no"))
                 .test_support()
@@ -352,7 +353,7 @@ pub fn render_script_approval(
     let body = render_script_approval_body(command, args, t, palette, cx);
     let footer = h_flex()
         .flex_row_dir(cx)
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(
             UiBtn::new("script-decline", copy.deny)
                 .test_support()
@@ -406,11 +407,11 @@ pub fn render_shutdown_banner(
     h_flex()
         .flex_row_dir(cx)
         .absolute()
-        .bottom(px(16.))
+        .bottom(inset::CARD)
         .inset_e(px(16.), cx)
-        .px(px(14.))
-        .py(px(10.))
-        .gap(px(12.))
+        .px(inset::CARD)
+        .py(inset::WELL)
+        .gap(gap::GROUP)
         .rounded(px(8.))
         .bg(palette.popover)
         .border_1()

@@ -16,6 +16,7 @@ use risuko_core::utils::format::bytes_to_size;
 use serde_json::Value;
 
 use crate::ui::motion::{directional_icon, mo_enter, EnterPreset};
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::widgets::{loading_overlay, pill_badge, BtnSize, IconBtn, UiBtn};
 use crate::ui::{control_input, control_select, input_is_composing, Choice};
@@ -225,9 +226,9 @@ fn render_force_ytdlp_row(
         .flex_row_dir(cx)
         .items_center()
         .justify_between()
-        .gap(px(10.))
-        .px(px(10.))
-        .py(px(7.))
+        .gap(gap::PEER)
+        .px(inset::WELL)
+        .py(inset::CONTROL)
         .rounded(px(6.))
         .border_1()
         .border_color(palette.border)
@@ -235,7 +236,7 @@ fn render_force_ytdlp_row(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.))
+                .gap(gap::BOUND)
                 .child(
                     div()
                         .text_size(sp(11.5))
@@ -275,9 +276,9 @@ fn render_media_picker(
         MediaInfoState::Idle | MediaInfoState::Loading | MediaInfoState::Ready => None,
     };
     let picker_card = v_flex()
-        .gap(px(6.))
-        .px(px(10.))
-        .py(px(8.))
+        .gap(gap::PEER)
+        .px(inset::WELL)
+        .py(inset::CONTROL)
         .rounded(px(6.))
         .border_1()
         .border_color(palette.border)
@@ -286,12 +287,12 @@ fn render_media_picker(
                 .flex_row_dir(cx)
                 .items_center()
                 .justify_between()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(
                     h_flex()
                         .flex_row_dir(cx)
                         .items_center()
-                        .gap(px(6.))
+                        .gap(gap::BOUND)
                         .child(
                             Icon::new(IconName::Video)
                                 .size(px(13.))
@@ -355,8 +356,8 @@ fn render_media_picker(
         });
 
     v_flex()
-        .gap(px(8.))
-        .pt(px(6.))
+        .gap(gap::PEER)
+        .pt(gap::PEER)
         .when(!media.is_media, |col| {
             col.child(render_force_ytdlp_row(
                 item_id,
@@ -394,14 +395,14 @@ fn render_mirrors_panel(
             .mirrors
             .iter()
             .any(|m| m.trim().eq_ignore_ascii_case(&cand));
-    let mut mirror_rows = v_flex().gap(px(4.));
+    let mut mirror_rows = v_flex().gap(gap::BOUND);
     for (m_idx, m) in spec.mirrors.iter().enumerate() {
         mirror_rows = mirror_rows.child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
                 .justify_between()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .text_size(sp(11.))
                 .text_color(palette.text_1)
                 .child(
@@ -428,8 +429,8 @@ fn render_mirrors_panel(
         );
     }
     v_flex()
-        .gap(px(6.))
-        .p(px(8.))
+        .gap(gap::PEER)
+        .p(inset::CONTROL)
         .rounded(px(6.))
         .border_1()
         .border_color(palette.border)
@@ -443,7 +444,7 @@ fn render_mirrors_panel(
         .child(
             h_flex()
                 .flex_row_dir(cx)
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(
                     div()
                         .flex_1()
@@ -480,10 +481,10 @@ fn render_plain_uri_body(
     palette: RisukoPalette,
     cx: &mut Context<AddTaskView>,
 ) -> Div {
-    v_flex().gap(px(8.)).pt(px(6.)).child(
+    v_flex().gap(gap::PEER).pt(gap::PEER).child(
         v_flex()
-            .gap(px(6.))
-            .p(px(10.))
+            .gap(gap::PEER)
+            .p(inset::CONTROL)
             .rounded(px(6.))
             .border_1()
             .border_color(palette.border)
@@ -536,16 +537,16 @@ fn render_magnet_body(
     v_flex()
         .relative()
         .min_h(px(54.))
-        .gap(px(6.))
-        .pt(px(6.))
+        .gap(gap::PEER)
+        .pt(gap::PEER)
         .when_some(resolve_error, |col, err| {
             col.child(
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(8.))
-                    .px(px(8.))
-                    .py(px(6.))
+                    .gap(gap::PEER)
+                    .px(inset::CONTROL)
+                    .py(inset::CONTROL)
                     .rounded(px(6.))
                     .border_1()
                     .border_color(palette.border)
@@ -640,7 +641,7 @@ fn render_item_body(
             if *file_kind == FileBatchKind::Torrent {
                 v_flex()
                     .relative()
-                    .pt(px(6.))
+                    .pt(gap::PEER)
                     .child(render_torrent_preview(
                         item_id, path, preview, t, palette, cx,
                     ))
@@ -654,9 +655,9 @@ fn render_item_body(
                         |col, ov| col.child(ov),
                     )
             } else {
-                v_flex().pt(px(6.)).child(
+                v_flex().pt(gap::PEER).child(
                     div()
-                        .p(px(10.))
+                        .p(inset::CONTROL)
                         .rounded(px(6.))
                         .border_1()
                         .border_color(palette.border)
@@ -705,14 +706,14 @@ fn render_item_header(
         .flex_row_dir(cx)
         .items_center()
         .justify_between()
-        .gap(px(6.))
+        .gap(gap::PEER)
         .child(
             h_flex()
                 .id(SharedString::from(format!("add-toggle-item-{idx}")))
                 .flex_row_dir(cx)
                 .flex_1()
                 .min_w_0()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .items_center()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -787,7 +788,7 @@ pub fn render_queued_item(
     mo_enter(
         v_flex()
             .id(SharedString::from(format!("add-queued-item-{idx}")))
-            .p(px(10.))
+            .p(inset::WELL)
             .rounded(px(6.))
             .bg(palette.surface_1)
             .border_1()
@@ -801,7 +802,7 @@ pub fn render_queued_item(
             .when_some(item.error.clone(), |c, err| {
                 c.child(
                     div()
-                        .pt(px(4.))
+                        .pt(gap::BOUND)
                         .text_size(sp(11.))
                         .text_color(palette.danger)
                         .child(err),

@@ -11,7 +11,7 @@ use crate::traits::StorageBackend;
 const STATS_STORE_KEY: &str = "download_history_stats";
 const SPEED_PART_KEY_PREFIX: &str = "download_history_speed_";
 const STATS_VERSION: u32 = 2;
-const SPEED_RETENTION_SECS: i64 = 365 * 24 * 60 * 60;
+pub const SPEED_RETENTION_SECS: i64 = 365 * 24 * 60 * 60;
 const SPEED_PARTITION_SECS: i64 = 30 * 24 * 60 * 60;
 const BASELINE_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 

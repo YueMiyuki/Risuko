@@ -240,15 +240,6 @@ pub fn modal_presence(
     inline_presence(id, open, 180, 140, window, cx)
 }
 
-pub fn sheet_presence(
-    id: impl Into<TransitionId>,
-    open: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> PresenceSample {
-    inline_presence(id, open, 240, 160, window, cx)
-}
-
 pub fn pulsing_dot(
     dot: Div,
     id: impl Into<ElementId>,

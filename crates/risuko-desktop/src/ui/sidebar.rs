@@ -18,6 +18,7 @@ use risuko_core::{TaskCounts, TaskViewFilter};
 use super::action::{Dispatch, WorkspaceAction};
 use super::model::filter_title_key;
 use super::motion::{glide_pill, smooth_f32, smooth_px};
+use super::spacing::{gap, inset, TITLEBAR_HEIGHT};
 use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::NavSection;
 
@@ -34,6 +35,14 @@ pub struct SidebarProps {
     pub engine_mode: EngineMode,
 }
 
+const NAV_ROW_HEIGHT: f32 = 30.0;
+const NAV_GROUP_GAP: Pixels = gap::GROUP;
+
+fn nav_row_y(rows_above: usize, groups_above: usize) -> f32 {
+    let gaps = rows_above.saturating_sub(groups_above) as f32 * f32::from(gap::BOUND);
+    rows_above as f32 * NAV_ROW_HEIGHT + gaps + groups_above as f32 * f32::from(NAV_GROUP_GAP)
+}
+
 pub fn top_pill_y(section: NavSection, filter: TaskViewFilter) -> Option<f32> {
     match section {
         NavSection::Tasks => {
@@ -45,10 +54,10 @@ pub fn top_pill_y(section: NavSection, filter: TaskViewFilter) -> Option<f32> {
                 TaskViewFilter::Stopped => 4,
                 TaskViewFilter::Scheduled => 5,
             };
-            Some(idx as f32 * 31.0)
+            Some(nav_row_y(idx, 0))
         }
-        NavSection::Share => Some(199.0),
-        NavSection::Health => Some(230.0),
+        NavSection::Share => Some(nav_row_y(6, 1)),
+        NavSection::Health => Some(nav_row_y(7, 1)),
         NavSection::Stats | NavSection::Preferences => None,
     }
 }
@@ -56,7 +65,7 @@ pub fn top_pill_y(section: NavSection, filter: TaskViewFilter) -> Option<f32> {
 pub fn bottom_pill_y(section: NavSection) -> Option<f32> {
     match section {
         NavSection::Stats => Some(0.0),
-        NavSection::Preferences => Some(31.0),
+        NavSection::Preferences => Some(nav_row_y(1, 0)),
         NavSection::Tasks | NavSection::Share | NavSection::Health => None,
     }
 }
@@ -93,8 +102,8 @@ fn nav_row(
     h_flex()
         .id(spec.id)
         .flex_row_dir(cx)
-        .h(px(30.))
-        .px(px(if collapsed { 0. } else { 8. }))
+        .h(px(NAV_ROW_HEIGHT))
+        .when(!collapsed, |el| el.px(inset::CONTROL))
         .rounded(px(6.))
         .cursor_pointer()
         .items_center()
@@ -112,7 +121,7 @@ fn nav_row(
         .child(
             h_flex()
                 .flex_row_dir(cx)
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .items_center()
                 .min_w_0()
                 .child(
@@ -150,7 +159,7 @@ fn pill_bg(y: gpui_kit::Pixels, opacity: f32, palette: RisukoPalette) -> Div {
         .left_0()
         .right_0()
         .top(y)
-        .h(px(30.))
+        .h(px(NAV_ROW_HEIGHT))
         .rounded(px(6.))
         .bg(palette.primary_soft)
         .opacity(opacity)
@@ -162,7 +171,7 @@ fn speed_stat(icon: IconName, bps: u64, palette: RisukoPalette) -> Div {
         .min_w_0()
         .overflow_hidden()
         .items_center()
-        .gap(px(3.))
+        .gap(gap::BOUND)
         .text_size(sp(11.))
         .font_features(tabular_nums())
         .text_color(palette.text_2)
@@ -198,7 +207,7 @@ fn render_speed_card(
         .id("toggle-max-speed")
         .min_w(px(44.))
         .h(px(20.))
-        .px(px(6.))
+        .px(inset::CONTROL)
         .rounded(px(4.))
         .items_center()
         .justify_center()
@@ -221,15 +230,15 @@ fn render_speed_card(
     Some(
         h_flex()
             .flex_row_dir(cx)
-            .mb(px(10.))
-            .px(px(9.))
-            .py(px(7.))
+            .mb(gap::GROUP)
+            .px(inset::CONTROL)
+            .py(inset::CONTROL)
             .rounded(px(6.))
             .bg(palette.bg)
             .border_1()
             .border_color(palette.border)
             .items_center()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(speed_stat(
                 IconName::ArrowDown,
                 props.download_speed,
@@ -287,7 +296,7 @@ fn render_nav_groups(
             IconName::Clock,
         ),
     ];
-    let mut group1 = v_flex().gap(px(1.)).mb(px(14.));
+    let mut group1 = v_flex().gap(gap::BOUND).mb(NAV_GROUP_GAP);
     for (flt, id, count, icon) in filters {
         group1 = group1.child(nav_row(
             NavRowSpec {
@@ -304,7 +313,7 @@ fn render_nav_groups(
             cx,
         ));
     }
-    let mut group2 = v_flex().gap(px(1.));
+    let mut group2 = v_flex().gap(gap::BOUND);
     for (sec, id, key, icon) in [
         (
             NavSection::Share,
@@ -352,7 +361,7 @@ fn render_bottom_nav(
 ) -> Div {
     let mut bottom = v_flex()
         .relative()
-        .gap(px(1.))
+        .gap(gap::BOUND)
         .child(pill_bg(bot_y, bot_op, palette));
     for (sec, id, key, icon) in [
         (
@@ -401,18 +410,18 @@ fn render_bottom_nav(
 
 fn render_brand_header(collapsed: bool, palette: RisukoPalette, cx: &App) -> Div {
     #[cfg(target_os = "macos")]
-    let top_pad = px(38.);
+    let top_pad = TITLEBAR_HEIGHT;
     #[cfg(not(target_os = "macos"))]
-    let top_pad = px(14.);
+    let top_pad = inset::CARD;
 
     h_flex()
         .flex_row_dir(cx)
         .window_control_area(WindowControlArea::Drag)
         .pt(top_pad)
-        .pb(px(10.))
-        .px(px(if collapsed { 0. } else { 16. }))
+        .pb(inset::WELL)
+        .when(!collapsed, |el| el.px(inset::CARD))
         .items_center()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .when(collapsed, |el| el.justify_center())
         .child(img("logo.svg").size(px(20.)))
         .when(!collapsed, |el| {
@@ -483,7 +492,7 @@ pub fn render_sidebar(
         .id("sidebar-add-task")
         .flex_row_dir(cx)
         .h(px(30.))
-        .px(px(if props.collapsed { 0. } else { 12. }))
+        .when(!props.collapsed, |el| el.px(inset::WELL))
         .rounded(px(6.))
         .bg(palette.primary)
         .focusable()
@@ -494,7 +503,7 @@ pub fn render_sidebar(
         .text_color(palette.primary_fg)
         .items_center()
         .justify_center()
-        .gap(px(6.))
+        .gap(gap::BOUND)
         .cursor_pointer()
         .text_size(sp(12.5))
         .font_semibold()
@@ -515,14 +524,20 @@ pub fn render_sidebar(
         .border_e(px(1.), cx)
         .border_color(palette.border)
         .child(render_brand_header(props.collapsed, palette, cx))
-        .child(div().px(px(12.)).pt(px(4.)).pb(px(10.)).child(add_btn))
+        .child(
+            div()
+                .px(inset::WELL)
+                .pt(inset::CHIP)
+                .pb(inset::WELL)
+                .child(add_btn),
+        )
         .child(
             v_flex()
                 .id("sidebar-nav-scroll")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px(px(12.))
+                .px(inset::WELL)
                 .child(render_nav_groups(
                     props, t, palette, dispatch, top_y, top_op, cx,
                 ))
@@ -536,8 +551,8 @@ pub fn render_sidebar(
         .child(
             v_flex()
                 .flex_shrink_0()
-                .px(px(12.))
-                .pb(px(10.))
+                .px(inset::WELL)
+                .pb(inset::WELL)
                 .when_some(
                     render_speed_card(props, t, palette, dispatch, cx),
                     |el, card| el.child(card),

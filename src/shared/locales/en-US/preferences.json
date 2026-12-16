@@ -198,6 +198,7 @@
 	"color-scheme-light": "Light color scheme",
 	"color-scheme-dark": "Dark color scheme",
 	"color-scheme-default": "Default",
+	"color-scheme-oled-dark": "OLED Dark",
 	"color-scheme-custom": "Custom",
 	"color-scheme-accent": "Accent",
 	"color-scheme-background": "Background",

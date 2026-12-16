@@ -41,10 +41,23 @@ fn pick_free_local_port() -> u16 {
 }
 
 fn temp_core(accept_legal: bool) -> Result<(TestCoreGuard, Arc<RisukoCore>), String> {
+    temp_core_with_stats(accept_legal, None)
+}
+
+fn temp_core_with_stats(
+    accept_legal: bool,
+    stats: Option<serde_json::Value>,
+) -> Result<(TestCoreGuard, Arc<RisukoCore>), String> {
     let lock = GLOBAL_ENGINE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
+    if let Some(stats) = stats {
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).map_err(|e| format!("data dir: {e}"))?;
+        fs::write(data.join("download_history_stats"), stats.to_string())
+            .map_err(|e| format!("seed stats: {e}"))?;
+    }
     let paths = AppPaths::with_root(dir.path().to_path_buf());
     let core = RisukoCore::boot_with_paths(paths, false).map_err(|e| format!("boot core: {e}"))?;
     let port = pick_free_local_port();
@@ -1328,7 +1341,7 @@ fn parity_ux_fixes_smooth_add_task_height_theme_switcher_and_toggles(cx: &mut Te
         .expect("measure settled mirrors height")
         .expect("mirrors height");
     assert!(
-        mirrors_h < links_h - 25.0,
+        mirrors_h < links_h - 20.0,
         "add-task dialog height must settle to shorter mirrors height: links={links_h}, mirrors={mirrors_h}"
     );
     assert!(
@@ -1424,8 +1437,8 @@ fn ux_parity_round_2_add_task_modals_and_toasts(cx: &mut TestAppContext) {
                 .width,
         );
         assert!((540.0..=590.0).contains(&dlg_w), "dialog width={dlg_w}");
-        assert!(urls_w >= dlg_w - 40.0, "urls={urls_w} vs dialog={dlg_w}");
-        assert!(empty_w >= dlg_w - 40.0, "empty={empty_w} vs dialog={dlg_w}");
+        assert!(urls_w >= dlg_w - 44.0, "urls={urls_w} vs dialog={dlg_w}");
+        assert!(empty_w >= dlg_w - 44.0, "empty={empty_w} vs dialog={dlg_w}");
 
         window.click("add-tab-mirrors", cx);
         window.render_frame(cx);
@@ -1558,6 +1571,121 @@ fn ux_parity_round_2_preferences_layout_and_stats(cx: &mut TestAppContext) {
     .expect("check preferences and stats layout");
 }
 
+fn default_size_window_opts() -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1024.), px(768.)),
+        ))),
+        ..Default::default()
+    }
+}
+
+#[gpui_kit::test]
+fn stats_page_fits_the_default_window_with_equal_bottom_cards(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        / 60
+        * 60;
+    let protocols: serde_json::Map<String, serde_json::Value> = [
+        "http", "torrent", "usenet", "media", "ftp", "ed2k", "gnutella",
+    ]
+    .iter()
+    .map(|name| {
+        let sample = json!({
+            "downloadSum": 8_000_000, "uploadSum": 1_000_000,
+            "samples": 1, "receivedBytes": 480_000_000,
+        });
+        ((*name).to_string(), sample)
+    })
+    .collect();
+    let mut speed = serde_json::Map::new();
+    for ago in [60, 120, 86_400] {
+        speed.insert(
+            (now - ago).to_string(),
+            json!({ "month": "2026-12", "protocols": protocols }),
+        );
+    }
+    let stats = json!({
+        "data": { "version": 2, "baselines": {}, "monthly": {}, "speed": speed }
+    });
+    let (_tmp, core) = temp_core_with_stats(true, Some(stats)).expect("temp core");
+    let handle = open_workspace(cx, &core, ShellBus::new(), default_size_window_opts())
+        .expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-stats", cx);
+    })
+    .expect("open stats");
+    let mut loaded = false;
+    for _ in 0..200 {
+        cx.run_until_parked();
+        loaded = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("stats-speed-stage").is_some()
+            })
+            .expect("render stats");
+        if loaded {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(loaded, "seeded stats must reach the speed chart");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let received = find_bounds(window, "stats-received-half").expect("received card");
+        let protocol = find_bounds(window, "stats-protocol-card").expect("protocol card");
+        assert!(
+            (f32::from(received.top()) - f32::from(protocol.top())).abs() <= 1.0
+                && (f32::from(received.bottom()) - f32::from(protocol.bottom())).abs() <= 1.0,
+            "received={received:?}, protocol={protocol:?}"
+        );
+        assert!(
+            protocol.bottom() <= window.viewport_size().height,
+            "protocol={protocol:?}"
+        );
+    })
+    .expect("check stats layout");
+}
+
+#[gpui_kit::test]
+fn sync_category_buttons_stay_inside_the_card(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true).expect("temp core");
+    let c = core.clone();
+    core.runtime_handle().block_on(async move {
+        for patch in [
+            json!({ "cloud-sync-server-url": "http://127.0.0.1:9" }),
+            json!({ "cloud-sync-token": "test" }),
+        ] {
+            c.save_preference(patch, true).await.expect("save sync");
+        }
+    });
+    let handle = open_workspace(cx, &core, ShellBus::new(), default_size_window_opts())
+        .expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        window.click("pref-tab-sync", cx);
+        window.render_frame(cx);
+        let save = find_bounds(window, "sync-server-save").expect("server save");
+        let select = find_bounds(window, "sync-select-all").expect("select all");
+        let deselect = find_bounds(window, "sync-deselect-all").expect("deselect all");
+        assert!(
+            select.right() <= deselect.left() && deselect.right() <= save.right() + px(1.),
+            "save={save:?}, select={select:?}, deselect={deselect:?}"
+        );
+    })
+    .expect("check sync layout");
+}
+
 #[gpui_kit::test]
 fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
@@ -1618,8 +1746,9 @@ const LIGHT_SCHEME_TILES: [&str; 7] = [
     "color-scheme-light-custom",
 ];
 
-const DARK_SCHEME_TILES: [&str; 9] = [
+const DARK_SCHEME_TILES: [&str; 10] = [
     "color-scheme-dark-default",
+    "color-scheme-dark-oled-dark",
     "color-scheme-dark-catppuccin-mocha",
     "color-scheme-dark-catppuccin-macchiato",
     "color-scheme-dark-catppuccin-frappe",
@@ -1720,7 +1849,7 @@ fn assert_auto_and_unknown_fallbacks(persisted: &serde_json::Value, cx: &mut Tes
             RisukoPalette::current(app).scheme,
             ActiveColorScheme::Dark(DarkColorScheme::Default)
         );
-        assert_eq!(Theme::global(app).colors.background, rgb(0x111111).into());
+        assert_eq!(Theme::global(app).colors.background, rgb(0x16161d).into());
     });
 }
 
@@ -1924,4 +2053,179 @@ fn appearance_custom_color_scheme_copies_and_resets(cx: &mut TestAppContext) {
             ActiveColorScheme::Custom(nord)
         );
     });
+}
+
+type Rect = Bounds<gpui_kit::Pixels>;
+type Step<T> = Result<T, String>;
+
+fn edges(b: Rect) -> [f32; 4] {
+    [b.left(), b.top(), b.right(), b.bottom()].map(f32::from)
+}
+
+fn near(a: Rect, b: Rect) -> bool {
+    edges(a)
+        .iter()
+        .zip(edges(b))
+        .all(|(a, b)| (a - b).abs() < 1.5)
+}
+
+fn travelled(from: Rect, to: Rect, now: Rect) -> f32 {
+    let (from, to, now) = (edges(from), edges(to), edges(now));
+    let along: Vec<f32> = (0..4)
+        .filter(|i| (to[*i] - from[*i]).abs() > 40.)
+        .map(|i| (now[i] - from[i]) / (to[i] - from[i]))
+        .collect();
+    let p = along[0];
+    assert!(
+        along.iter().all(|other| (other - p).abs() < 0.03),
+        "every edge must share one progress: {along:?}"
+    );
+    p
+}
+
+struct DetailRig<'a> {
+    cx: &'a mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+}
+
+impl DetailRig<'_> {
+    fn find(&mut self, id: &str) -> Step<Option<Rect>> {
+        self.cx
+            .update_window(self.handle, |_, window, cx| {
+                window.render_frame(cx);
+                find_bounds(window, id)
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    fn bounds(&mut self, id: &str) -> Step<Rect> {
+        self.find(id)?.ok_or_else(|| format!("{id} is missing"))
+    }
+
+    fn panel(&mut self) -> Step<Rect> {
+        self.bounds("task-detail-panel")
+    }
+
+    fn panel_is_gone(&mut self) -> Step<bool> {
+        Ok(self.find("task-detail-panel")?.is_none())
+    }
+
+    fn click(&mut self, id: &str) -> Step<()> {
+        self.cx
+            .update_window(self.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id.to_string(), cx);
+                window.render_frame(cx);
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    fn press(&mut self, key: &str) -> Step<()> {
+        self.cx
+            .update_window(self.handle, |_, window, cx| {
+                window.press(key, cx);
+                window.render_frame(cx);
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    fn advance(&mut self, ms: u64) {
+        self.cx.executor().advance_clock(Duration::from_millis(ms));
+    }
+
+    fn fly(&mut self, from: Rect, to: Rect) -> Step<Vec<f32>> {
+        (0..7)
+            .map(|_| {
+                self.advance(50);
+                Ok(travelled(from, to, self.panel()?))
+            })
+            .collect()
+    }
+}
+
+fn add_paused_tasks(core: &Arc<RisukoCore>, names: &[&str]) -> Step<Vec<String>> {
+    let c = core.clone();
+    let uris: Vec<String> = names
+        .iter()
+        .map(|name| format!("http://127.0.0.1:9/{name}"))
+        .collect();
+    core.runtime_handle().block_on(async move {
+        c.start_engine().await?;
+        let mut gids = Vec::new();
+        for uri in uris {
+            let options = Some(json!({ "pause": "true" }));
+            gids.extend(c.add_uri(vec![uri], None, options).await?);
+        }
+        Ok(gids)
+    })
+}
+
+fn detail_flight_case(cx: &mut TestAppContext, width: f32, dock: Rect) -> Step<()> {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true)?;
+    let gids = add_paused_tasks(&core, &["one.iso", "two.iso"])?;
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(width), px(800.)),
+        ))),
+        ..Default::default()
+    };
+    let handle = open_workspace(cx, &core, ShellBus::new(), opts)?;
+    let row_ids: Vec<String> = gids.iter().map(|gid| format!("task-row-{gid}")).collect();
+    assert!(wait_until_window(cx, handle, &|w| {
+        row_ids.iter().all(|id| find_bounds(w, id).is_some())
+    }));
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let mut rig = DetailRig { cx, handle };
+    for _ in 0..20 {
+        rig.bounds(&row_ids[0])?;
+        rig.advance(50);
+    }
+    let row = rig.bounds(&row_ids[0])?;
+    let open = format!("detail-{}", gids[0]);
+
+    rig.click(&open)?;
+    let start = rig.panel()?;
+    assert!(near(start, row), "starts on its row: {start:?} vs {row:?}");
+    let out = rig.fly(row, dock)?;
+    assert!(out.windows(2).all(|w| w[1] > w[0]), "{out:?}");
+    assert!(out[6] < 1., "still moving at 350ms: {out:?}");
+    rig.advance(50);
+    assert!(near(rig.panel()?, dock), "docked at 400ms");
+
+    rig.press("escape")?;
+    assert!(near(rig.panel()?, dock), "leaves the dock");
+    let back = rig.fly(row, dock)?;
+    for (out, back) in out.iter().zip(&back) {
+        assert!((out + back - 1.).abs() < 0.03, "retraces: {out} {back}");
+    }
+    rig.advance(50);
+    assert!(rig.panel_is_gone()?, "gone at 400ms");
+    let landed = rig.bounds(&row_ids[0])?;
+    assert!(near(landed, row), "row is back: {landed:?} vs {row:?}");
+
+    rig.click(&open)?;
+    rig.advance(60);
+    let before = rig.panel()?;
+    rig.press("escape")?;
+    assert!(near(before, rig.panel()?), "turns around in place");
+    rig.advance(400);
+    assert!(rig.panel_is_gone()?);
+
+    let c = core.clone();
+    core.runtime_handle()
+        .block_on(async move { c.stop_engine().await })
+}
+
+#[gpui_kit::test]
+fn task_row_flies_into_the_inline_detail_pane_and_back(cx: &mut TestAppContext) {
+    let dock = Bounds::new(point(px(900.), px(36.)), size(px(380.), px(764.)));
+    detail_flight_case(cx, 1280., dock).expect("inline flight");
+}
+
+#[gpui_kit::test]
+fn task_row_flies_into_the_detail_sheet_and_back(cx: &mut TestAppContext) {
+    let dock = Bounds::new(point(px(240.), px(0.)), size(px(720.), px(800.)));
+    detail_flight_case(cx, 960., dock).expect("sheet flight");
 }

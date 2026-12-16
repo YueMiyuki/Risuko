@@ -19,11 +19,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoBridge
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.TaskItemModel
 import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -50,9 +51,9 @@ fun EditTaskSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = Inset.Dialog)
+                .padding(bottom = Gap.Region),
+            verticalArrangement = Arrangement.spacedBy(Gap.Group),
         ) {
             Text(state.t("task.edit-dialog-title", "Edit task"), style = MaterialTheme.typography.titleLarge)
             OutlinedTextField(

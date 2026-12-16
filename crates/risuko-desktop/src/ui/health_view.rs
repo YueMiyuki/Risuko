@@ -20,6 +20,7 @@ use risuko_core::utils::format::format_local_datetime_with_secs;
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
+use crate::ui::spacing::{gap, inset, page_inset};
 
 use super::model::{BackgroundRefreshMode, DesktopConfig};
 use super::motion::{inline_presence, mo_enter, spinning_icon, EnterPreset};
@@ -317,18 +318,18 @@ impl HealthView {
 
         v_flex()
             .mx(side_px)
-            .pt(px(8.))
-            .pb(px(12.))
+            .pt(inset::CONTROL)
+            .pb(inset::WELL)
             .border_b_1()
             .border_color(palette.border)
-            .gap(px(6.))
+            .gap(gap::PEER)
             .child(
                 h_flex()
                     .flex_row_dir(cx)
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.))
+                    .gap(gap::GROUP)
                     .flex_wrap()
                     .child(
                         div()
@@ -343,7 +344,7 @@ impl HealthView {
                             .flex_row_dir(cx)
                             .flex_shrink_0()
                             .flex_wrap()
-                            .gap(px(8.))
+                            .gap(gap::PEER)
                             .items_center()
                             .child(
                                 UiBtn::new("health-full", run_label)
@@ -414,7 +415,7 @@ impl HealthView {
             .flex_row_dir(cx)
             .flex_shrink_0()
             .items_center()
-            .gap(px(2.))
+            .gap(gap::BOUND)
             .child(
                 div()
                     .id(SharedString::from(format!("health-run-{cat_id}")))
@@ -508,9 +509,9 @@ impl HealthView {
                     .id(SharedString::from(format!("health-grp-{cat_id}")))
                     .group(group_name.clone())
                     .flex_row_dir(cx)
-                    .px(px(14.))
-                    .py(px(12.))
-                    .gap(px(10.))
+                    .px(inset::CARD)
+                    .py(inset::WELL)
+                    .gap(gap::PEER)
                     .items_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(palette.surface_2.opacity(0.6)))
@@ -523,7 +524,7 @@ impl HealthView {
                     }))
                     .child(
                         Icon::new(status_icon(cat.status))
-                            .size(px(17.))
+                            .size(px(16.))
                             .text_color(cat_col),
                     )
                     .child(
@@ -586,17 +587,17 @@ impl HealthView {
             checks_col = checks_col.child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .ps(px(41.), cx)
-                    .pe(px(14.), cx)
-                    .py(px(9.))
+                    .ps(inset::CARD + px(16.) + gap::PEER, cx)
+                    .pe(inset::CARD, cx)
+                    .py(inset::CONTROL)
                     .when(idx > 0, |r| {
                         r.border_t_1().border_color(palette.border.opacity(0.5))
                     })
                     .items_start()
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(gap::PEER)
                     .child(
-                        div().mt(px(2.)).flex_shrink_0().child(
+                        h_flex().h(px(20.)).flex_shrink_0().child(
                             Icon::new(status_icon(chk.status))
                                 .size(px(14.))
                                 .text_color(chk_col),
@@ -634,29 +635,25 @@ impl Render for HealthView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = RisukoPalette::current(cx);
         let t = self.core.i18n();
-        let side_px = if window.viewport_size().width < px(680.) {
-            px(20.)
-        } else {
-            px(36.)
-        };
+        let side_px = page_inset(window.viewport_size().width);
 
         let mut inner = v_flex()
             .w_full()
             .max_w(px(880.))
             .mx_auto()
             .px(side_px)
-            .pt(px(16.))
-            .pb(px(64.))
-            .gap(px(12.));
+            .pt(inset::CARD)
+            .pb(inset::PAGE)
+            .gap(gap::SECTION);
 
         if let Some(ref err) = self.last_error {
             inner = inner.child(
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(8.))
-                    .px(px(14.))
-                    .py(px(11.))
+                    .gap(gap::PEER)
+                    .px(inset::CARD)
+                    .py(inset::WELL)
                     .rounded(px(6.))
                     .bg(palette.danger_soft)
                     .border_1()
@@ -691,10 +688,10 @@ impl Render for HealthView {
         } else if self.loading_all {
             inner = inner.child(
                 h_flex()
-                    .py(px(36.))
+                    .py(inset::EMPTY)
                     .items_center()
                     .justify_center()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .text_size(sp(13.))
                     .text_color(palette.text_3)
                     .child(spinning_icon(
@@ -760,15 +757,15 @@ fn render_health_meta(
         .flex_row_dir(cx)
         .items_center()
         .flex_wrap()
-        .gap(px(10.))
-        .pt(px(2.))
+        .gap(gap::GROUP)
+        .pt(gap::BOUND)
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .py(px(3.))
+                .gap(gap::BOUND)
+                .px(inset::WELL)
+                .py(inset::CHIP)
                 .rounded_full()
                 .bg(overall_bg)
                 .text_size(sp(12.))
@@ -819,7 +816,7 @@ fn render_status_counts(
     palette: RisukoPalette,
     cx: &App,
 ) -> Div {
-    let mut row = h_flex().flex_row_dir(cx).items_center().gap(px(10.));
+    let mut row = h_flex().flex_row_dir(cx).items_center().gap(gap::GROUP);
     for (count, status, color) in [
         (counts.ok, HealthStatus::Ok, palette.text_3),
         (counts.warn, HealthStatus::Warn, palette.warning),
@@ -835,7 +832,7 @@ fn render_status_counts(
                 .id(SharedString::from(format!("hcnt-{cat_id}-{status:?}")))
                 .flex_row_dir(cx)
                 .items_center()
-                .gap(px(3.))
+                .gap(gap::BOUND)
                 .text_size(sp(11.5))
                 .font_medium()
                 .font_features(tabular_nums())

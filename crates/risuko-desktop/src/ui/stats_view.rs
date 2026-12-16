@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,21 +11,25 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    canvas, div, fill, hsla, point, px, relative, size, App, AppContext as _, Bounds, Context, Div,
-    Entity, Hsla, InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _,
-    PathBuilder, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, TextRun, Window,
+    canvas, div, fill, point, px, relative, rgb, size, App, AppContext as _, Bounds, Context,
+    Corners, Div, Entity, Hsla, InteractiveElement as _, IntoElement, MouseMoveEvent,
+    ParentElement as _, PathBuilder, Pixels, Render, ShapedLine, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, TextRun, Window,
 };
 use risuko_core::i18n::I18n;
+use risuko_core::stats_timeline::{received_breakdown, ReceivedBreakdown, StatsPeriodBucket};
 use risuko_core::utils::downsample::{bucket_by_time, TimeBucket};
-use risuko_core::utils::format::{bytes_to_size, epoch_to_year_month, format_short_date_time};
+use risuko_core::utils::format::{
+    bytes_to_size, epoch_to_year_month, format_short_date_range, format_short_date_time,
+};
 use risuko_core::RisukoCore;
 use risuko_engine::engine::stats::{
-    DownloadStatsQuery, DownloadStatsView, MonthlyProtocolTotal, ProtocolTotal, SpeedPoint,
+    DownloadStatsQuery, DownloadStatsView, ProtocolTotal, SpeedPoint,
 };
 
 use super::dialogs::date_time_picker::{ClearPolicy, DateTimePicker, PastPolicy};
-use super::motion::{mo_enter, spinning_icon, EnterPreset};
+use super::motion::{directional_icon, mo_enter, spinning_icon, EnterPreset};
+use super::spacing::{gap, inset, page_inset};
 use super::theme::{font_scale, sp, tabular_nums, RisukoPalette};
 use super::toast;
 use super::widgets::{
@@ -35,11 +39,27 @@ use super::widgets::{
 const TOP_PROTOCOL_COUNT: usize = 5;
 const MAX_SPEED_POINTS: usize = 1000;
 const SPEED_STEP_SECONDS: i64 = 60;
-const CHART_PAD_LEFT: f32 = 82.0;
-const CHART_PAD_RIGHT: f32 = 16.0;
-const CHART_PAD_TOP: f32 = 16.0;
-const CHART_PAD_BOTTOM: f32 = 34.0;
-const CHART_HEIGHT: f32 = 270.0;
+const SPEED_AXIS_STEPS: u64 = 3;
+const RECEIVED_AXIS_STEPS: u64 = 2;
+const SPEED_STAGE_MIN_HEIGHT: f32 = 120.0;
+const SPEED_CARD_MAX_HEIGHT: f32 = 560.0;
+const BREAKDOWN_MIN_HEIGHT: f32 = 168.0;
+const RECEIVED_CHART_MIN_HEIGHT: f32 = 96.0;
+const MAX_BAR_WIDTH: f32 = 24.0;
+const CHART_PAD_TOP: f32 = 8.0;
+const AXIS_FONT_SIZE: f32 = 10.5;
+const AXIS_LINE_HEIGHT: f32 = 14.0;
+
+const PROTOCOL_COLORS: [(&str, u32, u32); 8] = [
+    ("http", 0x619eff, 0x619eff),
+    ("torrent", 0xf47230, 0xe76624),
+    ("ed2k", 0x00b894, 0x00a888),
+    ("usenet", 0xf2a600, 0xd28e05),
+    ("media", 0xee7fac, 0xe24d8b),
+    ("ftp", 0x008a17, 0x0aac23),
+    ("m3u8", 0x6a4ce2, 0x9887ef),
+    ("adc", 0xec4647, 0xeb6263),
+];
 
 const PRESETS: [(&str, i64); 5] = [
     ("1d", 24 * 60 * 60),
@@ -112,6 +132,7 @@ struct SpeedHoverState {
     cursor_y: f32,
 }
 
+#[derive(Default)]
 struct StatsSummary {
     total_received: u64,
     peak_dl: u64,
@@ -119,75 +140,73 @@ struct StatsSummary {
     peak_ul: u64,
     peak_ul_at: Option<i64>,
     top_protocol: Option<(String, u64, u32)>,
-    month_count: usize,
-    bucket_count: usize,
 }
 
-fn summarize_stats(data: Option<&DownloadStatsView>) -> StatsSummary {
-    let Some(data) = data else {
-        return StatsSummary {
-            total_received: 0,
-            peak_dl: 0,
-            peak_dl_at: None,
-            peak_ul: 0,
-            peak_ul_at: None,
-            top_protocol: None,
-            month_count: 0,
-            bucket_count: 0,
-        };
+struct LoadedStats {
+    speed: Vec<SpeedPoint>,
+    received: ReceivedBreakdown,
+    summary: StatsSummary,
+}
+
+impl LoadedStats {
+    fn new(view: DownloadStatsView, start: i64, end: i64) -> Self {
+        let received = received_breakdown(&view, start, end);
+        let summary = summarize_stats(&view.speed, &received.protocol_totals);
+        Self {
+            speed: view.speed,
+            received,
+            summary,
+        }
+    }
+}
+
+fn percent_of(part: u64, total: u64) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    ((part as f64 / total as f64) * 100.0).round() as u32
+}
+
+fn summarize_stats(speed: &[SpeedPoint], totals: &[ProtocolTotal]) -> StatsSummary {
+    let mut summary = StatsSummary {
+        total_received: totals
+            .iter()
+            .map(|p| p.received_bytes)
+            .fold(0u64, u64::saturating_add),
+        ..StatsSummary::default()
     };
-    let total_received: u64 = data
-        .protocol_totals
-        .iter()
-        .map(|p| p.received_bytes)
-        .fold(0u64, u64::saturating_add);
-    let mut peak_dl = 0u64;
-    let mut peak_dl_at = None;
-    let mut peak_ul = 0u64;
-    let mut peak_ul_at = None;
-    for pt in &data.speed {
-        let dl: u64 = pt
+    for pt in speed {
+        let dl = pt
             .protocols
             .iter()
             .map(|p| p.download_speed)
             .fold(0u64, u64::saturating_add);
-        let ul: u64 = pt
+        let ul = pt
             .protocols
             .iter()
             .map(|p| p.upload_speed)
             .fold(0u64, u64::saturating_add);
-        if dl > peak_dl {
-            peak_dl = dl;
-            peak_dl_at = Some(pt.minute);
+        if dl > summary.peak_dl {
+            summary.peak_dl = dl;
+            summary.peak_dl_at = Some(pt.minute);
         }
-        if ul > peak_ul {
-            peak_ul = ul;
-            peak_ul_at = Some(pt.minute);
+        if ul > summary.peak_ul {
+            summary.peak_ul = ul;
+            summary.peak_ul_at = Some(pt.minute);
         }
     }
-    let top_protocol = data
-        .protocol_totals
+    summary.top_protocol = totals
         .iter()
         .max_by_key(|p| p.received_bytes)
         .filter(|p| p.received_bytes > 0)
         .map(|p| {
-            let pct = if total_received > 0 {
-                ((p.received_bytes as f64 / total_received as f64) * 100.0).round() as u32
-            } else {
-                0
-            };
-            (p.protocol.clone(), p.received_bytes, pct)
+            (
+                p.protocol.clone(),
+                p.received_bytes,
+                percent_of(p.received_bytes, summary.total_received),
+            )
         });
-    StatsSummary {
-        total_received,
-        peak_dl,
-        peak_dl_at,
-        peak_ul,
-        peak_ul_at,
-        top_protocol,
-        month_count: data.monthly.len(),
-        bucket_count: data.speed.len(),
-    }
+    summary
 }
 
 fn now_secs() -> i64 {
@@ -218,7 +237,7 @@ pub struct StatsView {
     series_mode: SeriesMode,
     expanded_protocols: bool,
     show_tick_labels: bool,
-    stats: Option<DownloadStatsView>,
+    stats: Option<LoadedStats>,
     error: Option<String>,
     loading: bool,
     reload_seq: u64,
@@ -310,7 +329,10 @@ impl StatsView {
         cx.notify();
         toast::spawn_core_result(
             &self.core,
-            move |core| async move { core.get_download_stats(query).await },
+            move |core| async move {
+                let view = core.get_download_stats(query).await?;
+                Ok(LoadedStats::new(view, start, end))
+            },
             window,
             cx,
             move |v, res, _, cx| {
@@ -362,7 +384,7 @@ impl StatsView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut presets = h_flex().flex_row_dir(cx).items_center().gap(px(4.));
+        let mut presets = h_flex().flex_row_dir(cx).items_center().gap(gap::BOUND);
         for (idx, (tag, seconds)) in PRESETS.iter().copied().enumerate() {
             let active = self.active_preset == Some(idx);
             presets = presets.child(chip_btn(
@@ -396,72 +418,39 @@ impl StatsView {
         h_flex()
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(presets)
             .child(refresh)
     }
 
-    fn render_range_bar(&self, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
+    fn render_range_bar(&self, one_row: bool, palette: RisukoPalette, cx: &App) -> Div {
+        let field = |picker: &Entity<DateTimePicker>| {
+            div()
+                .flex_grow(1.)
+                .flex_basis(px(200.))
+                .min_w_0()
+                .child(picker.clone())
+        };
         h_flex()
             .flex_row_dir(cx)
             .w_full()
+            .flex_shrink_0()
             .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .px(px(14.))
-            .py(px(10.))
-            .rounded(px(8.))
-            .bg(palette.surface_1)
-            .border_1()
-            .border_color(palette.border)
-            .child(
-                h_flex()
-                    .flex_row_dir(cx)
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        Icon::new(IconName::Clock)
-                            .size(px(14.))
-                            .text_color(palette.text_3)
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_row_dir(cx)
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(sp(11.5))
-                                    .font_medium()
-                                    .text_color(palette.text_3)
-                                    .child(t.t("stats.start")),
-                            )
-                            .child(div().w(px(190.)).child(self.start_picker.clone())),
-                    )
-                    .child(
-                        div()
-                            .text_size(sp(12.))
-                            .text_color(palette.text_3)
-                            .child("→"),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_row_dir(cx)
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(sp(11.5))
-                                    .font_medium()
-                                    .text_color(palette.text_3)
-                                    .child(t.t("stats.end")),
-                            )
-                            .child(div().w(px(190.)).child(self.end_picker.clone())),
-                    ),
-            )
+            .gap(gap::PEER)
+            .child(field(&self.start_picker))
+            .when(one_row, |el| {
+                el.child(
+                    Icon::new(directional_icon(
+                        IconName::ArrowRight,
+                        self.core.i18n().is_rtl(),
+                    ))
+                    .size(px(13.))
+                    .text_color(palette.text_3)
+                    .flex_shrink_0(),
+                )
+            })
+            .child(field(&self.end_picker))
     }
 
     fn render_speed_controls(
@@ -472,7 +461,7 @@ impl StatsView {
         cx: &mut Context<Self>,
     ) -> Div {
         let rtl = t.is_rtl();
-        let split_tabs = div().w(px(154.)).child(segmented_tabs(
+        let split_tabs = div().w(px(168.)).child(segmented_tabs(
             "stats-split-pill",
             usize::from(self.split_mode == SplitMode::Protocol),
             vec![
@@ -529,7 +518,7 @@ impl StatsView {
             .flex_row_dir(cx)
             .flex_wrap()
             .items_center()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(split_tabs)
             .child(dir_tabs)
             .child(chip_btn(
@@ -548,48 +537,45 @@ impl StatsView {
     fn render_speed_stage(
         &self,
         bucket_times: Vec<f64>,
-        lines: &[SpeedLine],
+        lines: Vec<SpeedLine>,
         speed_max: u64,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
-    ) -> gpui_kit::Stateful<Div> {
+    ) -> impl IntoElement {
         let bounds_ref = self.chart_bounds.clone();
+        let move_bounds = self.chart_bounds.clone();
         let hover_idx = self.hover.as_ref().map(|h| h.bucket_index);
         let show_labels = self.show_tick_labels;
-        let fill_areas = self.split_mode == SplitMode::Overall || lines.len() <= 2;
-        let paint_lines = lines.to_vec();
-        let paint_times = bucket_times.clone();
         let move_times = bucket_times.clone();
-        let move_bounds = self.chart_bounds.clone();
-
         let tooltip = self.hover.as_ref().and_then(|h| {
-            render_speed_tooltip(h, &bucket_times, lines, &self.chart_bounds, palette, cx)
+            render_speed_tooltip(h, &bucket_times, &lines, &self.chart_bounds, palette, cx)
         });
+        let chart = SpeedChart {
+            times: bucket_times,
+            fill_areas: self.split_mode == SplitMode::Overall || lines.len() <= 2,
+            lines,
+            ticks: axis_ticks(speed_max, SPEED_AXIS_STEPS),
+            hover_idx,
+            show_labels,
+            palette,
+        };
 
         div()
             .id("stats-speed-stage")
             .relative()
             .w_full()
-            .h(px(CHART_HEIGHT))
+            .flex_grow(1.)
+            .min_h(px(SPEED_STAGE_MIN_HEIGHT))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                let b = move_bounds.get();
-                let w = f32::from(b.size.width);
-                let plot_left = if this.show_tick_labels {
-                    CHART_PAD_LEFT
-                } else {
-                    12.0
-                };
-                if w <= plot_left + CHART_PAD_RIGHT || move_times.is_empty() {
+                let plot = Plot::new(move_bounds.get(), show_labels, font_scale(cx));
+                let (Some(&first), Some(&last)) = (move_times.first(), move_times.last()) else {
                     return;
-                }
+                };
+                let b = move_bounds.get();
                 let local_x = f32::from(ev.position.x - b.origin.x);
                 let local_y = f32::from(ev.position.y - b.origin.y);
-                let plot_w = w - plot_left - CHART_PAD_RIGHT;
-                let clamped = local_x.clamp(plot_left, w - CHART_PAD_RIGHT);
-                let ratio = f64::from((clamped - plot_left) / plot_w);
-                let first = move_times[0];
-                let span = move_times.last().copied().unwrap_or(first) - first;
-                let idx = nearest_bucket_index(&move_times, first + ratio * span);
+                let ratio = f64::from(((local_x - plot.left) / plot.width()).clamp(0.0, 1.0));
+                let idx = nearest_bucket_index(&move_times, first + ratio * (last - first));
                 let changed = this
                     .hover
                     .as_ref()
@@ -611,47 +597,26 @@ impl StatsView {
             }))
             .child(
                 canvas(
-                    move |bounds, _, _| {
-                        bounds_ref.set(bounds);
-                    },
-                    move |bounds, _, window, cx| {
-                        paint_speed_chart(
-                            &SpeedChartPaint {
-                                bounds,
-                                times: &paint_times,
-                                lines: &paint_lines,
-                                speed_max,
-                                hover_idx,
-                                show_labels,
-                                fill_areas,
-                                palette,
-                            },
-                            window,
-                            cx,
-                        );
-                    },
+                    move |bounds, _, _| bounds_ref.set(bounds),
+                    move |bounds, _, window, cx| paint_speed_chart(&chart, bounds, window, cx),
                 )
-                .size_full(),
+                .absolute()
+                .inset_0(),
             )
             .when_some(tooltip, |el, tip| el.child(tip))
+            .test_support()
     }
 
     fn render_speed_section(
         &self,
         visible_protos: &[String],
-        color_order: &[String],
         t: &I18n,
         palette: RisukoPalette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let raw_speed = self
-            .stats
-            .as_ref()
-            .map(|d| d.speed.as_slice())
-            .unwrap_or(&[]);
         let buckets = bucket_by_time(
-            raw_speed,
+            self.stats.as_ref().map_or(&[], |s| s.speed.as_slice()),
             MAX_SPEED_POINTS,
             SPEED_STEP_SECONDS as f64,
             |p| p.minute as f64,
@@ -661,30 +626,32 @@ impl StatsView {
             self.split_mode,
             self.series_mode,
             visible_protos,
-            color_order,
             t,
             palette,
         );
-        let controls = self.render_speed_controls(t, palette, window, cx);
         let head = h_flex()
             .flex_row_dir(cx)
+            .w_full()
+            .flex_shrink_0()
             .flex_wrap()
             .justify_between()
             .items_center()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(render_card_heading(
                 IconName::Activity,
                 t.t("stats.speed"),
-                t.t_args(
-                    "stats.bucket-count",
-                    &[("count", &raw_speed.len().to_string())],
-                ),
                 palette,
                 cx,
             ))
-            .child(controls);
+            .child(self.render_speed_controls(t, palette, window, cx));
 
-        let card = card_box(palette).p(px(18.)).gap(px(14.)).child(head);
+        let card = card_box(palette)
+            .w_full()
+            .flex_grow(1.)
+            .flex_shrink_0()
+            .max_h(px(SPEED_CARD_MAX_HEIGHT))
+            .gap(gap::GROUP)
+            .child(head);
         if self.loading && self.stats.is_none() {
             return card.child(render_loading_box(t.t("stats.loading"), palette, cx));
         }
@@ -692,112 +659,62 @@ impl StatsView {
             return card.child(render_empty_box(t.t("stats.speed-empty"), palette));
         }
 
+        let legend = render_speed_legend(&lines, palette, cx);
         let bucket_times: Vec<f64> = buckets.iter().map(|b| b.time).collect();
-        let stage = self.render_speed_stage(bucket_times, &lines, speed_max, palette, cx);
-
-        let mut legend = h_flex().flex_row_dir(cx).flex_wrap().gap(px(8.));
-        for line in &lines {
-            let swatch = if line.metric == SpeedMetric::Upload {
-                div().w(px(10.)).h(px(3.)).rounded_full().bg(line.color)
-            } else {
-                div().size(px(8.)).rounded_full().bg(line.color)
-            };
-            legend = legend.child(
-                h_flex()
-                    .flex_row_dir(cx)
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(9.))
-                    .py(px(4.))
-                    .rounded_full()
-                    .bg(palette.surface_2)
-                    .border_1()
-                    .border_color(palette.border)
-                    .text_size(sp(11.5))
-                    .child(swatch)
-                    .child(div().text_color(palette.text_2).child(line.label.clone()))
-                    .child(
-                        div()
-                            .font_semibold()
-                            .font_features(tabular_nums())
-                            .text_color(palette.text_1)
-                            .child(format!("{}/s", bytes_to_size(line.peak))),
-                    ),
-            );
-        }
-
-        card.child(stage).child(legend)
+        card.child(self.render_speed_stage(bucket_times, lines, speed_max, palette, cx))
+            .child(legend)
     }
+
     fn render_breakdown_row(
         &self,
-        spec: BreakdownRowSpec<'_>,
+        visible_protos: &[String],
+        wide: bool,
         t: &I18n,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let monthly_card = render_monthly_card(
-            MonthlyCardProps {
-                data: self.stats.as_ref(),
+        let received_card = render_received_card(
+            self.stats.as_ref(),
+            self.loading,
+            visible_protos,
+            t,
+            palette,
+            cx,
+        );
+        let protocol_card = render_protocol_card(
+            ProtocolCardProps {
+                stats: self.stats.as_ref(),
                 loading: self.loading,
                 expanded: self.expanded_protocols,
-                visible_protos: spec.visible_protos,
-                color_order: spec.color_order,
+                visible_protos,
             },
             t,
             palette,
             cx,
         );
-        let protocol_card = render_protocol_share_card(
-            ProtocolShareProps {
-                all_protos: spec.all_protos,
-                total_received: spec.total_received,
-                loading: self.loading,
-                expanded: self.expanded_protocols,
-                extra_count: spec.extra_count,
-                visible_protos: spec.visible_protos,
-                color_order: spec.color_order,
-            },
-            t,
-            palette,
-            cx,
-        );
-        if spec.wide {
-            h_flex()
-                .flex_row_dir(cx)
+        if !wide {
+            return v_flex()
                 .w_full()
-                .items_start()
-                .gap(px(16.))
-                .child(
-                    div()
-                        .flex_grow(1.)
-                        .flex_basis(relative(0.58))
-                        .min_w_0()
-                        .child(monthly_card),
-                )
-                .child(
-                    div()
-                        .flex_grow(1.)
-                        .flex_basis(relative(0.42))
-                        .min_w_0()
-                        .child(protocol_card),
-                )
-        } else {
-            v_flex()
-                .w_full()
-                .gap(px(16.))
-                .child(monthly_card)
-                .child(protocol_card)
+                .flex_shrink_0()
+                .gap(gap::SECTION)
+                .child(received_card)
+                .child(protocol_card);
         }
+        let half = |id: &'static str| div().id(id).flex().flex_col().flex_1().min_w_0();
+        div()
+            .flex()
+            .flex_row_dir(cx)
+            .w_full()
+            .flex_shrink_0()
+            .min_h(px(BREAKDOWN_MIN_HEIGHT))
+            .gap(gap::SECTION)
+            .child(
+                half("stats-received-half")
+                    .child(received_card)
+                    .test_support(),
+            )
+            .child(half("stats-protocol-half").child(protocol_card))
     }
-}
-
-struct BreakdownRowSpec<'a> {
-    all_protos: &'a [ProtocolTotal],
-    total_received: u64,
-    extra_count: usize,
-    visible_protos: &'a [String],
-    color_order: &'a [String],
-    wide: bool,
 }
 
 impl Render for StatsView {
@@ -806,29 +723,19 @@ impl Render for StatsView {
         let t = self.core.i18n();
         let win_w = window.viewport_size().width;
         let wide = win_w >= px(820.);
-        let all_protos = self
-            .stats
-            .as_ref()
-            .map(|d| d.protocol_totals.as_slice())
-            .unwrap_or(&[]);
-        let extra_count = all_protos.len().saturating_sub(TOP_PROTOCOL_COUNT);
-        let visible_protos: Vec<String> = if self.expanded_protocols {
-            all_protos.iter().map(|p| p.protocol.clone()).collect()
+        let visible_count = if self.expanded_protocols {
+            usize::MAX
         } else {
-            all_protos
-                .iter()
-                .take(TOP_PROTOCOL_COUNT)
-                .map(|p| p.protocol.clone())
-                .collect()
+            TOP_PROTOCOL_COUNT
         };
-        let color_order: Vec<String> = visible_protos
+        let visible_protos: Vec<String> = self
+            .stats
             .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+            .flat_map(|s| &s.received.protocol_totals)
+            .take(visible_count)
+            .map(|p| p.protocol.clone())
             .collect();
 
-        let summary = summarize_stats(self.stats.as_ref());
         let header = page_header(
             "stats-page-title",
             t.t("app.nav-stats"),
@@ -841,31 +748,30 @@ impl Render for StatsView {
             palette,
             cx,
         );
-        let kpi_strip = render_kpi_strip(&summary, &color_order, wide, &t, palette, cx);
-        let speed_section =
-            self.render_speed_section(&visible_protos, &color_order, &t, palette, window, cx);
-        let breakdown_row = self.render_breakdown_row(
-            BreakdownRowSpec {
-                all_protos,
-                total_received: summary.total_received,
-                extra_count,
-                visible_protos: &visible_protos,
-                color_order: &color_order,
-                wide,
-            },
+        let range = format_short_date_range(
+            self.start_at.min(self.end_at),
+            self.start_at.max(self.end_at),
+        );
+        let kpi_strip = render_kpi_strip(
+            self.stats.as_ref().map(|s| &s.summary),
+            range,
+            win_w >= px(920.),
             &t,
             palette,
             cx,
         );
+        let speed_section = self.render_speed_section(&visible_protos, &t, palette, window, cx);
+        let breakdown_row = self.render_breakdown_row(&visible_protos, wide, &t, palette, cx);
 
         let body_inner = v_flex()
             .w_full()
+            .flex_grow(1.)
             .max_w(px(960.))
             .mx_auto()
-            .px(px(28.))
-            .py(px(18.))
-            .gap(px(16.))
-            .child(self.render_range_bar(&t, palette, cx))
+            .px(page_inset(win_w))
+            .py(inset::CARD)
+            .gap(gap::SECTION)
+            .child(self.render_range_bar(wide, palette, cx))
             .when_some(self.error.clone(), |col, err| {
                 col.child(status_banner(err, true, palette))
             })
@@ -901,94 +807,67 @@ impl Render for StatsView {
     }
 }
 
-fn render_card_heading(
-    icon: IconName,
-    title: String,
-    subtitle: String,
-    palette: RisukoPalette,
-    cx: &App,
-) -> Div {
+fn render_card_heading(icon: IconName, title: String, palette: RisukoPalette, cx: &App) -> Div {
     h_flex()
         .flex_row_dir(cx)
         .items_center()
-        .gap(px(10.))
+        .gap(gap::PEER)
+        .min_w_0()
         .child(
-            h_flex()
-                .size(px(28.))
-                .rounded(px(7.))
-                .bg(palette.surface_2)
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .child(Icon::new(icon).size(px(14.)).text_color(palette.text_2)),
+            Icon::new(icon)
+                .size(px(15.))
+                .text_color(palette.text_3)
+                .flex_shrink_0(),
         )
         .child(
-            v_flex()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .text_size(sp(13.5))
-                        .font_semibold()
-                        .text_color(palette.text_1)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(sp(11.5))
-                        .text_color(palette.text_3)
-                        .child(subtitle),
-                ),
+            div()
+                .text_size(sp(13.5))
+                .font_semibold()
+                .text_color(palette.text_1)
+                .truncate()
+                .child(title),
         )
 }
 
-struct KpiCardSpec {
+struct KpiSpec {
     icon: IconName,
-    accent: Hsla,
     label: String,
     value: String,
     sub: String,
 }
 
-fn render_kpi_card(spec: KpiCardSpec, palette: RisukoPalette, cx: &App) -> Div {
+fn render_kpi(spec: KpiSpec, palette: RisukoPalette, cx: &App) -> Div {
     v_flex()
         .flex_1()
         .min_w_0()
-        .p(px(14.))
-        .gap(px(8.))
-        .rounded(px(8.))
-        .bg(palette.surface_1)
-        .border_1()
-        .border_color(palette.border)
+        .px(inset::CARD)
+        .py(inset::WELL)
+        .gap(gap::BOUND)
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
-                .justify_between()
-                .gap(px(6.))
+                .gap(gap::PEER)
+                .child(
+                    Icon::new(spec.icon)
+                        .size(px(13.))
+                        .text_color(palette.text_3)
+                        .flex_shrink_0(),
+                )
                 .child(
                     div()
                         .text_size(sp(11.5))
-                        .font_medium()
-                        .text_color(palette.text_3)
+                        .line_height(sp(16.))
+                        .text_color(palette.text_2)
                         .truncate()
                         .child(spec.label),
-                )
-                .child(
-                    h_flex()
-                        .size(px(22.))
-                        .rounded(px(6.))
-                        .bg(spec.accent.opacity(0.14))
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(Icon::new(spec.icon).size(px(12.)).text_color(spec.accent)),
                 ),
         )
         .child(
             div()
                 .text_size(sp(20.))
-                .font_bold()
-                .font_features(tabular_nums())
+                .line_height(sp(28.))
+                .font_semibold()
                 .text_color(palette.text_1)
                 .truncate()
                 .child(spec.value),
@@ -996,7 +875,7 @@ fn render_kpi_card(spec: KpiCardSpec, palette: RisukoPalette, cx: &App) -> Div {
         .child(
             div()
                 .text_size(sp(11.))
-                .font_features(tabular_nums())
+                .line_height(sp(16.))
                 .text_color(palette.text_3)
                 .truncate()
                 .child(spec.sub),
@@ -1004,333 +883,292 @@ fn render_kpi_card(spec: KpiCardSpec, palette: RisukoPalette, cx: &App) -> Div {
 }
 
 fn render_kpi_strip(
-    summary: &StatsSummary,
-    color_order: &[String],
-    wide: bool,
+    summary: Option<&StatsSummary>,
+    range: String,
+    one_row: bool,
     t: &I18n,
     palette: RisukoPalette,
     cx: &App,
 ) -> impl IntoElement {
-    let dl_accent = palette.chart_download;
-    let ul_accent = palette.chart_upload;
-    let (top_val, top_sub, top_accent) = match &summary.top_protocol {
+    let none = StatsSummary::default();
+    let summary = summary.unwrap_or(&none);
+    let when = |at: Option<i64>| at.map_or_else(|| "—".to_string(), format_short_date_time);
+    let (top_value, top_sub) = match &summary.top_protocol {
         Some((proto, bytes, pct)) => (
             protocol_label(proto, t),
             format!("{} · {pct}%", bytes_to_size(*bytes)),
-            color_for_protocol(proto, SpeedMetric::Download, color_order, palette),
         ),
-        None => ("—".to_string(), t.t("stats.empty"), palette.text_3),
+        None => ("—".to_string(), t.t("stats.empty")),
     };
-    let dl_sub = summary
-        .peak_dl_at
-        .map(format_short_date_time)
-        .unwrap_or_else(|| {
-            t.t_args(
-                "stats.bucket-count",
-                &[("count", &summary.bucket_count.to_string())],
-            )
-        });
-    let ul_sub = summary
-        .peak_ul_at
-        .map(format_short_date_time)
-        .unwrap_or_else(|| "—".to_string());
+    let received = KpiSpec {
+        icon: IconName::Download,
+        label: t.t("stats.received"),
+        value: bytes_to_size(summary.total_received),
+        sub: range,
+    };
+    let down = KpiSpec {
+        icon: IconName::ArrowDown,
+        label: format!("{} · {}", t.t("stats.speed"), t.t("stats.down")),
+        value: format!("{}/s", bytes_to_size(summary.peak_dl)),
+        sub: when(summary.peak_dl_at),
+    };
+    let up = KpiSpec {
+        icon: IconName::ArrowUp,
+        label: format!("{} · {}", t.t("stats.speed"), t.t("stats.up")),
+        value: format!("{}/s", bytes_to_size(summary.peak_ul)),
+        sub: when(summary.peak_ul_at),
+    };
+    let protocol = KpiSpec {
+        icon: IconName::Network,
+        label: t.t("stats.protocol"),
+        value: top_value,
+        sub: top_sub,
+    };
 
-    let c1 = render_kpi_card(
-        KpiCardSpec {
-            icon: IconName::Download,
-            accent: palette.primary,
-            label: t.t("stats.received"),
-            value: bytes_to_size(summary.total_received),
-            sub: t.t_args(
-                "stats.month-count",
-                &[("count", &summary.month_count.to_string())],
-            ),
-        },
-        palette,
-        cx,
-    );
-    let c2 = render_kpi_card(
-        KpiCardSpec {
-            icon: IconName::ArrowDown,
-            accent: dl_accent,
-            label: format!("{} · {}", t.t("stats.speed"), t.t("stats.down")),
-            value: format!("{}/s", bytes_to_size(summary.peak_dl)),
-            sub: dl_sub,
-        },
-        palette,
-        cx,
-    );
-    let c3 = render_kpi_card(
-        KpiCardSpec {
-            icon: IconName::ArrowUp,
-            accent: ul_accent,
-            label: format!("{} · {}", t.t("stats.speed"), t.t("stats.up")),
-            value: format!("{}/s", bytes_to_size(summary.peak_ul)),
-            sub: ul_sub,
-        },
-        palette,
-        cx,
-    );
-    let c4 = render_kpi_card(
-        KpiCardSpec {
-            icon: IconName::Network,
-            accent: top_accent,
-            label: t.t("stats.protocol"),
-            value: top_val,
-            sub: top_sub,
-        },
-        palette,
-        cx,
-    );
-
-    let inner = if wide {
-        h_flex()
-            .flex_row_dir(cx)
-            .w_full()
-            .gap(px(12.))
-            .child(c1)
-            .child(c2)
-            .child(c3)
-            .child(c4)
+    let divider = || div().w(px(1.)).flex_shrink_0().bg(palette.border);
+    let row = || div().flex().flex_row_dir(cx).w_full();
+    let first = row()
+        .child(render_kpi(received, palette, cx))
+        .child(divider())
+        .child(render_kpi(down, palette, cx));
+    let strip = card_box(palette).p_0().w_full();
+    let strip = if one_row {
+        strip.child(
+            first
+                .child(divider())
+                .child(render_kpi(up, palette, cx))
+                .child(divider())
+                .child(render_kpi(protocol, palette, cx)),
+        )
     } else {
-        v_flex()
-            .w_full()
-            .gap(px(12.))
-            .child(
-                h_flex()
-                    .flex_row_dir(cx)
-                    .w_full()
-                    .gap(px(12.))
-                    .child(c1)
-                    .child(c2),
-            )
-            .child(
-                h_flex()
-                    .flex_row_dir(cx)
-                    .w_full()
-                    .gap(px(12.))
-                    .child(c3)
-                    .child(c4),
-            )
+        strip.child(first).child(
+            row()
+                .border_t_1()
+                .border_color(palette.border)
+                .child(render_kpi(up, palette, cx))
+                .child(divider())
+                .child(render_kpi(protocol, palette, cx)),
+        )
     };
-    div()
-        .id("stats-kpi-strip")
+    strip.flex_shrink_0().id("stats-kpi-strip").test_support()
+}
+
+fn render_speed_legend(lines: &[SpeedLine], palette: RisukoPalette, cx: &App) -> Div {
+    let mut legend = h_flex()
+        .flex_row_dir(cx)
         .w_full()
-        .child(inner)
-        .test_support()
+        .flex_shrink_0()
+        .flex_wrap()
+        .gap_x(gap::SECTION)
+        .gap_y(gap::BOUND);
+    for line in lines {
+        legend = legend.child(
+            h_flex()
+                .flex_row_dir(cx)
+                .items_center()
+                .gap(gap::PEER)
+                .text_size(sp(11.5))
+                .child(render_line_key(line))
+                .child(div().text_color(palette.text_2).child(line.label.clone()))
+                .child(
+                    div()
+                        .font_medium()
+                        .text_color(palette.text_1)
+                        .child(format!("{}/s", bytes_to_size(line.peak))),
+                ),
+        );
+    }
+    legend
 }
 
-struct MonthlyCardProps<'a> {
-    data: Option<&'a DownloadStatsView>,
+fn render_line_key(line: &SpeedLine) -> Div {
+    let key = h_flex().w(px(14.)).h(px(2.)).flex_shrink_0();
+    match line.metric {
+        SpeedMetric::Download => key.rounded_full().bg(line.color),
+        SpeedMetric::Upload => key
+            .justify_between()
+            .child(div().w(px(6.)).h_full().bg(line.color))
+            .child(div().w(px(6.)).h_full().bg(line.color)),
+    }
+}
+
+struct ReceivedBar {
+    label: String,
+    total: u64,
+    parts: Vec<(String, u64, Hsla)>,
+}
+
+fn received_bars(
+    buckets: &[StatsPeriodBucket],
+    visible_protos: &[String],
+    t: &I18n,
+    palette: RisukoPalette,
+) -> Vec<ReceivedBar> {
+    buckets
+        .iter()
+        .map(|bucket| {
+            let mut parts = Vec::new();
+            let mut shown = 0u64;
+            for proto in visible_protos {
+                let bytes = bucket
+                    .protocols
+                    .iter()
+                    .find(|p| &p.protocol == proto)
+                    .map_or(0, |p| p.received_bytes);
+                if bytes > 0 {
+                    shown = shown.saturating_add(bytes);
+                    parts.push((proto.as_str(), bytes));
+                }
+            }
+            let other = bucket.total.saturating_sub(shown);
+            if other > 0 {
+                parts.push(("other", other));
+            }
+            ReceivedBar {
+                label: bucket.label.clone(),
+                total: bucket.total,
+                parts: parts
+                    .into_iter()
+                    .map(|(proto, bytes)| {
+                        let color = color_for_protocol(proto, SpeedMetric::Download, palette);
+                        (protocol_label(proto, t), bytes, color)
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn render_received_card(
+    stats: Option<&LoadedStats>,
     loading: bool,
-    expanded: bool,
-    visible_protos: &'a [String],
-    color_order: &'a [String],
-}
-
-fn render_monthly_card(
-    props: MonthlyCardProps<'_>,
+    visible_protos: &[String],
     t: &I18n,
     palette: RisukoPalette,
     cx: &App,
 ) -> Div {
-    let monthly = props.data.map(|d| d.monthly.as_slice()).unwrap_or(&[]);
-    let head = render_card_heading(
-        IconName::LayoutList,
-        t.t("stats.received"),
-        t.t_args(
-            "stats.month-count",
-            &[("count", &monthly.len().to_string())],
-        ),
-        palette,
-        cx,
-    );
-    let card = card_box(palette).p(px(18.)).gap(px(14.)).child(head);
-    if props.loading && props.data.is_none() {
-        return card.child(render_loading_box(t.t("stats.loading"), palette, cx));
-    }
-    if monthly.is_empty() {
-        return card.child(render_empty_box(t.t("stats.empty"), palette));
-    }
-    let max_month_total = monthly.iter().map(|m| m.total).max().unwrap_or(1).max(1);
-    let mut chart = v_flex().w_full().gap(px(10.));
-    for row in monthly {
-        chart = chart.child(render_month_bar_row(
-            row,
-            max_month_total,
-            props.expanded,
-            props.visible_protos,
-            props.color_order,
-            t,
+    let card = card_box(palette)
+        .w_full()
+        .flex_grow(1.)
+        .gap(gap::GROUP)
+        .child(render_card_heading(
+            IconName::ChartColumn,
+            t.t("stats.volume-chart-label"),
             palette,
             cx,
         ));
+    let Some(stats) = stats else {
+        return if loading {
+            card.child(render_loading_box(t.t("stats.loading"), palette, cx))
+        } else {
+            card.child(render_empty_box(t.t("stats.empty"), palette))
+        };
+    };
+    if stats.summary.total_received == 0 {
+        return card.child(render_empty_box(t.t("stats.empty"), palette));
     }
-    card.child(chart)
-}
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "month bar rendering needs row, scale max, expansion state, protocol lists, and theme"
-)]
-fn render_month_bar_row(
-    row: &MonthlyProtocolTotal,
-    max_month_total: u64,
-    expanded: bool,
-    visible_protos: &[String],
-    color_order: &[String],
-    t: &I18n,
-    palette: RisukoPalette,
-    cx: &App,
-) -> Div {
-    let by_proto: BTreeMap<&str, u64> = row
-        .protocols
-        .iter()
-        .map(|p| (p.protocol.as_str(), p.received_bytes))
-        .collect();
-    let row_scale = (row.total as f32 / max_month_total.max(1) as f32).clamp(0.02, 1.0);
-    let mut visible_total = 0u64;
-    let mut fill_bar = h_flex()
-        .h_full()
-        .w(relative(row_scale))
-        .rounded(px(4.))
-        .overflow_hidden();
-
-    for proto in visible_protos {
-        let val = by_proto.get(proto.as_str()).copied().unwrap_or(0);
-        visible_total = visible_total.saturating_add(val);
-        if val == 0 || row.total == 0 {
+    let bars = received_bars(&stats.received.buckets, visible_protos, t, palette);
+    let scale = font_scale(cx);
+    let mut hover_row = div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .bottom(px(Plot::label_height(true, scale)))
+        .left(px(Plot::label_width(true, scale)))
+        .flex();
+    for (idx, bar) in bars.iter().enumerate() {
+        let slot = div()
+            .id(SharedString::from(format!("stats-received-{idx}")))
+            .flex_1()
+            .min_w_0()
+            .h_full();
+        if bar.total == 0 {
+            hover_row = hover_row.child(slot);
             continue;
         }
-        let frac = (val as f32 / row.total as f32).clamp(0.0, 1.0);
-        let pct = (frac * 100.0).round() as u32;
-        let tip = SharedString::from(format!(
-            "{}: {} ({pct}%)",
-            protocol_label(proto, t),
-            bytes_to_size(val)
-        ));
-        fill_bar = fill_bar.child(
-            div()
-                .id(SharedString::from(format!("mbar-{}-{proto}", row.month)))
-                .h_full()
-                .w(relative(frac))
-                .bg(color_for_protocol(
-                    proto,
-                    SpeedMetric::Download,
-                    color_order,
-                    palette,
-                ))
+        let mut tip = format!("{} · {}", bar.label, bytes_to_size(bar.total));
+        if bar.parts.len() > 1 {
+            for (label, bytes, _) in &bar.parts {
+                tip.push_str(&format!("\n{label} {}", bytes_to_size(*bytes)));
+            }
+        }
+        let tip = SharedString::from(tip);
+        hover_row = hover_row.child(
+            slot.rounded(px(4.))
+                .hover(|s| s.bg(palette.text_1.opacity(0.06)))
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                 .tooltip_show_delay(Duration::from_millis(120)),
         );
     }
-    if !expanded {
-        let other = row.total.saturating_sub(visible_total);
-        if other > 0 && row.total > 0 {
-            let frac = (other as f32 / row.total as f32).clamp(0.0, 1.0);
-            let pct = (frac * 100.0).round() as u32;
-            let tip = SharedString::from(format!(
-                "{}: {} ({pct}%)",
-                protocol_label("other", t),
-                bytes_to_size(other)
-            ));
-            fill_bar = fill_bar.child(
-                div()
-                    .id(SharedString::from(format!("mbar-{}-other", row.month)))
-                    .h_full()
-                    .w(relative(frac))
-                    .bg(color_for_protocol(
-                        "other",
-                        SpeedMetric::Download,
-                        color_order,
-                        palette,
-                    ))
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .tooltip_show_delay(Duration::from_millis(120)),
-            );
-        }
-    }
-
-    let track = h_flex()
-        .flex_1()
-        .min_w_0()
-        .h(px(18.))
-        .rounded(px(5.))
-        .bg(palette.surface_2)
-        .overflow_hidden()
-        .child(fill_bar);
-
-    h_flex()
-        .flex_row_dir(cx)
-        .w_full()
-        .items_center()
-        .gap(px(10.))
-        .child(
-            div()
-                .w(px(66.))
-                .flex_shrink_0()
-                .text_size(sp(12.))
-                .font_features(tabular_nums())
-                .text_color(palette.text_2)
-                .child(row.month.clone()),
-        )
-        .child(track)
-        .child(
-            div()
-                .w(px(78.))
-                .flex_shrink_0()
-                .text_right()
-                .text_size(sp(12.))
-                .font_medium()
-                .font_features(tabular_nums())
-                .text_color(palette.text_1)
-                .child(bytes_to_size(row.total)),
-        )
+    let ticks = axis_ticks(
+        bars.iter().map(|b| b.total).max().unwrap_or(0),
+        RECEIVED_AXIS_STEPS,
+    );
+    card.child(
+        div()
+            .relative()
+            .w_full()
+            .flex_grow(1.)
+            .min_h(px(RECEIVED_CHART_MIN_HEIGHT))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        paint_received_bars(&bars, &ticks, bounds, palette, window, cx);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(hover_row),
+    )
 }
 
-struct ProtocolShareProps<'a> {
-    all_protos: &'a [ProtocolTotal],
-    total_received: u64,
+struct ProtocolCardProps<'a> {
+    stats: Option<&'a LoadedStats>,
     loading: bool,
     expanded: bool,
-    extra_count: usize,
     visible_protos: &'a [String],
-    color_order: &'a [String],
 }
 
-fn render_protocol_share_card(
-    props: ProtocolShareProps<'_>,
+fn render_protocol_card(
+    props: ProtocolCardProps<'_>,
     t: &I18n,
     palette: RisukoPalette,
     cx: &mut Context<StatsView>,
 ) -> gpui_kit::AnyElement {
+    let totals = props
+        .stats
+        .map_or(&[][..], |s| s.received.protocol_totals.as_slice());
+    let total_received = props.stats.map_or(0, |s| s.summary.total_received);
+    let extra_count = totals.len().saturating_sub(TOP_PROTOCOL_COUNT);
     let mut head = h_flex()
         .flex_row_dir(cx)
         .w_full()
         .justify_between()
         .items_center()
-        .gap(px(10.))
+        .gap(gap::GROUP)
         .child(render_card_heading(
             IconName::Network,
             t.t("stats.protocol"),
-            bytes_to_size(props.total_received),
             palette,
             cx,
         ));
-    if props.extra_count > 0 {
+    if extra_count > 0 {
         let lbl = if props.expanded {
             t.t("stats.collapse")
         } else {
-            t.t_args("stats.expand", &[("count", &props.extra_count.to_string())])
+            t.t_args("stats.expand", &[("count", &extra_count.to_string())])
         };
         head = head.child(
             div()
                 .id("stats-expand-protos")
+                .flex_shrink_0()
                 .cursor_pointer()
                 .text_size(sp(12.))
-                .font_medium()
-                .text_color(palette.primary)
-                .hover(|s| s.opacity(0.8))
+                .text_color(palette.text_2)
+                .hover(|s| s.text_color(palette.text_1))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.expanded_protocols = !this.expanded_protocols;
                     this.hover = None;
@@ -1342,155 +1180,122 @@ fn render_protocol_share_card(
 
     let card = card_box(palette)
         .id("stats-protocol-card")
-        .p(px(18.))
-        .gap(px(14.))
+        .w_full()
+        .flex_grow(1.)
+        .gap(gap::GROUP)
         .child(head);
-    if props.loading && props.all_protos.is_empty() {
+    if props.loading && props.stats.is_none() {
         return card
             .child(render_loading_box(t.t("stats.loading"), palette, cx))
             .test_support()
             .into_any_element();
     }
-    if props.all_protos.is_empty() || props.total_received == 0 {
+    if total_received == 0 {
         return card
             .child(render_empty_box(t.t("stats.empty"), palette))
             .test_support()
             .into_any_element();
     }
 
-    let mut items: Vec<(String, u64)> = Vec::new();
-    let mut visible_sum = 0u64;
-    for proto in props.visible_protos {
-        let bytes = props
-            .all_protos
-            .iter()
-            .find(|p| &p.protocol == proto)
-            .map(|p| p.received_bytes)
-            .unwrap_or(0);
-        visible_sum = visible_sum.saturating_add(bytes);
-        if bytes > 0 {
-            items.push((proto.clone(), bytes));
-        }
-    }
-    if !props.expanded {
-        let other = props.total_received.saturating_sub(visible_sum);
-        if other > 0 {
-            items.push(("other".to_string(), other));
-        }
+    let mut items: Vec<(&str, u64)> = totals
+        .iter()
+        .filter(|p| p.received_bytes > 0 && props.visible_protos.contains(&p.protocol))
+        .map(|p| (p.protocol.as_str(), p.received_bytes))
+        .collect();
+    let shown: u64 = items.iter().map(|(_, bytes)| bytes).sum();
+    if total_received > shown {
+        items.push(("other", total_received - shown));
     }
 
     let mut ribbon = h_flex()
         .w_full()
-        .h(px(10.))
-        .rounded_full()
-        .bg(palette.surface_2)
-        .overflow_hidden();
-    for (proto, bytes) in &items {
-        let frac = (*bytes as f32 / props.total_received.max(1) as f32).clamp(0.0, 1.0);
-        ribbon = ribbon.child(div().h_full().w(relative(frac)).bg(color_for_protocol(
-            proto,
-            SpeedMetric::Download,
-            props.color_order,
-            palette,
-        )));
-    }
-
-    let mut list = v_flex().w_full().gap(px(10.));
-    for (proto, bytes) in &items {
-        list = list.child(render_protocol_share_row(
-            proto,
-            *bytes,
-            props.total_received,
-            props.color_order,
-            t,
+        .when(t.is_rtl(), |el| el.flex_row_reverse())
+        .h(px(8.))
+        .flex_shrink_0()
+        .gap(px(2.));
+    let last = items.len().saturating_sub(1);
+    let mut list = v_flex().w_full().gap(gap::PEER);
+    for (idx, (proto, bytes)) in items.into_iter().enumerate() {
+        let color = color_for_protocol(proto, SpeedMetric::Download, palette);
+        let (left_end, right_end) = if t.is_rtl() {
+            (idx == last, idx == 0)
+        } else {
+            (idx == 0, idx == last)
+        };
+        ribbon = ribbon.child(
+            div()
+                .h_full()
+                .min_w(px(2.))
+                .flex_basis(relative(bytes as f32 / total_received as f32))
+                .flex_shrink(1.)
+                .when(left_end, |el| el.rounded_l(px(4.)))
+                .when(right_end, |el| el.rounded_r(px(4.)))
+                .bg(color),
+        );
+        list = list.child(render_protocol_row(
+            protocol_label(proto, t),
+            color,
+            bytes,
+            percent_of(bytes, total_received),
             palette,
             cx,
         ));
     }
-
     card.child(ribbon)
         .child(list)
         .test_support()
         .into_any_element()
 }
 
-fn render_protocol_share_row(
-    proto: &str,
+fn render_protocol_row(
+    label: String,
+    color: Hsla,
     bytes: u64,
-    total_received: u64,
-    color_order: &[String],
-    t: &I18n,
+    pct: u32,
     palette: RisukoPalette,
     cx: &App,
 ) -> Div {
-    let frac = (bytes as f32 / total_received.max(1) as f32).clamp(0.0, 1.0);
-    let pct = (frac * 100.0).round() as u32;
-    let col = color_for_protocol(proto, SpeedMetric::Download, color_order, palette);
-    v_flex()
+    h_flex()
+        .flex_row_dir(cx)
         .w_full()
-        .gap(px(4.))
+        .items_center()
+        .gap(gap::PEER)
+        .text_size(sp(12.))
+        .line_height(sp(16.))
+        .child(div().size(px(8.)).rounded_full().bg(color).flex_shrink_0())
         .child(
-            h_flex()
-                .flex_row_dir(cx)
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    h_flex()
-                        .flex_row_dir(cx)
-                        .items_center()
-                        .gap(px(7.))
-                        .min_w_0()
-                        .child(div().size(px(8.)).rounded_full().bg(col).flex_shrink_0())
-                        .child(
-                            div()
-                                .text_size(sp(12.5))
-                                .font_medium()
-                                .text_color(palette.text_1)
-                                .truncate()
-                                .child(protocol_label(proto, t)),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_row_dir(cx)
-                        .items_center()
-                        .gap(px(8.))
-                        .flex_shrink_0()
-                        .font_features(tabular_nums())
-                        .child(
-                            div()
-                                .text_size(sp(11.5))
-                                .text_color(palette.text_3)
-                                .child(format!("{pct}%")),
-                        )
-                        .child(
-                            div()
-                                .text_size(sp(12.))
-                                .font_medium()
-                                .text_color(palette.text_2)
-                                .child(bytes_to_size(bytes)),
-                        ),
-                ),
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(palette.text_1)
+                .truncate()
+                .child(label),
         )
         .child(
             div()
-                .w_full()
-                .h(px(4.))
-                .rounded_full()
-                .bg(palette.surface_2)
-                .overflow_hidden()
-                .child(div().h_full().w(relative(frac)).rounded_full().bg(col)),
+                .flex_shrink_0()
+                .font_features(tabular_nums())
+                .text_color(palette.text_3)
+                .child(format!("{pct}%")),
+        )
+        .child(
+            div()
+                .w(sp(72.))
+                .flex_shrink_0()
+                .text_right()
+                .font_features(tabular_nums())
+                .text_color(palette.text_2)
+                .child(bytes_to_size(bytes)),
         )
 }
 
-fn render_loading_box(msg: String, palette: RisukoPalette, cx: &App) -> Div {
+fn render_note_box(palette: RisukoPalette) -> Div {
     h_flex()
         .w_full()
-        .py(px(30.))
-        .px(px(16.))
-        .gap(px(8.))
+        .flex_grow(1.)
+        .min_h(px(72.))
+        .px(inset::CARD)
+        .gap(gap::PEER)
         .items_center()
         .justify_center()
         .rounded(px(8.))
@@ -1499,6 +1304,10 @@ fn render_loading_box(msg: String, palette: RisukoPalette, cx: &App) -> Div {
         .border_color(palette.border_strong)
         .text_size(sp(13.))
         .text_color(palette.text_3)
+}
+
+fn render_loading_box(msg: String, palette: RisukoPalette, cx: &App) -> Div {
+    render_note_box(palette)
         .child(spinning_icon(
             IconName::LoaderCircle,
             px(15.),
@@ -1510,18 +1319,7 @@ fn render_loading_box(msg: String, palette: RisukoPalette, cx: &App) -> Div {
 }
 
 fn render_empty_box(msg: String, palette: RisukoPalette) -> Div {
-    div()
-        .w_full()
-        .py(px(30.))
-        .px(px(16.))
-        .rounded(px(8.))
-        .border_1()
-        .border_dashed()
-        .border_color(palette.border_strong)
-        .text_center()
-        .text_size(sp(13.))
-        .text_color(palette.text_3)
-        .child(msg)
+    render_note_box(palette).child(msg)
 }
 
 fn render_speed_tooltip(
@@ -1541,22 +1339,23 @@ fn render_speed_tooltip(
 
     let b = bounds_cell.get();
     let stage_w = f32::from(b.size.width).max(320.0);
+    let stage_h = f32::from(b.size.height);
     let tip_w = 216.0_f32;
     let left = if hover.cursor_x + tip_w + 18.0 <= stage_w {
         hover.cursor_x + 12.0
     } else {
         (hover.cursor_x - tip_w - 12.0).max(8.0)
     };
-    let est_h = (34.0 + rows.len() as f32 * 21.0).min(CHART_HEIGHT - 16.0);
-    let top = (hover.cursor_y + 10.0).min((CHART_HEIGHT - est_h - 8.0).max(8.0));
+    let est_h = (34.0 + rows.len() as f32 * 21.0).min(stage_h - 16.0);
+    let top = (hover.cursor_y + 10.0).min((stage_h - est_h - 8.0).max(8.0));
 
     let mut box_el = v_flex()
         .absolute()
         .left(px(left))
         .top(px(top))
         .w(px(tip_w))
-        .p(px(10.))
-        .gap(px(5.))
+        .p(inset::WELL)
+        .gap(gap::BOUND)
         .rounded(px(8.))
         .bg(palette.popover)
         .border_1()
@@ -1576,15 +1375,15 @@ fn render_speed_tooltip(
                 .flex_row_dir(cx)
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .text_size(sp(11.5))
                 .child(
                     h_flex()
                         .flex_row_dir(cx)
                         .items_center()
-                        .gap(px(6.))
+                        .gap(gap::PEER)
                         .min_w_0()
-                        .child(div().size(px(7.)).rounded_full().bg(line.color))
+                        .child(render_line_key(line))
                         .child(
                             div()
                                 .text_color(palette.text_2)
@@ -1605,204 +1404,349 @@ fn render_speed_tooltip(
     Some(box_el)
 }
 
-struct SpeedChartPaint<'a> {
+#[derive(Clone, Copy)]
+struct Plot {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+}
+
+impl Plot {
+    fn label_width(show_labels: bool, scale: f32) -> f32 {
+        if show_labels {
+            68.0 * scale
+        } else {
+            0.0
+        }
+    }
+
+    fn label_height(show_labels: bool, scale: f32) -> f32 {
+        if show_labels {
+            22.0 * scale
+        } else {
+            4.0
+        }
+    }
+
+    fn new(bounds: Bounds<Pixels>, show_labels: bool, scale: f32) -> Self {
+        let left = Self::label_width(show_labels, scale);
+        let bottom = f32::from(bounds.size.height) - Self::label_height(show_labels, scale);
+        Self {
+            left,
+            right: f32::from(bounds.size.width).max(left + 1.0),
+            top: CHART_PAD_TOP,
+            bottom: bottom.max(CHART_PAD_TOP + 1.0),
+        }
+    }
+
+    fn width(self) -> f32 {
+        self.right - self.left
+    }
+
+    fn label_top(self, cx: &App) -> f32 {
+        self.bottom + 8.0 * font_scale(cx)
+    }
+
+    fn y_for(self, value: u64, axis_max: u64) -> f32 {
+        let frac = (value as f32 / axis_max.max(1) as f32).clamp(0.0, 1.0);
+        self.bottom - frac * (self.bottom - self.top)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct AxisTick {
+    value: u64,
+    label: String,
+}
+
+fn axis_ticks(max: u64, steps: u64) -> Vec<AxisTick> {
+    const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
+    const NICE: [f64; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+    let mut unit = 0;
+    let mut scale = 1u64;
+    let mut raw = max as f64 / steps.max(1) as f64;
+    while raw >= 512.0 && unit + 1 < UNITS.len() {
+        raw /= 1024.0;
+        scale *= 1024;
+        unit += 1;
+    }
+    let raw = raw.max(1.0);
+    let magnitude = 10f64.powf(raw.log10().floor());
+    let step = NICE
+        .iter()
+        .map(|n| n * magnitude)
+        .find(|step| *step >= raw)
+        .unwrap_or(raw)
+        .round() as u64;
+    (0..=steps)
+        .map(|i| AxisTick {
+            value: (step * i).saturating_mul(scale),
+            label: format!("{} {}", step * i, UNITS[unit]),
+        })
+        .collect()
+}
+
+fn shape_axis_label(text: String, color: Hsla, window: &mut Window, cx: &App) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: window.text_style().font(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window.text_system().shape_line(
+        SharedString::from(text),
+        px(AXIS_FONT_SIZE * font_scale(cx)),
+        &[run],
+        None,
+    )
+}
+
+fn paint_axis_label(
+    label: &ShapedLine,
     bounds: Bounds<Pixels>,
-    times: &'a [f64],
-    lines: &'a [SpeedLine],
-    speed_max: u64,
+    x: f32,
+    y: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let _ = label.paint(
+        bounds.origin + point(px(x), px(y)),
+        px(AXIS_LINE_HEIGHT * font_scale(cx)),
+        gpui_kit::TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+fn paint_value_axis(
+    ticks: &[AxisTick],
+    suffix: Option<&str>,
+    plot: Plot,
+    bounds: Bounds<Pixels>,
+    palette: RisukoPalette,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let axis_max = ticks.last().map_or(1, |tick| tick.value);
+    for tick in ticks {
+        let y = plot.y_for(tick.value, axis_max);
+        let color = if tick.value == 0 {
+            palette.border_strong
+        } else {
+            palette.border
+        };
+        window.paint_quad(fill(
+            Bounds::new(
+                bounds.origin + point(px(plot.left), px(y)),
+                size(px(plot.width()), px(1.0)),
+            ),
+            color,
+        ));
+        if let Some(suffix) = suffix {
+            let label = shape_axis_label(
+                format!("{}{suffix}", tick.label),
+                palette.text_3,
+                window,
+                cx,
+            );
+            let half_line = AXIS_LINE_HEIGHT * font_scale(cx) / 2.0;
+            paint_axis_label(&label, bounds, 0.0, y - half_line, window, cx);
+        }
+    }
+}
+
+fn paint_time_axis(
+    labels: impl DoubleEndedIterator<Item = (f32, String)>,
+    plot: Plot,
+    bounds: Bounds<Pixels>,
+    palette: RisukoPalette,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let y = plot.label_top(cx);
+    let mut free_until = f32::INFINITY;
+    for (center, text) in labels.rev() {
+        let label = shape_axis_label(text, palette.text_3, window, cx);
+        let width = f32::from(label.width);
+        let x = (center - width / 2.0).clamp(plot.left, (plot.right - width).max(plot.left));
+        if x + width > free_until {
+            continue;
+        }
+        free_until = x - 16.0;
+        paint_axis_label(&label, bounds, x, y, window, cx);
+    }
+}
+
+fn paint_received_bars(
+    bars: &[ReceivedBar],
+    ticks: &[AxisTick],
+    bounds: Bounds<Pixels>,
+    palette: RisukoPalette,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let plot = Plot::new(bounds, true, font_scale(cx));
+    paint_value_axis(ticks, Some(""), plot, bounds, palette, window, cx);
+    let axis_max = ticks.last().map_or(1, |tick| tick.value);
+    let slot = plot.width() / bars.len().max(1) as f32;
+    let center = |idx: usize| plot.left + slot * (idx as f32 + 0.5);
+    let bar_w = (slot * 0.64).min(slot - 2.0).clamp(1.0, MAX_BAR_WIDTH);
+    for (idx, bar) in bars.iter().enumerate() {
+        let mut below = 0u64;
+        for (part_idx, (_, bytes, color)) in bar.parts.iter().enumerate() {
+            let base = plot.y_for(below, axis_max);
+            below = below.saturating_add(*bytes);
+            let is_top = part_idx + 1 == bar.parts.len();
+            let top = plot.y_for(below, axis_max).min(base - 1.0);
+            let gap = if is_top || base - top < 4.0 { 0.0 } else { 2.0 };
+            let radius = if is_top {
+                px((bar_w / 2.0).min(4.0).min(base - top))
+            } else {
+                px(0.0)
+            };
+            let quad = fill(
+                Bounds::new(
+                    bounds.origin + point(px(center(idx) - bar_w / 2.0), px(top + gap)),
+                    size(px(bar_w), px(base - top - gap)),
+                ),
+                *color,
+            );
+            window.paint_quad(quad.corner_radii(Corners {
+                top_left: radius,
+                top_right: radius,
+                bottom_left: px(0.0),
+                bottom_right: px(0.0),
+            }));
+        }
+    }
+    let labels: Vec<ShapedLine> = bars
+        .iter()
+        .map(|bar| shape_axis_label(bar.label.clone(), palette.text_3, window, cx))
+        .collect();
+    let widest = labels
+        .iter()
+        .map(|l| f32::from(l.width))
+        .fold(0.0, f32::max);
+    let stride = ((widest + 16.0) / slot).ceil().max(1.0) as usize;
+    for (idx, label) in labels.iter().enumerate().step_by(stride) {
+        let width = f32::from(label.width);
+        let x = center(idx) - width / 2.0;
+        if x + width <= plot.right + 4.0 {
+            paint_axis_label(label, bounds, x, plot.label_top(cx), window, cx);
+        }
+    }
+}
+
+struct SpeedChart {
+    times: Vec<f64>,
+    lines: Vec<SpeedLine>,
+    ticks: Vec<AxisTick>,
     hover_idx: Option<usize>,
     show_labels: bool,
     fill_areas: bool,
     palette: RisukoPalette,
 }
 
-fn paint_speed_grid(
-    spec: &SpeedChartPaint<'_>,
-    plot_left: f32,
-    plot_right: f32,
-    plot_bottom: f32,
-    plot_h: f32,
+fn paint_speed_chart(
+    chart: &SpeedChart,
+    bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let plot_w = (plot_right - plot_left).max(1.0);
-    for (idx, ratio) in [0.0_f32, 0.333, 0.667, 1.0].into_iter().enumerate() {
-        let y = plot_bottom - plot_h * ratio;
-        if idx == 0 {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(
-                        spec.bounds.origin.x + px(plot_left),
-                        spec.bounds.origin.y + px(y),
-                    ),
-                    size(px(plot_w), px(1.0)),
-                ),
-                spec.palette.border,
-            ));
-        } else {
-            let mut grid = PathBuilder::stroke(px(1.0)).dash_array(&[px(4.), px(4.)]);
-            grid.move_to(point(
-                spec.bounds.origin.x + px(plot_left),
-                spec.bounds.origin.y + px(y),
-            ));
-            grid.line_to(point(
-                spec.bounds.origin.x + px(plot_right),
-                spec.bounds.origin.y + px(y),
-            ));
-            if let Ok(path) = grid.build() {
-                window.paint_path(path, spec.palette.border.opacity(0.75));
-            }
-        }
-        if spec.show_labels {
-            let val = (spec.speed_max as f64 * f64::from(ratio)).round() as u64;
-            let text = format!("{}/s", bytes_to_size(val));
-            paint_small_label(
-                &text,
-                spec.bounds.origin.x + px(4.0),
-                spec.bounds.origin.y + px(y - 6.0),
-                spec.palette.text_3,
-                window,
-                cx,
-            );
-        }
-    }
-}
-
-fn paint_speed_chart(spec: &SpeedChartPaint<'_>, window: &mut Window, cx: &mut App) {
-    let &SpeedChartPaint {
+    let plot = Plot::new(bounds, chart.show_labels, font_scale(cx));
+    let suffix = chart.show_labels.then_some("/s");
+    paint_value_axis(
+        &chart.ticks,
+        suffix,
+        plot,
         bounds,
-        times,
-        lines,
-        speed_max,
-        hover_idx,
-        show_labels,
-        fill_areas,
-        palette,
-    } = spec;
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let plot_left = if show_labels { CHART_PAD_LEFT } else { 12.0 };
-    let plot_right = width - CHART_PAD_RIGHT;
-    let plot_w = (plot_right - plot_left).max(1.0);
-    let plot_top = CHART_PAD_TOP;
-    let plot_bottom =
-        (height - if show_labels { CHART_PAD_BOTTOM } else { 14.0 }).max(plot_top + 1.0);
-    let plot_h = plot_bottom - plot_top;
+        chart.palette,
+        window,
+        cx,
+    );
 
-    paint_speed_grid(spec, plot_left, plot_right, plot_bottom, plot_h, window, cx);
-
-    if times.is_empty() {
+    let (Some(&first), Some(&last)) = (chart.times.first(), chart.times.last()) else {
         return;
-    }
-    let first = times[0];
-    let span = times.last().copied().unwrap_or(first) - first;
+    };
+    let span = last - first;
+    let axis_max = chart.ticks.last().map_or(1, |tick| tick.value);
     let x_for = |t: f64| -> f32 {
         if span > 0.0 {
-            plot_left + (((t - first) / span) as f32) * plot_w
+            plot.left + (((t - first) / span) as f32) * plot.width()
         } else {
-            plot_left
+            plot.left
         }
     };
-    let y_for = |v: u64| -> f32 {
-        let frac = (v as f32 / speed_max.max(1) as f32).clamp(0.0, 1.0);
-        plot_bottom - frac * plot_h
-    };
+    let y_for = |v: u64| plot.y_for(v, axis_max);
 
-    if show_labels {
-        let tick_times: Vec<f64> = if times.len() < 4 {
-            times.to_vec()
+    if chart.show_labels {
+        let tick_times: Vec<f64> = if chart.times.len() < 4 {
+            chart.times.clone()
         } else {
-            (0..4).map(|s| first + span * (s as f64 / 3.0)).collect()
+            (0..4)
+                .map(|s| first + span * (f64::from(s) / 3.0))
+                .collect()
         };
-        for (i, t_val) in tick_times.iter().enumerate() {
-            let lbl = format_short_date_time(t_val.round() as i64);
-            let tx = x_for(*t_val);
-            let x_pos = if i + 1 == tick_times.len() && tick_times.len() > 1 {
-                (tx - 64.0).max(plot_left)
-            } else {
-                (tx - 24.0).clamp(plot_left, (plot_right - 64.0).max(plot_left))
-            };
-            paint_small_label(
-                &lbl,
-                bounds.origin.x + px(x_pos),
-                bounds.origin.y + px(plot_bottom + 8.0),
-                palette.text_3,
-                window,
-                cx,
-            );
-        }
+        let labels = tick_times
+            .into_iter()
+            .map(|t| (x_for(t), format_short_date_time(t.round() as i64)));
+        paint_time_axis(labels, plot, bounds, chart.palette, window, cx);
     }
 
-    for line in lines {
+    for line in &chart.lines {
         paint_speed_series(
             bounds,
-            times,
+            &chart.times,
             line,
-            plot_bottom,
-            fill_areas && line.metric == SpeedMetric::Download,
+            plot.bottom,
+            chart.fill_areas && line.metric == SpeedMetric::Download,
             &x_for,
             &y_for,
             window,
         );
     }
 
-    if let Some(idx) = hover_idx {
-        paint_speed_hover(spec, idx, plot_top, plot_h, &x_for, &y_for, window);
+    if let Some(idx) = chart.hover_idx {
+        paint_speed_hover(chart, idx, plot, bounds, &x_for, &y_for, window);
     }
 }
 
 fn paint_speed_hover(
-    spec: &SpeedChartPaint<'_>,
+    chart: &SpeedChart,
     idx: usize,
-    plot_top: f32,
-    plot_h: f32,
+    plot: Plot,
+    bounds: Bounds<Pixels>,
     x_for: &impl Fn(f64) -> f32,
     y_for: &impl Fn(u64) -> f32,
     window: &mut Window,
 ) {
-    let Some(&t_val) = spec.times.get(idx) else {
+    let Some(&t_val) = chart.times.get(idx) else {
         return;
     };
     let hx = x_for(t_val);
     window.paint_quad(fill(
         Bounds::new(
-            point(
-                spec.bounds.origin.x + px(hx),
-                spec.bounds.origin.y + px(plot_top),
-            ),
-            size(px(1.0), px(plot_h)),
+            bounds.origin + point(px(hx), px(plot.top)),
+            size(px(1.0), px(plot.bottom - plot.top)),
         ),
-        spec.palette.primary.opacity(0.45),
+        chart.palette.text_3.opacity(0.6),
     ));
-    for line in spec.lines {
-        let val = line.values.get(idx).copied().unwrap_or(0);
-        let hy = y_for(val);
-        window.paint_quad(
-            fill(
+    for line in &chart.lines {
+        let hy = y_for(line.values.get(idx).copied().unwrap_or(0));
+        for (radius, color) in [(6.0, chart.palette.surface_1), (4.0, line.color)] {
+            let dot = fill(
                 Bounds::new(
-                    point(
-                        spec.bounds.origin.x + px(hx - 6.0),
-                        spec.bounds.origin.y + px(hy - 6.0),
-                    ),
-                    size(px(12.0), px(12.0)),
+                    bounds.origin + point(px(hx - radius), px(hy - radius)),
+                    size(px(radius * 2.0), px(radius * 2.0)),
                 ),
-                line.color.opacity(0.22),
-            )
-            .corner_radii(gpui_kit::Corners::all(px(6.0))),
-        );
-        window.paint_quad(
-            fill(
-                Bounds::new(
-                    point(
-                        spec.bounds.origin.x + px(hx - 3.0),
-                        spec.bounds.origin.y + px(hy - 3.0),
-                    ),
-                    size(px(6.0), px(6.0)),
-                ),
-                line.color,
-            )
-            .corner_radii(gpui_kit::Corners::all(px(3.0))),
-        );
+                color,
+            );
+            window.paint_quad(dot.corner_radii(Corners::all(px(radius))));
+        }
     }
 }
 
@@ -1869,40 +1813,6 @@ fn paint_speed_series(
     }
 }
 
-fn paint_small_label(
-    text: &str,
-    x: Pixels,
-    y: Pixels,
-    color: Hsla,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let scale = font_scale(cx);
-    let font_size = px(10.5 * scale);
-    let run = TextRun {
-        len: text.len(),
-        font: window.text_style().font(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let shaped = window.text_system().shape_line(
-        SharedString::from(text.to_string()),
-        font_size,
-        &[run],
-        None,
-    );
-    let _ = shaped.paint(
-        point(x, y),
-        px(14.0 * scale),
-        gpui_kit::TextAlign::Left,
-        None,
-        window,
-        cx,
-    );
-}
-
 fn nearest_bucket_index(times: &[f64], target: f64) -> usize {
     if times.len() <= 1 {
         return 0;
@@ -1929,7 +1839,6 @@ fn build_speed_lines(
     split_mode: SplitMode,
     series_mode: SeriesMode,
     visible_protos: &[String],
-    color_order: &[String],
     t: &I18n,
     palette: RisukoPalette,
 ) -> (Vec<SpeedLine>, u64) {
@@ -1990,9 +1899,12 @@ fn build_speed_lines(
                 SpeedMetric::Upload => "stats.up",
             });
             lines.push(SpeedLine {
-                label: format!("{} {dir_lbl}", protocol_label(proto, t)),
+                label: match split_mode {
+                    SplitMode::Overall => dir_lbl,
+                    SplitMode::Protocol => format!("{} {dir_lbl}", protocol_label(proto, t)),
+                },
                 metric,
-                color: color_for_protocol(proto, metric, color_order, palette),
+                color: color_for_protocol(proto, metric, palette),
                 values,
                 peak,
             });
@@ -2020,38 +1932,24 @@ fn protocol_label(proto: &str, t: &I18n) -> String {
     }
 }
 
-fn color_for_protocol(
-    proto: &str,
-    metric: SpeedMetric,
-    order: &[String],
-    palette: RisukoPalette,
-) -> Hsla {
+fn color_for_protocol(proto: &str, metric: SpeedMetric, palette: RisukoPalette) -> Hsla {
     if proto == "overall" {
         return match metric {
             SpeedMetric::Upload => palette.chart_upload,
             SpeedMetric::Download => palette.chart_download,
         };
     }
-    if proto == "other" {
-        return match metric {
-            SpeedMetric::Upload => palette.chart_other_upload,
-            SpeedMetric::Download => palette.chart_other_download,
-        };
+    let known = PROTOCOL_COLORS.iter().find(|(name, _, _)| *name == proto);
+    let color = match known {
+        Some((_, _, dark)) if palette.is_dark => rgb(*dark).into(),
+        Some((_, light, _)) => rgb(*light).into(),
+        None if proto == "gnutella" => palette.chart_other_upload,
+        None => palette.chart_other_download,
+    };
+    match metric {
+        SpeedMetric::Upload => color.opacity(0.7),
+        SpeedMetric::Download => color,
     }
-    let hue_deg = if let Some(idx) = order.iter().position(|p| p == proto) {
-        (210.0 + (idx as f32 * 360.0) / (order.len().max(1) as f32)) % 360.0
-    } else {
-        let mut hash: u32 = 0;
-        for ch in proto.chars() {
-            hash = hash.wrapping_mul(31).wrapping_add(ch as u32);
-        }
-        (hash % 360) as f32
-    };
-    let lightness = match metric {
-        SpeedMetric::Upload => 0.62,
-        SpeedMetric::Download => 0.43,
-    };
-    hsla(hue_deg / 360.0, 0.72, lightness, 1.0)
 }
 
 #[cfg(test)]
@@ -2066,5 +1964,23 @@ mod tests {
         assert_eq!(protocol_label("ed2k", &t), "ED2K");
         assert_eq!(protocol_label("media", &t), t.t("stats.protocol-media"));
         assert_eq!(protocol_label("other", &t), t.t("stats.protocol-other"));
+    }
+
+    #[test]
+    fn axis_ticks_are_round_and_cover_the_peak() {
+        let labels = |max: u64, steps: u64| -> Vec<String> {
+            axis_ticks(max, steps)
+                .into_iter()
+                .map(|t| t.label)
+                .collect()
+        };
+        let mb = 1024 * 1024;
+        assert_eq!(labels(28_626_125, 3), ["0 MB", "10 MB", "20 MB", "30 MB"]);
+        assert_eq!(labels(1_980 * mb, 2), ["0 GB", "1 GB", "2 GB"]);
+        assert_eq!(labels(0, 2), ["0 B", "1 B", "2 B"]);
+        for max in [1, 700, 5_000, 90 * mb, 511 * 3 * mb, 3 << 40] {
+            let top = axis_ticks(max, 3).pop().map_or(0, |t| t.value);
+            assert!(top >= max && top <= max.max(1) * 3, "max={max}, top={top}");
+        }
     }
 }

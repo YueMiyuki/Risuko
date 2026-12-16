@@ -58,6 +58,19 @@ pub fn format_short_date_time(epoch_secs: i64) -> String {
     utc.with_timezone(&Local).format("%b %-d %H:%M").to_string()
 }
 
+pub fn format_short_date_range(start: i64, end: i64) -> String {
+    let local = |secs| DateTime::from_timestamp(secs, 0).map(|utc| utc.with_timezone(&Local));
+    let (Some(from), Some(to)) = (local(start), local(end)) else {
+        return String::new();
+    };
+    let fmt = if from.year() == to.year() {
+        "%b %-d"
+    } else {
+        "%b %Y"
+    };
+    format!("{} – {}", from.format(fmt), to.format(fmt))
+}
+
 pub fn local_parts_from_epoch(epoch_secs: u64) -> Option<LocalDateTimeParts> {
     let local = DateTime::from_timestamp(epoch_secs as i64, 0)?.with_timezone(&Local);
     Some(LocalDateTimeParts {

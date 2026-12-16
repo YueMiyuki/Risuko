@@ -156,8 +156,8 @@ impl RisukoPalette {
             status_error: rgb(0xef4444).into(),
             status_seeding: rgb(0xa78bfa).into(),
             status_scheduled: rgb(0x38bdf8).into(),
-            chart_download: rgb(0x14b8a6).into(),
-            chart_upload: rgb(0xfb923c).into(),
+            chart_download: rgb(0x619eff).into(),
+            chart_upload: rgb(0x5c5f66).into(),
             chart_other_download: rgb(0x64748b).into(),
             chart_other_upload: rgb(0x94a3b8).into(),
             detail_download: rgb(0x39d353).into(),
@@ -189,16 +189,16 @@ impl RisukoPalette {
             primary_soft_hover: rgba(0x619eff36).into(),
             primary_soft_active: rgba(0x619eff48).into(),
             primary_selected_border: rgba(0x619eff59).into(),
-            bg: rgb(0x111111).into(),
-            surface_1: rgb(0x161616).into(),
-            surface_2: rgb(0x1e1e1e).into(),
-            card: rgb(0x161616).into(),
-            popover: rgb(0x1e1e1e).into(),
+            bg: rgb(0x16161d).into(),
+            surface_1: rgb(0x1c1c25).into(),
+            surface_2: rgb(0x262631).into(),
+            card: rgb(0x1c1c25).into(),
+            popover: rgb(0x262631).into(),
             border: rgba(0xffffff14).into(),
             border_strong: rgba(0xffffff29).into(),
-            text_1: rgb(0xececec).into(),
-            text_2: rgb(0xa3a3a3).into(),
-            text_3: rgb(0x6f6f6f).into(),
+            text_1: rgb(0xececf3).into(),
+            text_2: rgb(0xa6a6b5).into(),
+            text_3: rgb(0x7a7a8c).into(),
             success: rgb(0x22c55e).into(),
             success_fg: rgb(0xffffff).into(),
             success_soft: rgba(0x22c55e26).into(),
@@ -217,8 +217,8 @@ impl RisukoPalette {
             status_error: rgb(0xef4444).into(),
             status_seeding: rgb(0xa78bfa).into(),
             status_scheduled: rgb(0x38bdf8).into(),
-            chart_download: rgb(0x14b8a6).into(),
-            chart_upload: rgb(0xfb923c).into(),
+            chart_download: rgb(0x619eff).into(),
+            chart_upload: rgb(0xa6a6b5).into(),
             chart_other_download: rgb(0x64748b).into(),
             chart_other_upload: rgb(0x94a3b8).into(),
             detail_download: rgb(0x39d353).into(),
@@ -227,14 +227,34 @@ impl RisukoPalette {
             scrollbar_thumb: rgba(0xffffff1a).into(),
             scrollbar_thumb_hover: rgba(0xffffff33).into(),
             graphic: [
-                rgb(0x080808).into(),
+                rgb(0x0f0f14).into(),
                 rgb(0x0e4429).into(),
                 rgb(0x006d32).into(),
                 rgb(0x26a641).into(),
                 rgb(0x39d353).into(),
             ],
             graphic_outline: rgba(0xffffff0a).into(),
-            graphic_bg: rgb(0x161616).into(),
+            graphic_bg: rgb(0x1c1c25).into(),
+        }
+    }
+
+    pub fn oled_dark() -> Self {
+        let dark = Self::dark();
+        let [_, l1, l2, l3, l4] = dark.graphic;
+        Self {
+            scheme: ActiveColorScheme::Dark(DarkColorScheme::OledDark),
+            bg: rgb(0x000000).into(),
+            surface_1: rgb(0x0b0b0b).into(),
+            surface_2: rgb(0x161616).into(),
+            card: rgb(0x0b0b0b).into(),
+            popover: rgb(0x161616).into(),
+            text_1: rgb(0xececec).into(),
+            text_2: rgb(0xa3a3a3).into(),
+            text_3: rgb(0x6f6f6f).into(),
+            chart_upload: rgb(0xa3a3a3).into(),
+            graphic: [rgb(0x161616).into(), l1, l2, l3, l4],
+            graphic_bg: rgb(0x0b0b0b).into(),
+            ..dark
         }
     }
 
@@ -246,10 +266,19 @@ impl RisukoPalette {
     }
 
     pub fn from_dark(scheme: DarkColorScheme) -> Self {
-        if scheme == DarkColorScheme::Default {
-            return Self::dark();
+        match scheme {
+            DarkColorScheme::Default => Self::dark(),
+            DarkColorScheme::OledDark => Self::oled_dark(),
+            DarkColorScheme::CatppuccinMocha
+            | DarkColorScheme::CatppuccinMacchiato
+            | DarkColorScheme::CatppuccinFrappe
+            | DarkColorScheme::TokyoNightStorm
+            | DarkColorScheme::Nord
+            | DarkColorScheme::GruvboxDark
+            | DarkColorScheme::RosePine => {
+                Self::from_seed(ActiveColorScheme::Dark(scheme), scheme.seed())
+            }
         }
-        Self::from_seed(ActiveColorScheme::Dark(scheme), scheme.seed())
     }
 
     pub fn from_active(scheme: ActiveColorScheme) -> Self {
@@ -382,7 +411,7 @@ impl RisukoPalette {
     }
 
     pub fn badge_fg(self, kind: ToastKind) -> Hsla {
-        if self.scheme.is_default() {
+        if self.scheme.uses_house_accents() {
             return self.default_badge_fg(kind);
         }
         let accent = self.kind_accent(kind);
@@ -455,7 +484,7 @@ impl RisukoPalette {
     }
 
     pub fn toast_colors(self, kind: ToastKind) -> (Hsla, Hsla, Hsla) {
-        if self.scheme.is_default() {
+        if self.scheme.uses_house_accents() {
             return self.default_toast_colors(kind);
         }
         let accent = self.kind_accent(kind);
@@ -630,6 +659,7 @@ mod tests {
         for palette in [
             RisukoPalette::from_light(LightColorScheme::Default),
             RisukoPalette::from_dark(DarkColorScheme::Default),
+            RisukoPalette::from_dark(DarkColorScheme::OledDark),
         ] {
             let colors = [
                 palette.detail_download,
@@ -646,6 +676,33 @@ mod tests {
                 gpui_kit::transparent_black(),
             ];
             assert_eq!(colors, expected);
+        }
+    }
+
+    #[test]
+    fn house_dark_palettes_match_their_shared_seeds() {
+        for scheme in [DarkColorScheme::Default, DarkColorScheme::OledDark] {
+            let active = ActiveColorScheme::Dark(scheme);
+            let (palette, seeded) = (
+                RisukoPalette::from_active(active),
+                RisukoPalette::from_seed(active, scheme.seed()),
+            );
+            let surfaces = |p: RisukoPalette| {
+                [
+                    p.bg,
+                    p.surface_1,
+                    p.surface_2,
+                    p.card,
+                    p.popover,
+                    p.border,
+                    p.text_1,
+                    p.text_2,
+                    p.text_3,
+                    p.primary,
+                ]
+            };
+            assert_eq!(surfaces(palette), surfaces(seeded));
+            assert_eq!(palette.scheme, active);
         }
     }
 }

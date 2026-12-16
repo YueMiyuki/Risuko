@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 use crate::shell::{clipboard_watcher, ShellBus, ShellCommand};
+use crate::ui::spacing::{gap, inset};
 
 use super::motion::{mo_enter, EnterPreset};
 use super::theme::{apply_risuko_theme, sp, sync_window_rem_size, tabular_nums, RisukoPalette};
@@ -104,7 +105,7 @@ impl Render for ClipPromptView {
             .font_features(tabular_nums())
             .track_focus(&self.focus_handle)
             .size_full()
-            .p(px(16.))
+            .p(inset::CARD)
             .justify_between()
             .bg(palette.bg)
             .border_1()
@@ -124,7 +125,7 @@ impl Render for ClipPromptView {
             .child(
                 v_flex()
                     .window_control_area(WindowControlArea::Drag)
-                    .gap(px(6.))
+                    .gap(gap::PEER)
                     .child(
                         div()
                             .text_size(sp(15.))
@@ -147,7 +148,7 @@ impl Render for ClipPromptView {
                 h_flex()
                     .flex_row_dir(cx)
                     .justify_end()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(
                         div().track_focus(&self.ignore_focus).child(
                             UiBtn::new("clip-dismiss", t.t("task.clipboard-download-ignore"))

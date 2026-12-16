@@ -24,6 +24,7 @@ use risuko_core::torrent_ops::{
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
 use crate::ui::toast;
 use crate::ui::widgets::IconBtn;
@@ -405,13 +406,13 @@ impl CreateTorrentView {
         let busy = self.is_busy();
         let has_src = !self.form.path.read(cx).value().is_empty();
         v_flex()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(labeled_field(
                 t.t("task.create-torrent-source"),
                 p,
                 h_flex()
                     .flex_row_dir(cx)
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .items_center()
                     .when(has_src, |row| {
                         row.child(
@@ -435,7 +436,7 @@ impl CreateTorrentView {
                         Button::new("ctor-pick-file")
                             .outline()
                             .h(px(34.))
-                            .px(px(10.))
+                            .px(inset::WELL)
                             .icon(Icon::new(IconName::FilePlus).size(px(13.)))
                             .label(t.t("task.create-torrent-pick-file"))
                             .disabled(busy)
@@ -447,7 +448,7 @@ impl CreateTorrentView {
                         Button::new("ctor-pick-dir")
                             .outline()
                             .h(px(34.))
-                            .px(px(10.))
+                            .px(inset::WELL)
                             .icon(Icon::new(IconName::FolderPlus).size(px(13.)))
                             .label(t.t("task.create-torrent-pick-folder"))
                             .disabled(busy)
@@ -462,7 +463,7 @@ impl CreateTorrentView {
                 p,
                 h_flex()
                     .flex_row_dir(cx)
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .items_center()
                     .child(
                         div().flex_1().min_w_0().child(
@@ -487,7 +488,7 @@ impl CreateTorrentView {
 
     fn render_toggles(&self, t: &I18n, p: RisukoPalette, cx: &mut Context<Self>) -> Div {
         let busy = self.is_busy();
-        let mut col = v_flex().gap(px(12.));
+        let mut col = v_flex().gap(gap::GROUP);
         for (id, key, hint, value) in [
             (
                 "ctor-seed",
@@ -504,7 +505,7 @@ impl CreateTorrentView {
         ] {
             col = col.child(
                 h_flex()
-                    .gap(px(12.))
+                    .gap(gap::GROUP)
                     .items_center()
                     .child(
                         v_flex()
@@ -540,7 +541,7 @@ impl CreateTorrentView {
         let busy = self.is_busy();
         let form = &self.form;
         v_flex()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(labeled_field(
                 t.t("task.create-torrent-web-seeds"),
                 p,
@@ -552,7 +553,7 @@ impl CreateTorrentView {
             ))
             .child(
                 h_flex()
-                    .gap(px(12.))
+                    .gap(gap::GROUP)
                     .child(labeled_field(
                         t.t("task.task-bittorrent-comment"),
                         p,
@@ -578,12 +579,12 @@ impl CreateTorrentView {
         let busy = self.is_busy();
         let padding = self.padding_warning(&t, cx);
         v_flex()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(self.render_source_fields(&t, p, cx))
             .child(
                 h_flex()
                     .items_start()
-                    .gap(px(12.))
+                    .gap(gap::GROUP)
                     .child(labeled_field(
                         t.t("task.create-torrent-format"),
                         p,
@@ -605,8 +606,8 @@ impl CreateTorrentView {
                 col.child(
                     h_flex()
                         .flex_row_dir(cx)
-                        .gap(px(8.))
-                        .p(px(8.))
+                        .gap(gap::PEER)
+                        .p(inset::CONTROL)
                         .rounded(px(6.))
                         .border_1()
                         .border_color(p.warning.opacity(0.3))
@@ -677,10 +678,10 @@ impl CreateTorrentView {
     ) -> impl IntoElement {
         let t = self.core.i18n();
         let mut body = v_flex()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 h_flex()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(
                         Icon::new(IconName::CircleCheck)
                             .size(px(18.))
@@ -733,9 +734,9 @@ impl CreateTorrentView {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut row = h_flex()
-            .gap(px(6.))
+            .gap(gap::PEER)
             .items_center()
-            .p(px(6.))
+            .p(inset::CONTROL)
             .rounded(px(6.))
             .border_1()
             .border_color(p.border)
@@ -770,7 +771,7 @@ impl CreateTorrentView {
             );
         }
         v_flex()
-            .gap(px(4.))
+            .gap(gap::BOUND)
             .child(div().text_color(p.text_2).child(t.t(key)))
             .child(row)
     }
@@ -786,11 +787,11 @@ impl CreateTorrentView {
             .flex_shrink_0()
             .items_center()
             .justify_end()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .border_t_1()
             .border_color(p.border)
-            .px(px(16.))
-            .py(px(12.))
+            .px(inset::DIALOG)
+            .py(inset::WELL)
             .when_some(progress, |row, prog| {
                 let pc = if prog.total == 0 {
                     0.0
@@ -801,7 +802,7 @@ impl CreateTorrentView {
                     v_flex()
                         .min_w_0()
                         .flex_1()
-                        .gap(px(4.))
+                        .gap(gap::BOUND)
                         .child(
                             div()
                                 .w_full()
@@ -880,7 +881,7 @@ fn labeled_field(label: String, p: RisukoPalette, element: AnyElement) -> Div {
     v_flex()
         .flex_1()
         .min_w_0()
-        .gap(px(4.))
+        .gap(gap::BOUND)
         .child(div().text_size(sp(11.)).text_color(p.text_2).child(label))
         .child(element)
 }
@@ -911,9 +912,9 @@ impl Render for CreateTorrentView {
                     .flex_row_dir(cx)
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(8.))
-                    .px(px(16.))
-                    .py(px(12.))
+                    .gap(gap::PEER)
+                    .px(inset::DIALOG)
+                    .py(inset::WELL)
                     .border_b_1()
                     .border_color(p.border)
                     .child(
@@ -950,8 +951,8 @@ impl Render for CreateTorrentView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .px(px(16.))
-                    .py(px(12.))
+                    .px(inset::DIALOG)
+                    .py(inset::WELL)
                     .child(body)
                     .overflow_y_scrollbar(),
             )
@@ -961,8 +962,8 @@ impl Render for CreateTorrentView {
                         .flex_shrink_0()
                         .border_t_1()
                         .border_color(p.border)
-                        .px(px(16.))
-                        .py(px(8.))
+                        .px(inset::DIALOG)
+                        .py(inset::CONTROL)
                         .text_size(sp(11.))
                         .text_color(p.text_2)
                         .child(t.t("task.create-torrent-add-task-waiting")),

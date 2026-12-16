@@ -13,7 +13,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, hsla, point, px, AnyElement, App, AppContext as _, BoxShadow, Div, FocusHandle, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, Orientation, ParentElement as _, Pixels,
-    Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled, Window,
+    Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled, TestSupportExt as _,
+    Window,
 };
 use risuko_core::i18n::{ltr_value, I18n};
 use risuko_core::utils::format::{
@@ -25,9 +26,14 @@ use super::model::{
     format_epoch_local, MirrorItem, RowDoubleClick, TaskItem, TaskStatus, TaskToggleOp,
 };
 use super::motion::{directional_icon, inline_presence, pulsing_dot, smooth_f32};
+use super::shared_element::RowGeometry;
+use super::spacing::{gap, inset};
 use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::widgets::{pill_badge, progress_bar, smooth_progress_bar, IconBtn};
 use super::{icon_button, TaskDensity};
+
+const HANDLE_SIZE: Pixels = px(16.);
+const HEADER_HEIGHT: Pixels = px(20.);
 
 #[derive(Clone)]
 pub(super) struct DraggedTasks {
@@ -131,6 +137,22 @@ pub struct TaskRowProps<'a> {
     pub motion: RowMotion,
     pub reorder: Option<(ReorderPage, usize)>,
     pub suppress_click: Option<Rc<Cell<bool>>>,
+    pub geometry: &'a RowGeometry,
+}
+
+pub struct RowFace {
+    pub name: SharedString,
+    pub surface: Div,
+    pub content: Div,
+}
+
+pub struct RowFaceProps<'a> {
+    pub task: &'a TaskItem,
+    pub selected: bool,
+    pub files_collapsed: bool,
+    pub density: TaskDensity,
+    pub has_handle: bool,
+    pub title_width: Option<Pixels>,
 }
 
 fn row_action_btn(
@@ -235,9 +257,8 @@ fn render_row_actions(
         .id(SharedString::from(format!("actions-{}", task.gid)))
         .flex_row_dir(cx)
         .track_focus(actions_focus)
-        .h(px(18.))
+        .h(HEADER_HEIGHT)
         .items_center()
-        .gap(px(1.))
         .flex_shrink_0()
         .opacity(opacity)
         .child(toggle_btn);
@@ -323,13 +344,13 @@ fn render_meta_right(
     let mut right = h_flex()
         .flex_row_dir(cx)
         .items_center()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .flex_shrink_0();
     if task.uploads {
         right = right.child(
             h_flex()
                 .items_center()
-                .gap(px(2.))
+                .gap(gap::BOUND)
                 .text_color(palette.status_seeding)
                 .child(Icon::new(IconName::ArrowUp).size(px(10.)))
                 .child(ltr_value(
@@ -342,7 +363,7 @@ fn render_meta_right(
         right = right.child(
             h_flex()
                 .items_center()
-                .gap(px(2.))
+                .gap(gap::BOUND)
                 .text_color(palette.status_active)
                 .child(Icon::new(IconName::ArrowDown).size(px(10.)))
                 .child(ltr_value(
@@ -365,7 +386,7 @@ fn render_meta_right(
         right = right.child(
             h_flex()
                 .items_center()
-                .gap(px(2.))
+                .gap(gap::BOUND)
                 .child(Icon::new(IconName::Magnet).size(px(10.)))
                 .child(task.num_seeders.to_string()),
         );
@@ -374,7 +395,7 @@ fn render_meta_right(
         right = right.child(
             h_flex()
                 .items_center()
-                .gap(px(2.))
+                .gap(gap::BOUND)
                 .child(Icon::new(IconName::Network).size(px(10.)))
                 .child(task.connections.to_string()),
         );
@@ -412,16 +433,17 @@ fn render_meta_line(
     let mut left = h_flex()
         .flex_row_dir(cx)
         .items_center()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .min_w_0()
         .child(
             div()
+                .flex_shrink_0()
                 .font_medium()
                 .text_color(palette.text_2)
                 .child(pct_text),
         );
     if !size_text.is_empty() {
-        left = left.child(size_text);
+        left = left.child(div().min_w_0().truncate().child(size_text));
     }
     if let Some(when) = format_epoch_local(task.status.scheduled_start()) {
         left = left.child(div().text_color(palette.status_scheduled).child(when));
@@ -434,7 +456,7 @@ fn render_meta_line(
         .flex_row_dir(cx)
         .items_center()
         .justify_between()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .text_size(sp(11.5))
         .font_features(tabular_nums())
         .text_color(palette.text_3)
@@ -469,13 +491,13 @@ fn render_bt_file_row(
         f.path.clone()
     });
     v_flex()
-        .gap(px(3.))
+        .gap(gap::BOUND)
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .text_size(sp(11.))
                 .child(
                     div()
@@ -544,12 +566,12 @@ fn render_bt_files(
         "task.bt-files-count",
         &[("count", &selected_files.len().to_string())],
     );
-    let mut wrap = v_flex().mt(px(4.)).gap(px(4.)).child(
+    let mut wrap = v_flex().mt(gap::BOUND).gap(gap::BOUND).child(
         h_flex()
             .id(SharedString::from(format!("bt-files-toggle-{}", task.gid)))
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(4.))
+            .gap(gap::BOUND)
             .cursor_pointer()
             .text_size(sp(11.))
             .text_color(palette.text_3)
@@ -572,9 +594,9 @@ fn render_bt_files(
         let loc = t.locale();
         let mut list = v_flex()
             .id(SharedString::from(format!("bt-files-list-{}", task.gid)))
-            .ps(px(14.), cx)
+            .ps(inset::CARD, cx)
             .max_h(px(168.))
-            .gap(px(5.))
+            .gap(gap::PEER)
             .opacity(sample.progress.clamp(0.0, 1.0));
         for f in selected_files {
             list = list.child(render_bt_file_row(
@@ -612,8 +634,8 @@ fn render_drag_handle(
     Some(
         h_flex()
             .id(SharedString::from(format!("drag-{}", task.gid)))
-            .w(px(18.))
-            .h(px(18.))
+            .size(HANDLE_SIZE)
+            .flex_shrink_0()
             .items_center()
             .justify_center()
             .text_color(palette.text_3)
@@ -655,6 +677,76 @@ fn render_drag_handle(
     )
 }
 
+fn task_display_name(task: &TaskItem, t: &I18n) -> SharedString {
+    if task.name.is_empty() {
+        t.t("task.get-task-name").into()
+    } else {
+        task.name.clone().into()
+    }
+}
+
+fn render_row_dot(task: &TaskItem, pulse: bool, palette: RisukoPalette, cx: &App) -> AnyElement {
+    pulsing_dot(
+        div()
+            .size(px(8.))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(task.status.dot_color(&palette)),
+        SharedString::from(format!("dot-{}", task.gid)),
+        pulse,
+        cx,
+    )
+}
+
+fn row_title(name: SharedString, palette: RisukoPalette) -> Div {
+    div()
+        .relative()
+        .min_w_0()
+        .truncate()
+        .text_size(sp(13.))
+        .font_medium()
+        .text_color(palette.text_1)
+        .child(name)
+}
+
+fn render_row_identity(
+    task: &TaskItem,
+    leading: Option<AnyElement>,
+    dot: AnyElement,
+    title: AnyElement,
+    palette: RisukoPalette,
+    cx: &App,
+) -> Div {
+    h_flex()
+        .flex_row_dir(cx)
+        .items_center()
+        .gap(gap::PEER)
+        .flex_1()
+        .min_w_0()
+        .when_some(leading, |el, leading| el.child(leading))
+        .child(dot)
+        .child(title)
+        .child(pill_badge(
+            task.protocol.label(),
+            palette.text_2,
+            palette.surface_2,
+        ))
+        .when_some(task.tag.clone(), |el, tag| {
+            let (fg, bg) = tag_colors(&tag);
+            el.child(pill_badge(tag, fg, bg))
+        })
+}
+
+fn render_mirror_count(task: &TaskItem, t: &I18n, palette: RisukoPalette) -> Option<Div> {
+    (task.mirrors.len() > 1).then(|| {
+        let label = t.t_args(
+            "task.mirror-sources",
+            &[("count", &task.mirrors.len().to_string())],
+        );
+        pill_badge(label, palette.text_2, palette.surface_2)
+    })
+}
+
 fn render_row_header(
     props: &TaskRowProps<'_>,
     group: &SharedString,
@@ -668,74 +760,35 @@ fn render_row_header(
     let should_pulse = props.motion == RowMotion::Live
         && matches!(task.status, TaskStatus::Active { seeding: false })
         && (task.download_speed > 0 || task.upload_speed > 0);
-    let display_name = if task.name.is_empty() {
-        t.t("task.get-task-name")
-    } else {
-        task.name.clone()
-    };
-    let name_tip = SharedString::from(display_name.clone());
-    let dot = pulsing_dot(
-        div()
-            .w(px(8.))
-            .h(px(8.))
-            .rounded_full()
-            .flex_shrink_0()
-            .bg(task.status.dot_color(&palette)),
-        SharedString::from(format!("dot-{}", task.gid)),
-        should_pulse,
-        cx,
-    );
-    let mut header = h_flex()
+    let display_name = task_display_name(task, t);
+    let name_tip = display_name.clone();
+    let (geometry, gid) = (props.geometry.clone(), task.gid.clone());
+    let handle = props.reorder.clone().and_then(|(page, index)| {
+        render_drag_handle(props, page, index, group, t, palette, dispatch)
+    });
+    let title = row_title(display_name, palette)
+        .id(SharedString::from(format!("task-name-{}", task.gid)))
+        .tooltip(move |w, cx| Tooltip::new(name_tip.clone()).build(w, cx))
+        .tooltip_show_delay(Duration::from_millis(300))
+        .on_prepaint(move |bounds, _, _| geometry.set_title(&gid, bounds))
+        .into_any_element();
+    h_flex()
         .flex_row_dir(cx)
         .items_center()
         .justify_between()
-        .gap(px(8.))
-        .child(
-            h_flex()
-                .flex_row_dir(cx)
-                .items_center()
-                .gap(px(7.))
-                .flex_1()
-                .min_w_0()
-                .when_some(
-                    props.reorder.clone().and_then(|(page, index)| {
-                        render_drag_handle(props, page, index, group, t, palette, dispatch)
-                    }),
-                    |el, handle| el.child(handle),
-                )
-                .child(dot)
-                .child(
-                    div()
-                        .id(SharedString::from(format!("task-name-{}", task.gid)))
-                        .min_w_0()
-                        .truncate()
-                        .text_size(sp(13.))
-                        .font_medium()
-                        .text_color(palette.text_1)
-                        .tooltip(move |w, cx| Tooltip::new(name_tip.clone()).build(w, cx))
-                        .tooltip_show_delay(Duration::from_millis(300))
-                        .child(display_name),
-                )
-                .child(pill_badge(
-                    task.protocol.label(),
-                    palette.text_2,
-                    palette.surface_2,
-                ))
-                .when_some(task.tag.clone(), |el, tag| {
-                    let (fg, bg) = tag_colors(&tag);
-                    el.child(pill_badge(tag, fg, bg))
-                }),
-        )
-        .child(actions);
-
-    if task.mirrors.len() > 1 {
-        let count_lbl = t.t_args(
-            "task.mirror-sources",
-            &[("count", &task.mirrors.len().to_string())],
-        );
-        header = header.child(pill_badge(count_lbl, palette.text_2, palette.surface_2));
-    }
-    header
+        .gap(gap::PEER)
+        .child(render_row_identity(
+            task,
+            handle,
+            render_row_dot(task, should_pulse, palette, cx),
+            title,
+            palette,
+            cx,
+        ))
+        .child(actions)
+        .when_some(render_mirror_count(task, t, palette), |el, count| {
+            el.child(count)
+        })
 }
 
 fn mirror_row_view(
@@ -767,7 +820,7 @@ fn mirror_row_view(
     let mut meta = h_flex()
         .flex_row_dir(cx)
         .items_center()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .text_size(sp(10.5))
         .font_features(tabular_nums())
         .text_color(palette.text_3)
@@ -785,7 +838,7 @@ fn mirror_row_view(
             .child(
                 h_flex()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(gap::BOUND)
                     .child(Icon::new(IconName::ArrowDown).size(px(10.)))
                     .child(ltr_value(
                         loc,
@@ -799,7 +852,7 @@ fn mirror_row_view(
                         task.gid
                     )))
                     .items_center()
-                    .gap(px(2.))
+                    .gap(gap::BOUND)
                     .tooltip(move |w, cx| Tooltip::new(conn_tip.clone()).build(w, cx))
                     .tooltip_show_delay(Duration::from_millis(300))
                     .child(Icon::new(IconName::Network).size(px(10.)))
@@ -807,13 +860,13 @@ fn mirror_row_view(
             );
     }
     v_flex()
-        .gap(px(3.))
+        .gap(gap::BOUND)
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .text_size(sp(11.))
                 .child(
                     div()
@@ -859,13 +912,13 @@ fn render_selected_mirrors(
     let mut sub = v_flex()
         .id(SharedString::from(format!("mirror-list-{}", task.gid)))
         .on_click(|_, _, cx| cx.stop_propagation())
-        .mt(px(4.))
-        .pt(px(6.))
-        .ps(px(14.), cx)
+        .mt(gap::BOUND)
+        .pt(gap::PEER)
+        .ps(inset::CARD, cx)
         .border_t_1()
         .border_color(palette.border)
         .max_h(px(168.))
-        .gap(px(6.));
+        .gap(gap::PEER);
     for (idx, m) in task.mirrors.iter().enumerate() {
         sub = sub.child(mirror_row_view(idx, m, task, t, palette, cx));
     }
@@ -964,39 +1017,52 @@ fn attach_drop_handlers(
         })
 }
 
+pub fn row_radius(density: TaskDensity) -> Pixels {
+    match density {
+        TaskDensity::Card => px(8.),
+        TaskDensity::Compact => px(6.),
+    }
+}
+
+fn pad_row<E: Styled>(row: E, density: TaskDensity) -> E {
+    match density {
+        TaskDensity::Card => row.px(inset::CARD).py(inset::WELL),
+        TaskDensity::Compact => row.px(inset::WELL).py(inset::CONTROL),
+    }
+}
+
+fn paint_row<E: Styled>(row: E, density: TaskDensity, selected: bool, palette: RisukoPalette) -> E {
+    let row = row.rounded(row_radius(density));
+    match (density, selected) {
+        (TaskDensity::Card, true) => row
+            .border_1()
+            .bg(palette.primary_soft)
+            .border_color(palette.primary_selected_border),
+        (TaskDensity::Card, false) => row
+            .border_1()
+            .bg(palette.surface_1)
+            .border_color(palette.border),
+        (TaskDensity::Compact, true) => row
+            .border_b_1()
+            .bg(palette.primary_soft)
+            .border_color(palette.border),
+        (TaskDensity::Compact, false) => row.border_b_1().border_color(palette.border),
+    }
+}
+
 fn style_row_surface(
     row: Stateful<Div>,
     density: TaskDensity,
     selected: bool,
     palette: RisukoPalette,
 ) -> Stateful<Div> {
-    if density == TaskDensity::Card {
-        row.px(px(14.))
-            .py(px(11.))
-            .rounded(px(8.))
-            .border_1()
-            .bg(if selected {
-                palette.primary_soft
-            } else {
-                palette.surface_1
-            })
-            .border_color(if selected {
-                palette.primary_selected_border
-            } else {
-                palette.border
-            })
-            .when(!selected, |el| {
-                el.hover(|s| s.border_color(palette.border_strong))
-            })
-    } else {
-        row.px(px(12.))
-            .py(px(9.))
-            .rounded(px(6.))
-            .border_b_1()
-            .border_color(palette.border)
-            .when(selected, |el| el.bg(palette.primary_soft))
-            .when(!selected, |el| el.hover(|s| s.bg(palette.surface_1)))
-    }
+    let row = paint_row(pad_row(row, density), density, selected, palette);
+    row.when(!selected, |el| {
+        el.hover(move |s| match density {
+            TaskDensity::Card => s.border_color(palette.border_strong),
+            TaskDensity::Compact => s.bg(palette.surface_1),
+        })
+    })
 }
 
 fn attach_row_click(
@@ -1038,6 +1104,104 @@ fn attach_row_click(
     })
 }
 
+fn render_row_body(
+    props: &RowFaceProps<'_>,
+    header: Div,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let task = props.task;
+    let bt_files = render_bt_files(
+        task,
+        props.files_collapsed,
+        t,
+        palette,
+        dispatch,
+        window,
+        cx,
+    );
+    let mirror_list = render_selected_mirrors(task, props.selected, t, palette, window, cx);
+    let dot_column = px(8.) + gap::PEER;
+    let indent = if props.has_handle {
+        HANDLE_SIZE + gap::PEER + dot_column
+    } else {
+        dot_column
+    };
+    let win_w = window.viewport_size().width;
+    v_flex()
+        .gap(gap::PEER)
+        .w_full()
+        .child(header)
+        .child(
+            v_flex()
+                .ps(indent, cx)
+                .gap(gap::BOUND)
+                .child(smooth_progress_bar(
+                    SharedString::from(format!("row-bar-{}", task.gid)),
+                    task.progress(),
+                    task.status.bar_color(&palette),
+                    4.,
+                    palette,
+                    window,
+                    cx,
+                ))
+                .child(render_meta_line(task, win_w, t, palette, cx)),
+        )
+        .when_some(mirror_list, |el, mirrors| el.child(mirrors))
+        .when_some(bt_files, |el, files| el.child(files))
+}
+
+pub fn render_row_face(
+    props: &RowFaceProps<'_>,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    window: &mut Window,
+    cx: &mut App,
+) -> RowFace {
+    let task = props.task;
+    let name = task_display_name(task, t);
+    let title = row_title(name.clone(), palette)
+        .opacity(0.)
+        .when_some(props.title_width, |el, w| el.w(w).flex_shrink_0())
+        .into_any_element();
+    let leading = props
+        .has_handle
+        .then(|| div().size(HANDLE_SIZE).flex_shrink_0().into_any_element());
+    let header = h_flex()
+        .flex_row_dir(cx)
+        .items_center()
+        .justify_between()
+        .gap(gap::PEER)
+        .min_h(HEADER_HEIGHT)
+        .child(render_row_identity(
+            task,
+            leading,
+            render_row_dot(task, false, palette, cx),
+            title,
+            palette,
+            cx,
+        ))
+        .when_some(render_mirror_count(task, t, palette), |el, count| {
+            el.child(count)
+        });
+    let body = render_row_body(props, header, t, palette, dispatch, window, cx);
+    let content = match props.density {
+        TaskDensity::Card => pad_row(div().border_1(), props.density),
+        TaskDensity::Compact => pad_row(div().border_b_1(), props.density),
+    };
+    RowFace {
+        name,
+        surface: paint_row(div(), props.density, props.selected, palette),
+        content: content
+            .border_color(gpui_kit::transparent_black())
+            .child(body),
+    }
+}
+
 pub fn render_task_row(
     props: TaskRowProps<'_>,
     t: &I18n,
@@ -1072,46 +1236,23 @@ pub fn render_task_row(
         cx,
     );
 
-    let bt_files = render_bt_files(
-        task,
-        props.files_collapsed,
+    let header = render_row_header(&props, &group, actions, t, palette, dispatch, cx);
+    let body = render_row_body(
+        &RowFaceProps {
+            task,
+            selected: props.selected,
+            files_collapsed: props.files_collapsed,
+            density: props.density,
+            has_handle: props.reorder.is_some() && task.status.reorder_group().is_some(),
+            title_width: None,
+        },
+        header,
         t,
         palette,
         dispatch,
         window,
         cx,
     );
-    let mirror_list = render_selected_mirrors(task, props.selected, t, palette, window, cx);
-    let indent_px = if props.reorder.is_some() && task.status.reorder_group().is_some() {
-        px(33.)
-    } else {
-        px(15.)
-    };
-    let win_w = window.viewport_size().width;
-
-    let body = v_flex()
-        .gap(px(6.))
-        .w_full()
-        .child(render_row_header(
-            &props, &group, actions, t, palette, dispatch, cx,
-        ))
-        .child(
-            v_flex()
-                .ps(indent_px, cx)
-                .gap(px(5.))
-                .child(smooth_progress_bar(
-                    SharedString::from(format!("row-bar-{}", task.gid)),
-                    task.progress(),
-                    task.status.bar_color(&palette),
-                    4.,
-                    palette,
-                    window,
-                    cx,
-                ))
-                .child(render_meta_line(task, win_w, t, palette, cx)),
-        )
-        .when_some(mirror_list, |el, mirrors| el.child(mirrors))
-        .when_some(bt_files, |el, files| el.child(files));
 
     let base = div()
         .id(SharedString::from(format!("task-row-{}", task.gid)))
@@ -1135,7 +1276,7 @@ pub fn render_task_row(
             row = attach_drop_handlers(row, &task.gid, target_group, palette, dispatch);
         }
     }
-    row.child(body)
+    row.child(body).test_support()
 }
 
 #[cfg(test)]

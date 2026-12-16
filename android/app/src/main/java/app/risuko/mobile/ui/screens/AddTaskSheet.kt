@@ -58,6 +58,8 @@ import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.ui.RisukoIcons
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -148,8 +150,8 @@ fun AddTaskSheet(
                     .fillMaxWidth()
                     .weight(1f, fill = false)
                     .verticalScroll(scrollState)
-                    .padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .padding(horizontal = Inset.Dialog),
+                verticalArrangement = Arrangement.spacedBy(Gap.Group),
             ) {
                 Text(state.t("task.new-task", "New Task"), style = MaterialTheme.typography.titleLarge)
 
@@ -166,7 +168,7 @@ fun AddTaskSheet(
                 ) { currentTab ->
                     Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(Gap.Peer),
                     ) {
                         when (currentTab) {
                             0 -> {
@@ -220,13 +222,13 @@ fun AddTaskSheet(
                                     ) {
                                         if (magnetBusy) {
                                             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                                            Spacer(Modifier.width(6.dp))
+                                            Spacer(Modifier.width(Gap.Peer))
                                         }
                                         Text(state.t("app.mobile.preview-magnet", "Preview magnet"))
                                     }
                                 }
                                 if (magnetFiles.isNotEmpty()) {
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
                                         magnetFiles.take(10).forEach { Text(it, style = MaterialTheme.typography.labelSmall) }
                                     }
                                 }
@@ -283,7 +285,7 @@ fun AddTaskSheet(
                                             strokeWidth = 2.dp,
                                             color = MaterialTheme.colorScheme.onPrimary,
                                         )
-                                        Spacer(Modifier.width(8.dp))
+                                        Spacer(Modifier.width(Gap.Peer))
                                     }
                                     Text(state.t("app.mobile.parse-curl", "Parse cURL"))
                                 }
@@ -319,7 +321,7 @@ fun AddTaskSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                            .padding(horizontal = Inset.Card, vertical = Inset.Well),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -355,7 +357,7 @@ fun AddTaskSheet(
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(Gap.Group),
                     ) {
                         OutlinedTextField(value = outName, onValueChange = { outName = it }, label = { Text(state.t("task.task-out", "File name")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         OutlinedTextField(value = renamePattern, onValueChange = { renamePattern = it }, label = { Text(state.t("app.mobile.rename-pattern", "Batch rename pattern (e.g. ep_(01+1).mp4)")) }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -372,14 +374,14 @@ fun AddTaskSheet(
             }
 
             HorizontalDivider(
-                modifier = Modifier.padding(top = 8.dp),
+                modifier = Modifier.padding(top = Gap.Peer),
                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
             )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    .padding(horizontal = Inset.Dialog, vertical = Gap.Group),
+                horizontalArrangement = Arrangement.spacedBy(Gap.Peer, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 TextButton(onClick = onDismiss, enabled = !submitBusy) {
@@ -463,7 +465,7 @@ fun AddTaskSheet(
                             strokeWidth = 2.dp,
                             color = MaterialTheme.colorScheme.onPrimary,
                         )
-                        Spacer(Modifier.width(8.dp))
+                        Spacer(Modifier.width(Gap.Peer))
                     }
                     Text(state.t("task.clipboard-download-accept", "Download"))
                 }

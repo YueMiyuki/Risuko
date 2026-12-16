@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+use std::cell::Cell;
+#[cfg(target_os = "macos")]
 use std::hash::{Hash, Hasher};
 #[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 use super::os_services::updates_via_package_manager;
 #[cfg(target_os = "macos")]
-use super::speedometer::{render_speedometer_rgba, render_tray_template_rgba};
+use super::speedometer::{render_speedometer_rgba, render_tray_template_rgba, speed_text_width};
 use super::{ShellBus, ShellCommand};
 
 #[cfg(not(target_os = "macos"))]
@@ -47,6 +49,8 @@ pub struct TrayGlobal {
     last_speeds: Mutex<(u64, u64, bool)>,
     #[cfg(target_os = "macos")]
     last_icon_hash: Mutex<u64>,
+    #[cfg(target_os = "macos")]
+    speed_text_width: Cell<u32>,
 }
 
 impl Global for TrayGlobal {}
@@ -166,7 +170,7 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, show_speedometer: bool) 
 
     #[cfg(target_os = "macos")]
     let initial_icon = if show_speedometer {
-        let (rgba, w, h) = render_speedometer_rgba(0, 0, false);
+        let (rgba, w, h) = render_speedometer_rgba(0, 0, false, speed_text_width(0, 0, 0));
         Icon::from_rgba(rgba, w, h).unwrap_or_else(|_| base_icon.clone())
     } else {
         base_icon.clone()
@@ -201,6 +205,8 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, show_speedometer: bool) 
                 last_speeds: Mutex::new((0, 0, false)),
                 #[cfg(target_os = "macos")]
                 last_icon_hash: Mutex::new(0),
+                #[cfg(target_os = "macos")]
+                speed_text_width: Cell::new(0),
             });
             update_tray_speed(cx, 0, 0, false, show_speedometer, t);
         }
@@ -288,8 +294,14 @@ pub fn update_tray_speed(
             if *last_hash != hash {
                 *last_hash = hash;
                 if show_speedometer {
+                    let text_w = speed_text_width(
+                        download_speed,
+                        upload_speed,
+                        global.speed_text_width.get(),
+                    );
+                    global.speed_text_width.set(text_w);
                     let (rgba, w, h) =
-                        render_speedometer_rgba(download_speed, upload_speed, active);
+                        render_speedometer_rgba(download_speed, upload_speed, active, text_w);
                     if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
                         let _ = global.tray.set_icon_with_as_template(Some(icon), true);
                     }

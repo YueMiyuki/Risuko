@@ -9,8 +9,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.ui.theme.Gap
 
 @Composable
 fun LegalGateDialog(
@@ -23,7 +23,7 @@ fun LegalGateDialog(
         onDismissRequest = {},
         title = { Text(state.t("app.legal-title", "Welcome to Risuko")) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                 Text(
                     text = state.t(
                         "app.legal-body",
@@ -31,7 +31,7 @@ fun LegalGateDialog(
                     ),
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                     TextButton(onClick = { onOpenExternalUrl("https://risuko.app/legal/terms") }) {
                         Text(state.t("app.legal-terms", "Terms of Service"))
                     }

@@ -1,5 +1,5 @@
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,8 @@ use super::model::{filter_title_key, sort_label_key, BackgroundRefreshMode, Task
 use super::motion::{
     inline_presence, mo_enter, popover_presence, risuko_ease_out, smooth_px, EnterPreset,
 };
+use super::shared_element::RowGeometry;
+use super::spacing::{gap, inset, page_inset};
 use super::task_row::{render_task_row, DraggedTasks, ReorderPage, RowMotion, TaskRowProps};
 use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::widgets::{
@@ -59,7 +61,9 @@ pub struct TasksViewProps<'a> {
     pub open_menu: Option<TaskToolbarMenu>,
     pub refresh_spin_at: Option<Instant>,
     pub action_loading_text: Option<&'a str>,
-    pub inline_detail: Option<AnyElement>,
+    pub detail_slot: Pixels,
+    pub away_gid: Option<&'a str>,
+    pub geometry: &'a RowGeometry,
 }
 
 pub(super) fn page_tasks(tasks: &[TaskItem], page: usize, page_size: usize) -> &[TaskItem] {
@@ -133,13 +137,13 @@ fn render_total_progress_pill(
         h_flex()
             .flex_row_dir(cx)
             .h(px(24.))
-            .px(px(8.))
-            .me(px(4.), cx)
+            .px(inset::CONTROL)
+            .me(gap::BOUND, cx)
             .rounded(px(6.))
             .bg(palette.surface_2)
             .opacity(prog_sample.progress.clamp(0.0, 1.0))
             .items_center()
-            .gap(px(4.))
+            .gap(gap::BOUND)
             .text_size(sp(11.))
             .font_features(tabular_nums())
             .child(div().text_color(palette.text_2).child(size_lbl))
@@ -183,7 +187,7 @@ fn render_header_actions(
     h_flex()
         .flex_row_dir(cx)
         .items_center()
-        .gap(px(2.))
+        .gap(gap::BOUND)
         .when_some(total_prog, |row, pill| row.child(pill))
         .child(header_icon_btn(
             "hdr-select-all",
@@ -274,23 +278,19 @@ fn render_header(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let mx = if window.viewport_size().width < px(568.) {
-        px(16.)
-    } else {
-        px(36.)
-    };
+    let mx = page_inset(window.viewport_size().width);
 
     mo_enter(
         h_flex()
             .flex_row_dir(cx)
             .mx(mx)
-            .pt(px(8.))
-            .pb(px(8.))
+            .pt(inset::CONTROL)
+            .pb(inset::CONTROL)
             .border_b_1()
             .border_color(palette.border)
             .items_center()
             .justify_between()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(
                 div()
                     .id("task-filter-title")
@@ -431,7 +431,7 @@ fn render_toolbar_controls(
     h_flex()
         .flex_row_dir(cx)
         .items_center()
-        .gap(px(6.))
+        .gap(gap::PEER)
         .when(show_tag, |row| {
             row.child(dropdown_menu(
                 DropdownSpec {
@@ -516,11 +516,7 @@ fn render_toolbar(
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
-    let mx = if window.viewport_size().width < px(568.) {
-        px(16.)
-    } else {
-        px(36.)
-    };
+    let mx = page_inset(window.viewport_size().width);
     let search_focused = props.search_input.focus_handle(cx).is_focused(window);
     let search_w = smooth_px(
         "task-search-width",
@@ -533,10 +529,10 @@ fn render_toolbar(
     h_flex()
         .flex_row_dir(cx)
         .mx(mx)
-        .py(px(8.))
+        .py(inset::CONTROL)
         .items_center()
         .justify_between()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .flex_wrap()
         .child(
             search_input(props.search_input, palette, 26.)
@@ -570,12 +566,12 @@ fn render_pagination(
     h_flex()
         .flex_row_dir(cx)
         .mx(mx)
-        .py(px(10.))
+        .py(inset::WELL)
         .border_t_1()
         .border_color(palette.border)
         .items_center()
         .justify_center()
-        .gap(px(12.))
+        .gap(gap::GROUP)
         .child(
             UiBtn::new("pagination-prev", t.t("task.pagination-prev"))
                 .disabled(page <= 1)
@@ -609,7 +605,7 @@ struct MarqueeState {
     current: Point<Pixels>,
     base_selected: BTreeSet<String>,
     list_bounds: Option<Bounds<Pixels>>,
-    row_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    geometry: RowGeometry,
     suppress_next_click: Rc<Cell<bool>>,
 }
 
@@ -634,15 +630,7 @@ impl MarqueeState {
 
     fn hits(&self, rect: Bounds<Pixels>) -> Vec<String> {
         let mut selected = self.base_selected.clone();
-        for (gid, b) in self.row_bounds.borrow().iter() {
-            let intersects = rect.left() < b.right()
-                && rect.right() > b.left()
-                && rect.top() < b.bottom()
-                && rect.bottom() > b.top();
-            if intersects {
-                selected.insert(gid.clone());
-            }
-        }
+        selected.extend(self.geometry.touching(rect));
         selected.into_iter().collect()
     }
 }
@@ -762,7 +750,7 @@ fn render_empty_state(
             .flex_1()
             .items_center()
             .justify_center()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(
                 h_flex()
                     .size(px(48.))
@@ -906,6 +894,13 @@ fn attach_marquee_handlers(
     })
 }
 
+fn row_gap(density: TaskDensity) -> Pixels {
+    match density {
+        TaskDensity::Card => gap::PEER,
+        TaskDensity::Compact => gap::BOUND,
+    }
+}
+
 fn render_task_list(
     props: &TasksViewProps<'_>,
     current_page: &[TaskItem],
@@ -915,13 +910,10 @@ fn render_task_list(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let mx = if window.viewport_size().width < px(568.) {
-        px(16.)
-    } else {
-        px(36.)
-    };
+    let mx = page_inset(window.viewport_size().width);
     let filtered =
         !props.search_input.read(cx).value().trim().is_empty() || props.selected_tag.is_some();
+    props.geometry.reset();
     if props.tasks.is_empty() {
         return render_empty_state(filtered, t, palette, dispatch, cx);
     }
@@ -934,10 +926,11 @@ fn render_task_list(
         .read(cx)
         .clone();
     let edge = window.use_state(cx, |_, _| DragEdgeScroll::default());
-    let marquee = window.use_state(cx, |_, _| MarqueeState::default());
-    let row_bounds = marquee.read(cx).row_bounds.clone();
+    let marquee = window.use_state(cx, |_, _| MarqueeState {
+        geometry: props.geometry.clone(),
+        ..MarqueeState::default()
+    });
     let suppress_click = marquee.read(cx).suppress_next_click.clone();
-    row_bounds.borrow_mut().clear();
 
     let mut rows = attach_marquee_handlers(
         v_flex()
@@ -958,13 +951,9 @@ fn render_task_list(
         })
     })
     .px(mx)
-    .pt(px(4.))
-    .pb(px(16.))
-    .gap(px(if props.density == TaskDensity::Card {
-        8.
-    } else {
-        2.
-    }));
+    .pt(inset::CHIP)
+    .pb(inset::CARD)
+    .gap(row_gap(props.density));
 
     let row_motion = if props.background_refresh.should_refresh_window(window) {
         RowMotion::Live
@@ -974,7 +963,7 @@ fn render_task_list(
 
     for (index, task) in current_page.iter().enumerate() {
         let gid_b = task.gid.clone();
-        let rb = row_bounds.clone();
+        let geometry = props.geometry.clone();
         let row = render_task_row(
             TaskRowProps {
                 task,
@@ -984,6 +973,7 @@ fn render_task_list(
                 motion: row_motion,
                 reorder: reorder.clone().map(|page| (page, index)),
                 suppress_click: Some(suppress_click.clone()),
+                geometry: props.geometry,
             },
             t,
             palette,
@@ -994,9 +984,15 @@ fn render_task_list(
         let wrapped = div()
             .w_full()
             .on_prepaint(move |bounds, _, _| {
-                rb.borrow_mut().insert(gid_b.clone(), bounds);
+                geometry.set_frame(&gid_b, bounds);
             })
-            .child(row);
+            .child(
+                div()
+                    .when(props.away_gid == Some(task.gid.as_str()), |el| {
+                        el.opacity(0.)
+                    })
+                    .child(row),
+            );
         rows = if cx.reduce_motion() || current_page.len() >= 120 {
             rows.child(wrapped)
         } else {
@@ -1014,7 +1010,9 @@ fn render_task_list(
         };
     }
     let overlay = render_marquee_overlay(&marquee, &scroll, palette, cx);
+    let geometry = props.geometry.clone();
     div()
+        .on_prepaint(move |bounds, _, _| geometry.set_viewport(bounds))
         .relative()
         .flex_1()
         .min_h_0()
@@ -1035,7 +1033,7 @@ pub fn render_tasks_view(
     cx: &mut App,
 ) -> impl IntoElement {
     let win_w = window.viewport_size().width;
-    let mx = if win_w < px(568.) { px(16.) } else { px(36.) };
+    let mx = page_inset(win_w);
     let total = props.tasks.len();
     let page_size = props.page_size.max(1);
     let total_pages = total.div_ceil(page_size).max(1);
@@ -1076,6 +1074,6 @@ pub fn render_tasks_view(
                 .when_some(pagination, |el, p| el.child(p))
                 .when_some(overlay, |el, ov| el.child(ov)),
         )
-        .when_some(props.inline_detail, |el, det| el.child(det))
+        .child(div().w(props.detail_slot).h_full().flex_shrink_0())
         .test_support()
 }

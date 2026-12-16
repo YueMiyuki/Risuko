@@ -46,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 import kotlinx.coroutines.delay
 import org.json.JSONArray
 
@@ -97,7 +99,7 @@ fun HealthScreen(
         SingleChoiceSegmentedButtonRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
+                .padding(horizontal = Inset.Page, vertical = Gap.Bound),
         ) {
             SegmentedButton(
                 selected = section == 0,
@@ -119,20 +121,20 @@ fun HealthScreen(
 
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(Inset.Page),
+                verticalArrangement = Arrangement.spacedBy(Gap.Group),
             ) {
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                     ) {
                         Button(
                             onClick = { viewModel.runHealthChecks(false) },
                             modifier = Modifier.weight(1f),
                         ) {
                             Icon(RisukoIcons.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(Gap.Peer))
                             Text(state.t("app.mobile.quick-check", "Quick check"))
                         }
                         OutlinedButton(
@@ -157,7 +159,7 @@ fun HealthScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(14.dp),
+                                    .padding(Inset.Card),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -191,8 +193,8 @@ fun HealthScreen(
                         val catStatus = cat.optString("status").lowercase()
                         ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                             Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(Inset.Card),
+                                verticalArrangement = Arrangement.spacedBy(Gap.Peer),
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -217,7 +219,7 @@ fun HealthScreen(
                                     val st = c.optString("status").lowercase()
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                                     ) {
                                         Text(
                                             text = "[${state.t("health.statuses.$st", st.uppercase())}]",
@@ -241,15 +243,15 @@ fun HealthScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = Inset.Page, vertical = Gap.Peer),
+                verticalArrangement = Arrangement.spacedBy(Gap.Peer),
             ) {
                 if (state.logFiles.isNotEmpty()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                     ) {
                         for (file in state.logFiles) {
                             val name = file.optString("name")
@@ -266,7 +268,7 @@ fun HealthScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                 ) {
                     for (lvl in listOf(null, "error", "warn", "info", "debug")) {
                         FilterChip(
@@ -295,7 +297,7 @@ fun HealthScreen(
 
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(Gap.Bound),
                 ) {
                     if (state.logEntries.isEmpty()) {
                         item {

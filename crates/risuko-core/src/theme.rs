@@ -15,6 +15,7 @@ pub enum LightColorScheme {
 pub enum DarkColorScheme {
     #[default]
     Default,
+    OledDark,
     CatppuccinMocha,
     CatppuccinMacchiato,
     CatppuccinFrappe,
@@ -35,6 +36,12 @@ pub enum ActiveColorScheme {
 pub enum BuiltInColorScheme {
     Light(LightColorScheme),
     Dark(DarkColorScheme),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemeName {
+    Proper(&'static str),
+    Localized(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,14 +133,14 @@ impl LightColorScheme {
         }
     }
 
-    pub fn label(self) -> Option<&'static str> {
+    pub fn name(self) -> SchemeName {
         match self {
-            Self::Default => None,
-            Self::CatppuccinLatte => Some("Catppuccin Latte"),
-            Self::TokyoNightDay => Some("Tokyo Night Day"),
-            Self::NordLight => Some("Nord Light"),
-            Self::GruvboxLight => Some("Gruvbox Light"),
-            Self::RosePineDawn => Some("Rosé Pine Dawn"),
+            Self::Default => SchemeName::Localized("preferences.color-scheme-default"),
+            Self::CatppuccinLatte => SchemeName::Proper("Catppuccin Latte"),
+            Self::TokyoNightDay => SchemeName::Proper("Tokyo Night Day"),
+            Self::NordLight => SchemeName::Proper("Nord Light"),
+            Self::GruvboxLight => SchemeName::Proper("Gruvbox Light"),
+            Self::RosePineDawn => SchemeName::Proper("Rosé Pine Dawn"),
         }
     }
 
@@ -150,8 +157,9 @@ impl LightColorScheme {
 }
 
 impl DarkColorScheme {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Default,
+        Self::OledDark,
         Self::CatppuccinMocha,
         Self::CatppuccinMacchiato,
         Self::CatppuccinFrappe,
@@ -164,6 +172,7 @@ impl DarkColorScheme {
     pub fn id(self) -> &'static str {
         match self {
             Self::Default => "default",
+            Self::OledDark => "oled-dark",
             Self::CatppuccinMocha => "catppuccin-mocha",
             Self::CatppuccinMacchiato => "catppuccin-macchiato",
             Self::CatppuccinFrappe => "catppuccin-frappe",
@@ -176,6 +185,7 @@ impl DarkColorScheme {
 
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "oled-dark" => Self::OledDark,
             "catppuccin" | "catppuccin-mocha" => Self::CatppuccinMocha,
             "catppuccin-macchiato" => Self::CatppuccinMacchiato,
             "catppuccin-frappe" => Self::CatppuccinFrappe,
@@ -187,22 +197,24 @@ impl DarkColorScheme {
         }
     }
 
-    pub fn label(self) -> Option<&'static str> {
+    pub fn name(self) -> SchemeName {
         match self {
-            Self::Default => None,
-            Self::CatppuccinMocha => Some("Catppuccin Mocha"),
-            Self::CatppuccinMacchiato => Some("Catppuccin Macchiato"),
-            Self::CatppuccinFrappe => Some("Catppuccin Frappé"),
-            Self::TokyoNightStorm => Some("Tokyo Night Storm"),
-            Self::Nord => Some("Nord"),
-            Self::GruvboxDark => Some("Gruvbox Dark"),
-            Self::RosePine => Some("Rosé Pine"),
+            Self::Default => SchemeName::Localized("preferences.theme-dark"),
+            Self::OledDark => SchemeName::Localized("preferences.color-scheme-oled-dark"),
+            Self::CatppuccinMocha => SchemeName::Proper("Catppuccin Mocha"),
+            Self::CatppuccinMacchiato => SchemeName::Proper("Catppuccin Macchiato"),
+            Self::CatppuccinFrappe => SchemeName::Proper("Catppuccin Frappé"),
+            Self::TokyoNightStorm => SchemeName::Proper("Tokyo Night Storm"),
+            Self::Nord => SchemeName::Proper("Nord"),
+            Self::GruvboxDark => SchemeName::Proper("Gruvbox Dark"),
+            Self::RosePine => SchemeName::Proper("Rosé Pine"),
         }
     }
 
     pub fn seed(self) -> PaletteSeed {
         match self {
             Self::Default => DEFAULT_DARK,
+            Self::OledDark => OLED_DARK,
             Self::CatppuccinMocha => CATPPUCCIN_MOCHA,
             Self::CatppuccinMacchiato => CATPPUCCIN_MACCHIATO,
             Self::CatppuccinFrappe => CATPPUCCIN_FRAPPE,
@@ -223,10 +235,11 @@ impl ActiveColorScheme {
         }
     }
 
-    pub fn is_default(self) -> bool {
+    pub fn uses_house_accents(self) -> bool {
         matches!(
             self,
-            Self::Light(LightColorScheme::Default) | Self::Dark(DarkColorScheme::Default)
+            Self::Light(LightColorScheme::Default)
+                | Self::Dark(DarkColorScheme::Default | DarkColorScheme::OledDark)
         )
     }
 
@@ -264,10 +277,10 @@ impl BuiltInColorScheme {
         }
     }
 
-    pub fn label(self) -> Option<&'static str> {
+    pub fn name(self) -> SchemeName {
         match self {
-            Self::Light(s) => s.label(),
-            Self::Dark(s) => s.label(),
+            Self::Light(s) => s.name(),
+            Self::Dark(s) => s.name(),
         }
     }
 
@@ -488,6 +501,9 @@ impl CustomColorScheme {
         }
         if c.accent != base.primary {
             seed.primary = c.accent;
+            if base.chart_download == base.primary {
+                seed.chart_download = c.accent;
+            }
             seed.on_accent = readable_on(c.accent, base.on_accent);
         }
         if c.danger != base.danger {
@@ -575,22 +591,22 @@ const DEFAULT_LIGHT: PaletteSeed = PaletteSeed {
     danger: 0xef4444,
     seeding: 0xa78bfa,
     scheduled: 0x38bdf8,
-    chart_download: 0x14b8a6,
-    chart_upload: 0xfb923c,
+    chart_download: 0x619eff,
+    chart_upload: 0x5c5f66,
 };
 
 const DEFAULT_DARK: PaletteSeed = PaletteSeed {
     is_dark: true,
-    bg: 0x111111,
-    surface_1: 0x161616,
-    surface_2: 0x1e1e1e,
-    card: 0x161616,
-    popover: 0x1e1e1e,
+    bg: 0x16161d,
+    surface_1: 0x1c1c25,
+    surface_2: 0x262631,
+    card: 0x1c1c25,
+    popover: 0x262631,
     border_rgba: 0xffffff14,
     border_strong_rgba: 0xffffff29,
-    text_1: 0xececec,
-    text_2: 0xa3a3a3,
-    text_3: 0x6f6f6f,
+    text_1: 0xececf3,
+    text_2: 0xa6a6b5,
+    text_3: 0x7a7a8c,
     primary: 0x619eff,
     on_accent: 0xffffff,
     danger_fg: 0xffffff,
@@ -599,8 +615,21 @@ const DEFAULT_DARK: PaletteSeed = PaletteSeed {
     danger: 0xef4444,
     seeding: 0xa78bfa,
     scheduled: 0x38bdf8,
-    chart_download: 0x14b8a6,
-    chart_upload: 0xfb923c,
+    chart_download: 0x619eff,
+    chart_upload: 0xa6a6b5,
+};
+
+const OLED_DARK: PaletteSeed = PaletteSeed {
+    bg: 0x000000,
+    surface_1: 0x0b0b0b,
+    surface_2: 0x161616,
+    card: 0x0b0b0b,
+    popover: 0x161616,
+    text_1: 0xececec,
+    text_2: 0xa3a3a3,
+    text_3: 0x6f6f6f,
+    chart_upload: 0xa3a3a3,
+    ..DEFAULT_DARK
 };
 
 const CATPPUCCIN_LATTE: PaletteSeed = PaletteSeed {
@@ -907,6 +936,20 @@ mod tests {
             let custom = ActiveColorScheme::Dark(scheme).to_custom();
             assert_eq!(custom.seed(), scheme.seed());
             assert!(custom.is_dark());
+        }
+    }
+
+    #[test]
+    fn dark_is_eigengrau_and_oled_dark_is_true_black() {
+        let active = |cfg| SchemePolarity::Dark.active_from_config(&cfg);
+        let dark = active(json!({}));
+        assert_eq!(dark, active(json!({ "color-scheme-dark": "default" })));
+        assert_eq!(dark.seed().bg, 0x16161d);
+        let oled = active(json!({ "color-scheme-dark": "oled-dark" }));
+        assert_eq!(oled, ActiveColorScheme::Dark(DarkColorScheme::OledDark));
+        assert_eq!(oled.seed().bg, 0x000000);
+        for scheme in DarkColorScheme::ALL {
+            assert_eq!(DarkColorScheme::parse(scheme.id()), scheme);
         }
     }
 

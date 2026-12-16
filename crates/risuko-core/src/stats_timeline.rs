@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Datelike, Days, LocalResult, NaiveDate, TimeZone, Timelike};
+use chrono::{DateTime, Datelike, Days, Local, LocalResult, NaiveDate, TimeZone, Timelike};
 use risuko_engine::engine::stats::{
-    DownloadStatsQuery, DownloadStatsView, ProtocolSpeedPoint, ProtocolTotal,
+    DownloadStatsQuery, DownloadStatsView, ProtocolSpeedPoint, ProtocolTotal, SPEED_RETENTION_SECS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -419,6 +419,182 @@ where
     }
 }
 
+const DAY_SECS: i64 = 24 * 60 * 60;
+const HOURLY_MAX_SPAN: i64 = 2 * DAY_SECS;
+const DAILY_MAX_SPAN: i64 = 62 * DAY_SECS;
+const UNTRIMMED_MONTHS: usize = 13;
+
+#[derive(Clone, Debug, Default)]
+pub struct ReceivedBreakdown {
+    pub buckets: Vec<StatsPeriodBucket>,
+    pub protocol_totals: Vec<ProtocolTotal>,
+}
+
+pub fn received_breakdown(raw: &DownloadStatsView, start: i64, end: i64) -> ReceivedBreakdown {
+    received_breakdown_at(raw, start, end, &Local::now())
+}
+
+fn received_breakdown_at<Tz: TimeZone>(
+    raw: &DownloadStatsView,
+    start: i64,
+    end: i64,
+    now: &DateTime<Tz>,
+) -> ReceivedBreakdown
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let tz = now.timezone();
+    let (start, end) = (start.min(end), start.max(end));
+    let span = end - start;
+    // Minute samples are pruned after a year, only the monthly totals remain
+    let has_samples = start >= now.timestamp() - SPEED_RETENTION_SECS;
+    let slots = if has_samples && span <= HOURLY_MAX_SPAN {
+        hourly_slots(raw, start, end, &tz)
+    } else if has_samples && span <= DAILY_MAX_SPAN {
+        daily_slots(raw, start, end, &tz)
+    } else {
+        monthly_slots(raw, start, end, &tz)
+    };
+
+    let mut totals: BTreeMap<String, u64> = raw
+        .speed
+        .iter()
+        .flat_map(|pt| &pt.protocols)
+        .map(|p| (p.protocol.clone(), 0))
+        .collect();
+    let mut buckets = Vec::with_capacity(slots.len());
+    for (key, label, map) in slots {
+        for (protocol, bytes) in &map {
+            *totals.entry(protocol.clone()).or_default() += bytes;
+        }
+        let protocols = sort_protocol_totals(map);
+        buckets.push(StatsPeriodBucket {
+            key,
+            label,
+            total: protocols.iter().map(|p| p.received_bytes).sum(),
+            protocols,
+        });
+    }
+    ReceivedBreakdown {
+        buckets,
+        protocol_totals: sort_protocol_totals(totals),
+    }
+}
+
+type PeriodSlot = (String, String, BTreeMap<String, u64>);
+
+fn add_received(map: &mut BTreeMap<String, u64>, protocols: &[ProtocolSpeedPoint]) {
+    for p in protocols.iter().filter(|p| p.received_bytes > 0) {
+        *map.entry(p.protocol.clone()).or_default() += p.received_bytes;
+    }
+}
+
+fn hourly_slots<Tz: TimeZone>(
+    raw: &DownloadStatsView,
+    start: i64,
+    end: i64,
+    tz: &Tz,
+) -> Vec<PeriodSlot>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let into_hour = tz
+        .timestamp_opt(start, 0)
+        .single()
+        .map_or(0, |dt| i64::from(dt.minute()) * 60 + i64::from(dt.second()));
+    let first = start - into_hour;
+    let mut slots: Vec<PeriodSlot> = (0..=(end - first) / 3600)
+        .filter_map(|i| tz.timestamp_opt(first + i * 3600, 0).single())
+        .map(|dt| {
+            (
+                dt.format("%Y-%m-%d %H:%M").to_string(),
+                dt.format("%H:%M").to_string(),
+                BTreeMap::new(),
+            )
+        })
+        .collect();
+    for pt in &raw.speed {
+        let idx = usize::try_from((pt.minute - first).div_euclid(3600));
+        if let Some(slot) = idx.ok().and_then(|i| slots.get_mut(i)) {
+            add_received(&mut slot.2, &pt.protocols);
+        }
+    }
+    slots
+}
+
+fn daily_slots<Tz: TimeZone>(
+    raw: &DownloadStatsView,
+    start: i64,
+    end: i64,
+    tz: &Tz,
+) -> Vec<PeriodSlot> {
+    let day_of = |secs: i64| tz.timestamp_opt(secs, 0).single().map(|dt| dt.date_naive());
+    let (Some(first), Some(last)) = (day_of(start), day_of(end)) else {
+        return Vec::new();
+    };
+    let mut slots: Vec<PeriodSlot> = first
+        .iter_days()
+        .take_while(|day| *day <= last)
+        .map(|day| {
+            (
+                day.format("%Y-%m-%d").to_string(),
+                day.format("%b %-d").to_string(),
+                BTreeMap::new(),
+            )
+        })
+        .collect();
+    for pt in &raw.speed {
+        let idx = day_of(pt.minute).and_then(|day| usize::try_from((day - first).num_days()).ok());
+        if let Some(slot) = idx.and_then(|i| slots.get_mut(i)) {
+            add_received(&mut slot.2, &pt.protocols);
+        }
+    }
+    slots
+}
+
+fn monthly_slots<Tz: TimeZone>(
+    raw: &DownloadStatsView,
+    start: i64,
+    end: i64,
+    tz: &Tz,
+) -> Vec<PeriodSlot> {
+    let month_of = |secs: i64| {
+        tz.timestamp_opt(secs, 0)
+            .single()
+            .map(|dt| (dt.year(), dt.month()))
+    };
+    let (Some(first), Some(last)) = (month_of(start), month_of(end)) else {
+        return Vec::new();
+    };
+    let mut by_month: BTreeMap<&str, &[ProtocolTotal]> = raw
+        .monthly
+        .iter()
+        .map(|m| (m.month.as_str(), m.protocols.as_slice()))
+        .collect();
+    let mut slots: Vec<PeriodSlot> =
+        std::iter::successors(Some(first), |&(y, m)| Some(shift_year_month(y, m, 1)))
+            .take_while(|month| *month <= last)
+            .map(|(y, m)| {
+                let key = format_year_month(y, m);
+                let map = by_month
+                    .remove(key.as_str())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| (p.protocol.clone(), p.received_bytes))
+                    .collect();
+                (key.clone(), key, map)
+            })
+            .collect();
+    if slots.len() > UNTRIMMED_MONTHS {
+        let empty = slots
+            .iter()
+            .take_while(|(_, _, map)| map.is_empty())
+            .count();
+        slots.drain(..empty.min(slots.len() - UNTRIMMED_MONTHS));
+    }
+    slots
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::FixedOffset;
@@ -513,5 +689,93 @@ mod tests {
                 .iter()
                 .all(|s| s.download_speed == 0 && s.upload_speed == 0));
         }
+    }
+
+    fn received_view(
+        samples: &[(i64, &str, u64)],
+        months: &[(&str, &str, u64)],
+    ) -> DownloadStatsView {
+        DownloadStatsView {
+            monthly: months
+                .iter()
+                .map(|(month, protocol, bytes)| MonthlyProtocolTotal {
+                    month: (*month).to_string(),
+                    total: *bytes,
+                    protocols: vec![ProtocolTotal {
+                        protocol: (*protocol).to_string(),
+                        received_bytes: *bytes,
+                    }],
+                })
+                .collect(),
+            speed: samples
+                .iter()
+                .map(|(minute, protocol, bytes)| SpeedPoint {
+                    minute: *minute,
+                    protocols: vec![ProtocolSpeedPoint {
+                        protocol: (*protocol).to_string(),
+                        download_speed: 1,
+                        upload_speed: 0,
+                        received_bytes: *bytes,
+                        samples: 1,
+                    }],
+                })
+                .collect(),
+            protocol_totals: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn received_periods_follow_the_length_of_the_range() {
+        let tz = offset_plus_8();
+        let now = tz.with_ymd_and_hms(2026, 12, 16, 16, 45, 0).unwrap();
+        let end = now.timestamp();
+        let sample = tz.with_ymd_and_hms(2026, 12, 16, 9, 30, 0).unwrap();
+        let raw = received_view(
+            &[(sample.timestamp(), "http", 300), (end, "torrent", 0)],
+            &[("2026-12", "http", 9_000)],
+        );
+        let filled = |days: i64| {
+            let view = received_breakdown_at(&raw, end - days * DAY_SECS, end, &now);
+            let hit: Vec<(String, u64)> = view
+                .buckets
+                .iter()
+                .filter(|b| b.total > 0)
+                .map(|b| (b.label.clone(), b.total))
+                .collect();
+            (view.buckets.len(), hit, view.protocol_totals)
+        };
+
+        let (hours, hit, totals) = filled(1);
+        assert_eq!((hours, hit), (25, vec![("09:00".to_string(), 300)]));
+        let totals: Vec<(&str, u64)> = totals
+            .iter()
+            .map(|p| (p.protocol.as_str(), p.received_bytes))
+            .collect();
+        assert_eq!(totals, [("http", 300), ("torrent", 0)]);
+
+        let (days, hit, _) = filled(30);
+        assert_eq!((days, hit), (31, vec![("Dec 16".to_string(), 300)]));
+        let (months, hit, _) = filled(365);
+        assert_eq!((months, hit), (13, vec![("2026-12".to_string(), 9_000)]));
+    }
+
+    #[test]
+    fn received_periods_use_monthly_totals_once_samples_are_gone() {
+        let tz = offset_plus_8();
+        let now = tz.with_ymd_and_hms(2026, 12, 16, 0, 0, 0).unwrap();
+        let start = tz
+            .with_ymd_and_hms(2024, 3, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp();
+        let raw = received_view(&[], &[("2024-03", "http", 70), ("2026-10", "ftp", 5)]);
+
+        let old = received_breakdown_at(&raw, start, start + 7 * DAY_SECS, &now);
+        assert_eq!(old.buckets.len(), 1);
+        assert_eq!(old.buckets[0].total, 70);
+
+        let late = received_view(&[], &[("2026-10", "ftp", 5)]);
+        let trimmed = received_breakdown_at(&late, start, now.timestamp(), &now);
+        assert_eq!(trimmed.buckets.len(), UNTRIMMED_MONTHS);
+        assert_eq!(trimmed.buckets[0].label, "2025-12");
     }
 }

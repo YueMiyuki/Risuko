@@ -2,19 +2,22 @@ mod activity;
 mod files;
 mod general;
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::base::{ElementExt as _, LogicalStyledExt as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, uniform_list, AnyElement, App, Context, Div, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, px, uniform_list, AnyElement, App, Bounds, Context, Div, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
@@ -26,6 +29,7 @@ use crate::ui::model::{
     BackgroundRefreshMode, DesktopConfig, TaskDetailModel, TaskItem, TaskStatus, TaskToggleOp,
 };
 use crate::ui::motion::{mo_enter, EnterPreset};
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_outcome, spawn_core_result, CoreOutcome};
 use crate::ui::widgets::{card_box, pill_badge, segmented_tabs, IconBtn, SegTabItem, UiBtn};
@@ -52,6 +56,12 @@ impl DetailTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderTitle {
+    Shown,
+    Travelling,
+}
+
 pub struct TaskDetailPanel {
     pub(super) core: Arc<RisukoCore>,
     gid: String,
@@ -65,6 +75,8 @@ pub struct TaskDetailPanel {
     save_seq: u64,
     saving_files: Option<u64>,
     inline_mode: bool,
+    header_title: HeaderTitle,
+    title_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     poll_running: bool,
     closed: bool,
     background_refresh: BackgroundRefreshMode,
@@ -122,6 +134,8 @@ impl TaskDetailPanel {
             save_seq: 0,
             saving_files: None,
             inline_mode: false,
+            header_title: HeaderTitle::Shown,
+            title_bounds: Rc::default(),
             poll_running: false,
             closed: false,
             background_refresh,
@@ -147,8 +161,17 @@ impl TaskDetailPanel {
         self.model.as_ref().and_then(|m| m.task.copy_uri.clone())
     }
 
-    pub fn set_inline_mode(&mut self, inline: bool) {
+    pub fn set_presentation(&mut self, inline: bool, title: HeaderTitle) {
         self.inline_mode = inline;
+        self.header_title = title;
+    }
+
+    pub fn title_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.title_bounds.get()
+    }
+
+    pub fn task(&self) -> Option<&TaskItem> {
+        self.model.as_ref().map(|m| &m.task)
     }
 
     pub fn set_background_refresh(&mut self, mode: BackgroundRefreshMode) {
@@ -321,7 +344,7 @@ impl TaskDetailPanel {
         cx: &mut Context<Self>,
     ) -> Div {
         let all = task.trackers.join("\n");
-        let mut col = v_flex().gap(px(8.)).child(
+        let mut col = v_flex().gap(gap::PEER).child(
             h_flex().justify_end().child(
                 UiBtn::new("copy-all-trackers", t.t("task.copy-link"))
                     .icon(IconName::Copy)
@@ -339,8 +362,8 @@ impl TaskDetailPanel {
             col = col.child(
                 div()
                     .id(SharedString::from(format!("detail-tracker-{idx}")))
-                    .px(px(10.))
-                    .py(px(6.))
+                    .px(inset::WELL)
+                    .py(inset::CONTROL)
                     .rounded(px(6.))
                     .bg(palette.surface_1)
                     .border_1()
@@ -363,18 +386,18 @@ impl TaskDetailPanel {
     }
 
     fn render_peer_card(p: &crate::ui::model::PeerItem, palette: RisukoPalette, cx: &App) -> Div {
-        let mut card = card_box(palette).p(px(10.)).gap(px(4.)).child(
+        let mut card = card_box(palette).p(inset::WELL).gap(gap::BOUND).child(
             h_flex()
                 .flex_row_dir(cx)
                 .justify_between()
                 .items_center()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .text_size(sp(12.))
                 .child(
                     h_flex()
                         .flex_row_dir(cx)
                         .items_center()
-                        .gap(px(6.))
+                        .gap(gap::PEER)
                         .min_w_0()
                         .child(
                             div()
@@ -413,7 +436,7 @@ impl TaskDetailPanel {
         if p.download_speed > 0 || p.upload_speed > 0 {
             card = card.child(
                 h_flex()
-                    .gap(px(10.))
+                    .gap(gap::PEER)
                     .text_size(sp(11.))
                     .font_features(tabular_nums())
                     .text_color(palette.text_2)
@@ -433,7 +456,7 @@ impl TaskDetailPanel {
     ) -> AnyElement {
         if model.peers.is_empty() {
             return v_flex()
-                .py(px(24.))
+                .py(inset::EMPTY)
                 .items_center()
                 .child(
                     div()
@@ -461,7 +484,7 @@ impl TaskDetailPanel {
                                 .map(|p| {
                                     div()
                                         .w_full()
-                                        .pb(px(6.))
+                                        .pb(gap::PEER)
                                         .child(Self::render_peer_card(p, pal, cx))
                                 })
                                 .collect()
@@ -471,7 +494,7 @@ impl TaskDetailPanel {
                 )
                 .into_any_element();
         }
-        let mut col = v_flex().gap(px(6.));
+        let mut col = v_flex().gap(gap::PEER);
         for p in &model.peers {
             col = col.child(Self::render_peer_card(p, palette, cx));
         }
@@ -520,7 +543,7 @@ impl TaskDetailPanel {
         let mut row = h_flex()
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(4.))
+            .gap(gap::BOUND)
             .child(self.detail_toggle_btn(task, t, palette));
         if task.status.can_edit() {
             let (d, g) = (self.dispatch.clone(), task.gid.clone());
@@ -609,7 +632,7 @@ impl TaskDetailPanel {
             .w_full()
             .items_center()
             .justify_between()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(div().when(dirty, |el| {
                 el.child(
                     UiBtn::new("detail-files-discard", t.t("app.reset"))
@@ -651,37 +674,43 @@ impl TaskDetailPanel {
             })
             .unwrap_or_else(|| t.t("task.task-detail-title"));
         let name_tip = SharedString::from(header_name.clone());
+        let title_bounds = self.title_bounds.clone();
         let status_badge = self.model.as_ref().map(|m| {
             let col = m.task.status.dot_color(&palette);
             pill_badge(m.task.status.badge_text(), col, col.opacity(0.12))
         });
         h_flex()
             .flex_row_dir(cx)
-            .px(px(16.))
-            .py(px(12.))
+            .px(inset::CARD)
+            .py(inset::WELL)
             .border_b_1()
             .border_color(palette.border)
             .items_center()
             .justify_between()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 h_flex()
                     .flex_row_dir(cx)
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(
                         div()
                             .id("detail-header-name")
                             .min_w_0()
                             .truncate()
+                            .relative()
                             .text_size(sp(14.))
                             .font_semibold()
                             .text_color(palette.text_1)
+                            .when(self.header_title == HeaderTitle::Travelling, |el| {
+                                el.opacity(0.)
+                            })
                             .tooltip(move |w, cx| Tooltip::new(name_tip.clone()).build(w, cx))
                             .tooltip_show_delay(Duration::from_millis(300))
-                            .child(header_name),
+                            .child(header_name)
+                            .on_prepaint(move |bounds, _, _| title_bounds.set(Some(bounds))),
                     )
                     .when_some(status_badge, |el, b| el.child(b)),
             )
@@ -772,11 +801,10 @@ impl Render for TaskDetailPanel {
         v_flex()
             .w_full()
             .h_full()
-            .bg(palette.bg)
             .border_s(px(1.), cx)
             .border_color(palette.border)
             .child(self.render_header(&t, palette, cx))
-            .child(div().px(px(16.)).py(px(10.)).child(segmented_tabs(
+            .child(div().px(inset::CARD).py(inset::WELL).child(segmented_tabs(
                 "detail-tab-pill",
                 active_idx,
                 tab_items,
@@ -790,16 +818,16 @@ impl Render for TaskDetailPanel {
                     div()
                         .id("detail-body-scroll")
                         .size_full()
-                        .px(px(16.))
-                        .pb(px(14.))
+                        .px(inset::CARD)
+                        .pb(inset::CARD)
                         .child(body)
                         .overflow_y_scrollbar(),
                 ),
             )
             .child(
                 div()
-                    .px(px(16.))
-                    .py(px(10.))
+                    .px(inset::CARD)
+                    .py(inset::WELL)
                     .border_t_1()
                     .border_color(palette.border)
                     .child(self.render_footer(&t, palette, cx)),

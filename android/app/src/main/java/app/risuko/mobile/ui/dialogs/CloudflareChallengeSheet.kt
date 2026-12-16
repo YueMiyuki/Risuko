@@ -23,9 +23,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.CloudflareChallengeModel
 import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -46,8 +47,8 @@ fun CloudflareChallengeSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = Inset.Dialog, vertical = Gap.Group),
+            verticalArrangement = Arrangement.spacedBy(Gap.Group),
         ) {
             Text(
                 text = state.t("task.cloudflare-title", "Site Verification Required"),
@@ -114,7 +115,7 @@ fun CloudflareChallengeSheet(
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
             ) {
                 if (challenge.host.isNotBlank()) {
                     TextButton(onClick = onSkipHost) {
@@ -138,7 +139,7 @@ fun CloudflareChallengeSheet(
                     Text(state.t("task.cloudflare-retry", "Retry"))
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(Gap.Section))
         }
     }
 }

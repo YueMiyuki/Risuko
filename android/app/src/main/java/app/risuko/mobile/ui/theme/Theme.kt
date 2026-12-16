@@ -47,22 +47,26 @@ val RisukoDarkColors = darkColorScheme(
     onSecondary = Color(0xFF302E41),
     secondaryContainer = Color(0xFF464459),
     onSecondaryContainer = Color(0xFFE4E0F9),
-    background = Color(0xFF141218),
-    onBackground = Color(0xFFE6E1E9),
-    surface = Color(0xFF141218),
-    onSurface = Color(0xFFE6E1E9),
-    surfaceContainerLow = Color(0xFF1C1B20),
-    surfaceContainer = Color(0xFF201F25),
-    surfaceContainerHigh = Color(0xFF2B292F),
+    background = Color(0xFF16161D),
+    onBackground = Color(0xFFECECF3),
+    surface = Color(0xFF16161D),
+    onSurface = Color(0xFFECECF3),
+    surfaceContainerLowest = Color(0xFF111117),
+    surfaceContainerLow = Color(0xFF1C1C25),
+    surfaceContainer = Color(0xFF20202A),
+    surfaceContainerHigh = Color(0xFF262631),
+    surfaceContainerHighest = Color(0xFF31313D),
     outline = Color(0xFF928F99),
     outlineVariant = Color(0xFF47464F),
     error = Color(0xFFFFB4AB),
 )
 
+val CardRadius = 20.dp
+
 val RisukoShapes = Shapes(
     small = RoundedCornerShape(12.dp),
     medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(20.dp),
+    large = RoundedCornerShape(CardRadius),
     extraLarge = RoundedCornerShape(28.dp),
 )
 

@@ -23,6 +23,7 @@ use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
+use crate::ui::spacing::{gap, inset, page_inset};
 
 use super::motion::{mo_enter, rtl_icon, spinning_icon, EnterPreset};
 use super::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
@@ -382,9 +383,9 @@ impl ShareView {
 
     fn render_login_gate(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
         card_box(palette)
-            .p(px(32.))
+            .p(inset::EMPTY)
             .items_center()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(
                 h_flex()
                     .size(px(48.))
@@ -438,10 +439,10 @@ impl ShareView {
         let url_cp = url.clone();
         let mono = mono_font_family();
         v_flex()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .when_some(qr_box, |col, qr| {
                 col.child(
-                    v_flex().items_center().gap(px(6.)).child(qr).child(
+                    v_flex().items_center().gap(gap::PEER).child(qr).child(
                         div()
                             .text_size(sp(11.5))
                             .text_color(palette.text_3)
@@ -451,7 +452,7 @@ impl ShareView {
             })
             .child(
                 v_flex()
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(
                         div()
                             .text_size(sp(11.5))
@@ -463,7 +464,7 @@ impl ShareView {
                         h_flex()
                             .flex_row_dir(cx)
                             .items_center()
-                            .gap(px(10.))
+                            .gap(gap::PEER)
                             .child(
                                 div()
                                     .font_family(mono)
@@ -492,7 +493,7 @@ impl ShareView {
             .when(!url.is_empty(), |col| {
                 col.child(
                     v_flex()
-                        .gap(px(4.))
+                        .gap(gap::BOUND)
                         .child(
                             div()
                                 .text_size(sp(11.5))
@@ -503,14 +504,14 @@ impl ShareView {
                         .child(
                             h_flex()
                                 .flex_row_dir(cx)
-                                .gap(px(6.))
+                                .gap(gap::PEER)
                                 .items_center()
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .px(px(10.))
-                                        .py(px(6.))
+                                        .px(inset::WELL)
+                                        .py(inset::CONTROL)
                                         .rounded(px(6.))
                                         .bg(palette.bg)
                                         .border_1()
@@ -566,23 +567,23 @@ impl ShareView {
             .then(|| render_path_badge(&tr.path, "active-path", t, palette, cx))
             .flatten();
 
-        let mut card = card_box(palette).p(px(20.)).gap(px(14.)).child(
+        let mut card = card_box(palette).p(inset::CARD).gap(gap::GROUP).child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
                 .justify_between()
-                .gap(px(12.))
+                .gap(gap::GROUP)
                 .child(
                     h_flex()
                         .flex_row_dir(cx)
                         .items_center()
-                        .gap(px(10.))
+                        .gap(gap::GROUP)
                         .min_w_0()
                         .child(status_ic)
                         .child(
                             v_flex()
                                 .min_w_0()
-                                .gap(px(2.))
+                                .gap(gap::BOUND)
                                 .child(
                                     div()
                                         .text_size(sp(13.5))
@@ -631,7 +632,7 @@ impl ShareView {
     }
 
     fn render_staged_list(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
-        let mut staged_list = v_flex().w_full().gap(px(6.));
+        let mut staged_list = v_flex().w_full().gap(gap::PEER);
         for (idx, item) in self.staged.iter().enumerate() {
             let name = item
                 .path
@@ -647,20 +648,20 @@ impl ShareView {
             staged_list = staged_list.child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .px(px(10.))
-                    .py(px(6.))
+                    .px(inset::WELL)
+                    .py(inset::CONTROL)
                     .rounded(px(6.))
                     .bg(palette.bg)
                     .border_1()
                     .border_color(palette.border)
                     .justify_between()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
                             .items_center()
-                            .gap(px(8.))
+                            .gap(gap::PEER)
                             .min_w_0()
                             .child(Icon::new(ic).size(px(15.)).text_color(palette.text_3))
                             .child(
@@ -699,8 +700,8 @@ impl ShareView {
         };
 
         card_box(palette)
-            .p(px(20.))
-            .gap(px(14.))
+            .p(inset::CARD)
+            .gap(gap::GROUP)
             .child(section_heading(
                 IconName::Upload,
                 t.t("share.send-title"),
@@ -711,14 +712,14 @@ impl ShareView {
             .child(
                 v_flex()
                     .w_full()
-                    .p(px(16.))
+                    .p(inset::WELL)
                     .rounded(px(8.))
                     .bg(palette.bg)
                     .border_1()
                     .border_dashed()
                     .border_color(palette.border_strong)
                     .items_center()
-                    .gap(px(10.))
+                    .gap(gap::GROUP)
                     .when(!has_staged, |box_el| {
                         box_el
                             .child(
@@ -741,7 +742,7 @@ impl ShareView {
                         h_flex()
                             .flex_row_dir(cx)
                             .items_center()
-                            .gap(px(8.))
+                            .gap(gap::PEER)
                             .child(
                                 UiBtn::new("share-send-files", t.t("share.add-files"))
                                     .icon(IconName::FilePlus)
@@ -765,7 +766,7 @@ impl ShareView {
                     .flex_row_dir(cx)
                     .items_center()
                     .justify_end()
-                    .gap(px(12.))
+                    .gap(gap::GROUP)
                     .when(has_staged, |row| {
                         row.child(div().text_size(sp(12.)).text_color(palette.text_3).child(
                             t.t_args(
@@ -804,8 +805,8 @@ impl ShareView {
         let mono = mono_font_family();
 
         card_box(palette)
-            .p(px(20.))
-            .gap(px(12.))
+            .p(inset::CARD)
+            .gap(gap::GROUP)
             .child(section_heading(
                 IconName::Download,
                 t.t("share.receive-title"),
@@ -817,7 +818,7 @@ impl ShareView {
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(
                         div()
                             .flex_1()
@@ -861,21 +862,21 @@ impl ShareView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let receiving = self.busy == ShareBusy::Receiving;
-        let mut preview = v_flex().gap(px(4.));
+        let mut preview = v_flex().gap(gap::BOUND);
         for f in &session.files {
             preview = preview.child(
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
                     .justify_between()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .text_size(sp(12.))
                     .text_color(palette.text_2)
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
                             .items_center()
-                            .gap(px(6.))
+                            .gap(gap::BOUND)
                             .min_w_0()
                             .child(
                                 Icon::new(IconName::File)
@@ -895,12 +896,12 @@ impl ShareView {
         }
         mo_enter(
             v_flex()
-                .p(px(14.))
+                .p(inset::WELL)
                 .rounded(px(8.))
                 .bg(palette.bg)
                 .border_1()
                 .border_color(palette.primary)
-                .gap(px(10.))
+                .gap(gap::GROUP)
                 .child(
                     div()
                         .text_size(sp(13.))
@@ -921,7 +922,7 @@ impl ShareView {
                     h_flex()
                         .flex_row_dir(cx)
                         .justify_end()
-                        .gap(px(8.))
+                        .gap(gap::PEER)
                         .child(
                             UiBtn::new("share-incoming-cancel", t.t("share.cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| this.clear_pending(cx)))
@@ -964,7 +965,7 @@ impl ShareView {
             .flex_row_dir(cx)
             .flex_shrink_0()
             .items_center()
-            .gap(px(4.))
+            .gap(gap::BOUND)
             .when_some(dest_dir, |row, dir| {
                 row.child(
                     IconBtn::new(
@@ -1033,8 +1034,8 @@ impl ShareView {
 
         h_flex()
             .flex_row_dir(cx)
-            .py(px(10.))
-            .gap(px(10.))
+            .py(inset::WELL)
+            .gap(gap::GROUP)
             .items_start()
             .when(!is_first, |r| r.border_t_1().border_color(palette.border))
             .child(
@@ -1051,7 +1052,7 @@ impl ShareView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(5.))
+                    .gap(gap::BOUND)
                     .child(
                         div()
                             .text_size(sp(13.))
@@ -1065,7 +1066,7 @@ impl ShareView {
                             .flex_row_dir(cx)
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(gap::PEER)
                             .text_size(sp(11.5))
                             .child(
                                 div()
@@ -1162,7 +1163,7 @@ impl ShareView {
             (SlideDir::Back, false) | (SlideDir::Forward, true) => EnterPreset::SlideRight,
         };
 
-        let mut col = v_flex().gap(px(18.)).child(tabs).child(mo_enter(
+        let mut col = v_flex().gap(gap::SECTION).child(tabs).child(mo_enter(
             tab_body,
             SharedString::from(format!("share-tab-body-{:?}", self.tab)),
             enter_preset,
@@ -1181,8 +1182,8 @@ impl ShareView {
             }
             col = col.child(
                 card_box(palette)
-                    .p(px(18.))
-                    .gap(px(10.))
+                    .p(inset::CARD)
+                    .gap(gap::GROUP)
                     .child(section_heading(
                         IconName::ArrowRightLeft,
                         t.t("share.transfers"),
@@ -1216,9 +1217,9 @@ impl Render for ShareView {
             .w_full()
             .max_w(px(760.))
             .mx_auto()
-            .px(px(28.))
-            .py(px(24.))
-            .gap(px(18.))
+            .px(page_inset(window.viewport_size().width))
+            .py(inset::CARD)
+            .gap(gap::SECTION)
             .child(if !auth.is_logged_in {
                 self.render_login_gate(&t, palette, cx)
             } else {
@@ -1260,7 +1261,7 @@ fn section_heading(
     h_flex()
         .flex_row_dir(cx)
         .items_start()
-        .gap(px(10.))
+        .gap(gap::GROUP)
         .child(
             h_flex()
                 .size(px(30.))
@@ -1274,7 +1275,7 @@ fn section_heading(
         .child(
             v_flex()
                 .min_w_0()
-                .gap(px(2.))
+                .gap(gap::BOUND)
                 .child(
                     div()
                         .text_size(sp(14.))
@@ -1354,9 +1355,9 @@ fn render_path_badge(
             .id(SharedString::from(id.to_string()))
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(4.))
-            .px(px(6.))
-            .py(px(2.))
+            .gap(gap::BOUND)
+            .px(inset::CONTROL)
+            .py(inset::CHIP)
             .rounded(px(4.))
             .bg(bg)
             .border_1()
@@ -1385,7 +1386,7 @@ fn render_qr_box(qr: Arc<QrMatrix>, palette: RisukoPalette) -> Div {
     let cell = (180.0 / side as f32).floor().max(2.0);
     let total_px = cell * side as f32;
     div()
-        .p(px(10.))
+        .p(inset::WELL)
         .rounded(px(8.))
         .bg(gpui_kit::white())
         .border_1()

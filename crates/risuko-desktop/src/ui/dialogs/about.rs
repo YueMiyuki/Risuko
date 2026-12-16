@@ -15,6 +15,7 @@ use risuko_core::utils::format::current_year;
 use crate::shell::os_services;
 use crate::ui::action::{Dispatch, ModalAction, WorkspaceAction};
 use crate::ui::motion::risuko_ease_out;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::widgets::{pill_badge, BtnSize, IconBtn, UiBtn};
 
@@ -64,7 +65,7 @@ fn render_about_footer(
 ) -> gpui_kit::Div {
     let year = current_year();
     let d_brand = dispatch.clone();
-    let mut links = h_flex().flex_row_dir(cx).gap(px(12.)).items_center();
+    let mut links = h_flex().flex_row_dir(cx).gap(gap::GROUP).items_center();
     for (id, label, url) in [
         (
             "about-gh",
@@ -110,9 +111,9 @@ fn render_about_footer(
         .flex_row_dir(cx)
         .justify_between()
         .items_center()
-        .gap(px(12.))
-        .px(px(22.))
-        .py(px(12.))
+        .gap(gap::GROUP)
+        .px(inset::DIALOG)
+        .py(inset::WELL)
         .bg(palette.surface_1)
         .border_t_1()
         .border_color(palette.border)
@@ -199,36 +200,40 @@ fn render_about_header(
     h_flex()
         .flex_row_dir(cx)
         .relative()
-        .pt(px(22.))
-        .pb(px(18.))
-        .ps(px(22.), cx)
-        .pe(px(44.), cx)
+        .pt(inset::DIALOG)
+        .pb(inset::CARD)
+        .ps(inset::DIALOG, cx)
+        .pe(inset::WELL + px(28.) + gap::BOUND, cx)
         .items_center()
-        .gap(px(14.))
+        .gap(gap::GROUP)
         .overflow_hidden()
         .border_b_1()
         .border_color(palette.border)
         .child(
-            div().absolute().top(px(12.)).inset_e(px(12.), cx).child(
-                IconBtn::new("about-close-x", IconName::X)
-                    .tooltip(t.t("window.close"))
-                    .on_click(move |_, w, cx| {
-                        d_cls(WorkspaceAction::Modal(ModalAction::Close), w, cx);
-                    })
-                    .render(palette),
-            ),
+            div()
+                .absolute()
+                .top(inset::WELL)
+                .inset_e(inset::WELL, cx)
+                .child(
+                    IconBtn::new("about-close-x", IconName::X)
+                        .tooltip(t.t("window.close"))
+                        .on_click(move |_, w, cx| {
+                            d_cls(WorkspaceAction::Modal(ModalAction::Close), w, cx);
+                        })
+                        .render(palette),
+                ),
         )
         .child(logo_box)
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(4.))
+                .gap(gap::BOUND)
                 .child(
                     h_flex()
                         .flex_row_dir(cx)
                         .items_center()
-                        .gap(px(8.))
+                        .gap(gap::PEER)
                         .child(
                             div()
                                 .text_size(sp(20.))
@@ -265,7 +270,7 @@ fn render_about_specs(
     } else {
         engine_version
     };
-    let mut chips = h_flex().flex_row_dir(cx).flex_wrap().gap(px(5.));
+    let mut chips = h_flex().flex_row_dir(cx).flex_wrap().gap(gap::BOUND);
     for feat in enabled_features {
         chips = chips
             .child(pill_badge(feat.clone(), palette.text_2, palette.surface_2).font_family(mono));
@@ -280,8 +285,8 @@ fn render_about_specs(
                 .flex_row_dir(cx)
                 .justify_between()
                 .items_center()
-                .px(px(12.))
-                .py(px(9.))
+                .px(inset::WELL)
+                .py(inset::CONTROL)
                 .text_size(sp(12.))
                 .child(
                     div()
@@ -299,9 +304,9 @@ fn render_about_specs(
         .when(!enabled_features.is_empty(), |box_el| {
             box_el.child(
                 v_flex()
-                    .px(px(12.))
-                    .py(px(9.))
-                    .gap(px(6.))
+                    .px(inset::WELL)
+                    .py(inset::CONTROL)
+                    .gap(gap::PEER)
                     .border_t_1()
                     .border_dashed()
                     .border_color(palette.border)
@@ -341,9 +346,9 @@ pub fn render_about_dialog(
         .child(render_about_header(version, t, palette, dispatch, cx))
         .child(
             v_flex()
-                .px(px(22.))
-                .py(px(16.))
-                .gap(px(14.))
+                .px(inset::DIALOG)
+                .py(inset::CARD)
+                .gap(gap::GROUP)
                 .child(render_about_specs(
                     props.engine_version,
                     props.enabled_features,
@@ -355,7 +360,7 @@ pub fn render_about_dialog(
                     h_flex()
                         .flex_row_dir(cx)
                         .w_full()
-                        .gap(px(8.))
+                        .gap(gap::PEER)
                         .when(show_updater, |row| {
                             row.child(
                                 div().flex_1().child(

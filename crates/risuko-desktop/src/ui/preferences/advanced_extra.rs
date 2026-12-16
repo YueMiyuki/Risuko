@@ -18,6 +18,7 @@ use serde_json::json;
 
 use crate::shell::{protocol_handlers, ShellBus, ShellCommand};
 use crate::ui::motion::rtl_icon;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
 use crate::ui::widgets::{pill_badge, BtnSize, IconBtn, UiBtn};
@@ -38,7 +39,7 @@ impl PreferencesView {
     ) -> Div {
         let body = v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(field_column(
                 t.t("preferences.ed2k-server"),
                 Some(t.t("preferences.ed2k-server-tips")),
@@ -97,7 +98,7 @@ impl PreferencesView {
     ) -> Div {
         let body = v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(
                 fields_row(cx)
                     .child(field_column(
@@ -160,9 +161,9 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .py(px(8.))
+            .gap(gap::PEER)
+            .px(inset::WELL)
+            .py(inset::CONTROL)
             .rounded(px(6.))
             .bg(if vault_on {
                 palette.success_soft
@@ -200,7 +201,7 @@ impl PreferencesView {
             );
 
         let logins = saved_logins(&self.sinks);
-        let mut body = v_flex().w_full().gap(px(8.)).child(vault_row);
+        let mut body = v_flex().w_full().gap(gap::PEER).child(vault_row);
         if logins.is_empty() {
             body = body.child(
                 div()
@@ -215,9 +216,9 @@ impl PreferencesView {
                         .flex_row_dir(cx)
                         .w_full()
                         .items_center()
-                        .gap(px(8.))
-                        .px(px(10.))
-                        .py(px(7.))
+                        .gap(gap::PEER)
+                        .px(inset::WELL)
+                        .py(inset::CONTROL)
                         .rounded(px(6.))
                         .bg(palette.surface_1)
                         .border_1()
@@ -285,7 +286,7 @@ impl PreferencesView {
             .render(palette, cx);
         let body = v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(self.draft_checkbox_row(
                 "cb-auto-check-update",
                 "auto-check-update",
@@ -376,7 +377,7 @@ impl PreferencesView {
         );
         let body = v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(field_column(
                 t.t("preferences.rpc-host"),
                 None,
@@ -429,7 +430,7 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .gap(px(6.))
+            .gap(gap::PEER)
             .child(control_input(&self.adv_inputs.rpc_port, palette).flex_1())
             .child(
                 IconBtn::new("roll-rpc-port", IconName::Dices)
@@ -445,7 +446,7 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .gap(px(6.))
+            .gap(gap::PEER)
             .child(
                 control_input(&self.adv_inputs.rpc_secret, palette)
                     .content_type(InputContentType::Password)
@@ -485,11 +486,11 @@ impl PreferencesView {
         h_flex()
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(
                 h_flex()
                     .id("rpc-wiki-link")
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .items_center()
                     .cursor_pointer()
                     .text_size(sp(11.5))
@@ -546,7 +547,7 @@ impl PreferencesView {
         };
         let mut body = v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(self.draft_checkbox_row(
                 "cb-pbh-enable",
                 "pbh-enable",
@@ -560,7 +561,7 @@ impl PreferencesView {
                 .flex_row_dir(cx)
                 .w_full()
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(control_input(&self.adv_inputs.pbh_port, palette).flex_1())
                 .child(
                     IconBtn::new("roll-pbh-port", IconName::Dices)
@@ -576,7 +577,7 @@ impl PreferencesView {
                 .flex_row_dir(cx)
                 .w_full()
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(
                     control_input(&self.adv_inputs.pbh_secret, palette)
                         .content_type(InputContentType::Password)
@@ -644,7 +645,7 @@ impl PreferencesView {
                 .flex_row_dir(cx)
                 .w_full()
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(control_input(input, palette).flex_1())
                 .child(
                     IconBtn::new(id, IconName::Dices)
@@ -702,7 +703,7 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut body = v_flex().w_full().gap(px(4.));
+        let mut body = v_flex().w_full().gap(gap::BOUND);
         for (group, _) in protocol_handlers::PROTOCOL_GROUPS {
             let checked = self
                 .default_clients
@@ -743,7 +744,7 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut presets = h_flex().flex_row_dir(cx).flex_wrap().gap(px(6.));
+        let mut presets = h_flex().flex_row_dir(cx).flex_wrap().gap(gap::PEER);
         for &(id, ua) in UA_PRESETS {
             let label = match id {
                 "aria2" => "Aria2",
@@ -764,7 +765,7 @@ impl PreferencesView {
         }
         let body = v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 div()
                     .id("pref-field-UserAgent")
@@ -828,9 +829,9 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .px(px(8.))
-            .py(px(6.))
-            .gap(px(8.))
+            .px(inset::CONTROL)
+            .py(inset::CONTROL)
+            .gap(gap::PEER)
             .border_t_1()
             .border_color(palette.border)
             .text_size(sp(11.5))
@@ -914,9 +915,9 @@ impl PreferencesView {
                     h_flex()
                         .flex_row_dir(cx)
                         .w_full()
-                        .px(px(8.))
-                        .py(px(6.))
-                        .gap(px(8.))
+                        .px(inset::CONTROL)
+                        .py(inset::CONTROL)
+                        .gap(gap::PEER)
                         .bg(palette.surface_2)
                         .text_size(sp(11.))
                         .font_semibold()
@@ -966,7 +967,7 @@ impl PreferencesView {
     ) -> Div {
         let body = v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(control_input(&self.adv_inputs.netrc_path, palette))
             .child(self.draft_checkbox_row(
                 "cb-no-netrc",
@@ -1008,8 +1009,8 @@ impl PreferencesView {
             .w_full()
             .h(px(34.))
             .items_center()
-            .gap(px(4.))
-            .px(px(10.))
+            .gap(gap::BOUND)
+            .px(inset::WELL)
             .rounded(px(6.))
             .bg(palette.surface_1)
             .border_1()
@@ -1062,7 +1063,7 @@ impl PreferencesView {
 
         let body = v_flex()
             .w_full()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(top_row)
             .child(field_column(
                 t.t("preferences.engine-overrides"),
@@ -1098,8 +1099,8 @@ impl PreferencesView {
     ) -> Div {
         v_flex()
             .w_full()
-            .p(px(12.))
-            .gap(px(10.))
+            .p(inset::CARD)
+            .gap(gap::GROUP)
             .rounded(px(8.))
             .bg(palette.danger_soft.opacity(0.45))
             .border_1()
@@ -1108,7 +1109,7 @@ impl PreferencesView {
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(6.))
+                    .gap(gap::PEER)
                     .text_size(sp(12.))
                     .font_semibold()
                     .text_color(palette.danger)

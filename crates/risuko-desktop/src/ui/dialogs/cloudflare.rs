@@ -19,6 +19,7 @@ use risuko_core::RisukoCore;
 use serde_json::{Map, Value};
 
 use crate::ui::motion::directional_icon;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
 use crate::ui::widgets::{pill_badge, BtnSize, ModalFrame, UiBtn};
@@ -353,7 +354,7 @@ impl CloudflareDialogView {
     }
 
     fn render_browser_grid(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
-        let mut grid = v_flex().gap(px(4.));
+        let mut grid = v_flex().gap(gap::BOUND);
         if self.busy == CfBusy::LoadingBrowsers && self.browsers.is_empty() {
             return grid.child(
                 div()
@@ -372,7 +373,7 @@ impl CloudflareDialogView {
         }
         let locked = self.is_busy();
         for pair in self.browsers.chunks(2) {
-            let mut row = h_flex().flex_row_dir(cx).gap(px(4.));
+            let mut row = h_flex().flex_row_dir(cx).gap(gap::BOUND);
             for b in pair {
                 let id = b.id.clone();
                 let selected = self.selected_browser == b.id;
@@ -392,9 +393,9 @@ impl CloudflareDialogView {
                         .flex_row_dir(cx)
                         .items_center()
                         .justify_between()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .py(px(6.))
+                        .gap(gap::PEER)
+                        .px(inset::CONTROL)
+                        .py(inset::CONTROL)
                         .rounded(px(6.))
                         .border_1()
                         .border_color(if selected {
@@ -439,13 +440,13 @@ impl CloudflareDialogView {
         cx: &mut Context<Self>,
     ) -> Div {
         v_flex()
-            .gap(px(4.))
+            .gap(gap::BOUND)
             .child(
                 h_flex()
                     .id("cf-toggle-cookies")
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .cursor_pointer()
                     .text_size(sp(10.5))
                     .text_color(palette.text_2)
@@ -475,8 +476,8 @@ impl CloudflareDialogView {
                     .border_1()
                     .border_color(palette.border)
                     .bg(palette.bg)
-                    .p(px(6.))
-                    .gap(px(2.));
+                    .p(inset::CONTROL)
+                    .gap(gap::BOUND);
                 for c in &imp.cookies {
                     list = list.child(
                         div()
@@ -512,8 +513,8 @@ impl CloudflareDialogView {
         let capturing = self.busy == CfBusy::CapturingUa;
 
         v_flex()
-            .gap(px(8.))
-            .p(px(10.))
+            .gap(gap::PEER)
+            .p(inset::WELL)
             .rounded(px(6.))
             .border_1()
             .border_color(palette.border)
@@ -524,7 +525,7 @@ impl CloudflareDialogView {
                     .flex_row_dir(cx)
                     .items_center()
                     .justify_between()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(
                         div()
                             .text_size(sp(11.5))
@@ -536,7 +537,7 @@ impl CloudflareDialogView {
             )
             .child(
                 v_flex()
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
@@ -585,7 +586,7 @@ impl CloudflareDialogView {
         let has_imported = self.imported.is_some();
         h_flex()
             .flex_row_dir(cx)
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 UiBtn::new("cf-dismiss", t.t("task.task-cloudflare-cancel"))
                     .ghost()
@@ -641,7 +642,7 @@ impl Render for CloudflareDialogView {
         let body = v_flex()
             .id("cf-body-scroll")
             .max_h(max_body_h)
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .when(!self.task_name.is_empty(), |col| {
                 col.child(
                     div()
@@ -670,9 +671,9 @@ impl Render for CloudflareDialogView {
                 col.child(
                     h_flex()
                         .flex_row_dir(cx)
-                        .gap(px(4.))
-                        .px(px(10.))
-                        .py(px(6.))
+                        .gap(gap::BOUND)
+                        .px(inset::WELL)
+                        .py(inset::CONTROL)
                         .rounded(px(6.))
                         .border_1()
                         .border_color(palette.border)
@@ -693,7 +694,7 @@ impl Render for CloudflareDialogView {
             })
             .child(
                 v_flex()
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(
                         div()
                             .text_size(sp(11.))

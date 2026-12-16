@@ -266,7 +266,7 @@ class MainActivity : ComponentActivity() {
 
     private fun setSystemBarsForTheme(darkMode: Boolean) {
         val navScrimLight = Color.rgb(253, 248, 255)
-        val navScrimDark = Color.rgb(20, 18, 24)
+        val navScrimDark = Color.rgb(22, 22, 29)
         val statusBarStyle = if (darkMode) {
             SystemBarStyle.dark(Color.TRANSPARENT)
         } else {

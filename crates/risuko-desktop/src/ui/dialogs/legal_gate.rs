@@ -10,6 +10,7 @@ use risuko_core::i18n::I18n;
 
 use crate::ui::action::{Dispatch, ModalAction, WorkspaceAction};
 use crate::ui::motion::{mo_enter, EnterPreset};
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
 
 pub struct LegalGateFocus<'a> {
@@ -35,9 +36,9 @@ fn legal_link(
         .flex_row_dir(cx)
         .track_focus(focus)
         .items_center()
-        .gap(px(6.))
-        .px(px(14.))
-        .py(px(8.))
+        .gap(gap::BOUND)
+        .px(inset::CARD)
+        .py(inset::CONTROL)
         .rounded(px(6.))
         .border_1()
         .border_color(palette.border)
@@ -88,7 +89,7 @@ pub fn render_legal_gate(
     let card = v_flex()
         .id("legal-gate-card")
         .w(px(440.))
-        .p(px(28.))
+        .p(inset::PAGE)
         .rounded(px(12.))
         .bg(palette.bg)
         .border_1()
@@ -109,7 +110,7 @@ pub fn render_legal_gate(
         )
         .child(
             div()
-                .mt(px(10.))
+                .mt(gap::GROUP)
                 .text_size(sp(14.))
                 .text_color(palette.text_2)
                 .child(t.t("app.legal-body")),
@@ -118,8 +119,8 @@ pub fn render_legal_gate(
             h_flex()
                 .flex_row_dir(cx)
                 .flex_wrap()
-                .mt(px(18.))
-                .gap(px(10.))
+                .mt(gap::SECTION)
+                .gap(gap::GROUP)
                 .child(legal_link(
                     "legal-terms-link",
                     focus.terms,
@@ -144,8 +145,8 @@ pub fn render_legal_gate(
                 .id("legal-accept")
                 .track_focus(focus.agree)
                 .w_full()
-                .mt(px(22.))
-                .py(px(11.))
+                .mt(gap::REGION)
+                .py(inset::WELL)
                 .rounded(px(6.))
                 .bg(palette.primary)
                 .text_color(palette.primary_fg)
@@ -174,7 +175,7 @@ pub fn render_legal_gate(
         .child(
             div()
                 .w_full()
-                .mt(px(12.))
+                .mt(gap::GROUP)
                 .text_center()
                 .text_size(sp(12.))
                 .text_color(palette.text_3)
@@ -185,7 +186,7 @@ pub fn render_legal_gate(
         .id("legal-gate-overlay")
         .absolute()
         .inset_0()
-        .p(px(24.))
+        .p(inset::DIALOG)
         .flex()
         .items_center()
         .justify_center()

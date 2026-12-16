@@ -15,6 +15,7 @@ use risuko_core::utils::format::{format_local_datetime, next_two_am_epoch};
 use risuko_core::RisukoCore;
 
 use crate::ui::dialogs::date_time_picker::{ClearPolicy, DateTimePicker, PastPolicy};
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
 use crate::ui::widgets::{BtnSize, ModalFrame, UiBtn};
@@ -131,7 +132,7 @@ impl Render for ScheduleDialogView {
         let t = self.core.i18n();
         let can_ok = self.can_confirm(cx);
         let body = v_flex()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(
                 div()
                     .text_size(sp(12.))
@@ -151,7 +152,7 @@ impl Render for ScheduleDialogView {
             .child(self.picker.clone());
         let footer = h_flex()
             .flex_row_dir(cx)
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 UiBtn::new("sched-cancel", t.t("app.cancel"))
                     .ghost()
@@ -326,9 +327,9 @@ impl MissedScheduleDialogView {
         h_flex()
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .py(px(8.))
+            .gap(gap::PEER)
+            .px(inset::WELL)
+            .py(inset::CONTROL)
             .rounded(px(6.))
             .border_1()
             .border_color(palette.border)
@@ -337,7 +338,7 @@ impl MissedScheduleDialogView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(2.))
+                    .gap(gap::BOUND)
                     .child(
                         div()
                             .truncate()
@@ -379,7 +380,7 @@ impl Render for MissedScheduleDialogView {
         let mut list = v_flex()
             .id("missed-sched-scroll")
             .max_h(max_h)
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 div()
                     .text_size(sp(12.))
@@ -392,7 +393,7 @@ impl Render for MissedScheduleDialogView {
 
         let footer = h_flex()
             .flex_row_dir(cx)
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 UiBtn::new("missed-dismiss", t.t("task.missed-schedule-dismiss"))
                     .ghost()

@@ -20,6 +20,7 @@ use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
 use serde_json::Value;
 
 use crate::shell::{os_services, windows, ShellBus, ShellCommand};
+use crate::ui::spacing::{gap, inset};
 
 use super::model::{filter_title_key, TaskItem, TaskProtocol, TaskStatus, TaskToggleOp};
 use super::motion::{
@@ -484,7 +485,7 @@ impl FlyoutView {
                     .rounded(px(6.))
                     .items_center()
                     .justify_center()
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .cursor_pointer()
                     .aria_label(title)
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
@@ -506,8 +507,8 @@ impl FlyoutView {
         }
         h_flex()
             .flex_row_dir(cx)
-            .px(px(10.))
-            .py(px(6.))
+            .px(inset::WELL)
+            .py(inset::CONTROL)
             .border_b_1()
             .border_color(palette.border)
             .child(inner)
@@ -547,9 +548,9 @@ impl FlyoutView {
         let name_del = task.name.clone();
         let mut row = h_flex()
             .flex_row_dir(cx)
-            .when(!rtl, |el| el.pl(px(4.)))
-            .when(rtl, |el| el.pr(px(4.)))
-            .gap(px(2.))
+            .when(!rtl, |el| el.pl(inset::CHIP))
+            .when(rtl, |el| el.pr(inset::CHIP))
+            .gap(gap::BOUND)
             .flex_shrink_0()
             .opacity(0.0)
             .group_hover(group_id, |s| s.opacity(1.0));
@@ -630,12 +631,12 @@ impl FlyoutView {
             .id(SharedString::from(format!("fly-item-{gid}")))
             .group(group_id.clone())
             .w_full()
-            .px(px(8.))
-            .py(px(7.))
+            .px(inset::CONTROL)
+            .py(inset::CONTROL)
             .rounded(px(6.))
             .hover(|s| s.bg(palette.surface_1))
             .items_center()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 h_flex()
                     .w(px(28.))
@@ -655,12 +656,12 @@ impl FlyoutView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
                             .justify_between()
-                            .gap(px(6.))
+                            .gap(gap::PEER)
                             .child(
                                 div()
                                     .id(SharedString::from(format!("fly-name-{gid}")))
@@ -701,8 +702,8 @@ impl FlyoutView {
         let add_open = matches!(self.quick_add, QuickAddState::Open { .. });
         h_flex()
             .flex_row_dir(cx)
-            .px(px(10.))
-            .py(px(8.))
+            .px(inset::WELL)
+            .py(inset::CONTROL)
             .border_t_1()
             .border_color(palette.border)
             .bg(palette.surface_1)
@@ -711,7 +712,7 @@ impl FlyoutView {
             .child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(flyout_icon_btn(
                         "flyout-pause",
                         t.t("task.pause-all-task"),
@@ -753,7 +754,7 @@ impl FlyoutView {
             .child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(flyout_icon_btn(
                         "flyout-open-main",
                         t.t("app.show"),
@@ -818,9 +819,9 @@ impl FlyoutView {
                 .relative()
                 .top(px((1.0 - p) * 3.0))
                 .opacity(p)
-                .px(px(10.))
-                .py(px(8.))
-                .gap(px(4.))
+                .px(inset::WELL)
+                .py(inset::CONTROL)
+                .gap(gap::BOUND)
                 .border_t_1()
                 .border_color(palette.border)
                 .bg(palette.surface_1)
@@ -828,7 +829,7 @@ impl FlyoutView {
                     h_flex()
                         .flex_row_dir(cx)
                         .items_center()
-                        .gap(px(6.))
+                        .gap(gap::PEER)
                         .child(
                             div()
                                 .flex_1()
@@ -848,7 +849,7 @@ impl FlyoutView {
                                     )
                                     .disabled(busy || !is_open)
                                     .aria_label(t.t("app.add-task"))
-                                    .px(px(9.))
+                                    .px(inset::CONTROL)
                                     .text_size(sp(12.5))
                                     .when(has_err, |el| {
                                         el.focus_bordered(false).border_color(palette.danger)
@@ -906,9 +907,9 @@ impl Render for FlyoutView {
         let mut list = v_flex()
             .id("flyout-tasks")
             .size_full()
-            .px(px(10.))
-            .py(px(6.))
-            .gap(px(4.));
+            .px(inset::WELL)
+            .py(inset::CONTROL)
+            .gap(gap::BOUND);
 
         if self.tasks.is_empty() {
             list = list.child(render_empty_state(&search_q, &t, palette));
@@ -1088,19 +1089,19 @@ fn render_row_meta(
     h_flex()
         .flex_row_dir(cx)
         .justify_between()
-        .gap(px(6.))
+        .gap(gap::PEER)
         .text_size(sp(10.5))
         .text_color(palette.text_3)
         .child(
             h_flex()
                 .flex_row_dir(cx)
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .when(show_dl, |r| {
                     r.child(
                         h_flex()
                             .flex_row_dir(cx)
                             .items_center()
-                            .gap(px(2.))
+                            .gap(gap::BOUND)
                             .text_color(palette.primary)
                             .child(Icon::new(IconName::ArrowDown).size(px(10.)))
                             .child(dl_txt),
@@ -1111,7 +1112,7 @@ fn render_row_meta(
                         h_flex()
                             .flex_row_dir(cx)
                             .items_center()
-                            .gap(px(2.))
+                            .gap(gap::BOUND)
                             .text_color(palette.success)
                             .child(Icon::new(IconName::ArrowUp).size(px(10.)))
                             .child(ul_txt),
@@ -1251,8 +1252,8 @@ fn render_top_bar(
     h_flex()
         .flex_row_dir(cx)
         .window_control_area(WindowControlArea::Drag)
-        .px(px(12.))
-        .py(px(10.))
+        .px(inset::WELL)
+        .py(inset::WELL)
         .border_b_1()
         .border_color(palette.border)
         .justify_between()
@@ -1261,7 +1262,7 @@ fn render_top_bar(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(
                     div()
                         .text_size(sp(13.))
@@ -1283,7 +1284,7 @@ fn render_top_bar(
                 .id("flyout-speeds")
                 .flex_row_dir(cx)
                 .items_center()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .aria_label(t.t("app.total-transfer-speed"))
                 .text_size(sp(11.))
                 .text_color(palette.text_2)
@@ -1292,7 +1293,7 @@ fn render_top_bar(
                         .id("flyout-dl-speed")
                         .flex_row_dir(cx)
                         .items_center()
-                        .gap(px(2.))
+                        .gap(gap::BOUND)
                         .tooltip(move |w, cx| Tooltip::new(dl_tip.clone()).build(w, cx))
                         .tooltip_show_delay(Duration::from_millis(300))
                         .child(Icon::new(IconName::ArrowDown).size(px(11.)))
@@ -1303,7 +1304,7 @@ fn render_top_bar(
                         .id("flyout-ul-speed")
                         .flex_row_dir(cx)
                         .items_center()
-                        .gap(px(2.))
+                        .gap(gap::BOUND)
                         .tooltip(move |w, cx| Tooltip::new(ul_tip.clone()).build(w, cx))
                         .tooltip_show_delay(Duration::from_millis(300))
                         .child(Icon::new(IconName::ArrowUp).size(px(11.)))
@@ -1342,26 +1343,30 @@ fn render_search_box(
     window: &Window,
     cx: &gpui_kit::App,
 ) -> Div {
-    div().px(px(10.)).pt(px(8.)).pb(px(4.)).child(
-        search_input(input, palette, 30.)
-            .text_size(sp(12.5))
-            .bg(gpui_kit::transparent_black())
-            .focus_bordered(false)
-            .border_color(if input.focus_handle(cx).is_focused(window) {
-                palette.border_strong
-            } else {
-                palette.border
-            }),
-    )
+    div()
+        .px(inset::WELL)
+        .pt(inset::CONTROL)
+        .pb(inset::CHIP)
+        .child(
+            search_input(input, palette, 30.)
+                .text_size(sp(12.5))
+                .bg(gpui_kit::transparent_black())
+                .focus_bordered(false)
+                .border_color(if input.focus_handle(cx).is_focused(window) {
+                    palette.border_strong
+                } else {
+                    palette.border
+                }),
+        )
 }
 
 fn render_empty_state(search_q: &str, t: &I18n, palette: RisukoPalette) -> Div {
     v_flex()
         .flex_1()
-        .py(px(48.))
+        .py(inset::EMPTY)
         .items_center()
         .justify_center()
-        .gap(px(10.))
+        .gap(gap::GROUP)
         .child(
             Icon::new(IconName::Inbox)
                 .size(px(34.))

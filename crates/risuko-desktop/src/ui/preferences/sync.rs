@@ -5,7 +5,7 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::{div, px, Context, Div, ParentElement as _, SharedString, Styled as _, Window};
+use gpui_kit::{div, px, App, Context, Div, ParentElement as _, SharedString, Styled as _, Window};
 use risuko_core::cloud_auth::{normalize_sync_server_url, sends_token_unencrypted};
 use risuko_core::config_keys::EFFECTIVE_SYNC_CATEGORIES;
 use risuko_core::i18n::I18n;
@@ -13,6 +13,7 @@ use risuko_core::utils::format::format_local_datetime_with_secs;
 use serde_json::{json, Value};
 
 use crate::ui::control_input;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{apply_risuko_theme, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
 use crate::ui::widgets::{BtnSize, UiBtn};
@@ -33,6 +34,54 @@ fn visible_sync_category_ids() -> Vec<String> {
         ids.push("stats".to_string());
     }
     ids
+}
+
+fn render_sync_categories_heading(
+    selected_count: usize,
+    t: &I18n,
+    palette: RisukoPalette,
+    cx: &App,
+) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(gap::BOUND)
+        .child(
+            h_flex()
+                .flex_row_dir(cx)
+                .flex_wrap()
+                .items_center()
+                .gap(gap::PEER)
+                .child(
+                    div()
+                        .text_size(sp(12.))
+                        .font_semibold()
+                        .text_color(palette.text_2)
+                        .child(t.t("sync.cloud-sync-categories")),
+                )
+                .child(
+                    div()
+                        .text_size(sp(11.))
+                        .text_color(palette.text_3)
+                        .child(t.t_args(
+                            "sync.cloud-sync-categories-selected",
+                            &[("count", selected_count.to_string().as_str())],
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .text_size(sp(11.))
+                .text_color(palette.text_3)
+                .child(t.t("sync.cloud-sync-categories-description")),
+        )
+}
+
+struct SyncCategories<'a> {
+    logged_in: bool,
+    columns: u16,
+    all: &'a [String],
+    selected: &'a BTreeSet<String>,
 }
 
 impl PreferencesView {
@@ -57,6 +106,7 @@ impl PreferencesView {
 
     pub(super) fn render_sync_tab(
         &self,
+        narrow: bool,
         t: &I18n,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
@@ -64,7 +114,7 @@ impl PreferencesView {
         vec![
             self.render_sync_server_section(t, palette, cx),
             self.render_sync_account_section(t, palette, cx),
-            self.render_sync_settings_section(t, palette, cx),
+            self.render_sync_settings_section(narrow, t, palette, cx),
         ]
     }
 
@@ -89,7 +139,7 @@ impl PreferencesView {
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(6.))
+                    .gap(gap::BOUND)
                     .text_size(sp(11.5))
                     .text_color(palette.text_3)
                     .child(Icon::new(IconName::LoaderCircle).size(px(13.)))
@@ -99,7 +149,7 @@ impl PreferencesView {
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(6.))
+                    .gap(gap::BOUND)
                     .text_size(sp(11.5))
                     .text_color(palette.success)
                     .child(Icon::new(IconName::CircleCheck).size(px(13.)))
@@ -109,7 +159,7 @@ impl PreferencesView {
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(6.))
+                    .gap(gap::BOUND)
                     .text_size(sp(11.5))
                     .text_color(palette.danger)
                     .child(Icon::new(IconName::CircleX).size(px(13.)))
@@ -119,13 +169,13 @@ impl PreferencesView {
 
         let body = v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 h_flex()
                     .flex_row_dir(cx)
                     .w_full()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(control_input(&self.adv_inputs.sync_server, palette).flex_1())
                     .child(
                         UiBtn::new("sync-server-save", t.t("app.save"))
@@ -178,7 +228,7 @@ impl PreferencesView {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .gap(px(12.))
+                .gap(gap::GROUP)
                 .child(
                     div()
                         .text_size(sp(12.5))
@@ -197,7 +247,7 @@ impl PreferencesView {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .gap(px(12.))
+                .gap(gap::GROUP)
                 .child(
                     div()
                         .text_size(sp(12.5))
@@ -230,6 +280,7 @@ impl PreferencesView {
 
     fn render_sync_settings_section(
         &self,
+        narrow: bool,
         t: &I18n,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
@@ -249,7 +300,7 @@ impl PreferencesView {
             .unwrap_or_default();
         let all_cats = visible_sync_category_ids();
 
-        let mut body = v_flex().w_full().gap(px(10.));
+        let mut body = v_flex().w_full().gap(gap::GROUP);
         if !logged_in {
             body = body.child(pref_banner(
                 IconName::CircleAlert,
@@ -284,9 +335,17 @@ impl PreferencesView {
 
         body = body
             .child(auto_row)
-            .child(
-                self.render_sync_categories_picker(logged_in, &all_cats, &selected, t, palette, cx),
-            )
+            .child(self.render_sync_categories_picker(
+                SyncCategories {
+                    logged_in,
+                    columns: if narrow { 2 } else { 3 },
+                    all: &all_cats,
+                    selected: &selected,
+                },
+                t,
+                palette,
+                cx,
+            ))
             .child(self.render_sync_actions_footer(
                 logged_in,
                 !selected.is_empty(),
@@ -314,53 +373,40 @@ impl PreferencesView {
 
     fn render_sync_categories_picker(
         &self,
-        logged_in: bool,
-        all_cats: &[String],
-        selected: &BTreeSet<String>,
+        categories: SyncCategories<'_>,
         t: &I18n,
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let selected_count = selected.len().to_string();
+        let SyncCategories {
+            logged_in,
+            columns,
+            all: all_cats,
+            selected,
+        } = categories;
         let mut cat_header = h_flex()
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .justify_between()
-            .child(
-                v_flex()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(sp(12.))
-                            .font_semibold()
-                            .text_color(palette.text_2)
-                            .child(t.t("sync.cloud-sync-categories")),
-                    )
-                    .child(
-                        div()
-                            .text_size(sp(11.))
-                            .text_color(palette.text_3)
-                            .child(format!(
-                                "{} · {}",
-                                t.t("sync.cloud-sync-categories-description"),
-                                t.t_args(
-                                    "sync.cloud-sync-categories-selected",
-                                    &[("count", selected_count.as_str())]
-                                )
-                            )),
-                    ),
-            );
+            .gap(gap::GROUP)
+            .child(render_sync_categories_heading(
+                selected.len(),
+                t,
+                palette,
+                cx,
+            ));
         if logged_in {
             let cats_all = all_cats.to_vec();
             cat_header = cat_header.child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .gap(px(6.))
+                    .flex_shrink_0()
+                    .gap(gap::PEER)
                     .child(
                         UiBtn::new("sync-select-all", t.t("sync.cloud-sync-select-all"))
                             .ghost()
                             .size(BtnSize::Xs)
+                            .test_support()
                             .on_click(cx.listener(move |v, _, w, cx| {
                                 v.save_immediate_patch(
                                     json!({ "cloud-sync-categories": cats_all }),
@@ -374,6 +420,7 @@ impl PreferencesView {
                         UiBtn::new("sync-deselect-all", t.t("sync.cloud-sync-deselect-all"))
                             .ghost()
                             .size(BtnSize::Xs)
+                            .test_support()
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.save_immediate_patch(
                                     json!({ "cloud-sync-categories": [] }),
@@ -385,11 +432,11 @@ impl PreferencesView {
                     ),
             );
         }
-        let mut cats_grid = h_flex()
-            .flex_row_dir(cx)
+        let mut cats_grid = div()
+            .grid()
+            .grid_cols(columns)
             .w_full()
-            .flex_wrap()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .when(!logged_in, |el| el.opacity(0.55));
         for cat in all_cats {
             let checked = selected.contains(cat);
@@ -414,9 +461,9 @@ impl PreferencesView {
                 });
             cats_grid = cats_grid.child(
                 div()
-                    .w(px(195.))
-                    .px(px(8.))
-                    .py(px(5.))
+                    .min_w_0()
+                    .px(inset::CONTROL)
+                    .py(inset::CHIP)
                     .rounded(px(6.))
                     .bg(palette.surface_1)
                     .border_1()
@@ -426,7 +473,7 @@ impl PreferencesView {
         }
         v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(cat_header)
             .child(cats_grid)
     }
@@ -445,7 +492,7 @@ impl PreferencesView {
         } else {
             t.t("sync.cloud-sync-never")
         };
-        let mut col = v_flex().w_full().gap(px(8.)).child(
+        let mut col = v_flex().w_full().gap(gap::PEER).child(
             div()
                 .text_size(sp(11.5))
                 .text_color(palette.text_3)
@@ -455,7 +502,7 @@ impl PreferencesView {
             if !has_selected {
                 col = col.child(
                     v_flex()
-                        .gap(px(2.))
+                        .gap(gap::BOUND)
                         .child(
                             div()
                                 .text_size(sp(12.))
@@ -481,7 +528,7 @@ impl PreferencesView {
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
-                            .gap(px(8.))
+                            .gap(gap::PEER)
                             .child(
                                 UiBtn::new("sync-push-btn", t.t("sync.cloud-sync-push"))
                                     .primary()
