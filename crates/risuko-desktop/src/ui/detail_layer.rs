@@ -244,6 +244,7 @@ pub fn render_detail_layer(
         docked_frame(div().id("task-detail-panel"), props.mode, dock, props.rtl)
             .bg(palette.bg)
             .child(div().id(CONTENT_ID).size_full().child(panel.clone()))
+            .child(div().absolute().inset_0().occlude())
     });
     let close = dispatch.clone();
     div()

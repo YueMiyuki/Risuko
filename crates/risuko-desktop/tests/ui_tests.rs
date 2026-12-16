@@ -2224,6 +2224,63 @@ fn task_row_flies_into_the_inline_detail_pane_and_back(cx: &mut TestAppContext) 
     detail_flight_case(cx, 1280., dock).expect("inline flight");
 }
 
+fn replaced_pane_case(cx: &mut TestAppContext) -> Step<()> {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true)?;
+    let gids = add_paused_tasks(&core, &["one.iso", "two.iso"])?;
+    let dock = Bounds::new(point(px(900.), px(36.)), size(px(380.), px(764.)));
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1280.), px(800.)),
+        ))),
+        ..Default::default()
+    };
+    let handle = open_workspace(cx, &core, ShellBus::new(), opts)?;
+    let row_ids: Vec<String> = gids.iter().map(|gid| format!("task-row-{gid}")).collect();
+    assert!(wait_until_window(cx, handle, &|w| {
+        row_ids.iter().all(|id| find_bounds(w, id).is_some())
+    }));
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let mut rig = DetailRig { cx, handle };
+    for _ in 0..20 {
+        rig.bounds(&row_ids[0])?;
+        rig.advance(50);
+    }
+
+    let mut rows = Vec::new();
+    for (gid, id) in gids.iter().zip(&row_ids) {
+        rows.push((f32::from(rig.bounds(id)?.top()), gid));
+    }
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rig.click(&format!("detail-{}", rows[0].1))?;
+    rig.advance(400);
+    assert!(near(rig.panel()?, dock), "first pane docked");
+
+    rig.click(&format!("detail-{}", rows[1].1))?;
+    rig.advance(50);
+    let flying = rig.panel()?;
+    let close = point(dock.right() - px(29.), dock.top() + px(25.));
+    assert!(!flying.contains(&close), "close is uncovered: {flying:?}");
+    rig.cx
+        .update_window(rig.handle, |_, window, cx| {
+            window.drag(close, close, cx);
+            window.render_frame(cx);
+        })
+        .map_err(|e| e.to_string())?;
+    rig.advance(400);
+    assert!(near(rig.panel()?, dock), "second pane still docks");
+
+    let c = core.clone();
+    core.runtime_handle()
+        .block_on(async move { c.stop_engine().await })
+}
+
+#[gpui_kit::test]
+fn a_replaced_detail_pane_ignores_clicks(cx: &mut TestAppContext) {
+    replaced_pane_case(cx).expect("replace the inline pane");
+}
+
 #[gpui_kit::test]
 fn task_row_flies_into_the_detail_sheet_and_back(cx: &mut TestAppContext) {
     let dock = Bounds::new(point(px(240.), px(0.)), size(px(720.), px(800.)));

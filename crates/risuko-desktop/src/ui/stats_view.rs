@@ -33,7 +33,7 @@ use super::spacing::{gap, inset, page_inset};
 use super::theme::{font_scale, sp, tabular_nums, RisukoPalette};
 use super::toast;
 use super::widgets::{
-    card_box, chip_btn, page_header, segmented_tabs, status_banner, IconBtn, SegTabItem,
+    card_box, chip_btn, field_box, page_header, segmented_tabs, status_banner, IconBtn, SegTabItem,
 };
 
 const TOP_PROTOCOL_COUNT: usize = 5;
@@ -423,13 +423,14 @@ impl StatsView {
             .child(refresh)
     }
 
-    fn render_range_bar(&self, one_row: bool, palette: RisukoPalette, cx: &App) -> Div {
-        let field = |picker: &Entity<DateTimePicker>| {
-            div()
-                .flex_grow(1.)
-                .flex_basis(px(200.))
-                .min_w_0()
-                .child(picker.clone())
+    fn render_range_bar(&self, one_row: bool, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
+        let field = |picker: &Entity<DateTimePicker>, label: &str| {
+            let slot = div().flex_grow(1.).flex_basis(px(200.)).min_w_0();
+            if one_row {
+                slot.child(picker.clone())
+            } else {
+                slot.child(field_box(t.t(label), picker.clone(), palette))
+            }
         };
         h_flex()
             .flex_row_dir(cx)
@@ -438,19 +439,16 @@ impl StatsView {
             .flex_wrap()
             .items_center()
             .gap(gap::PEER)
-            .child(field(&self.start_picker))
+            .child(field(&self.start_picker, "stats.start"))
             .when(one_row, |el| {
                 el.child(
-                    Icon::new(directional_icon(
-                        IconName::ArrowRight,
-                        self.core.i18n().is_rtl(),
-                    ))
-                    .size(px(13.))
-                    .text_color(palette.text_3)
-                    .flex_shrink_0(),
+                    Icon::new(directional_icon(IconName::ArrowRight, t.is_rtl()))
+                        .size(px(13.))
+                        .text_color(palette.text_3)
+                        .flex_shrink_0(),
                 )
             })
-            .child(field(&self.end_picker))
+            .child(field(&self.end_picker, "stats.end"))
     }
 
     fn render_speed_controls(
@@ -609,7 +607,7 @@ impl StatsView {
 
     fn render_speed_section(
         &self,
-        visible_protos: &[String],
+        visible_count: usize,
         t: &I18n,
         palette: RisukoPalette,
         window: &mut Window,
@@ -625,7 +623,7 @@ impl StatsView {
             &buckets,
             self.split_mode,
             self.series_mode,
-            visible_protos,
+            visible_count,
             t,
             palette,
         );
@@ -748,9 +746,9 @@ impl Render for StatsView {
             palette,
             cx,
         );
-        let range = format_short_date_range(
-            self.start_at.min(self.end_at),
-            self.start_at.max(self.end_at),
+        let range = self.stats.as_ref().map_or_else(
+            || "—".to_string(),
+            |s| format_short_date_range(s.received.start, s.received.end),
         );
         let kpi_strip = render_kpi_strip(
             self.stats.as_ref().map(|s| &s.summary),
@@ -760,7 +758,7 @@ impl Render for StatsView {
             palette,
             cx,
         );
-        let speed_section = self.render_speed_section(&visible_protos, &t, palette, window, cx);
+        let speed_section = self.render_speed_section(visible_count, &t, palette, window, cx);
         let breakdown_row = self.render_breakdown_row(&visible_protos, wide, &t, palette, cx);
 
         let body_inner = v_flex()
@@ -771,7 +769,7 @@ impl Render for StatsView {
             .px(page_inset(win_w))
             .py(inset::CARD)
             .gap(gap::SECTION)
-            .child(self.render_range_bar(wide, palette, cx))
+            .child(self.render_range_bar(wide, &t, palette, cx))
             .when_some(self.error.clone(), |col, err| {
                 col.child(status_banner(err, true, palette))
             })
@@ -877,7 +875,6 @@ fn render_kpi(spec: KpiSpec, palette: RisukoPalette, cx: &App) -> Div {
                 .text_size(sp(11.))
                 .line_height(sp(16.))
                 .text_color(palette.text_3)
-                .truncate()
                 .child(spec.sub),
         )
 }
@@ -1834,25 +1831,50 @@ fn nearest_bucket_index(times: &[f64], target: f64) -> usize {
     }
 }
 
+fn most_active_protocols(
+    buckets: &[TimeBucket<SpeedPoint>],
+    metrics: &[SpeedMetric],
+    count: usize,
+) -> Vec<String> {
+    let mut activity: BTreeMap<&str, u64> = BTreeMap::new();
+    let points = buckets.iter().flat_map(|bucket| &bucket.items);
+    for p in points.flat_map(|point| &point.protocols) {
+        let total = activity.entry(p.protocol.as_str()).or_default();
+        for metric in metrics {
+            *total = total.saturating_add(match metric {
+                SpeedMetric::Download => p.download_speed,
+                SpeedMetric::Upload => p.upload_speed,
+            });
+        }
+    }
+    let mut ranked: Vec<(&str, u64)> = activity.into_iter().filter(|(_, sum)| *sum > 0).collect();
+    ranked.sort_by_key(|(_, sum)| std::cmp::Reverse(*sum));
+    ranked
+        .into_iter()
+        .take(count)
+        .map(|(protocol, _)| protocol.to_string())
+        .collect()
+}
+
 fn build_speed_lines(
     buckets: &[TimeBucket<SpeedPoint>],
     split_mode: SplitMode,
     series_mode: SeriesMode,
-    visible_protos: &[String],
+    visible_count: usize,
     t: &I18n,
     palette: RisukoPalette,
 ) -> (Vec<SpeedLine>, u64) {
     if buckets.is_empty() {
         return (Vec::new(), 1);
     }
-    let protocols: Vec<String> = match split_mode {
-        SplitMode::Overall => vec!["overall".to_string()],
-        SplitMode::Protocol => visible_protos.to_vec(),
-    };
     let metrics: Vec<SpeedMetric> = match series_mode {
         SeriesMode::Download => vec![SpeedMetric::Download],
         SeriesMode::Upload => vec![SpeedMetric::Upload],
         SeriesMode::Both => vec![SpeedMetric::Download, SpeedMetric::Upload],
+    };
+    let protocols: Vec<String> = match split_mode {
+        SplitMode::Overall => vec!["overall".to_string()],
+        SplitMode::Protocol => most_active_protocols(buckets, &metrics, visible_count),
     };
     let slots: BTreeMap<&str, usize> = protocols
         .iter()
@@ -1954,6 +1976,8 @@ fn color_for_protocol(proto: &str, metric: SpeedMetric, palette: RisukoPalette) 
 
 #[cfg(test)]
 mod tests {
+    use risuko_engine::engine::stats::ProtocolSpeedPoint;
+
     use super::*;
 
     #[test]
@@ -1964,6 +1988,48 @@ mod tests {
         assert_eq!(protocol_label("ed2k", &t), "ED2K");
         assert_eq!(protocol_label("media", &t), t.t("stats.protocol-media"));
         assert_eq!(protocol_label("other", &t), t.t("stats.protocol-other"));
+    }
+
+    #[test]
+    fn protocol_speed_lines_follow_the_selected_direction() {
+        let sample = |protocol: &str, download_speed, upload_speed| ProtocolSpeedPoint {
+            protocol: protocol.to_string(),
+            download_speed,
+            upload_speed,
+            received_bytes: download_speed,
+            samples: 1,
+        };
+        let buckets = [TimeBucket {
+            time: 0.0,
+            items: vec![SpeedPoint {
+                minute: 0,
+                protocols: vec![
+                    sample("http", 60, 0),
+                    sample("ftp", 50, 0),
+                    sample("usenet", 40, 0),
+                    sample("media", 30, 0),
+                    sample("ed2k", 20, 0),
+                    sample("torrent", 0, 10),
+                ],
+            }],
+        }];
+        let t = I18n::new("en-US");
+        let labels = |mode| -> Vec<String> {
+            let palette = RisukoPalette::dark();
+            let (lines, _) = build_speed_lines(
+                &buckets,
+                SplitMode::Protocol,
+                mode,
+                TOP_PROTOCOL_COUNT,
+                &t,
+                palette,
+            );
+            lines.into_iter().map(|line| line.label).collect()
+        };
+        assert_eq!(labels(SeriesMode::Upload), ["BitTorrent Up"]);
+        let down = labels(SeriesMode::Download);
+        assert_eq!(down.len(), TOP_PROTOCOL_COUNT);
+        assert_eq!(down[0], "HTTP Down");
     }
 
     #[test]

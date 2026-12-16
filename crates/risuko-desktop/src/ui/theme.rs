@@ -250,7 +250,7 @@ impl RisukoPalette {
             popover: rgb(0x161616).into(),
             text_1: rgb(0xececec).into(),
             text_2: rgb(0xa3a3a3).into(),
-            text_3: rgb(0x6f6f6f).into(),
+            text_3: rgb(0x808080).into(),
             chart_upload: rgb(0xa3a3a3).into(),
             graphic: [rgb(0x161616).into(), l1, l2, l3, l4],
             graphic_bg: rgb(0x0b0b0b).into(),

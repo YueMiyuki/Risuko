@@ -588,7 +588,7 @@ impl PreferencesView {
         if custom.colors().get(role) == value {
             return;
         }
-        let staged = custom.with_color(role, value).to_value();
+        let staged = polarity.recolored_custom(&self.config, role, value);
         let key = polarity.custom_key();
         if let Some(cfg) = self.config.as_object_mut() {
             cfg.insert(key.into(), staged.clone());

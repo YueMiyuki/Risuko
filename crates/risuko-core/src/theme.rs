@@ -347,6 +347,26 @@ impl SchemePolarity {
         };
         CustomColorScheme::copy_of(base)
     }
+
+    pub fn recolored_custom(self, cfg: &Value, role: ColorRole, rgb: u32) -> Value {
+        let mut value = self
+            .custom_from_config(cfg)
+            .with_color(role, rgb)
+            .to_value();
+        let saved_base = cfg
+            .get(self.custom_key())
+            .and_then(|saved| saved.get("base"))
+            .and_then(Value::as_str);
+        // A base from a newer version reads as the default, keep its name for that version
+        if let Some(base) = saved_base.filter(|base| !self.knows(base)) {
+            value["base"] = Value::from(base);
+        }
+        value
+    }
+
+    fn knows(self, raw: &str) -> bool {
+        raw.trim().eq_ignore_ascii_case("default") || self.built_in(raw) != self.built_in("default")
+    }
 }
 
 fn is_custom_id(raw: &str) -> bool {
@@ -627,7 +647,7 @@ const OLED_DARK: PaletteSeed = PaletteSeed {
     popover: 0x161616,
     text_1: 0xececec,
     text_2: 0xa3a3a3,
-    text_3: 0x6f6f6f,
+    text_3: 0x808080,
     chart_upload: 0xa3a3a3,
     ..DEFAULT_DARK
 };
@@ -1015,6 +1035,21 @@ mod tests {
             ..KeyColors::of(DEFAULT_DARK)
         };
         assert_eq!(custom.colors(), expected);
+    }
+
+    #[test]
+    fn recoloring_keeps_a_base_from_a_newer_version() {
+        let recolored = |base: &str| {
+            let cfg = json!({ "color-scheme-custom-dark": { "base": base, "text": "#eeeeee" } });
+            SchemePolarity::Dark.recolored_custom(&cfg, ColorRole::Accent, 0x123456)
+        };
+        let newer = recolored("midnight-2030");
+        assert_eq!(newer["base"], "midnight-2030");
+        assert_eq!(newer["accent"], "#123456");
+        assert_eq!(newer["text"], "#eeeeee");
+        assert_eq!(recolored("oled-dark")["base"], "oled-dark");
+        assert_eq!(recolored("gruvbox")["base"], "gruvbox-dark");
+        assert_eq!(recolored("default")["base"], "default");
     }
 
     #[test]
