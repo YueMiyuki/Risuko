@@ -139,7 +139,7 @@ impl HealthView {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 ticks = ticks.wrapping_add(1);
-                let trigger_refresh = ticks % 15 == 0;
+                let trigger_refresh = ticks.is_multiple_of(15);
                 let keep_going = this
                     .update_in(cx, |v, window, cx| {
                         if v.poll_gen != gen || v.poll == PollState::Hidden {
