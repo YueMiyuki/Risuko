@@ -177,7 +177,7 @@ pub struct RisukoCore {
     auto_sync_attempt: AtomicU32,
     scrubbed_revs: Mutex<HashMap<String, u64>>,
     purged_retired: Mutex<HashSet<String>>,
-    saving: tokio::sync::Mutex<()>,
+    engine_changes: tokio::sync::Mutex<()>,
 }
 
 impl Drop for RisukoCore {
@@ -325,7 +325,7 @@ impl RisukoCore {
             auto_sync_attempt: AtomicU32::new(0),
             scrubbed_revs: Mutex::new(HashMap::new()),
             purged_retired: Mutex::new(HashSet::new()),
-            saving: tokio::sync::Mutex::new(()),
+            engine_changes: tokio::sync::Mutex::new(()),
         });
 
         if let Some(legacy_list) = legacy_saved_creds {
@@ -445,6 +445,11 @@ impl RisukoCore {
     }
 
     pub async fn start_engine(self: &Arc<Self>) -> Result<(), String> {
+        let _turn = self.engine_changes.lock().await;
+        self.start_engine_locked().await
+    }
+
+    async fn start_engine_locked(self: &Arc<Self>) -> Result<(), String> {
         let resolver = Arc::new(VaultCredentialResolver::with_config_dir(
             self.vault.clone(),
             self.paths.config_dir.clone(),
@@ -566,13 +571,18 @@ impl RisukoCore {
         }
     }
 
-    pub fn restart_engine<'a>(
+    pub async fn restart_engine(self: &Arc<Self>) -> Result<(), String> {
+        let _turn = self.engine_changes.lock().await;
+        self.restart_engine_locked().await
+    }
+
+    fn restart_engine_locked<'a>(
         self: &'a Arc<Self>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             let stop_res = self.stop_engine().await;
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let start_res = self.start_engine().await;
+            let start_res = self.start_engine_locked().await;
             match (stop_res, start_res) {
                 (Ok(()), Ok(())) => Ok(()),
                 (Err(stop_err), Ok(())) => Err(stop_err),
@@ -583,6 +593,7 @@ impl RisukoCore {
     }
 
     pub async fn reset_session(self: &Arc<Self>) -> Result<(), String> {
+        let _turn = self.engine_changes.lock().await;
         if let Some(mgr) = engine::get_manager().await {
             self.policies.mark_all_ui_pauses();
             mgr.pause_all().await;
@@ -590,16 +601,17 @@ impl RisukoCore {
         }
         if let Err(err) = self.stop_engine().await {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let _ = self.start_engine().await;
+            let _ = self.start_engine_locked().await;
             return Err(err);
         }
         let _ = std::fs::remove_file(self.paths.config_dir.join(engine::SESSION_FILENAME));
         let _ = std::fs::remove_file(self.paths.config_dir.join(LEGACY_SESSION_FILENAME));
         let _ = std::fs::remove_dir_all(self.paths.config_dir.join("usenet-manifests"));
-        self.start_engine().await
+        self.start_engine_locked().await
     }
 
     pub async fn factory_reset(self: &Arc<Self>) -> Result<(), String> {
+        let _turn = self.engine_changes.lock().await;
         let usenet_ids: Vec<String> = self
             .config
             .lock()
@@ -618,7 +630,7 @@ impl RisukoCore {
 
         if let Err(err) = self.stop_engine().await {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let _ = self.start_engine().await;
+            let _ = self.start_engine_locked().await;
             return Err(err);
         }
         {
@@ -654,7 +666,7 @@ impl RisukoCore {
         if let Ok(mut i18n) = self.i18n.lock() {
             *i18n = I18n::new("auto");
         }
-        self.start_engine().await
+        self.start_engine_locked().await
     }
 
     pub fn get_config(&self) -> Result<Value, String> {
@@ -699,8 +711,8 @@ impl RisukoCore {
             );
         }
 
-        // A save that finds nothing changed must not report success while an earlier one is still restarting
-        let _saving = self.saving.lock().await;
+        // Without this, a save could report success while an engine started from older settings is still coming up
+        let _turn = self.engine_changes.lock().await;
         let (
             prev_sys,
             prev_usr,
@@ -849,12 +861,12 @@ impl RisukoCore {
         }
 
         if needs_restart {
-            if let Err(e) = self.restart_engine().await {
+            if let Err(e) = self.restart_engine_locked().await {
                 if let Ok(mut cfg) = self.config.lock() {
                     let restored = keep_websites_out(prev_sys, cfg.get_system_config());
                     let _ = cfg.replace_config_maps(&restored, &prev_usr);
                 }
-                let _ = self.restart_engine().await;
+                let _ = self.restart_engine_locked().await;
                 return Err(e);
             }
         } else if !live_global_updates.is_empty() {
@@ -3660,6 +3672,7 @@ fn mark_dirty_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ENGINE_TESTS;
 
     #[test]
     fn boots_with_temp_paths_and_reads_config_and_i18n() {
@@ -4165,9 +4178,6 @@ mod tests {
         );
     }
 
-    // The engine is one per process, so tests that restart it take turns
-    static ENGINE_RESTARTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     async fn core_open_to_websites(tmp: &tempfile::TempDir) -> (Arc<RisukoCore>, u16) {
         let core =
             RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
@@ -4186,7 +4196,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_preference_requires_secret_for_non_loopback_rpc_host() {
-        let _turn = ENGINE_RESTARTS.lock().await;
+        let _turn = ENGINE_TESTS.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let core =
             RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
@@ -4232,7 +4242,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_repeated_save_waits_for_the_restart_it_depends_on() {
-        let _turn = ENGINE_RESTARTS.lock().await;
+        let _turn = ENGINE_TESTS.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let (core, _) = core_open_to_websites(&tmp).await;
 
@@ -4252,8 +4262,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_save_during_an_engine_start_still_closes_website_access() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        core.stop_engine().await.unwrap();
+
+        let closed = json!({ "rpc-allow-origin-all": false });
+        let (started, saved) =
+            tokio::join!(core.start_engine(), core.save_preference(closed, true));
+        started.unwrap();
+        assert!(saved.unwrap());
+
+        let live = engine::startup_snapshot().unwrap();
+        assert_eq!(live[ALLOW_ORIGIN_ALL_KEY], json!(false));
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
     async fn a_failed_restart_does_not_reopen_website_access() {
-        let _turn = ENGINE_RESTARTS.lock().await;
+        let _turn = ENGINE_TESTS.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let (core, free_port) = core_open_to_websites(&tmp).await;
 

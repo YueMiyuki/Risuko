@@ -29,3 +29,7 @@ pub use facade::{
     TaskViewFilter,
 };
 pub use risuko_engine::engine;
+
+// The engine is one per process, so tests that start it or read its state take turns
+#[cfg(test)]
+pub(crate) static ENGINE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

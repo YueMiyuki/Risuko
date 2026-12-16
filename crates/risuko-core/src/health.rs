@@ -1475,6 +1475,7 @@ mod tests {
 
     #[tokio::test]
     async fn general_checks_include_app_version_and_loopback_rpc() {
+        let _turn = crate::ENGINE_TESTS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let report = run_health_checks(
             &Map::new(),

@@ -1309,9 +1309,14 @@ fn validate_rpc_network_options(
     Ok(())
 }
 
+// "Let RPC clients use any local path" trusts local apps, never websites
+fn caller_may_use_any_dir(state: &RpcState, options: &EngineOptions) -> bool {
+    !state.from_website && rpc_paths::allows_any_dir(options)
+}
+
 async fn stamp_rpc_untrusted(state: &RpcState, options: &mut Map<String, Value>) {
     let current = current_options(state).await;
-    if !rpc_paths::allows_any_dir(&current) {
+    if !caller_may_use_any_dir(state, &current) {
         options.insert("risuko-rpc-untrusted".into(), Value::Bool(true));
     }
 }
@@ -1358,7 +1363,7 @@ async fn check_save_options(
         .chain(rpc_paths::FILE_OPTIONS)
         .any(|key| options.contains_key(key));
     let current = current_options(state).await;
-    let allow_any_dir = rpc_paths::allows_any_dir(&current);
+    let allow_any_dir = caller_may_use_any_dir(state, &current);
     validate_rpc_network_options(options, state.secret.is_empty(), allow_any_dir)?;
     if !names_a_path || allow_any_dir {
         return Ok(());
@@ -1391,7 +1396,7 @@ async fn check_routing_rule(
     rule: &super::routing::TaskRoutingRule,
 ) -> Result<(), RpcError> {
     let current = current_options(state).await;
-    if rpc_paths::allows_any_dir(&current) {
+    if caller_may_use_any_dir(state, &current) {
         return Ok(());
     }
     rpc_paths::check_save_dir(&rule.dir, &rpc_paths::download_roots(&current))
@@ -1724,9 +1729,8 @@ fn dispatch_method<'a>(
                     }
                 }
                 refuse_saved_login(&opts)?;
-                let allow_any_dir = rpc_paths::allows_any_dir(&current_options(state).await);
-                rpc_paths::check_global_options(&opts, allow_any_dir && !state.from_website)
-                    .map_err(invalid_params)?;
+                let allow_any_dir = caller_may_use_any_dir(state, &current_options(state).await);
+                rpc_paths::check_global_options(&opts, allow_any_dir).map_err(invalid_params)?;
                 validate_rpc_network_options(&opts, state.secret.is_empty(), allow_any_dir)?;
                 state.manager.change_global_option(opts).await;
                 Ok(Value::String("OK".into()))
@@ -2942,6 +2946,51 @@ mod tests {
         );
         let response = post(vec![], "aria2.changeGlobalOption", rules).await;
         assert_eq!(response["result"], "OK");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn opted_in_websites_never_inherit_the_any_path_setting() {
+        let (state, dir) = make_rpc_state("").await;
+        enable_web_origins(&state).await;
+        let any_dir = json!({ "rpc-allow-any-dir": true });
+        let any_dir = any_dir.as_object().unwrap().clone();
+        state.manager.change_global_option(any_dir).await;
+        let (mut server, port) = serve_state(&state, "").await;
+        let site = ("Origin", "https://ariang.example");
+        let elsewhere = dir.path().join("elsewhere").to_string_lossy().to_string();
+        let add = |headers: Vec<(&'static str, &'static str)>, options: Value| {
+            let params = json!([["http://127.0.0.1:9/file.bin"], options]);
+            let body =
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "aria2.addUri", "params": params });
+            async move {
+                let (_, text) = http(port, "POST", "/jsonrpc", &headers, &body.to_string()).await;
+                serde_json::from_str::<Value>(&text).unwrap()
+            }
+        };
+        let untrusted = |response: Value| {
+            let manager = state.manager.clone();
+            async move {
+                let gid = response["result"].as_str().unwrap().to_string();
+                let options = manager.get_option(&gid).await.unwrap();
+                options.get("risuko-rpc-untrusted").is_some()
+            }
+        };
+
+        let outside = json!({ "dir": elsewhere, "pause": "true" });
+        let response = add(vec![site], outside.clone()).await;
+        assert!(error_message(&response).contains("outside"), "{response}");
+        let cookies = json!({ "load-cookies": elsewhere, "pause": "true" });
+        let response = add(vec![site], cookies).await;
+        assert!(
+            error_message(&response).contains("load-cookies"),
+            "{response}"
+        );
+
+        let response = add(vec![site], json!({ "pause": "true" })).await;
+        assert!(untrusted(response).await);
+        let response = add(vec![], outside).await;
+        assert!(!untrusted(response).await);
         server.stop();
     }
 
