@@ -47,6 +47,7 @@ pub enum WorkspaceAction {
     },
     SetSelectedTasks(Vec<String>),
     OpenDetail(String),
+    CloseDetail,
     ToggleTask {
         gid: String,
         name: String,

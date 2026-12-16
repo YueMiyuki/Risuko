@@ -12,12 +12,13 @@ use gpui_kit::{
 use risuko_core::i18n::I18n;
 use risuko_core::theme::{
     ActiveColorScheme, BuiltInColorScheme, ColorRole, CustomColorScheme, DarkColorScheme,
-    LightColorScheme, SchemePolarity, CUSTOM_SCHEME_ID,
+    LightColorScheme, SchemeName, SchemePolarity, CUSTOM_SCHEME_ID,
 };
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
 use crate::ui::control_select;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{apply_risuko_theme, font_family_for_pref, sp, RisukoPalette};
 use crate::ui::widgets::{chip_btn, segmented_tabs, SegTabItem};
 
@@ -106,9 +107,9 @@ fn render_preview_shell(
         .w(relative(0.22))
         .flex_shrink_0()
         .h_full()
-        .px(px(3.))
-        .py(px(5.))
-        .gap(px(3.))
+        .px(inset::CHIP)
+        .py(inset::CHIP)
+        .gap(gap::BOUND)
         .bg(c.side)
         .border_e(px(1.), cx)
         .border_color(c.divider)
@@ -122,8 +123,8 @@ fn render_preview_shell(
         .flex_1()
         .min_w_0()
         .h_full()
-        .px(px(5.))
-        .pt(px(6.))
+        .px(inset::CHIP)
+        .pt(inset::CONTROL)
         .when(round_end, |el| round_end_corners(el, inner_r, rtl));
     for idx in 0..row_count {
         main = main.child(
@@ -260,7 +261,7 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .justify_center()
-            .gap(px(16.));
+            .gap(gap::SECTION);
         for (val, id, label) in cards {
             let active = cur_theme == val;
             let val_s = val.to_string();
@@ -283,7 +284,7 @@ impl PreferencesView {
                 .child(render_theme_preview(spec, palette, cx))
                 .child(
                     div()
-                        .mt(px(8.))
+                        .mt(gap::PEER)
                         .text_size(sp(12.))
                         .when(active, |el| el.font_semibold().text_color(palette.primary))
                         .when(!active, |el| el.font_medium().text_color(palette.text_2))
@@ -301,7 +302,7 @@ impl PreferencesView {
             }
             _ => v_flex()
                 .w_full()
-                .gap(px(12.))
+                .gap(gap::GROUP)
                 .child(self.render_scheme_picker(
                     SchemePolarity::Light,
                     cur_light,
@@ -319,12 +320,12 @@ impl PreferencesView {
                     cx,
                 )),
         };
-        let body = v_flex().w_full().gap(px(14.)).child(row).child(
+        let body = v_flex().w_full().gap(gap::SECTION).child(row).child(
             div()
                 .w_full()
                 .border_t_1()
                 .border_color(palette.border)
-                .pt(px(14.))
+                .pt(gap::SECTION)
                 .child(scheme_picker),
         );
         section_card_full(
@@ -349,9 +350,9 @@ impl PreferencesView {
     ) -> impl gpui_kit::IntoElement {
         let swatch = h_flex()
             .items_center()
-            .gap(px(3.))
-            .px(px(5.))
-            .py(px(3.))
+            .gap(gap::BOUND)
+            .px(inset::CHIP)
+            .py(inset::CHIP)
             .rounded(px(4.))
             .bg(spec.sample.bg)
             .border_1()
@@ -369,9 +370,9 @@ impl PreferencesView {
             .id(spec.tile_id)
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .py(px(7.))
+            .gap(gap::PEER)
+            .px(inset::WELL)
+            .py(inset::CONTROL)
             .rounded(px(6.))
             .border_1()
             .cursor_pointer()
@@ -418,13 +419,17 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut tiles = h_flex().flex_row_dir(cx).flex_wrap().w_full().gap(px(8.));
+        let mut tiles = h_flex()
+            .flex_row_dir(cx)
+            .flex_wrap()
+            .w_full()
+            .gap(gap::PEER);
         for spec in specs {
             tiles = tiles.child(self.render_scheme_tile(spec, palette, cx));
         }
         v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::PEER)
             .child(
                 div()
                     .text_size(sp(12.))
@@ -463,10 +468,7 @@ impl PreferencesView {
                 SchemeTileSpec {
                     tile_id: SharedString::from(format!("{select_key}-{scheme_id}")),
                     patch: json!({ select_key: scheme_id }),
-                    label: scheme
-                        .label()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| t.t("preferences.color-scheme-default")),
+                    label: scheme_label(scheme, t),
                     active: current == ActiveColorScheme::from(scheme),
                     sample: RisukoPalette::from_active(scheme.into()),
                 }
@@ -513,14 +515,18 @@ impl PreferencesView {
     ) -> Div {
         self.sync_custom_scheme_pickers(polarity, custom, window, cx);
         let prefix = polarity.custom_key();
-        let mut fields = h_flex().flex_row_dir(cx).flex_wrap().w_full().gap(px(12.));
+        let mut fields = h_flex()
+            .flex_row_dir(cx)
+            .flex_wrap()
+            .w_full()
+            .gap(gap::GROUP);
         for (role, state) in self.custom_schemes.pickers(polarity) {
             let label = t.t(color_role_label_key(role));
             fields = fields.child(
                 v_flex()
                     .id(SharedString::from(format!("{prefix}-{}", role.key())))
                     .w(px(132.))
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(
                         div()
                             .text_size(sp(11.))
@@ -532,11 +538,7 @@ impl PreferencesView {
                     .test_support(),
             );
         }
-        let base_label = custom
-            .base()
-            .label()
-            .map(str::to_string)
-            .unwrap_or_else(|| t.t("preferences.color-scheme-default"));
+        let base_label = scheme_label(custom.base(), t);
         let reset = chip_btn(
             SharedString::from(format!("{prefix}-reset")),
             t.t_args("preferences.color-scheme-reset", &[("name", &base_label)]),
@@ -547,9 +549,9 @@ impl PreferencesView {
         );
         v_flex()
             .w_full()
-            .gap(px(12.))
-            .mt(px(4.))
-            .p(px(12.))
+            .gap(gap::GROUP)
+            .mt(gap::BOUND)
+            .p(inset::WELL)
             .rounded(px(8.))
             .bg(palette.surface_1)
             .border_1()
@@ -586,7 +588,7 @@ impl PreferencesView {
         if custom.colors().get(role) == value {
             return;
         }
-        let staged = custom.with_color(role, value).to_value();
+        let staged = polarity.recolored_custom(&self.config, role, value);
         let key = polarity.custom_key();
         if let Some(cfg) = self.config.as_object_mut() {
             cfg.insert(key.into(), staged.clone());
@@ -634,13 +636,13 @@ impl PreferencesView {
             .w_full()
             .items_center()
             .justify_between()
-            .gap(px(14.))
+            .gap(gap::SECTION)
             .child(
                 h_flex()
                     .flex_row_dir(cx)
                     .flex_shrink_0()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(gap::GROUP)
                     .child(
                         div()
                             .whitespace_nowrap()
@@ -665,7 +667,7 @@ impl PreferencesView {
                     .min_w_0()
                     .h(px(34.))
                     .items_center()
-                    .px(px(10.))
+                    .px(inset::WELL)
                     .rounded(px(6.))
                     .bg(palette.surface_2)
                     .border_1()
@@ -724,7 +726,7 @@ impl PreferencesView {
             .w_full()
             .items_center()
             .justify_between()
-            .gap(px(14.))
+            .gap(gap::SECTION)
             .child(
                 div()
                     .text_size(sp(12.))
@@ -753,7 +755,7 @@ impl PreferencesView {
             },
             v_flex()
                 .w_full()
-                .gap(px(12.))
+                .gap(gap::GROUP)
                 .child(font_row)
                 .child(size_block),
             palette,
@@ -822,7 +824,7 @@ impl PreferencesView {
         let refresh_in_bg = cfg_bool(&self.config, "refresh-in-background", false);
         let mut body = v_flex()
             .w_full()
-            .gap(px(6.))
+            .gap(gap::BOUND)
             .child(checkbox_row(
                 "sw-sidebar-collapsed",
                 t.t("preferences.sidebar-collapsed"),
@@ -943,6 +945,13 @@ impl CustomSchemePickers {
                 ));
             }
         }
+    }
+}
+
+fn scheme_label(scheme: BuiltInColorScheme, t: &I18n) -> String {
+    match scheme.name() {
+        SchemeName::Proper(name) => name.to_string(),
+        SchemeName::Localized(key) => t.t(key),
     }
 }
 

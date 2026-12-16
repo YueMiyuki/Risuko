@@ -25,6 +25,7 @@ use crate::ui::dialogs::date_time_picker::{ClearPolicy, DateTimePicker, PastPoli
 use crate::ui::dialogs::history_dir::render_history_dir_popover;
 use crate::ui::model::DesktopConfig;
 use crate::ui::motion::{inline_presence, rtl_icon};
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
 use crate::ui::widgets::{field_box, IconBtn};
@@ -369,8 +370,8 @@ fn render_cookie_picker_popover(
             if load_state != BrowserLoadState::Loaded {
                 return v_flex()
                     .w(px(260.))
-                    .px(px(8.))
-                    .py(px(6.))
+                    .px(inset::CONTROL)
+                    .py(inset::CONTROL)
                     .text_size(sp(11.5))
                     .text_color(palette.text_3)
                     .child(t_clone.t("stats.loading"));
@@ -378,13 +379,13 @@ fn render_cookie_picker_popover(
             if browsers.is_empty() {
                 return v_flex()
                     .w(px(260.))
-                    .px(px(8.))
-                    .py(px(6.))
+                    .px(inset::CONTROL)
+                    .py(inset::CONTROL)
                     .text_size(sp(11.5))
                     .text_color(palette.text_3)
                     .child(t_clone.t("task.task-cookie-import-no-browsers"));
             }
-            let mut list = v_flex().w(px(260.)).gap(px(2.));
+            let mut list = v_flex().w(px(260.)).gap(gap::BOUND);
             for b in &browsers {
                 let bid = b.id.clone();
                 let bname = b.name.clone();
@@ -405,8 +406,8 @@ fn render_cookie_picker_popover(
                         .flex_row_dir(cx)
                         .items_center()
                         .justify_between()
-                        .px(px(8.))
-                        .py(px(5.))
+                        .px(inset::CONTROL)
+                        .py(inset::CHIP)
                         .rounded(px(5.))
                         .text_size(sp(11.5))
                         .text_color(palette.text_1)
@@ -447,13 +448,13 @@ pub fn render_saved_login_bar(
     palette: RisukoPalette,
     cx: &mut Context<AddTaskView>,
 ) -> Div {
-    let mut chips = h_flex().flex_row_dir(cx).flex_wrap().gap(px(4.));
+    let mut chips = h_flex().flex_row_dir(cx).flex_wrap().gap(gap::BOUND);
     let none_active = active.is_empty();
     chips = chips.child(
         div()
             .id("add-slogin-none")
-            .px(px(8.))
-            .py(px(3.))
+            .px(inset::CONTROL)
+            .py(inset::CHIP)
             .rounded(px(5.))
             .border_1()
             .border_color(if none_active {
@@ -482,8 +483,8 @@ pub fn render_saved_login_bar(
         chips = chips.child(
             div()
                 .id(SharedString::from(format!("add-slogin-{}", login.id)))
-                .px(px(8.))
-                .py(px(3.))
+                .px(inset::CONTROL)
+                .py(inset::CHIP)
                 .rounded(px(5.))
                 .border_1()
                 .border_color(if is_active {
@@ -512,9 +513,9 @@ pub fn render_saved_login_bar(
     h_flex()
         .flex_row_dir(cx)
         .items_center()
-        .gap(px(8.))
-        .px(px(10.))
-        .py(px(6.))
+        .gap(gap::PEER)
+        .px(inset::WELL)
+        .py(inset::CONTROL)
         .rounded(px(6.))
         .border_1()
         .border_color(palette.border)
@@ -559,8 +560,8 @@ pub fn render_shared_options(
 
     v_flex()
         .w_full()
-        .gap(px(8.))
-        .pt(px(8.))
+        .gap(gap::PEER)
+        .pt(gap::PEER)
         .border_t_1()
         .border_color(palette.border)
         .child(field_box(
@@ -581,14 +582,14 @@ pub fn render_shared_options(
                 .flex_row_dir(cx)
                 .w_full()
                 .items_start()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .child(
                     div().flex_1().min_w_0().child(field_box(
                         t.t("task.task-dir"),
                         h_flex()
                             .flex_row_dir(cx)
                             .items_center()
-                            .gap(px(4.))
+                            .gap(gap::BOUND)
                             .child(history_btn)
                             .child(
                                 div()
@@ -660,8 +661,8 @@ fn render_advanced_options(
         view.shared.start_at.read(cx).value().is_some() && view.has_torrent_queue_item();
     v_flex()
         .w_full()
-        .gap(px(8.))
-        .pt(px(8.))
+        .gap(gap::PEER)
+        .pt(gap::PEER)
         .border_t_1()
         .border_color(palette.border)
         .opacity(opacity)
@@ -688,7 +689,7 @@ fn render_advanced_options(
         ))
         .child(
             v_flex()
-                .gap(px(4.))
+                .gap(gap::BOUND)
                 .child(
                     h_flex()
                         .flex_row_dir(cx)
@@ -720,7 +721,7 @@ fn render_advanced_options(
         .when(show_schedule, |col| {
             col.child(
                 v_flex()
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(
                         div()
                             .text_size(sp(11.5))
@@ -749,12 +750,12 @@ fn render_proxy_field(
     cx: &mut Context<AddTaskView>,
 ) -> Div {
     v_flex()
-        .gap(px(4.))
+        .gap(gap::BOUND)
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(
                     div()
                         .text_size(sp(11.5))
@@ -767,7 +768,7 @@ fn render_proxy_field(
                         .id("add-proxy-docs")
                         .flex_row_dir(cx)
                         .items_center()
-                        .gap(px(3.))
+                        .gap(gap::BOUND)
                         .cursor_pointer()
                         .text_size(sp(10.5))
                         .text_color(palette.primary)
@@ -788,7 +789,7 @@ fn render_script_override(
     cx: &mut Context<AddTaskView>,
 ) -> Div {
     v_flex()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(
             Checkbox::new("add-script-override")
                 .checked(view.shared.script_override)

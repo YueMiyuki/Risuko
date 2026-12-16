@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 
 use super::motion::{rtl_icon, segmented_pill_overlay, smooth_f32, spinning_icon};
+use super::spacing::{gap, inset, page_inset};
 use super::theme::{sp, RisukoPalette};
 
 pub type ClickCb = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -38,9 +39,9 @@ pub enum BtnSize {
 impl BtnSize {
     fn dims(self) -> (Pixels, Pixels, Rems, Pixels) {
         match self {
-            Self::Xs => (px(24.), px(8.), sp(11.), px(12.)),
-            Self::Sm => (px(28.), px(10.), sp(12.), px(13.)),
-            Self::Md => (px(32.), px(12.), sp(12.5), px(14.)),
+            Self::Xs => (px(24.), inset::CONTROL, sp(11.), px(12.)),
+            Self::Sm => (px(28.), inset::WELL, sp(12.), px(13.)),
+            Self::Md => (px(32.), inset::CARD, sp(12.5), px(14.)),
         }
     }
 }
@@ -183,7 +184,7 @@ impl UiBtn {
             .flex_row_dir(cx)
             .h(h)
             .px(px_pad)
-            .gap(px(5.))
+            .gap(gap::BOUND)
             .rounded(px(6.))
             .items_center()
             .justify_center()
@@ -222,9 +223,7 @@ impl UiBtn {
             .when_some(self.badge, |el, b| {
                 el.child(
                     div()
-                        .ml(px(2.))
-                        .px(px(5.))
-                        .py(px(1.))
+                        .px(inset::CHIP)
                         .rounded(px(4.))
                         .bg(fg.opacity(0.2))
                         .text_size(sp(10.))
@@ -430,8 +429,8 @@ pub fn segmented_tabs(
             .flex_1()
             .min_w_0()
             .h(px(28.))
-            .px(px(4.))
-            .gap(px(4.))
+            .px(inset::CHIP)
+            .gap(gap::BOUND)
             .rounded(px(5.))
             .items_center()
             .justify_center()
@@ -458,7 +457,7 @@ pub fn segmented_tabs(
         };
     }
     div()
-        .p(px(3.))
+        .p(inset::CHIP)
         .rounded(px(8.))
         .bg(palette.surface_2)
         .border_1()
@@ -477,7 +476,7 @@ pub fn chip_btn(
     let el = h_flex()
         .id(id)
         .h(px(26.))
-        .px(px(10.))
+        .px(inset::WELL)
         .rounded(px(6.))
         .items_center()
         .focusable()
@@ -511,7 +510,7 @@ pub fn chip_btn(
 
 pub fn card_box(palette: RisukoPalette) -> Div {
     v_flex()
-        .p(px(14.))
+        .p(inset::CARD)
         .rounded(px(8.))
         .bg(palette.surface_1)
         .border_1()
@@ -519,9 +518,9 @@ pub fn card_box(palette: RisukoPalette) -> Div {
 }
 
 pub fn pill_badge(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
-    div()
-        .px(px(6.))
-        .py(px(2.))
+    h_flex()
+        .h(px(20.))
+        .px(inset::CONTROL)
         .rounded(px(4.))
         .bg(bg)
         .border_1()
@@ -576,7 +575,7 @@ pub fn field_box(
     palette: RisukoPalette,
 ) -> Div {
     v_flex()
-        .gap(px(5.))
+        .gap(gap::BOUND)
         .child(field_label(label, palette))
         .child(control)
 }
@@ -588,8 +587,8 @@ pub fn status_banner(text: impl Into<SharedString>, is_error: bool, palette: Ris
         palette.primary
     };
     div()
-        .px(px(10.))
-        .py(px(7.))
+        .px(inset::WELL)
+        .py(inset::CONTROL)
         .rounded(px(6.))
         .bg(palette.surface_2)
         .border_1()
@@ -612,22 +611,21 @@ pub fn page_header(
     palette: RisukoPalette,
     cx: &App,
 ) -> Div {
-    let mx = if win_w < px(568.) { px(16.) } else { px(36.) };
     h_flex()
         .flex_row_dir(cx)
-        .mx(mx)
-        .pt(px(8.))
-        .pb(px(10.))
+        .mx(page_inset(win_w))
+        .pt(inset::CONTROL)
+        .pb(inset::WELL)
         .border_b_1()
         .border_color(palette.border)
         .items_center()
         .justify_between()
-        .gap(px(12.))
+        .gap(gap::GROUP)
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .min_w_0()
                 .child(
                     div()
@@ -668,7 +666,7 @@ pub fn loading_overlay(
                 v_flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(spinning_icon(
                         IconName::LoaderCircle,
                         px(24.),
@@ -763,17 +761,17 @@ impl ModalFrame {
             .border_1()
             .border_color(palette.border_strong)
             .shadow_xl()
-            .p(px(20.))
-            .gap(px(14.))
+            .p(inset::DIALOG)
+            .gap(gap::SECTION)
             .child(
                 h_flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(gap::PEER)
                             .min_w_0()
                             .when_some(self.icon_badge, |el, (icon, fg, bg)| {
                                 el.child(
@@ -796,7 +794,7 @@ impl ModalFrame {
                                     .child(self.title),
                             ),
                     )
-                    .child(h_flex().items_center().gap(px(6.)).when_some(
+                    .child(h_flex().items_center().gap(gap::BOUND).when_some(
                         self.on_close,
                         |el, (cid, cb)| {
                             el.child(
@@ -813,12 +811,12 @@ impl ModalFrame {
             .when_some(self.footer, |el, f| {
                 el.child(
                     h_flex()
-                        .pt(px(8.))
+                        .pt(gap::PEER)
                         .border_t_1()
                         .border_color(palette.border)
                         .justify_end()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(gap::PEER)
                         .child(f),
                 )
             });
@@ -857,8 +855,8 @@ pub fn dropdown_menu(
         .id(spec.btn_id)
         .when(spec.rtl, |el| el.flex_row_reverse())
         .h(px(26.))
-        .px(px(8.))
-        .gap(px(5.))
+        .px(inset::CONTROL)
+        .gap(gap::BOUND)
         .rounded(px(6.))
         .items_center()
         .focusable()
@@ -892,16 +890,16 @@ pub fn dropdown_menu(
         let mut list = v_flex()
             .id(SharedString::from(format!("{}-menu", spec.btn_id)))
             .max_h(px(240.))
-            .p(px(4.))
-            .gap(px(2.));
+            .p(inset::CHIP)
+            .gap(gap::BOUND);
         for opt in options {
             list = list.child(
                 h_flex()
                     .id(opt.id)
                     .when(spec.rtl, |el| el.flex_row_reverse())
                     .h(px(26.))
-                    .px(px(8.))
-                    .gap(px(6.))
+                    .px(inset::CONTROL)
+                    .gap(gap::PEER)
                     .rounded(px(5.))
                     .items_center()
                     .justify_between()

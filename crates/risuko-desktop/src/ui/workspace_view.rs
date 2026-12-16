@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -5,7 +6,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::assets::IconName;
-use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::base::{ElementExt as _, FocusTrapElement as _};
 use gpui_kit::component::input::{InputEvent, InputState, SelectAll as InputSelectAll};
 use gpui_kit::component::theme::Theme;
 #[cfg(not(target_os = "macos"))]
@@ -15,10 +16,10 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, px, ActivityGuard, AnyElement, AppContext as _, Context, Entity, ExternalPaths,
-    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, Modifiers,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    TestSupportExt as _, WeakEntity, Window, WindowControlArea,
+    div, hsla, px, ActivityGuard, AnyElement, AppContext as _, Bounds, Context, Entity,
+    ExternalPaths, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent,
+    Modifiers, ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, WeakEntity, Window, WindowControlArea,
 };
 use risuko_core::cloud_auth::LinkLoginOutcome;
 use risuko_core::runtime_policies::{CoreEvent, MissedScheduleItem};
@@ -27,8 +28,10 @@ use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
 use serde_json::{json, Value};
 
 use crate::shell::{app_menu, os_services, single_instance, tray, updater, windows, ShellCommand};
+use crate::ui::spacing::TITLEBAR_HEIGHT;
 
 use super::action::{Dispatch, ModalAction, TaskMove, WorkspaceAction};
+use super::detail_layer::{render_detail_layer, DetailFlight, DetailLayerProps, RowFlight};
 use super::dialogs::about::{render_about_dialog, AboutProps, AboutUpdateState};
 use super::dialogs::add_task::{AddTaskEvent, AddTaskTab, AddTaskView};
 use super::dialogs::cloudflare::{CloudflareDialogView, CloudflareSpec};
@@ -47,12 +50,14 @@ use super::model::{
     AppMenuMode, BackgroundRefreshMode, DeleteConfirm, DesktopConfig, SidebarLayout,
     SpeedometerMode, TaskItem, TaskStatus, TaskToggleOp, TaskViewState,
 };
-use super::motion::{inline_presence, modal_presence, overlay_opacity, page_swap, sheet_presence};
+use super::motion::{modal_presence, overlay_opacity, page_swap};
 use super::preferences_view::{PreferencesCallbacks, PreferencesView};
 use super::share_view::ShareView;
+use super::shared_element::{DetailMode, DetailMotion, FlightFrame, RowGeometry, SharedAnchor};
 use super::sidebar::{bottom_pill_y, render_sidebar, top_pill_y, SidebarProps};
 use super::stats_view::StatsView;
-use super::task_detail::TaskDetailPanel;
+use super::task_detail::{HeaderTitle, TaskDetailPanel};
+use super::task_row::{render_row_face, row_radius, RowFaceProps};
 use super::tasks_view::{page_tasks, render_tasks_view, TaskToolbarMenu, TasksViewProps};
 use super::theme::{apply_risuko_theme, sync_window_rem_size, tabular_nums, RisukoPalette};
 use super::toast::{self, spawn_core, spawn_core_result, ToastKind};
@@ -109,6 +114,18 @@ impl<T> OverlaySlot<T> {
             *self = Self::Hidden;
         }
     }
+}
+
+struct ShellProps<'a> {
+    t: &'a risuko_core::i18n::I18n,
+    palette: RisukoPalette,
+    dispatch: &'a Dispatch,
+}
+
+struct DetailFrame {
+    slot: Pixels,
+    away_gid: Option<String>,
+    layer: Option<gpui_kit::Stateful<gpui_kit::Div>>,
 }
 
 enum ActiveModal {
@@ -232,6 +249,10 @@ pub struct WorkspaceView {
     health_view: Entity<HealthView>,
     preferences_view: Entity<PreferencesView>,
     detail: OverlaySlot<Entity<TaskDetailPanel>>,
+    detail_underlay: Option<Entity<TaskDetailPanel>>,
+    detail_motion: DetailMotion,
+    detail_panel_frame: Rc<Cell<Option<Bounds<Pixels>>>>,
+    row_geometry: RowGeometry,
     modal: OverlaySlot<ActiveModal>,
     pending_add_task: Option<PendingAddTask>,
     pending_script_approvals: VecDeque<(String, String)>,
@@ -492,6 +513,10 @@ impl WorkspaceView {
             health_view,
             preferences_view,
             detail: OverlaySlot::Hidden,
+            detail_underlay: None,
+            detail_motion: DetailMotion::default(),
+            detail_panel_frame: Rc::default(),
+            row_geometry: RowGeometry::default(),
             modal: OverlaySlot::Hidden,
             pending_add_task: None,
             pending_script_approvals: VecDeque::new(),
@@ -1467,6 +1492,7 @@ impl WorkspaceView {
                 cx.notify();
             }
             WorkspaceAction::OpenDetail(gid) => self.open_detail(gid, window, cx),
+            WorkspaceAction::CloseDetail => self.close_detail(window, cx),
             WorkspaceAction::ToggleTask {
                 gid,
                 name,
@@ -2596,8 +2622,17 @@ impl WorkspaceView {
                 }
             }
         }
-        if let Some(prev) = self.detail.value() {
+        let previous = self.detail.value().cloned();
+        if let Some(prev) = &previous {
             prev.update(cx, |p, _| p.stop_polling());
+        }
+        if previous
+            .as_ref()
+            .is_none_or(|prev| prev.read(cx).gid() != gid)
+        {
+            let stays_under = self.detail.is_open() && self.detail_motion.is_docked();
+            self.detail_underlay = previous.filter(|_| stays_under);
+            self.detail_motion.launch(window, cx);
         }
         let initial_task = self.tasks.iter().find(|t| t.gid == gid).cloned();
         let w1 = cx.weak_entity();
@@ -2615,12 +2650,7 @@ impl WorkspaceView {
                 window,
                 cx,
                 move |w, cx| {
-                    let _ = w1.update(cx, |ws, cx| {
-                        ws.detail.begin_close();
-                        ws.sync_background_refresh_guard(w, cx);
-                        ws.focus_handle.focus(w, cx);
-                        cx.notify();
-                    });
+                    let _ = w1.update(cx, |ws, cx| ws.finish_detail_close(w, cx));
                 },
                 move |w, cx| {
                     let _ = w2.update(cx, |ws, cx| ws.refresh_tasks(w, cx));
@@ -2632,6 +2662,20 @@ impl WorkspaceView {
         if window.viewport_size().width < px(1100.0) {
             self.detail_focus.focus(window, cx);
         }
+        cx.notify();
+    }
+
+    fn close_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(panel) = self.detail.value() {
+            panel.update(cx, |p, _| p.stop_polling());
+        }
+        self.finish_detail_close(window, cx);
+    }
+
+    fn finish_detail_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.detail.begin_close();
+        self.sync_background_refresh_guard(window, cx);
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -2730,7 +2774,7 @@ impl WorkspaceView {
             .top_0()
             .left_0()
             .right_0()
-            .h(px(36.))
+            .h(TITLEBAR_HEIGHT)
             .items_center();
         #[cfg(target_os = "macos")]
         {
@@ -2978,7 +3022,7 @@ impl WorkspaceView {
     fn render_main_pane(
         &self,
         page: NavSection,
-        inline_detail: Option<AnyElement>,
+        detail: &DetailFrame,
         palette: RisukoPalette,
         dispatch: &Dispatch,
         window: &mut Window,
@@ -3008,7 +3052,9 @@ impl WorkspaceView {
                     open_menu: self.open_toolbar_menu,
                     refresh_spin_at: self.refresh_spin_at,
                     action_loading_text: self.task_action_loading.as_deref(),
-                    inline_detail,
+                    detail_slot: detail.slot,
+                    away_gid: detail.away_gid.as_deref(),
+                    geometry: &self.row_geometry,
                 },
                 &t,
                 palette,
@@ -3024,98 +3070,134 @@ impl WorkspaceView {
         }
     }
 
-    fn render_detail_panes(
-        &mut self,
-        rtl: bool,
-        weak: &WeakEntity<Self>,
+    fn row_flight(
+        &self,
+        panel: &Entity<TaskDetailPanel>,
+        anchor: SharedAnchor,
+        shell: &ShellProps<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (
-        Option<AnyElement>,
-        Option<gpui_kit::Stateful<gpui_kit::Div>>,
-    ) {
-        let win_w = window.viewport_size().width;
-        let inline_mode = win_w >= px(1100.0);
-        if let Some(panel) = self.detail.value() {
-            panel.update(cx, |p, _| p.set_inline_mode(inline_mode));
-        }
-        let detail_active = self.detail.is_open() && self.section == NavSection::Tasks;
-        let inline_sample = inline_presence(
-            "task-detail-inline",
-            inline_mode && detail_active,
-            180,
-            140,
+    ) -> Option<RowFlight> {
+        let task = {
+            let panel = panel.read(cx);
+            self.tasks
+                .iter()
+                .find(|task| task.gid == panel.gid())
+                .or_else(|| panel.task())
+                .cloned()?
+        };
+        let has_handle = self.can_reorder(cx) && task.status.reorder_group().is_some();
+        let face = render_row_face(
+            &RowFaceProps {
+                selected: self.selected_gids.contains(&task.gid),
+                files_collapsed: self.collapsed_files_gids.contains(&task.gid),
+                density: self.density,
+                has_handle,
+                title_width: anchor.title.map(|title| title.size.width),
+                task: &task,
+            },
+            shell.t,
+            shell.palette,
+            shell.dispatch,
             window,
             cx,
         );
-        let inline_detail = inline_sample
-            .should_render()
-            .then(|| {
-                let p = inline_sample.progress.clamp(0.0, 1.0);
-                self.detail.value().map(|panel| {
-                    div()
-                        .w(px(380.0 * p))
-                        .h_full()
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .opacity(p)
-                        .child(panel.clone())
-                        .into_any_element()
-                })
-            })
-            .flatten();
+        Some(RowFlight {
+            anchor,
+            name: face.name,
+            surface: face.surface,
+            content: face.content,
+        })
+    }
 
-        let sheet_open = !inline_mode && detail_active;
-        let sample = sheet_presence("task-detail-sheet", sheet_open, window, cx);
-        let sheet_shade = overlay_opacity("sheet-backdrop", sheet_open, window, cx);
+    fn render_detail(
+        &mut self,
+        page: NavSection,
+        shell: &ShellProps<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DetailFrame {
+        let rtl = shell.t.is_rtl();
+        let mode = DetailMode::for_window(window.viewport_size().width);
+        let on_page = page == NavSection::Tasks;
+        let open = on_page && self.section == NavSection::Tasks && self.detail.is_open();
+        let sample = self.detail_motion.sample(open, window, cx);
         self.detail
-            .finish_close_if_done(sample.should_render() || inline_sample.should_render());
-        if !sample.should_render() {
-            return (inline_detail, None);
-        }
-        let Some(panel) = self.detail.value().cloned() else {
-            return (inline_detail, None);
+            .finish_close_if_done(on_page && sample.flight > 0.);
+        let slot = mode.slot_width(sample.dock);
+        let Some(panel) = self.detail.value().filter(|_| on_page).cloned() else {
+            self.detail_underlay = None;
+            self.detail_motion.settle();
+            self.detail_motion.set_slot(slot);
+            return DetailFrame {
+                slot,
+                away_gid: None,
+                layer: None,
+            };
         };
-        let p = sample.progress.clamp(0.0, 1.0);
-        let drawer_w = (f32::from(win_w) * 0.75).clamp(320.0, 850.0);
-        let offset = px((1.0 - p) * drawer_w);
-        let w_bg = weak.clone();
-        let sheet = div()
-            .id("task-detail-sheet-overlay")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0.0, 0.0, 0.0, sheet_shade))
-            .when(self.detail.is_open(), |el| {
-                el.occlude()
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, w, cx| {
-                        let _ = w_bg.update(cx, |ws, cx| {
-                            if let Some(p) = ws.detail.value() {
-                                p.update(cx, |p, _| p.stop_polling());
-                            }
-                            ws.detail.begin_close();
-                            ws.sync_background_refresh_guard(w, cx);
-                            ws.focus_handle.focus(w, cx);
-                            cx.notify();
-                        });
-                    })
-            })
-            .child(
-                div()
-                    .id("task-detail-sheet-panel")
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(drawer_w))
-                    .opacity(p)
-                    .when(!rtl, |el| el.right(-offset))
-                    .when(rtl, |el| el.left(-offset))
-                    .shadow_xl()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(panel)
-                    .focus_trap("detail-sheet-focus", &self.detail_focus),
-            );
-        (inline_detail, Some(sheet))
+
+        let gid = panel.read(cx).gid().to_owned();
+        let flying = !open || sample.flight < 1.;
+        let anchor = if flying {
+            let row = self.row_geometry.anchor(&gid);
+            self.detail_motion.track(row, rtl)
+        } else {
+            self.detail_motion.settle();
+            None
+        };
+        self.detail_motion.set_slot(slot);
+        if !(open && flying) {
+            self.detail_underlay = None;
+        }
+
+        let root = self.detail_motion.root(window);
+        let dock = mode.dock_bounds(root, rtl);
+        let flight = flying.then(|| DetailFlight {
+            frame: match anchor {
+                Some(anchor) => FlightFrame::from_row(
+                    anchor.visible,
+                    row_radius(self.density),
+                    dock,
+                    sample.flight,
+                ),
+                None => FlightFrame::from_edge(dock, rtl, sample.flight),
+            },
+            row: anchor.and_then(|a| self.row_flight(&panel, a, shell, window, cx)),
+        });
+        let title_travels = flight
+            .as_ref()
+            .and_then(|flight| flight.row.as_ref())
+            .is_some_and(|row| row.anchor.title.is_some());
+        let title = if title_travels {
+            HeaderTitle::Travelling
+        } else {
+            HeaderTitle::Shown
+        };
+        panel.update(cx, |p, _| {
+            p.set_presentation(mode == DetailMode::Inline, title);
+        });
+        let layer = render_detail_layer(
+            DetailLayerProps {
+                panel: &panel,
+                underlay: self.detail_underlay.as_ref(),
+                panel_frame: &self.detail_panel_frame,
+                panel_title: panel.read(cx).title_bounds(),
+                focus: &self.detail_focus,
+                mode,
+                open,
+                rtl,
+                sample,
+                root,
+                flight,
+            },
+            shell.palette,
+            shell.dispatch,
+        );
+        DetailFrame {
+            slot,
+            away_gid: (mode == DetailMode::Sheet).then_some(gid),
+            layer: Some(layer),
+        }
     }
 
     fn render_modal_overlay(
@@ -3203,9 +3285,18 @@ impl WorkspaceView {
             window,
             cx,
         );
-        let (inline_detail, sheet_overlay) = self.render_detail_panes(rtl, weak, window, cx);
         let (page, opacity, offset) = page_swap("workspace-page", self.section, window, cx);
-        let main_pane = self.render_main_pane(page, inline_detail, palette, dispatch, window, cx);
+        let detail = self.render_detail(
+            page,
+            &ShellProps {
+                t,
+                palette,
+                dispatch,
+            },
+            window,
+            cx,
+        );
+        let main_pane = self.render_main_pane(page, &detail, palette, dispatch, window, cx);
 
         let row = h_flex()
             .flex_1()
@@ -3222,23 +3313,28 @@ impl WorkspaceView {
                     .overflow_hidden()
                     .bg(palette.bg)
                     .child(
-                        v_flex().flex_1().min_h_0().w_full().pt(px(36.)).child(
-                            v_flex()
-                                .relative()
-                                .top(offset)
-                                .opacity(opacity)
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .child(main_pane)
-                                .when(page != self.section, |el| {
-                                    el.child(div().absolute().inset_0().occlude())
-                                }),
-                        ),
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .pt(TITLEBAR_HEIGHT)
+                            .child(
+                                v_flex()
+                                    .relative()
+                                    .top(offset)
+                                    .opacity(opacity)
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .child(main_pane)
+                                    .when(page != self.section, |el| {
+                                        el.child(div().absolute().inset_0().occlude())
+                                    }),
+                            ),
                     )
                     .child(self.render_topbar(rtl, t, palette, weak, window)),
             );
-        (row, sheet_overlay)
+        (row, detail.layer.map(|layer| layer.opacity(opacity)))
     }
 }
 
@@ -3260,7 +3356,8 @@ impl Render for WorkspaceView {
         let dispatch: Dispatch = Rc::new(move |act, w, cx| {
             let _ = w_disp.update(cx, |ws, cx| ws.dispatch(act, w, cx));
         });
-        let (shell_row, sheet_overlay) =
+        let root_probe = self.detail_motion.root_probe();
+        let (shell_row, detail_layer) =
             self.render_shell_row(&t, palette, &dispatch, &weak, window, cx);
         let modal_overlay = self.render_modal_overlay(&t, palette, &dispatch, &weak, window, cx);
 
@@ -3292,8 +3389,9 @@ impl Render for WorkspaceView {
             .flex_col()
             .bg(palette.bg)
             .text_color(palette.text_1)
+            .on_prepaint(move |bounds, _, _| root_probe.set(Some(bounds)))
             .child(shell_row)
-            .when_some(sheet_overlay, |el, ov| el.child(ov))
+            .when_some(detail_layer, |el, layer| el.child(layer))
             .when_some(self.shutdown_seconds, |el, secs| {
                 el.child(render_shutdown_banner(secs, &t, palette, &dispatch, cx))
             })
@@ -3364,13 +3462,7 @@ impl WorkspaceView {
                 self.open_toolbar_menu = None;
                 cx.notify();
             } else if self.detail.is_open() {
-                if let Some(p) = self.detail.value() {
-                    p.update(cx, |p, _| p.stop_polling());
-                }
-                self.detail.begin_close();
-                self.sync_background_refresh_guard(w, cx);
-                self.focus_handle.focus(w, cx);
-                cx.notify();
+                self.close_detail(w, cx);
             }
         } else if ev.keystroke.key.eq_ignore_ascii_case("enter") && !input_is_composing(w, cx) {
             self.handle_modal_enter(w, cx);

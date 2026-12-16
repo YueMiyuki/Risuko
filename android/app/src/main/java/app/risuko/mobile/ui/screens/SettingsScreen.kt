@@ -63,6 +63,8 @@ import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.bridge.optNullableString
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -210,7 +212,7 @@ fun SettingsScreen(
             onValueChange = { searchQuery = it },
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
+                .padding(horizontal = Inset.Page, vertical = Gap.Bound),
             singleLine = true,
             leadingIcon = { Icon(RisukoIcons.Search, contentDescription = null) },
             trailingIcon = {
@@ -229,8 +231,8 @@ fun SettingsScreen(
         if (searchQuery.isNotBlank()) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(Inset.Page),
+                verticalArrangement = Arrangement.spacedBy(Gap.Peer),
             ) {
                 if (searchHits.isEmpty()) {
                     item {
@@ -272,7 +274,7 @@ fun SettingsScreen(
                                 searchQuery = ""
                             },
                     ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
+                        Column(modifier = Modifier.padding(Inset.Card)) {
                             Text(hit.optString("label"), style = MaterialTheme.typography.titleSmall)
                             Text(
                                 state.t(targetTab.key, targetTab.fallback),
@@ -290,8 +292,8 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = Inset.Page, vertical = Gap.Peer),
+            horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
         ) {
             for (tab in SettingsTab.entries) {
                 FilterChip(
@@ -309,8 +311,8 @@ fun SettingsScreen(
         ) { currentTab ->
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(Inset.Page),
+            verticalArrangement = Arrangement.spacedBy(Gap.Section),
         ) {
             when (currentTab) {
                 SettingsTab.Basic -> {
@@ -408,7 +410,7 @@ fun SettingsScreen(
                                     }
                                 },
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                                 Button(onClick = {
                                     viewModel.savePreference(JSONObject().put("dir", downloadDir)) {
                                         viewModel.showToast(state.t("preferences.save-success-message", "Preferences saved successfully"))
@@ -631,7 +633,7 @@ fun SettingsScreen(
                                 maxLines = 6,
                                 label = { Text(state.t("preferences.bt-tracker", "Tracker Servers")) },
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                                 Button(onClick = {
                                     val patch = JSONObject()
                                         .put("listen-port", listenPort.toIntOrNull() ?: 21301)
@@ -676,7 +678,7 @@ fun SettingsScreen(
                                 ) {
                                     if (trackerSyncBusy) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                        Spacer(Modifier.width(6.dp))
+                                        Spacer(Modifier.width(Gap.Peer))
                                     }
                                     Text(state.t("preferences.sync-tracker-tips", "Sync"))
                                 }
@@ -840,7 +842,7 @@ fun SettingsScreen(
                                         strokeWidth = 2.dp,
                                         color = MaterialTheme.colorScheme.onPrimary,
                                     )
-                                    Spacer(Modifier.width(6.dp))
+                                    Spacer(Modifier.width(Gap.Peer))
                                 }
                                 Text(state.t("preferences.usenet-test", "Test"))
                             }
@@ -866,7 +868,7 @@ fun SettingsScreen(
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                                 Button(onClick = onOpenLogin) {
                                     Text(if (state.isLoggedIn) state.t("sync.logout", "Logout") else state.t("sync.login", "Login"))
                                 }
@@ -880,7 +882,7 @@ fun SettingsScreen(
                                     ) {
                                         if (cloudSyncBusy) {
                                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                            Spacer(Modifier.width(6.dp))
+                                            Spacer(Modifier.width(Gap.Peer))
                                         }
                                         Text(state.t("subnav.sync", "Sync"))
                                     }
@@ -905,7 +907,7 @@ fun SettingsScreen(
                                 singleLine = true,
                                 label = { Text("${state.t("app.mobile.log-level", "Log level")} (error, warn, info, debug)") },
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                                 Button(onClick = onOpenHealth) {
                                     Text(state.t("health.title", "Health Checks"))
                                 }
@@ -922,7 +924,7 @@ fun SettingsScreen(
 
                     item {
                         SectionCard(state.t("app.mobile.engine-app", "Engine & app")) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                                 OutlinedButton(
                                     enabled = !engineRestartBusy,
                                     onClick = {
@@ -943,7 +945,7 @@ fun SettingsScreen(
                                 ) {
                                     if (engineRestartBusy) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                        Spacer(Modifier.width(6.dp))
+                                        Spacer(Modifier.width(Gap.Peer))
                                     }
                                     Text(state.t("health.fixes.restart-engine", "Restart engine"))
                                 }
@@ -953,12 +955,12 @@ fun SettingsScreen(
                                 ) {
                                     if (resetSessionBusy) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                        Spacer(Modifier.width(6.dp))
+                                        Spacer(Modifier.width(Gap.Peer))
                                     }
                                     Text(state.t("preferences.session-reset", "Reset download session"))
                                 }
                             }
-                            Spacer(Modifier.height(4.dp))
+                            Spacer(Modifier.height(Gap.Bound))
                             OutlinedButton(onClick = onOpenAbout, modifier = Modifier.fillMaxWidth()) {
                                 Text(state.t("app.about", "About Risuko"))
                             }
@@ -1012,8 +1014,8 @@ fun SettingsScreen(
 private fun SectionCard(title: String, content: @Composable () -> Unit) {
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(Inset.Card),
+            verticalArrangement = Arrangement.spacedBy(Gap.Group),
         ) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             content()
@@ -1029,7 +1031,7 @@ private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(Gap.Peer))
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

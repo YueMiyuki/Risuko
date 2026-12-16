@@ -11,6 +11,7 @@ use risuko_core::utils::format::{
 
 use super::general::stat_tile;
 use crate::ui::model::{TaskDetailModel, TaskItem, TaskStatus};
+use crate::ui::spacing::gap;
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::widgets::{card_box, progress_bar, ChartFrame};
 
@@ -118,13 +119,13 @@ fn render_speed_plot(
         .child(t.t("task.task-speed-time-axis"))
         .child(t.t("task.task-speed-now"));
     h_flex()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .items_start()
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(4.))
+                .gap(gap::BOUND)
                 .child(chart_canvas)
                 .child(x_axis),
         )
@@ -163,21 +164,25 @@ fn render_speed_trend(model: &TaskDetailModel, t: &I18n, palette: RisukoPalette,
     } else {
         task.download_speed
     };
-    let mut legend = h_flex().flex_row_dir(cx).items_center().gap(px(10.)).child(
-        h_flex()
-            .items_center()
-            .gap(px(4.))
-            .text_size(sp(11.))
-            .font_features(tabular_nums())
-            .text_color(palette.text_2)
-            .child(div().size(px(7.)).rounded_full().bg(dl_col))
-            .child(format!("{}/s", bytes_to_size(dl_speed))),
-    );
+    let mut legend = h_flex()
+        .flex_row_dir(cx)
+        .items_center()
+        .gap(gap::GROUP)
+        .child(
+            h_flex()
+                .items_center()
+                .gap(gap::BOUND)
+                .text_size(sp(11.))
+                .font_features(tabular_nums())
+                .text_color(palette.text_2)
+                .child(div().size(px(7.)).rounded_full().bg(dl_col))
+                .child(format!("{}/s", bytes_to_size(dl_speed))),
+        );
     if uploads {
         legend = legend.child(
             h_flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(gap::BOUND)
                 .text_size(sp(11.))
                 .font_features(tabular_nums())
                 .text_color(palette.text_2)
@@ -187,13 +192,13 @@ fn render_speed_trend(model: &TaskDetailModel, t: &I18n, palette: RisukoPalette,
     }
 
     card_box(palette)
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .child(
                     div()
                         .text_size(sp(12.))
@@ -267,9 +272,9 @@ fn render_piece_graphic(
 }
 
 fn render_split_bars(splits: &[(String, u8)], palette: RisukoPalette, cx: &App) -> Div {
-    let mut wrap = v_flex().gap(px(4.)).pt(px(2.));
+    let mut wrap = v_flex().gap(gap::BOUND).pt(gap::BOUND);
     for pair in splits.chunks(2) {
-        let mut row = h_flex().flex_row_dir(cx).gap(px(10.));
+        let mut row = h_flex().flex_row_dir(cx).gap(gap::GROUP);
         for (lbl, pct) in pair {
             let frac = f32::from(*pct) / 100.0;
             let fill_col = if *pct >= 75 {
@@ -287,7 +292,7 @@ fn render_split_bars(splits: &[(String, u8)], palette: RisukoPalette, cx: &App) 
                     .flex_1()
                     .min_w_0()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(gap::BOUND)
                     .text_size(sp(10.5))
                     .font_features(tabular_nums())
                     .child(
@@ -345,14 +350,14 @@ fn render_progress_section(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx
         .flex_row_dir(cx)
         .items_center()
         .justify_between()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .text_size(sp(12.))
         .font_features(tabular_nums())
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .child(
                     div()
                         .text_size(sp(20.))
@@ -382,7 +387,7 @@ fn render_progress_section(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx
     }
 
     let mut box_el = card_box(palette)
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(header)
         .child(progress_bar(
             task.progress(),
@@ -430,9 +435,9 @@ fn render_activity_stats(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx: 
         };
         tiles.push((t.t("task.task-ratio"), ratio));
     }
-    let mut rows = v_flex().gap(px(8.));
+    let mut rows = v_flex().gap(gap::PEER);
     for pair in tiles.chunks(2) {
-        let mut row = h_flex().flex_row_dir(cx).gap(px(8.));
+        let mut row = h_flex().flex_row_dir(cx).gap(gap::PEER);
         for (lbl, val) in pair {
             row = row.child(stat_tile(lbl.clone(), val.clone(), palette));
         }
@@ -449,7 +454,7 @@ pub(super) fn render_activity(
     cx: &App,
 ) -> Div {
     let mut col = v_flex()
-        .gap(px(10.))
+        .gap(gap::GROUP)
         .child(render_speed_trend(model, t, palette, cx));
     if let Some(graphic) = render_piece_graphic(model, inline_mode, palette) {
         col = col.child(graphic);

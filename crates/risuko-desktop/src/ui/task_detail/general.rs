@@ -14,6 +14,7 @@ use risuko_core::utils::format::{bytes_to_size, format_duration_localized, forma
 
 use super::TaskDetailPanel;
 use crate::ui::model::{format_epoch_local, TaskItem, TaskStatus};
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
 use crate::ui::toast;
 use crate::ui::widgets::{card_box, pill_badge, BtnSize, IconBtn, UiBtn};
@@ -22,12 +23,12 @@ pub(super) fn stat_tile(label: String, value: String, palette: RisukoPalette) ->
     v_flex()
         .flex_1()
         .min_w(px(120.))
-        .p(px(10.))
+        .p(inset::WELL)
         .rounded(px(6.))
         .bg(palette.surface_1)
         .border_1()
         .border_color(palette.border)
-        .gap(px(3.))
+        .gap(gap::BOUND)
         .child(
             div()
                 .text_size(sp(11.))
@@ -57,7 +58,7 @@ pub(super) fn kv_row(
         .flex_row_dir(cx)
         .items_start()
         .justify_between()
-        .gap(px(10.))
+        .gap(gap::GROUP)
         .text_size(sp(12.))
         .child(
             div()
@@ -71,7 +72,7 @@ pub(super) fn kv_row(
                 .items_start()
                 .justify_end()
                 .flex_1()
-                .gap(px(4.))
+                .gap(gap::BOUND)
                 .min_w_0()
                 .child(
                     div()
@@ -99,7 +100,7 @@ fn kv_row_trunc(
         .flex_row_dir(cx)
         .items_center()
         .justify_between()
-        .gap(px(10.))
+        .gap(gap::GROUP)
         .text_size(sp(12.))
         .child(
             div()
@@ -111,7 +112,7 @@ fn kv_row_trunc(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
-                .gap(px(4.))
+                .gap(gap::BOUND)
                 .min_w_0()
                 .child(
                     div()
@@ -174,9 +175,9 @@ fn render_stats_grid(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx: &App
             bytes_to_size(task.total_length)
         ),
     ));
-    let mut rows = v_flex().gap(px(8.));
+    let mut rows = v_flex().gap(gap::PEER);
     for pair in tiles.chunks(2) {
-        let mut row = h_flex().flex_row_dir(cx).gap(px(8.));
+        let mut row = h_flex().flex_row_dir(cx).gap(gap::PEER);
         for (lbl, val) in pair {
             row = row.child(stat_tile(lbl.clone(), val.clone(), palette));
         }
@@ -191,7 +192,7 @@ fn render_bt_card(
     palette: RisukoPalette,
     cx: &mut Context<TaskDetailPanel>,
 ) -> Div {
-    let mut card = card_box(palette).gap(px(8.));
+    let mut card = card_box(palette).gap(gap::PEER);
     let hash = task.info_hash.clone().unwrap_or_default();
     let copy_uri = task.copy_uri.clone();
     card = card.child(kv_row(
@@ -265,12 +266,12 @@ fn render_bt_card(
             cx,
         ));
     v_flex()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(
             h_flex()
                 .flex_row_dir(cx)
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::BOUND)
                 .text_size(sp(12.5))
                 .font_semibold()
                 .text_color(palette.text_1)
@@ -308,7 +309,7 @@ fn render_error_row(
             .flex_row_dir(cx)
             .items_start()
             .justify_between()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .text_size(sp(12.))
             .child(
                 div()
@@ -319,7 +320,7 @@ fn render_error_row(
             .child(
                 v_flex()
                     .min_w_0()
-                    .gap(px(6.))
+                    .gap(gap::BOUND)
                     .items_end()
                     .child(div().text_color(palette.danger).child(text))
                     .when_some(doc_url, |el, url| {
@@ -354,9 +355,9 @@ fn render_schedule_countdown(
         h_flex()
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(6.))
-            .px(px(10.))
-            .py(px(8.))
+            .gap(gap::PEER)
+            .px(inset::WELL)
+            .py(inset::CONTROL)
             .rounded(px(6.))
             .bg(palette.status_scheduled.opacity(0.12))
             .text_size(sp(12.))
@@ -444,7 +445,7 @@ pub(super) fn render_general(
     let reveal_click = reveal_path.clone();
     let fallback_dir = (!task.dir.is_empty()).then(|| task.dir.clone());
     let base_info = card_box(palette)
-        .gap(px(8.))
+        .gap(gap::PEER)
         .child(kv_row(
             t.t("task.task-gid"),
             task.gid.clone(),
@@ -492,7 +493,7 @@ pub(super) fn render_general(
                 .flex_row_dir(cx)
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .text_size(sp(12.))
                 .child(
                     div()
@@ -508,7 +509,7 @@ pub(super) fn render_general(
     let info = append_optional_general_rows(base_info, task, t, palette, cx);
 
     let mut col = v_flex()
-        .gap(px(10.))
+        .gap(gap::GROUP)
         .child(render_stats_grid(task, t, palette, cx))
         .child(info);
     if let Some(banner) = render_schedule_countdown(task, t, palette, cx) {

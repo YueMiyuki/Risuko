@@ -4,21 +4,28 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,11 +40,20 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoBridge
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
+import app.risuko.mobile.bridge.TaskItemModel
 import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.ui.RisukoIcons
+import app.risuko.mobile.ui.TaskFlight
+import app.risuko.mobile.ui.TaskFlightEnd
+import app.risuko.mobile.ui.taskSurface
+import app.risuko.mobile.ui.taskTitle
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -45,10 +61,13 @@ import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TaskDetailSheet(
+fun TaskDetailScreen(
     gid: String,
+    item: TaskItemModel?,
     state: RisukoUiState,
-    onDismiss: () -> Unit,
+    flight: TaskFlight,
+    snackbarHostState: SnackbarHostState,
+    onBack: () -> Unit,
     onChanged: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -94,6 +113,9 @@ fun TaskDetailSheet(
 
     LaunchedEffect(gid) { load() }
 
+    var name by remember { mutableStateOf(item?.name.orEmpty()) }
+    if (item != null && item.name != name) name = item.name
+
     val tabs = listOf(
         state.t("task.detail-tab-general", "General"),
         state.t("task.detail-tab-files", "Files"),
@@ -102,14 +124,40 @@ fun TaskDetailSheet(
         state.t("task.show-advanced-options", "Options"),
     )
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    Scaffold(
+        modifier = Modifier
+            .taskSurface(gid, flight, TaskFlightEnd.Page)
+            .fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        name,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().taskTitle(gid, flight),
+                    )
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            RisukoIcons.ArrowBack,
+                            contentDescription = state.t("sync.login-back", "Back"),
+                        )
+                    }
+                },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+    ) { padding ->
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
+                .fillMaxSize()
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding(),
         ) {
-            ScrollableTabRow(selectedTabIndex = tabIndex, edgePadding = 0.dp) {
+            ScrollableTabRow(selectedTabIndex = tabIndex, edgePadding = Inset.Page) {
                 tabs.forEachIndexed { index, title ->
                     Tab(
                         selected = tabIndex == index,
@@ -118,23 +166,22 @@ fun TaskDetailSheet(
                     )
                 }
             }
-            Spacer(Modifier.height(12.dp))
 
             val snap = detail
-            if (snap == null) {
+            val task = snap?.optJSONObject("task") ?: item?.raw
+            if (task == null || (snap == null && tabIndex != 0)) {
                 if (notice != null && noticeIsError) {
-                    Text(notice!!, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
+                    Text(notice!!, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(Inset.Page))
                 } else {
-                    Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(16.dp))
+                    Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(Inset.Page))
                 }
             } else {
-                val task = snap.optJSONObject("task") ?: JSONObject()
                 Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(420.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(Inset.Page),
+                    verticalArrangement = Arrangement.spacedBy(Gap.Group),
                 ) {
                     when (tabIndex) {
                         0 -> {
@@ -149,7 +196,7 @@ fun TaskDetailSheet(
                                 style = MaterialTheme.typography.bodySmall,
                             )
 
-                            val hist = snap.optJSONArray("downloadHistory")
+                            val hist = snap?.optJSONArray("downloadHistory")
                             val samples = buildList {
                                 if (hist != null) {
                                     for (i in 0 until hist.length()) add(hist.optLong(i, 0L))
@@ -176,7 +223,7 @@ fun TaskDetailSheet(
 
                             val numPieces = task.optCleanString("numPieces", "0").toIntOrNull()
                                 ?: task.optInt("numPieces", 0)
-                            val grid = snap.optJSONArray("pieceGrid")
+                            val grid = snap?.optJSONArray("pieceGrid")
                             if (numPieces > 0 && grid != null && grid.length() > 0) {
                                 val heatColors = listOf(
                                     Color(0xFF2B292F),
@@ -251,7 +298,7 @@ fun TaskDetailSheet(
                             }) { Text(state.t("app.save", "Save")) }
                         }
                         2 -> {
-                            val peers = snap.optJSONArray("peers")
+                            val peers = snap?.optJSONArray("peers")
                             if (peers == null || peers.length() == 0) {
                                 Text(state.t("task.no-peers", "No peers connected"), style = MaterialTheme.typography.bodySmall)
                             } else {
@@ -269,7 +316,7 @@ fun TaskDetailSheet(
                         3 -> {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 OutlinedTextField(

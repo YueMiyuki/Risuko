@@ -25,6 +25,7 @@ use serde_json::{json, Map, Value};
 use crate::ui::dialogs::history_dir::render_history_dir_popover;
 use crate::ui::model::{TaskDetailModel, TaskStatus};
 use crate::ui::motion::{mo_enter, EnterPreset};
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
 use crate::ui::widgets::{
@@ -653,7 +654,7 @@ impl EditTaskView {
             }),
         );
         v_flex()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(field_box(
                 t.t("task.task-out"),
                 control_input(&self.out.input, palette).aria_label(t.t("task.task-out")),
@@ -664,7 +665,7 @@ impl EditTaskView {
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(history_btn)
                     .child(
                         div().flex_1().min_w_0().child(
@@ -707,7 +708,7 @@ impl EditTaskView {
                 h_flex()
                     .flex_row_dir(cx)
                     .items_start()
-                    .gap(px(10.))
+                    .gap(gap::GROUP)
                     .child(
                         div().flex_1().child(field_box(
                             t.t("task.task-split"),
@@ -728,16 +729,16 @@ impl EditTaskView {
     }
 
     fn render_sources_tab(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
-        let mut mirror_list = v_flex().gap(px(4.));
+        let mut mirror_list = v_flex().gap(gap::BOUND);
         for (idx, m) in self.mirrors.iter().enumerate() {
             let m_tip = SharedString::from(m.clone());
             mirror_list = mirror_list.child(
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(8.))
-                    .py(px(5.))
+                    .gap(gap::PEER)
+                    .px(inset::CONTROL)
+                    .py(inset::CHIP)
                     .rounded(px(6.))
                     .border_1()
                     .border_color(palette.border)
@@ -773,7 +774,7 @@ impl EditTaskView {
             );
         }
         v_flex()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(field_box(
                 t.t("task.edit-primary-uri"),
                 control_textarea(&self.primary_uri.input, palette)
@@ -783,7 +784,7 @@ impl EditTaskView {
             ))
             .child(
                 v_flex()
-                    .gap(px(6.))
+                    .gap(gap::PEER)
                     .child(
                         div()
                             .text_size(sp(11.5))
@@ -801,7 +802,7 @@ impl EditTaskView {
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
-                            .gap(px(6.))
+                            .gap(gap::PEER)
                             .child(
                                 div()
                                     .flex_1()
@@ -834,14 +835,14 @@ impl EditTaskView {
         let mut existing = v_flex()
             .id("edit-existing-trackers")
             .max_h(px(144.))
-            .gap(px(4.));
+            .gap(gap::BOUND);
         for (idx, tr) in self.existing_trackers.iter().enumerate() {
             let tip = SharedString::from(tr.clone());
             existing = existing.child(
                 div()
                     .id(SharedString::from(format!("edit-existing-tr-{idx}")))
-                    .px(px(8.))
-                    .py(px(5.))
+                    .px(inset::CONTROL)
+                    .py(inset::CHIP)
                     .rounded(px(5.))
                     .border_1()
                     .border_color(palette.border)
@@ -856,11 +857,11 @@ impl EditTaskView {
             );
         }
         v_flex()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .when(!self.existing_trackers.is_empty(), |col| {
                 col.child(
                     v_flex()
-                        .gap(px(4.))
+                        .gap(gap::BOUND)
                         .child(
                             div()
                                 .text_size(sp(11.))
@@ -879,7 +880,7 @@ impl EditTaskView {
 
     fn render_network_tab(&self, t: &I18n, palette: RisukoPalette) -> Div {
         v_flex()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(field_box(
                 t.t("task.task-proxy"),
                 control_input(&self.network.proxy.input, palette)
@@ -928,7 +929,7 @@ impl EditTaskView {
         let can_ok = self.can_confirm(cx);
         h_flex()
             .flex_row_dir(cx)
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 UiBtn::new("edit-cancel", t.t("app.cancel"))
                     .ghost()
@@ -983,7 +984,7 @@ impl EditTaskView {
             EditTab::Seeding => render_seeding_tab(self, t, palette, cx),
         };
         v_flex()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(segmented_tabs(
                 "edit-tab-pill",
                 active_idx,
@@ -1021,7 +1022,7 @@ impl Render for EditTaskView {
         let body = v_flex()
             .id("edit-task-body-scroll")
             .max_h(max_body_h)
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .when(!self.task_name.is_empty(), |col| {
                 col.child(
                     div()
@@ -1035,7 +1036,7 @@ impl Render for EditTaskView {
             .when(self.stage == EditStage::Loading, |col| {
                 col.child(
                     div()
-                        .py(px(32.))
+                        .py(inset::EMPTY)
                         .text_center()
                         .text_size(sp(12.))
                         .text_color(palette.text_3)
@@ -1103,8 +1104,8 @@ fn normalize_limit(raw: &str) -> String {
 fn amber_banner(text: String, palette: RisukoPalette) -> Div {
     div()
         .w_full()
-        .px(px(10.))
-        .py(px(7.))
+        .px(inset::WELL)
+        .py(inset::CONTROL)
         .rounded(px(6.))
         .bg(palette.warning_soft)
         .border_1()

@@ -17,6 +17,7 @@ use risuko_core::i18n::I18n;
 use risuko_core::RisukoCore;
 
 use crate::ui::model::DesktopConfig;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
 
 const MAX_FAVORITE_DIRS: usize = 5;
@@ -100,9 +101,9 @@ fn render_dir_row(
         .flex_row_dir(cx)
         .w_full()
         .items_center()
-        .gap(px(4.))
-        .px(px(6.))
-        .py(px(4.))
+        .gap(gap::BOUND)
+        .px(inset::CONTROL)
+        .py(inset::CHIP)
         .rounded(px(5.))
         .hover(|s| s.bg(palette.surface_2))
         .child(
@@ -213,8 +214,8 @@ pub fn render_history_dir_popover(
             if empty {
                 return v_flex()
                     .w(px(360.))
-                    .px(px(8.))
-                    .py(px(10.))
+                    .px(inset::CONTROL)
+                    .py(inset::WELL)
                     .items_center()
                     .text_size(sp(12.))
                     .text_color(palette.text_3)
@@ -229,7 +230,7 @@ pub fn render_history_dir_popover(
                 on_change: on_change.clone(),
                 dismiss,
             };
-            let mut list = v_flex().w(px(360.)).gap(px(2.));
+            let mut list = v_flex().w(px(360.)).gap(gap::BOUND);
             for (idx, d) in favs.into_iter().enumerate() {
                 list = list.child(render_dir_row(
                     "hdir-fav",
@@ -241,7 +242,7 @@ pub fn render_history_dir_popover(
                 ));
             }
             if show_divider {
-                list = list.child(div().h(px(1.)).my(px(4.)).bg(palette.border));
+                list = list.child(div().h(px(1.)).my(gap::BOUND).bg(palette.border));
             }
             for (idx, d) in hist.into_iter().enumerate() {
                 list = list.child(render_dir_row(

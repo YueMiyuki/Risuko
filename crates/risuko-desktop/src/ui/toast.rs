@@ -21,6 +21,7 @@ use risuko_core::RisukoCore;
 use crate::shell::os_services;
 use crate::ui::motion::spinning_icon;
 use crate::ui::run_on_core;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +57,7 @@ fn render_toast_row(
         .flex_row_dir(cx)
         .w_full()
         .items_center()
-        .gap(px(10.))
+        .gap(gap::PEER)
         .text_size(sp(13.))
         .text_color(fg)
         .when_some(hovered, |el, hov| {
@@ -108,8 +109,8 @@ fn record_toast(kind: ToastKind, message: SharedString, cx: &mut App) -> u64 {
 
 fn style_rich_toast(note: Notification, kind: ToastKind, cx: &App) -> Notification {
     let (bg, border, fg) = RisukoPalette::current(cx).toast_colors(kind);
-    note.py(px(10.))
-        .px(px(14.))
+    note.py(inset::WELL)
+        .px(inset::CARD)
         .text_size(sp(13.))
         .bg(bg)
         .border_color(border)
@@ -228,7 +229,7 @@ pub fn error_with_action_for(
                 v_flex()
                     .id(SharedString::from(format!("toast-act-body-{seq}")))
                     .w_full()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .text_size(sp(13.))
                     .on_hover(move |&h, _, _| hov.store(h, Ordering::Relaxed))
                     .child(
@@ -236,7 +237,7 @@ pub fn error_with_action_for(
                             .flex_row_dir(cx)
                             .w_full()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(gap::PEER)
                             .child(
                                 Icon::new(ToastKind::Error.icon_name())
                                     .size(px(16.))
@@ -246,11 +247,11 @@ pub fn error_with_action_for(
                             .child(div().flex_1().min_w_0().text_color(fg).child(text.clone())),
                     )
                     .child(
-                        h_flex().flex_row_dir(cx).ps(px(26.), cx).child(
+                        h_flex().flex_row_dir(cx).ps(px(16.) + gap::PEER, cx).child(
                             div()
                                 .id(SharedString::from(format!("toast-action-{seq}")))
-                                .px(px(10.))
-                                .py(px(4.))
+                                .px(inset::WELL)
+                                .py(inset::CHIP)
                                 .rounded(px(5.))
                                 .border_1()
                                 .border_color(border)
@@ -309,7 +310,7 @@ pub fn update_progress(
                         .flex_row_dir(cx)
                         .w_full()
                         .items_center()
-                        .gap(px(10.))
+                        .gap(gap::PEER)
                         .child(spinning_icon(
                             IconName::LoaderCircle,
                             px(16.),

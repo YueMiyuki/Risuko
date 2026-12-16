@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import app.risuko.mobile.bridge.RisukoBridge
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.optNullableString
+import app.risuko.mobile.ui.theme.Gap
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -73,7 +74,7 @@ fun LoginDialog(
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(Gap.Group),
             ) {
                 if (state.isLoggedIn) {
                     Text(
@@ -103,7 +104,7 @@ fun LoginDialog(
                                 strokeWidth = 2.dp,
                                 color = MaterialTheme.colorScheme.onPrimary,
                             )
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(Gap.Peer))
                         }
                         Text(state.t("sync.logout", "Logout"))
                     }
@@ -115,7 +116,7 @@ fun LoginDialog(
                     ) { inOtpStep ->
                         Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(Gap.Group),
                         ) {
                             if (!inOtpStep) {
                                 OutlinedTextField(
@@ -154,7 +155,7 @@ fun LoginDialog(
                                             strokeWidth = 2.dp,
                                             color = MaterialTheme.colorScheme.onPrimary,
                                         )
-                                        Spacer(Modifier.width(8.dp))
+                                        Spacer(Modifier.width(Gap.Peer))
                                     }
                                     Text(state.t("sync.login-send-code", "Send login link"))
                                 }
@@ -184,7 +185,7 @@ fun LoginDialog(
                                             modifier = Modifier.size(16.dp),
                                             strokeWidth = 2.dp,
                                         )
-                                        Spacer(Modifier.width(8.dp))
+                                        Spacer(Modifier.width(Gap.Peer))
                                     }
                                     Text(state.t("sync.login-github", "Continue with GitHub"))
                                 }
@@ -200,7 +201,7 @@ fun LoginDialog(
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                                 ) {
                                     OutlinedButton(
                                         enabled = !busy,
@@ -241,7 +242,7 @@ fun LoginDialog(
                                                     strokeWidth = 2.dp,
                                                     color = MaterialTheme.colorScheme.onPrimary,
                                                 )
-                                                Spacer(Modifier.width(8.dp))
+                                                Spacer(Modifier.width(Gap.Peer))
                                             }
                                             Text(state.t("sync.login-verify", "Verify"))
                                         }

@@ -17,6 +17,7 @@ use risuko_core::utils::format::{bytes_to_size, calc_progress};
 
 use super::TaskDetailPanel;
 use crate::ui::model::TaskItem;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::widgets::IconBtn;
 
@@ -75,10 +76,10 @@ fn render_file_row(
         .child(
             h_flex()
                 .flex_row_dir(cx)
-                .px(px(8.))
-                .py(px(6.))
+                .px(inset::CONTROL)
+                .py(inset::CHIP)
                 .items_center()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .text_size(sp(11.5))
                 .font_features(tabular_nums())
                 .child(
@@ -173,7 +174,7 @@ fn render_files_toolbar(
             ("selectedFilesTotalSize", &bytes_to_size(sel_total)),
         ],
     );
-    let mut filter_btns = h_flex().flex_row_dir(cx).gap(px(4.));
+    let mut filter_btns = h_flex().flex_row_dir(cx).gap(gap::BOUND);
     for (id, icon, tip_key, exts) in [
         (
             "filter-video-files",
@@ -214,12 +215,12 @@ fn render_files_toolbar(
     }
     h_flex()
         .flex_row_dir(cx)
-        .pt(px(8.))
+        .pt(inset::CONTROL)
         .border_t_1()
         .border_color(palette.border)
         .items_center()
         .justify_between()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .flex_wrap()
         .child(filter_btns)
         .child(
@@ -244,12 +245,12 @@ pub(super) fn render_files(
 
     let header = h_flex()
         .flex_row_dir(cx)
-        .px(px(8.))
-        .py(px(6.))
+        .px(inset::CONTROL)
+        .py(inset::CONTROL)
         .border_b_1()
         .border_color(palette.border)
         .items_center()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .text_size(sp(11.))
         .font_medium()
         .text_color(palette.text_3)
@@ -311,7 +312,7 @@ pub(super) fn render_files(
                                 let checked = this.selected_files.contains(&f.index);
                                 div()
                                     .w_full()
-                                    .pb(px(2.))
+                                    .pb(gap::BOUND)
                                     .child(render_file_row(f, checked, pal, cx))
                             })
                             .collect()
@@ -321,7 +322,7 @@ pub(super) fn render_files(
             )
             .into_any_element()
     } else {
-        let mut list = v_flex().gap(px(2.));
+        let mut list = v_flex().gap(gap::BOUND);
         for f in &task.files {
             list = list.child(render_file_row(
                 f,
@@ -334,7 +335,7 @@ pub(super) fn render_files(
     };
 
     v_flex()
-        .gap(px(6.))
+        .gap(gap::PEER)
         .child(header)
         .child(rows)
         .child(render_files_toolbar(selected_files, task, t, palette, cx))

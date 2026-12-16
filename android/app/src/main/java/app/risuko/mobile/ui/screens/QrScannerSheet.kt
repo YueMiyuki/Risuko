@@ -41,6 +41,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
@@ -84,8 +86,8 @@ fun QrScannerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = Inset.Dialog, vertical = Gap.Group),
+            verticalArrangement = Arrangement.spacedBy(Gap.Group),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Text(
@@ -114,7 +116,7 @@ fun QrScannerSheet(
                     onCodeDetected = onScanned,
                 )
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(Gap.Section))
         }
     }
 }

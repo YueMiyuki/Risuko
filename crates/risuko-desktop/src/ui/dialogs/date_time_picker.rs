@@ -22,6 +22,7 @@ use risuko_core::utils::format::{
 use risuko_core::RisukoCore;
 
 use crate::ui::motion::directional_icon;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::widgets::IconBtn;
 
@@ -277,8 +278,8 @@ fn render_month_header(
         .flex_row_dir(cx)
         .items_center()
         .justify_between()
-        .px(px(2.))
-        .pb(px(6.))
+        .px(inset::CHIP)
+        .pb(gap::PEER)
         .child(
             IconBtn::new(
                 "dtp-prev-month",
@@ -321,21 +322,21 @@ fn render_calendar_grid(
     palette: RisukoPalette,
 ) -> Div {
     let cells = month_calendar_grid(view_year, view_month, allow_past);
-    let mut header_row = h_flex().gap(px(2.));
+    let mut header_row = h_flex().gap(gap::BOUND);
     for wd in WEEKDAYS {
         header_row = header_row.child(
             div()
                 .w(px(30.))
-                .py(px(3.))
+                .py(inset::CHIP)
                 .text_center()
                 .text_size(sp(11.))
                 .text_color(palette.text_3)
                 .child(wd),
         );
     }
-    let mut col = v_flex().gap(px(2.)).child(header_row);
+    let mut col = v_flex().gap(gap::BOUND).child(header_row);
     for week in cells.chunks(7) {
-        let mut row = h_flex().gap(px(2.));
+        let mut row = h_flex().gap(gap::BOUND);
         for &cell in week {
             let is_selected = selected_parts
                 .is_some_and(|p| p.year == cell.year && p.month == cell.month && p.day == cell.day);
@@ -491,12 +492,12 @@ fn render_time_row(
     let e_fmt = entity;
     h_flex()
         .flex_row_dir(cx)
-        .mt(px(8.))
-        .pt(px(8.))
+        .mt(gap::PEER)
+        .pt(gap::PEER)
         .border_t_1()
         .border_color(palette.border)
         .items_center()
-        .gap(px(5.))
+        .gap(gap::BOUND)
         .child(
             Icon::new(IconName::Clock)
                 .size(px(13.))
@@ -529,7 +530,7 @@ fn render_time_row(
                 div()
                     .id("dtp-ampm")
                     .h(px(28.))
-                    .px(px(7.))
+                    .px(inset::CONTROL)
                     .rounded(px(6.))
                     .border_1()
                     .border_color(palette.border_strong)
@@ -551,7 +552,7 @@ fn render_time_row(
             div()
                 .id("dtp-clock-fmt")
                 .h(px(28.))
-                .px(px(7.))
+                .px(inset::CONTROL)
                 .rounded(px(6.))
                 .border_1()
                 .border_color(palette.border_strong)
@@ -649,7 +650,7 @@ impl Render for DateTimePicker {
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .gap(px(4.))
+            .gap(gap::BOUND)
             .child(div().flex_1().min_w_0().child(popover))
             .when(show_clear, |row| {
                 let clear_tip = SharedString::from(self.core.i18n().t("app.cancel"));

@@ -18,6 +18,7 @@ use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
 use risuko_core::utils::saved_login::{same_login_server, saved_logins};
 
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
 use crate::ui::widgets::{chip_btn, pill_badge, BtnSize, IconBtn, ModalFrame, UiBtn};
@@ -89,9 +90,9 @@ impl PreferencesView {
         let body = if self.sinks.is_empty() {
             v_flex()
                 .w_full()
-                .py(px(22.))
+                .py(inset::EMPTY)
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(
                     Icon::new(IconName::CloudOff)
                         .size(px(28.))
@@ -111,7 +112,7 @@ impl PreferencesView {
                         .child(t.t("cloudSinks.emptyHint")),
                 )
         } else {
-            let mut list = v_flex().w_full().gap(px(8.));
+            let mut list = v_flex().w_full().gap(gap::PEER);
             for (idx, sink) in self.sinks.iter().enumerate() {
                 list = list.child(self.render_sink_card(idx, sink, t, palette, cx));
             }
@@ -172,8 +173,8 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .gap(px(12.))
-            .p(px(12.))
+            .gap(gap::GROUP)
+            .p(inset::WELL)
             .rounded(px(8.))
             .bg(palette.surface_1)
             .border_1()
@@ -198,12 +199,12 @@ impl PreferencesView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
+                    .gap(gap::BOUND)
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
                             .items_center()
-                            .gap(px(6.))
+                            .gap(gap::PEER)
                             .child(
                                 div()
                                     .text_size(sp(13.))
@@ -251,7 +252,7 @@ impl PreferencesView {
         h_flex()
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(4.))
+            .gap(gap::BOUND)
             .child(
                 UiBtn::new(
                     SharedString::from(format!("sink-test-{idx}")),
@@ -313,7 +314,7 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> (Div, Div) {
-        let mut cats_row = h_flex().flex_row_dir(cx).flex_wrap().gap(px(6.));
+        let mut cats_row = h_flex().flex_row_dir(cx).flex_wrap().gap(gap::PEER);
         for cat in FILE_CATEGORIES {
             let active = self.rule_dlg.categories.contains(cat);
             let cat_s = cat.to_string();
@@ -331,7 +332,7 @@ impl PreferencesView {
                 }),
             ));
         }
-        let mut kinds_row = h_flex().flex_row_dir(cx).flex_wrap().gap(px(6.));
+        let mut kinds_row = h_flex().flex_row_dir(cx).flex_wrap().gap(gap::PEER);
         for kind in TASK_KIND_OPTIONS {
             let active = self.rule_dlg.task_kinds.contains(kind);
             let kind_s = kind.to_string();
@@ -370,9 +371,9 @@ impl PreferencesView {
         let body = if no_sinks || self.upload_rules.is_empty() {
             v_flex()
                 .w_full()
-                .py(px(14.))
+                .py(inset::EMPTY)
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(
                     Icon::new(IconName::Funnel)
                         .size(px(22.))
@@ -389,7 +390,7 @@ impl PreferencesView {
                         })),
                 )
         } else {
-            let mut list = v_flex().w_full().gap(px(8.));
+            let mut list = v_flex().w_full().gap(gap::PEER);
             for (idx, rule) in self.upload_rules.iter().enumerate() {
                 list = list.child(self.render_rule_card(idx, rule, t, palette, cx));
             }
@@ -424,7 +425,7 @@ impl PreferencesView {
         h_flex()
             .flex_row_dir(cx)
             .items_center()
-            .gap(px(4.))
+            .gap(gap::BOUND)
             .child(
                 UiBtn::new(
                     SharedString::from(format!("rule-tog-{idx}")),
@@ -500,8 +501,8 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .gap(px(10.))
-            .p(px(10.))
+            .gap(gap::GROUP)
+            .p(inset::WELL)
             .rounded(px(8.))
             .bg(palette.surface_1)
             .border_1()
@@ -511,12 +512,12 @@ impl PreferencesView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
+                    .gap(gap::BOUND)
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
                             .items_center()
-                            .gap(px(6.))
+                            .gap(gap::PEER)
                             .child(
                                 div()
                                     .text_size(sp(12.5))
@@ -558,9 +559,9 @@ impl PreferencesView {
         let body = if self.upload_jobs.is_empty() {
             v_flex()
                 .w_full()
-                .py(px(14.))
+                .py(inset::EMPTY)
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(
                     Icon::new(IconName::Inbox)
                         .size(px(22.))
@@ -573,7 +574,7 @@ impl PreferencesView {
                         .child(t.t("cloudSinks.noJobs")),
                 )
         } else {
-            let mut list = v_flex().w_full().gap(px(6.));
+            let mut list = v_flex().w_full().gap(gap::PEER);
             for (idx, job) in self.upload_jobs.iter().enumerate() {
                 list = list.child(self.render_job_row(idx, job, t, palette, cx));
             }
@@ -630,9 +631,9 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .gap(px(10.))
-            .px(px(10.))
-            .py(px(8.))
+            .gap(gap::GROUP)
+            .px(inset::WELL)
+            .py(inset::CONTROL)
             .rounded(px(6.))
             .bg(palette.surface_1)
             .border_1()
@@ -642,7 +643,7 @@ impl PreferencesView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(
                         div()
                             .truncate()
@@ -668,7 +669,7 @@ impl PreferencesView {
             .child(
                 v_flex()
                     .items_end()
-                    .gap(px(1.))
+                    .gap(gap::BOUND)
                     .text_size(sp(11.))
                     .child(
                         div()
@@ -705,10 +706,9 @@ impl PreferencesView {
 
         let mut body = v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("cloudSinks.label"),
                         None,
@@ -726,7 +726,6 @@ impl PreferencesView {
             .child(div().h(px(1.)).bg(palette.border))
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("cloudSinks.postAction"),
                         None,
@@ -755,7 +754,7 @@ impl PreferencesView {
 
         let footer = h_flex()
             .flex_row_dir(cx)
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 UiBtn::new("sink-dlg-cancel", t.t("cloudSinks.cancel"))
                     .disabled(dlg.saving)
@@ -810,7 +809,7 @@ impl PreferencesView {
     ) -> Div {
         v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(field_column(
                 t.t("cloudSinks.endpoint"),
                 None,
@@ -825,7 +824,6 @@ impl PreferencesView {
             ))
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("cloudSinks.username"),
                         None,
@@ -860,7 +858,7 @@ impl PreferencesView {
     ) -> Div {
         v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(field_column(
                 t.t("cloudSinks.s3Endpoint"),
                 None,
@@ -869,7 +867,6 @@ impl PreferencesView {
             ))
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("cloudSinks.s3Region"),
                         None,
@@ -885,7 +882,6 @@ impl PreferencesView {
             )
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("cloudSinks.s3AccessKey"),
                         None,
@@ -924,7 +920,7 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut col = v_flex().w_full().gap(px(8.));
+        let mut col = v_flex().w_full().gap(gap::PEER);
         if self.has_reusable_logins(SinkProtocol::Sftp) {
             col = col.child(field_column(
                 t.t("cloudSinks.savedLogin"),
@@ -935,7 +931,6 @@ impl PreferencesView {
         }
         col.child(
             fields_row(cx)
-                .gap(px(8.))
                 .child(field_column(
                     t.t("cloudSinks.host"),
                     None,
@@ -951,7 +946,6 @@ impl PreferencesView {
         )
         .child(
             fields_row(cx)
-                .gap(px(8.))
                 .child(field_column(
                     t.t("cloudSinks.username"),
                     None,
@@ -988,7 +982,7 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut col = v_flex().w_full().gap(px(8.));
+        let mut col = v_flex().w_full().gap(gap::PEER);
         if self.has_reusable_logins(SinkProtocol::Ftp) {
             col = col.child(field_column(
                 t.t("cloudSinks.savedLogin"),
@@ -1001,7 +995,6 @@ impl PreferencesView {
         col = col
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("cloudSinks.host"),
                         None,
@@ -1017,7 +1010,6 @@ impl PreferencesView {
             )
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("cloudSinks.username"),
                         None,
@@ -1072,7 +1064,7 @@ impl PreferencesView {
     ) -> Div {
         v_flex()
             .w_full()
-            .gap(px(2.))
+            .gap(gap::BOUND)
             .child(
                 Checkbox::new(id)
                     .checked(self.sink_dlg.flags.contains(flag))
@@ -1098,7 +1090,6 @@ impl PreferencesView {
         cx: &mut Context<Self>,
     ) -> Div {
         fields_row(cx)
-            .gap(px(8.))
             .child(field_column(
                 t.t("cloudSinks.ruleExtensions"),
                 None,
@@ -1111,7 +1102,7 @@ impl PreferencesView {
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(6.))
+                    .gap(gap::PEER)
                     .child(control_input(&self.rule_inputs.min_size_mb, palette).flex_1())
                     .child(
                         div()
@@ -1141,10 +1132,9 @@ impl PreferencesView {
 
         let mut body = v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(
                 fields_row(cx)
-                    .gap(px(8.))
                     .child(field_column(
                         t.t("cloudSinks.label"),
                         None,
@@ -1180,7 +1170,7 @@ impl PreferencesView {
             .child(
                 v_flex()
                     .w_full()
-                    .gap(px(2.))
+                    .gap(gap::BOUND)
                     .child(
                         Checkbox::new("rule-dlg-enabled")
                             .checked(dlg.enabled)
@@ -1223,7 +1213,7 @@ impl PreferencesView {
         let saving = self.rule_dlg.saving;
         h_flex()
             .flex_row_dir(cx)
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 UiBtn::new("rule-dlg-cancel", t.t("cloudSinks.cancel"))
                     .disabled(saving)

@@ -14,6 +14,7 @@ use risuko_core::preferences::new_uuid_v4;
 use serde_json::json;
 
 use crate::ui::dialogs::history_dir::render_history_dir_popover;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::widgets::{card_box, BtnSize, IconBtn, UiBtn};
 use crate::ui::{control_input, control_select, control_textarea, prompt_directory};
@@ -74,7 +75,7 @@ impl PreferencesView {
 
         let body = v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(selects)
             .child(self.draft_checkbox_row(
                 "cb-open-at-login",
@@ -161,7 +162,7 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .w_full()
             .items_center()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(history_btn)
             .child(
                 control_input(&self.basic_inputs.dir, palette)
@@ -190,7 +191,7 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut grid = v_flex().w_full().gap(px(6.));
+        let mut grid = v_flex().w_full().gap(gap::PEER);
         for cat in FILE_CATEGORIES {
             let cur = self
                 .draft
@@ -206,9 +207,9 @@ impl PreferencesView {
                 .flex_row_dir(cx)
                 .w_full()
                 .items_center()
-                .gap(px(8.))
-                .px(px(10.))
-                .py(px(6.))
+                .gap(gap::PEER)
+                .px(inset::WELL)
+                .py(inset::CONTROL)
                 .rounded(px(6.))
                 .bg(palette.surface_1)
                 .border_1()
@@ -306,7 +307,7 @@ impl PreferencesView {
             }))
             .render(palette, cx);
 
-        let mut list = v_flex().w_full().gap(px(8.));
+        let mut list = v_flex().w_full().gap(gap::PEER);
         if !self.draft.routing_rules.is_empty() {
             for (idx, rule) in self.draft.routing_rules.iter().enumerate() {
                 let id_tog = rule.id.clone();
@@ -316,7 +317,7 @@ impl PreferencesView {
                     .flex_row_dir(cx)
                     .w_full()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(gap::PEER)
                     .child(
                         Checkbox::new(SharedString::from(format!("rr-en-{idx}")))
                             .checked(rule.enabled)
@@ -402,7 +403,7 @@ impl PreferencesView {
                 .flex_row_dir(cx)
                 .w_full()
                 .items_center()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .child(
                     div()
                         .id("pref-ul-limit-box")
@@ -429,7 +430,7 @@ impl PreferencesView {
                 .flex_row_dir(cx)
                 .w_full()
                 .items_center()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .child(
                     div()
                         .id("pref-dl-limit-box")
@@ -451,11 +452,11 @@ impl PreferencesView {
         let limits_group = if narrow {
             v_flex()
                 .w_full()
-                .gap(px(12.))
+                .gap(gap::GROUP)
                 .child(ul_field)
                 .child(dl_field)
         } else {
-            fields_row(cx).gap(px(16.)).child(ul_field).child(dl_field)
+            fields_row(cx).child(ul_field).child(dl_field)
         };
 
         section_card(
@@ -470,7 +471,7 @@ impl PreferencesView {
             },
             v_flex()
                 .w_full()
-                .gap(px(10.))
+                .gap(gap::GROUP)
                 .child(speed_toggle)
                 .child(limits_group),
             palette,
@@ -485,7 +486,7 @@ impl PreferencesView {
         cx: &mut Context<Self>,
     ) -> Div {
         let enabled = self.draft.flag("enable-seeding");
-        let mut controls = v_flex().w_full().gap(px(8.)).child(toggle_row(
+        let mut controls = v_flex().w_full().gap(gap::PEER).child(toggle_row(
             "sw-enable-seeding",
             t.t("preferences.enable-seeding"),
             None,
@@ -549,7 +550,7 @@ impl PreferencesView {
     ) -> Div {
         let body = v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(self.draft_checkbox_row(
                 "cb-bt-save-meta",
                 "bt-save-metadata",
@@ -576,7 +577,7 @@ impl PreferencesView {
                 .flex_row_dir(cx)
                 .w_full()
                 .items_center()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .child(
                     div()
                         .flex_1()
@@ -619,7 +620,7 @@ impl PreferencesView {
     ) -> Div {
         let body = v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 fields_row(cx)
                     .child(field_column(
@@ -672,27 +673,29 @@ impl PreferencesView {
     ) -> Div {
         let auto_retry = self.draft.flag("auto-retry");
         let low_speed = self.draft.flag("auto-detect-low-speed-tasks");
-        let mut col = v_flex().w_full().gap(px(8.)).child(self.draft_checkbox_row(
-            "cb-auto-retry",
-            "auto-retry",
-            t.t("preferences.auto-retry"),
-            None,
-            palette,
-            cx,
-        ));
+        let mut col = v_flex()
+            .w_full()
+            .gap(gap::PEER)
+            .child(self.draft_checkbox_row(
+                "cb-auto-retry",
+                "auto-retry",
+                t.t("preferences.auto-retry"),
+                None,
+                palette,
+                cx,
+            ));
         if auto_retry {
             col = col.child(
                 v_flex()
                     .w_full()
-                    .p(px(10.))
-                    .gap(px(8.))
+                    .p(inset::WELL)
+                    .gap(gap::PEER)
                     .rounded(px(6.))
                     .bg(palette.surface_1)
                     .border_1()
                     .border_color(palette.border)
                     .child(
                         fields_row(cx)
-                            .gap(px(10.))
                             .child(field_column(
                                 t.t("preferences.auto-retry-strategy"),
                                 None,
@@ -714,7 +717,6 @@ impl PreferencesView {
                     )
                     .child(
                         fields_row(cx)
-                            .gap(px(10.))
                             .child(field_column(
                                 t.t("preferences.auto-retry-max-attempts"),
                                 None,
@@ -766,7 +768,7 @@ impl PreferencesView {
         let clipboard_watch = self.draft.flag("clipboard-watch");
         let mut col = v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(self.draft_checkbox_row(
                 "cb-new-task-show",
                 "new-task-show-downloading",
@@ -850,7 +852,7 @@ impl PreferencesView {
             .and_then(|v| v.as_str())
             .unwrap_or("—")
             .to_string();
-        card_box(palette).p(px(12.)).child(
+        card_box(palette).p(inset::WELL).child(
             h_flex()
                 .flex_row_dir(cx)
                 .w_full()

@@ -198,6 +198,7 @@
 	"color-scheme-light": "浅色配色方案",
 	"color-scheme-dark": "深色配色方案",
 	"color-scheme-default": "默认",
+	"color-scheme-oled-dark": "OLED 深色",
 	"color-scheme-custom": "自定义",
 	"color-scheme-accent": "强调色",
 	"color-scheme-background": "背景",

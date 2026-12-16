@@ -17,6 +17,7 @@ use risuko_core::torrent_ops::{ResolvedTorrentItem, ResolvedTorrentPayload};
 use risuko_core::utils::format::bytes_to_size;
 
 use crate::ui::motion::directional_icon;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::widgets::{BtnSize, IconBtn, UiBtn};
 
@@ -582,11 +583,11 @@ fn render_flat_file_row(
     });
     h_flex()
         .flex_row_dir(cx)
-        .px(px(6.))
-        .py(px(4.))
+        .px(inset::CONTROL)
+        .py(inset::CHIP)
         .rounded(px(4.))
         .items_center()
-        .gap(px(6.))
+        .gap(gap::PEER)
         .text_size(sp(11.))
         .font_features(tabular_nums())
         .when(checked, |el| el.bg(palette.primary_soft.opacity(0.45)))
@@ -641,7 +642,7 @@ fn render_flat_filter_bar(
     palette: RisukoPalette,
     cx: &mut Context<AddTaskView>,
 ) -> Div {
-    let mut filters = h_flex().flex_row_dir(cx).gap(px(3.));
+    let mut filters = h_flex().flex_row_dir(cx).gap(gap::BOUND);
     for (fid, icon, tip_key, exts) in [
         (
             "vid",
@@ -669,13 +670,13 @@ fn render_flat_filter_bar(
     }
     h_flex()
         .flex_row_dir(cx)
-        .px(px(6.))
-        .py(px(5.))
+        .px(inset::CONTROL)
+        .py(inset::CHIP)
         .border_t_1()
         .border_color(palette.border)
         .items_center()
         .justify_between()
-        .gap(px(6.))
+        .gap(gap::PEER)
         .child(filters)
         .child(
             div()
@@ -712,12 +713,12 @@ pub fn render_flat_file_selector(
         .sum();
     let header = h_flex()
         .flex_row_dir(cx)
-        .px(px(6.))
-        .py(px(4.))
+        .px(inset::CONTROL)
+        .py(inset::CHIP)
         .border_b_1()
         .border_color(palette.border)
         .items_center()
-        .gap(px(6.))
+        .gap(gap::PEER)
         .text_size(sp(10.5))
         .font_medium()
         .text_color(palette.text_3)
@@ -746,8 +747,7 @@ pub fn render_flat_file_selector(
 
     let mut list = v_flex()
         .id(SharedString::from(format!("{prefix}-list-{item_id}")))
-        .max_h(px(160.))
-        .gap(px(1.));
+        .max_h(px(160.));
     for f in &preview.files {
         let checked = preview.selected.contains(&f.index);
         list = list.child(render_flat_file_row(
@@ -756,7 +756,7 @@ pub fn render_flat_file_selector(
     }
 
     v_flex()
-        .gap(px(4.))
+        .gap(gap::BOUND)
         .rounded(px(6.))
         .border_1()
         .border_color(palette.border)
@@ -799,8 +799,8 @@ pub fn render_torrent_preview(
             };
             let p_owned = path.to_string();
             v_flex()
-                .gap(px(6.))
-                .p(px(8.))
+                .gap(gap::PEER)
+                .p(inset::CONTROL)
                 .rounded(px(6.))
                 .border_1()
                 .border_color(palette.border)
@@ -867,12 +867,12 @@ fn render_paged_explorer(
 
     let header = h_flex()
         .flex_row_dir(cx)
-        .px(px(8.))
-        .py(px(5.))
+        .px(inset::CONTROL)
+        .py(inset::CHIP)
         .border_b_1()
         .border_color(palette.border)
         .items_center()
-        .gap(px(6.))
+        .gap(gap::PEER)
         .text_size(sp(10.5))
         .font_medium()
         .text_color(palette.text_3)
@@ -899,14 +899,13 @@ fn render_paged_explorer(
     };
     let mut body = v_flex()
         .id(SharedString::from(format!("paged-tree-{item_id}")))
-        .max_h(px(200.))
-        .gap(px(1.));
+        .max_h(px(200.));
     for (row_idx, row) in rows.into_iter().enumerate() {
         body = body.child(render_paged_row(row_idx, row, &row_ctx, cx));
     }
 
     v_flex()
-        .gap(px(4.))
+        .gap(gap::BOUND)
         .child(
             div()
                 .text_size(sp(10.5))
@@ -961,7 +960,7 @@ fn render_paged_folder_row(
 ) -> Div {
     let item_id = ctx.item_id;
     let palette = ctx.palette;
-    let pad_start = px(8.0 + (row.depth as f32) * 14.0);
+    let pad_start = inset::CONTROL + gap::SECTION * row.depth as f32;
     let tri = ctx.preview.folder_tri_state(&select_ranges);
     let checked = tri == TriState::Checked;
     let t_path = ctx.torrent_path.to_string();
@@ -971,10 +970,10 @@ fn render_paged_folder_row(
     h_flex()
         .flex_row_dir(cx)
         .ps(pad_start, cx)
-        .pe(px(8.), cx)
-        .py(px(3.))
+        .pe(inset::CONTROL, cx)
+        .py(inset::CHIP)
         .items_center()
-        .gap(px(5.))
+        .gap(gap::BOUND)
         .text_size(sp(11.))
         .child(
             Checkbox::new(SharedString::from(format!("paged-fcb-{item_id}-{row_idx}")))
@@ -1055,15 +1054,15 @@ fn render_paged_file_row(
 ) -> Div {
     let item_id = ctx.item_id;
     let palette = ctx.palette;
-    let pad_start = px(8.0 + (row.depth as f32) * 14.0);
+    let pad_start = inset::CONTROL + gap::SECTION * row.depth as f32;
     let checked = index == 0 || !ctx.preview.is_index_excluded(index);
     h_flex()
         .flex_row_dir(cx)
         .ps(pad_start, cx)
-        .pe(px(8.), cx)
-        .py(px(3.))
+        .pe(inset::CONTROL, cx)
+        .py(inset::CHIP)
         .items_center()
-        .gap(px(5.))
+        .gap(gap::BOUND)
         .text_size(sp(11.))
         .font_features(tabular_nums())
         .when(checked, |el| el.bg(palette.primary_soft.opacity(0.35)))
@@ -1122,7 +1121,7 @@ fn render_paged_row(
 ) -> Div {
     let item_id = ctx.item_id;
     let palette = ctx.palette;
-    let pad_start = px(8.0 + (row.depth as f32) * 14.0);
+    let pad_start = inset::CONTROL + gap::SECTION * row.depth as f32;
     match row.kind {
         PagedRowKind::LoadMore => {
             let t_path = ctx.torrent_path.to_string();
@@ -1130,7 +1129,7 @@ fn render_paged_row(
             h_flex()
                 .flex_row_dir(cx)
                 .ps(pad_start, cx)
-                .py(px(4.))
+                .py(inset::CHIP)
                 .child(
                     UiBtn::new(
                         SharedString::from(format!("paged-more-{item_id}-{row_idx}")),

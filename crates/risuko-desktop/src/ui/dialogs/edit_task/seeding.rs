@@ -16,6 +16,7 @@ use risuko_core::utils::seeding_rule::{
 use serde_json::{Map, Value};
 
 use crate::ui::control_input;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::widgets::field_box;
 
@@ -324,7 +325,7 @@ fn render_radio_option(
         .id(id)
         .flex_row_dir(cx)
         .items_center()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, w, cx| {
             let cfg = this.core.get_config().unwrap_or(Value::Null);
@@ -334,7 +335,7 @@ fn render_radio_option(
         }))
         .child(
             div()
-                .size(px(15.))
+                .size(px(16.))
                 .rounded_full()
                 .border_1()
                 .border_color(if selected {
@@ -346,7 +347,7 @@ fn render_radio_option(
                 .items_center()
                 .justify_center()
                 .when(selected, |dot| {
-                    dot.child(div().size(px(7.)).rounded_full().bg(palette.primary))
+                    dot.child(div().size(px(8.)).rounded_full().bg(palette.primary))
                 }),
         )
         .child(
@@ -396,7 +397,7 @@ pub(super) fn render_seeding_tab(
     let warning = s.seeding_warning(editable, &global, t, cx);
 
     v_flex()
-        .gap(px(10.))
+        .gap(gap::GROUP)
         .child(radios)
         .when(show_status, |col| {
             col.child(render_seeding_stats(s, t, palette, cx))
@@ -428,8 +429,8 @@ pub(super) fn render_seeding_tab(
         .when_some(warning, |col, msg| {
             col.child(
                 div()
-                    .px(px(10.))
-                    .py(px(8.))
+                    .px(inset::WELL)
+                    .py(inset::CONTROL)
                     .rounded(px(6.))
                     .border_1()
                     .border_color(palette.warning.opacity(0.4))
@@ -449,14 +450,14 @@ fn render_seeding_radios(
     palette: RisukoPalette,
     cx: &mut Context<EditTaskView>,
 ) -> Div {
-    let mut radios = v_flex().gap(px(10.));
+    let mut radios = v_flex().gap(gap::GROUP);
     for choice in [
         SeedingChoice::Global,
         SeedingChoice::Forever,
         SeedingChoice::Limits,
         SeedingChoice::None,
     ] {
-        let mut block = v_flex().gap(px(4.)).child(render_radio_option(
+        let mut block = v_flex().gap(gap::BOUND).child(render_radio_option(
             choice,
             s.choice == choice,
             t,
@@ -466,7 +467,7 @@ fn render_seeding_radios(
         if choice == SeedingChoice::Global {
             block = block.child(
                 div()
-                    .ps(px(23.), cx)
+                    .ps(px(16.) + gap::PEER, cx)
                     .text_size(sp(11.))
                     .text_color(palette.text_3)
                     .child(format_global_seeding_text(global, t)),
@@ -474,13 +475,13 @@ fn render_seeding_radios(
         } else if choice == SeedingChoice::Limits && s.choice == SeedingChoice::Limits {
             block = block.child(
                 v_flex()
-                    .ps(px(23.), cx)
-                    .pt(px(4.))
-                    .gap(px(6.))
+                    .ps(px(16.) + gap::PEER, cx)
+                    .pt(gap::BOUND)
+                    .gap(gap::PEER)
                     .child(
                         h_flex()
                             .flex_row_dir(cx)
-                            .gap(px(10.))
+                            .gap(gap::GROUP)
                             .child(div().flex_1().child(field_box(
                                 t.t("preferences.seed-ratio"),
                                 control_input(&s.ratio_input, palette),
@@ -525,7 +526,7 @@ fn render_seeding_stats(s: &SeedingForm, t: &I18n, palette: RisukoPalette, cx: &
     let row = |label: String, value: String| {
         h_flex()
             .flex_row_dir(cx)
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .text_size(sp(11.))
             .child(div().text_color(palette.text_3).child(label))
             .child(
@@ -536,9 +537,9 @@ fn render_seeding_stats(s: &SeedingForm, t: &I18n, palette: RisukoPalette, cx: &
             )
     };
     v_flex()
-        .gap(px(4.))
-        .px(px(10.))
-        .py(px(8.))
+        .gap(gap::BOUND)
+        .px(inset::WELL)
+        .py(inset::CONTROL)
         .rounded(px(6.))
         .border_1()
         .border_color(palette.border)

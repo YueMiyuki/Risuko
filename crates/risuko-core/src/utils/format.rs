@@ -58,6 +58,19 @@ pub fn format_short_date_time(epoch_secs: i64) -> String {
     utc.with_timezone(&Local).format("%b %-d %H:%M").to_string()
 }
 
+pub fn format_short_date_range(start: i64, end: i64) -> String {
+    let local = |secs| DateTime::from_timestamp(secs, 0).map(|utc| utc.with_timezone(&Local));
+    let (Some(from), Some(to)) = (local(start), local(end)) else {
+        return String::new();
+    };
+    let fmt = if from.year() == to.year() {
+        "%b %-d"
+    } else {
+        "%b %-d, %Y"
+    };
+    format!("{} – {}", from.format(fmt), to.format(fmt))
+}
+
 pub fn local_parts_from_epoch(epoch_secs: u64) -> Option<LocalDateTimeParts> {
     let local = DateTime::from_timestamp(epoch_secs as i64, 0)?.with_timezone(&Local);
     Some(LocalDateTimeParts {
@@ -482,6 +495,23 @@ pub fn build_task_split_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_ranges_name_the_year_only_when_it_changes() {
+        let at = |y, m, d| {
+            let noon = NaiveDate::from_ymd_opt(y, m, d).and_then(|day| day.and_hms_opt(12, 0, 0));
+            let local = noon.and_then(|noon| Local.from_local_datetime(&noon).earliest());
+            local.map_or(0, |dt| dt.timestamp())
+        };
+        assert_eq!(
+            format_short_date_range(at(2026, 11, 16), at(2026, 12, 16)),
+            "Nov 16 – Dec 16"
+        );
+        assert_eq!(
+            format_short_date_range(at(2025, 12, 31), at(2026, 1, 1)),
+            "Dec 31, 2025 – Jan 1, 2026"
+        );
+    }
 
     #[test]
     fn formats_sizes_eta_and_bitfield() {

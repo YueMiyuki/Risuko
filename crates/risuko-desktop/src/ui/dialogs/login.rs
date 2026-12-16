@@ -15,6 +15,7 @@ use risuko_core::cloud_auth::ServerAuthConfig;
 use risuko_core::RisukoCore;
 
 use crate::ui::motion::swap_content;
+use crate::ui::spacing::gap;
 use crate::ui::theme::{sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core_result};
 use crate::ui::widgets::{field_box, status_banner, BtnSize, ModalFrame, UiBtn};
@@ -267,7 +268,7 @@ impl LoginDialogView {
             "sync.login-code-sent"
         });
         v_flex()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(
                 div()
                     .text_size(sp(13.))
@@ -299,7 +300,7 @@ impl LoginDialogView {
             .child(
                 h_flex()
                     .justify_between()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(
                         UiBtn::new("login-back", t.t("sync.login-back"))
                             .disabled(self.busy)
@@ -338,7 +339,7 @@ impl LoginDialogView {
         let email_enabled = self.email_enabled();
         let github_enabled = self.github_enabled();
         v_flex()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .when(email_enabled, |col| {
                 col.child(field_box(
                     t.t("sync.login-email"),
@@ -371,8 +372,8 @@ impl LoginDialogView {
                 col.child(
                     h_flex()
                         .items_center()
-                        .gap(px(8.))
-                        .my(px(2.))
+                        .gap(gap::PEER)
+                        .my(gap::BOUND)
                         .child(div().flex_1().h(px(1.)).bg(palette.border))
                         .child(
                             div()
@@ -386,7 +387,7 @@ impl LoginDialogView {
             .when(github_enabled, |col| {
                 col.child(
                     h_flex()
-                        .gap(px(8.))
+                        .gap(gap::PEER)
                         .child(
                             div().flex_1().child(
                                 UiBtn::new("login-github", t.t("sync.login-github"))
@@ -475,7 +476,7 @@ impl Render for LoginDialogView {
                 })
                 .unwrap_or_default();
             v_flex()
-                .gap(px(12.))
+                .gap(gap::GROUP)
                 .child(
                     div()
                         .text_size(sp(13.))
@@ -528,7 +529,7 @@ impl Render for LoginDialogView {
             };
             let direction = if code_step != t.is_rtl() { 1. } else { -1. };
             v_flex()
-                .gap(px(10.))
+                .gap(gap::GROUP)
                 .child(
                     div()
                         .relative()

@@ -75,6 +75,8 @@ import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.bridge.optNullableString
 import app.risuko.mobile.ui.RisukoIcons
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -162,7 +164,7 @@ fun ShareScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(24.dp),
+                    .padding(Inset.Page),
                 contentAlignment = Alignment.Center,
             ) {
                 ElevatedCard(
@@ -172,9 +174,9 @@ fun ShareScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(24.dp),
+                            .padding(Inset.Dialog),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(Gap.Group),
                     ) {
                         Box(
                             modifier = Modifier
@@ -204,7 +206,7 @@ fun ShareScreen(
                         )
                         Button(
                             onClick = onOpenLogin,
-                            modifier = Modifier.padding(top = 4.dp),
+                            modifier = Modifier.padding(top = Gap.Bound),
                         ) {
                             Text(state.t("sync.login", "Login"))
                         }
@@ -217,7 +219,7 @@ fun ShareScreen(
         SingleChoiceSegmentedButtonRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
+                .padding(horizontal = Inset.Page, vertical = Gap.Bound),
         ) {
             SegmentedButton(
                 selected = mode == 0,
@@ -235,8 +237,8 @@ fun ShareScreen(
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            contentPadding = PaddingValues(Inset.Page),
+            verticalArrangement = Arrangement.spacedBy(Gap.Section),
         ) {
             item {
                 AnimatedContent(
@@ -250,8 +252,8 @@ fun ShareScreen(
                             shape = RoundedCornerShape(18.dp),
                         ) {
                             Column(
-                                modifier = Modifier.padding(18.dp),
-                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                                modifier = Modifier.padding(Inset.Card),
+                                verticalArrangement = Arrangement.spacedBy(Gap.Group),
                             ) {
                                 Text(
                                     text = state.t("share.send-title", "Send files"),
@@ -265,7 +267,7 @@ fun ShareScreen(
                                 )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                                 ) {
                                     Button(
                                         enabled = !sendBusy,
@@ -290,7 +292,7 @@ fun ShareScreen(
                                         } else {
                                             Icon(RisukoIcons.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                                         }
-                                        Spacer(Modifier.width(6.dp))
+                                        Spacer(Modifier.width(Gap.Peer))
                                         Text(state.t("share.add-files", "Add files"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                     FilledTonalButton(
@@ -320,7 +322,7 @@ fun ShareScreen(
                                             .height(44.dp),
                                     ) {
                                         Icon(RisukoIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
+                                        Spacer(Modifier.width(Gap.Peer))
                                         Text(state.t("share.add-folder", "Add folder"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
@@ -334,8 +336,8 @@ fun ShareScreen(
                             shape = RoundedCornerShape(18.dp),
                         ) {
                             Column(
-                                modifier = Modifier.padding(18.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.padding(Inset.Card),
+                                verticalArrangement = Arrangement.spacedBy(Gap.Group),
                             ) {
                                 Text(
                                     text = state.t("share.receive-title", "Receive files"),
@@ -359,7 +361,7 @@ fun ShareScreen(
                                 )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                                 ) {
                                     Button(
                                         onClick = { performLookup(receiveCode) },
@@ -374,7 +376,7 @@ fun ShareScreen(
                                                 strokeWidth = 2.dp,
                                                 color = MaterialTheme.colorScheme.onPrimary,
                                             )
-                                            Spacer(Modifier.width(8.dp))
+                                            Spacer(Modifier.width(Gap.Peer))
                                         }
                                         Text(state.t("share.look-up", "Look up"))
                                     }
@@ -383,7 +385,7 @@ fun ShareScreen(
                                         modifier = Modifier.height(44.dp),
                                     ) {
                                         Icon(RisukoIcons.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
+                                        Spacer(Modifier.width(Gap.Peer))
                                         Text(state.t("share.scan-qr", "Scan QR code"))
                                     }
                                 }
@@ -403,8 +405,8 @@ fun ShareScreen(
                                                 .fillMaxWidth()
                                                 .clip(RoundedCornerShape(14.dp))
                                                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                                .padding(14.dp),
-                                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                                                .padding(Inset.Well),
+                                            verticalArrangement = Arrangement.spacedBy(Gap.Group),
                                         ) {
                                             Text(
                                                 text = "${sess.optCleanString("deviceCode")} · ${state.tArgs("share.n-files", "{{count}} files", "count" to filesArr.length())} · ${RisukoViewModel.formatBytes(totalBytes)}",
@@ -491,10 +493,10 @@ fun ShareScreen(
                                                         strokeWidth = 2.dp,
                                                         color = MaterialTheme.colorScheme.onPrimary,
                                                     )
-                                                    Spacer(Modifier.width(8.dp))
+                                                    Spacer(Modifier.width(Gap.Peer))
                                                 } else {
                                                     Icon(RisukoIcons.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                                                    Spacer(Modifier.width(6.dp))
+                                                    Spacer(Modifier.width(Gap.Peer))
                                                 }
                                                 Text(state.t("share.choose-folder-receive", "Receive Files"))
                                             }
@@ -512,7 +514,7 @@ fun ShareScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 36.dp),
+                            .padding(vertical = Inset.Empty),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -584,13 +586,13 @@ private fun ShareTransferCard(
         colors = CardDefaults.elevatedCardColors(),
     ) {
         Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.padding(Inset.Card),
+            verticalArrangement = Arrangement.spacedBy(Gap.Group),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(Gap.Group),
             ) {
                 Box(
                     modifier = Modifier
@@ -606,7 +608,7 @@ private fun ShareTransferCard(
                         modifier = Modifier.size(20.dp),
                     )
                 }
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
                     Text(
                         text = if (fileCount > 1) "$firstName (+${fileCount - 1})" else firstName,
                         style = MaterialTheme.typography.titleMedium,
@@ -634,9 +636,9 @@ private fun ShareTransferCard(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(16.dp))
                         .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .padding(16.dp),
+                        .padding(Inset.Well),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(Gap.Group),
                 ) {
                     if (qrData != null) {
                         QrCanvas(
@@ -663,13 +665,13 @@ private fun ShareTransferCard(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 3.sp,
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = Inset.Card, vertical = Inset.Control),
                         )
                     }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                     ) {
                         FilledTonalButton(
                             onClick = { onCopy(code) },
@@ -678,7 +680,7 @@ private fun ShareTransferCard(
                                 .height(42.dp),
                         ) {
                             Icon(RisukoIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(Gap.Peer))
                             Text(state.t("share.copy-code", "Copy code"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (url != null) {
@@ -689,7 +691,7 @@ private fun ShareTransferCard(
                                     .height(42.dp),
                             ) {
                                 Icon(RisukoIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
+                                Spacer(Modifier.width(Gap.Peer))
                                 Text(state.t("share.copy-url", "Copy link"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
@@ -698,7 +700,7 @@ private fun ShareTransferCard(
             }
 
             if (total > 0L || status in setOf("preparing", "connecting")) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                     if (status in setOf("preparing", "connecting") && transferred == 0L) {
                         LinearProgressIndicator(
                             modifier = Modifier
@@ -724,7 +726,7 @@ private fun ShareTransferCard(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                         ) {
                             if (pathBadge != null) {
                                 val (badgeLabel, badgeTint) = pathBadge
@@ -737,7 +739,7 @@ private fun ShareTransferCard(
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
                                         color = badgeTint,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        modifier = Modifier.padding(horizontal = Inset.Control, vertical = Inset.Chip),
                                     )
                                 }
                             }
@@ -780,7 +782,7 @@ private fun QrCanvas(qr: QrData, modifier: Modifier = Modifier) {
             .aspectRatio(1f)
             .clip(RoundedCornerShape(14.dp))
             .background(Color.White)
-            .padding(10.dp),
+            .padding(Inset.Well),
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val side = minOf(size.width, size.height)

@@ -42,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,16 +52,24 @@ import app.risuko.mobile.MainActivity
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskItemModel
+import app.risuko.mobile.ui.TaskFlight
+import app.risuko.mobile.ui.TaskFlightEnd
+import app.risuko.mobile.ui.taskSurface
+import app.risuko.mobile.ui.taskTitle
+import app.risuko.mobile.ui.theme.FabClearance
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun TasksScreen(
     state: RisukoUiState,
     viewModel: RisukoViewModel,
+    flight: TaskFlight,
     onOpenDetail: (String) -> Unit,
     onEditTask: (TaskItemModel) -> Unit,
 ) {
-    var showSearch by remember { mutableStateOf(false) }
+    var showSearch by rememberSaveable { mutableStateOf(false) }
     var confirmDeleteGids by remember { mutableStateOf<List<String>?>(null) }
     var deleteFilesChecked by remember { mutableStateOf(false) }
 
@@ -166,7 +175,7 @@ fun TasksScreen(
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                    .padding(horizontal = Inset.Page, vertical = Gap.Bound),
             )
         }
 
@@ -182,8 +191,8 @@ fun TasksScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = Inset.Page, vertical = Gap.Peer),
+            horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
         ) {
             for ((key, label, count) in filters) {
                 FilterChip(
@@ -196,7 +205,7 @@ fun TasksScreen(
 
         if (state.tasks.isEmpty()) {
             Column(
-                modifier = Modifier.fillMaxSize().padding(32.dp),
+                modifier = Modifier.fillMaxSize().padding(Inset.Empty),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -209,8 +218,8 @@ fun TasksScreen(
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 96.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(start = Inset.Page, end = Inset.Page, top = Gap.Peer, bottom = FabClearance),
+                verticalArrangement = Arrangement.spacedBy(Gap.Group),
             ) {
                 items(state.tasks, key = { it.gid }) { task ->
                     val selected = state.selectedGids.contains(task.gid)
@@ -224,6 +233,7 @@ fun TasksScreen(
                         ),
                         shape = MaterialTheme.shapes.large,
                         modifier = Modifier
+                            .taskSurface(task.gid, flight, TaskFlightEnd.Card)
                             .fillMaxWidth()
                             .combinedClickable(
                                 onClick = {
@@ -236,7 +246,7 @@ fun TasksScreen(
                                 onLongClick = { viewModel.toggleSelectGid(task.gid) },
                             ),
                     ) {
-                        Column(modifier = Modifier.padding(14.dp)) {
+                        Column(modifier = Modifier.padding(Inset.Card)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -248,24 +258,24 @@ fun TasksScreen(
                                     Text(
                                         task.protocol,
                                         style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        modifier = Modifier.padding(horizontal = Inset.Control, vertical = Inset.Chip),
                                     )
                                 }
-                                Spacer(Modifier.width(8.dp))
+                                Spacer(Modifier.width(Gap.Peer))
                                 Text(
                                     task.name,
                                     style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(1f).taskTitle(task.gid, flight),
                                 )
                             }
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(Gap.Peer))
                             LinearProgressIndicator(
                                 progress = { task.progress },
                                 modifier = Modifier.fillMaxWidth().height(6.dp),
                             )
-                            Spacer(Modifier.height(6.dp))
+                            Spacer(Modifier.height(Gap.Peer))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -401,7 +411,7 @@ fun TasksScreen(
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(Gap.Peer)) {
                     Text(
                         if (singleTaskName != null) {
                             state.tArgs(

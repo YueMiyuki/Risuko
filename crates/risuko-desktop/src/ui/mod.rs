@@ -1,5 +1,6 @@
 pub(crate) mod action;
 pub mod clip_prompt_view;
+pub(crate) mod detail_layer;
 pub(crate) mod dialogs;
 pub mod flyout_view;
 pub(crate) mod health_view;
@@ -8,7 +9,9 @@ pub(crate) mod model;
 pub(crate) mod motion;
 pub(crate) mod preferences_view;
 pub(crate) mod share_view;
+pub(crate) mod shared_element;
 pub(crate) mod sidebar;
+pub(crate) mod spacing;
 pub(crate) mod stats_view;
 pub(crate) mod task_detail;
 pub(crate) mod task_row;
@@ -30,6 +33,7 @@ use gpui_kit::component::{Icon, WindowExt as _};
 use gpui_kit::{px, App, Entity, Hsla, PathPromptOptions, Styled, Window};
 use risuko_core::RisukoCore;
 
+use crate::ui::spacing::inset;
 use crate::ui::theme::{sp, RisukoPalette};
 
 #[derive(Clone)]
@@ -104,7 +108,7 @@ fn field_surface(palette: RisukoPalette) -> Hsla {
 pub fn control_input(state: &Entity<InputState>, palette: RisukoPalette) -> Input {
     Styled::h(Input::new(state), px(34.))
         .min_w_0()
-        .px(px(10.))
+        .px(inset::WELL)
         .py_0()
         .bg(field_surface(palette))
         .border_color(palette.border)
@@ -130,7 +134,7 @@ pub fn control_textarea(state: &Entity<TextareaState>, palette: RisukoPalette) -
 pub fn search_input(state: &Entity<InputState>, palette: RisukoPalette, height: f32) -> Input {
     Styled::h(Input::new(state), px(height))
         .min_w_0()
-        .px(px(8.))
+        .px(inset::CONTROL)
         .py_0()
         .text_size(sp(12.))
         .bg(palette.surface_1)

@@ -8,6 +8,7 @@ use gpui_kit::{
 use risuko_core::i18n::I18n;
 use risuko_core::search_index::{PreferenceSearchEntry, PreferenceTab};
 
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, RisukoPalette};
 use crate::ui::widgets::{card_box, pill_badge};
 
@@ -143,7 +144,7 @@ impl PreferencesView {
             .w_full()
             .items_center()
             .justify_between()
-            .pb(px(6.))
+            .pb(gap::PEER)
             .border_b_1()
             .border_color(palette.border)
             .child(
@@ -161,15 +162,15 @@ impl PreferencesView {
             );
         if hits.is_empty() {
             return card_box(palette)
-                .p(px(16.))
-                .gap(px(12.))
+                .p(inset::CARD)
+                .gap(gap::GROUP)
                 .child(header)
                 .child(
                     v_flex()
                         .w_full()
-                        .py(px(28.))
+                        .py(inset::EMPTY)
                         .items_center()
-                        .gap(px(8.))
+                        .gap(gap::PEER)
                         .child(
                             Icon::new(IconName::SearchX)
                                 .size(px(28.))
@@ -188,7 +189,7 @@ impl PreferencesView {
         } else {
             IconName::ArrowRight
         };
-        let mut list = v_flex().w_full().gap(px(4.));
+        let mut list = v_flex().w_full().gap(gap::BOUND);
         for (idx, hit) in hits.into_iter().enumerate() {
             let tab = hit.tab;
             let target = hit.target.clone();
@@ -200,9 +201,9 @@ impl PreferencesView {
                     .test_support()
                     .w_full()
                     .items_center()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(8.))
+                    .gap(gap::PEER)
+                    .px(inset::WELL)
+                    .py(inset::CONTROL)
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|s| s.bg(palette.surface_2))
@@ -228,8 +229,8 @@ impl PreferencesView {
             );
         }
         card_box(palette)
-            .p(px(14.))
-            .gap(px(10.))
+            .p(inset::CARD)
+            .gap(gap::GROUP)
             .child(header)
             .child(list)
     }

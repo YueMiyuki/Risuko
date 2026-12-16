@@ -12,6 +12,7 @@ use risuko_core::preferences::{reduce_tracker_string, TRACKER_SOURCE_OPTIONS};
 use risuko_core::utils::format::format_local_datetime_with_secs;
 
 use crate::ui::motion::rtl_icon;
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
 use crate::ui::widgets::{pill_badge, BtnSize, IconBtn, UiBtn};
@@ -74,7 +75,7 @@ impl PreferencesView {
         let enabled = self.draft.flag("completion-script-enabled");
         let mut body = v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(self.draft_checkbox_row(
                 "cb-script-enabled",
                 "completion-script-enabled",
@@ -88,7 +89,7 @@ impl PreferencesView {
                 .flex_row_dir(cx)
                 .w_full()
                 .items_center()
-                .gap(px(6.))
+                .gap(gap::PEER)
                 .child(control_input(&self.adv_inputs.script_cmd, palette).flex_1())
                 .child(
                     IconBtn::new("pick-script-cmd", IconName::FolderOpen)
@@ -128,7 +129,7 @@ impl PreferencesView {
                     el.child(
                         div()
                             .w_full()
-                            .p(px(10.))
+                            .p(inset::WELL)
                             .rounded(px(6.))
                             .bg(palette.surface_2)
                             .border_1()
@@ -160,7 +161,7 @@ impl PreferencesView {
         let p2p_on = self.draft.flag("p2p-proxy-enable");
         let mut body = v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(
                 div()
                     .text_size(sp(11.5))
@@ -182,7 +183,7 @@ impl PreferencesView {
         }
 
         body = body
-            .child(div().h(px(1.)).bg(palette.border).my(px(2.)))
+            .child(div().h(px(1.)).bg(palette.border).my(gap::BOUND))
             .child(
                 div()
                     .text_size(sp(11.5))
@@ -225,7 +226,7 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut scopes_col = v_flex().w_full().gap(px(4.)).child(
+        let mut scopes_col = v_flex().w_full().gap(gap::BOUND).child(
             div()
                 .text_size(sp(11.5))
                 .font_medium()
@@ -235,7 +236,7 @@ impl PreferencesView {
         for scope in PROXY_SCOPES {
             let checked = self.draft.proxy_scopes.contains(scope);
             let scope_s = scope.to_string();
-            scopes_col = scopes_col.child(div().w_full().ps(px(12.), cx).child(checkbox_row(
+            scopes_col = scopes_col.child(div().w_full().ps(inset::WELL, cx).child(checkbox_row(
                 SharedString::from(format!("cb-proxy-scope-{scope}")),
                 t.t(&format!("preferences.proxy-scope-{scope}")),
                 Some(t.t(&format!("preferences.proxy-scope-{scope}-desc"))),
@@ -254,7 +255,7 @@ impl PreferencesView {
         }
         v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(control_input(&self.adv_inputs.http_proxy_server, palette))
             .child(control_textarea(
                 &self.adv_inputs.http_proxy_bypass,
@@ -265,7 +266,7 @@ impl PreferencesView {
                 h_flex()
                     .flex_row_dir(cx)
                     .id("proxy-docs-link")
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .items_center()
                     .cursor_pointer()
                     .text_size(sp(11.5))
@@ -286,7 +287,7 @@ impl PreferencesView {
     fn render_adv_p2p_proxy_fields(&self, t: &I18n, palette: RisukoPalette) -> Div {
         v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(field_column(
                 t.t("preferences.proxy-p2p-tcp-server"),
                 None,
@@ -322,7 +323,7 @@ impl PreferencesView {
     fn render_adv_doh(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
         let enabled = self.draft.flag("doh-enable");
         let is_custom = self.draft.doh_provider == "custom";
-        let mut body = v_flex().w_full().gap(px(10.)).child(checkbox_row(
+        let mut body = v_flex().w_full().gap(gap::GROUP).child(checkbox_row(
             "sw-doh-enable",
             t.t("preferences.doh-enable"),
             None,
@@ -393,7 +394,7 @@ impl PreferencesView {
         let body =
             v_flex()
                 .w_full()
-                .gap(px(10.))
+                .gap(gap::GROUP)
                 .child(self.render_tracker_source_picker(t, palette, cx))
                 .child(control_textarea(&self.adv_inputs.bt_tracker, palette))
                 .child(self.render_tracker_links(t, palette, cx))
@@ -407,7 +408,7 @@ impl PreferencesView {
                     palette,
                     cx,
                 ))
-                .child(div().h(px(1.)).bg(palette.border).my(px(2.)))
+                .child(div().h(px(1.)).bg(palette.border).my(gap::BOUND))
                 .child(self.render_adv_bt_tuning_fields(t, palette, cx));
 
         section_card(
@@ -433,7 +434,11 @@ impl PreferencesView {
         palette: RisukoPalette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut tags = h_flex().flex_row_dir(cx).flex_1().flex_wrap().gap(px(4.));
+        let mut tags = h_flex()
+            .flex_row_dir(cx)
+            .flex_1()
+            .flex_wrap()
+            .gap(gap::BOUND);
         if self.draft.tracker_sources.is_empty() {
             tags = tags.child(
                 div()
@@ -458,9 +463,9 @@ impl PreferencesView {
                 tags = tags.child(
                     h_flex()
                         .flex_row_dir(cx)
-                        .gap(px(4.))
-                        .px(px(6.))
-                        .py(px(2.))
+                        .gap(gap::BOUND)
+                        .px(inset::CONTROL)
+                        .py(inset::CHIP)
                         .rounded(px(4.))
                         .bg(palette.surface_2)
                         .border_1()
@@ -487,14 +492,14 @@ impl PreferencesView {
             .test_support()
             .flex_1()
             .min_h(px(34.))
-            .px(px(8.))
-            .py(px(4.))
+            .px(inset::CONTROL)
+            .py(inset::CHIP)
             .rounded(px(6.))
             .bg(palette.surface_1)
             .border_1()
             .border_color(palette.border)
             .items_center()
-            .gap(px(6.))
+            .gap(gap::PEER)
             .cursor_pointer()
             .on_click(cx.listener(|v, _, _, cx| {
                 v.tracker_picker_open = !v.tracker_picker_open;
@@ -517,12 +522,12 @@ impl PreferencesView {
             .height_px(34.)
             .on_click(cx.listener(|v, _, w, cx| v.sync_trackers_now(w, cx)))
             .render(palette, cx);
-        let mut wrap = v_flex().w_full().gap(px(6.)).child(
+        let mut wrap = v_flex().w_full().gap(gap::PEER).child(
             h_flex()
                 .flex_row_dir(cx)
                 .w_full()
                 .items_center()
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .child(picker_toggle)
                 .child(sync_btn),
         );
@@ -539,8 +544,8 @@ impl PreferencesView {
     ) -> Div {
         let mut box_el = v_flex()
             .w_full()
-            .p(px(8.))
-            .gap(px(4.))
+            .p(inset::CONTROL)
+            .gap(gap::BOUND)
             .rounded(px(6.))
             .bg(palette.surface_1)
             .border_1()
@@ -551,7 +556,7 @@ impl PreferencesView {
                 last_group = opt.group;
                 box_el = box_el.child(
                     div()
-                        .pt(px(4.))
+                        .pt(gap::BOUND)
                         .text_size(sp(11.))
                         .font_semibold()
                         .text_color(palette.text_3)
@@ -567,9 +572,9 @@ impl PreferencesView {
                     .test_support()
                     .w_full()
                     .items_center()
-                    .gap(px(8.))
-                    .px(px(6.))
-                    .py(px(4.))
+                    .gap(gap::PEER)
+                    .px(inset::CONTROL)
+                    .py(inset::CHIP)
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|s| s.bg(palette.surface_2))
@@ -610,14 +615,14 @@ impl PreferencesView {
             .flex_row_dir(cx)
             .flex_wrap()
             .items_center()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .text_size(sp(11.))
             .text_color(palette.text_3)
             .child(t.t("preferences.bt-tracker-tips"))
             .child(
                 h_flex()
                     .id("link-ngosang")
-                    .gap(px(3.))
+                    .gap(gap::BOUND)
                     .items_center()
                     .cursor_pointer()
                     .text_color(palette.primary)
@@ -635,7 +640,7 @@ impl PreferencesView {
             .child(
                 h_flex()
                     .id("link-xiu2")
-                    .gap(px(3.))
+                    .gap(gap::BOUND)
                     .items_center()
                     .cursor_pointer()
                     .text_color(palette.primary)
@@ -661,7 +666,7 @@ impl PreferencesView {
         let ban_corrupt = self.draft.flag("bt-ban-corrupt-peers");
         let mut col = v_flex()
             .w_full()
-            .gap(px(12.))
+            .gap(gap::GROUP)
             .child(
                 fields_row(cx)
                     .child(
@@ -772,7 +777,7 @@ impl PreferencesView {
     ) -> Div {
         let body = v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(
                 fields_row(cx)
                     .child(field_column(

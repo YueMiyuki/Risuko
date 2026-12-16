@@ -19,6 +19,7 @@ use risuko_core::utils::format::bytes_to_size;
 use risuko_core::RisukoCore;
 
 use crate::shell::os_services;
+use crate::ui::spacing::{gap, inset};
 
 use super::motion::spinning_icon;
 use super::theme::{mono_font_family, sp, tabular_nums, RisukoPalette};
@@ -343,7 +344,7 @@ impl LogInspectorView {
             .flex_row_dir(cx)
             .justify_between()
             .items_center()
-            .pb(px(10.))
+            .pb(inset::WELL)
             .border_b_1()
             .border_color(palette.border)
             .child(
@@ -356,7 +357,7 @@ impl LogInspectorView {
             .child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .items_center()
                     .child(
                         UiBtn::new("log-open-folder", t.t("health.fixes.open-log-dir"))
@@ -389,7 +390,7 @@ impl LogInspectorView {
             .flex_row_dir(cx)
             .items_end()
             .flex_wrap()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 div().w(px(230.)).child(field_box(
                     t.t("health.logs-file"),
@@ -480,8 +481,8 @@ impl Render for LogInspectorView {
 
         v_flex()
             .size_full()
-            .p(px(20.))
-            .gap(px(12.))
+            .p(inset::DIALOG)
+            .gap(gap::GROUP)
             .bg(palette.bg)
             .child(self.render_header(&t, palette, cx))
             .child(self.render_toolbar(&t, palette, cx))
@@ -496,15 +497,19 @@ impl Render for LogInspectorView {
             })
             .when(self.on_close.is_some(), |col| {
                 col.child(
-                    h_flex().flex_row_dir(cx).justify_end().pt(px(4.)).child(
-                        UiBtn::new("log-footer-close", t.t("window.close"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(cb) = &this.on_close {
-                                    cb(window, cx);
-                                }
-                            }))
-                            .render(palette, cx),
-                    ),
+                    h_flex()
+                        .flex_row_dir(cx)
+                        .justify_end()
+                        .pt(gap::BOUND)
+                        .child(
+                            UiBtn::new("log-footer-close", t.t("window.close"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(cb) = &this.on_close {
+                                        cb(window, cx);
+                                    }
+                                }))
+                                .render(palette, cx),
+                        ),
                 )
             })
     }
@@ -516,7 +521,7 @@ fn render_log_state(icon: gpui_kit::AnyElement, label: String, palette: RisukoPa
         .min_h(px(140.))
         .items_center()
         .justify_center()
-        .gap(px(8.))
+        .gap(gap::PEER)
         .rounded(px(6.))
         .border_1()
         .border_color(palette.border)
@@ -560,11 +565,11 @@ fn render_log_rows(
         rows = rows.child(
             h_flex()
                 .id(SharedString::from(format!("log-row-{}", entry.line)))
-                .px(px(10.))
-                .py(px(5.))
+                .px(inset::WELL)
+                .py(inset::CHIP)
                 .border_b_1()
                 .border_color(palette.border.opacity(0.6))
-                .gap(px(8.))
+                .gap(gap::PEER)
                 .items_start()
                 .cursor_pointer()
                 .hover(|s| s.bg(palette.surface_2))

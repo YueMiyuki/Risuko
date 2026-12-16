@@ -15,9 +15,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import app.risuko.mobile.BuildConfig
 import app.risuko.mobile.bridge.RisukoUiState
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -30,8 +31,8 @@ fun AboutSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = Inset.Dialog, vertical = Gap.Group),
+            verticalArrangement = Arrangement.spacedBy(Gap.Group),
         ) {
             Text(
                 text = "Risuko",
@@ -49,7 +50,7 @@ fun AboutSheet(
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
             ) {
                 OutlinedButton(
                     onClick = { onOpenUrl("https://github.com/YueMiyuki/Risuko") },
@@ -64,7 +65,7 @@ fun AboutSheet(
                     Text(state.t("app.mobile.website", "Website"))
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(Gap.Section))
         }
     }
 }

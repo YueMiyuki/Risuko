@@ -32,6 +32,7 @@ use serde_json::{json, Map, Value};
 use crate::ui::dialogs::modals::{render_script_approval_body, script_approval_copy};
 use crate::ui::model::DesktopConfig;
 use crate::ui::motion::{mo_enter, EnterPreset, SmoothHeight};
+use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{mono_font_family, sp, RisukoPalette};
 use crate::ui::toast::{self, spawn_core, spawn_core_result};
 use crate::ui::widgets::{
@@ -1420,7 +1421,7 @@ impl AddTaskView {
             .flex_row_dir(cx)
             .w_full()
             .h(px(36.))
-            .px(px(12.))
+            .px(inset::WELL)
             .rounded(px(6.))
             .border_1()
             .border_dashed()
@@ -1431,7 +1432,7 @@ impl AddTaskView {
             })
             .items_center()
             .justify_center()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .text_size(sp(11.5))
             .text_color(palette.text_2)
             .child(
@@ -1472,7 +1473,7 @@ impl AddTaskView {
                 .id("add-queue-empty")
                 .w_full()
                 .min_h(px(88.))
-                .px(px(16.))
+                .px(inset::DIALOG)
                 .rounded(px(6.))
                 .border_1()
                 .border_color(palette.border)
@@ -1488,7 +1489,7 @@ impl AddTaskView {
                 .id("add-queued-list")
                 .w_full()
                 .max_h(px(230.))
-                .gap(px(6.));
+                .gap(gap::PEER);
             for (i, item) in self.items.iter().enumerate() {
                 list = list.child(render_queued_item(i, item, self.busy, t, palette, cx));
             }
@@ -1499,7 +1500,7 @@ impl AddTaskView {
 
         v_flex()
             .w_full()
-            .gap(px(10.))
+            .gap(gap::GROUP)
             .child(
                 div()
                     .id("add-task-urls")
@@ -1560,7 +1561,7 @@ impl AddTaskView {
     ) -> Div {
         v_flex()
             .w_full()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .on_action(cx.listener(|this, ev: &InputEnter, w, cx| {
                 if ev.secondary && !ev.shift && !this.mirrors_input.read(cx).is_composing() {
                     this.submit(w, cx);
@@ -1618,18 +1619,18 @@ impl AddTaskView {
     ) -> Div {
         h_flex()
             .flex_row_dir(cx)
-            .px(px(16.))
-            .py(px(12.))
+            .px(inset::DIALOG)
+            .py(inset::WELL)
             .border_b_1()
             .border_color(palette.border)
             .items_center()
             .justify_between()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 h_flex()
                     .flex_row_dir(cx)
                     .items_center()
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(
                         div()
                             .size(px(28.))
@@ -1655,7 +1656,7 @@ impl AddTaskView {
             .child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .gap(px(4.))
+                    .gap(gap::BOUND)
                     .child(
                         IconBtn::new("add-open-create-torrent", IconName::FilePlus)
                             .tooltip(t.t("task.create-torrent"))
@@ -1692,22 +1693,22 @@ impl AddTaskView {
     ) -> Div {
         h_flex()
             .flex_row_dir(cx)
-            .px(px(16.))
-            .py(px(12.))
+            .px(inset::DIALOG)
+            .py(inset::WELL)
             .border_t_1()
             .border_color(palette.border)
             .items_center()
             .justify_between()
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 h_flex()
                     .id("add-toggle-adv")
                     .flex_row_dir(cx)
                     .h(px(24.))
-                    .px(px(8.))
+                    .px(inset::CONTROL)
                     .rounded(px(6.))
                     .items_center()
-                    .gap(px(5.))
+                    .gap(gap::BOUND)
                     .text_size(sp(11.))
                     .font_medium()
                     .text_color(palette.text_2)
@@ -1739,7 +1740,7 @@ impl AddTaskView {
             .child(
                 h_flex()
                     .flex_row_dir(cx)
-                    .gap(px(8.))
+                    .gap(gap::PEER)
                     .child(
                         UiBtn::new("add-cancel-btn", t.t("app.cancel"))
                             .disabled(self.busy)
@@ -1898,7 +1899,7 @@ impl AddTaskView {
         let body = render_script_approval_body(&pending.command, &pending.args, t, palette, cx);
         let footer = h_flex()
             .flex_row_dir(cx)
-            .gap(px(8.))
+            .gap(gap::PEER)
             .child(
                 UiBtn::new("add-script-decline", copy.deny)
                     .on_click(cx.listener(|this, _, w, cx| this.decline_pending_script(w, cx)))
@@ -2017,8 +2018,8 @@ impl Render for AddTaskView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p(px(16.))
-                    .gap(px(12.))
+                    .p(inset::DIALOG)
+                    .gap(gap::GROUP)
                     .child(segmented_tabs(
                         "add-tab-pill",
                         active_idx,

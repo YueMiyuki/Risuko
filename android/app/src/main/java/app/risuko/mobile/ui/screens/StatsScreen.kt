@@ -44,6 +44,8 @@ import androidx.compose.ui.unit.sp
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.ui.theme.Gap
+import app.risuko.mobile.ui.theme.Inset
 import org.json.JSONArray
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -202,15 +204,15 @@ fun StatsScreen(
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(Inset.Page),
+            verticalArrangement = Arrangement.spacedBy(Gap.Section),
         ) {
             item {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                 ) {
                     for (opt in statsRanges) {
                         FilterChip(
@@ -228,7 +230,7 @@ fun StatsScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                     ) {
                         for (proto in protocols) {
                             FilterChip(
@@ -252,7 +254,7 @@ fun StatsScreen(
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(Gap.Peer),
                 ) {
                     KpiCard(
                         title = state.t("stats.received", "Received"),
@@ -275,8 +277,8 @@ fun StatsScreen(
             item {
                 ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(Inset.Card),
+                        verticalArrangement = Arrangement.spacedBy(Gap.Group),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -309,8 +311,8 @@ fun StatsScreen(
                                     .fillMaxWidth()
                                     .height(176.dp),
                             ) {
-                                val plotTop = 4.dp.toPx()
-                                val plotH = drawChartGrid(gridColor, plotTop, 22.dp.toPx())
+                                val plotTop = Gap.Bound.toPx()
+                                val plotH = drawChartGrid(gridColor, plotTop, Gap.Region.toPx())
 
                                 val maxVal = maxBucketBytes.coerceAtLeast(1L).toFloat()
                                 val count = volumeBuckets.size
@@ -358,7 +360,7 @@ fun StatsScreen(
                                     layouts.add(measured)
                                 }
 
-                                drawChartXAxis(centers, widths, labels, layouts, plotTop + plotH + 5.dp.toPx(), 6.dp.toPx())
+                                drawChartXAxis(centers, widths, labels, layouts, plotTop + plotH + Gap.Bound.toPx(), Gap.Peer.toPx())
                             }
                         }
                     }
@@ -368,8 +370,8 @@ fun StatsScreen(
             item {
                 ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(Inset.Card),
+                        verticalArrangement = Arrangement.spacedBy(Gap.Group),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -401,8 +403,8 @@ fun StatsScreen(
                                     .fillMaxWidth()
                                     .height(168.dp),
                             ) {
-                                val plotTop = 4.dp.toPx()
-                                val plotH = drawChartGrid(gridColor, plotTop, 22.dp.toPx())
+                                val plotTop = Gap.Bound.toPx()
+                                val plotH = drawChartGrid(gridColor, plotTop, Gap.Region.toPx())
 
                                 val maxVal = (speedSeries.maxOfOrNull { maxOf(it.download, it.upload) } ?: 1L)
                                     .coerceAtLeast(1024L)
@@ -435,7 +437,7 @@ fun StatsScreen(
                                 drawPath(dlPath, color = dlColor, style = Stroke(width = 4f, cap = StrokeCap.Round))
                                 drawPath(ulPath, color = ulColor, style = Stroke(width = 3f, cap = StrokeCap.Round))
 
-                                drawChartXAxis(centers, widths, labels, layouts, plotTop + plotH + 5.dp.toPx(), 8.dp.toPx())
+                                drawChartXAxis(centers, widths, labels, layouts, plotTop + plotH + Gap.Bound.toPx(), Gap.Peer.toPx())
                             }
                         }
                     }
@@ -446,8 +448,8 @@ fun StatsScreen(
                 item {
                     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                         Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(Inset.Card),
+                            verticalArrangement = Arrangement.spacedBy(Gap.Peer),
                         ) {
                             Text(state.t("app.mobile.by-protocol", "By protocol"), style = MaterialTheme.typography.titleMedium)
                             for (i in 0 until protoArr.length()) {
@@ -523,8 +525,8 @@ private fun DrawScope.drawChartXAxis(
 private fun KpiCard(title: String, value: String, modifier: Modifier = Modifier) {
     ElevatedCard(modifier = modifier) {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(Inset.Well),
+            verticalArrangement = Arrangement.spacedBy(Gap.Bound),
         ) {
             Text(
                 text = title,
