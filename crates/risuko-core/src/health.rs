@@ -197,9 +197,13 @@ pub async fn run_health_checks(
 
     let mut cats = Vec::new();
     if want("general") {
+        let locale = user_cfg
+            .get("locale")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
         cats.push(HealthCategory::from_checks(
             "general",
-            check_general(&options, engine_running),
+            check_general(&options, engine_running, locale),
         ));
     }
 
@@ -284,7 +288,7 @@ fn parse_boolish(v: Option<&Value>, default: bool) -> bool {
     v.and_then(json_bool).unwrap_or(default)
 }
 
-fn check_general(options: &EngineOptions, running: bool) -> Vec<HealthCheck> {
+fn check_general(options: &EngineOptions, running: bool, locale: &str) -> Vec<HealthCheck> {
     let mut out = Vec::new();
     if running {
         let secs = engine::engine_uptime().map(|d| d.as_secs()).unwrap_or(0);
@@ -312,11 +316,18 @@ fn check_general(options: &EngineOptions, running: bool) -> Vec<HealthCheck> {
             .with_details(json!({ "host": host, "port": port })),
     );
 
-    if options.rpc_secret().is_empty() && !risuko_engine::engine::rpc::is_loopback_host(&host) {
+    let no_secret = options.rpc_secret().is_empty();
+    if no_secret && !risuko_engine::engine::rpc::is_loopback_host(&host) {
         out.push(HealthCheck::warn(
             "rpc-secret",
             "RPC secret is empty and host is not loopback",
             Some(HealthFix::open_pref("advanced")),
+        ));
+    } else if no_secret && options.get_bool("rpc-allow-origin-all").unwrap_or(false) {
+        out.push(HealthCheck::warn(
+            "rpc-secret",
+            crate::i18n::I18n::new(locale).t("preferences.rpc-allow-origin-all-warning"),
+            Some(HealthFix::open_pref("rpc-allow-origin-all")),
         ));
     } else {
         out.push(HealthCheck::ok(
@@ -1420,6 +1431,18 @@ mod tests {
         assert!(!serialized.contains("supersecret"));
         assert!(!serialized.contains("alice"));
         assert!(serialized.contains("http://proxy.example:8080"));
+    }
+
+    #[test]
+    fn web_origin_opt_in_warns_only_without_a_secret() {
+        let mut options = EngineOptions::from_config(&Map::new(), &Map::new());
+        options.set("rpc-allow-origin-all".into(), json!(true));
+        for (secret, expected) in [("", HealthStatus::Warn), ("secret", HealthStatus::Ok)] {
+            options.set("rpc-secret".into(), json!(secret));
+            let checks = check_general(&options, true, "en-US");
+            let rpc = checks.iter().find(|c| c.id == "rpc-secret").unwrap();
+            assert_eq!(rpc.status, expected);
+        }
     }
 
     #[tokio::test]

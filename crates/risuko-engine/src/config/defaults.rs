@@ -58,6 +58,7 @@ pub fn system_defaults() -> Map<String, Value> {
     m.insert("pbh-rpc-secret".into(), json!(""));
     m.insert("remote-time".into(), json!(false));
     m.insert("rpc-allow-any-dir".into(), json!(false));
+    m.insert("rpc-allow-origin-all".into(), json!(false));
     m.insert("seed-ratio".into(), json!(DEFAULT_SEED_RATIO));
     m.insert("seed-time".into(), json!(0));
     m.insert("split".into(), json!(16));

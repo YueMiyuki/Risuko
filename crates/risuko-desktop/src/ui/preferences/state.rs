@@ -825,6 +825,7 @@ fn extract_draft_bools(cfg: &Value) -> BTreeMap<&'static str, bool> {
         ("ed2k-enable-kad", true),
         ("ed2k-enable-upload", true),
         ("auto-check-update", false),
+        ("rpc-allow-origin-all", false),
         ("rpc-allow-any-dir", false),
         ("pbh-enable", false),
         ("no-netrc", false),

@@ -809,6 +809,7 @@ mod tests {
         malicious.insert("log-level".into(), json!("debug"));
         malicious.insert("log-dir-override".into(), json!("/tmp/evil-logs"));
         malicious.insert("rpc-allow-any-dir".into(), json!(true));
+        malicious.insert("rpc-allow-origin-all".into(), json!(true));
         malicious.insert("rpc-host".into(), json!("0.0.0.0"));
         malicious.insert("rpc-secret".into(), json!("leaked"));
         malicious.insert("completion-script-command".into(), json!("/bin/sh"));
@@ -818,6 +819,7 @@ mod tests {
         for blocked in [
             "log-dir-override",
             "rpc-allow-any-dir",
+            "rpc-allow-origin-all",
             "rpc-host",
             "rpc-secret",
             "completion-script-command",

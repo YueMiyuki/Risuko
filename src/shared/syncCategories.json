@@ -11,6 +11,7 @@
 		"legal-accepted",
 		"clipboard-watch-notice-seen",
 		"rpc-allow-any-dir",
+		"rpc-allow-origin-all",
 		"rpc-host",
 		"default-client-off",
 		"dir",

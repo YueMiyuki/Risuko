@@ -1124,6 +1124,13 @@ const RAW_ENTRIES: &[RawEntry] = &[
         Availability::All,
     ),
     entry(
+        "preferences.rpc-allow-origin-all",
+        "preferences.rpc-allow-origin-all",
+        PreferenceTab::Advanced,
+        "rpc",
+        Availability::All,
+    ),
+    entry(
         "preferences.rpc-allow-any-dir",
         "preferences.rpc-allow-any-dir",
         PreferenceTab::Advanced,

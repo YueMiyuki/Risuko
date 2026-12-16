@@ -607,10 +607,10 @@ impl PreferencesView {
     }
 
     pub fn open_tab(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if tab_id == "rpc-allow-any-dir" {
+        if matches!(tab_id, "rpc-allow-any-dir" | "rpc-allow-origin-all") {
             self.perform_search_jump(
                 PreferenceTab::Advanced,
-                "preferences.rpc-allow-any-dir".to_string(),
+                format!("preferences.{tab_id}"),
                 window,
                 cx,
             );
