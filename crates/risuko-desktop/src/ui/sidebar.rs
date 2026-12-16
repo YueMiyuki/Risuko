@@ -18,7 +18,7 @@ use risuko_core::{TaskCounts, TaskViewFilter};
 use super::action::{Dispatch, WorkspaceAction};
 use super::model::filter_title_key;
 use super::motion::{glide_pill, smooth_f32, smooth_px};
-use super::spacing::{gap, inset, TITLEBAR_HEIGHT};
+use super::spacing::{gap, inset};
 use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::NavSection;
 
@@ -410,7 +410,7 @@ fn render_bottom_nav(
 
 fn render_brand_header(collapsed: bool, palette: RisukoPalette, cx: &App) -> Div {
     #[cfg(target_os = "macos")]
-    let top_pad = TITLEBAR_HEIGHT;
+    let top_pad = super::spacing::TITLEBAR_HEIGHT;
     #[cfg(not(target_os = "macos"))]
     let top_pad = inset::CARD;
 
