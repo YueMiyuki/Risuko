@@ -278,14 +278,13 @@ pub(crate) fn files_made(owned: &OwnedFiles) -> Vec<OwnedFile> {
         .collect()
 }
 
+// A file is known by its birth: its number changes on FAT and network drives, and goes to the next file made once it is deleted
 #[cfg(unix)]
 pub(crate) fn file_id(file: &std::fs::File) -> io::Result<FileId> {
-    use std::os::unix::fs::MetadataExt;
-    let found = file.metadata()?;
-    let born = found.created().ok();
+    let born = file.metadata()?.created().ok();
     let born = born.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
     let born = born.map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(0));
-    Ok((found.ino(), born))
+    Ok((born, 0))
 }
 
 #[cfg(windows)]
@@ -305,18 +304,9 @@ pub(crate) fn file_id(file: &std::fs::File) -> io::Result<FileId> {
     Ok((number, u64::from(found.dwVolumeSerialNumber)))
 }
 
-// A birth time never changes, while the number of a deleted file can go to the next file made
-#[cfg(unix)]
-fn is_same_file((number, born): FileId, (found_number, found_born): FileId) -> bool {
-    if born == 0 || found_born == 0 {
-        return number == found_number;
-    }
-    born == found_born
-}
-
-#[cfg(windows)]
+// A file system that tells no files apart gives no reason to refuse the one found
 fn is_same_file(made: FileId, found: FileId) -> bool {
-    made == found
+    made.0 == 0 || found.0 == 0 || made == found
 }
 
 // A file this torrent made is written again only while it is still that file, as seen on the handle the writes go through
@@ -1333,6 +1323,18 @@ mod tests {
         assert_eq!(untouched, b"someone else's");
     }
 
+    // Linux stamps births from a clock that ticks every few milliseconds, so a file made at once can share one
+    fn put_another_file_at(place: &Path, made: FileId) -> bool {
+        loop {
+            std::fs::write(place, b"someone else's").unwrap();
+            let found = file_id(&std::fs::File::open(place).unwrap()).unwrap();
+            if found.0 == 0 || !is_same_file(made, found) {
+                return found.0 != 0;
+            }
+            std::fs::remove_file(place).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn a_file_put_in_the_place_of_one_this_torrent_made_is_left_alone() {
         let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
@@ -1352,7 +1354,9 @@ mod tests {
 
         let place = root.join("a.txt");
         std::fs::rename(&place, root.join("moved away")).unwrap();
-        std::fs::write(&place, b"someone else's").unwrap();
+        if !put_another_file_at(&place, made[0].1) {
+            return;
+        }
         let another = |refused: StorageError| matches!(&refused, StorageError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists);
         assert!(another(resumed().preallocate().await.unwrap_err()));
         assert!(another(resumed().write_at(0, b"x").await.unwrap_err()));

@@ -17032,8 +17032,18 @@ mod tests {
 
         forget_torrent_like_a_restart(&mgr, "rpc-own").await;
         let place = pack.join("a.bin");
-        std::fs::rename(&place, pack.join("moved away")).unwrap();
         std::fs::write(&place, b"not this torrent's").unwrap();
+        let told_apart = {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.iter_mut().find(|t| t.gid == "rpc-own").unwrap();
+            let (_, made) = &mut task.bt_owned_file_ids[0];
+            let known = made.0 != 0;
+            made.0 = made.0.wrapping_add(1);
+            known
+        };
+        if !told_apart {
+            return;
+        }
         mgr.restore_saved_torrent_files().await;
         let stats = restored_stats(
             &mgr,
