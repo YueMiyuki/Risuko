@@ -4182,9 +4182,7 @@ mod tests {
         let core =
             RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
                 .unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let free_port = free.local_addr().unwrap().port();
-        drop(free);
+        let free_port = risuko_util::free_test_port().unwrap();
         let opened = json!({
             "rpc-secret": "",
             "rpc-allow-origin-all": true,
@@ -4201,9 +4199,7 @@ mod tests {
         let core =
             RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
                 .unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let free_port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let free_port = risuko_util::free_test_port().unwrap();
         {
             let mut cfg = core.config.lock().unwrap();
             let mut sys = Map::new();

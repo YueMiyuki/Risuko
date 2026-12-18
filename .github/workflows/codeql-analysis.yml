@@ -12,54 +12,32 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  gate:
-    name: Check if already run on PR
+  plan:
+    name: Find what has not been analyzed yet
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
-      pull-requests: read
     outputs:
-      run: ${{ steps.check.outputs.run }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - name: Check PR workflow runs
-        id: check
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Compare inputs with earlier passes
+        id: plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          workflow_file=$(basename "${GITHUB_WORKFLOW_REF%@*}")
-          shas="$GITHUB_SHA"
-          if pr_shas=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
-            --jq '.[] | select(.merged_at != null and .base.ref == env.GITHUB_REF_NAME) | .head.sha' 2>/dev/null); then
-            if [[ -n "$pr_shas" ]]; then
-              shas=$(printf '%s\n%s\n' "$shas" "$pr_shas" | sort -u)
-            fi
-          fi
-
-          while IFS= read -r sha; do
-            [[ -z "$sha" ]] && continue
-            ran=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file/runs?head_sha=$sha&event=pull_request&per_page=20" \
-              --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or (.status == "completed" and .conclusion == "success"))] | length' 2>/dev/null || echo 0)
-            if [[ "$ran" -gt 0 ]]; then
-              echo "Skipping: $workflow_file already ran on PR head $sha"
-              echo "run=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done <<< "$shas"
-
-          echo "run=true" >> "$GITHUB_OUTPUT"
+          FORCE: ${{ github.event_name == 'schedule' }}
+        run: node scripts/ci-passes.mjs codeql-javascript codeql-actions
 
   analyze:
     name: Analyze
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -69,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: ['javascript', 'actions']
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
@@ -85,3 +63,8 @@ jobs:
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3
+
+      - name: Record the pass
+        uses: ./.github/actions/record-pass
+        with:
+          marker: ${{ matrix.marker }}

@@ -9,7 +9,7 @@ use risuko_bt::limiter::RateLimiter;
 use risuko_bt::session::{AddTorrentOptions, AddTorrentResponse, Session, SessionOptions};
 use sha1::{Digest, Sha1};
 
-use common::{loopback_session, wait_until_finished};
+use common::{loopback_session, loopback_session_opts, wait_until_finished};
 
 const PIECE_LEN: u32 = 64 * 1024;
 const TOTAL: u64 = 256 * 1024;
@@ -744,10 +744,23 @@ async fn padding_chunks_are_zero_filled_instead_of_requested() {
 async fn finished_seed(
     meta: &TorrentMeta,
     payload: &[u8],
-) -> (tempfile::TempDir, std::sync::Arc<Session>, SocketAddr) {
+    upload_cap: Option<u64>,
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<Session>,
+    std::sync::Arc<risuko_bt::ManagedTorrent>,
+    SocketAddr,
+) {
     let dir = tempfile::tempdir().unwrap();
     write_payload(dir.path(), &meta.info.name, payload);
-    let seed = loopback_session(dir.path(), false).await;
+    let opts = SessionOptions {
+        disable_local_service_discovery: true,
+        upload_limiter: upload_cap.map(|cap| std::sync::Arc::new(RateLimiter::new(cap))),
+        ..loopback_session_opts()
+    };
+    let seed = Session::new_with_opts(dir.path().to_path_buf(), opts)
+        .await
+        .unwrap();
     let AddTorrentResponse::Added(_, handle) = seed
         .add_from_meta(meta.clone(), AddTorrentOptions::default())
         .await
@@ -757,7 +770,7 @@ async fn finished_seed(
     };
     wait_until_finished(&handle, Duration::from_secs(30)).await;
     let addr = format!("127.0.0.1:{}", seed.listen_port()).parse().unwrap();
-    (dir, seed, addr)
+    (dir, seed, handle, addr)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -765,7 +778,7 @@ async fn a_small_torrent_is_not_paced_by_the_housekeeping_tick() {
     // More pieces than a choked peer may fetch under the fast extension
     let payload = make_payload().repeat(16);
     let meta = build_meta(&payload);
-    let (_seed_dir, _seed, seed_addr) = finished_seed(&meta, &payload).await;
+    let (_seed_dir, _seed, _, seed_addr) = finished_seed(&meta, &payload, None).await;
     let mut best = Duration::MAX;
     for _ in 0..5 {
         let dir = tempfile::tempdir().unwrap();
@@ -801,23 +814,16 @@ fn flip_bytes_in_place(path: &std::path::Path, original: &[u8], at: usize, len: 
 
 async fn wait_until_a_piece_from_fails_its_hash(
     handle: &risuko_bt::ManagedTorrent,
-    from: SocketAddr,
+    from: &risuko_bt::ManagedTorrent,
 ) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let stats = handle.stats();
-        let delivered = stats
-            .peers
-            .iter()
-            .find(|peer| peer.addr == from)
-            .map_or(0, |peer| peer.downloaded);
-        if delivered > stats.total_bytes {
-            assert!(!stats.finished, "finished from the corrupt seed alone");
-            assert_eq!(
-                stats.progress_bytes,
-                stats.total_bytes - PIECE_LEN as u64,
-                "only the corrupted piece should be missing"
-            );
+        assert!(!stats.finished, "finished from the corrupt seed alone");
+        let delivered = from.stats().uploaded_bytes;
+        let only_the_corrupted_piece_is_missing =
+            stats.progress_bytes == stats.total_bytes - PIECE_LEN as u64;
+        if delivered > stats.total_bytes && only_the_corrupted_piece_is_missing {
             return;
         }
         assert!(
@@ -834,8 +840,10 @@ async fn wait_until_a_piece_from_fails_its_hash(
 async fn a_corrupt_block_from_one_seed_is_fetched_again_from_another() {
     let payload = make_payload();
     let meta = build_meta(&payload);
-    let (bad_dir, _bad_seed, bad_addr) = finished_seed(&meta, &payload).await;
-    let (_good_dir, _good_seed, good_addr) = finished_seed(&meta, &payload).await;
+    // Uncapped, the corrupt seed resends its piece so fast that the good one gets no turn for seconds
+    let (bad_dir, _bad_seed, bad_handle, bad_addr) =
+        finished_seed(&meta, &payload, Some(1024 * 1024)).await;
+    let (_good_dir, _good_seed, _, good_addr) = finished_seed(&meta, &payload, None).await;
 
     flip_bytes_in_place(
         &bad_dir.path().join(&meta.info.name),
@@ -854,7 +862,7 @@ async fn a_corrupt_block_from_one_seed_is_fetched_again_from_another() {
         panic!("expected Added");
     };
     leech.add_peer(meta.info_hash, bad_addr).await.unwrap();
-    wait_until_a_piece_from_fails_its_hash(&leech_handle, bad_addr).await;
+    wait_until_a_piece_from_fails_its_hash(&leech_handle, &bad_handle).await;
 
     leech.add_peer(meta.info_hash, good_addr).await.unwrap();
     wait_until_finished(&leech_handle, Duration::from_secs(30)).await;
@@ -868,7 +876,7 @@ async fn a_corrupt_block_from_one_seed_is_fetched_again_from_another() {
 async fn a_paused_download_resumes_and_completes() {
     let payload = make_payload();
     let meta = build_meta(&payload);
-    let (_seed_dir, _seed, seed_addr) = finished_seed(&meta, &payload).await;
+    let (_seed_dir, _seed, _, seed_addr) = finished_seed(&meta, &payload, None).await;
 
     let leech_dir = tempfile::tempdir().unwrap();
     let leech = loopback_session(leech_dir.path(), false).await;

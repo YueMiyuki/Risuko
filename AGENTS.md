@@ -27,6 +27,7 @@ From the repository root:
 | Run desktop app | `pnpm dev` |
 | Build & bundle desktop | `pnpm build` |
 | Script tests | `pnpm test` |
+| Rust tests | `pnpm test:rust` (skips crates whose inputs already passed; `-p <crate>`, `--force`) |
 | Lint and format | `pnpm fmt` (writes) or `pnpm exec biome check` (reports) |
 | Everything CI checks | `pnpm verify` |
 | Android unit tests | `pnpm android:test` |
@@ -45,6 +46,7 @@ From `crates/`:
 
 - Comments: write almost none. No doc comments on items, no explanatory headers, none in workflow YAML. Keep functional ones (`// SAFETY:`, tool directives, clap help text, `#[napi]` docs). A one-line note is fine where removing it would likely let a bug come back. Comments do not end with a full stop.
 - Rust: `cargo fmt` formatting. Unit tests sit at the bottom of the file they test in `#[cfg(test)] mod tests`; integration tests are in each crate's `tests/`.
+- `pnpm test:rust` runs every test binary at once. A test that only passes on an idle machine (it limits elapsed time, or sleeps and then expects work to be done) is named in `QUIET` in `scripts/test-rust.mjs`, which runs it after the others. Prefer a fake clock or waiting for the real signal.
 - Desktop Rust strictness (`crates/risuko-desktop`): enforced via `crates/clippy.toml` and `[lints.clippy]` (`unwrap_used`, `expect_used`, `panic`, `allow_attributes`, `cognitive_complexity`, `too_many_lines`, `too_many_arguments`, `struct_excessive_bools`, `fn_params_excessive_bools`, `wildcard_enum_match_arm`, `redundant_clone`, `manual_let_else`). Model states with discriminated unions instead of boolean/string flag soup, parse untyped JSON once at the core boundary, never silence lints with `#[allow]` (fix the structure or justify a narrow `#[expect(..., reason = "...")]`), and ensure every user action gives visible toast feedback via `ui::toast`.
 - Scripts and JSON: Biome formatting (tabs, double quotes). Tests use `node:test` and sit next to the script as `*.test.mjs`.
 - Spacing: use the 4-based tokens, never raw numbers: `ui::spacing::{gap, inset}` on desktop, `Gap` and `Inset` (`ui/theme/Spacing.kt`) on Android. Pick by relationship: `gap` for the space between siblings (`BOUND` parts of one thing, `PEER` equal items, `GROUP` related groups, `SECTION`, `REGION`), `inset` for a container's own padding. A gap inside a group stays smaller than the gap around it.

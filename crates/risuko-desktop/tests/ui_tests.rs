@@ -35,12 +35,6 @@ struct TestCoreGuard {
     _dir: tempfile::TempDir,
 }
 
-fn pick_free_local_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|sock| sock.local_addr())
-        .map_or(16899, |addr| addr.port())
-}
-
 fn temp_core(accept_legal: bool) -> Result<(TestCoreGuard, Arc<RisukoCore>), String> {
     temp_core_with_stats(accept_legal, None)
 }
@@ -61,7 +55,7 @@ fn temp_core_with_stats(
     }
     let paths = AppPaths::with_root(dir.path().to_path_buf());
     let core = RisukoCore::boot_with_paths(paths, false).map_err(|e| format!("boot core: {e}"))?;
-    let port = pick_free_local_port();
+    let port = risuko_util::free_test_port().map_err(|e| format!("free port: {e}"))?;
     let patch = if accept_legal {
         json!({ "legal-accepted": true, "rpc-listen-port": port })
     } else {
@@ -983,6 +977,23 @@ fn wait_for_toast(
     }
 }
 
+fn wait_for_saved(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    core: &RisukoCore,
+    after_seq: u64,
+) -> LastToast {
+    let saved = core.i18n().t("preferences.save-success-message");
+    let mut seen = after_seq;
+    loop {
+        let toast = wait_for_toast(cx, handle, seen);
+        if toast.seq == seen || toast.message.as_ref() == saved.as_str() {
+            return toast;
+        }
+        seen = toast.seq;
+    }
+}
+
 fn assert_no_restart_requests(cx: &mut TestAppContext) {
     for _ in 0..8 {
         cx.executor().run_until_parked();
@@ -1558,8 +1569,19 @@ fn parity_ux_fixes_smooth_add_task_height_theme_switcher_and_toggles(cx: &mut Te
         window.render_frame(cx);
     })
     .expect("test appearance theme switcher and checkbox");
-    cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
+    for _ in 0..400 {
+        cx.run_until_parked();
+        let cfg = core.get_config().expect("cfg");
+        if cfg.get("theme").and_then(serde_json::Value::as_str) == Some("dark")
+            && cfg
+                .get("sidebar-collapsed")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let cfg = core.get_config().expect("cfg");
     assert_eq!(
         cfg.get("theme").and_then(serde_json::Value::as_str),
@@ -1886,18 +1908,21 @@ fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext
     let handle =
         open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
 
-    cx.update_window(handle, |_, window, cx| {
-        window.click("nav-preferences", cx);
-        window.render_frame(cx);
-        window.click("pref-tab-appearance", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("sw-refresh-in-background").is_some());
-        window.click("sw-refresh-in-background", cx);
-        window.render_frame(cx);
-    })
-    .expect("enable refresh-in-background");
-    cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
+    let before = cx
+        .update_window(handle, |_, window, cx| {
+            window.click("nav-preferences", cx);
+            window.render_frame(cx);
+            window.click("pref-tab-appearance", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("sw-refresh-in-background").is_some());
+            let before = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            window.click("sw-refresh-in-background", cx);
+            window.render_frame(cx);
+            before
+        })
+        .expect("enable refresh-in-background");
+    // The switch shows the saved value, so a second click before the save lands would repeat the first
+    let enabled = wait_for_saved(cx, handle, &core, before);
     assert_eq!(
         core.get_config()
             .expect("enabled cfg")
@@ -1911,8 +1936,7 @@ fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext
         window.render_frame(cx);
     })
     .expect("disable refresh-in-background");
-    cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
+    wait_for_saved(cx, handle, &core, enabled.seq);
     assert_eq!(
         core.get_config()
             .expect("disabled cfg")

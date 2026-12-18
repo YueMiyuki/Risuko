@@ -942,16 +942,16 @@ mod tests {
             "/bin/sh",
             vec![
                 "-c".into(),
-                format!("sleep 2; touch '{}'", marker.display()),
+                format!("sleep 1; touch '{}'", marker.display()),
             ],
             Vec::new(),
-            Duration::from_secs(1),
+            Duration::from_millis(200),
         )
         .await;
         assert!(!outcome.success);
         assert!(outcome.timed_out);
-        assert!(outcome.duration_ms < 1900, "{outcome:?}");
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(outcome.duration_ms < 900, "{outcome:?}");
+        tokio::time::sleep(Duration::from_millis(1300)).await;
         assert!(!marker.exists());
     }
 

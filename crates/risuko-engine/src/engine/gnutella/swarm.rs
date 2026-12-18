@@ -1951,9 +1951,11 @@ mod tests {
         )
         .await;
         let cancel = CancellationToken::new();
-        let stopper = cancel.clone();
+        let (stopper, asked) = (cancel.clone(), slow.ranges.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            while asked.lock().unwrap().len() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             stopper.cancel();
         });
         let err = download(vec![source(&slow, &urn)], &data, &out, 8, cancel)

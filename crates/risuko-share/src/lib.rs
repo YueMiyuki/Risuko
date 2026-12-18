@@ -124,6 +124,7 @@ fn begin_send_transfer(
 }
 
 const PATH_POLL_INTERVAL: Duration = Duration::from_millis(700);
+#[cfg(not(test))]
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(6);
 const WARMUP_TIMEOUT: Duration = Duration::from_secs(30);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
@@ -148,6 +149,17 @@ async fn bind_endpoint() -> Result<Endpoint> {
         .bind()
         .await
         .context("failed to bind endpoint")
+}
+
+#[cfg(not(test))]
+async fn wait_until_reachable(endpoint: &Endpoint) {
+    let _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await;
+}
+
+// Test endpoints have no relay, so `online()` would never resolve
+#[cfg(test)]
+async fn wait_until_reachable(endpoint: &Endpoint) {
+    tests::direct_addr(endpoint).await;
 }
 
 fn spawn_online_warmup(endpoint: Endpoint) -> tokio::task::JoinHandle<()> {
@@ -383,7 +395,7 @@ impl ShareManager {
     ) -> Result<SendInfo> {
         let endpoint_task = tokio::spawn(async {
             let endpoint = bind_endpoint().await?;
-            let _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await;
+            wait_until_reachable(&endpoint).await;
             anyhow::Ok(endpoint)
         });
 
@@ -3357,7 +3369,7 @@ mod tests {
         .expect("warm-up task outlived its guard");
     }
 
-    async fn direct_addr(endpoint: &Endpoint) -> iroh::EndpointAddr {
+    pub(super) async fn direct_addr(endpoint: &Endpoint) -> iroh::EndpointAddr {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let addr = endpoint.addr();

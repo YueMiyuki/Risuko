@@ -2626,7 +2626,7 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn proxy_connector_timeout_covers_dns_resolution() {
         let connector = ProxyConnector::direct()
             .resolver_arc(Arc::new(HangingResolver))

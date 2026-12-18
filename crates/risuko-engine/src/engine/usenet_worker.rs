@@ -859,7 +859,10 @@ struct OutputReservation {
 
 impl Drop for OutputReservation {
     fn drop(&mut self) {
-        drop(self.lock_file.take());
+        // Closing alone keeps the lock while a child process still holds an inherited descriptor
+        if let Some(file) = self.lock_file.take() {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -3241,6 +3244,18 @@ mod tests {
         }];
 
         assert_eq!(cleanup_inputs(&assembled, &[output]).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_reservation_unlocks_even_while_a_child_process_holds_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("data.bin");
+        let reservation = try_reserve_output(&output).await.unwrap().unwrap();
+        let _inherited = reservation.lock_file.as_ref().unwrap().try_clone().unwrap();
+        assert!(try_reserve_output(&output).await.unwrap().is_none());
+
+        drop(reservation);
+        assert!(try_reserve_output(&output).await.unwrap().is_some());
     }
 
     #[test]

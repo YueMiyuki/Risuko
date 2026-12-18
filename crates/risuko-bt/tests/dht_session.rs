@@ -4,18 +4,10 @@ use risuko_bt::dht::{Dht, DhtOptions};
 use risuko_bt::session::{ListenerOptions, Session, SessionOptions};
 use risuko_bt::Id20;
 
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_applies_dht_port_state_path_and_v6_announce_policy() {
     let tmp = tempfile::tempdir().unwrap();
-    let port = free_udp_port();
+    let port = risuko_util::free_test_port().unwrap();
     let state = tmp.path().join("dht-routing.state");
     let dht_options = DhtOptions {
         port: Some(port),

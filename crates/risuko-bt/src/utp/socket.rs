@@ -1223,9 +1223,7 @@ mod tests {
         let target = peer6.local_addr();
         dial_and_accept(&v4, &peer6, target).await;
 
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = closed.local_addr().unwrap();
-        drop(closed);
+        let proxy_addr = format!("127.0.0.1:{}", risuko_util::free_test_port().unwrap());
         let connector = ProxyConnector::from_proxy(
             risuko_http::Proxy::all(format!("socks5h://{proxy_addr}")).unwrap(),
         )

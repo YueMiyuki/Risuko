@@ -107,6 +107,9 @@ jobs:
             --title "Risuko $TAG" --generate-notes
           echo "::notice::Draft $TAG is ready. Edit the notes and publish it to start the release."
 
+      - name: Build the release before it is published
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f full=true
+
       - name: Sync the dev branch
         run: |
           set -euo pipefail

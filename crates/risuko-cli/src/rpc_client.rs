@@ -156,10 +156,7 @@ mod tests {
 
     #[tokio::test]
     async fn free_port_is_not_running() {
-        let port = {
-            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = risuko_util::free_test_port().unwrap();
         let client = RpcClient::new_with_host("127.0.0.1", port, None);
         let status = client.engine_status().await;
         assert_eq!(status, EngineStatus::NotRunning);

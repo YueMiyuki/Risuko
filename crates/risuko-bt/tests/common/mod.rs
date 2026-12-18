@@ -28,18 +28,24 @@ pub fn quiet_session_opts() -> SessionOptions {
     }
 }
 
+pub fn loopback_session_opts() -> SessionOptions {
+    SessionOptions {
+        disable_dht: true,
+        listen: Some(ListenerOptions {
+            listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+            enable_upnp_port_forwarding: false,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 pub async fn loopback_session(dir: &Path, lsd: bool) -> Arc<Session> {
     Session::new_with_opts(
         dir.to_path_buf(),
         SessionOptions {
-            disable_dht: true,
             disable_local_service_discovery: !lsd,
-            listen: Some(ListenerOptions {
-                listen_addr: Some("127.0.0.1:0".parse().unwrap()),
-                enable_upnp_port_forwarding: false,
-                ..Default::default()
-            }),
-            ..Default::default()
+            ..loopback_session_opts()
         },
     )
     .await

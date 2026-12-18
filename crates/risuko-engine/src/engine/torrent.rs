@@ -2341,11 +2341,7 @@ mod tests {
     async fn listen_port_list_falls_through_to_the_next_free_port() {
         let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         let busy = held.local_addr().unwrap().port();
-        let free = std::net::TcpListener::bind("0.0.0.0:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let free = risuko_util::free_test_port().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let tuning = BtTuning {
             enable_upnp: Some(false),
