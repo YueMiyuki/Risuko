@@ -14,7 +14,7 @@ pub(crate) const RESUMED_KEY: &str = "risuko-resumed";
 #[derive(Deserialize)]
 pub(crate) struct OwnedGrant {
     pub root: String,
-    pub files: Vec<(u32, u32)>,
+    pub files: Vec<risuko_bt::storage::OwnedFile>,
 }
 
 // Only the engine hands these out, so one found among saved or passed options was put there by a caller

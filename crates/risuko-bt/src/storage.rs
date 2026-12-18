@@ -267,7 +267,96 @@ pub fn parts_dir_for(root: &Path, info_hash_hex: &str) -> PathBuf {
 
 const WRITE_LANES: usize = 16;
 
-pub(crate) type OwnedFiles = Arc<Mutex<Vec<bool>>>;
+pub type FileId = (u64, u64);
+pub type OwnedFile = (u32, FileId);
+pub(crate) type OwnedFiles = Arc<Mutex<Vec<Option<FileId>>>>;
+
+pub(crate) fn files_made(owned: &OwnedFiles) -> Vec<OwnedFile> {
+    let owned = owned.lock();
+    let made = owned.iter().enumerate();
+    made.filter_map(|(index, id)| Some((index as u32, (*id)?)))
+        .collect()
+}
+
+#[cfg(unix)]
+pub(crate) fn file_id(file: &std::fs::File) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let found = file.metadata()?;
+    let born = found.created().ok();
+    let born = born.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    let born = born.map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(0));
+    Ok((found.ino(), born))
+}
+
+#[cfg(windows)]
+pub(crate) fn file_id(file: &std::fs::File) -> io::Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut found = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the handle stays open for as long as `file` is borrowed, and `found` has room for what is written
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), found.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a call that did not fail has filled `found` in
+    let found = unsafe { found.assume_init() };
+    let number = u64::from(found.nFileIndexHigh) << 32 | u64::from(found.nFileIndexLow);
+    Ok((number, u64::from(found.dwVolumeSerialNumber)))
+}
+
+// A birth time never changes, while the number of a deleted file can go to the next file made
+#[cfg(unix)]
+fn is_same_file((number, born): FileId, (found_number, found_born): FileId) -> bool {
+    if born == 0 || found_born == 0 {
+        return number == found_number;
+    }
+    born == found_born
+}
+
+#[cfg(windows)]
+fn is_same_file(made: FileId, found: FileId) -> bool {
+    made == found
+}
+
+// A file this torrent made is written again only while it is still that file, as seen on the handle the writes go through
+fn open_to_write(
+    path: &Path,
+    allow_existing: bool,
+    owned: Option<&OwnedFiles>,
+    idx: usize,
+) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let made = owned.and_then(|owned| owned.lock().get(idx).copied().flatten());
+    let file = match made {
+        _ if allow_existing => opts.create(true).truncate(false).open(path)?,
+        Some(made) => match opts.open(path) {
+            Ok(file) if is_same_file(made, file_id(&file)?) => file,
+            Ok(_) => {
+                let another = "another file is in the place of the one this download made";
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, another));
+            }
+            Err(gone) if gone.kind() == io::ErrorKind::NotFound => {
+                opts.create_new(true).open(path)?
+            }
+            Err(other) => return Err(other),
+        },
+        None => opts.create_new(true).open(path)?,
+    };
+    if let Some(owned) = owned {
+        let id = file_id(&file)?;
+        if let Some(slot) = owned.lock().get_mut(idx) {
+            *slot = Some(id);
+        }
+    }
+    Ok(file)
+}
 
 pub struct FilesystemStorage {
     layout: FileSet,
@@ -312,7 +401,7 @@ impl FilesystemStorage {
             layout,
             piece_length: info.piece_length as u64,
             allow_existing_files: true,
-            owned_files: Arc::new(Mutex::new(vec![false; files])),
+            owned_files: Arc::new(Mutex::new(vec![None; files])),
             handles,
             parts_dir: None,
             shadowed: Mutex::new(vec![false; files]),
@@ -377,13 +466,12 @@ impl FilesystemStorage {
         self
     }
 
-    pub fn with_owned_files(self, ranges: &[(u32, u32)]) -> Self {
+    pub fn with_owned_files(self, made: &[OwnedFile]) -> Self {
         {
             let mut slots = self.owned_files.lock();
-            for &(first, last) in ranges {
-                let run = (last as usize).saturating_add(1);
-                for slot in slots.iter_mut().take(run).skip(first as usize) {
-                    *slot = true;
+            for &(index, id) in made {
+                if let Some(slot) = slots.get_mut(index as usize) {
+                    *slot = Some(id);
                 }
             }
         }
@@ -404,7 +492,7 @@ impl FilesystemStorage {
             owned
                 .iter()
                 .zip(shadowed)
-                .map(|(owned, shadowed)| *owned || shadowed)
+                .map(|(owned, shadowed)| owned.is_some() || shadowed)
                 .collect(),
         )
     }
@@ -787,7 +875,7 @@ impl FilesystemStorage {
     }
 
     pub fn owns_a_file(&self) -> bool {
-        self.owned_files.lock().contains(&true)
+        self.owned_files.lock().iter().any(Option::is_some)
     }
 
     pub async fn preallocate_selected(
@@ -829,23 +917,7 @@ impl FilesystemStorage {
                         created_dirs.insert(parent.to_path_buf());
                     }
                 }
-                let already_owned = owned_files.lock().get(idx).copied().unwrap_or(false);
-                let mut opts = std::fs::OpenOptions::new();
-                opts.read(true).write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.custom_flags(libc::O_NOFOLLOW);
-                }
-                if !allow_existing && !already_owned {
-                    opts.create_new(true);
-                } else {
-                    opts.create(true).truncate(false);
-                }
-                let file = opts.open(&path)?;
-                if let Some(slot) = owned_files.lock().get_mut(idx) {
-                    *slot = true;
-                }
+                let file = open_to_write(&path, allow_existing, Some(&owned_files), idx)?;
                 mark_sparse(&file);
                 let current = file.metadata()?.len();
                 if current != target_len {
@@ -1055,7 +1127,7 @@ async fn open_cached(
     path: &Path,
     write: bool,
     allow_existing: bool,
-    owned_files: Option<&Arc<Mutex<Vec<bool>>>>,
+    owned_files: Option<&OwnedFiles>,
 ) -> Result<Arc<std::fs::File>, StorageError> {
     if let Some(Some(slot)) = cache.lock().get_mut(idx) {
         if slot.writable || !write {
@@ -1069,34 +1141,21 @@ async fn open_cached(
     let owned_files = owned_files.cloned();
     let file = task::spawn_blocking(move || -> io::Result<std::fs::File> {
         verify_no_symlink_components(&root, &path)?;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
         if !write {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
             return opts.open(&path);
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
             verify_no_symlink_components(&root, parent)?;
         }
-        let already_owned = owned_files
-            .as_ref()
-            .is_some_and(|set| set.lock().get(idx).copied().unwrap_or(false));
-        if !allow_existing && !already_owned {
-            opts.create_new(true).write(true);
-        } else {
-            opts.create(true).write(true).truncate(false);
-        }
-        let file = opts.open(&path)?;
-        if let Some(set) = &owned_files {
-            if let Some(slot) = set.lock().get_mut(idx) {
-                *slot = true;
-            }
-        }
+        let file = open_to_write(&path, allow_existing, owned_files.as_ref(), idx)?;
         if file.metadata().is_ok_and(|m| m.len() == 0) {
             mark_sparse(&file);
         }
@@ -1257,9 +1316,10 @@ mod tests {
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("a.txt"), b"mine").unwrap();
         std::fs::write(root.join("sub/b.bin"), b"someone else's").unwrap();
+        let mine = file_id(&std::fs::File::open(root.join("a.txt")).unwrap()).unwrap();
         let storage = FilesystemStorage::new(&meta.info, &root)
             .with_allow_existing_files(false)
-            .with_owned_files(&[(0, 0), (7, u32::MAX)]);
+            .with_owned_files(&[(0, mine), (7, mine)]);
         let only_a: HashSet<usize> = [0].into_iter().collect();
         storage.preallocate_selected(Some(&only_a)).await.unwrap();
         assert_eq!(std::fs::metadata(root.join("a.txt")).unwrap().len(), 10);
@@ -1271,6 +1331,41 @@ mod tests {
         );
         let untouched = std::fs::read(root.join("sub/b.bin")).unwrap();
         assert_eq!(untouched, b"someone else's");
+    }
+
+    #[tokio::test]
+    async fn a_file_put_in_the_place_of_one_this_torrent_made_is_left_alone() {
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let first = FilesystemStorage::new(&meta.info, &root).with_allow_existing_files(false);
+        first.preallocate().await.unwrap();
+        let made = files_made(&first.owned_files());
+        assert_eq!(made.len(), 2);
+        drop(first);
+        let resumed = || {
+            FilesystemStorage::new(&meta.info, &root)
+                .with_allow_existing_files(false)
+                .with_owned_files(&made)
+        };
+        resumed().write_at(0, b"mine").await.unwrap();
+
+        let place = root.join("a.txt");
+        std::fs::rename(&place, root.join("moved away")).unwrap();
+        std::fs::write(&place, b"someone else's").unwrap();
+        let another = |refused: StorageError| matches!(&refused, StorageError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists);
+        assert!(another(resumed().preallocate().await.unwrap_err()));
+        assert!(another(resumed().write_at(0, b"x").await.unwrap_err()));
+        assert_eq!(std::fs::read(&place).unwrap(), b"someone else's");
+
+        std::fs::remove_file(&place).unwrap();
+        let again = resumed();
+        again.preallocate().await.unwrap();
+        assert_eq!(std::fs::metadata(&place).unwrap().len(), 10);
+        let remembered = files_made(&again.owned_files())[0].1;
+        let found = file_id(&std::fs::File::open(&place).unwrap()).unwrap();
+        assert!(is_same_file(remembered, found));
+        assert!(!is_same_file(made[0].1, found));
     }
 
     #[test]

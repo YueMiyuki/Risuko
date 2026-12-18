@@ -144,7 +144,7 @@ pub struct TorrentInit {
     pub only_files: Option<Vec<usize>>,
     pub verified_files: Vec<super::create::FileStamp>,
     pub allow_existing_files: bool,
-    pub owned_files: Vec<(u32, u32)>,
+    pub owned_files: Vec<super::storage::OwnedFile>,
     pub max_outstanding_per_peer: Option<usize>,
     pub max_peers: Option<usize>,
     pub hash_fail_ban_strikes: Option<u8>,
@@ -16324,7 +16324,12 @@ mod tests {
         let verifier = PieceVerifier::V1Sha1 {
             pieces: Arc::new(info.pieces.clone()),
         };
-        let found_with = async |owned: &[(u32, u32)], allow: bool| {
+        let made = |index: u32, name: &str| {
+            let file = std::fs::File::open(root.join(name)).unwrap();
+            (index, crate::storage::file_id(&file).unwrap())
+        };
+        let (a, b) = (made(0, "a"), made(1, "b"));
+        let found_with = async |owned: &[crate::storage::OwnedFile], allow: bool| {
             let storage = Arc::new(
                 FilesystemStorage::new(&info, root)
                     .with_allow_existing_files(allow)
@@ -16341,9 +16346,9 @@ mod tests {
         };
 
         assert_eq!(found_with(&[], true).await, [0, 1, 2]);
-        assert_eq!(found_with(&[(0, 1)], false).await, [0, 1, 2]);
-        assert_eq!(found_with(&[(1, 1)], false).await, [2]);
-        assert_eq!(found_with(&[(0, 0)], false).await, [0]);
+        assert_eq!(found_with(&[a, b], false).await, [0, 1, 2]);
+        assert_eq!(found_with(&[b], false).await, [2]);
+        assert_eq!(found_with(&[a], false).await, [0]);
         assert_eq!(found_with(&[], false).await, [] as [u32; 0]);
     }
 

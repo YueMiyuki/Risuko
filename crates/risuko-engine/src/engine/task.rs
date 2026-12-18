@@ -439,7 +439,7 @@ pub struct DownloadTask {
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_files_initialized: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bt_owned_files: Vec<(u32, u32)>,
+    pub bt_owned_file_ids: Vec<risuko_bt::storage::OwnedFile>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bt_owned_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -553,12 +553,12 @@ impl DownloadTask {
         if !self.dir.is_empty() {
             options.insert("dir".into(), Value::String(self.dir.clone()));
         }
-        if self.is_rpc_untrusted() && !self.bt_owned_files.is_empty() {
+        if self.is_rpc_untrusted() && !self.bt_owned_file_ids.is_empty() {
             // A list whose folder was not saved cannot be checked, and that is no reason to hand out more
             if !self.bt_owned_root.is_empty() {
                 let owned = serde_json::json!({
                     "root": self.bt_owned_root,
-                    "files": self.bt_owned_files,
+                    "files": self.bt_owned_file_ids,
                 });
                 options.insert(OWNED_FILES_KEY.into(), owned);
             }
@@ -1672,24 +1672,37 @@ mod tests {
         task.bt_files_initialized = true;
         let whole = json!({"dir": "/dl", "risuko-resumed": true});
         assert_eq!(granted(&task), whole);
-        task.bt_owned_files = vec![(0, 2), (5, 5)];
+        task.bt_owned_file_ids = vec![(0, (7, 1)), (5, (9, u64::MAX))];
         assert_eq!(
             granted(&task),
             json!({"dir": "/dl"}),
             "a list with no folder is not widened to the whole torrent"
         );
         task.bt_owned_root = "/dl/pack".into();
-        let listed = json!({"root": "/dl/pack", "files": [[0, 2], [5, 5]]});
+        let listed = json!({"root": "/dl/pack", "files": [[0, [7, 1]], [5, [9, u64::MAX]]]});
         assert_eq!(
             granted(&task),
             json!({"dir": "/dl", "risuko-owned-files": listed})
         );
         let saved = serde_json::to_value(&task).unwrap();
         let restored: DownloadTask = serde_json::from_value(saved).unwrap();
-        assert_eq!(restored.bt_owned_files, task.bt_owned_files);
+        assert_eq!(restored.bt_owned_file_ids, task.bt_owned_file_ids);
         assert_eq!(restored.bt_owned_root, task.bt_owned_root);
         task.options.clear();
         assert_eq!(granted(&task), whole);
+    }
+
+    #[test]
+    fn a_list_saved_without_what_tells_its_files_apart_still_loads_and_grants_nothing() {
+        let untrusted = Map::from_iter([("risuko-rpc-untrusted".to_string(), json!(true))]);
+        let task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, untrusted);
+        let mut saved = serde_json::to_value(&task).unwrap();
+        saved["bt_owned_files"] = json!([[0, 9]]);
+        saved["bt_owned_root"] = json!("/dl/pack");
+        let restored: DownloadTask = serde_json::from_value(saved).unwrap();
+        let mut options = Map::new();
+        restored.grant_resumed_files(&mut options);
+        assert_eq!(Value::Object(options), json!({"dir": "/dl"}));
     }
 
     #[test]

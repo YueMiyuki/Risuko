@@ -923,7 +923,7 @@ impl TorrentEngine {
         let stats = handle.stats();
         #[cfg(test)]
         let stats = with_forced_error(stats, &handle.root_dir);
-        let owned_files = stats.owned_file_ranges();
+        let owned_files = stats.owned_files();
 
         let (download_speed, upload_speed, num_peers, num_seeders) = match &stats.live {
             Some(live) => {
@@ -1437,7 +1437,7 @@ pub struct TorrentStats {
     pub storage_error: bool,
     pub flush_failed: bool,
     pub files_created: bool,
-    pub owned_files: Vec<(u32, u32)>,
+    pub owned_files: Vec<bt::storage::OwnedFile>,
     pub owned_root: String,
 }
 

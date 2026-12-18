@@ -242,7 +242,7 @@ pub struct AddTorrentOptions {
     pub upload_limit: u64,
     pub verified_files: Vec<super::create::FileStamp>,
     pub allow_existing_files: bool,
-    pub owned_files: Vec<(u32, u32)>,
+    pub owned_files: Vec<super::storage::OwnedFile>,
     pub owned_root: Option<PathBuf>,
 }
 

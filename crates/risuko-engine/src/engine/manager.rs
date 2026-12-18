@@ -8476,6 +8476,7 @@ impl TaskManager {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        cut_loose(&mut *self.active_downloads.write().await);
 
         {
             let now = crate::engine::util::now_ms();
@@ -8516,6 +8517,13 @@ impl TaskManager {
         }
         // Nothing waits for a flush after this, so the last save is on the disk before shutdown ends
         settle_at_shutdown().await;
+    }
+}
+
+// A worker that outlasted the wait finishes after the last save, so its result is no longer taken
+fn cut_loose(active: &mut HashMap<String, ActiveDownload>) {
+    for download in active.values_mut() {
+        download.epoch = 0;
     }
 }
 
@@ -8640,12 +8648,16 @@ fn flush_file_again(path: &Path, owner: &str) -> std::io::Result<()> {
     }
 }
 
-fn remember_owned_files(task: &mut DownloadTask, owned: &[(u32, u32)], root: &str) -> bool {
-    let known = task.bt_owned_files == owned && task.bt_owned_root == root;
+fn remember_owned_files(
+    task: &mut DownloadTask,
+    owned: &[risuko_bt::storage::OwnedFile],
+    root: &str,
+) -> bool {
+    let known = task.bt_owned_file_ids == owned && task.bt_owned_root == root;
     if owned.is_empty() || root.is_empty() || !task.is_rpc_untrusted() || known {
         return false;
     }
-    task.bt_owned_files = owned.to_vec();
+    task.bt_owned_file_ids = owned.to_vec();
     task.bt_owned_root = root.to_string();
     true
 }
@@ -10126,6 +10138,39 @@ mod tests {
         let finishing = saved.iter().find(|t| t.gid == "finishing").unwrap();
         assert_eq!(finishing.status, TaskStatus::Error);
         assert!(mgr.session.unflushed().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_outlasts_shutdown_does_not_finish_its_task() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mgr = make_test_manager_in(&dir, vec![make_task("slow", TaskStatus::Active)]);
+        let counters = Counters::new(1024, 0);
+        let epoch = next_worker_epoch();
+        let running = counters.to_active_plain(epoch);
+        let mut active = mgr.active_downloads.write().await;
+        active.insert("slow".into(), running);
+        drop(active);
+
+        mgr.shutdown().await;
+        let mut events = mgr.subscribe_events();
+        finish_task(
+            &mgr.tasks,
+            &mgr.active_downloads,
+            &mgr.events,
+            "slow",
+            epoch,
+            "http",
+            &counters,
+            Ok(PathBuf::from("/dl/f.bin")),
+            |_| {},
+            |task, _| task.total_length,
+            |_, error| classify_error(error, "http"),
+        )
+        .await;
+
+        assert_eq!(mgr.tasks.read().await[0].status, TaskStatus::Active);
+        assert!(events.try_recv().is_err(), "nothing is announced either");
+        assert_ne!(mgr.session.load()[0].status, TaskStatus::Complete);
     }
 
     #[tokio::test]
@@ -14699,6 +14744,11 @@ mod tests {
         }
     }
 
+    fn owned_indices(task: &DownloadTask) -> Vec<u32> {
+        let made = task.bt_owned_file_ids.iter();
+        made.map(|(index, _)| *index).collect()
+    }
+
     async fn forget_torrent_like_a_restart(mgr: &TaskManager, gid: &str) {
         let (te, tid) = mgr.torrent_target(gid).await.unwrap();
         te.remove(tid, false).await.unwrap();
@@ -16964,7 +17014,7 @@ mod tests {
         {
             let tasks = mgr.tasks.read().await;
             let task = tasks.iter().find(|t| t.gid == "rpc-own").unwrap();
-            assert!(!task.bt_owned_files.is_empty() && !task.bt_owned_root.is_empty());
+            assert!(!task.bt_owned_file_ids.is_empty() && !task.bt_owned_root.is_empty());
             assert!(
                 !task.bt_files_initialized,
                 "an older version reads the mark as leave to reopen every file"
@@ -16979,6 +17029,21 @@ mod tests {
         .await;
         assert_eq!(stats.error, None);
         assert_eq!(stats.downloaded_bytes, 0);
+
+        forget_torrent_like_a_restart(&mgr, "rpc-own").await;
+        let place = pack.join("a.bin");
+        std::fs::rename(&place, pack.join("moved away")).unwrap();
+        std::fs::write(&place, b"not this torrent's").unwrap();
+        mgr.restore_saved_torrent_files().await;
+        let stats = restored_stats(
+            &mgr,
+            "rpc-own",
+            "the file in its place to be refused",
+            |s| s.error.is_some(),
+        )
+        .await;
+        assert!(stats.error.is_some());
+        assert_eq!(std::fs::read(&place).unwrap(), b"not this torrent's");
     }
 
     #[tokio::test]
@@ -17033,7 +17098,7 @@ mod tests {
         {
             let mut tasks = mgr.tasks.write().await;
             let task = tasks.iter_mut().find(|t| t.gid == "rpc-part").unwrap();
-            assert_eq!(task.bt_owned_files, vec![(0, 0)]);
+            assert_eq!(owned_indices(task), [0]);
         }
 
         forget_torrent_like_a_restart(&mgr, "rpc-part").await;
@@ -17120,7 +17185,7 @@ mod tests {
         let tamper = |key: &'static str, value: Value| async {
             let mut tasks = mgr.tasks.write().await;
             let task = tasks.iter_mut().find(|t| t.gid == "rpc-moved").unwrap();
-            assert_eq!(task.bt_owned_files, vec![(0, 0)]);
+            assert_eq!(owned_indices(task), [0]);
             assert_eq!(task.bt_owned_root, pack.join("source").to_string_lossy());
             task.options.insert(key.into(), value);
         };

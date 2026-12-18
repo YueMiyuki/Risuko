@@ -249,8 +249,17 @@ mod macos {
         }
     }
 
-    struct Unsettled {
+    // When the newest file cannot flush even itself, the one asked for before it vouches for the device
+    const KEPT: usize = 2;
+
+    #[derive(Clone)]
+    struct Kept {
         file: Arc<File>,
+        inode: u64,
+    }
+
+    struct Unsettled {
+        files: Vec<Kept>,
         mark: u64,
         owners: Vec<Asked>,
     }
@@ -272,6 +281,55 @@ mod macos {
 
     fn pending() -> MutexGuard<'static, Pending> {
         PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl Pending {
+        fn lose(
+            &mut self,
+            device: u64,
+            mark: u64,
+            error: &io::Error,
+            lost: impl Fn(&Asked) -> bool,
+        ) {
+            let Pending {
+                devices, failed, ..
+            } = self;
+            let slot = devices
+                .as_mut()
+                .and_then(|devices| devices.get_mut(&device));
+            let Some(unsettled) = slot else {
+                return;
+            };
+            let owners = std::mem::take(&mut unsettled.owners);
+            let (lost, waiting): (Vec<_>, Vec<_>) = owners
+                .into_iter()
+                .partition(|asked| asked.mark <= mark && lost(asked));
+            unsettled.owners = waiting;
+            for Asked { owner, inode, .. } in lost {
+                failed.retain(|known| !known.is_of(&owner, device, inode));
+                let error = error.to_string();
+                let flush = FailedFlush { owner, error };
+                failed.push(Lost {
+                    device,
+                    inode,
+                    flush,
+                });
+            }
+        }
+
+        // What a flush was asked to cover leaves the list even when it failed, or it would fail every later call
+        fn release(&mut self, device: u64, mark: u64, tried: &[Kept]) {
+            let Some(devices) = &mut self.devices else {
+                return;
+            };
+            if let Some(unsettled) = devices.get_mut(&device) {
+                unsettled.owners.retain(|asked| asked.mark > mark);
+                let was_tried =
+                    |kept: &Kept| tried.iter().any(|old| Arc::ptr_eq(&old.file, &kept.file));
+                unsettled.files.retain(|kept| !was_tried(kept));
+            }
+            devices.retain(|key, unsettled| *key != device || unsettled.mark > mark);
+        }
     }
 
     pub fn order(file: &File, owner: Option<&str>) -> io::Result<()> {
@@ -303,13 +361,24 @@ mod macos {
         let mark = pending.marks;
         let devices = pending.devices.get_or_insert_default();
         let earlier = devices.remove(&device);
-        let mut owners = earlier.map_or_else(Vec::new, |earlier| earlier.owners);
+        let (mut files, mut owners) =
+            earlier.map_or_else(Default::default, |earlier| (earlier.files, earlier.owners));
         if let Some(owner) = owner {
             owners.retain(|asked| asked.owner != owner || asked.inode != inode);
             let owner = owner.to_string();
             owners.push(Asked { mark, owner, inode });
         }
-        devices.insert(device, Unsettled { file, mark, owners });
+        files.retain(|kept| kept.inode != inode);
+        files.push(Kept { file, inode });
+        if files.len() > KEPT {
+            files.remove(0);
+        }
+        let waiting = Unsettled {
+            files,
+            mark,
+            owners,
+        };
+        devices.insert(device, waiting);
         Ok(())
     }
 
@@ -341,48 +410,48 @@ mod macos {
             .iter()
             .flatten()
             .filter(|(device, _)| wanted(**device))
-            .map(|(device, unsettled)| (*device, unsettled.mark, unsettled.file.clone()))
+            .map(|(device, unsettled)| (*device, unsettled.mark, unsettled.files.clone()))
             .collect();
         let mut settled = Ok(());
-        for (device, mark, file) in files {
-            if let Err(error) = sync_all(&file) {
-                // Kept on the list, a file that cannot be flushed would fail every later call
-                forget(device, mark, &error);
-                settled = settled.and(Err(error));
-            }
+        for (device, mark, files) in files {
+            settled = settled.and(settle_device(device, mark, &files));
         }
         settled
     }
 
-    fn forget(device: u64, mark: u64, error: &io::Error) {
+    // A file that cannot flush itself fails the downloads that asked for it, and the device only when no other file can vouch
+    fn settle_device(device: u64, mark: u64, files: &[Kept]) -> io::Result<()> {
+        let mut unflushable = Vec::new();
+        let mut whole = None;
+        for kept in files.iter().rev() {
+            match fsync(&kept.file) {
+                Ok(()) => {
+                    whole = Some(group_for(device).join(|| kept.file.sync_all()));
+                    break;
+                }
+                Err(error) => unflushable.push((kept.inode, error)),
+            }
+        }
+        let device_lost = match whole {
+            Some(flushed) => flushed.err(),
+            None => unflushable.pop().map(|(_, error)| error),
+        };
         let mut pending = pending();
-        let pending = &mut *pending;
-        let Some(devices) = &mut pending.devices else {
-            return;
+        let settled = match device_lost {
+            Some(error) => {
+                pending.lose(device, mark, &error, |_| true);
+                Err(error)
+            }
+            None => {
+                for (inode, error) in &unflushable {
+                    pending.lose(device, mark, error, |asked| asked.inode == *inode);
+                }
+                let first = unflushable.into_iter().next();
+                first.map_or(Ok(()), |(_, error)| Err(error))
+            }
         };
-        let Some(unsettled) = devices.get_mut(&device) else {
-            return;
-        };
-        let owners = std::mem::take(&mut unsettled.owners);
-        let (lost, later): (Vec<_>, Vec<_>) =
-            owners.into_iter().partition(|asked| asked.mark <= mark);
-        if unsettled.mark == mark {
-            devices.remove(&device);
-        } else {
-            unsettled.owners = later;
-        }
-        for Asked { owner, inode, .. } in lost {
-            pending
-                .failed
-                .retain(|known| !known.is_of(&owner, device, inode));
-            let error = error.to_string();
-            let flush = FailedFlush { owner, error };
-            pending.failed.push(Lost {
-                device,
-                inode,
-                flush,
-            });
-        }
+        pending.release(device, mark, files);
+        settled
     }
 
     pub fn failed() -> Vec<FailedFlush> {
@@ -407,7 +476,17 @@ mod macos {
         waiting.any(|(_, unsettled)| !unsettled.owners.is_empty())
     }
 
+    #[cfg(test)]
+    pub static UNFLUSHABLE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
     fn fsync(file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if let Ok(found) = file.metadata() {
+            let planted = UNFLUSHABLE.lock().unwrap_or_else(PoisonError::into_inner);
+            if planted.contains(&found.ino()) {
+                return Err(io::Error::other("planted"));
+            }
+        }
         loop {
             // SAFETY: the descriptor stays open for as long as `file` is borrowed
             if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
@@ -443,12 +522,7 @@ mod macos {
         let covered = pending().marks;
         fsync(file)?;
         group_for(device).join(|| file.sync_all())?;
-        if let Some(devices) = &mut pending().devices {
-            if let Some(unsettled) = devices.get_mut(&device) {
-                unsettled.owners.retain(|asked| asked.mark > covered);
-            }
-            devices.retain(|key, unsettled| *key != device || unsettled.mark > covered);
-        }
+        pending().release(device, covered, &[]);
         Ok(())
     }
 }
@@ -621,6 +695,53 @@ mod tests {
         super::forget_failed(&["unlucky".to_string()]);
         assert!(!charged("unlucky"));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_cannot_be_flushed_does_not_fail_the_other_downloads_on_its_device() {
+        use std::os::unix::fs::MetadataExt;
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _held = super::macos::hold_settler();
+        let charged = |owner: &str| super::failed().iter().any(|lost| lost.owner == owner);
+        let dir = std::env::temp_dir().join(format!("risuko-vouch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| std::fs::File::create(dir.join(name)).unwrap();
+        let (healthy, broken, folder) = (file("healthy"), file("broken"), file("folder"));
+        let plant = |files: &[&std::fs::File]| {
+            let inodes = files.iter().map(|file| file.metadata().unwrap().ino());
+            *super::macos::UNFLUSHABLE.lock().unwrap() = inodes.collect();
+        };
+
+        plant(&[&broken, &folder]);
+        super::order_for(&healthy, "bystander").unwrap();
+        super::macos::settle_later(&broken, Some("unlucky")).unwrap();
+        assert!(super::settle().is_err(), "the failure is still reported");
+        assert!(charged("unlucky"));
+        assert!(!charged("bystander"), "its own file vouched for the device");
+        assert!(!super::owed());
+        super::forget_failed(&["unlucky".to_string()]);
+
+        super::order_for(&healthy, "bystander").unwrap();
+        super::macos::settle_later(&folder, None).unwrap();
+        assert!(super::settle().is_err());
+        assert!(super::failed().is_empty(), "nobody asked for the folder");
+        assert_eq!(super::macos::unsettled(), 0);
+
+        plant(&[&broken, &healthy]);
+        super::macos::settle_later(&healthy, Some("bystander")).unwrap();
+        super::macos::settle_later(&broken, Some("unlucky")).unwrap();
+        assert!(super::settle().is_err());
+        assert!(charged("unlucky"));
+        assert!(
+            charged("bystander"),
+            "no file was left to vouch for the device"
+        );
+        super::forget_failed(&["unlucky".to_string(), "bystander".to_string()]);
+        plant(&[]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]

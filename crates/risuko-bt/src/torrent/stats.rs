@@ -120,19 +120,9 @@ impl TorrentStats {
         }
     }
 
-    pub fn owned_file_ranges(&self) -> Vec<(u32, u32)> {
-        let Some(owned) = &self.owned_files else {
-            return Vec::new();
-        };
-        let mut ranges: Vec<(u32, u32)> = Vec::new();
-        for (index, _) in owned.lock().iter().enumerate().filter(|(_, owned)| **owned) {
-            let index = index as u32;
-            match ranges.last_mut() {
-                Some((_, end)) if *end + 1 == index => *end = index,
-                _ => ranges.push((index, index)),
-            }
-        }
-        ranges
+    pub fn owned_files(&self) -> Vec<crate::storage::OwnedFile> {
+        let made = self.owned_files.as_ref();
+        made.map_or_else(Vec::new, crate::storage::files_made)
     }
 
     pub(crate) fn set_files_created(&mut self) {
@@ -195,12 +185,12 @@ mod tests {
     }
 
     #[test]
-    fn owned_files_are_reported_as_runs_of_indices() {
+    fn owned_files_are_reported_with_what_tells_them_apart() {
         let mut stats = TorrentStats::initial(1, 1, vec![1]);
-        assert!(stats.owned_file_ranges().is_empty());
-        let owned = vec![true, true, false, true, false, false, true, true];
+        assert!(stats.owned_files().is_empty());
+        let owned = vec![Some((7, 1)), None, Some((9, 2))];
         stats.owned_files = Some(Arc::new(risuko_util::sync::Mutex::new(owned)));
-        assert_eq!(stats.owned_file_ranges(), vec![(0, 1), (3, 3), (6, 7)]);
+        assert_eq!(stats.owned_files(), vec![(0, (7, 1)), (2, (9, 2))]);
     }
 
     fn snap() -> PeerSnapshot {
