@@ -417,8 +417,8 @@ fn wanted_pieces(layout: &FileSet, lengths: &Lengths, only_files: Option<&[usize
 }
 
 // A piece that reaches into a file this task did not make stays unread, or a client could test what that file holds
-fn readable_pieces(storage: &FilesystemStorage, lengths: &Lengths) -> Option<Vec<bool>> {
-    let files = storage.readable_files()?;
+async fn readable_pieces(storage: &FilesystemStorage, lengths: &Lengths) -> Option<Vec<bool>> {
+    let files = storage.readable_files().await?;
     let piece_length = lengths.piece_length() as u64;
     let mut readable = vec![true; lengths.total_pieces() as usize];
     for (idx, file) in storage.layout().files().iter().enumerate() {
@@ -1940,7 +1940,7 @@ async fn torrent_loop(
         let info = Arc::clone(&info);
         let stamps = init.verified_files;
         tokio::spawn(async move {
-            let readable = readable_pieces(&storage, &lengths);
+            let readable = readable_pieces(&storage, &lengths).await;
             if readable.as_ref().is_some_and(|ok| !ok.contains(&true)) {
                 return;
             }
@@ -7347,7 +7347,7 @@ async fn scan_existing_pieces(
         .unwrap_or(0)
         .max(1);
     let concurrency = (MAX_SCAN_BYTES / plen_hint).clamp(1, 16);
-    let readable = readable_pieces(storage, lengths);
+    let readable = readable_pieces(storage, lengths).await;
     let mut set: JoinSet<(Option<u32>, Vec<u8>)> = JoinSet::new();
     let mut spare_bufs: Vec<Vec<u8>> = Vec::with_capacity(concurrency);
     let mut next: u32 = 0;

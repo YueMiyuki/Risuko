@@ -832,6 +832,7 @@ async fn finish_task_boxed(
         }
     };
     let mut tasks_guard = tasks.write().await;
+    let is_current = is_current && !tasks.is_closed();
     if let Some(task) = tasks_guard
         .iter_mut()
         .find(|t| t.gid == gid)
@@ -1135,6 +1136,14 @@ fn metalink_all_selected_done(task: &DownloadTask, results: &[MetalinkFileResult
     any && all
 }
 
+// A flush lost after this run chose its files left a finished one out of it, so the list waits for a run that flushes again
+fn owes_an_earlier_flush(task: &DownloadTask, results: &[MetalinkFileResult]) -> bool {
+    let files = task.files.iter().enumerate();
+    let mut left_out =
+        files.filter(|(i, f)| f.selected != "false" && !results.iter().any(|(idx, ..)| idx == i));
+    task.unflushed && left_out.next().is_some()
+}
+
 async fn metalink_finish(
     tasks: &Arc<RevLock>,
     active: &Arc<RwLock<HashMap<String, ActiveDownload>>>,
@@ -1147,6 +1156,7 @@ async fn metalink_finish(
     // snapshot before taking tasks.write to keep the active -> tasks lock order
     let is_current = active.read().await.get(gid).map(|ad| ad.epoch) == Some(worker_epoch);
     let mut tasks_guard = tasks.write().await;
+    let is_current = is_current && !tasks.is_closed();
     if let Some(task) = tasks_guard
         .iter_mut()
         .find(|t| t.gid == gid)
@@ -1178,11 +1188,20 @@ async fn metalink_finish(
                 .collect();
             task.download_speed = 0;
             let all_done = metalink_all_selected_done(task, &results);
-            if failures.is_empty() && all_done {
+            let owed = owes_an_earlier_flush(task, &results);
+            if failures.is_empty() && all_done && !owed {
                 finish_by(task, worker_epoch);
                 events.send(EngineEvent::DownloadComplete {
                     gid: gid.to_string(),
                     seeded: false,
+                });
+            } else if failures.is_empty() && all_done {
+                let message = "Sync failed: a file finished earlier has to be flushed again";
+                task.status = TaskStatus::Paused;
+                task.error_code = Some(classify_error(message, "file").to_string());
+                task.error_message = Some(message.to_string());
+                events.send(EngineEvent::DownloadError {
+                    gid: gid.to_string(),
                 });
             } else if failures.is_empty() {
                 task.status = TaskStatus::Paused;
@@ -1773,6 +1792,7 @@ struct RevLock {
     rev: AtomicU64,
     mutated: tokio::sync::Notify,
     slot_freed: tokio::sync::Notify,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl RevLock {
@@ -1789,11 +1809,22 @@ impl RevLock {
             rev: AtomicU64::new(0),
             mutated: tokio::sync::Notify::new(),
             slot_freed: tokio::sync::Notify::new(),
+            closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     fn rev(&self) -> u64 {
         self.rev.load(Ordering::Acquire)
+    }
+
+    // Set with the tasks held, so a worker's result is either in before this or never taken
+    async fn close(&self) {
+        let _held = self.inner.write().await;
+        self.closed.store(true, Ordering::Release);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     fn notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -7931,19 +7962,28 @@ impl TaskManager {
         {
             let tasks = self.tasks.read().await;
             for flush in failed {
-                if tasks.iter().any(|task| finished_by(task, &flush.owner)) {
+                if tasks.iter().any(|task| lost_by(task, &flush.owner)) {
                     lost.push(flush);
                 } else if !finishing.contains(&flush.owner) {
                     settled.push(flush.owner);
                 }
             }
         }
+        // The run that asked is over, so the next one flushes the files it finished before it calls them done
+        let owes = |task: &DownloadTask| {
+            let unfinished = task.kind == TaskKind::Metalink && task.status != TaskStatus::Complete;
+            unfinished && !task.unflushed && settled.iter().any(|owner| ran(task, owner))
+        };
+        if self.tasks.read().await.iter().any(owes) {
+            let mut tasks = self.tasks.write().await;
+            for task in tasks.iter_mut().filter(|task| owes(task)) {
+                task.unflushed = true;
+            }
+        }
         if !lost.is_empty() {
             let mut tasks = self.tasks.write().await;
             for flush in &lost {
-                let finished = tasks
-                    .iter_mut()
-                    .find(|task| finished_by(task, &flush.owner));
+                let finished = tasks.iter_mut().find(|task| lost_by(task, &flush.owner));
                 let Some(task) = finished else {
                     continue;
                 };
@@ -8476,7 +8516,8 @@ impl TaskManager {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        cut_loose(&mut *self.active_downloads.write().await);
+        // A worker that outlasted the wait finishes after the last save, so its result is no longer taken
+        self.tasks.close().await;
 
         {
             let now = crate::engine::util::now_ms();
@@ -8516,14 +8557,17 @@ impl TaskManager {
             tracing::error!("Failed to save session on shutdown: {e}");
         }
         // Nothing waits for a flush after this, so the last save is on the disk before shutdown ends
+        self.flush_session().await;
         settle_at_shutdown().await;
     }
-}
 
-// A worker that outlasted the wait finishes after the last save, so its result is no longer taken
-fn cut_loose(active: &mut HashMap<String, ActiveDownload>) {
-    for download in active.values_mut() {
-        download.epoch = 0;
+    async fn flush_session(&self) {
+        let session = self.session.clone();
+        match tokio::task::spawn_blocking(move || session.flush()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!("Failed to flush the session on shutdown: {e}"),
+            Err(e) => tracing::error!("Session flush task failed on shutdown: {e}"),
+        }
     }
 }
 
@@ -8606,6 +8650,18 @@ fn finish_by(task: &mut DownloadTask, attempt: u64) {
 
 fn finished_by(task: &DownloadTask, owner: &str) -> bool {
     task.status == TaskStatus::Complete && flush_owner(&task.gid, task.flush_attempt) == owner
+}
+
+fn ran(task: &DownloadTask, owner: &str) -> bool {
+    owner
+        .split_once(':')
+        .is_some_and(|(_, gid)| gid == task.gid)
+}
+
+// A list keeps the files an earlier run finished, so a flush that run lost counts against the list a later run completed
+fn lost_by(task: &DownloadTask, owner: &str) -> bool {
+    let finished = task.status == TaskStatus::Complete;
+    finished_by(task, owner) || (finished && task.kind == TaskKind::Metalink && ran(task, owner))
 }
 
 fn finished_owners(tasks: &[DownloadTask]) -> HashSet<String> {
@@ -10171,6 +10227,123 @@ mod tests {
         assert_eq!(mgr.tasks.read().await[0].status, TaskStatus::Active);
         assert!(events.try_recv().is_err(), "nothing is announced either");
         assert_ne!(mgr.session.load()[0].status, TaskStatus::Complete);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_waiting_for_the_tasks_when_shutdown_closes_them_is_not_taken() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tasks = vec![make_task("slow", TaskStatus::Active)];
+        let mgr = Arc::new(make_test_manager_in(&dir, tasks));
+        let counters = Counters::new(1024, 0);
+        let epoch = next_worker_epoch();
+        let running = counters.to_active_plain(epoch);
+        let mut active = mgr.active_downloads.write().await;
+        active.insert("slow".into(), running);
+        drop(active);
+
+        let held = mgr.tasks.read().await;
+        let closing = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.shutdown().await }
+        });
+        tokio::time::sleep(SHUTDOWN_WORKER_WAIT + Duration::from_secs(1)).await;
+        let mut events = mgr.subscribe_events();
+        let finishing = tokio::spawn({
+            let mgr = mgr.clone();
+            async move {
+                finish_task(
+                    &mgr.tasks,
+                    &mgr.active_downloads,
+                    &mgr.events,
+                    "slow",
+                    epoch,
+                    "http",
+                    &counters,
+                    Ok(PathBuf::from("/dl/f.bin")),
+                    |_| {},
+                    |task, _| task.total_length,
+                    |_, error| classify_error(error, "http"),
+                )
+                .await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(held);
+        finishing.await.unwrap();
+        closing.await.unwrap();
+
+        assert_eq!(mgr.tasks.read().await[0].status, TaskStatus::Active);
+        let mut announced = std::iter::from_fn(|| events.try_recv().ok());
+        assert!(!announced.any(|event| matches!(event, EngineEvent::DownloadComplete { .. })));
+        assert_ne!(mgr.session.load()[0].status, TaskStatus::Complete);
+    }
+
+    #[tokio::test]
+    async fn a_flush_lost_by_a_run_that_left_its_list_unfinished_is_owed_by_the_next() {
+        let list = |gid: &str, status: TaskStatus| {
+            let files = vec![mk_metalink_file("1", 3, 3), mk_metalink_file("2", 3, 0)];
+            let dir = "/dl".to_string();
+            let mut task = DownloadTask::new_metalink(gid.into(), dir, None, Map::new(), files);
+            task.status = status;
+            task
+        };
+        let mut done = list("done", TaskStatus::Complete);
+        done.flush_attempt = 9;
+        let mgr = make_test_manager(vec![
+            list("parked", TaskStatus::Paused),
+            done,
+            make_task("plain", TaskStatus::Paused),
+        ]);
+        mgr.session.failing_flushes.lock().unwrap().extend([
+            failed_flush_of("parked", 5),
+            failed_flush_of("done", 5),
+            failed_flush_of("plain", 5),
+        ]);
+
+        assert!(mgr.fail_unflushed_downloads().await);
+        assert!(mgr.session.unflushed().is_empty());
+        let tasks = mgr.tasks.read().await;
+        assert_eq!(tasks[0].status, TaskStatus::Paused);
+        assert!(
+            tasks[0].unflushed,
+            "its next run flushes the finished file again"
+        );
+        assert_eq!(tasks[1].status, TaskStatus::Error);
+        assert!(
+            tasks[1].unflushed,
+            "the list kept a file the earlier run finished"
+        );
+        assert!(!tasks[2].unflushed);
+    }
+
+    #[tokio::test]
+    async fn a_list_is_not_called_complete_over_a_flush_an_earlier_run_lost() {
+        let files = vec![
+            mk_metalink_file("1", 100, 100),
+            mk_metalink_file("2", 100, 0),
+        ];
+        let dir = "/dl".to_string();
+        let mut task = DownloadTask::new_metalink("gm".into(), dir, None, Map::new(), files);
+        task.status = TaskStatus::Active;
+        task.unflushed = true;
+        let mgr = make_test_manager(vec![task]);
+        let fetched = |idx: usize| -> MetalinkFileResult {
+            let name = format!("{}.bin", idx + 1);
+            let path = PathBuf::from(format!("/dl/{name}"));
+            (idx, name, Ok(path), "http")
+        };
+
+        run_metalink_finish(&mgr, "gm", vec![fetched(1)]).await;
+        let parked = mgr.tasks.read().await[0].clone();
+        assert_eq!(parked.status, TaskStatus::Paused);
+        assert!(parked.error_message.unwrap().contains("Sync failed"));
+        assert!(parked.unflushed);
+
+        mgr.tasks.write().await[0].status = TaskStatus::Active;
+        run_metalink_finish(&mgr, "gm", vec![fetched(0), fetched(1)]).await;
+        let finished = mgr.tasks.read().await[0].clone();
+        assert_eq!(finished.status, TaskStatus::Complete);
+        assert!(!finished.unflushed);
     }
 
     #[tokio::test]

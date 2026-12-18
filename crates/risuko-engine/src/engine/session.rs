@@ -224,6 +224,20 @@ impl SessionManager {
         Ok(())
     }
 
+    // The flush a save shares with other files can fail on their account, so the last save goes through its own file
+    pub(crate) fn flush(&self) -> std::io::Result<()> {
+        if !cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        match fs::File::open(&self.path) {
+            Ok(file) => risuko_util::flush::sync_all(&file)?,
+            Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(other) => return Err(other),
+        }
+        risuko_util::flush::sync_parent(&self.path);
+        Ok(())
+    }
+
     #[cfg(not(test))]
     pub(crate) fn unflushed(&self) -> Vec<FailedFlush> {
         risuko_util::flush::failed()

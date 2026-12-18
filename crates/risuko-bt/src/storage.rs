@@ -27,12 +27,9 @@ fn executable_bits(mode: u32) -> u32 {
 }
 
 #[cfg(unix)]
-fn set_executable(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
+fn set_executable(path: &Path, made: Option<FileId>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = open_to_read(path, made)?;
     let meta = file.metadata()?;
     let mode = meta.permissions().mode() & 0o7777;
     if !meta.is_file() || mode & 0o111 != 0 {
@@ -278,13 +275,58 @@ pub(crate) fn files_made(owned: &OwnedFiles) -> Vec<OwnedFile> {
         .collect()
 }
 
-// A file is known by its birth: its number changes on FAT and network drives, and goes to the next file made once it is deleted
+// A birth is shared by files made in one clock tick, so the number counts too where it stays with a file for life
 #[cfg(unix)]
 pub(crate) fn file_id(file: &std::fs::File) -> io::Result<FileId> {
-    let born = file.metadata()?.created().ok();
+    use std::os::unix::fs::MetadataExt;
+    let found = file.metadata()?;
+    let born = found.created().ok();
     let born = born.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
     let born = born.map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(0));
-    Ok((born, 0))
+    let number = if keeps_file_numbers(file) {
+        found.ino()
+    } else {
+        0
+    };
+    Ok((born, number))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn file_system(file: &std::fs::File) -> Option<libc::statfs> {
+    use std::os::fd::AsRawFd;
+    let mut found = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor stays open for as long as `file` is borrowed, and `found` has room for what is written
+    let filled = unsafe { libc::fstatfs(file.as_raw_fd(), found.as_mut_ptr()) } == 0;
+    // SAFETY: a call that did not fail has filled `found` in
+    filled.then(|| unsafe { found.assume_init() })
+}
+
+// FAT, exFAT and most FUSE mounts number a file anew on every mount, so a number is believed only where it is known to stay
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn keeps_file_numbers(file: &std::fs::File) -> bool {
+    const EXT: u32 = 0xEF53;
+    const XFS: u32 = 0x5846_5342;
+    const BTRFS: u32 = 0x9123_683E;
+    const F2FS: u32 = 0xF2F5_2010;
+    const ZFS: u32 = 0x2FC1_2FC1;
+    const NFS: u32 = 0x6969;
+    const TMPFS: u32 = 0x0102_1994;
+    let kind = file_system(file).map(|found| found.f_type as u32);
+    kind.is_some_and(|kind| [EXT, XFS, BTRFS, F2FS, ZFS, NFS, TMPFS].contains(&kind))
+}
+
+#[cfg(target_os = "macos")]
+fn keeps_file_numbers(file: &std::fs::File) -> bool {
+    let kind = file_system(file).map(|found| found.f_fstypename.map(|letter| letter as u8));
+    kind.is_some_and(|kind| kind.starts_with(b"apfs\0") || kind.starts_with(b"hfs\0"))
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+fn keeps_file_numbers(_file: &std::fs::File) -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -304,9 +346,43 @@ pub(crate) fn file_id(file: &std::fs::File) -> io::Result<FileId> {
     Ok((number, u64::from(found.dwVolumeSerialNumber)))
 }
 
-// A file system that tells no files apart gives no reason to refuse the one found
+// What a file system does not tell about a file gives no reason to refuse the one found
 fn is_same_file(made: FileId, found: FileId) -> bool {
-    made.0 == 0 || found.0 == 0 || made == found
+    let agrees = |made: u64, found: u64| made == 0 || found == 0 || made == found;
+    agrees(made.0, found.0) && agrees(made.1, found.1)
+}
+
+fn another_file() -> io::Error {
+    let another = "another file is in the place of the one this download made";
+    io::Error::new(io::ErrorKind::AlreadyExists, another)
+}
+
+fn made_at(owned: Option<&OwnedFiles>, idx: usize) -> Option<FileId> {
+    owned.and_then(|owned| owned.lock().get(idx).copied().flatten())
+}
+
+// A file put where this torrent's own was is not read either, or a peer could be sent what it holds
+fn open_to_read(path: &Path, made: Option<FileId>) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    match made {
+        Some(made) if !is_same_file(made, file_id(&file)?) => Err(another_file()),
+        _ => Ok(file),
+    }
+}
+
+// A file that is gone holds nothing to read, so only another one found in its place is left unread
+fn is_still_there(path: &Path, made: FileId) -> bool {
+    match open_to_read(path, Some(made)) {
+        Ok(_) => true,
+        Err(gone) => gone.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 // A file this torrent made is written again only while it is still that file, as seen on the handle the writes go through
@@ -323,15 +399,11 @@ fn open_to_write(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let made = owned.and_then(|owned| owned.lock().get(idx).copied().flatten());
-    let file = match made {
+    let file = match made_at(owned, idx) {
         _ if allow_existing => opts.create(true).truncate(false).open(path)?,
         Some(made) => match opts.open(path) {
             Ok(file) if is_same_file(made, file_id(&file)?) => file,
-            Ok(_) => {
-                let another = "another file is in the place of the one this download made";
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, another));
-            }
+            Ok(_) => return Err(another_file()),
             Err(gone) if gone.kind() == io::ErrorKind::NotFound => {
                 opts.create_new(true).open(path)?
             }
@@ -472,19 +544,23 @@ impl FilesystemStorage {
         Arc::clone(&self.owned_files)
     }
 
-    pub(crate) fn readable_files(&self) -> Option<Vec<bool>> {
+    pub(crate) async fn readable_files(&self) -> Option<Vec<bool>> {
         if self.allow_existing_files {
             return None;
         }
         let shadowed = self.shadowed.lock().clone();
-        let owned = self.owned_files.lock();
-        Some(
-            owned
-                .iter()
-                .zip(shadowed)
-                .map(|(owned, shadowed)| owned.is_some() || shadowed)
-                .collect(),
-        )
+        let made = self.owned_files.lock().clone();
+        let paths: Vec<PathBuf> = self.layout.files().iter().map(|f| f.path.clone()).collect();
+        let none = vec![false; made.len()];
+        let checked = task::spawn_blocking(move || {
+            let files = made.into_iter().zip(shadowed).zip(paths);
+            files
+                .map(|((made, shadowed), path)| {
+                    shadowed || made.is_some_and(|made| is_still_there(&path, made))
+                })
+                .collect()
+        });
+        Some(checked.await.unwrap_or(none))
     }
 
     fn shadow_path(&self, idx: usize) -> Option<PathBuf> {
@@ -601,14 +677,15 @@ impl FilesystemStorage {
     }
 
     pub(crate) async fn files_completed(&self, files: &[usize]) {
-        let paths: Vec<PathBuf> = files
+        let owned = (!self.allow_existing_files).then_some(&self.owned_files);
+        let paths: Vec<(PathBuf, Option<FileId>)> = files
             .iter()
             .filter_map(|&idx| {
                 self.layout
                     .files()
                     .get(idx)
                     .filter(|f| f.executable && f.length > 0 && !self.is_shadowed(idx))
-                    .map(|f| f.path.clone())
+                    .map(|f| (f.path.clone(), made_at(owned, idx)))
             })
             .collect();
         if paths.is_empty() {
@@ -616,8 +693,8 @@ impl FilesystemStorage {
         }
         #[cfg(unix)]
         let _ = task::spawn_blocking(move || {
-            for path in paths {
-                if let Err(e) = set_executable(&path) {
+            for (path, made) in paths {
+                if let Err(e) = set_executable(&path, made) {
                     tracing::debug!("could not mark {} executable: {e}", path.display());
                 }
             }
@@ -915,7 +992,7 @@ impl FilesystemStorage {
                 }
                 #[cfg(unix)]
                 if _executable && target_len == 0 {
-                    if let Err(e) = set_executable(&path) {
+                    if let Err(e) = set_executable(&path, None) {
                         tracing::debug!("could not mark {} executable: {e}", path.display());
                     }
                 }
@@ -1132,14 +1209,8 @@ async fn open_cached(
     let file = task::spawn_blocking(move || -> io::Result<std::fs::File> {
         verify_no_symlink_components(&root, &path)?;
         if !write {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            return opts.open(&path);
+            let owned = owned_files.as_ref().filter(|_| !allow_existing);
+            return open_to_read(&path, made_at(owned, idx));
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1323,15 +1394,39 @@ mod tests {
         assert_eq!(untouched, b"someone else's");
     }
 
-    // Linux stamps births from a clock that ticks every few milliseconds, so a file made at once can share one
+    // A file made at once can share a birth, and a path made again can get the old number, so this waits for one that differs
     fn put_another_file_at(place: &Path, made: FileId) -> bool {
-        loop {
+        for _ in 0..10_000 {
             std::fs::write(place, b"someone else's").unwrap();
             let found = file_id(&std::fs::File::open(place).unwrap()).unwrap();
-            if found.0 == 0 || !is_same_file(made, found) {
-                return found.0 != 0;
+            if found == (0, 0) {
+                return false;
+            }
+            if !is_same_file(made, found) {
+                return true;
             }
             std::fs::remove_file(place).unwrap();
+        }
+        false
+    }
+
+    #[test]
+    fn a_file_is_told_from_another_by_whatever_is_known_of_both() {
+        assert!(is_same_file((5, 9), (5, 9)));
+        assert!(!is_same_file((5, 9), (5, 8)), "born in one clock tick");
+        assert!(!is_same_file((5, 9), (6, 9)), "a number given out again");
+        assert!(is_same_file((5, 0), (5, 9)), "saved before numbers counted");
+        assert!(is_same_file((0, 9), (5, 9)));
+        assert!(is_same_file((0, 0), (5, 9)));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let made = |name: &str| {
+            let file = std::fs::File::create(tmp.path().join(name)).unwrap();
+            file_id(&file).unwrap()
+        };
+        let (one, other) = (made("one"), made("other"));
+        if one.1 != 0 {
+            assert!(!is_same_file(one, other), "{one:?} {other:?}");
         }
     }
 
@@ -1360,6 +1455,9 @@ mod tests {
         let another = |refused: StorageError| matches!(&refused, StorageError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists);
         assert!(another(resumed().preallocate().await.unwrap_err()));
         assert!(another(resumed().write_at(0, b"x").await.unwrap_err()));
+        let mut held = [0u8; 4];
+        assert!(another(resumed().read_at(0, &mut held).await.unwrap_err()));
+        assert_eq!(resumed().readable_files().await, Some(vec![false, true]));
         assert_eq!(std::fs::read(&place).unwrap(), b"someone else's");
 
         std::fs::remove_file(&place).unwrap();
@@ -2487,7 +2585,7 @@ mod tests {
             (0o400, 0o500),
         ] {
             let path = file_with_mode(tmp.path(), &format!("m{before:o}"), before);
-            set_executable(&path).unwrap();
+            set_executable(&path, None).unwrap();
             assert_eq!(mode_of(&path), after, "from {before:o}");
         }
     }
@@ -2497,10 +2595,10 @@ mod tests {
     fn set_executable_leaves_a_file_that_already_has_exec_bits_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let path = file_with_mode(tmp.path(), "tool", 0o754);
-        set_executable(&path).unwrap();
+        set_executable(&path, None).unwrap();
         assert_eq!(mode_of(&path), 0o754);
         let owner_only = file_with_mode(tmp.path(), "mine", 0o710);
-        set_executable(&owner_only).unwrap();
+        set_executable(&owner_only, None).unwrap();
         assert_eq!(mode_of(&owner_only), 0o710);
     }
 
@@ -2511,13 +2609,13 @@ mod tests {
         let target = file_with_mode(tmp.path(), "target", 0o644);
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(set_executable(&link).is_err());
+        assert!(set_executable(&link, None).is_err());
         assert_eq!(mode_of(&target), 0o644);
 
         let dir = tmp.path().join("dir");
         std::fs::create_dir(&dir).unwrap();
         let before = mode_of(&dir);
-        set_executable(&dir).unwrap();
+        set_executable(&dir, None).unwrap();
         assert_eq!(mode_of(&dir), before);
     }
 
@@ -2567,6 +2665,23 @@ mod tests {
         storage.files_completed(&[0, 1]).await;
         assert_ne!(mode_of(&root.join("run.sh")) & 0o111, 0);
         assert_eq!(mode_of(&root.join("plain.txt")) & 0o111, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_put_in_the_place_of_a_finished_one_is_not_made_executable() {
+        let (_tmp, storage, root) = executable_fixture();
+        let storage = storage.with_allow_existing_files(false);
+        storage.preallocate().await.unwrap();
+        storage.write_at(0, &[7u8; 14]).await.unwrap();
+        let run = root.join("run.sh");
+        let made = files_made(&storage.owned_files())[1].1;
+        std::fs::rename(&run, root.join("moved away")).unwrap();
+        if !put_another_file_at(&run, made) {
+            return;
+        }
+        storage.files_completed(&[0, 1]).await;
+        assert_eq!(mode_of(&run) & 0o111, 0);
     }
 
     #[cfg(unix)]

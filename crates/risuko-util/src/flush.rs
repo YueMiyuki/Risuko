@@ -256,6 +256,7 @@ mod macos {
     struct Kept {
         file: Arc<File>,
         inode: u64,
+        tried: bool,
     }
 
     struct Unsettled {
@@ -283,6 +284,50 @@ mod macos {
         PENDING.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn charge(
+        owners: &mut Vec<Asked>,
+        failed: &mut Vec<Lost>,
+        device: u64,
+        mark: u64,
+        error: &io::Error,
+        lost: impl Fn(&Asked) -> bool,
+    ) {
+        let (lost, waiting): (Vec<_>, Vec<_>) = std::mem::take(owners)
+            .into_iter()
+            .partition(|asked| asked.mark <= mark && lost(asked));
+        *owners = waiting;
+        for Asked { owner, inode, .. } in lost {
+            failed.retain(|known| !known.is_of(&owner, device, inode));
+            let error = error.to_string();
+            let flush = FailedFlush { owner, error };
+            failed.push(Lost {
+                device,
+                inode,
+                flush,
+            });
+        }
+    }
+
+    // A file leaves the list only once it was tried, so one that can flush the device is not dropped for two that cannot
+    fn make_room(files: &mut Vec<Kept>) -> Vec<(u64, io::Error)> {
+        let newest = files.pop();
+        let mut unflushable = Vec::new();
+        let mut vouching = None;
+        for mut kept in files.drain(..) {
+            if !kept.tried {
+                if let Err(error) = fsync(&kept.file) {
+                    unflushable.push((kept.inode, error));
+                    continue;
+                }
+                kept.tried = true;
+            }
+            vouching = Some(kept);
+        }
+        files.extend(vouching);
+        files.extend(newest);
+        unflushable
+    }
+
     impl Pending {
         fn lose(
             &mut self,
@@ -297,23 +342,8 @@ mod macos {
             let slot = devices
                 .as_mut()
                 .and_then(|devices| devices.get_mut(&device));
-            let Some(unsettled) = slot else {
-                return;
-            };
-            let owners = std::mem::take(&mut unsettled.owners);
-            let (lost, waiting): (Vec<_>, Vec<_>) = owners
-                .into_iter()
-                .partition(|asked| asked.mark <= mark && lost(asked));
-            unsettled.owners = waiting;
-            for Asked { owner, inode, .. } in lost {
-                failed.retain(|known| !known.is_of(&owner, device, inode));
-                let error = error.to_string();
-                let flush = FailedFlush { owner, error };
-                failed.push(Lost {
-                    device,
-                    inode,
-                    flush,
-                });
+            if let Some(unsettled) = slot {
+                charge(&mut unsettled.owners, failed, device, mark, error, lost);
             }
         }
 
@@ -359,7 +389,10 @@ mod macos {
         }
         pending.marks += 1;
         let mark = pending.marks;
-        let devices = pending.devices.get_or_insert_default();
+        let Pending {
+            devices, failed, ..
+        } = &mut *pending;
+        let devices = devices.get_or_insert_default();
         let earlier = devices.remove(&device);
         let (mut files, mut owners) =
             earlier.map_or_else(Default::default, |earlier| (earlier.files, earlier.owners));
@@ -369,9 +402,13 @@ mod macos {
             owners.push(Asked { mark, owner, inode });
         }
         files.retain(|kept| kept.inode != inode);
-        files.push(Kept { file, inode });
+        let tried = false;
+        files.push(Kept { file, inode, tried });
         if files.len() > KEPT {
-            files.remove(0);
+            for (inode, error) in make_room(&mut files) {
+                let own = |asked: &Asked| asked.inode == inode;
+                charge(&mut owners, failed, device, mark, &error, own);
+            }
         }
         let waiting = Unsettled {
             files,
@@ -740,6 +777,18 @@ mod tests {
             "no file was left to vouch for the device"
         );
         super::forget_failed(&["unlucky".to_string(), "bystander".to_string()]);
+
+        plant(&[&broken, &folder]);
+        super::order_for(&healthy, "bystander").unwrap();
+        super::macos::settle_later(&broken, Some("unlucky")).unwrap();
+        super::macos::settle_later(&folder, Some("unluckier")).unwrap();
+        assert!(super::settle().is_err());
+        assert!(charged("unlucky") && charged("unluckier"));
+        assert!(
+            !charged("bystander"),
+            "the one file that can flush the device stays on the list"
+        );
+        super::forget_failed(&["unlucky".to_string(), "unluckier".to_string()]);
         plant(&[]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -788,6 +837,10 @@ mod tests {
 
     #[test]
     fn sync_all_flushes_a_real_file() {
+        // A full flush takes every file waiting on its device off the list the tests above look at
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = std::env::temp_dir().join(format!("risuko-flush-{}", std::process::id()));
         let file = std::fs::File::create(&path).unwrap();
         super::sync_all(&file).unwrap();
