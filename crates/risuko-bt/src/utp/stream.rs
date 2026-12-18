@@ -346,8 +346,11 @@ impl ConnState {
         self.in_flight
     }
 
+    // An empty FIN that waits for its resend holds no data back
     fn flushed(&self) -> bool {
-        self.send_buf.is_empty() && self.in_flight == 0 && self.resend_count == 0
+        let waits = |p: &OutPacket| p.need_resend && !p.payload.is_empty();
+        let data_deferred = self.resend_count > 0 && self.unacked.iter().any(waits);
+        self.send_buf.is_empty() && self.in_flight == 0 && !data_deferred
     }
 
     fn account_removed(&mut self, p: &OutPacket) {
@@ -2000,6 +2003,22 @@ mod tests {
         st.handle_packet(&ack(2, None), &[]);
         assert_eq!(st.bytes_in_flight(), 0);
         assert!(st.resend_count > 0 && !st.flushed());
+    }
+
+    #[test]
+    fn flush_does_not_wait_for_a_fin_that_needs_a_resend() {
+        let shared = connected_initiator();
+        let mut st = shared.state.lock();
+        send_packets(&mut st, 2);
+        st.transmit_new(PacketType::Fin, Vec::new());
+        st.rto_base = Some(Instant::now() - Duration::from_secs(5));
+        st.check_timers();
+        assert!(!st.flushed());
+        let last_data = st.unacked[1].seq_nr;
+        st.handle_packet(&ack(last_data, None), &[]);
+        assert_eq!(st.unacked.len(), 1);
+        assert!(st.unacked[0].need_resend && st.resend_count == 1);
+        assert!(st.flushed(), "every byte of data is acknowledged");
     }
 
     #[test]

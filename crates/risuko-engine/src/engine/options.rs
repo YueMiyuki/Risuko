@@ -9,6 +9,19 @@ pub const DEFAULT_PBH_LISTEN_PORT: u16 = 16801;
 const MAX_LISTEN_PORT_CANDIDATES: usize = 256;
 pub(crate) const TASK_P2P_PROXY_OVERRIDE_KEY: &str = "risuko-task-p2p-proxy-override";
 pub(crate) const OWNED_FILES_KEY: &str = "risuko-owned-files";
+pub(crate) const RESUMED_KEY: &str = "risuko-resumed";
+
+#[derive(Deserialize)]
+pub(crate) struct OwnedGrant {
+    pub root: String,
+    pub files: Vec<(u32, u32)>,
+}
+
+// Only the engine hands these out, so one found among saved or passed options was put there by a caller
+pub(crate) fn strip_grants(options: &mut Map<String, Value>) -> bool {
+    let owned = options.remove(OWNED_FILES_KEY).is_some();
+    options.remove(RESUMED_KEY).is_some() || owned
+}
 
 fn is_reserved_engine_key(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase();

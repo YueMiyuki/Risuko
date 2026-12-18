@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -23,21 +24,14 @@ struct RawSessionData {
 }
 
 pub enum SaveError {
-    Unflushed(Vec<FailedFlush>),
+    Unflushed,
     Failed(String),
 }
 
 impl std::fmt::Display for SaveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unflushed(failed) => {
-                let errors: Vec<&str> = failed.iter().map(|f| f.error.as_str()).collect();
-                write!(
-                    f,
-                    "Failed to flush finished downloads: {}",
-                    errors.join("; ")
-                )
-            }
+            Self::Unflushed => f.write_str("Failed to flush finished downloads"),
             Self::Failed(error) => f.write_str(error),
         }
     }
@@ -121,6 +115,9 @@ impl SessionManager {
                 t.status = TaskStatus::Paused;
                 clean = false;
             }
+            if super::options::strip_grants(&mut t.options) {
+                clean = false;
+            }
             if t.download_speed != 0
                 || t.upload_speed != 0
                 || t.connections != 0
@@ -190,7 +187,7 @@ impl SessionManager {
     }
 
     // A download that finished on another volume is on the disk before the session calls it done
-    pub fn write(&self, data: &[u8]) -> Result<(), SaveError> {
+    pub fn write(&self, data: &[u8], finished: &HashSet<String>) -> Result<(), SaveError> {
         if self.blocked.load(Ordering::Relaxed) {
             return Err(SaveError::Failed(
                 "engine session was unreadable at startup and could not be moved aside; not overwriting it"
@@ -211,11 +208,10 @@ impl SessionManager {
             return Ok(());
         }
 
-        let unflushed = risuko_util::flush::settle_other_devices(&self.path);
-        #[cfg(test)]
-        let unflushed = self.with_failing_flushes(unflushed);
-        if !unflushed.is_empty() {
-            return Err(SaveError::Unflushed(unflushed));
+        risuko_util::flush::settle_other_devices(&self.path);
+        let unflushed = self.unflushed();
+        if unflushed.iter().any(|lost| finished.contains(&lost.owner)) {
+            return Err(SaveError::Unflushed);
         }
         crate::traits::write_file_in_order(&self.path, data)
             .map_err(|e| SaveError::Failed(format!("Failed to write session: {e}")))?;
@@ -224,19 +220,35 @@ impl SessionManager {
         Ok(())
     }
 
+    #[cfg(not(test))]
+    pub(crate) fn unflushed(&self) -> Vec<FailedFlush> {
+        risuko_util::flush::failed()
+    }
+
     #[cfg(test)]
-    fn with_failing_flushes(&self, mut found: Vec<FailedFlush>) -> Vec<FailedFlush> {
-        let mut forced = self
+    pub(crate) fn unflushed(&self) -> Vec<FailedFlush> {
+        let mut found = risuko_util::flush::failed();
+        let forced = self
             .failing_flushes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        found.append(&mut forced);
+        found.extend(forced.iter().cloned());
         found
+    }
+
+    pub(crate) fn forget_unflushed(&self, owners: &[String]) {
+        risuko_util::flush::forget_failed(owners);
+        #[cfg(test)]
+        self.failing_flushes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|failed| !owners.contains(&failed.owner));
     }
 
     #[cfg(test)]
     pub fn save(&self, tasks: &[DownloadTask]) -> Result<(), String> {
-        self.write(&Self::encode(tasks)?).map_err(|e| e.to_string())
+        self.write(&Self::encode(tasks)?, &HashSet::new())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -278,6 +290,22 @@ mod tests {
         let loaded = mgr.load();
         assert_eq!((loaded[0].seeded_ms, loaded[0].seeding_since), (0, 0));
         assert!(loaded[0].seeder);
+    }
+
+    #[test]
+    fn load_drops_grants_a_caller_saved_among_the_options() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SessionManager::new(dir.path());
+        let mut task = make_http_task("gid1", TaskStatus::Paused);
+        let owned = serde_json::json!({"root": "/dl", "files": [[0, 9]]});
+        task.options.insert("risuko-owned-files".into(), owned);
+        task.options.insert("risuko-resumed".into(), true.into());
+        task.options.insert("split".into(), 4.into());
+        mgr.save(&[task]).unwrap();
+        let (loaded, clean) = mgr.load_with_clean_flag();
+        let kept: Vec<&String> = loaded[0].options.keys().collect();
+        assert_eq!(kept, ["split"]);
+        assert!(!clean, "the cleaned list has to be saved again");
     }
 
     #[test]

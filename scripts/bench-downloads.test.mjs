@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
+	realpathSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -14,11 +17,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
 	Engine,
+	fileHandler,
+	killTree,
 	median,
 	openWorkspace,
 	parseCase,
 	parseRange,
+	parseTimeout,
 	parseUsage,
+	requireCli,
 	serveRequest,
 	shapeLink,
 	smallBody,
@@ -40,9 +47,18 @@ test("cases name a kind, a size and a number of seeds", () => {
 	assert.equal(parseCase("http:10240").size, 10240);
 	assert.equal(parseCase("cli:warm").warm, true);
 	const bad = ["ftp:1", "http:big", "bt:1:0", "cli:hot"];
-	bad.push("queue:1.5", "http:0.5", "bt:1:1.5", "http:1e400");
+	bad.push("queue:1.5", "http:0.5", "bt:1:1.5", "http:1e400", "bt:1:101");
 	for (const text of bad) {
 		assert.throws(() => parseCase(text), /unknown case/);
+	}
+	assert.equal(parseCase("bt:1:100").seeds, 100);
+});
+
+test("a timeout is a number of seconds a timer can hold", () => {
+	assert.equal(parseTimeout("300"), 300_000);
+	assert.equal(parseTimeout("0.5"), 500);
+	for (const text of ["abc", "", "0", "-1", "Infinity", "2147479"]) {
+		assert.throws(() => parseTimeout(text), /not a usable number of seconds/);
 	}
 });
 
@@ -98,6 +114,8 @@ test("the tracker refuses an announce it cannot answer", () => {
 	const bad = [
 		["10.9.0", 20000, 2],
 		["10.9.0.256", 20000, 2],
+		["10.9..2", 20000, 2],
+		["10.9.0.2.", 20000, 2],
 		["a.b.c.d", 20000, 2],
 		["10.9.0.2", 0, 2],
 		["10.9.0.2", 65535, 2],
@@ -139,6 +157,102 @@ test("a request the file server cannot answer does not take it down", async () =
 		server.close();
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("only the server of this run answers its readiness check", async () => {
+	const dir = scratch();
+	const ours = http.createServer(fileHandler(dir, "this-run"));
+	const theirs = http.createServer(fileHandler(dir, "another-run"));
+	const untold = http.createServer(fileHandler(dir, undefined));
+	const servers = [ours, theirs, untold];
+	const status = async (server) => {
+		await new Promise((done) => server.listen(0, "127.0.0.1", done));
+		const { port } = server.address();
+		return (await fetch(`http://127.0.0.1:${port}/ready/this-run`)).status;
+	};
+	try {
+		assert.deepEqual(await Promise.all(servers.map(status)), [204, 404, 404]);
+	} finally {
+		for (const server of servers) {
+			server.close();
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("an engine that cannot be started says so and can still be stopped", async () => {
+	const dir = scratch();
+	const missing = join(dir, "no-such-risuko");
+	const engine = new Engine(missing, join(dir, "home"), {
+		dir,
+		port: 1,
+		rpcPort: 1,
+	});
+	try {
+		await assert.rejects(engine.start(), /no-such-risuko could not start/);
+		await engine.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a forced stop reaches the services under the supervisor", {
+	skip: process.platform === "win32",
+}, async () => {
+	const nested =
+		"const { spawn } = require('node:child_process');" +
+		"const inner = spawn('sleep', ['60'], { stdio: 'ignore' });" +
+		"console.log(inner.pid); setInterval(() => {}, 1000);";
+	const outer = spawn(process.execPath, ["-e", nested], {
+		stdio: ["ignore", "pipe", "inherit"],
+		detached: true,
+	});
+	const [line] = await new Promise((done) => outer.stdout.once("data", done))
+		.then(String)
+		.then((text) => text.split("\n"));
+	const inner = Number(line);
+	const alive = () => {
+		try {
+			process.kill(inner, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	assert.equal(alive(), true);
+	killTree(outer);
+	for (let i = 0; i < 200 && alive(); i++) {
+		await new Promise((done) => setTimeout(done, 25));
+	}
+	assert.equal(alive(), false);
+
+	const killed = [];
+	const groupless = { pid: undefined, kill: (signal) => killed.push(signal) };
+	killTree(groupless, () => {
+		throw new Error("no such group");
+	});
+	assert.deepEqual(killed, ["SIGKILL"]);
+});
+
+test("a binary without the torrent command is refused before it is run", () => {
+	const asked = [];
+	const answering = (help) => (bin, args, options) => {
+		asked.push([bin, args, options.timeout > 0]);
+		return Buffer.from(help);
+	};
+	const cli = "Commands:\n  serve           Start\n  create-torrent  Create\n";
+	const desktop = "Commands:\n  download  Download\n  serve     Start\n";
+	requireCli("risuko", answering(cli));
+	assert.deepEqual(asked, [["risuko", ["--help"], true]]);
+	assert.throws(
+		() => requireCli("risuko", answering(desktop)),
+		/cannot make torrents/,
+	);
+	const mentioned = "Commands:\n  serve  Not the create-torrent command\n";
+	assert.throws(
+		() => requireCli("risuko", answering(mentioned)),
+		/cannot make torrents/,
+	);
 });
 
 test("a fixture has exactly the size asked for", () => {
@@ -190,7 +304,7 @@ test("a finished download is reported with the time it finished", async () => {
 	assert.equal(await waiting, engine.done.get("b").at);
 });
 
-function fakeShell({ taken = false, failOn = null } = {}) {
+function fakeShell({ taken = [], failOn = null } = {}) {
 	const ran = [];
 	return {
 		ran,
@@ -205,16 +319,18 @@ function fakeShell({ taken = false, failOn = null } = {}) {
 			if (!probe) {
 				ran.push(text);
 			}
-			return probe ? taken : true;
+			return probe ? taken.some((what) => text.includes(what)) : true;
 		},
 	};
 }
 
-test("a link that is already there is left alone", () => {
-	const shell = fakeShell({ taken: true });
+test("a namespace or an interface that is already there is left alone", () => {
 	const link = { rtt: 40, loss: 1, mbit: 0 };
-	assert.throws(() => shapeLink(link, false, shell), /already there/);
-	assert.deepEqual(shell.ran, []);
+	for (const found of ["netns list", "link show"]) {
+		const shell = fakeShell({ taken: [found] });
+		assert.throws(() => shapeLink(link, false, shell), /already there/);
+		assert.deepEqual(shell.ran, []);
+	}
 });
 
 test("a link that fails half way removes what it made", () => {
@@ -278,6 +394,28 @@ test("a workspace others can write to is refused", {
 
 		symlinkSync(mine.work, join(dir, "link"));
 		assert.throws(() => openWorkspace(join(dir, "link")), /only you/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a workspace under a folder others can change is refused", {
+	skip: process.platform === "win32",
+}, () => {
+	const dir = scratch();
+	try {
+		const shared = join(dir, "shared");
+		mkdirSync(shared);
+		chmodSync(shared, 0o777);
+		const under = join(shared, "work");
+		assert.throws(() => openWorkspace(under), /which others can change/);
+		chmodSync(shared, 0o1777);
+		assert.equal(openWorkspace(under).work, realpathSync(under));
+
+		mkdirSync(join(dir, "kept"));
+		symlinkSync(join(dir, "kept"), join(dir, "alias"));
+		const through = openWorkspace(join(dir, "alias", "work"));
+		assert.equal(through.work, join(realpathSync(dir), "kept", "work"));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

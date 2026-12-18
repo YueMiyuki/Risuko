@@ -12,6 +12,7 @@ import {
 	mkdtempSync,
 	openSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -19,9 +20,9 @@ import {
 } from "node:fs";
 import http from "node:http";
 import https from "node:https";
-import { connect } from "node:net";
+import { connect, isIPv4 } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -34,6 +35,9 @@ const HTTPS_PORT = 18932;
 const SEED_PORT = 20000;
 const LEECH_PORT = 21000;
 const SOURCE_PORT = 19999;
+const SLOTS_PER_SIZE = 100;
+const STARTUP_GRACE_MS = 5000;
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 export function smallBody(index) {
@@ -61,10 +65,22 @@ export function parseCase(text) {
 	const counted = [spec.size, spec.seeds].every(
 		(count) => Number.isSafeInteger(count) && count > 0,
 	);
-	if (!known || !counted) {
+	// Each size keeps its seeds in a range of slots of its own
+	if (!known || !counted || spec.seeds > SLOTS_PER_SIZE) {
 		throw new Error(`unknown case ${text}`);
 	}
 	return spec;
+}
+
+// A timer given anything else fires after a millisecond
+export function parseTimeout(text) {
+	const ms = Number(text) * 1000;
+	const fits =
+		Number.isFinite(ms) && ms > 0 && ms + STARTUP_GRACE_MS <= LONGEST_TIMER_MS;
+	if (!fits) {
+		throw new Error(`--timeout ${text} is not a usable number of seconds`);
+	}
+	return ms;
 }
 
 export function parseUsage(text) {
@@ -91,12 +107,8 @@ export function parseRange(header, total) {
 }
 
 export function trackerReply(host, firstPort, count) {
-	const octets = host.split(".").map(Number);
-	const address =
-		octets.length === 4 &&
-		octets.every(
-			(octet) => Number.isInteger(octet) && octet >= 0 && octet < 256,
-		);
+	const address = isIPv4(String(host));
+	const octets = String(host).split(".").map(Number);
 	const ports =
 		Number.isInteger(firstPort) &&
 		Number.isInteger(count) &&
@@ -171,14 +183,27 @@ export function serveRequest(dataDir, req, res) {
 	}
 }
 
-function runFileServer(dataDir, tlsDir) {
+// Only the server this run started knows the token, so one left by another run is not taken for it
+export function fileHandler(dataDir, token) {
+	return (req, res) => {
+		if (token && req.url === `/ready/${token}`) {
+			res.writeHead(204).end();
+		} else {
+			serveRequest(dataDir, req, res);
+		}
+	};
+}
+
+function runFileServer(dataDir, tlsDir, token) {
 	if (cluster.isPrimary) {
 		for (let i = 0; i < 8; i++) {
 			cluster.fork();
 		}
+		// A worker that cannot have the port ends the server instead of leaving it half up
+		cluster.on("exit", () => process.exit(1));
 		return;
 	}
-	const handler = (req, res) => serveRequest(dataDir, req, res);
+	const handler = fileHandler(dataDir, token);
 	const options = { keepAliveTimeout: 60_000, noDelay: true };
 	http.createServer(options, handler).listen(HTTP_PORT, "0.0.0.0", 1024);
 	const tls = {
@@ -289,12 +314,23 @@ export class Engine {
 			stdio: ["ignore", log, log],
 		});
 		closeSync(log);
-		this.exited = new Promise((done) => this.child.on("exit", done));
+		let unstarted = null;
+		this.exited = new Promise((done) => {
+			this.child.on("exit", done);
+			// A binary that is not there ends with this and never exits
+			this.child.on("error", (error) => {
+				unstarted = new Error(`${this.bin} could not start: ${error.message}`);
+				done();
+			});
+		});
 		for (let attempt = 0; ; attempt++) {
 			try {
 				this.socket = await this.connect(rpcPort);
 				return this;
 			} catch (error) {
+				if (unstarted) {
+					throw unstarted;
+				}
 				if (attempt > 600 || this.child.exitCode !== null) {
 					throw error;
 				}
@@ -441,11 +477,25 @@ function watched(what, child) {
 	};
 }
 
-async function runServers({ bin, work, sizes, seeds, startupMs }) {
+async function runServers(spec) {
+	// The run these are for is gone once its end of the pipe closes, and that can be before they are up
+	const released = new Promise((done) => process.stdin.once("end", done));
+	process.stdin.resume();
+	const unwanted = released.then(() => {
+		throw new Error("the run ended before its servers were up");
+	});
+	const stop = await Promise.race([startServers(spec), unwanted]);
+	process.stdout.write("READY\n");
+	await released;
+	await stop();
+}
+
+async function startServers({ bin, work, sizes, seeds, startupMs }) {
 	const deadline = performance.now() + startupMs;
+	const token = randomBytes(16).toString("hex");
 	const server = spawn(
 		process.execPath,
-		[SELF, "--role", "files", "--work", work],
+		[SELF, "--role", "files", "--work", work, "--token", token],
 		{
 			stdio: ["ignore", "inherit", "inherit"],
 		},
@@ -477,17 +527,16 @@ async function runServers({ bin, work, sizes, seeds, startupMs }) {
 	};
 	await until("the file server", deadline, async () => {
 		serverRuns();
-		const probe = await fetch(`http://127.0.0.1:${HTTP_PORT}/small/0`).catch(
-			() => null,
-		);
-		return probe?.ok;
+		const ready = `http://127.0.0.1:${HTTP_PORT}/ready/${token}`;
+		const probe = await fetch(ready).catch(() => null);
+		return probe?.status === 204;
 	});
 	rmSync(join(work, "seeded"), { recursive: true, force: true });
 	const engines = [];
 	for (const [group, size] of sizes.entries()) {
 		const template = join(work, "template");
 		rmSync(template, { recursive: true, force: true });
-		const first = await seeder(group * 100, template).start();
+		const first = await seeder(group * SLOTS_PER_SIZE, template).start();
 		const torrent = join(work, `seed-${size}.torrent`);
 		const source = [
 			"--no-conf",
@@ -514,10 +563,11 @@ async function runServers({ bin, work, sizes, seeds, startupMs }) {
 		await first.stop();
 		aria.kill("SIGKILL");
 		for (let i = 0; i < seeds; i++) {
-			const home = join(work, `seed-${group * 100 + i}`);
+			const slot = group * SLOTS_PER_SIZE + i;
+			const home = join(work, `seed-${slot}`);
 			rmSync(home, { recursive: true, force: true });
 			cpSync(template, home, { recursive: true });
-			engines.push(seeder(group * 100 + i, home));
+			engines.push(seeder(slot, home));
 		}
 	}
 	for (let i = 0; i < engines.length; i += 8) {
@@ -529,11 +579,10 @@ async function runServers({ bin, work, sizes, seeds, startupMs }) {
 			}),
 		);
 	}
-	process.stdout.write("READY\n");
-	process.stdin.resume();
-	await new Promise((done) => process.stdin.on("end", done));
-	await Promise.all(engines.map((engine) => engine.stop("SIGKILL")));
-	server.kill();
+	return async () => {
+		await Promise.all(engines.map((engine) => engine.stop("SIGKILL")));
+		server.kill();
+	};
 }
 
 export function writeBlob(file, size) {
@@ -557,6 +606,21 @@ export function writeBlob(file, size) {
 	}
 }
 
+// The desktop app is built under the same file name, and it opens its window for a command it does not have
+export function requireCli(bin, run = execFileSync) {
+	const help = String(
+		run(bin, ["--help"], {
+			timeout: 10_000,
+			stdio: ["ignore", "pipe", "ignore"],
+		}),
+	);
+	if (!/^\s+create-torrent\s/m.test(help)) {
+		throw new Error(
+			`${bin} cannot make torrents: build the CLI with cargo build -p risuko-cli`,
+		);
+	}
+}
+
 function makeData(bin, work, sizes, swarm, host) {
 	const data = join(work, "data");
 	mkdirSync(data, { recursive: true });
@@ -568,6 +632,9 @@ function makeData(bin, work, sizes, swarm, host) {
 		writeBlob(file, size);
 	}
 	const seeded = [...new Set(swarm.map((spec) => spec.size))];
+	if (seeded.length > 0) {
+		requireCli(bin);
+	}
 	const torrent = (size, out, ...extra) =>
 		execFileSync(
 			bin,
@@ -595,7 +662,7 @@ function makeData(bin, work, sizes, swarm, host) {
 		);
 	}
 	for (const { size, seeds } of swarm) {
-		const first = SEED_PORT + seeded.indexOf(size) * 100;
+		const first = SEED_PORT + seeded.indexOf(size) * SLOTS_PER_SIZE;
 		const tracker =
 			"http://" +
 			host +
@@ -951,6 +1018,32 @@ export function shapeLink({ rtt, loss, mbit }, blockTcp, shell = SHELL) {
 	return remove;
 }
 
+function parents(path) {
+	const above = [];
+	for (let dir = dirname(path); !above.includes(dir); dir = dirname(dir)) {
+		above.push(dir);
+	}
+	return above;
+}
+
+// Whoever can rename a folder above the workspace can send every later write somewhere else
+function replaceable(dir, uid) {
+	const found = lstatSync(dir);
+	const loose = (found.mode & 0o022) !== 0 && (found.mode & 0o1000) === 0;
+	return (
+		(found.uid !== 0 && found.uid !== uid) || (found.isDirectory() && loose)
+	);
+}
+
+// The services are the supervisor's children, and a kill that reaches it alone leaves them their ports
+export function killTree(child, kill = process.kill.bind(process)) {
+	try {
+		kill(-child.pid, "SIGKILL");
+	} catch {
+		child.kill("SIGKILL");
+	}
+}
+
 // A shared temp folder is not a safe place for a fixed name, least of all when run as root
 export function openWorkspace(given) {
 	if (!given) {
@@ -969,7 +1062,15 @@ export function openWorkspace(given) {
 	if (!found.isDirectory() || !mine) {
 		throw new Error(`${work} has to be a folder only you can write to`);
 	}
-	return { work, remove: () => {} };
+	const real = realpathSync(work);
+	if (process.getuid) {
+		const above = [...new Set([...parents(work), ...parents(real)])];
+		const loose = above.find((dir) => replaceable(dir, process.getuid()));
+		if (loose) {
+			throw new Error(`${work} sits under ${loose}, which others can change`);
+		}
+	}
+	return { work: real, remove: () => {} };
 }
 
 async function main() {
@@ -992,11 +1093,12 @@ async function main() {
 			utp: { type: "boolean", default: false },
 			role: { type: "string" },
 			spec: { type: "string" },
+			token: { type: "string" },
 		},
 	});
 	if (values.role === "files") {
 		const work = resolve(values.work);
-		return runFileServer(join(work, "data"), join(work, "tls"));
+		return runFileServer(join(work, "data"), join(work, "tls"), values.token);
 	}
 	if (values.role === "servers") {
 		return runServers(JSON.parse(values.spec)).catch((error) => {
@@ -1016,7 +1118,7 @@ async function main() {
 	const sizes = [...new Set(blobs.map((spec) => spec.size))];
 	const swarm = specs.filter((spec) => spec.kind === "bt");
 	const host = values.link ? "10.9.0.2" : "127.0.0.1";
-	const timeoutMs = Number(values.timeout) * 1000;
+	const timeoutMs = parseTimeout(values.timeout);
 	const { work, remove: removeWork } = openWorkspace(values.work);
 	const rows = [];
 	let removeLink = () => {};
@@ -1050,6 +1152,7 @@ async function main() {
 		}
 		const servers = spawn(command[0], command.slice(1), {
 			stdio: ["pipe", "pipe", "inherit"],
+			detached: true,
 		});
 		// Listened for from the start: an exit that came earlier would never be seen again
 		const exited = new Promise((done) => {
@@ -1059,11 +1162,14 @@ async function main() {
 		servers.stdin.on("error", () => {});
 		stopServers = async () => {
 			servers.stdin.end();
-			const timer = setTimeout(() => servers.kill("SIGKILL"), 15_000);
+			const timer = setTimeout(() => killTree(servers), 15_000);
 			await exited;
 			clearTimeout(timer);
 		};
-		const overdue = setTimeout(() => servers.kill("SIGKILL"), timeoutMs + 5000);
+		const overdue = setTimeout(
+			() => killTree(servers),
+			timeoutMs + STARTUP_GRACE_MS,
+		);
 		try {
 			await new Promise((done, fail) => {
 				servers.stdout.once("data", done);

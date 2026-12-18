@@ -5216,18 +5216,40 @@ async fn process_verify_result(
         cancel_piece_outstanding(peers, vr.piece_index);
         chunk_tracker.reset_piece(vpi);
         reinterest_holders(peers, vr.piece_index);
-        ask_others_first(peers, vr.piece_index, &vr.senders);
+        ask_others_first(
+            peers,
+            vr.piece_index,
+            lengths.piece_length_of(vpi),
+            &vr.senders,
+        );
         None
     }
 }
 
-fn ask_others_first(peers: &mut HashMap<u32, Peer>, piece_index: u32, senders: &[u32]) {
+// A choking peer serves only its allowed-fast pieces, less the chunks it turned down since the choke
+fn serves_some_chunk(peer: &Peer, piece_index: u32, piece_len: u32) -> bool {
+    if !peer.peer_choking {
+        return true;
+    }
+    let chunk = super::core::CHUNK_SIZE as usize;
+    peer.remote_allowed_fast.contains(&piece_index)
+        && (0..piece_len)
+            .step_by(chunk)
+            .any(|begin| !peer.choke_rejected.contains(&(piece_index, begin)))
+}
+
+fn ask_others_first(
+    peers: &mut HashMap<u32, Peer>,
+    piece_index: u32,
+    piece_len: u32,
+    senders: &[u32],
+) {
     let now = Instant::now();
     let others_can_send_it = peers.iter().any(|(pid, peer)| {
         !senders.contains(pid)
             && request_peer_eligible(peer)
             && bitfield_has(&peer.bitfield, piece_index)
-            && (!peer.peer_choking || peer.remote_allowed_fast.contains(&piece_index))
+            && serves_some_chunk(peer, piece_index, piece_len)
             && peer
                 .reject_backoff
                 .get(&piece_index)
@@ -13460,6 +13482,8 @@ mod tests {
         assert!(taken.iter().all(|&(piece, _, _)| piece < 10), "{taken:?}");
     }
 
+    const ONE_CHUNK: u32 = crate::core::CHUNK_SIZE;
+
     #[test]
     fn a_failed_piece_stays_with_its_sender_when_nobody_else_can_send_it() {
         let (mut peers, _pt, _ct, _lanes) = late_chunk_swarm(&[(1, 1, 10.0), (2, 0, 10.0)], 1);
@@ -13469,18 +13493,28 @@ mod tests {
             peer.bitfield = vec![0xff];
         }
         peers.get_mut(&2).unwrap().back_off_piece(0);
-        ask_others_first(&mut peers, 0, &[1]);
+        ask_others_first(&mut peers, 0, ONE_CHUNK, &[1]);
         assert!(!backed_off(&peers, 1), "the other peer is backed off too");
 
         let other = peers.get_mut(&2).unwrap();
         other.reject_backoff.clear();
         other.peer_choking = true;
         other.remote_allowed_fast.insert(7);
-        ask_others_first(&mut peers, 0, &[1]);
+        ask_others_first(&mut peers, 0, ONE_CHUNK, &[1]);
         assert!(!backed_off(&peers, 1), "the other peer is choking");
         peers.get_mut(&2).unwrap().remote_allowed_fast.insert(0);
-        ask_others_first(&mut peers, 0, &[1]);
+        ask_others_first(&mut peers, 0, ONE_CHUNK, &[1]);
         assert!(backed_off(&peers, 1));
+
+        peers.get_mut(&1).unwrap().reject_backoff.clear();
+        peers.get_mut(&2).unwrap().choke_rejected.insert((0, 0));
+        ask_others_first(&mut peers, 0, ONE_CHUNK, &[1]);
+        assert!(
+            !backed_off(&peers, 1),
+            "the other peer turned the chunk down"
+        );
+        ask_others_first(&mut peers, 0, 2 * ONE_CHUNK, &[1]);
+        assert!(backed_off(&peers, 1), "it can still send the second chunk");
     }
 
     #[test]
@@ -13491,9 +13525,9 @@ mod tests {
         for peer in peers.values_mut() {
             peer.bitfield = vec![0xff];
         }
-        ask_others_first(&mut peers, 0, &[1, 2]);
+        ask_others_first(&mut peers, 0, ONE_CHUNK, &[1, 2]);
         assert!(!backed_off(&peers, 1) && !backed_off(&peers, 2));
-        ask_others_first(&mut peers, 0, &[1]);
+        ask_others_first(&mut peers, 0, ONE_CHUNK, &[1]);
         assert!(backed_off(&peers, 1) && !backed_off(&peers, 2));
     }
 

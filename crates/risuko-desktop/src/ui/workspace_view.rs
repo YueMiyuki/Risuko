@@ -69,6 +69,12 @@ enum SortDir {
     Desc,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarSave {
+    Idle,
+    InFlight,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TaskListCriteria {
     filter: TaskViewFilter,
@@ -207,7 +213,7 @@ pub struct WorkspaceView {
     detail_focus: FocusHandle,
     section: NavSection,
     sidebar_layout: SidebarLayout,
-    sidebar_toggles: u64,
+    sidebar_save: SidebarSave,
     filter: TaskViewFilter,
     tasks_criteria: TaskListCriteria,
     refresh_seq: u64,
@@ -472,7 +478,7 @@ impl WorkspaceView {
             detail_focus: cx.focus_handle(),
             section: init.section,
             sidebar_layout: cfg.sidebar_layout,
-            sidebar_toggles: 0,
+            sidebar_save: SidebarSave::Idle,
             filter: init.criteria.filter,
             selected_tag: init.criteria.tag.clone(),
             sort_by: init.criteria.sort_by,
@@ -783,7 +789,10 @@ impl WorkspaceView {
             apply_risuko_theme(&raw, window.appearance(), cx);
             let cfg = DesktopConfig::from_value(&raw);
             self.legal_accepted = cfg.legal_accepted;
-            self.sidebar_layout = cfg.sidebar_layout;
+            // A click that is still being saved is newer than what the config holds
+            if self.sidebar_save == SidebarSave::Idle {
+                self.sidebar_layout = cfg.sidebar_layout;
+            }
             self.density = cfg.density;
             self.background_refresh = cfg.background_refresh;
             self.engine_mode = cfg.engine_mode;
@@ -1659,9 +1668,16 @@ impl WorkspaceView {
             SidebarLayout::Expanded => SidebarLayout::Collapsed,
         };
         cx.notify();
-        let collapsed = self.sidebar_layout == SidebarLayout::Collapsed;
-        self.sidebar_toggles = self.sidebar_toggles.wrapping_add(1);
-        let toggle = self.sidebar_toggles;
+        // One save at a time, so an earlier click is never written after a later one
+        if self.sidebar_save == SidebarSave::Idle {
+            self.save_sidebar_layout(window, cx);
+        }
+    }
+
+    fn save_sidebar_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = self.sidebar_layout;
+        let collapsed = layout == SidebarLayout::Collapsed;
+        self.sidebar_save = SidebarSave::InFlight;
         spawn_core_result(
             &self.core,
             move |c| async move {
@@ -1671,15 +1687,23 @@ impl WorkspaceView {
             window,
             cx,
             move |ws, res, w, cx| {
-                // An earlier save that finishes late must not undo a newer click
-                if toggle == ws.sidebar_toggles {
-                    ws.sidebar_layout = DesktopConfig::load(&ws.core).sidebar_layout;
+                ws.sidebar_save = SidebarSave::Idle;
+                match res {
+                    Ok(_) if ws.sidebar_layout != layout => {
+                        ws.save_sidebar_layout(w, cx);
+                        return;
+                    }
+                    Ok(_) => {
+                        let saved = ws.core.i18n().t("preferences.save-success-message");
+                        toast::success(saved, w, cx);
+                    }
+                    Err(e) => {
+                        ws.sidebar_layout = DesktopConfig::load(&ws.core).sidebar_layout;
+                        toast::error(e, w, cx);
+                    }
                 }
                 ws.preferences_view
                     .update(cx, |v, cx| v.reload_config_snapshot(w, cx));
-                if let Err(e) = res {
-                    toast::error(e, w, cx);
-                }
                 cx.notify();
             },
         );

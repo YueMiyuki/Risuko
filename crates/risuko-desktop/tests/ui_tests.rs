@@ -380,6 +380,9 @@ fn sidebar_toggle_case(cx: &mut TestAppContext) -> Step<()> {
     let row = rig.bounds("filter-all")?;
     assert_eq!(f32::from(open.size.width), 240.);
 
+    let start = rig
+        .cx
+        .update(|cx| cx.try_global::<LastToast>().map_or(0, |t| t.seq));
     rig.click("sidebar-toggle")?;
     let mut widths = vec![f32::from(rig.bounds("sidebar")?.size.width)];
     for _ in 0..3 {
@@ -398,6 +401,8 @@ fn sidebar_toggle_case(cx: &mut TestAppContext) -> Step<()> {
         "toggle sits over the icons: {toggle:?} vs {rail_row:?}"
     );
     assert!(wait_until_window(rig.cx, handle, &|_| saved(&core, true)));
+    let collapsed = wait_for_toast(rig.cx, handle, start);
+    assert_eq!(collapsed.kind, ToastKind::Success, "{}", collapsed.message);
 
     rig.click("sidebar-toggle")?;
     rig.advance(250);
@@ -405,6 +410,22 @@ fn sidebar_toggle_case(cx: &mut TestAppContext) -> Step<()> {
     assert!(near(rig.bounds("filter-all")?, row));
     assert!(wait_until_window(rig.cx, handle, &|_| saved(&core, false)));
     assert!(near(rig.bounds("sidebar")?, open), "the save keeps it open");
+    let opened = wait_for_toast(rig.cx, handle, collapsed.seq);
+    assert_eq!(opened.kind, ToastKind::Success, "{}", opened.message);
+
+    rig.cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-toggle".to_string(), cx);
+            window.render_frame(cx);
+            window.click("sidebar-toggle".to_string(), cx);
+        })
+        .map_err(|e| e.to_string())?;
+    let settled = wait_for_toast(rig.cx, handle, opened.seq);
+    assert_eq!(settled.kind, ToastKind::Success, "{}", settled.message);
+    assert!(saved(&core, false), "the last click is the one kept");
+    rig.advance(250);
+    assert!(near(rig.bounds("sidebar")?, open));
     Ok(())
 }
 

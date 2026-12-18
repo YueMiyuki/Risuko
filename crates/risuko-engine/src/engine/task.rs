@@ -440,6 +440,8 @@ pub struct DownloadTask {
     pub bt_files_initialized: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bt_owned_files: Vec<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bt_owned_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -539,13 +541,23 @@ impl DownloadTask {
         self.bt_files_initialized || self.completed_length > 0 || !self.bt_file_stamps.is_empty()
     }
 
-    // An RPC task reopens only the files it made, and one saved before they were listed keeps the whole torrent
+    // An RPC task reopens only the files it made, in the folder it made them in. One saved before they
+    // were listed keeps the whole torrent, and no option a caller set can move either
     pub(crate) fn grant_resumed_files(&self, options: &mut Map<String, Value>) {
-        if self.is_rpc_untrusted() && !self.bt_owned_files.is_empty() {
-            let owned = serde_json::json!(self.bt_owned_files);
-            options.insert(super::options::OWNED_FILES_KEY.into(), owned);
+        use super::options::{strip_grants, OWNED_FILES_KEY, RESUMED_KEY};
+        strip_grants(options);
+        if !self.dir.is_empty() {
+            options.insert("dir".into(), Value::String(self.dir.clone()));
+        }
+        let listed = !self.bt_owned_files.is_empty() && !self.bt_owned_root.is_empty();
+        if self.is_rpc_untrusted() && listed {
+            let owned = serde_json::json!({
+                "root": self.bt_owned_root,
+                "files": self.bt_owned_files,
+            });
+            options.insert(OWNED_FILES_KEY.into(), owned);
         } else if self.has_initialized_bt_files() {
-            options.insert("risuko-resumed".into(), Value::Bool(true));
+            options.insert(RESUMED_KEY.into(), Value::Bool(true));
         }
     }
 
@@ -1650,19 +1662,44 @@ mod tests {
             task.grant_resumed_files(&mut options);
             Value::Object(options)
         };
-        assert_eq!(granted(&task), json!({}));
+        assert_eq!(granted(&task), json!({"dir": "/dl"}));
         task.bt_files_initialized = true;
-        assert_eq!(granted(&task), json!({"risuko-resumed": true}));
+        let whole = json!({"dir": "/dl", "risuko-resumed": true});
+        assert_eq!(granted(&task), whole);
         task.bt_owned_files = vec![(0, 2), (5, 5)];
         assert_eq!(
             granted(&task),
-            json!({"risuko-owned-files": [[0, 2], [5, 5]]})
+            whole,
+            "a list with no folder names no files"
+        );
+        task.bt_owned_root = "/dl/pack".into();
+        let listed = json!({"root": "/dl/pack", "files": [[0, 2], [5, 5]]});
+        assert_eq!(
+            granted(&task),
+            json!({"dir": "/dl", "risuko-owned-files": listed})
         );
         let saved = serde_json::to_value(&task).unwrap();
         let restored: DownloadTask = serde_json::from_value(saved).unwrap();
         assert_eq!(restored.bt_owned_files, task.bt_owned_files);
+        assert_eq!(restored.bt_owned_root, task.bt_owned_root);
         task.options.clear();
-        assert_eq!(granted(&task), json!({"risuko-resumed": true}));
+        assert_eq!(granted(&task), whole);
+    }
+
+    #[test]
+    fn a_grant_a_caller_saved_with_the_task_is_not_honoured() {
+        let untrusted = Map::from_iter([("risuko-rpc-untrusted".to_string(), json!(true))]);
+        let task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, untrusted);
+        let mut options = Map::from_iter([
+            ("dir".to_string(), json!("/elsewhere")),
+            ("risuko-resumed".to_string(), json!(true)),
+            (
+                "risuko-owned-files".to_string(),
+                json!({"root": "/elsewhere/pack", "files": [[0, 9]]}),
+            ),
+        ]);
+        task.grant_resumed_files(&mut options);
+        assert_eq!(Value::Object(options), json!({"dir": "/dl"}));
     }
 
     #[test]

@@ -557,13 +557,16 @@ impl TorrentEngine {
                 .and_then(super::options::json_bool)
                 .unwrap_or(false)
             || options
-                .get("risuko-resumed")
+                .get(super::options::RESUMED_KEY)
                 .and_then(super::options::json_bool)
                 .unwrap_or(false);
-        let owned_files = options
+        let owned = options
             .get(super::options::OWNED_FILES_KEY)
-            .and_then(|ranges| serde_json::from_value(ranges.clone()).ok())
-            .unwrap_or_default();
+            .and_then(|grant| serde_json::from_value(grant.clone()).ok());
+        let (owned_files, owned_root) = match owned {
+            Some(super::options::OwnedGrant { root, files }) => (files, Some(PathBuf::from(root))),
+            None => (Vec::new(), None),
+        };
 
         let add_opts = bt::AddTorrentOptions {
             output_folder: Some(dir.to_string()),
@@ -583,6 +586,7 @@ impl TorrentEngine {
             verified_files,
             allow_existing_files,
             owned_files,
+            owned_root,
         };
 
         tracing::info!("Adding torrent bytes ({} bytes) to dir={}", data.len(), dir);
@@ -982,6 +986,7 @@ impl TorrentEngine {
             flush_failed: stats.flush_failed,
             files_created: stats.files_created,
             owned_files,
+            owned_root: handle.root_dir.to_string_lossy().into_owned(),
         })
     }
 
@@ -1433,6 +1438,7 @@ pub struct TorrentStats {
     pub flush_failed: bool,
     pub files_created: bool,
     pub owned_files: Vec<(u32, u32)>,
+    pub owned_root: String,
 }
 
 pub use bt::PeerSnapshot;

@@ -1912,7 +1912,6 @@ pub struct TaskManager {
     torrent_resume_seq: AtomicU64,
     tasks: Arc<RevLock>,
     saved_rev: AtomicU64,
-    saved_finished: risuko_util::sync::Mutex<HashSet<String>>,
     active_downloads: Arc<RwLock<HashMap<String, ActiveDownload>>>,
     starting_workers: Arc<StartingWorkers>,
     m3u8_staging_leases: Arc<super::m3u8::M3u8StagingLeases>,
@@ -2341,7 +2340,6 @@ impl TaskManager {
         super::ssh_known_hosts::init_known_hosts_dir(config_dir).await;
 
         let manager = Self {
-            saved_finished: risuko_util::sync::Mutex::new(finished_gids(&saved_tasks)),
             tasks: Arc::new(RevLock::new(saved_tasks)),
             saved_rev: AtomicU64::new(if clean_session { 0 } else { u64::MAX }),
             active_downloads: Arc::new(RwLock::new(HashMap::new())),
@@ -4178,6 +4176,7 @@ impl TaskManager {
                 chunk_completed.clone(),
                 adopted_filename,
                 &mirror_tracker,
+                Some(&gid),
             )
             .await;
 
@@ -5265,15 +5264,16 @@ impl TaskManager {
                             }
                         }
 
+                        // Files made before the first piece are only listed, never marked here: an older
+                        // version reads the mark as leave to reopen the whole torrent
                         if stats.error.is_none()
-                            && (stats.downloaded_bytes > 0
-                                || stats.is_finished
-                                || stats.files_created)
+                            && (stats.downloaded_bytes > 0 || stats.is_finished)
                         {
                             save_now |= !task.bt_files_initialized && task.is_rpc_untrusted();
                             task.bt_files_initialized = true;
                         }
-                        save_now |= remember_owned_files(task, &stats.owned_files);
+                        save_now |=
+                            remember_owned_files(task, &stats.owned_files, &stats.owned_root);
                         if let Some(error) = stats.error.as_ref() {
                             if surfaces_torrent_error(
                                 task,
@@ -5487,7 +5487,6 @@ impl TaskManager {
             Map<String, Value>,
             Vec<risuko_bt::create::FileStamp>,
             bool,
-            Map<String, Value>,
         );
         let candidates: Vec<Candidate> = {
             let torrent_ids = self.torrent_ids.read().await;
@@ -5503,22 +5502,19 @@ impl TaskManager {
                         && !task.uris.iter().any(|uri| torrent::is_magnet_uri(uri))
                 })
                 .map(|task| {
+                    let mut merged = options.merge_task_options(&task.options);
+                    task.grant_resumed_files(&mut merged);
                     (
                         task.gid.clone(),
                         task.info_hash.clone().unwrap_or_default(),
-                        options.merge_task_options(&task.options),
+                        merged,
                         task.verified_files(),
                         !task.bt_file_stamps.is_empty(),
-                        {
-                            let mut granted = Map::new();
-                            task.grant_resumed_files(&mut granted);
-                            granted
-                        },
                     )
                 })
                 .collect()
         };
-        for (gid, info_hash, merged, verified_files, had_stamps, granted) in candidates {
+        for (gid, info_hash, merged, verified_files, had_stamps) in candidates {
             let Some(path) = self.saved_torrent_path(&info_hash) else {
                 continue;
             };
@@ -5558,10 +5554,8 @@ impl TaskManager {
             } else {
                 Vec::new()
             };
-            let mut resumed_merged = merged.clone();
-            resumed_merged.extend(granted);
             match engine
-                .add_verified_torrent_bytes(&data, &resumed_merged, verified_files)
+                .add_verified_torrent_bytes(&data, &merged, verified_files)
                 .await
             {
                 Ok(handle) => {
@@ -6689,15 +6683,9 @@ impl TaskManager {
             }
 
             if task.kind == TaskKind::Torrent {
-                let option_dir = patch
-                    .options
-                    .as_ref()
-                    .and_then(|o| o.get("dir"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                let option_dir = patch.options.as_ref().and_then(|o| o.get("dir"));
                 if normalized_dir.as_ref().is_some_and(|dir| dir != &task.dir)
-                    || option_dir.is_some_and(|d| d != task.dir)
+                    || option_dir.is_some_and(|dir| names_another_dir(dir, &task.dir))
                 {
                     return Err("Cannot change save path on a torrent task".to_string());
                 }
@@ -6970,6 +6958,12 @@ impl TaskManager {
             .iter()
             .any(|t| t.gid == gid && t.kind == TaskKind::Torrent);
         if let Some(task) = tasks.iter_mut().find(|t| t.gid == gid) {
+            let moved = opts
+                .get("dir")
+                .is_some_and(|dir| names_another_dir(dir, &task.dir));
+            if task.kind == TaskKind::Torrent && moved {
+                return Err("Cannot change save path on a torrent task".to_string());
+            }
             if matches!(task.kind, TaskKind::Ed2k | TaskKind::Torrent) {
                 normalize_seed_limits(&mut opts, Some(&task.options));
             }
@@ -7871,6 +7865,7 @@ impl TaskManager {
     }
 
     pub async fn save_session(&self) -> Result<(), String> {
+        self.fail_unflushed_downloads().await;
         let rev = self.tasks.rev();
         if self.saved_rev.load(Ordering::Relaxed) == rev {
             return Ok(());
@@ -7883,16 +7878,17 @@ impl TaskManager {
                 (self.tasks.rev(), data, finished_gids(&tasks))
             };
             let session = self.session.clone();
-            let written = tokio::task::spawn_blocking(move || session.write(&data))
+            let written = tokio::task::spawn_blocking(move || session.write(&data, &finished))
                 .await
                 .map_err(|e| format!("session save task failed: {e}"))?;
             match written {
                 Ok(()) => {
                     self.saved_rev.store(rev, Ordering::Relaxed);
-                    *self.saved_finished.lock() = finished;
                     return Ok(());
                 }
-                Err(SaveError::Unflushed(failed)) => self.fail_unflushed_downloads(&failed).await,
+                Err(SaveError::Unflushed) => {
+                    self.fail_unflushed_downloads().await;
+                }
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -7901,23 +7897,47 @@ impl TaskManager {
 
     const SAVE_ROUNDS: usize = 4;
 
-    // The session is saved without them, so a volume that is gone cannot hold up the other tasks
-    async fn fail_unflushed_downloads(&self, failed: &[risuko_util::flush::FailedFlush]) {
-        let saved = self.saved_finished.lock().clone();
-        let mut tasks = self.tasks.write().await;
-        for task in tasks.iter_mut() {
-            let Some(lost) = lost_flush(task, &saved, failed) else {
-                continue;
-            };
-            let message = format!("Sync failed: {}", lost.error);
-            tracing::error!("[task:{}] {message}", task.gid);
-            task.status = TaskStatus::Error;
-            task.error_code = Some(classify_error(&message, "file").to_string());
-            task.error_message = Some(message);
-            self.events.send(EngineEvent::DownloadError {
-                gid: task.gid.clone(),
-            });
+    // A failure waits on the flush list for a download that is still finishing, and goes when its task has
+    async fn fail_unflushed_downloads(&self) -> bool {
+        let failed = self.session.unflushed();
+        if failed.is_empty() {
+            return false;
         }
+        let mut lost = Vec::new();
+        let mut settled = Vec::new();
+        {
+            let tasks = self.tasks.read().await;
+            for flush in failed {
+                match tasks.iter().find(|task| task.gid == flush.owner) {
+                    Some(task) if task.status == TaskStatus::Complete => lost.push(flush),
+                    Some(task) if awaits_its_flush(task.status) => {}
+                    _ => settled.push(flush.owner),
+                }
+            }
+        }
+        if !lost.is_empty() {
+            let mut tasks = self.tasks.write().await;
+            for flush in &lost {
+                let finished = tasks
+                    .iter_mut()
+                    .find(|task| task.gid == flush.owner && task.status == TaskStatus::Complete);
+                let Some(task) = finished else {
+                    continue;
+                };
+                let message = format!("Sync failed: {}", flush.error);
+                tracing::error!("[task:{}] {message}", task.gid);
+                task.status = TaskStatus::Error;
+                task.error_code = Some(classify_error(&message, "file").to_string());
+                task.error_message = Some(message);
+                self.events.send(EngineEvent::DownloadError {
+                    gid: task.gid.clone(),
+                });
+            }
+        }
+        let failed_any = !lost.is_empty();
+        settled.extend(lost.into_iter().map(|flush| flush.owner));
+        self.session.forget_unflushed(&settled);
+        failed_any
     }
 
     const MAX_STOPPED_RESULTS: usize = 1000;
@@ -8470,6 +8490,10 @@ impl TaskManager {
             Ok(Err(e)) => tracing::error!("Failed to flush finished downloads on shutdown: {e}"),
             Err(e) => tracing::error!("Flush task failed on shutdown: {e}"),
         }
+        // A flush that failed this late still has to reach its task and the session
+        if let Err(e) = self.save_session().await {
+            tracing::error!("Failed to save session on shutdown: {e}");
+        }
     }
 }
 
@@ -8536,30 +8560,25 @@ fn finished_gids(tasks: &[DownloadTask]) -> HashSet<String> {
     finished.map(|t| t.gid.clone()).collect()
 }
 
-// A torrent flushes its own files, and a folder that cannot be read may be on the volume that went away
-fn lost_flush<'a>(
-    task: &DownloadTask,
-    saved: &HashSet<String>,
-    failed: &'a [risuko_util::flush::FailedFlush],
-) -> Option<&'a risuko_util::flush::FailedFlush> {
-    if task.status != TaskStatus::Complete
-        || task.kind == TaskKind::Torrent
-        || saved.contains(&task.gid)
-    {
-        return None;
-    }
-    match risuko_util::flush::device_of(Path::new(&task.dir)) {
-        Some(device) => failed.iter().find(|failed| failed.device == device),
-        None => failed.first(),
-    }
+fn awaits_its_flush(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Active | TaskStatus::Waiting | TaskStatus::Paused | TaskStatus::Scheduled
+    )
 }
 
-fn remember_owned_files(task: &mut DownloadTask, owned: &[(u32, u32)]) -> bool {
-    if owned.is_empty() || !task.is_rpc_untrusted() || task.bt_owned_files == owned {
+fn remember_owned_files(task: &mut DownloadTask, owned: &[(u32, u32)], root: &str) -> bool {
+    let known = task.bt_owned_files == owned && task.bt_owned_root == root;
+    if owned.is_empty() || !task.is_rpc_untrusted() || known {
         return false;
     }
     task.bt_owned_files = owned.to_vec();
+    task.bt_owned_root = root.to_string();
     true
+}
+
+fn names_another_dir(given: &Value, dir: &str) -> bool {
+    given.as_str().map(str::trim) != Some(dir)
 }
 
 fn takes_late_file_stamps(task: &DownloadTask, gid: &str) -> bool {
@@ -9237,7 +9256,6 @@ mod tests {
             p2p_reload_lock: tokio::sync::Mutex::new(()),
             p2p_route_generation: Arc::new(AtomicU64::new(0)),
             torrent_resume_seq: AtomicU64::new(0),
-            saved_finished: risuko_util::sync::Mutex::new(finished_gids(&tasks)),
             tasks: Arc::new(RevLock::new(tasks)),
             saved_rev: AtomicU64::new(u64::MAX),
             active_downloads: Arc::new(RwLock::new(HashMap::new())),
@@ -9910,21 +9928,22 @@ mod tests {
         assert_eq!(mgr.saved_rev.load(Ordering::Relaxed), mgr.tasks.rev());
     }
 
+    fn failed_flush(owner: &str) -> risuko_util::flush::FailedFlush {
+        risuko_util::flush::FailedFlush {
+            owner: owner.into(),
+            error: "disk gone".into(),
+        }
+    }
+
     #[tokio::test]
     async fn a_flush_that_fails_at_shutdown_fails_the_download() {
-        let volume = tempfile::TempDir::new().unwrap();
-        let mgr = make_test_manager(Vec::new());
-        let mut task = make_task("late", TaskStatus::Complete);
-        task.dir = volume.path().to_string_lossy().into_owned();
-        mgr.tasks.write().await.push(task);
+        let mgr = make_test_manager(vec![make_task("late", TaskStatus::Complete)]);
+        mgr.save_session().await.unwrap();
         mgr.session
             .failing_flushes
             .lock()
             .unwrap()
-            .push(risuko_util::flush::FailedFlush {
-                device: risuko_util::flush::device_of(volume.path()).unwrap_or(0),
-                error: "disk gone".into(),
-            });
+            .push(failed_flush("late"));
 
         mgr.shutdown().await;
         let keys = ["status".to_string(), "errorMessage".to_string()];
@@ -9936,54 +9955,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_download_whose_flush_failed_is_not_saved_as_complete() {
-        let volume = tempfile::TempDir::new().unwrap();
-        let on_volume = |gid: &str, status| {
-            let mut task = make_task(gid, status);
-            task.dir = volume.path().to_string_lossy().into_owned();
-            task
-        };
-        let mgr = make_test_manager(vec![on_volume("saved", TaskStatus::Complete)]);
-        let mut unplugged = make_task("unplugged", TaskStatus::Complete);
-        unplugged.dir = volume.path().join("gone").to_string_lossy().into_owned();
-        let mut torrent = make_torrent_task("torrent", TaskStatus::Complete);
-        torrent.dir = volume.path().to_string_lossy().into_owned();
-        let mut elsewhere = make_task("elsewhere", TaskStatus::Complete);
-        elsewhere.dir = "/dev".into();
-        mgr.tasks.write().await.extend([
-            on_volume("fresh", TaskStatus::Complete),
-            on_volume("paused", TaskStatus::Paused),
-            unplugged,
-            torrent,
-            elsewhere,
+    async fn a_failed_flush_fails_only_the_download_that_asked_for_it() {
+        let mgr = make_test_manager(vec![
+            make_task("saved", TaskStatus::Complete),
+            make_task("bystander", TaskStatus::Complete),
         ]);
-        let device = risuko_util::flush::device_of(volume.path());
-        mgr.session
-            .failing_flushes
-            .lock()
-            .unwrap()
-            .push(risuko_util::flush::FailedFlush {
-                device: device.unwrap_or(0),
-                error: "disk gone".into(),
-            });
+        mgr.save_session().await.unwrap();
+        mgr.tasks.write().await.extend([
+            make_task("fresh", TaskStatus::Complete),
+            make_task("finishing", TaskStatus::Active),
+            make_task("neighbour", TaskStatus::Complete),
+        ]);
+        mgr.session.failing_flushes.lock().unwrap().extend([
+            failed_flush("saved"),
+            failed_flush("fresh"),
+            failed_flush("finishing"),
+            failed_flush("removed"),
+        ]);
 
         mgr.save_session().await.unwrap();
         assert_eq!(mgr.saved_rev.load(Ordering::Relaxed), mgr.tasks.rev());
         let saved = mgr.session.load();
         let status = |gid: &str| saved.iter().find(|t| t.gid == gid).unwrap().status;
-        assert_eq!(status("saved"), TaskStatus::Complete);
-        assert_eq!(status("paused"), TaskStatus::Paused);
-        assert_eq!(status("torrent"), TaskStatus::Complete);
+        assert_eq!(status("saved"), TaskStatus::Error);
         assert_eq!(status("fresh"), TaskStatus::Error);
-        assert_eq!(status("unplugged"), TaskStatus::Error);
-        if device.is_some() {
-            assert_eq!(status("elsewhere"), TaskStatus::Complete);
-        }
+        assert_eq!(status("bystander"), TaskStatus::Complete);
+        assert_eq!(status("neighbour"), TaskStatus::Complete);
+        assert_ne!(status("finishing"), TaskStatus::Error);
         let fresh = saved.iter().find(|t| t.gid == "fresh").unwrap();
         assert_eq!(
             fresh.error_message.as_deref(),
             Some("Sync failed: disk gone")
         );
+        let waiting: Vec<String> = mgr
+            .session
+            .unflushed()
+            .into_iter()
+            .map(|f| f.owner)
+            .collect();
+        assert_eq!(
+            waiting,
+            ["finishing"],
+            "kept for the download still finishing"
+        );
+
+        for task in mgr.tasks.write().await.iter_mut() {
+            if task.gid == "finishing" {
+                task.status = TaskStatus::Complete;
+            }
+        }
+        mgr.save_session().await.unwrap();
+        let saved = mgr.session.load();
+        let finishing = saved.iter().find(|t| t.gid == "finishing").unwrap();
+        assert_eq!(finishing.status, TaskStatus::Error);
+        assert!(mgr.session.unflushed().is_empty());
     }
 
     fn bench_http_task(i: usize) -> DownloadTask {
@@ -16700,7 +16725,16 @@ mod tests {
             .await
             .expect("creating the files wakes the progress loop");
         mgr.update_progress().await;
-        assert!(!mgr.has_unsaved_session(), "the mark is saved at once");
+        assert!(!mgr.has_unsaved_session(), "the list is saved at once");
+        {
+            let tasks = mgr.tasks.read().await;
+            let task = tasks.iter().find(|t| t.gid == "rpc-own").unwrap();
+            assert!(!task.bt_owned_files.is_empty() && !task.bt_owned_root.is_empty());
+            assert!(
+                !task.bt_files_initialized,
+                "an older version reads the mark as leave to reopen every file"
+            );
+        }
 
         forget_torrent_like_a_restart(&mgr, "rpc-own").await;
         mgr.restore_saved_torrent_files().await;
@@ -16791,6 +16825,93 @@ mod tests {
         .await;
         assert!(stats.error.is_some());
         assert_eq!(std::fs::read(&theirs).unwrap(), b"not this torrent's");
+    }
+
+    #[tokio::test]
+    async fn an_rpc_torrent_cannot_take_its_files_to_another_folder() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let source = dir.path().join("source");
+        let pack = dir.path().join("pack");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("a.bin"), vec![0x55u8; STAMPED_PIECE * 2]).unwrap();
+        std::fs::write(source.join("b.bin"), vec![0x66u8; STAMPED_PIECE * 2]).unwrap();
+        let created = risuko_bt::create::create_torrent(
+            &source,
+            &risuko_bt::create::CreateOptions {
+                version: risuko_bt::core::MetaVersion::V1,
+                piece_length: Some(STAMPED_PIECE as u32),
+                ..Default::default()
+            },
+            |_, _| {},
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        let info_hash = created.info_hash_v1.unwrap().to_hex();
+        let folder = |path: &Path| Value::String(path.to_string_lossy().into_owned());
+        let opts = Map::from_iter([
+            ("dir".to_string(), folder(&pack)),
+            ("risuko-rpc-untrusted".to_string(), Value::Bool(true)),
+            ("select-file".to_string(), Value::String("1".into())),
+        ]);
+        let mut task = DownloadTask::new_torrent(
+            "rpc-moved".into(),
+            pack.to_string_lossy().into_owned(),
+            None,
+            opts,
+        );
+        task.status = TaskStatus::Active;
+        task.info_hash = Some(info_hash.clone());
+        mgr.persist_torrent_file(&info_hash, &created.bytes).await;
+        mgr.tasks.write().await.push(task);
+
+        mgr.restore_saved_torrent_files().await;
+        restored_stats(&mgr, "rpc-moved", "its file to be created", |s| {
+            s.files_created
+        })
+        .await;
+        mgr.update_progress().await;
+        let set = |key: &str, value: Value| Map::from_iter([(key.to_string(), value)]);
+        let moved = mgr.change_option("rpc-moved", set("dir", folder(&other)));
+        assert!(moved.await.is_err());
+        let unset = mgr.change_option("rpc-moved", set("dir", Value::Null));
+        assert!(unset.await.is_err());
+        let same = mgr.change_option("rpc-moved", set("dir", folder(&pack)));
+        same.await.unwrap();
+
+        let theirs = other.join("source/a.bin");
+        std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        std::fs::write(&theirs, b"not this torrent's").unwrap();
+        let tamper = |key: &'static str, value: Value| async {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.iter_mut().find(|t| t.gid == "rpc-moved").unwrap();
+            assert_eq!(task.bt_owned_files, vec![(0, 0)]);
+            assert_eq!(task.bt_owned_root, pack.join("source").to_string_lossy());
+            task.options.insert(key.into(), value);
+        };
+        tamper("dir", folder(&other)).await;
+        forget_torrent_like_a_restart(&mgr, "rpc-moved").await;
+        std::fs::write(pack.join("source/a.bin"), vec![0x55u8; STAMPED_PIECE * 2]).unwrap();
+        mgr.restore_saved_torrent_files().await;
+        let stats = restored_stats(&mgr, "rpc-moved", "its own file to be found", |s| {
+            s.is_finished || s.error.is_some()
+        })
+        .await;
+        assert_eq!(stats.error, None);
+        assert_eq!(stats.downloaded_bytes, (STAMPED_PIECE * 2) as u64);
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"not this torrent's");
+
+        let flat = pack.join("a.bin");
+        std::fs::write(&flat, b"not this torrent's").unwrap();
+        tamper("bt-create-subfolder", Value::Bool(false)).await;
+        forget_torrent_like_a_restart(&mgr, "rpc-moved").await;
+        mgr.restore_saved_torrent_files().await;
+        let stats = restored_stats(&mgr, "rpc-moved", "the other layout to be refused", |s| {
+            s.error.is_some()
+        })
+        .await;
+        assert!(stats.error.is_some());
+        assert_eq!(std::fs::read(&flat).unwrap(), b"not this torrent's");
     }
 
     #[test]

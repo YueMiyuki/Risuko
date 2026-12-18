@@ -32,7 +32,7 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 }
 
 pub fn free_port() -> u16 {
-    risuko_util::free_test_port()
+    risuko_util::free_test_port().expect("a free test port")
 }
 
 #[derive(Default)]

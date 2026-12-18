@@ -26,14 +26,22 @@ pub fn sync_data(file: &File) -> io::Result<()> {
 // because it stalls every write on the volume while it runs
 #[cfg(target_os = "macos")]
 pub fn order(file: &File) -> io::Result<()> {
-    if macos::barrier(file).is_ok() && macos::settle_later(file).is_ok() {
-        return Ok(());
-    }
-    sync_all(file)
+    macos::order(file, None)
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn order(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+// A full flush that fails later is kept under the owner's name until `forget_failed`
+#[cfg(target_os = "macos")]
+pub fn order_for(file: &File, owner: &str) -> io::Result<()> {
+    macos::order(file, Some(owner))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn order_for(file: &File, _owner: &str) -> io::Result<()> {
     file.sync_all()
 }
 
@@ -47,34 +55,41 @@ pub fn settle() -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct FailedFlush {
-    pub device: u64,
+    pub owner: String,
     pub error: String,
 }
 
-#[cfg(unix)]
-pub fn device_of(path: &Path) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    path.metadata().ok().map(|found| found.dev())
-}
-
-#[cfg(not(unix))]
-pub fn device_of(_path: &Path) -> Option<u64> {
-    None
-}
-
-// A barrier only orders writes on one device, so a record kept elsewhere has to wait for the rest
 #[cfg(target_os = "macos")]
-pub fn settle_other_devices(record: &Path) -> Vec<FailedFlush> {
-    let own = record.parent().and_then(device_of);
-    let _ = macos::settle(|device| Some(device) != own);
-    macos::take_failed()
+pub fn failed() -> Vec<FailedFlush> {
+    macos::failed()
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn settle_other_devices(_record: &Path) -> Vec<FailedFlush> {
+pub fn failed() -> Vec<FailedFlush> {
     Vec::new()
 }
+
+#[cfg(target_os = "macos")]
+pub fn forget_failed(owners: &[String]) {
+    macos::forget_failed(owners);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn forget_failed(_owners: &[String]) {}
+
+// A barrier only orders writes on one device, so a record kept elsewhere has to wait for the rest
+#[cfg(target_os = "macos")]
+pub fn settle_other_devices(record: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let own = record.parent().and_then(|dir| dir.metadata().ok());
+    let own = own.map(|found| found.dev());
+    let _ = macos::settle(|device| Some(device) != own);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn settle_other_devices(_record: &Path) {}
 
 fn open_parent(path: &Path) -> Option<File> {
     let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
@@ -91,7 +106,7 @@ pub fn sync_parent(path: &Path) {
 #[cfg(target_os = "macos")]
 pub fn order_parent(path: &Path) {
     let waiting =
-        open_parent(path).is_some_and(|directory| macos::settle_later(&directory).is_ok());
+        open_parent(path).is_some_and(|directory| macos::settle_later(&directory, None).is_ok());
     if !waiting {
         sync_parent(path);
     }
@@ -208,6 +223,7 @@ mod macos {
     struct Unsettled {
         file: Arc<File>,
         mark: u64,
+        owners: Vec<(u64, String)>,
     }
 
     #[derive(Default)]
@@ -229,7 +245,18 @@ mod macos {
         PENDING.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn settle_later(file: &File) -> io::Result<()> {
+    pub fn order(file: &File, owner: Option<&str>) -> io::Result<()> {
+        if let Some(owner) = owner {
+            // The flush asked for here is the one that decides, not one an earlier attempt lost
+            pending().failed.retain(|failed| failed.owner != owner);
+        }
+        if barrier(file).is_ok() && settle_later(file, owner).is_ok() {
+            return Ok(());
+        }
+        sync_all(file)
+    }
+
+    pub fn settle_later(file: &File, owner: Option<&str>) -> io::Result<()> {
         let device = file.metadata()?.dev();
         let file = Arc::new(file.try_clone()?);
         let mut pending = pending();
@@ -241,10 +268,14 @@ mod macos {
         }
         pending.marks += 1;
         let mark = pending.marks;
-        pending
-            .devices
-            .get_or_insert_default()
-            .insert(device, Unsettled { file, mark });
+        let devices = pending.devices.get_or_insert_default();
+        let earlier = devices.remove(&device);
+        let mut owners = earlier.map_or_else(Vec::new, |earlier| earlier.owners);
+        if let Some(owner) = owner {
+            owners.retain(|(_, known)| known != owner);
+            owners.push((mark, owner.to_string()));
+        }
+        devices.insert(device, Unsettled { file, mark, owners });
         Ok(())
     }
 
@@ -283,17 +314,36 @@ mod macos {
 
     fn forget(device: u64, mark: u64, error: &io::Error) {
         let mut pending = pending();
-        if let Some(devices) = &mut pending.devices {
-            devices.retain(|key, unsettled| *key != device || unsettled.mark != mark);
+        let pending = &mut *pending;
+        let Some(devices) = &mut pending.devices else {
+            return;
+        };
+        let Some(unsettled) = devices.get_mut(&device) else {
+            return;
+        };
+        let owners = std::mem::take(&mut unsettled.owners);
+        let (lost, later): (Vec<_>, Vec<_>) =
+            owners.into_iter().partition(|(asked, _)| *asked <= mark);
+        if unsettled.mark == mark {
+            devices.remove(&device);
+        } else {
+            unsettled.owners = later;
         }
-        if pending.failed.iter().all(|failed| failed.device != device) {
+        for (_, owner) in lost {
+            pending.failed.retain(|failed| failed.owner != owner);
             let error = error.to_string();
-            pending.failed.push(FailedFlush { device, error });
+            pending.failed.push(FailedFlush { owner, error });
         }
     }
 
-    pub fn take_failed() -> Vec<FailedFlush> {
-        std::mem::take(&mut pending().failed)
+    pub fn failed() -> Vec<FailedFlush> {
+        pending().failed.clone()
+    }
+
+    pub fn forget_failed(owners: &[String]) {
+        pending()
+            .failed
+            .retain(|failed| !owners.contains(&failed.owner));
     }
 
     fn fsync(file: &File) -> io::Result<()> {
@@ -333,6 +383,9 @@ mod macos {
         fsync(file)?;
         group_for(device).join(|| file.sync_all())?;
         if let Some(devices) = &mut pending().devices {
+            if let Some(unsettled) = devices.get_mut(&device) {
+                unsettled.owners.retain(|(asked, _)| *asked > covered);
+            }
             devices.retain(|key, unsettled| *key != device || unsettled.mark > covered);
         }
         Ok(())
@@ -445,7 +498,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_flush_that_failed_is_reported_once_and_not_tried_again() {
+    fn a_flush_that_failed_is_not_tried_again() {
         let _alone = PENDING_LIST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -453,18 +506,47 @@ mod tests {
         let unflushable = std::fs::File::from(std::os::fd::OwnedFd::from(socket));
         // A settler left by another test may take the first failure
         let reported = (0..2).any(|_| {
-            super::macos::settle_later(&unflushable).unwrap();
+            super::macos::settle_later(&unflushable, None).unwrap();
             super::settle().is_err()
         });
         assert!(reported, "the failed flush was never reported");
         assert_eq!(super::macos::unsettled(), 0);
         super::settle().unwrap();
-        let failed = super::settle_other_devices(std::path::Path::new("/"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_flush_is_charged_to_the_download_that_asked_for_it() {
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let charged = |owner: &str| super::failed().iter().any(|lost| lost.owner == owner);
+        let path = std::env::temp_dir().join(format!("risuko-owner-{}", std::process::id()));
+        let healthy = std::fs::File::create(&path).unwrap();
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let unflushable = std::fs::File::from(std::os::fd::OwnedFd::from(socket));
+
+        super::order_for(&healthy, "bystander").unwrap();
+        super::macos::settle_later(&unflushable, Some("unlucky")).unwrap();
+        let _ = super::settle();
+        assert!(charged("unlucky"));
+        assert!(!charged("bystander"));
         assert!(
-            !failed.is_empty(),
-            "the failure was not kept for the session"
+            charged("unlucky"),
+            "a failure is kept until it is dealt with"
         );
-        assert!(super::settle_other_devices(std::path::Path::new("/")).is_empty());
+
+        super::order_for(&healthy, "unlucky").unwrap();
+        assert!(!charged("unlucky"), "a new flush decides afresh");
+        super::settle().unwrap();
+        assert!(!charged("unlucky"));
+
+        super::macos::settle_later(&unflushable, Some("unlucky")).unwrap();
+        let _ = super::settle();
+        assert!(charged("unlucky"));
+        super::forget_failed(&["unlucky".to_string()]);
+        assert!(!charged("unlucky"));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -501,7 +583,7 @@ mod tests {
         super::order(&file).unwrap();
         drop(file);
         std::fs::rename(&from, &to).unwrap();
-        assert!(super::settle_other_devices(&to).is_empty());
+        super::settle_other_devices(&to);
         super::settle().unwrap();
         #[cfg(target_os = "macos")]
         assert_eq!(super::macos::unsettled(), 0);

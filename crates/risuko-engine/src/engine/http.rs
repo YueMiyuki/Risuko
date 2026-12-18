@@ -1492,6 +1492,7 @@ pub async fn run_http_download_multi(
         chunk_completed,
         adopted_filename,
         &tracker,
+        None,
     )
     .await
 }
@@ -1512,6 +1513,7 @@ pub async fn run_http_download_tracked(
     chunk_completed: Vec<Arc<AtomicU64>>,
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
     tracker: &MirrorTracker,
+    flush_owner: Option<&str>,
 ) -> Result<PathBuf, String> {
     if uris.is_empty() {
         return Err("no URIs provided".to_string());
@@ -1559,6 +1561,7 @@ pub async fn run_http_download_tracked(
             adopted_filename.clone(),
             false,
             tracker,
+            flush_owner,
         )
         .await;
 
@@ -1599,6 +1602,7 @@ async fn run_single_uri_download(
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
     is_stale_retry: bool,
     tracker: &MirrorTracker,
+    flush_owner: Option<&str>,
 ) -> Result<PathBuf, String> {
     tracing::info!(
         "Starting download: uri={}, dir={dir}, out={out}",
@@ -1890,6 +1894,7 @@ async fn run_single_uri_download(
                     (&piece_checksums, &whole_checksum),
                     tracker,
                     first_body,
+                    flush_owner,
                 )
                 .await;
                 match result {
@@ -1975,6 +1980,7 @@ async fn run_single_uri_download(
                 auto_rename,
                 idle_timeout,
                 (&piece_checksums, &whole_checksum),
+                flush_owner,
             )
             .await;
 
@@ -2034,6 +2040,7 @@ async fn run_single_uri_download(
                 adopted_filename,
                 true,
                 tracker,
+                flush_owner,
             ))
             .await;
         }
@@ -3022,6 +3029,7 @@ async fn run_multi_chunk(
     ),
     tracker: &MirrorTracker,
     first_body: Option<FirstBody>,
+    flush_owner: Option<&str>,
 ) -> Result<PathBuf, String> {
     total.store(content_length, Ordering::Relaxed);
 
@@ -3292,7 +3300,7 @@ async fn run_multi_chunk(
             &meta_last_modified,
             &meta_origin,
         );
-        if sync_file(&file).await.is_ok() {
+        if sync_file(&file, None).await.is_ok() {
             let part = part_path.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || write_piece_meta(&part, &meta)).await;
         }
@@ -3311,7 +3319,7 @@ async fn run_multi_chunk(
             &meta_last_modified,
             &meta_origin,
         );
-        if sync_file(&file).await.is_ok() {
+        if sync_file(&file, None).await.is_ok() {
             let part = part_path.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || write_piece_meta(&part, &meta)).await;
         }
@@ -3333,7 +3341,7 @@ async fn run_multi_chunk(
     }
 
     // Sync before deleting the sidecar; on failure abort so the sidecar survives
-    if let Err(e) = sync_file(&file).await {
+    if let Err(e) = sync_file(&file, flush_owner).await {
         return Err(format!("fsync before rename failed: {e}"));
     }
     if let Err(e) = verify_output(part_path, content_length, integrity.0, integrity.1).await {
@@ -3964,9 +3972,17 @@ fn pwrite_all(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<
     risuko_util::pwrite_all(file, offset, buf)
 }
 
-async fn sync_file(file: &Arc<std::fs::File>) -> Result<(), String> {
+fn order_file(file: &std::fs::File, owner: Option<&str>) -> std::io::Result<()> {
+    match owner {
+        Some(owner) => risuko_util::flush::order_for(file, owner),
+        None => risuko_util::flush::order(file),
+    }
+}
+
+async fn sync_file(file: &Arc<std::fs::File>, owner: Option<&str>) -> Result<(), String> {
     let file = Arc::clone(file);
-    tokio::task::spawn_blocking(move || risuko_util::flush::order(&file))
+    let owner = owner.map(str::to_string);
+    tokio::task::spawn_blocking(move || order_file(&file, owner.as_deref()))
         .await
         .map_err(|e| format!("sync task join error: {e}"))?
         .map_err(|e| format!("Sync failed: {e}"))
@@ -4258,6 +4274,7 @@ struct SingleBody<'a> {
     held_bytes: usize,
     started: tokio::time::Instant,
     part: Option<OpenPart>,
+    owner: Option<&'a str>,
 }
 
 impl SingleBody<'_> {
@@ -4329,14 +4346,16 @@ impl SingleBody<'_> {
             let written = part.writer.finish().await;
             received?;
             written?;
-            sync_file(&part.file).await?;
+            sync_file(&part.file, self.owner).await?;
             return Ok(None);
         }
         received?;
         let dir = self.part_path.parent().unwrap_or(Path::new("."));
         let dir = dir.to_path_buf();
         let held = self.held;
-        let staged = tokio::task::spawn_blocking(move || write_whole_file(&dir, &held))
+        let owner = self.owner.map(str::to_string);
+        let write = move || write_whole_file(&dir, &held, owner.as_deref());
+        let staged = tokio::task::spawn_blocking(write)
             .await
             .map_err(|e| format!("write task join error: {e}"))??;
         self.completed
@@ -4345,7 +4364,7 @@ impl SingleBody<'_> {
     }
 }
 
-fn write_whole_file(dir: &Path, chunks: &[Bytes]) -> Result<TempFile, String> {
+fn write_whole_file(dir: &Path, chunks: &[Bytes], owner: Option<&str>) -> Result<TempFile, String> {
     use std::io::Write;
     static SWEPT: risuko_util::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
         risuko_util::sync::Mutex::new(None);
@@ -4360,7 +4379,7 @@ fn write_whole_file(dir: &Path, chunks: &[Bytes]) -> Result<TempFile, String> {
     chunks
         .iter()
         .try_for_each(|chunk| file.write_all(chunk))
-        .and_then(|()| risuko_util::flush::order(&file))
+        .and_then(|()| order_file(&file, owner))
         .map_err(|e| format!("Write failed: {e}"))?;
     Ok(staged)
 }
@@ -4396,6 +4415,7 @@ async fn run_single_download(
         &Option<super::hasher::PieceChecksums>,
         &Option<super::hasher::WholeChecksum>,
     ),
+    flush_owner: Option<&str>,
 ) -> Result<(PathBuf, Option<String>), String> {
     let part_size = fs::metadata(part_path).ok().map(|meta| meta.len());
     let existing_size = part_size.unwrap_or(0);
@@ -4611,6 +4631,7 @@ async fn run_single_download(
         held_bytes: 0,
         started: tokio::time::Instant::now(),
         part: None,
+        owner: flush_owner,
     };
     // An empty .part is written in place, or it would be left behind next to the finished file
     if part_size.is_some() {
@@ -5963,6 +5984,7 @@ mod tests {
             held_bytes: 0,
             started: tokio::time::Instant::now(),
             part: None,
+            owner: None,
         };
         body.push(Bytes::from_static(b"the first bytes"))
             .await

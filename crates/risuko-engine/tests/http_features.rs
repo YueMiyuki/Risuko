@@ -2465,6 +2465,7 @@ async fn each_mirror_reports_the_bytes_it_served() {
         cc,
         std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
         &tracker,
+        None,
     )
     .await
     .expect("download should succeed");
@@ -2512,6 +2513,7 @@ async fn one_mirror_reports_every_byte_of_a_long_run() {
         cc,
         std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
         &tracker,
+        None,
     )
     .await
     .expect("download should succeed");
