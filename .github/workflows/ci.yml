@@ -4,6 +4,20 @@ on:
   pull_request:
   push:
     branches: [main, dev]
+  workflow_call:
+    inputs:
+      force:
+        description: Run everything, even what already passed with the same inputs
+        required: false
+        default: false
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Run everything, even what already passed with the same inputs
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -16,54 +30,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  gate:
-    name: Check if already run on PR
+  plan:
+    name: Find what has not passed yet
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
-      pull-requests: read
     outputs:
-      run: ${{ steps.check.outputs.run }}
+      checks: ${{ steps.plan.outputs.checks }}
+      checks-marker: ${{ steps.plan.outputs.checks-marker }}
+      clippy: ${{ steps.plan.outputs.clippy }}
+      clippy-marker: ${{ steps.plan.outputs.clippy-marker }}
+      android: ${{ steps.plan.outputs.android }}
+      android-marker: ${{ steps.plan.outputs.android-marker }}
+      rust: ${{ steps.plan.outputs.matrix }}
     steps:
-      - name: Check PR workflow runs
-        id: check
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Compare inputs with earlier passes
+        id: plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" != "push" ]]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          workflow_file=$(basename "${GITHUB_WORKFLOW_REF%@*}")
-          shas="$GITHUB_SHA"
-          if pr_shas=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
-            --jq '.[] | select(.merged_at != null and .base.ref == env.GITHUB_REF_NAME) | .head.sha' 2>/dev/null); then
-            if [[ -n "$pr_shas" ]]; then
-              shas=$(printf '%s\n%s\n' "$shas" "$pr_shas" | sort -u)
-            fi
-          fi
-
-          while IFS= read -r sha; do
-            [[ -z "$sha" ]] && continue
-            ran=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_file/runs?head_sha=$sha&event=pull_request&per_page=20" \
-              --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress" or (.status == "completed" and .conclusion == "success"))] | length' 2>/dev/null || echo 0)
-            if [[ "$ran" -gt 0 ]]; then
-              echo "Skipping: $workflow_file already ran on PR head $sha"
-              echo "run=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done <<< "$shas"
-
-          echo "run=true" >> "$GITHUB_OUTPUT"
+          FORCE: ${{ inputs.force }}
+          REFRESH_CACHES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        run: node scripts/ci-passes.mjs checks clippy rust-linux rust-macos rust-windows android
 
   checks:
     name: Checks (lint, locales, config keys, scripts)
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
+    needs: plan
+    if: needs.plan.outputs.checks == 'run'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -103,14 +102,17 @@ jobs:
       - name: Script tests
         run: pnpm test
 
-  rust:
-    name: Rust (fmt, clippy, tests)
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
+      - name: Record the pass
+        uses: ./.github/actions/record-pass
+        with:
+          marker: ${{ needs.plan.outputs.checks-marker }}
+
+  clippy:
+    name: Rust (fmt, clippy)
+    needs: plan
+    if: needs.plan.outputs.clippy == 'run' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-22.04
     timeout-minutes: 60
-    env:
-      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -123,26 +125,21 @@ jobs:
           toolchain: nightly-2026-10-22
           components: rustfmt, clippy
 
-      - name: Cache cargo registry and build
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
-        with:
-          workspaces: "crates -> target"
-          key: ci
-          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
+      - name: Format
+        working-directory: crates
+        run: cargo fmt --all --check
 
-      - name: Setup sccache on the R2 build cache
-        if: env.SCCACHE_ENABLED == 'true'
-        uses: ./.github/actions/setup-sccache
+      - name: Restore the cargo build cache
+        id: cache
+        uses: ./.github/actions/setup-rust-cache
         with:
-          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
-          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
-          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
+          key: clippy
 
       - name: Setup fast linker and parallel rustc frontend
         uses: ./.github/actions/setup-fast-linker
 
       - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -156,30 +153,32 @@ jobs:
             libwayland-dev \
             pkg-config
 
-      - name: Format
-        working-directory: crates
-        run: cargo fmt --all --check
-
       - name: Clippy
-        working-directory: crates
-        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+        if: needs.plan.outputs.clippy == 'run' || steps.cache.outputs.cache-hit != 'true'
+        run: node scripts/cargo-env.mjs cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings
 
-      - name: Tests
-        working-directory: crates
-        run: cargo test --workspace --exclude risuko-napi --lib --bins --tests --locked
+      - name: Prepare the cache for saving
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        run: node scripts/target-cache.mjs save cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings
 
-  rust-desktop:
+      - name: Record the pass
+        if: needs.plan.outputs.clippy == 'run'
+        uses: ./.github/actions/record-pass
+        with:
+          marker: ${{ needs.plan.outputs.clippy-marker }}
+
+  rust:
     name: Rust tests (${{ matrix.os }})
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
+    needs: plan
+    if: needs.plan.outputs.rust != '[]'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
-    env:
-      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        include: ${{ fromJSON(needs.plan.outputs.rust) }}
+    env:
+      PACKAGES: ${{ matrix.job != 'rust-linux' && '-p risuko-util -p risuko-http -p risuko-bt -p risuko-ed2k -p risuko-engine -p risuko-core -p risuko-desktop' || '' }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -191,37 +190,56 @@ jobs:
         with:
           toolchain: nightly-2026-10-22
 
-      - name: Cache cargo registry and build
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
+      - name: Restore the cargo build cache
+        id: cache
+        uses: ./.github/actions/setup-rust-cache
         with:
-          workspaces: "crates -> target"
-          key: ci-${{ matrix.os }}
-          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
-
-      - name: Setup sccache on the R2 build cache
-        if: env.SCCACHE_ENABLED == 'true'
-        uses: ./.github/actions/setup-sccache
-        with:
-          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
-          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
-          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
+          key: ${{ matrix.job }}
 
       - name: Setup fast linker and parallel rustc frontend
         uses: ./.github/actions/setup-fast-linker
 
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            pkg-config
+
       - name: Tests
-        working-directory: crates
-        run: cargo test -p risuko-util -p risuko-http -p risuko-bt -p risuko-ed2k -p risuko-engine -p risuko-core -p risuko-desktop --locked
+        if: matrix.status == 'run'
+        shell: bash
+        run: node scripts/test-rust.mjs --slowest 10 ${{ inputs.force && '--force' || '' }} ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '--prune' || '' }} $PACKAGES
+
+      - name: Build the cache for pull requests
+        if: matrix.status == 'passed' && steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: node scripts/test-rust.mjs --no-run --prune $PACKAGES
+
+      - name: Prepare the cache for saving
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        run: node scripts/target-cache.mjs save
+
+      - name: Record the pass
+        if: matrix.status == 'run'
+        uses: ./.github/actions/record-pass
+        with:
+          marker: ${{ matrix.marker }}
 
   android:
     name: Android (unit tests, arm64 debug APK & CLI)
-    needs: gate
-    if: needs.gate.outputs.run == 'true'
+    needs: plan
+    if: needs.plan.outputs.android == 'run' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-22.04
     timeout-minutes: 60
-    env:
-      SCCACHE_ENABLED: ${{ (github.event_name == 'pull_request' && secrets.R2_CACHE_RO_ACCESS_KEY_ID != '' && secrets.R2_CACHE_RO_SECRET_ACCESS_KEY != '') || (github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID != '' && secrets.R2_CACHE_SECRET_ACCESS_KEY != '') }}
     steps:
       - name: Check out Git repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -273,21 +291,11 @@ jobs:
           toolchain: nightly-2026-10-22
           targets: aarch64-linux-android
 
-      - name: Cache cargo registry
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
+      - name: Restore the cargo build cache
+        id: cache
+        uses: ./.github/actions/setup-rust-cache
         with:
-          workspaces: "crates -> target"
-          key: ci-android
-          cache-targets: ${{ env.SCCACHE_ENABLED != 'true' }}
-
-      - name: Setup sccache on the R2 build cache
-        if: env.SCCACHE_ENABLED == 'true'
-        uses: ./.github/actions/setup-sccache
-        with:
-          access-key-id: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_ACCESS_KEY_ID || '' }}
-          secret-access-key: ${{ github.event_name != 'pull_request' && secrets.R2_CACHE_SECRET_ACCESS_KEY || '' }}
-          read-only-access-key-id: ${{ secrets.R2_CACHE_RO_ACCESS_KEY_ID }}
-          read-only-secret-access-key: ${{ secrets.R2_CACHE_RO_SECRET_ACCESS_KEY }}
+          key: android
 
       - name: Android unit tests and debug APK
         run: node scripts/android-env.mjs ./android/gradlew -p android :app:testArm64DebugUnitTest :app:assembleArm64Debug
@@ -300,3 +308,13 @@ jobs:
         env:
           ANDROID_NDK_VERSION: 27.2.12479018
           ANDROID_API_LEVEL: 24
+
+      - name: Prepare the cache for saving
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        run: node scripts/target-cache.mjs save
+
+      - name: Record the pass
+        if: needs.plan.outputs.android == 'run'
+        uses: ./.github/actions/record-pass
+        with:
+          marker: ${{ needs.plan.outputs.android-marker }}

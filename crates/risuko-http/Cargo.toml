@@ -39,5 +39,6 @@ base64 = "0.23"
 
 [dev-dependencies]
 rcgen = "0.14"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+risuko-util = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 serial_test = "4"

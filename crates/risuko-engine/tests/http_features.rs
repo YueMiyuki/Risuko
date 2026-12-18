@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use http_body_util::Full;
@@ -2182,7 +2182,7 @@ async fn a_fresh_single_connection_download_records_the_validator() {
 
 struct ThrottledState {
     payload: Arc<Vec<u8>>,
-    bytes_per_sec: usize,
+    bytes_per_sec: AtomicUsize,
     range_hits: AtomicU64,
     in_flight: AtomicU64,
     hit_times: risuko_util::sync::Mutex<Vec<std::time::Instant>>,
@@ -2192,7 +2192,7 @@ impl ThrottledState {
     fn new(payload: Arc<Vec<u8>>, bytes_per_sec: usize) -> Arc<Self> {
         Arc::new(Self {
             payload,
-            bytes_per_sec,
+            bytes_per_sec: AtomicUsize::new(bytes_per_sec),
             range_hits: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             hit_times: risuko_util::sync::Mutex::new(Vec::new()),
@@ -2252,12 +2252,15 @@ async fn spawn_throttled_server(st: Arc<ThrottledState>) -> SocketAddr {
                 if stream.write_all(head.as_bytes()).await.is_err() {
                     return;
                 }
-                let step = (st.bytes_per_sec / 20).max(1);
                 st.in_flight.fetch_add(1, Ordering::SeqCst);
-                for part in body.chunks(step) {
+                let mut rest = body;
+                while !rest.is_empty() {
+                    let step = (st.bytes_per_sec.load(Ordering::SeqCst) / 20).clamp(1, rest.len());
+                    let (part, left) = rest.split_at(step);
                     if stream.write_all(part).await.is_err() {
                         break;
                     }
+                    rest = left;
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
                 st.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -2457,11 +2460,20 @@ async fn a_slow_mirror_gives_its_connections_to_a_fast_one() {
         ("checksum", json!(format!("sha-256={expected}"))),
     ]);
 
-    let sampler = {
-        let slow = slow.clone();
+    let handover = {
+        let (slow, fast) = (slow.clone(), fast.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
-            slow.in_flight.load(Ordering::SeqCst)
+            let mut handed_over = false;
+            for _ in 0..600 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                handed_over = slow.in_flight.load(Ordering::SeqCst) <= 1
+                    && fast.in_flight.load(Ordering::SeqCst) >= 5;
+                if handed_over {
+                    break;
+                }
+            }
+            fast.bytes_per_sec.store(usize::MAX, Ordering::SeqCst);
+            handed_over
         })
     };
     let path = tokio::time::timeout(
@@ -2471,12 +2483,12 @@ async fn a_slow_mirror_gives_its_connections_to_a_fast_one() {
     .await
     .expect("download should finish")
     .expect("download should succeed");
-    let slow_mid_download = sampler.await.unwrap();
+    let handed_over = handover.await.unwrap();
 
     assert_eq!(std::fs::read(&path).unwrap(), *payload);
     assert!(
-        slow_mid_download <= 1,
-        "the slow mirror still held {slow_mid_download} connections mid-download"
+        handed_over,
+        "the slow mirror never gave its connections to the fast one"
     );
 }
 
@@ -2606,7 +2618,7 @@ async fn spawn_tagged_server(
 
 #[tokio::test]
 async fn a_resume_on_the_second_mirror_keeps_the_pieces_already_downloaded() {
-    let payload = Arc::new(small_payload(PIECE_SIZE as usize * 8));
+    let payload = Arc::new(small_payload(PIECE_SIZE as usize * 32));
     let (addr_a, _, server_a) = spawn_tagged_server(payload.clone(), "\"mirror-a\"").await;
     let (addr_b, served_b, _) = spawn_tagged_server(payload.clone(), "\"mirror-b\"").await;
 
@@ -2616,15 +2628,18 @@ async fn a_resume_on_the_second_mirror_keeps_the_pieces_already_downloaded() {
         format!("http://{addr_a}/file.bin"),
         format!("http://{addr_b}/file.bin"),
     ];
-    let options = options_with(vec![("max-worker-retries", json!("2"))]);
+    let options = options_with(vec![
+        ("max-worker-retries", json!("1")),
+        ("split", json!("2")),
+    ]);
     let sidecar = tmp.path().join(format!("file.bin.part{CHUNK_META_SUFFIX}"));
 
     let (total, completed, speed, conns, ct, gl, _, cc) = dummy_state();
     let stopper = {
         let (completed, ct) = (completed.clone(), ct.clone());
         tokio::spawn(async move {
-            while completed.load(Ordering::Relaxed) < PIECE_SIZE * 4 {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            while completed.load(Ordering::Relaxed) < PIECE_SIZE * 8 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             ct.cancel();
         })
@@ -2642,7 +2657,7 @@ async fn a_resume_on_the_second_mirror_keeps_the_pieces_already_downloaded() {
             conns,
             ct,
             gl,
-            Arc::new(SpeedLimiter::new(2 * PIECE_SIZE)),
+            Arc::new(SpeedLimiter::new(8 * PIECE_SIZE)),
             cc,
             Arc::new(risuko_util::sync::Mutex::new(None)),
         ),

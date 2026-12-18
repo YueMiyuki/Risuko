@@ -2781,10 +2781,7 @@ mod tests {
     }
 
     async fn serve_state(state: &RpcState, secret: &str) -> (RpcServer, u16) {
-        let port = {
-            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = risuko_util::free_test_port().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let mut server = RpcServer::new(
             "127.0.0.1".into(),

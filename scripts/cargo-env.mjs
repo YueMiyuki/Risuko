@@ -95,29 +95,23 @@ export function prepareCargoArgs({
 	return { argv: [...head, ...tail], injectedHostTarget };
 }
 
-export function isReleaseCargoArgs(argv) {
-	for (let i = 0; i < argv.length; i += 1) {
-		const arg = argv[i];
-		if (arg === "--") {
-			break;
+export function cargoProfile(argv) {
+	for (let i = 0; i < argv.length && argv[i] !== "--"; i += 1) {
+		if (argv[i] === "--release") {
+			return "release";
 		}
-		if (arg === "--release") {
-			return true;
+		if (argv[i] === "--profile" && argv[i + 1]) {
+			return argv[i + 1].trim();
 		}
-		if (arg === "--profile" && argv[i + 1]) {
-			const profile = argv[i + 1].trim();
-			if (profile === "release" || profile === "release-fast") {
-				return true;
-			}
-			i += 1;
-		} else if (arg.startsWith("--profile=")) {
-			const profile = arg.slice("--profile=".length).trim();
-			if (profile === "release" || profile === "release-fast") {
-				return true;
-			}
+		if (argv[i].startsWith("--profile=")) {
+			return argv[i].slice("--profile=".length).trim();
 		}
 	}
-	return false;
+	return "dev";
+}
+
+export function isReleaseCargoArgs(argv) {
+	return ["release", "release-fast", "preview"].includes(cargoProfile(argv));
 }
 
 export function parseSccacheVersion(text) {
@@ -360,7 +354,11 @@ export function buildCargoEnv({
 			extraFlags.push("-C", "target-feature=+crt-static");
 		}
 
-		if (releaseBuild && env.RISUKO_NO_SIZE_FLAGS !== "1") {
+		if (
+			releaseBuild &&
+			cargoProfile(argv) !== "preview" &&
+			env.RISUKO_NO_SIZE_FLAGS !== "1"
+		) {
 			if (!target.includes("windows")) {
 				extraFlags.push("-C", "force-unwind-tables=no");
 				if (!target.startsWith("i686-")) {

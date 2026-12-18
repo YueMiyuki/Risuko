@@ -1,0 +1,5 @@
+[build]
+fingerprint = "content"
+
+[unstable]
+checksum-freshness = true

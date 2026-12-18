@@ -1,0 +1,73 @@
+name: Restore the cargo build cache
+description: Restore crates and build output from the base branch, and mark files that did not change as unchanged
+
+inputs:
+  key:
+    description: Name that separates this job's build output from that of other jobs
+    required: true
+  other-lockfiles:
+    description: Start from build output of another Cargo.lock when there is none for this one
+    required: false
+    default: "true"
+
+outputs:
+  cache-hit:
+    description: Whether the cache was built from exactly these inputs
+    value: ${{ steps.restore.outputs.cache-hit || steps.restore-and-save.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Describe the toolchain
+      id: rust
+      shell: bash
+      run: |
+        set -euo pipefail
+        commit=$(rustc -vV | awk '/^commit-hash/ { print substr($2, 1, 12) }')
+        echo "prefix=rust-${{ inputs.key }}-$RUNNER_OS-$RUNNER_ARCH-$commit" >> "$GITHUB_OUTPUT"
+        if [[ "$RUNNER_OS" == "Windows" ]]; then
+          workspace=$(cygpath -m "$GITHUB_WORKSPACE")
+          home="${workspace%/*}/.cargo"
+          mkdir -p "$home"
+        else
+          home="${CARGO_HOME:-$HOME/.cargo}"
+        fi
+        echo "home=$home" >> "$GITHUB_OUTPUT"
+        {
+          echo "CARGO_HOME=$home"
+          echo "CARGO_INCREMENTAL=0"
+          echo "CARGO_PROFILE_DEV_DEBUG=0"
+          echo "CARGO_PROFILE_TEST_DEBUG=0"
+        } >> "$GITHUB_ENV"
+
+    - name: Restore
+      id: restore
+      if: github.event_name != 'push' || github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          ${{ steps.rust.outputs.home }}/registry/index
+          ${{ steps.rust.outputs.home }}/registry/cache
+          crates/target
+        key: ${{ steps.rust.outputs.prefix }}-${{ hashFiles('crates/Cargo.lock') }}-${{ hashFiles('crates/**', 'src/shared/**', 'static/**', '.cargo/**') }}
+        restore-keys: |
+          ${{ steps.rust.outputs.prefix }}-${{ hashFiles('crates/Cargo.lock') }}-
+          ${{ inputs.other-lockfiles == 'true' && format('{0}-', steps.rust.outputs.prefix) || '' }}
+
+    - name: Restore, and save when the job ends
+      id: restore-and-save
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          ${{ steps.rust.outputs.home }}/registry/index
+          ${{ steps.rust.outputs.home }}/registry/cache
+          crates/target
+        key: ${{ steps.rust.outputs.prefix }}-${{ hashFiles('crates/Cargo.lock') }}-${{ hashFiles('crates/**', 'src/shared/**', 'static/**', '.cargo/**') }}
+        restore-keys: |
+          ${{ steps.rust.outputs.prefix }}-${{ hashFiles('crates/Cargo.lock') }}-
+          ${{ inputs.other-lockfiles == 'true' && format('{0}-', steps.rust.outputs.prefix) || '' }}
+
+    - name: Mark unchanged files
+      shell: bash
+      run: node scripts/target-cache.mjs restore

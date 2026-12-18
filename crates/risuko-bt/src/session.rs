@@ -2226,14 +2226,6 @@ mod tests {
         );
     }
 
-    fn free_udp_port() -> u16 {
-        std::net::UdpSocket::bind("[::1]:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     #[tokio::test]
     async fn v6_utp_binding_prefers_the_listen_port_then_the_v4_port_then_ephemeral() {
         if !ipv6_loopback_available() {
@@ -2248,7 +2240,10 @@ mod tests {
 
         let mut landed_on_listen_port = false;
         for _ in 0..8 {
-            let (listen, v4) = (free_udp_port(), free_udp_port());
+            let (listen, v4) = (
+                risuko_util::free_test_port().unwrap(),
+                risuko_util::free_test_port().unwrap(),
+            );
             let socket = bind_utp_v6(listen, Some(v4), None).await.expect("v6 bind");
             if socket.local_addr().port() == listen {
                 landed_on_listen_port = true;
@@ -2259,7 +2254,7 @@ mod tests {
 
         let mut landed_on_v4_port = false;
         for _ in 0..8 {
-            let v4 = free_udp_port();
+            let v4 = risuko_util::free_test_port().unwrap();
             let socket = bind_utp_v6(taken, Some(v4), None).await.expect("v6 bind");
             if socket.local_addr().port() == v4 {
                 landed_on_v4_port = true;

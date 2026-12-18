@@ -657,9 +657,7 @@ mod tests {
     async fn a_late_shutdown_leaves_the_replacement_engine_running() {
         let _alone = super::ENGINE_TEST_LOCK.lock().await;
         let dir = tempfile::TempDir::new().unwrap();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
+        let port = risuko_util::free_test_port().unwrap();
         let mut config = ConfigManager::with_dir(dir.path().to_path_buf()).unwrap();
         let settings = json!({
             "rpc-listen-port": port,

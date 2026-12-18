@@ -35,12 +35,6 @@ struct TestCoreGuard {
     _dir: tempfile::TempDir,
 }
 
-fn pick_free_local_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|sock| sock.local_addr())
-        .map_or(16899, |addr| addr.port())
-}
-
 fn temp_core(accept_legal: bool) -> Result<(TestCoreGuard, Arc<RisukoCore>), String> {
     temp_core_with_stats(accept_legal, None)
 }
@@ -61,7 +55,7 @@ fn temp_core_with_stats(
     }
     let paths = AppPaths::with_root(dir.path().to_path_buf());
     let core = RisukoCore::boot_with_paths(paths, false).map_err(|e| format!("boot core: {e}"))?;
-    let port = pick_free_local_port();
+    let port = risuko_util::free_test_port().map_err(|e| format!("free port: {e}"))?;
     let patch = if accept_legal {
         json!({ "legal-accepted": true, "rpc-listen-port": port })
     } else {
@@ -1558,8 +1552,19 @@ fn parity_ux_fixes_smooth_add_task_height_theme_switcher_and_toggles(cx: &mut Te
         window.render_frame(cx);
     })
     .expect("test appearance theme switcher and checkbox");
-    cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
+    for _ in 0..400 {
+        cx.run_until_parked();
+        let cfg = core.get_config().expect("cfg");
+        if cfg.get("theme").and_then(serde_json::Value::as_str) == Some("dark")
+            && cfg
+                .get("sidebar-collapsed")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let cfg = core.get_config().expect("cfg");
     assert_eq!(
         cfg.get("theme").and_then(serde_json::Value::as_str),

@@ -4,6 +4,7 @@ import test from "node:test";
 
 import {
 	buildCargoEnv,
+	cargoProfile,
 	detectFastLinker,
 	detectSccache,
 	isReleaseCargoArgs,
@@ -388,4 +389,38 @@ test("prepareCargoArgs injects build-std and host target only for strict release
 	});
 	assert.equal(noSrc.injectedHostTarget, "");
 	assert.deepEqual(noSrc.argv, ["cargo", "build", "--release"]);
+});
+
+test("reads the cargo profile and leaves size flags out of preview builds", () => {
+	assert.equal(cargoProfile(["cargo", "build"]), "dev");
+	assert.equal(cargoProfile(["cargo", "build", "--release"]), "release");
+	assert.equal(
+		cargoProfile(["cargo", "build", "--profile", "preview"]),
+		"preview",
+	);
+	assert.equal(
+		cargoProfile(["cargo", "build", "--profile=release-fast"]),
+		"release-fast",
+	);
+	assert.equal(cargoProfile(["cargo", "run", "--", "--release"]), "dev");
+
+	const preview = buildCargoEnv({
+		baseEnv: {},
+		argv: [
+			"cargo",
+			"build",
+			"--profile",
+			"preview",
+			"--target",
+			"aarch64-apple-darwin",
+		],
+		platform: "darwin",
+		host: "aarch64-apple-darwin",
+		isNightly: true,
+		linkerResolver: () => null,
+	});
+	assert.equal(
+		preview.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS,
+		"-Z threads=0",
+	);
 });

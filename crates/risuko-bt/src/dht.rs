@@ -4903,17 +4903,9 @@ mod tests {
         assert_eq!(with.iter().filter(|(t, _)| target_is_v6(t)).count(), K);
     }
 
-    fn free_udp_port() -> u16 {
-        std::net::UdpSocket::bind("0.0.0.0:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     #[tokio::test]
     async fn configured_port_is_bound_on_both_address_families() {
-        let port = free_udp_port();
+        let port = risuko_util::free_test_port().unwrap();
         let options = DhtOptions {
             port: Some(port),
             ..Default::default()
@@ -4982,7 +4974,7 @@ mod tests {
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&first, &again));
-        let port = free_udp_port();
+        let port = risuko_util::free_test_port().unwrap();
         let configured = DhtOptions {
             port: Some(port),
             ..Default::default()
@@ -5007,7 +4999,7 @@ mod tests {
         };
         Dht::shared_with_proxy(None, options.clone()).await.unwrap();
         let rebuilt = DhtOptions {
-            port: Some(free_udp_port()),
+            port: Some(risuko_util::free_test_port().unwrap()),
             ..options
         };
         let swap = Dht::prepare_shared_with_proxy(None, rebuilt.clone())
@@ -5028,7 +5020,7 @@ mod tests {
         within_shared_test(async {
             let dir = tempfile::tempdir().unwrap();
             let options = DhtOptions {
-                port: Some(free_udp_port()),
+                port: Some(risuko_util::free_test_port().unwrap()),
                 routing_state_path: Some(dir.path().join("dht-routing.state")),
             };
             let swap = Dht::prepare_shared_with_proxy(None, options.clone())
@@ -5052,7 +5044,7 @@ mod tests {
         reset_shared_state().await;
         within_shared_test(async {
             let original = DhtOptions {
-                port: Some(free_udp_port()),
+                port: Some(risuko_util::free_test_port().unwrap()),
                 ..Default::default()
             };
             let previous = Dht::shared_with_proxy(None, original.clone())
@@ -5061,7 +5053,7 @@ mod tests {
             let swap = Dht::prepare_shared_with_proxy(
                 None,
                 DhtOptions {
-                    port: Some(free_udp_port()),
+                    port: Some(risuko_util::free_test_port().unwrap()),
                     ..Default::default()
                 },
             )
@@ -5082,7 +5074,7 @@ mod tests {
         reset_shared_state().await;
         within_shared_test(async {
             let options = DhtOptions {
-                port: Some(free_udp_port()),
+                port: Some(risuko_util::free_test_port().unwrap()),
                 ..Default::default()
             };
             let previous = Dht::shared_with_proxy(None, options.clone()).await.unwrap();

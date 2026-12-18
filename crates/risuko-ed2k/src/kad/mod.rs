@@ -2008,7 +2008,6 @@ fn now_ms() -> u64 {
 mod tests {
     use super::routing::Contact;
     use super::*;
-    use std::net::UdpSocket as StdUdpSocket;
     use std::sync::atomic::AtomicUsize;
 
     use tokio::sync::Barrier;
@@ -2020,11 +2019,6 @@ mod tests {
         hello: AtomicUsize,
         routing: AtomicUsize,
         source: AtomicUsize,
-    }
-
-    fn free_loopback_port() -> u16 {
-        let socket = StdUdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        socket.local_addr().unwrap().port()
     }
 
     #[test]
@@ -2042,7 +2036,7 @@ mod tests {
 
     async fn test_service(lookup: LookupConfig) -> (Arc<KadService>, tempfile::TempDir, u16) {
         let directory = tempfile::tempdir().unwrap();
-        let port = free_loopback_port();
+        let port = risuko_util::free_test_port().unwrap();
         let mut config = KadConfig::new(directory.path(), port, 4662)
             .with_bootstrap_seeds_for_test(Vec::new())
             .with_loopback_contacts_for_test();
@@ -2904,8 +2898,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let blocking_file = directory.path().join("not-a-directory");
         std::fs::write(&blocking_file, b"x").unwrap();
-        let mut config = KadConfig::new(blocking_file.join("kad"), free_loopback_port(), 4662)
-            .with_bootstrap_seeds_for_test(Vec::new());
+        let mut config = KadConfig::new(
+            blocking_file.join("kad"),
+            risuko_util::free_test_port().unwrap(),
+            4662,
+        )
+        .with_bootstrap_seeds_for_test(Vec::new());
         config.bind_addr = Ipv4Addr::LOCALHOST;
 
         assert!(matches!(
@@ -3096,9 +3094,13 @@ mod tests {
             spawn_source_node([0x80; 16], Vec::new(), seed_events.clone()).await;
 
         let directory = tempfile::tempdir().unwrap();
-        let mut config = KadConfig::new(directory.path(), free_loopback_port(), 4662)
-            .with_bootstrap_seeds_for_test(vec![seed_addr])
-            .with_loopback_contacts_for_test();
+        let mut config = KadConfig::new(
+            directory.path(),
+            risuko_util::free_test_port().unwrap(),
+            4662,
+        )
+        .with_bootstrap_seeds_for_test(vec![seed_addr])
+        .with_loopback_contacts_for_test();
         config.bind_addr = Ipv4Addr::LOCALHOST;
         config.lookup = LookupConfig {
             alpha: 1,

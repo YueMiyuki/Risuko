@@ -1106,9 +1106,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_errors_keep_their_cause() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let port = risuko_util::free_test_port().unwrap();
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
             .build()

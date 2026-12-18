@@ -44,9 +44,10 @@ jobs:
         run: |
           set -euo pipefail
           jobs=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json jobs \
-            --jq '.jobs[] | select(.name | test("^(Release \\(|Build updater latest.json)")) | "\(.conclusion)\t\(.name)"')
+            --jq '.jobs[] | select(.name | test("^(Release \\(|Upload release assets|Build updater latest.json)")) | "\(.conclusion)\t\(.name)"')
           echo "$jobs"
-          if [[ -z "$jobs" ]] || grep -qv '^success' <<< "$jobs"; then
+          if [[ "$(grep -cE $'^success\t(Upload release assets|Build updater latest.json)$' <<< "$jobs")" != 2 ]] \
+            || grep -vE $'^(success\t|skipped\tRelease \\()' <<< "$jobs"; then
             echo "::error::Release builds did not all succeed; nothing is published to npm"
             exit 1
           fi

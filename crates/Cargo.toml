@@ -123,6 +123,10 @@ inherits = "release"
 lto = "thin"
 codegen-units = 16
 
+[profile.preview]
+inherits = "release-fast"
+lto = "off"
+
 [profile.dev]
 debug = "line-tables-only"
 split-debuginfo = "unpacked"

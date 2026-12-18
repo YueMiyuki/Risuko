@@ -7,6 +7,10 @@ on:
         description: Release tag the packages were built for (e.g. v1.0.1)
         required: true
         type: string
+      run-id:
+        description: Workflow run that built the packages
+        required: true
+        type: string
     secrets:
       R2_ACCESS_KEY_ID:
         required: true
@@ -48,6 +52,9 @@ jobs:
     needs: latest
     if: needs.latest.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     env:
       R2_BUCKET: risuko-releases
       AWS_ENDPOINT_URL: https://84f15756736ca53a547ffa05d311056f.r2.cloudflarestorage.com
@@ -66,6 +73,8 @@ jobs:
       - name: Download Linux packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
           path: packages
           pattern: linux-packages-*
           merge-multiple: true

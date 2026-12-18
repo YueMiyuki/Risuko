@@ -15206,7 +15206,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn shutdown_cancels_active_download_tokens() {
         let mgr = make_test_manager(Vec::new());
         let cancel_token = CancellationToken::new();
