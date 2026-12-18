@@ -904,9 +904,20 @@ async fn finish_task_boxed(
     }
     drop(tasks_guard);
 
+    release_active_slot(tasks, active, gid, worker_epoch).await;
+}
+
+async fn release_active_slot(
+    tasks: &Arc<RevLock>,
+    active: &Arc<RwLock<HashMap<String, ActiveDownload>>>,
+    gid: &str,
+    worker_epoch: u64,
+) {
     let mut active_guard = active.write().await;
     if active_guard.get(gid).map(|ad| ad.epoch) == Some(worker_epoch) {
         active_guard.remove(gid);
+        drop(active_guard);
+        tasks.slot_freed.notify_one();
     }
 }
 
@@ -1195,10 +1206,7 @@ async fn metalink_finish(
     }
     drop(tasks_guard);
 
-    let mut active_guard = active.write().await;
-    if active_guard.get(gid).map(|ad| ad.epoch) == Some(worker_epoch) {
-        active_guard.remove(gid);
-    }
+    release_active_slot(tasks, active, gid, worker_epoch).await;
 }
 
 fn safe_metalink_subdir(base_dir: &Path, file_path: &Path) -> Option<PathBuf> {
@@ -1764,6 +1772,7 @@ struct RevLock {
     gid_index: risuko_util::sync::RwLock<GidIndex>,
     rev: AtomicU64,
     mutated: tokio::sync::Notify,
+    slot_freed: tokio::sync::Notify,
 }
 
 impl RevLock {
@@ -1779,6 +1788,7 @@ impl RevLock {
             gid_index: risuko_util::sync::RwLock::new(gid_index),
             rev: AtomicU64::new(0),
             mutated: tokio::sync::Notify::new(),
+            slot_freed: tokio::sync::Notify::new(),
         }
     }
 
@@ -1916,6 +1926,7 @@ pub struct TaskManager {
     save_gate: tokio::sync::Mutex<()>,
     save_requested: tokio::sync::Notify,
     task_list_changed: tokio::sync::Notify,
+    torrent_changed: Arc<tokio::sync::Notify>,
     shutting_down: std::sync::atomic::AtomicBool,
     torrent_engine: Arc<RwLock<Option<TorrentEngine>>>,
     global_speed_limiter: Arc<SpeedLimiter>,
@@ -2258,13 +2269,15 @@ impl TaskManager {
             Arc::new(SpeedLimiter::new(options.max_overall_download_limit()));
         let global_upload_limiter =
             Arc::new(SpeedLimiter::new(options.effective_bt_upload_limit()));
+        let torrent_changed = Arc::new(tokio::sync::Notify::new());
         let tuning = super::torrent::BtTuning::from_options(
             &options,
             global_speed_limiter.clone(),
             global_upload_limiter.clone(),
             p2p_proxy,
         )
-        .with_config_dir(config_dir);
+        .with_config_dir(config_dir)
+        .with_state_signal(torrent_changed.clone());
         let torrent_engine = if p2p_proxy_invalid {
             None
         } else {
@@ -2343,6 +2356,7 @@ impl TaskManager {
             save_gate: tokio::sync::Mutex::new(()),
             save_requested: tokio::sync::Notify::new(),
             task_list_changed: tokio::sync::Notify::new(),
+            torrent_changed,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             torrent_engine: Arc::new(RwLock::new(torrent_engine)),
             global_speed_limiter,
@@ -3878,7 +3892,7 @@ impl TaskManager {
         }
     }
 
-    async fn reconcile_active_set(&self) {
+    pub(crate) async fn reconcile_active_set(&self) {
         let max_concurrent = self.options.read().await.max_concurrent_downloads();
         let to_preempt: Vec<String> = {
             let tasks = self.tasks.read().await;
@@ -5118,7 +5132,7 @@ impl TaskManager {
             let mut halted = Vec::new();
             let mut write_halted = Vec::new();
             let mut to_stamp = Vec::new();
-            let mut flush_marked = false;
+            let mut save_now = false;
             if has_active_torrents {
                 let mut tasks = self.tasks.write().await;
                 let resumed_since_snapshot =
@@ -5252,8 +5266,11 @@ impl TaskManager {
                         }
 
                         if stats.error.is_none()
-                            && (stats.downloaded_bytes > 0 || stats.is_finished)
+                            && (stats.downloaded_bytes > 0
+                                || stats.is_finished
+                                || stats.files_created)
                         {
+                            save_now |= !task.bt_files_initialized && task.is_rpc_untrusted();
                             task.bt_files_initialized = true;
                         }
                         if let Some(error) = stats.error.as_ref() {
@@ -5276,7 +5293,7 @@ impl TaskManager {
                             }
                         }
 
-                        flush_marked |= remember_failed_flush(
+                        save_now |= remember_failed_flush(
                             task,
                             stats.flush_failed,
                             super::boot_id::current(),
@@ -5358,7 +5375,7 @@ impl TaskManager {
                     }
                 }
             }
-            self.save_new_flush_marks(flush_marked).await;
+            self.save_new_marks(save_now).await;
             self.record_file_stamps(to_stamp).await;
         }
         self.ensure_active_magnet_resolvers().await;
@@ -7410,6 +7427,7 @@ impl TaskManager {
             proxy,
         )
         .with_config_dir(&self.config_dir)
+        .with_state_signal(self.torrent_changed.clone())
     }
 
     async fn mark_p2p_reload_failed(&self, gids: &HashSet<String>, error: &str) {
@@ -7827,6 +7845,14 @@ impl TaskManager {
             }
         }
         false
+    }
+
+    pub(crate) async fn wait_for_free_slot(&self) {
+        self.tasks.slot_freed.notified().await;
+    }
+
+    pub(crate) async fn wait_for_torrent_change(&self) {
+        self.torrent_changed.notified().await;
     }
 
     pub(crate) async fn wait_for_save_request(&self) {
@@ -8310,12 +8336,12 @@ impl TaskManager {
         }
     }
 
-    async fn save_new_flush_marks(&self, marked: bool) {
+    async fn save_new_marks(&self, marked: bool) {
         if !marked {
             return;
         }
         if let Err(e) = self.save_session().await {
-            tracing::error!("Failed to save session after a failed flush: {e}");
+            tracing::error!("Failed to save the session: {e}");
         }
     }
 
@@ -8378,24 +8404,35 @@ impl TaskManager {
                 pause_seed_clock(task, now);
             }
         }
-        if let Err(e) = self.save_session().await {
+        let mut te_guard = self.torrent_engine.write().await;
+        let mut engine = te_guard.take();
+        let kad = self.kad_runtime.read().clone();
+        let (saved, failed, uploader_ports, ()) = tokio::join!(
+            self.save_session(),
+            async {
+                match engine.as_mut() {
+                    Some(te) => te.shutdown().await,
+                    None => Vec::new(),
+                }
+            },
+            self.stop_uploader(),
+            async {
+                if let KadRuntime::Running(service) = &kad {
+                    service.shutdown().await;
+                }
+            },
+        );
+        if let Err(e) = saved {
             tracing::error!("Failed to save session on shutdown: {}", e);
         }
-
-        let mut te_guard = self.torrent_engine.write().await;
-        let failed = match te_guard.take() {
-            Some(mut te) => te.shutdown().await,
-            None => Vec::new(),
-        };
-
-        drop(self.stop_uploader().await);
-
-        let runtime = self.kad_runtime.read().clone();
-        if let KadRuntime::Running(service) = &runtime {
-            service.shutdown().await;
-        }
+        drop(uploader_ports);
         drop(te_guard);
         self.remember_flushes_failed_at_shutdown(&failed).await;
+        match tokio::task::spawn_blocking(risuko_util::flush::settle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::error!("Failed to flush finished downloads on shutdown: {e}"),
+            Err(e) => tracing::error!("Flush task failed on shutdown: {e}"),
+        }
     }
 }
 
@@ -9148,6 +9185,7 @@ mod tests {
             save_gate: tokio::sync::Mutex::new(()),
             save_requested: tokio::sync::Notify::new(),
             task_list_changed: tokio::sync::Notify::new(),
+            torrent_changed: Arc::new(tokio::sync::Notify::new()),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             torrent_engine: Arc::new(RwLock::new(None)),
             global_speed_limiter,
@@ -14878,19 +14916,19 @@ mod tests {
 
         let rev = mgr.saved_rev.load(Ordering::Relaxed);
         let marked = remember_failed_flush(&mut mgr.tasks.write().await[0], false, Some("boot-a"));
-        mgr.save_new_flush_marks(marked).await;
+        mgr.save_new_marks(marked).await;
         assert_ne!(mgr.tasks.rev(), rev);
         assert_eq!(mgr.saved_rev.load(Ordering::Relaxed), rev);
 
         let marked = remember_failed_flush(&mut mgr.tasks.write().await[0], true, Some("boot-a"));
-        mgr.save_new_flush_marks(marked).await;
+        mgr.save_new_marks(marked).await;
         assert_eq!(mgr.saved_rev.load(Ordering::Relaxed), mgr.tasks.rev());
         let saved = SessionManager::new(dir.path()).load();
         assert_eq!(saved[0].bt_flush_failed_boot.as_deref(), Some("boot-a"));
 
         let rev = mgr.saved_rev.load(Ordering::Relaxed);
         let marked = remember_failed_flush(&mut mgr.tasks.write().await[0], true, Some("boot-b"));
-        mgr.save_new_flush_marks(marked).await;
+        mgr.save_new_marks(marked).await;
         assert_ne!(mgr.tasks.rev(), rev);
         assert_eq!(mgr.saved_rev.load(Ordering::Relaxed), rev);
     }
@@ -16468,6 +16506,65 @@ mod tests {
         .await;
         assert!(stats.error.is_none());
         assert_eq!(stats.downloaded_bytes, stats.total_bytes);
+    }
+
+    #[tokio::test]
+    async fn untrusted_rpc_torrent_keeps_files_it_created_before_the_first_piece() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let source = dir.path().join("source");
+        let pack = dir.path().join("pack");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(source.join("a.bin"), vec![0x55u8; STAMPED_PIECE * 2]).unwrap();
+        let created = risuko_bt::create::create_torrent(
+            &source.join("a.bin"),
+            &risuko_bt::create::CreateOptions {
+                version: risuko_bt::core::MetaVersion::V1,
+                piece_length: Some(STAMPED_PIECE as u32),
+                ..Default::default()
+            },
+            |_, _| {},
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        let info_hash = created.info_hash_v1.unwrap().to_hex();
+        let opts = Map::from_iter([
+            (
+                "dir".to_string(),
+                Value::String(pack.to_string_lossy().into_owned()),
+            ),
+            ("risuko-rpc-untrusted".to_string(), Value::Bool(true)),
+        ]);
+        let mut task = DownloadTask::new_torrent(
+            "rpc-own".into(),
+            pack.to_string_lossy().into_owned(),
+            None,
+            opts,
+        );
+        task.status = TaskStatus::Active;
+        task.info_hash = Some(info_hash.clone());
+        mgr.persist_torrent_file(&info_hash, &created.bytes).await;
+        mgr.tasks.write().await.push(task);
+
+        mgr.restore_saved_torrent_files().await;
+        restored_stats(&mgr, "rpc-own", "its files to be created", |s| {
+            s.files_created
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), mgr.wait_for_torrent_change())
+            .await
+            .expect("creating the files wakes the progress loop");
+        mgr.update_progress().await;
+        assert!(!mgr.has_unsaved_session(), "the mark is saved at once");
+
+        forget_torrent_like_a_restart(&mgr, "rpc-own").await;
+        mgr.restore_saved_torrent_files().await;
+        let stats = restored_stats(&mgr, "rpc-own", "the torrent to come back", |s| {
+            s.files_created || s.error.is_some()
+        })
+        .await;
+        assert_eq!(stats.error, None);
+        assert_eq!(stats.downloaded_bytes, 0);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub mod disk_space;
 mod filename;
+pub mod flush;
 pub mod io;
 pub mod limiter;
 pub mod net;

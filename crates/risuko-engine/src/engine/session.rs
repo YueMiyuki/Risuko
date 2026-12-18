@@ -174,19 +174,21 @@ impl SessionManager {
             data.hash(&mut hasher);
             hasher.finish()
         };
-        if let Ok(guard) = self.last_hash.lock() {
-            if *guard == Some(new_hash) && self.path.exists() {
-                return Ok(());
-            }
+        // Held for the whole write so a save cut loose at shutdown cannot land after the newer one
+        let mut last_hash = self
+            .last_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *last_hash == Some(new_hash) && self.path.exists() {
+            return Ok(());
         }
 
-        crate::traits::write_file_atomically(&self.path, data)
+        risuko_util::flush::settle_other_devices(&self.path)
+            .map_err(|e| format!("Failed to flush finished downloads: {e}"))?;
+        crate::traits::write_file_in_order(&self.path, data)
             .map_err(|e| format!("Failed to write session: {e}"))?;
 
-        if let Ok(mut guard) = self.last_hash.lock() {
-            *guard = Some(new_hash);
-        }
-
+        *last_hash = Some(new_hash);
         Ok(())
     }
 

@@ -364,6 +364,55 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
     .expect("update window");
 }
 
+fn sidebar_toggle_case(cx: &mut TestAppContext) -> Step<()> {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true)?;
+    let handle = open_workspace(cx, &core, ShellBus::new(), tall_window_opts())?;
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let saved = |core: &RisukoCore, collapsed: bool| {
+        core.get_config()
+            .ok()
+            .and_then(|c| c.get("sidebar-collapsed")?.as_bool())
+            == Some(collapsed)
+    };
+    let mut rig = DetailRig { cx, handle };
+    let open = rig.bounds("sidebar")?;
+    let row = rig.bounds("filter-all")?;
+    assert_eq!(f32::from(open.size.width), 240.);
+
+    rig.click("sidebar-toggle")?;
+    let mut widths = vec![f32::from(rig.bounds("sidebar")?.size.width)];
+    for _ in 0..3 {
+        rig.advance(50);
+        widths.push(f32::from(rig.bounds("sidebar")?.size.width));
+    }
+    assert!(widths.windows(2).all(|w| w[1] < w[0]), "{widths:?}");
+    rig.advance(100);
+    let rail = rig.bounds("sidebar")?;
+    let rail_row = rig.bounds("filter-all")?;
+    let toggle = rig.bounds("sidebar-toggle")?;
+    assert_eq!(f32::from(rail.size.width), 64.);
+    assert_eq!(rail_row.top(), row.top(), "rows keep their height");
+    assert!(
+        (f32::from(toggle.center().x) - f32::from(rail_row.center().x)).abs() < 0.6,
+        "toggle sits over the icons: {toggle:?} vs {rail_row:?}"
+    );
+    assert!(wait_until_window(rig.cx, handle, &|_| saved(&core, true)));
+
+    rig.click("sidebar-toggle")?;
+    rig.advance(250);
+    assert!(near(rig.bounds("sidebar")?, open));
+    assert!(near(rig.bounds("filter-all")?, row));
+    assert!(wait_until_window(rig.cx, handle, &|_| saved(&core, false)));
+    assert!(near(rig.bounds("sidebar")?, open), "the save keeps it open");
+    Ok(())
+}
+
+#[gpui_kit::test]
+fn sidebar_toggle_collapses_to_icons_and_is_remembered(cx: &mut TestAppContext) {
+    sidebar_toggle_case(cx).expect("toggle the sidebar");
+}
+
 #[gpui_kit::test]
 fn preferences_rtl_language_switches_layout_direction(cx: &mut TestAppContext) {
     cx.executor().allow_parking();

@@ -77,11 +77,13 @@ pub struct TorrentStats {
     pub error: Option<String>,
     pub storage_error: bool,
     pub flush_failed: bool,
+    pub files_created: bool,
     pub live: Option<LiveStats>,
     pub peers: Arc<[PeerSnapshot]>,
     pub peers_seq: u64,
     pub swarm_seeders: Option<u32>,
     pub swarm_leechers: Option<u32>,
+    pub(crate) state_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl TorrentStats {
@@ -98,11 +100,28 @@ impl TorrentStats {
             error: None,
             storage_error: false,
             flush_failed: false,
+            files_created: false,
             live: Some(LiveStats::default()),
             peers: Arc::from(Vec::new()),
             peers_seq: 0,
             swarm_seeders: None,
             swarm_leechers: None,
+            state_signal: None,
+        }
+    }
+
+    pub(crate) fn set_finished(&mut self, finished: bool) {
+        let newly = finished && !self.finished;
+        self.finished = finished;
+        if let Some(signal) = self.state_signal.as_ref().filter(|_| newly) {
+            signal.notify_one();
+        }
+    }
+
+    pub(crate) fn set_files_created(&mut self) {
+        let newly = !std::mem::replace(&mut self.files_created, true);
+        if let Some(signal) = self.state_signal.as_ref().filter(|_| newly) {
+            signal.notify_one();
         }
     }
 
@@ -135,6 +154,28 @@ impl TorrentStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn finishing_and_creating_the_files_each_signal_once() {
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let mut stats = TorrentStats::initial(1, 1, vec![1]);
+        stats.state_signal = Some(signal.clone());
+        let signalled = || {
+            let wait = std::time::Duration::from_millis(20);
+            let signal = signal.clone();
+            async move { tokio::time::timeout(wait, signal.notified()).await.is_ok() }
+        };
+        stats.set_finished(false);
+        assert!(!signalled().await);
+        stats.set_files_created();
+        assert!(signalled().await);
+        stats.set_files_created();
+        assert!(!signalled().await);
+        stats.set_finished(true);
+        assert!(signalled().await);
+        stats.set_finished(true);
+        assert!(!signalled().await);
+    }
 
     fn snap() -> PeerSnapshot {
         PeerSnapshot {

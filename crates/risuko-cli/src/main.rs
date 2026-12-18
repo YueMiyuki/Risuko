@@ -188,7 +188,20 @@ pub enum ConfigAction {
     },
 }
 
+// glibc keeps what each thread frees in that thread's own arena, which adds up with this many threads
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_malloc_arenas() {
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: no other thread is running yet and mallopt only changes allocator settings
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    limit_malloc_arenas();
     let cli = Cli::parse();
 
     let default_level = match &cli.command {
@@ -348,7 +361,8 @@ impl tracing::Subscriber for SimpleStderrSubscriber {
         }
         let mut fmt = FieldFmt(String::new());
         event.record(&mut fmt);
-        eprintln!("{} {}: {}", meta.level(), meta.target(), fmt.0);
+        let line = format!("{} {}: {}\n", meta.level(), meta.target(), fmt.0);
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
     }
 
     fn enter(&self, _span: &tracing::span::Id) {}

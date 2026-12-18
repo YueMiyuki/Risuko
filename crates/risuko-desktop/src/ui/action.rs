@@ -39,6 +39,7 @@ pub enum WorkspaceAction {
     SelectFilter(TaskViewFilter),
     SelectSection(NavSection),
     OpenAbout,
+    ToggleSidebar,
     ToggleEngineMode,
 
     SelectTask {

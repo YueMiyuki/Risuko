@@ -204,7 +204,17 @@ pub(crate) fn spawn_maintenance_loops(
                 notified.await;
                 continue;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let tick = tokio::time::sleep(Duration::from_secs(1));
+            tokio::pin!(tick);
+            loop {
+                tokio::select! {
+                    _ = &mut tick => break,
+                    _ = mgr_for_progress.wait_for_torrent_change() => break,
+                    _ = mgr_for_progress.wait_for_free_slot() => {
+                        mgr_for_progress.reconcile_active_set().await;
+                    }
+                }
+            }
             let mgr = mgr_for_progress.clone();
             if let Err(e) = tokio::spawn(async move { mgr.update_progress().await }).await {
                 tracing::error!("Progress update panicked: {}", e);
@@ -212,11 +222,20 @@ pub(crate) fn spawn_maintenance_loops(
         }
     });
 
-    const EVENT_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+    const EVENT_SAVE_SPACING: Duration = Duration::from_secs(1);
+    const EVENT_SAVE_GATHER: Duration = Duration::from_millis(20);
     let mgr_for_save = manager.clone();
     let mut events = mgr_for_save.subscribe_events();
     let auto_save_task = tokio::spawn(async move {
         let mut events_open = true;
+        let mut last_save: Option<tokio::time::Instant> = None;
+        let save_delay = |last_save: Option<tokio::time::Instant>| {
+            last_save.map_or(EVENT_SAVE_GATHER, |at| {
+                EVENT_SAVE_SPACING
+                    .saturating_sub(at.elapsed())
+                    .max(EVENT_SAVE_GATHER)
+            })
+        };
         loop {
             let notified = mgr_for_save.task_mutation_notified();
             tokio::pin!(notified);
@@ -226,7 +245,7 @@ pub(crate) fn spawn_maintenance_loops(
             if idle {
                 tokio::select! {
                     _ = mgr_for_save.wait_for_save_request() => {
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                        tokio::time::sleep(save_delay(last_save)).await;
                     }
                     _ = notified => {
                         continue;
@@ -236,7 +255,7 @@ pub(crate) fn spawn_maintenance_loops(
                             events_open = false;
                             continue;
                         }
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                        tokio::time::sleep(save_delay(last_save)).await;
                         while events.try_recv().is_ok() {}
                     }
                 }
@@ -244,14 +263,14 @@ pub(crate) fn spawn_maintenance_loops(
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                     _ = mgr_for_save.wait_for_save_request() => {
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                        tokio::time::sleep(save_delay(last_save)).await;
                     }
                     received = events.recv(), if events_open => {
                         if let Err(tokio::sync::broadcast::error::RecvError::Closed) = received {
                             events_open = false;
                             continue;
                         }
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                        tokio::time::sleep(save_delay(last_save)).await;
                         while events.try_recv().is_ok() {}
                     }
                 }
@@ -260,6 +279,7 @@ pub(crate) fn spawn_maintenance_loops(
                 continue;
             }
             let mgr = mgr_for_save.clone();
+            last_save = Some(tokio::time::Instant::now());
             match tokio::spawn(async move { mgr.save_session().await }).await {
                 Ok(Err(e)) => tracing::warn!("Auto-save session failed: {}", e),
                 Err(e) => tracing::error!("Auto-save session panicked: {}", e),

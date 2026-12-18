@@ -2033,12 +2033,15 @@ fn save_routing_state_file(
     }
     static WRITE_LOCK: Mutex<()> = Mutex::new(());
     let _write = WRITE_LOCK.lock();
+    if std::fs::read(path).is_ok_and(|saved| saved == data.as_bytes()) {
+        return Ok(written);
+    }
     let temporary = path.with_extension("tmp");
     {
         let mut file = std::fs::File::create(&temporary)?;
         use std::io::Write;
         file.write_all(data.as_bytes())?;
-        file.sync_all()?;
+        risuko_util::flush::order(&file)?;
     }
     std::fs::rename(&temporary, path)?;
     Ok(written)

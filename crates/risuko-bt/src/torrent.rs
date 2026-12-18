@@ -47,6 +47,8 @@ const DEFAULT_MAX_OUTSTANDING_PER_PEER: usize = 6;
 const DEFAULT_ADAPTIVE_MAX_OUTSTANDING_PER_PEER: usize = 500;
 const ABSOLUTE_MAX_OUTSTANDING_PER_PEER: usize = 500;
 const TORRENT_REQUEST_BUDGET: usize = 2048;
+const MAX_TORRENT_REQUEST_BUDGET: usize = 16 * 1024;
+const REQUEST_BUDGET_SECS: f32 = 0.25;
 const DEFAULT_MAX_PEERS: usize = 100;
 const MAX_PENDING_DIALS: usize = 48;
 const PRIORITY_DIAL_RESERVE: usize = 12;
@@ -129,6 +131,11 @@ const WEBSEED_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSEED_RETRY_BASE: Duration = Duration::from_secs(5);
 const WEBSEED_RETRY_MAX: Duration = Duration::from_secs(600);
 const MAX_QUEUED_DISK_BYTES: u64 = 64 * 1024 * 1024;
+const FIRST_QUEUED_DISK_BYTES: u64 = 16 * 1024 * 1024;
+const DISK_STALL: Duration = Duration::from_millis(50);
+const PEER_EVENT_SLOTS: usize = 256;
+const ENDGAME_TICK: Duration = Duration::from_millis(100);
+const FRESH_RATE_WINDOW: Duration = Duration::from_millis(200);
 
 pub struct TorrentInit {
     pub meta: TorrentMeta,
@@ -152,6 +159,7 @@ pub struct TorrentInit {
     pub tracker_source_addr: Option<SocketAddr>,
     pub blocklist: Arc<RwLock<BlockList>>,
     pub conn_budget: Arc<super::conn_budget::ConnBudget>,
+    pub state_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -467,11 +475,9 @@ pub async fn spawn(
         init.only_files.as_deref(),
     );
     let left_bytes = PieceTracker::bytes_of(&init.lengths, |i| wanted[i]);
-    let stats = Arc::new(Mutex::new(TorrentStats::initial(
-        init.lengths.total_length(),
-        left_bytes,
-        file_lens,
-    )));
+    let mut initial = TorrentStats::initial(init.lengths.total_length(), left_bytes, file_lens);
+    initial.state_signal = init.state_signal.clone();
+    let stats = Arc::new(Mutex::new(initial));
     let meta_arc = Arc::new(init.meta.clone());
     let metadata_swap = MetadataSlot::new(Some(meta_arc));
     let upload_only_flag = Arc::new(AtomicBool::new(false));
@@ -841,8 +847,15 @@ fn holepunch_supported(private: bool, utp: Option<&Arc<UtpSocket>>, listen_port:
 
 #[derive(Default, Debug)]
 struct OutstandingRequests {
-    entries: HashMap<(u32, u32), u32>,
+    entries: HashMap<(u32, u32), Asked>,
     by_piece: HashMap<u32, u32>,
+    next_order: u64,
+}
+
+#[derive(Debug)]
+struct Asked {
+    length: u32,
+    order: u64,
 }
 
 impl OutstandingRequests {
@@ -855,9 +868,25 @@ impl OutstandingRequests {
     }
 
     fn insert(&mut self, piece: u32, begin: u32, length: u32) {
-        if self.entries.insert((piece, begin), length).is_none() {
+        let order = self.next_order;
+        self.next_order += 1;
+        if self
+            .entries
+            .insert((piece, begin), Asked { length, order })
+            .is_none()
+        {
             *self.by_piece.entry(piece).or_insert(0) += 1;
         }
+    }
+
+    fn newest_first(&self) -> Vec<(u32, u32, u32)> {
+        let mut asked: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(&(piece, begin), asked)| (asked.order, (piece, begin, asked.length)))
+            .collect();
+        asked.sort_unstable_by_key(|&(order, _)| std::cmp::Reverse(order));
+        asked.into_iter().map(|(_, request)| request).collect()
     }
 
     fn contains_chunk(&self, piece: u32, begin: u32) -> bool {
@@ -865,7 +894,11 @@ impl OutstandingRequests {
     }
 
     fn remove_exact(&mut self, piece: u32, begin: u32, length: u32) -> bool {
-        if self.entries.get(&(piece, begin)) != Some(&length) {
+        if self
+            .entries
+            .get(&(piece, begin))
+            .is_none_or(|asked| asked.length != length)
+        {
             return false;
         }
         self.entries.remove(&(piece, begin));
@@ -874,7 +907,7 @@ impl OutstandingRequests {
     }
 
     fn remove_chunk(&mut self, piece: u32, begin: u32) -> Option<(u32, u32, u32)> {
-        let length = self.entries.remove(&(piece, begin))?;
+        let length = self.entries.remove(&(piece, begin))?.length;
         self.dec_piece(piece);
         Some((piece, begin, length))
     }
@@ -884,9 +917,9 @@ impl OutstandingRequests {
             return Vec::new();
         };
         let mut removed = Vec::with_capacity(count as usize);
-        self.entries.retain(|&(p, b), &mut l| {
+        self.entries.retain(|&(p, b), asked| {
             if p == piece {
-                removed.push((p, b, l));
+                removed.push((p, b, asked.length));
                 false
             } else {
                 true
@@ -897,7 +930,10 @@ impl OutstandingRequests {
 
     fn drain_all(&mut self) -> Vec<(u32, u32, u32)> {
         self.by_piece.clear();
-        self.entries.drain().map(|((p, b), l)| (p, b, l)).collect()
+        self.entries
+            .drain()
+            .map(|((p, b), asked)| (p, b, asked.length))
+            .collect()
     }
 
     #[cfg(test)]
@@ -925,7 +961,7 @@ impl PartialEq<Vec<(u32, u32, u32)>> for OutstandingRequests {
         }
         other
             .iter()
-            .all(|&(p, b, l)| self.entries.get(&(p, b)) == Some(&l))
+            .all(|&(p, b, l)| self.entries.get(&(p, b)).is_some_and(|a| a.length == l))
     }
 }
 
@@ -943,8 +979,11 @@ struct Peer {
     delivered_window: u32,
     window_start: Instant,
     delivered_since_growth: usize,
+    turnover: usize,
     slow_start: bool,
     slow_start_rate: f32,
+    chunk_rate: f32,
+    waiting_since: Instant,
     connected_at: Instant,
     optimistic_tried: bool,
 
@@ -1054,8 +1093,11 @@ impl Peer {
             delivered_window: 0,
             window_start: Instant::now(),
             delivered_since_growth: 0,
+            turnover: max_outstanding,
             slow_start: max_outstanding < pipeline_cap,
             slow_start_rate: 0.0,
+            chunk_rate: 0.0,
+            waiting_since: connected_at,
             connected_at,
             optimistic_tried: false,
             snubbing: false,
@@ -1109,6 +1151,30 @@ impl Peer {
 }
 
 impl Peer {
+    fn note_request(&mut self, piece: u32, begin: u32, length: u32) {
+        if self.outstanding.is_empty() {
+            self.waiting_since = Instant::now();
+            self.window_start = self.waiting_since;
+            self.delivered_window = 0;
+        }
+        self.outstanding.insert(piece, begin, length);
+        self.last_piece = Some(piece);
+    }
+
+    fn finish_secs(&self, queued: usize, now: Instant) -> f32 {
+        if queued == 0 {
+            return 0.0;
+        }
+        let silent = now.duration_since(self.waiting_since).as_secs_f32();
+        let window = now.duration_since(self.window_start);
+        let rate = if window >= FRESH_RATE_WINDOW {
+            (self.delivered_window as f32 / window.as_secs_f32()).min(self.chunk_rate)
+        } else {
+            self.chunk_rate
+        };
+        queued as f32 / rate.max(1.0) + silent
+    }
+
     fn shrink_window(&mut self, floor: usize, cap: usize) {
         let peer_cap = self.reqq_cap.unwrap_or(cap).min(cap);
         self.max_outstanding = shrink_pipeline(self.max_outstanding, floor.min(peer_cap));
@@ -1254,6 +1320,7 @@ struct VerifyResult {
     from_webseed: bool,
     hash_conflict: bool,
     contributors: Vec<IpAddr>,
+    senders: Vec<u32>,
     failed_copy: Option<Arc<Vec<ChunkDigest>>>,
     culprits: Vec<IpAddr>,
 }
@@ -1381,17 +1448,68 @@ impl CorruptionTracker {
     }
 }
 
+#[derive(Default)]
+struct SpareBuffers {
+    free: Vec<bytes::BytesMut>,
+    never_taken: usize,
+}
+
+#[derive(Default)]
+struct PieceBuffers(Mutex<SpareBuffers>);
+
+impl PieceBuffers {
+    fn take(&self, len: usize, has_padding: bool) -> bytes::BytesMut {
+        let spare = {
+            let mut spares = self.0.lock();
+            let spare = spares.free.pop();
+            spares.never_taken = spares.never_taken.min(spares.free.len());
+            spare
+        };
+        match spare {
+            Some(mut spare) if spare.len() == len => {
+                if has_padding {
+                    spare.fill(0);
+                }
+                spare
+            }
+            _ => bytes::BytesMut::zeroed(len),
+        }
+    }
+
+    fn give_back(&self, piece: bytes::Bytes) {
+        if let Ok(piece) = piece.try_into_mut() {
+            self.0.lock().free.push(piece);
+        }
+    }
+
+    fn drop_unused(&self) {
+        let mut spares = self.0.lock();
+        let needed = spares.free.len().saturating_sub(spares.never_taken);
+        let surplus = spares.free.split_off(needed);
+        spares.never_taken = spares.free.len();
+        drop(spares);
+        drop(surplus);
+    }
+}
+
 struct DiskQueue {
+    buffers: Arc<PieceBuffers>,
     tasks: tokio::task::JoinSet<VerifyResult>,
     sizes: HashMap<tokio::task::Id, u64>,
     queued_bytes: u64,
     limit: u64,
+    most: u64,
+    progressed_at: Instant,
     write_failures: u32,
     halted: Option<String>,
 }
 
-fn disk_queue_limit(piece_length: u32) -> u64 {
-    MAX_QUEUED_DISK_BYTES.max(u64::from(piece_length).saturating_mul(3))
+fn disk_queue_limits(piece_length: u32) -> (u64, u64) {
+    let least = u64::from(piece_length).saturating_mul(3);
+    (
+        FIRST_QUEUED_DISK_BYTES.max(least),
+        MAX_QUEUED_DISK_BYTES.max(least),
+    )
 }
 
 const MAX_WRITE_FAILURES: u32 = 3;
@@ -1404,12 +1522,20 @@ struct WriteHalt {
 }
 
 impl DiskQueue {
+    #[cfg(test)]
     fn new(limit: u64) -> Self {
+        Self::growing((limit, limit))
+    }
+
+    fn growing((first, most): (u64, u64)) -> Self {
         Self {
+            buffers: Arc::default(),
             tasks: tokio::task::JoinSet::new(),
             sizes: HashMap::new(),
             queued_bytes: 0,
-            limit: limit.max(1),
+            limit: first.max(1),
+            most: most.max(1),
+            progressed_at: Instant::now(),
             write_failures: 0,
             halted: None,
         }
@@ -1462,8 +1588,27 @@ impl DiskQueue {
         F: std::future::Future<Output = VerifyResult> + Send + 'static,
     {
         let id = self.tasks.spawn(task).id();
+        if self.sizes.is_empty() {
+            self.progressed_at = Instant::now();
+        }
         self.sizes.insert(id, bytes);
         self.queued_bytes += bytes;
+        self.make_room_for_a_stall();
+    }
+
+    // A disk that is merely slower than the line keeps finishing writes, and more room would not help it
+    fn make_room_for_a_stall(&mut self) {
+        if self.queued_bytes >= self.limit / 2 && self.progressed_at.elapsed() >= DISK_STALL {
+            self.limit = self.limit.saturating_mul(2).min(self.most);
+            self.progressed_at = Instant::now();
+        }
+    }
+
+    fn request_budget(&self, budget: usize) -> usize {
+        let chunk = u64::from(super::core::CHUNK_SIZE);
+        let room = self.limit.max(budget as u64 * chunk);
+        let left = room.saturating_sub(self.queued_bytes) / chunk;
+        budget.min(left as usize)
     }
 
     fn is_full(&self) -> bool {
@@ -1485,6 +1630,7 @@ impl DiskQueue {
         if let Some(bytes) = self.sizes.remove(&id) {
             self.queued_bytes -= bytes;
         }
+        self.progressed_at = Instant::now();
         joined.map(|(_, result)| result)
     }
 
@@ -1641,8 +1787,9 @@ impl ChunkSource {
 }
 
 struct PieceAssembly {
-    buf: Vec<u8>,
+    buf: bytes::BytesMut,
     sources: Vec<Option<ChunkSource>>,
+    senders: Vec<u32>,
     completed: bool,
 }
 
@@ -1819,7 +1966,7 @@ async fn torrent_loop(
     };
     let mut tracker_tasks = TrackerPollers::idle();
 
-    let (peer_event_tx, mut peer_event_rx) = mpsc::channel::<(u32, PeerEvent)>(8192);
+    let (peer_event_tx, mut peer_event_rx) = mpsc::channel::<(u32, PeerEvent)>(PEER_EVENT_SLOTS);
     let mut conn_lease = super::conn_budget::BudgetLease::new(init.conn_budget.clone());
 
     let mut peers: HashMap<u32, Peer> = HashMap::new();
@@ -1846,6 +1993,8 @@ async fn torrent_loop(
     let mut paused = false;
     let mut tick = interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut endgame_tick = interval(ENDGAME_TICK);
+    endgame_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_tick = Instant::now();
     let mut last_keepalive = Instant::now();
     let mut last_peer_snapshot = Instant::now()
@@ -1867,12 +2016,13 @@ async fn torrent_loop(
     };
     let mut last_pex = Instant::now();
     let mut bytes_this_tick = (0u64, 0u64);
+    let mut budget = TORRENT_REQUEST_BUDGET;
     let upload_tick: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let mut corruption = CorruptionTracker::new(init.hash_fail_ban_strikes);
     let failed_copies = corruption.copies_handle();
     let mut seen_ban_revision = blocklist.read().ban_revision();
     let mut dial_failures: HashMap<SocketAddr, u8> = HashMap::new();
-    let mut write_tasks = DiskQueue::new(disk_queue_limit(lengths.piece_length()));
+    let mut write_tasks = DiskQueue::growing(disk_queue_limits(lengths.piece_length()));
     if let Some(error) = &selection_error {
         write_tasks.halt(error.clone());
         stats.lock().set_error(error.clone(), true);
@@ -2533,6 +2683,8 @@ async fn torrent_loop(
                                     write_tasks.halt(msg);
                                 }
                             }
+                        } else if storage.owns_a_file() {
+                            stats.lock().set_files_created();
                         }
                         scanning = false;
                         stats.lock().left_bytes = piece_tracker.bytes_left();
@@ -2570,6 +2722,7 @@ async fn torrent_loop(
                 }
             }
             Some((first_pid, first_ev)) = peer_event_rx.recv() => {
+                let awaiting_tick = std::mem::take(&mut choke_dirty);
                 let mut kicked: Vec<u32> = Vec::new();
                 let mut current = Some((first_pid, first_ev));
                 let mut batch_count = 0usize;
@@ -2610,8 +2763,13 @@ async fn torrent_loop(
                     }
                     current = peer_event_rx.try_recv().ok();
                 }
+                if choke_dirty && !paused {
+                    fill_choke_slots(&mut peers, piece_tracker.is_complete(), optimistic_pid);
+                }
+                choke_dirty |= awaiting_tick;
                 if !kicked.is_empty() && !(paused || scanning) && !write_tasks.is_full() {
-                    let mut load = RequestLoad::measure(&peers);
+                    let mut load =
+                        RequestLoad::measure(&peers, write_tasks.request_budget(budget));
                     for pid in kicked {
                         drive_peer_with(
                             pid,
@@ -2655,7 +2813,7 @@ async fn torrent_loop(
                         }
                         if !(paused || scanning) {
                             if !write_tasks.is_full() {
-                                drive_requests(&mut peers, &mut piece_tracker, &mut chunk_tracker, &webseed_inflight);
+                                drive_requests(&mut peers, &mut piece_tracker, &mut chunk_tracker, &webseed_inflight, write_tasks.request_budget(budget));
                             }
                             if let Some(ctx) = webseed_ctx.as_ref() {
                                 schedule_webseed_workers(
@@ -2706,7 +2864,7 @@ async fn torrent_loop(
                     next = write_tasks.try_join_next();
                 }
                 if verified_any && !(paused || scanning) && !write_tasks.is_full() {
-                    drive_requests(&mut peers, &mut piece_tracker, &mut chunk_tracker, &webseed_inflight);
+                    drive_requests(&mut peers, &mut piece_tracker, &mut chunk_tracker, &webseed_inflight, write_tasks.request_budget(budget));
                 }
             }
             result = outbound_tasks.join_next(), if !outbound_tasks.is_empty() => {
@@ -2718,6 +2876,12 @@ async fn torrent_loop(
                 if !paused {
                     drain_backlog!();
                 }
+            }
+            _ = endgame_tick.tick(), if chunk_tracker.endgame()
+                && !(paused || scanning)
+                && !write_tasks.is_full()
+                && peers.values().any(|peer| !peer.outstanding.is_empty()) => {
+                drive_requests(&mut peers, &mut piece_tracker, &mut chunk_tracker, &webseed_inflight, write_tasks.request_budget(budget));
             }
             _ = tick.tick() => {
                 let now = Instant::now();
@@ -2734,6 +2898,8 @@ async fn torrent_loop(
                 }
                 let dt = now.duration_since(last_tick).as_secs_f32().max(0.001);
                 last_tick = now;
+                budget = request_budget(bytes_this_tick.0, dt);
+                write_tasks.buffers.drop_unused();
                 if now.duration_since(last_keepalive) >= Duration::from_secs(90) {
                     last_keepalive = now;
                     for p in peers.values() {
@@ -2996,7 +3162,8 @@ async fn torrent_loop(
                     let RequestLoad {
                         demand,
                         outstanding: outstanding_requests,
-                    } = RequestLoad::measure(&peers);
+                        ..
+                    } = RequestLoad::measure(&peers, budget);
                     let snubbed_peers = peers.values().filter(|peer| peer.snubbing).count();
                     let max_pipeline = peers
                         .values()
@@ -3006,7 +3173,7 @@ async fn torrent_loop(
                     let max_effective_pipeline = peers
                         .values()
                         .filter(|peer| request_peer_eligible(peer))
-                        .map(|peer| effective_request_limit(peer.max_outstanding, demand))
+                        .map(|peer| effective_request_limit(peer.max_outstanding, demand, budget))
                         .max()
                         .unwrap_or(0);
                     tracing::debug!(
@@ -3026,7 +3193,7 @@ async fn torrent_loop(
                         max_pipeline,
                         max_effective_pipeline,
                         reclaimed_requests,
-                        TORRENT_REQUEST_BUDGET,
+                        budget,
                         f64::from(dt) * 1000.0
                     );
                 }
@@ -3037,7 +3204,7 @@ async fn torrent_loop(
                 if !(paused || scanning) {
                     piece_tracker.refresh_order();
                     if !write_tasks.is_full() {
-                        drive_requests(&mut peers, &mut piece_tracker, &mut chunk_tracker, &webseed_inflight);
+                        drive_requests(&mut peers, &mut piece_tracker, &mut chunk_tracker, &webseed_inflight, write_tasks.request_budget(budget));
                     }
                     if let Some(ctx) = webseed_ctx.as_ref() {
                         schedule_webseed_workers(
@@ -4512,41 +4679,46 @@ async fn process_peer_event(
                     peer.downloaded_window += data.len() as u64;
                     peer.downloaded_total += data.len() as u64;
                     peer.delivered_window += 1;
+                    peer.waiting_since = Instant::now();
                     peer.delivered_since_growth = peer.delivered_since_growth.saturating_add(1);
                     let peer_cap = peer.reqq_cap.unwrap_or(pipeline_cap).min(pipeline_cap);
                     let peer_floor = pipeline_floor.min(peer_cap);
                     let window = peer.window_start.elapsed();
+                    if peer.slow_start {
+                        peer.max_outstanding = (peer.max_outstanding + 1).min(peer_cap);
+                    }
                     match pipeline_adjustment(
                         peer.slow_start,
-                        peer.delivered_since_growth,
+                        peer.delivered_since_growth >= peer.turnover,
                         peer.delivered_window,
                         window,
                         peer_floor,
                         peer_cap,
                         peer.max_outstanding,
                     ) {
-                        Some(PipelineAdjustment::SlowStart { target, finished }) => {
+                        Some(PipelineAdjustment::TurnedOver) => {
                             let rate = slow_start_rate(peer.delivered_since_growth, window);
                             let plateau = slow_start_plateaued(peer.slow_start_rate, rate);
+                            let current = peer.max_outstanding;
+                            if plateau {
+                                peer.max_outstanding =
+                                    plateau_target(rate, peer_floor, peer_cap, current);
+                            }
                             tracing::debug!(
                                 target: "diag",
-                                "pipeline SLOW_START pid={pid} addr={} {}->{target} plateau={plateau}",
+                                "pipeline SLOW_START pid={pid} addr={} {current}->{} plateau={plateau}",
                                 peer.addr, peer.max_outstanding
                             );
+                            peer.slow_start = !plateau && peer.max_outstanding < peer_cap;
                             peer.slow_start_rate = rate;
+                            peer.chunk_rate = rate;
+                            peer.turnover = peer.max_outstanding;
                             peer.delivered_since_growth = 0;
                             peer.delivered_window = 0;
                             peer.window_start = Instant::now();
-                            if plateau {
-                                peer.slow_start = false;
-                            } else {
-                                peer.max_outstanding = target;
-                                if finished {
-                                    peer.slow_start = false;
-                                }
-                            }
                         }
                         Some(PipelineAdjustment::Rate { target }) => {
+                            peer.chunk_rate = peer.delivered_window as f32 / window.as_secs_f32();
                             let current = peer.max_outstanding;
                             if target != current {
                                 tracing::debug!(
@@ -4568,17 +4740,19 @@ async fn process_peer_event(
                     }
 
                     let source_ip = peer.addr.ip();
-                    let assembly = piece_assemblies
-                        .entry(index)
-                        .or_insert_with(|| PieceAssembly {
-                            buf: vec![0u8; piece_len as usize],
-                            sources: chunk_tracker
-                                .padding_chunks(vpi)
+                    let assembly = piece_assemblies.entry(index).or_insert_with(|| {
+                        let padding = chunk_tracker.padding_chunks(vpi);
+                        let has_padding = padding.contains(&true);
+                        PieceAssembly {
+                            buf: write_tasks.buffers.take(piece_len as usize, has_padding),
+                            sources: padding
                                 .into_iter()
                                 .map(|pad| pad.then_some(ChunkSource::Padding))
                                 .collect(),
+                            senders: Vec::new(),
                             completed: false,
-                        });
+                        }
+                    });
                     let chunk_index = begin / super::core::CHUNK_SIZE;
                     let begin_usz = begin as usize;
                     let end_usz = begin_usz + data.len();
@@ -4588,6 +4762,9 @@ async fn process_peer_event(
                         && matches!(assembly.sources.get(chunk_index as usize), Some(None));
                     if accepted {
                         assembly.sources[chunk_index as usize] = Some(ChunkSource::Peer(source_ip));
+                        if !assembly.senders.contains(&pid) {
+                            assembly.senders.push(pid);
+                        }
                         assembly.buf[begin_usz..end_usz].copy_from_slice(&data);
                         bytes_this_tick.0 += chunk_len as u64;
                     }
@@ -4631,11 +4808,13 @@ async fn process_peer_event(
                         };
                         let failed_copies = failed_copies.cloned();
                         let buf = std::mem::take(&mut assembly.buf);
+                        let senders = std::mem::take(&mut assembly.senders);
                         let poff = lengths.piece_offset(vpi);
                         let storage = storage.clone();
                         let verifier = verifier.clone();
+                        let buffers = write_tasks.buffers.clone();
                         write_tasks.spawn(u64::from(piece_len), async move {
-                            let buf: bytes::Bytes = buf.into();
+                            let buf = buf.freeze();
                             let to_check = buf.clone();
                             let prior = failed_copies
                                 .as_ref()
@@ -4671,13 +4850,14 @@ async fn process_peer_event(
                             }
                             let write_error = if verify_ok {
                                 storage
-                                    .write_at_owned(poff, buf)
+                                    .write_at_owned(poff, buf.clone())
                                     .await
                                     .err()
                                     .map(|e| e.to_string())
                             } else {
                                 None
                             };
+                            buffers.give_back(buf);
                             VerifyResult {
                                 piece_index: index,
                                 write_error,
@@ -4685,6 +4865,7 @@ async fn process_peer_event(
                                 from_webseed: false,
                                 hash_conflict,
                                 contributors,
+                                senders,
                                 failed_copy,
                                 culprits,
                             }
@@ -5012,7 +5193,24 @@ async fn process_verify_result(
         cancel_piece_outstanding(peers, vr.piece_index);
         chunk_tracker.reset_piece(vpi);
         reinterest_holders(peers, vr.piece_index);
+        ask_others_first(peers, vr.piece_index, &vr.senders);
         None
+    }
+}
+
+fn ask_others_first(peers: &mut HashMap<u32, Peer>, piece_index: u32, senders: &[u32]) {
+    let others_have_it = peers.iter().any(|(pid, peer)| {
+        !senders.contains(pid)
+            && request_peer_eligible(peer)
+            && bitfield_has(&peer.bitfield, piece_index)
+    });
+    if !others_have_it {
+        return;
+    }
+    for pid in senders {
+        if let Some(peer) = peers.get_mut(pid) {
+            peer.back_off_piece(piece_index);
+        }
     }
 }
 
@@ -5033,7 +5231,7 @@ async fn finish_if_complete(
             return Some(error);
         }
     }
-    stats.lock().finished = complete && !halted;
+    stats.lock().set_finished(complete && !halted);
     None
 }
 
@@ -6187,23 +6385,31 @@ fn request_peer_eligible(peer: &Peer) -> bool {
         && (!peer.snubbing || peer.outstanding.is_empty())
 }
 
-fn effective_request_limit(adaptive_limit: usize, demand: usize) -> usize {
-    if demand <= TORRENT_REQUEST_BUDGET {
+fn effective_request_limit(adaptive_limit: usize, demand: usize, budget: usize) -> usize {
+    if demand <= budget {
         return adaptive_limit;
     }
-    (adaptive_limit * TORRENT_REQUEST_BUDGET / demand).max(1)
+    (adaptive_limit * budget / demand).max(1)
+}
+
+fn request_budget(delivered_bytes: u64, elapsed_secs: f32) -> usize {
+    let chunks = delivered_bytes as f32 / super::core::CHUNK_SIZE as f32;
+    let wanted = chunks / elapsed_secs.max(0.001) * REQUEST_BUDGET_SECS;
+    (wanted as usize).clamp(TORRENT_REQUEST_BUDGET, MAX_TORRENT_REQUEST_BUDGET)
 }
 
 struct RequestLoad {
     demand: usize,
     outstanding: usize,
+    budget: usize,
 }
 
 impl RequestLoad {
-    fn measure(peers: &HashMap<u32, Peer>) -> Self {
+    fn measure(peers: &HashMap<u32, Peer>, budget: usize) -> Self {
         let mut load = Self {
             demand: 0,
             outstanding: 0,
+            budget,
         };
         for peer in peers.values() {
             if request_peer_eligible(peer) {
@@ -6224,8 +6430,9 @@ fn drive_requests(
     piece_tracker: &mut PieceTracker,
     chunk_tracker: &mut ChunkTracker,
     webseed_inflight: &HashSet<u32>,
+    budget: usize,
 ) {
-    let mut load = RequestLoad::measure(peers);
+    let mut load = RequestLoad::measure(peers, budget);
     let pids: Vec<u32> = peers.keys().copied().collect();
     for pid in pids {
         drive_peer_with(
@@ -6248,13 +6455,13 @@ fn pipeline_bounds(configured: Option<usize>) -> (usize, usize) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PipelineAdjustment {
-    SlowStart { target: usize, finished: bool },
+    TurnedOver,
     Rate { target: usize },
 }
 
 fn pipeline_adjustment(
     slow_start: bool,
-    delivered_since_growth: usize,
+    turned_over: bool,
     delivered_chunks: u32,
     window: Duration,
     floor: usize,
@@ -6262,11 +6469,7 @@ fn pipeline_adjustment(
     current: usize,
 ) -> Option<PipelineAdjustment> {
     if slow_start {
-        let target = pipeline_slow_start_target(delivered_since_growth, current, cap)?;
-        return Some(PipelineAdjustment::SlowStart {
-            target,
-            finished: target >= cap,
-        });
+        return turned_over.then_some(PipelineAdjustment::TurnedOver);
     }
     (window >= PIPELINE_RATE_WINDOW).then(|| PipelineAdjustment::Rate {
         target: pipeline_target(delivered_chunks, window, floor, cap, current),
@@ -6281,16 +6484,10 @@ fn slow_start_plateaued(previous_rate: f32, rate: f32) -> bool {
     previous_rate > 0.0 && rate < previous_rate * PIPELINE_SLOW_START_MIN_GAIN
 }
 
-fn pipeline_slow_start_target(
-    delivered_since_growth: usize,
-    current: usize,
-    cap: usize,
-) -> Option<usize> {
-    if current >= cap || delivered_since_growth < current {
-        return None;
-    }
-    let target = current.saturating_mul(2).min(cap);
-    (target > current).then_some(target)
+fn plateau_target(rate: f32, floor: usize, cap: usize, current: usize) -> usize {
+    ((rate * PIPELINE_TARGET_SECS) as usize)
+        .clamp(floor, cap)
+        .max(current)
 }
 
 fn pipeline_target(
@@ -6646,7 +6843,7 @@ fn drive_peer(
     chunk_tracker: &mut ChunkTracker,
     webseed_inflight: &HashSet<u32>,
 ) {
-    let mut load = RequestLoad::measure(peers);
+    let mut load = RequestLoad::measure(peers, TORRENT_REQUEST_BUDGET);
     drive_peer_with(
         pid,
         peers,
@@ -6662,6 +6859,7 @@ enum PickStage {
     Preferred,
     Partial,
     Rarest,
+    Shared,
     Endgame,
     Done,
 }
@@ -6681,25 +6879,30 @@ fn drive_peer_with(
     webseed_inflight: &HashSet<u32>,
     load: &mut RequestLoad,
 ) {
-    let remaining_request_budget = TORRENT_REQUEST_BUDGET.saturating_sub(load.outstanding);
+    let remaining_request_budget = load.budget.saturating_sub(load.outstanding);
     let Some(peer) = peers.get_mut(&pid) else {
         return;
     };
-    if !request_peer_eligible(peer) || remaining_request_budget == 0 {
+    let endgame = piece_tracker.requestable_remaining() == 0;
+    if !request_peer_eligible(peer) || (remaining_request_budget == 0 && !endgame) {
         return;
     }
     let max_outstanding = if peer.snubbing {
         1
     } else {
-        effective_request_limit(peer.max_outstanding, load.demand)
+        effective_request_limit(peer.max_outstanding, load.demand, load.budget)
     };
     if peer.outstanding.len() >= max_outstanding {
         return;
     }
-    let endgame = piece_tracker.requestable_remaining() == 0;
     chunk_tracker.set_endgame(endgame);
     let choked = peer.peer_choking;
     let mut request_slots = remaining_request_budget;
+    // Pieces that several peers fill at once all stay in memory until the slowest of them delivers
+    let chunks_per_piece =
+        (piece_tracker.lengths().piece_length() / super::core::CHUNK_SIZE) as usize;
+    let takes_whole_pieces = !endgame && max_outstanding >= chunks_per_piece;
+    let mut shared: Vec<u32> = Vec::new();
 
     let mut stage = PickStage::Preferred;
     let mut stage_list: Vec<u32> = if choked {
@@ -6722,7 +6925,10 @@ fn drive_peer_with(
             None => {
                 let next = loop {
                     let index = match stage {
-                        PickStage::Preferred | PickStage::Partial | PickStage::Endgame => {
+                        PickStage::Preferred
+                        | PickStage::Partial
+                        | PickStage::Shared
+                        | PickStage::Endgame => {
                             if let Some(&index) = stage_list.get(stage_idx) {
                                 stage_idx += 1;
                                 index
@@ -6746,7 +6952,6 @@ fn drive_peer_with(
                                 Some(piece) => piece.get(),
                                 None => {
                                     stage = if endgame {
-                                        stage_list.extend(chunk_tracker.contested_pieces());
                                         stage_list.extend(webseed_inflight.iter().copied());
                                         if !stage_list.is_empty() {
                                             let len = stage_list.len();
@@ -6754,7 +6959,8 @@ fn drive_peer_with(
                                         }
                                         PickStage::Endgame
                                     } else {
-                                        PickStage::Done
+                                        stage_list.append(&mut shared);
+                                        PickStage::Shared
                                     };
                                     continue;
                                 }
@@ -6769,6 +6975,15 @@ fn drive_peer_with(
                             .get(&index)
                             .is_some_and(|&until| now < until)
                     {
+                        continue;
+                    }
+                    if takes_whole_pieces
+                        && matches!(stage, PickStage::Partial | PickStage::Rarest)
+                        && chunk_tracker.has_live_requests(index)
+                    {
+                        if stage == PickStage::Partial {
+                            shared.push(index);
+                        }
                         continue;
                     }
                     let Ok(piece) = piece_tracker.lengths().validate_piece(index) else {
@@ -6815,9 +7030,7 @@ fn drive_peer_with(
                     }
                     break;
                 }
-                peer.outstanding
-                    .insert(info.piece_index.get(), info.offset, info.size);
-                peer.last_piece = Some(piece.get());
+                peer.note_request(piece.get(), info.offset, info.size);
                 request_slots -= 1;
                 load.outstanding += 1;
                 current = Some(piece);
@@ -6838,6 +7051,13 @@ fn drive_peer_with(
             }
         }
     }
+    if endgame && !choked && peer.outstanding.len() < max_outstanding {
+        let room = max_outstanding - peer.outstanding.len();
+        take_over_late_chunks(pid, peers, piece_tracker, chunk_tracker, room, load);
+    }
+    let Some(peer) = peers.get_mut(&pid) else {
+        return;
+    };
     if nothing_to_pick
         && peer.outstanding.is_empty()
         && !piece_tracker.any_useful(&peer.bitfield)
@@ -6847,6 +7067,99 @@ fn drive_peer_with(
             .is_ok()
     {
         peer.am_interested = false;
+    }
+}
+
+const TAKE_OVER_MARGIN_SECS: f32 = 0.05;
+const TAKE_OVER_CANDIDATES: usize = 4;
+
+struct LateChunks {
+    owner: u32,
+    chunks: Vec<(u32, u32, u32)>,
+}
+
+fn late_chunks(
+    pid: u32,
+    peers: &HashMap<u32, Peer>,
+    chunk_tracker: &ChunkTracker,
+    room: usize,
+    now: Instant,
+) -> Option<LateChunks> {
+    let me = peers.get(&pid)?;
+    let mine = me.outstanding.len();
+    let soon = me.finish_secs(mine, now) + TAKE_OVER_MARGIN_SECS;
+    let mut owners: Vec<(f32, u32)> = peers
+        .iter()
+        .filter(|&(&owner, _)| owner != pid)
+        .map(|(&owner, peer)| (peer.finish_secs(peer.outstanding.len(), now), owner))
+        .filter(|&(finish, _)| finish > soon)
+        .collect();
+    owners.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    owners
+        .into_iter()
+        .take(TAKE_OVER_CANDIDATES)
+        .find_map(|(_, owner)| {
+            let other = &peers[&owner];
+            let mut held = other.outstanding.newest_first();
+            held.retain(|&(piece, begin, _)| chunk_tracker.asked_of(piece, begin) == Some(owner));
+            let finish = other.finish_secs(held.len(), now);
+            if finish <= soon {
+                return None;
+            }
+            let their_rate = held.len() as f32 / finish;
+            let even = (held.len() as f32 * me.chunk_rate - mine as f32 * their_rate)
+                / (me.chunk_rate + their_rate);
+            let count = (even as usize).max(usize::from(mine == 0)).min(room);
+            held.retain(|&(piece, begin, _)| {
+                bitfield_has(&me.bitfield, piece)
+                    && !me.outstanding.contains_chunk(piece, begin)
+                    && me
+                        .reject_backoff
+                        .get(&piece)
+                        .is_none_or(|&until| now >= until)
+            });
+            held.truncate(count);
+            (!held.is_empty()).then_some(LateChunks {
+                owner,
+                chunks: held,
+            })
+        })
+}
+
+// The owner keeps its request: whichever copy lands first cancels the other
+fn take_over_late_chunks(
+    pid: u32,
+    peers: &mut HashMap<u32, Peer>,
+    piece_tracker: &PieceTracker,
+    chunk_tracker: &mut ChunkTracker,
+    room: usize,
+    load: &mut RequestLoad,
+) {
+    let Some(late) = late_chunks(pid, peers, chunk_tracker, room, Instant::now()) else {
+        return;
+    };
+    let Some(peer) = peers.get_mut(&pid) else {
+        return;
+    };
+    for (index, begin, length) in late.chunks {
+        let Ok(piece) = piece_tracker.lengths().validate_piece(index) else {
+            continue;
+        };
+        let chunk = begin / super::core::CHUNK_SIZE;
+        let Some(prior_state) = chunk_tracker.reassign(piece, chunk, late.owner, pid) else {
+            continue;
+        };
+        let request = Message::Request {
+            index,
+            begin,
+            length,
+        };
+        if peer.cmd_tx.try_send(PeerCommand::Send(request)).is_err() {
+            chunk_tracker.unrequest_chunk(piece, chunk, prior_state);
+            return;
+        }
+        peer.note_request(index, begin, length);
+        load.outstanding += 1;
     }
 }
 
@@ -9391,8 +9704,9 @@ mod tests {
         let mut assemblies = HashMap::from([(
             0,
             PieceAssembly {
-                buf: vec![0; 2 * crate::core::CHUNK_SIZE as usize],
+                buf: bytes::BytesMut::zeroed(2 * crate::core::CHUNK_SIZE as usize),
                 sources: vec![Some(ChunkSource::Peer("192.0.2.9".parse().unwrap())), None],
+                senders: Vec::new(),
                 completed: false,
             },
         )]);
@@ -11408,20 +11722,70 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_slow_start_requires_a_full_successful_turnover() {
-        assert_eq!(pipeline_slow_start_target(5, 6, 256), None);
-        assert_eq!(pipeline_slow_start_target(6, 6, 256), Some(12));
+    fn a_plateau_opens_the_window_to_the_measured_rate_at_once() {
+        assert_eq!(plateau_target(1900.0, 6, 500, 192), 500);
+        assert_eq!(plateau_target(20.0, 6, 500, 24), 80);
+        assert_eq!(plateau_target(1.0, 6, 500, 24), 24);
     }
 
     #[test]
-    fn pipeline_slow_start_doubles_and_clamps_to_probe_or_peer_cap() {
-        assert_eq!(pipeline_slow_start_target(12, 12, 256), Some(24));
-        assert_eq!(pipeline_slow_start_target(24, 24, 256), Some(48));
-        assert_eq!(pipeline_slow_start_target(48, 48, 256), Some(96));
-        assert_eq!(pipeline_slow_start_target(250, 250, 500), Some(500));
-        assert_eq!(pipeline_slow_start_target(6, 6, 10), Some(10));
-        assert_eq!(pipeline_slow_start_target(500, 500, 500), None);
-        assert_eq!(pipeline_slow_start_target(10, 10, 10), None);
+    fn a_reused_piece_buffer_never_shows_old_bytes_as_padding() {
+        let buffers = PieceBuffers::default();
+        let mut first = buffers.take(8, false);
+        first.fill(0xaa);
+        let first = first.freeze();
+        let still_writing = first.clone();
+        buffers.give_back(first);
+        assert!(
+            buffers.0.lock().free.is_empty(),
+            "a buffer in use is not reused"
+        );
+        buffers.give_back(still_writing);
+        assert_eq!(buffers.0.lock().free.len(), 1);
+        assert_eq!(&buffers.take(8, true)[..], &[0; 8]);
+        assert_eq!(buffers.take(4, false).len(), 4);
+    }
+
+    #[test]
+    fn piece_buffers_nobody_took_since_the_last_tick_are_freed() {
+        let buffers = PieceBuffers::default();
+        let free = || buffers.0.lock().free.len();
+        for piece in [(); 4].map(|()| buffers.take(8, false)) {
+            buffers.give_back(piece.freeze());
+        }
+        buffers.drop_unused();
+        assert_eq!(free(), 4, "they were in use during this tick");
+        let piece = buffers.take(8, false);
+        buffers.give_back(piece.freeze());
+        buffers.drop_unused();
+        assert_eq!(free(), 1);
+        buffers.drop_unused();
+        assert_eq!(free(), 0);
+    }
+
+    #[test]
+    fn data_waiting_for_the_disk_counts_against_the_request_budget() {
+        let chunk = u64::from(crate::core::CHUNK_SIZE);
+        let mut queue = DiskQueue::growing((1000 * chunk, 4000 * chunk));
+        assert_eq!(queue.request_budget(2048), 2048);
+        queue.queued_bytes = 900 * chunk;
+        assert_eq!(queue.request_budget(2048), 1148);
+        queue.limit = 4000 * chunk;
+        assert_eq!(queue.request_budget(2048), 2048);
+        queue.queued_bytes = 3500 * chunk;
+        assert_eq!(queue.request_budget(2048), 500);
+    }
+
+    #[test]
+    fn the_request_budget_grows_with_the_delivery_rate() {
+        let per_tick = |chunks: u64| chunks * u64::from(crate::core::CHUNK_SIZE);
+        assert_eq!(request_budget(0, 0.5), TORRENT_REQUEST_BUDGET);
+        assert_eq!(request_budget(per_tick(500), 0.5), TORRENT_REQUEST_BUDGET);
+        assert_eq!(request_budget(per_tick(8000), 0.5), 4000);
+        assert_eq!(
+            request_budget(per_tick(1_000_000), 0.5),
+            MAX_TORRENT_REQUEST_BUDGET
+        );
     }
 
     #[test]
@@ -11447,14 +11811,15 @@ mod tests {
     fn slow_start_and_rate_control_are_mutually_exclusive_per_piece() {
         let elapsed = Duration::from_secs(2);
         assert_eq!(
-            pipeline_adjustment(true, 6, 128, elapsed, 6, 256, 6),
-            Some(PipelineAdjustment::SlowStart {
-                target: 12,
-                finished: false,
-            })
+            pipeline_adjustment(true, false, 128, elapsed, 6, 256, 6),
+            None
         );
         assert_eq!(
-            pipeline_adjustment(false, 64, 128, elapsed, 6, 256, 64),
+            pipeline_adjustment(true, true, 128, elapsed, 6, 256, 12),
+            Some(PipelineAdjustment::TurnedOver)
+        );
+        assert_eq!(
+            pipeline_adjustment(false, true, 128, elapsed, 6, 256, 64),
             Some(PipelineAdjustment::Rate { target: 128 })
         );
     }
@@ -11504,8 +11869,9 @@ mod tests {
         let mut assemblies = HashMap::from([(
             0,
             PieceAssembly {
-                buf: vec![0; piece_length as usize],
+                buf: bytes::BytesMut::zeroed(piece_length as usize),
                 sources: vec![Some(ChunkSource::Peer("192.0.2.9".parse().unwrap())), None],
+                senders: Vec::new(),
                 completed: false,
             },
         )]);
@@ -11522,6 +11888,7 @@ mod tests {
             from_webseed,
             hash_conflict: false,
             contributors: vec!["192.0.2.9".parse().unwrap()],
+            senders: Vec::new(),
             failed_copy: None,
             culprits: Vec::new(),
         };
@@ -11613,6 +11980,7 @@ mod tests {
                 from_webseed: false,
                 hash_conflict: false,
                 contributors: Vec::new(),
+                senders: Vec::new(),
                 failed_copy: None,
                 culprits: Vec::new(),
             },
@@ -11684,6 +12052,7 @@ mod tests {
                 from_webseed: false,
                 hash_conflict: false,
                 contributors: Vec::new(),
+                senders: Vec::new(),
                 failed_copy: None,
                 culprits: Vec::new(),
             },
@@ -11735,6 +12104,7 @@ mod tests {
             from_webseed: false,
             hash_conflict: false,
             contributors: contributors.to_vec(),
+            senders: Vec::new(),
             failed_copy,
             culprits,
         }
@@ -11841,6 +12211,7 @@ mod tests {
             from_webseed: false,
             hash_conflict: true,
             contributors: vec!["192.0.2.9".parse().unwrap()],
+            senders: Vec::new(),
             failed_copy: None,
             culprits: Vec::new(),
         };
@@ -11869,6 +12240,7 @@ mod tests {
             from_webseed: false,
             hash_conflict: false,
             contributors: Vec::new(),
+            senders: Vec::new(),
             failed_copy: None,
             culprits: Vec::new(),
         };
@@ -11908,6 +12280,7 @@ mod tests {
             from_webseed: false,
             hash_conflict: false,
             contributors: Vec::new(),
+            senders: Vec::new(),
             failed_copy: None,
             culprits: Vec::new(),
         };
@@ -11930,11 +12303,12 @@ mod tests {
 
     #[test]
     fn torrent_request_budget_is_shared_in_proportion_to_demand() {
-        assert_eq!(effective_request_limit(256, 256), 256);
-        assert_eq!(effective_request_limit(256, TORRENT_REQUEST_BUDGET), 256);
-        assert_eq!(effective_request_limit(256, 256 + 49 * 6), 256);
-        assert_eq!(effective_request_limit(256, 4 * TORRENT_REQUEST_BUDGET), 64);
-        assert_eq!(effective_request_limit(6, 100 * TORRENT_REQUEST_BUDGET), 1);
+        let budget = TORRENT_REQUEST_BUDGET;
+        assert_eq!(effective_request_limit(256, 256, budget), 256);
+        assert_eq!(effective_request_limit(256, budget, budget), 256);
+        assert_eq!(effective_request_limit(256, 256 + 49 * 6, budget), 256);
+        assert_eq!(effective_request_limit(256, 4 * budget, budget), 64);
+        assert_eq!(effective_request_limit(6, 100 * budget, budget), 1);
     }
 
     #[test]
@@ -12915,6 +13289,136 @@ mod tests {
         let mut peers = HashMap::new();
         peers.insert(1, peer);
         (peers, piece_tracker, chunk_tracker, rx)
+    }
+
+    #[test]
+    fn fast_peers_fill_pieces_of_their_own_while_there_are_enough() {
+        let pieces_asked = |pieces: u32, windows: [usize; 2]| {
+            let lengths = Lengths::new(u64::from(pieces) * 64 * 1024, 64 * 1024).unwrap();
+            let mut pt = PieceTracker::new(lengths);
+            let mut ct = ChunkTracker::new(lengths);
+            let mut lanes = Vec::new();
+            let mut peers = HashMap::new();
+            for (pid, window) in (1..).zip(windows) {
+                let (tx, rx) = mpsc::channel(64);
+                lanes.push(rx);
+                let mut peer =
+                    Peer::connected(test_peer(52_300), tx, 1, window, 64, true, true, None);
+                peer.am_interested = true;
+                peer.peer_choking = false;
+                peer.bitfield = vec![0xff];
+                pt.add_peer_bitfield(&[0xff]);
+                peers.insert(pid, peer);
+            }
+            [1, 2].map(|pid| {
+                drive_peer(pid, &mut peers, &mut pt, &mut ct, &HashSet::new());
+                let asked = peers[&pid].outstanding.newest_first();
+                assert_eq!(asked.len(), windows[pid as usize - 1]);
+                asked
+                    .iter()
+                    .map(|&(piece, _, _)| piece)
+                    .collect::<HashSet<_>>()
+            })
+        };
+        let [first, second] = pieces_asked(4, [6, 6]);
+        assert!(first.is_disjoint(&second));
+        let [first, second] = pieces_asked(3, [6, 6]);
+        assert_eq!(first.intersection(&second).count(), 1, "none left to open");
+        let [first, second] = pieces_asked(4, [6, 2]);
+        assert!(second.is_subset(&first), "a slow peer helps to finish one");
+    }
+
+    fn late_chunk_swarm(
+        held: &[(u32, u32, f32)],
+        pieces: u32,
+    ) -> (
+        HashMap<u32, Peer>,
+        PieceTracker,
+        ChunkTracker,
+        Vec<mpsc::Receiver<PeerCommand>>,
+    ) {
+        let (mut peers, mut pt, mut ct, _rx) = driven_peer(pieces);
+        peers.clear();
+        let mut lanes = Vec::new();
+        let mut next = 0;
+        for &(pid, count, rate) in held {
+            let (tx, rx) = mpsc::channel(256);
+            lanes.push(rx);
+            let mut peer = Peer::connected(test_peer(52_200), tx, 1, 64, 64, true, true, None);
+            peer.am_interested = true;
+            peer.peer_choking = false;
+            peer.bitfield = vec![0xff; pieces.div_ceil(8) as usize];
+            peer.chunk_rate = rate;
+            for _ in 0..count {
+                let piece = pt.lengths().validate_piece(next).unwrap();
+                next += 1;
+                let info = ct.next_chunk(piece, pid).unwrap().info;
+                peer.note_request(piece.get(), info.offset, info.size);
+                pt.mark_in_flight(piece);
+            }
+            peers.insert(pid, peer);
+        }
+        assert_eq!(pt.requestable_remaining(), 0);
+        (peers, pt, ct, lanes)
+    }
+
+    #[test]
+    fn an_idle_peer_takes_the_end_of_the_slowest_queue() {
+        let held = [(1, 30, 10.0), (2, 10, 100.0), (3, 0, 20.0)];
+        let (mut peers, mut pt, mut ct, _lanes) = late_chunk_swarm(&held, 40);
+        drive_peer(3, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        let taken = peers[&3].outstanding.newest_first();
+        assert!((19..=20).contains(&taken.len()), "{}", taken.len());
+        assert!(taken.iter().all(|&(piece, _, _)| (10..30).contains(&piece)));
+        assert_eq!(ct.asked_of(29, 0), Some(3));
+        assert_eq!(
+            ct.asked_of(0, 0),
+            Some(1),
+            "the slow peer is already sending it"
+        );
+
+        drive_peer(3, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        assert_eq!(
+            peers[&3].outstanding.len(),
+            taken.len(),
+            "both now finish together"
+        );
+        drive_peer(2, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        assert!(peers[&2].outstanding.len() > 10);
+    }
+
+    #[test]
+    fn nobody_repeats_chunks_that_are_about_to_arrive() {
+        let held = [(1, 4, 400.0), (2, 4, 400.0), (3, 0, 400.0)];
+        let (mut peers, mut pt, mut ct, _lanes) = late_chunk_swarm(&held, 8);
+        drive_peer(3, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        assert!(peers[&3].outstanding.is_empty());
+    }
+
+    #[test]
+    fn a_peer_that_went_silent_loses_its_chunks() {
+        let held = [(1, 6, 400.0), (2, 0, 50.0)];
+        let (mut peers, mut pt, mut ct, _lanes) = late_chunk_swarm(&held, 6);
+        drive_peer(2, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        assert!(peers[&2].outstanding.is_empty());
+        peers.get_mut(&1).unwrap().waiting_since -= Duration::from_secs(30);
+        drive_peer(2, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        assert!(peers[&2].outstanding.len() >= 5);
+        assert_eq!(peers[&1].outstanding.len(), 6, "a late answer still counts");
+    }
+
+    #[test]
+    fn a_piece_that_failed_its_hash_is_asked_of_someone_else_first() {
+        let (mut peers, _pt, _ct, _lanes) = late_chunk_swarm(&[(1, 1, 10.0), (2, 0, 10.0)], 1);
+        let backed_off =
+            |peers: &HashMap<u32, Peer>, pid| peers[&pid].reject_backoff.contains_key(&0);
+        for peer in peers.values_mut() {
+            peer.bitfield = vec![0xff];
+        }
+        ask_others_first(&mut peers, 0, &[1, 2]);
+        assert!(!backed_off(&peers, 1) && !backed_off(&peers, 2));
+        ask_others_first(&mut peers, 0, &[1]);
+        assert!(backed_off(&peers, 1) && !backed_off(&peers, 2));
     }
 
     #[test]
@@ -15569,12 +16073,41 @@ mod tests {
 
     #[test]
     fn disk_queue_limit_holds_at_least_three_pieces() {
-        assert_eq!(disk_queue_limit(16 * 1024), MAX_QUEUED_DISK_BYTES);
+        assert_eq!(
+            disk_queue_limits(16 * 1024),
+            (FIRST_QUEUED_DISK_BYTES, MAX_QUEUED_DISK_BYTES)
+        );
         let huge = 64 * 1024 * 1024;
-        assert_eq!(disk_queue_limit(huge), 3 * u64::from(huge));
-        let mut queue = DiskQueue::new(disk_queue_limit(huge));
+        let three = 3 * u64::from(huge);
+        assert_eq!(disk_queue_limits(huge), (three, three));
+        let mut queue = DiskQueue::growing(disk_queue_limits(huge));
         queue.queued_bytes = u64::from(huge);
         assert!(!queue.is_full());
+    }
+
+    #[tokio::test]
+    async fn the_disk_queue_grows_while_the_disk_stands_still() {
+        let stalled = || Instant::now().checked_sub(DISK_STALL).unwrap();
+        let mut queue = DiskQueue::growing((100, 300));
+        queue.spawn(60, std::future::pending());
+        queue.spawn(60, std::future::pending());
+        assert_eq!(queue.limit, 100, "the disk may just be busy");
+        for limit in [200, 300, 300] {
+            queue.progressed_at = stalled();
+            queue.spawn(60, std::future::pending());
+            assert_eq!(queue.limit, limit);
+            queue.spawn(0, std::future::pending());
+            assert_eq!(queue.limit, limit, "one step per stalled interval");
+        }
+
+        let mut queue = DiskQueue::growing((100, 300));
+        queue.progressed_at = stalled();
+        queue.spawn(60, std::future::pending());
+        assert_eq!(queue.limit, 100, "an idle queue is not a stall");
+        queue.progressed_at = stalled();
+        queue.queued_bytes = 30;
+        queue.spawn(10, std::future::pending());
+        assert_eq!(queue.limit, 100, "there is room left");
     }
 
     #[test]

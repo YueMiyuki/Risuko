@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use risuko_engine::engine::events::EngineEvent;
 use risuko_engine::standalone::{StandaloneConfig, StandaloneEngine};
+use tokio::sync::broadcast;
 
 use crate::args::{DownloadArgs, PauseArgs, RemoveArgs, ResumeArgs, ServeArgs, StatusArgs};
 use crate::progress;
@@ -107,10 +109,13 @@ pub async fn download(host: &EngineHost, args: DownloadArgs) -> CliResult<()> {
     )
     .await?;
 
+    let events = headless_engine
+        .as_ref()
+        .map(|engine| engine.events.subscribe());
     let mut previous_doh = None;
     // Ctrl+C must still reach the shutdown below so an embedded engine saves its session
     let result = tokio::select! {
-        r = do_download(&client, &args, &mut previous_doh) => r,
+        r = do_download(&client, &args, &mut previous_doh, events) => r,
         _ = crate::signal::shutdown_signal() => {
             eprintln!("\nInterrupted");
             Err("Interrupted".into())
@@ -199,6 +204,7 @@ async fn do_download(
     client: &RpcClient,
     args: &DownloadArgs,
     previous_doh: &mut Option<Map<String, Value>>,
+    events: Option<broadcast::Receiver<EngineEvent>>,
 ) -> CliResult<()> {
     let options = download_options(args);
 
@@ -255,7 +261,7 @@ async fn do_download(
         eprintln!("Download started (GID: {})", gid);
     }
 
-    progress::watch_download(client, &gid, args.json).await
+    progress::watch_download(client, &gid, args.json, events).await
 }
 
 fn absolute_dir(dir: &str) -> String {
@@ -651,7 +657,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            do_download(&client, &args, &mut None),
+            do_download(&client, &args, &mut None, None),
         )
         .await
         .expect("the download did not finish within 30 seconds");

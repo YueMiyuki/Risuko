@@ -265,6 +265,8 @@ pub fn parts_dir_for(root: &Path, info_hash_hex: &str) -> PathBuf {
     root.join(PARTS_DIR).join(info_hash_hex)
 }
 
+const WRITE_LANES: usize = 16;
+
 pub struct FilesystemStorage {
     layout: FileSet,
     piece_length: u64,
@@ -277,6 +279,7 @@ pub struct FilesystemStorage {
     unsynced: Arc<UnsyncedPaths>,
     quota: HandleQuota,
     io_gate: tokio::sync::RwLock<()>,
+    writing: Arc<[Mutex<()>; WRITE_LANES]>,
     dirty: std::sync::atomic::AtomicBool,
     flush_failed: std::sync::atomic::AtomicBool,
     read_cache: super::read_cache::ReadCache,
@@ -315,6 +318,7 @@ impl FilesystemStorage {
             unsynced,
             quota,
             io_gate: tokio::sync::RwLock::new(()),
+            writing: Arc::default(),
             dirty: std::sync::atomic::AtomicBool::new(false),
             flush_failed: std::sync::atomic::AtomicBool::new(false),
             read_cache: super::read_cache::ReadCache::default(),
@@ -575,7 +579,8 @@ impl FilesystemStorage {
             }
             let handle = self.span_handle(span.file_index, true).await?;
             targets.push((span.file_index, Arc::clone(&handle)));
-            jobs.push((handle, span.file_offset, cursor, len));
+            let lane = span.file_index % WRITE_LANES;
+            jobs.push((handle, lane, span.file_offset, cursor, len));
             cursor += len;
         }
         if jobs.is_empty() {
@@ -585,8 +590,11 @@ impl FilesystemStorage {
         #[cfg(test)]
         self.pause_at_write_hold().await;
         let written = buf.len() as u64;
+        let lanes = Arc::clone(&self.writing);
         let res = task::spawn_blocking(move || -> io::Result<()> {
-            for (handle, file_offset, cursor, len) in jobs {
+            for (handle, lane, file_offset, cursor, len) in jobs {
+                // The kernel takes one writer per file at a time and spins while it waits
+                let _turn = lanes[lane].lock();
                 pwrite_all(&handle, file_offset, &buf[cursor..cursor + len])?;
             }
             Ok(())
@@ -719,7 +727,7 @@ impl FilesystemStorage {
         }
         let joins: Vec<_> = handles
             .into_iter()
-            .map(|handle| task::spawn_blocking(move || handle.sync_data()))
+            .map(|handle| task::spawn_blocking(move || risuko_util::flush::sync_data(&handle)))
             .chain(
                 evicted
                     .into_iter()
@@ -746,6 +754,10 @@ impl FilesystemStorage {
     #[cfg(test)]
     pub async fn preallocate(&self) -> Result<(), StorageError> {
         self.preallocate_selected(None).await
+    }
+
+    pub fn owns_a_file(&self) -> bool {
+        self.owned_files.lock().contains(&true)
     }
 
     pub async fn preallocate_selected(
@@ -1105,7 +1117,7 @@ fn sync_path(path: &Path) -> io::Result<()> {
         opts.custom_flags(libc::O_NOFOLLOW);
     }
     match opts.open(path) {
-        Ok(file) => file.sync_data(),
+        Ok(file) => risuko_util::flush::sync_data(&file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }

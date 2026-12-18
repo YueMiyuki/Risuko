@@ -35,6 +35,10 @@ pub fn directional_icon(icon: IconName, rtl: bool) -> IconName {
         IconName::ArrowLeft
     } else if icon == IconName::ArrowLeft {
         IconName::ArrowRight
+    } else if icon == IconName::PanelLeftClose {
+        IconName::PanelRightClose
+    } else if icon == IconName::PanelLeftOpen {
+        IconName::PanelRightOpen
     } else {
         icon
     }

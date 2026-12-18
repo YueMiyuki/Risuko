@@ -1483,6 +1483,7 @@ impl WorkspaceView {
             WorkspaceAction::SelectFilter(flt) => self.select_filter(flt, window, cx),
             WorkspaceAction::SelectSection(sec) => self.select_section(sec, window, cx),
             WorkspaceAction::OpenAbout => self.open_about(cx),
+            WorkspaceAction::ToggleSidebar => self.toggle_sidebar(window, cx),
             WorkspaceAction::ToggleEngineMode => self.toggle_engine_mode(window, cx),
             WorkspaceAction::SelectTask { gid, modifiers } => {
                 self.select_task(gid, modifiers, cx);
@@ -1648,6 +1649,33 @@ impl WorkspaceView {
             modifiers,
         );
         cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_layout = match self.sidebar_layout {
+            SidebarLayout::Collapsed => SidebarLayout::Expanded,
+            SidebarLayout::Expanded => SidebarLayout::Collapsed,
+        };
+        cx.notify();
+        let collapsed = self.sidebar_layout == SidebarLayout::Collapsed;
+        spawn_core_result(
+            &self.core,
+            move |c| async move {
+                c.save_preference(json!({ "sidebar-collapsed": collapsed }), false)
+                    .await
+            },
+            window,
+            cx,
+            |ws, res, w, cx| {
+                ws.sidebar_layout = DesktopConfig::load(&ws.core).sidebar_layout;
+                ws.preferences_view
+                    .update(cx, |v, cx| v.reload_config_snapshot(w, cx));
+                if let Err(e) = res {
+                    toast::error(e, w, cx);
+                }
+                cx.notify();
+            },
+        );
     }
 
     fn toggle_engine_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {

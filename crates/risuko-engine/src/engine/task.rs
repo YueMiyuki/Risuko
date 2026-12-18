@@ -526,6 +526,13 @@ impl DownloadTask {
             .unwrap_or_default()
     }
 
+    pub(crate) fn is_rpc_untrusted(&self) -> bool {
+        self.options
+            .get("risuko-rpc-untrusted")
+            .and_then(super::options::json_bool)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn has_initialized_bt_files(&self) -> bool {
         self.bt_files_initialized || self.completed_length > 0 || !self.bt_file_stamps.is_empty()
     }

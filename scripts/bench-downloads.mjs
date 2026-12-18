@@ -1,0 +1,954 @@
+#!/usr/bin/env node
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import cluster from "node:cluster";
+import { createHash, randomBytes } from "node:crypto";
+import {
+	closeSync,
+	cpSync,
+	createReadStream,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+const SELF = fileURLToPath(import.meta.url);
+const SECRET = "bench";
+const MIB = 1024 * 1024;
+const TORRENT_ARGS = ["--format", "v1", "--piece-size", "1M", "--no-date"];
+const HTTP_PORT = 18931;
+const HTTPS_PORT = 18932;
+const SEED_PORT = 20000;
+const LEECH_PORT = 21000;
+const SOURCE_PORT = 19999;
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+export function smallBody(index) {
+	const digest = createHash("sha512").update(String(index)).digest();
+	return Buffer.concat(Array(16).fill(digest));
+}
+
+export function median(values) {
+	const sorted = [...values].sort((a, b) => a - b);
+	const mid = sorted.length >> 1;
+	return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+export function parseCase(text) {
+	const [kind, size = "1024", seeds = "1"] = text.split(":");
+	const warm = text === "cli:warm";
+	const spec = {
+		name: text,
+		kind,
+		size: warm ? 1 : Number(size),
+		seeds: Number(seeds),
+		warm,
+	};
+	const known = ["http", "https", "queue", "cli", "bt"].includes(kind);
+	if (!known || !(spec.size > 0) || !(spec.seeds > 0)) {
+		throw new Error(`unknown case ${text}`);
+	}
+	return spec;
+}
+
+export function parseUsage(text) {
+	const mac =
+		/([\d.]+) user\s+([\d.]+) sys[\s\S]*?(\d+)\s+maximum resident set size/.exec(
+			text,
+		);
+	if (mac) {
+		return { cpu: Number(mac[1]) + Number(mac[2]), rss: Number(mac[3]) / MIB };
+	}
+	const field = (name) =>
+		Number(new RegExp(`${name}.*: ([\\d.]+)`).exec(text)?.[1]);
+	const cpu = field("User time") + field("System time");
+	return { cpu, rss: field("Maximum resident set size") / 1024 };
+}
+
+export function parseRange(header, total) {
+	const match = /^bytes=(\d+)-(\d*)$/.exec(header ?? "");
+	if (!match) {
+		return { partial: false, start: 0, end: total - 1 };
+	}
+	const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+	return { partial: true, start: Number(match[1]), end };
+}
+
+export function trackerReply(host, firstPort, count) {
+	const peers = Buffer.alloc(count * 6);
+	const octets = host.split(".").map(Number);
+	for (let i = 0; i < count; i++) {
+		peers.set(octets, i * 6);
+		peers.writeUInt16BE(firstPort + i, i * 6 + 4);
+	}
+	const head = Buffer.from(`d8:intervali1800e5:peers${peers.length}:`);
+	return Buffer.concat([head, peers, Buffer.from("e")]);
+}
+
+function serveRequest(dataDir, req, res) {
+	const path = new URL(req.url, "http://localhost").pathname.split("/");
+	if (path[4] === "announce") {
+		const body = trackerReply(path[1], Number(path[2]), Number(path[3]));
+		res.writeHead(200, { "content-length": body.length });
+		res.end(body);
+		return;
+	}
+	const small = path[1] === "small" ? smallBody(path[2]) : null;
+	const file = join(dataDir, basename(path[2] ?? ""));
+	const total = small ? small.length : statSync(file).size;
+	const { partial, start, end } = parseRange(req.headers.range, total);
+	const headers = {
+		"accept-ranges": "bytes",
+		"content-length": end - start + 1,
+		etag: '"bench"',
+	};
+	if (partial) {
+		headers["content-range"] = `bytes ${start}-${end}/${total}`;
+	}
+	res.writeHead(partial ? 206 : 200, headers);
+	if (small) {
+		res.end(small.subarray(start, end + 1));
+	} else {
+		const stream = createReadStream(file, { start, end, highWaterMark: MIB });
+		res.on("close", () => stream.destroy());
+		stream.pipe(res);
+	}
+}
+
+function runFileServer(dataDir, tlsDir) {
+	if (cluster.isPrimary) {
+		for (let i = 0; i < 8; i++) {
+			cluster.fork();
+		}
+		return;
+	}
+	const handler = (req, res) => serveRequest(dataDir, req, res);
+	const options = { keepAliveTimeout: 60_000, noDelay: true };
+	http.createServer(options, handler).listen(HTTP_PORT, "0.0.0.0", 1024);
+	const tls = {
+		key: readFileSync(join(tlsDir, "leaf.key")),
+		cert: readFileSync(join(tlsDir, "leaf.pem")),
+	};
+	https
+		.createServer({ ...options, ...tls }, handler)
+		.listen(HTTPS_PORT, "0.0.0.0", 1024);
+}
+
+function cpuSeconds(pid) {
+	if (process.platform === "linux") {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+		return (Number(fields[11]) + Number(fields[12])) / 100;
+	}
+	const text = execFileSync("ps", ["-o", "cputime=", "-p", String(pid)], {
+		encoding: "utf8",
+	});
+	return text
+		.trim()
+		.split(":")
+		.reduce((sum, part) => sum * 60 + Number(part), 0);
+}
+
+function peakRssMiB(pid) {
+	if (process.platform === "linux") {
+		const status = readFileSync(`/proc/${pid}/status`, "utf8");
+		return Number(/VmHWM:\s+(\d+)/.exec(status)[1]) / 1024;
+	}
+	const out = spawnSync("ps", ["-o", "rss=", "-p", String(pid)], {
+		encoding: "utf8",
+	});
+	return Number(out.stdout.trim()) / 1024;
+}
+
+function accepts(port) {
+	return new Promise((done) => {
+		const socket = connect(port, "127.0.0.1");
+		socket.on("connect", () => done(true)).on("error", () => done(false));
+		socket.on("connect", () => socket.destroy());
+	});
+}
+
+function answersHandshake(port, infoHash) {
+	return new Promise((done) => {
+		const socket = connect(port, "127.0.0.1");
+		const hello = [
+			Buffer.from([19]),
+			Buffer.from("BitTorrent protocol"),
+			Buffer.alloc(8),
+		];
+		hello.push(Buffer.from(infoHash, "hex"), randomBytes(20));
+		socket.on("connect", () => socket.write(Buffer.concat(hello)));
+		socket.on("data", () => socket.destroy(done(true)));
+		socket.on("error", () => done(false)).on("close", () => done(false));
+	});
+}
+
+class Engine {
+	constructor(bin, home, options) {
+		Object.assign(this, {
+			bin,
+			home,
+			options,
+			waiting: new Map(),
+			done: new Map(),
+			id: 0,
+		});
+	}
+
+	async start() {
+		const config =
+			process.platform === "darwin"
+				? join(this.home, "Library/Application Support/app.risuko.Risuko")
+				: join(this.home, ".config/app.risuko.Risuko");
+		mkdirSync(config, { recursive: true });
+		const { rpcPort, dir, port, system = {}, user = {} } = this.options;
+		const defaults = {
+			dir,
+			"rpc-listen-port": rpcPort,
+			"rpc-secret": SECRET,
+			"rpc-secret-initialized": true,
+			"listen-port": port,
+			"dht-listen-port": port + 2000,
+			"bt-enable-upnp": false,
+			"bt-enable-lsd": false,
+			"ed2k-enable-kad": false,
+			"ed2k-enable-upload": false,
+			"ed2k-server": "",
+		};
+		writeFileSync(
+			join(config, "system.json"),
+			JSON.stringify({ ...defaults, ...system }),
+		);
+		writeFileSync(join(config, "user.json"), JSON.stringify(user));
+		const env = { ...process.env, HOME: this.home, ...this.options.env };
+		delete env.XDG_CONFIG_HOME;
+		const log = openSync(join(this.home, "engine.log"), "a");
+		this.child = spawn(this.bin, ["serve", "--rpc-port", String(rpcPort)], {
+			env,
+			stdio: ["ignore", log, log],
+		});
+		closeSync(log);
+		this.exited = new Promise((done) => this.child.on("exit", done));
+		for (let attempt = 0; ; attempt++) {
+			try {
+				this.socket = await this.connect(rpcPort);
+				return this;
+			} catch (error) {
+				if (attempt > 600 || this.child.exitCode !== null) {
+					throw error;
+				}
+				await sleep(50);
+			}
+		}
+	}
+
+	connect(rpcPort) {
+		return new Promise((done, fail) => {
+			const socket = new WebSocket(`ws://127.0.0.1:${rpcPort}/jsonrpc`);
+			socket.onopen = () => done(socket);
+			socket.onerror = () => fail(new Error("RPC is not up"));
+			socket.onmessage = ({ data }) => this.receive(JSON.parse(data));
+		});
+	}
+
+	receive(message) {
+		if (message.method) {
+			const gid = message.params?.[0]?.gid;
+			const event = message.method.replace(/^.*\.on/, "");
+			if (/Complete|Error/.test(event) && !this.done.has(gid)) {
+				this.done.set(gid, { event, at: performance.now() });
+				this.onDone?.();
+			}
+			return;
+		}
+		const { resolve: done, reject: fail } = this.waiting.get(message.id);
+		this.waiting.delete(message.id);
+		if (message.error) {
+			fail(new Error(JSON.stringify(message.error)));
+		} else {
+			done(message.result);
+		}
+	}
+
+	call(method, ...params) {
+		const id = ++this.id;
+		return new Promise((done, fail) => {
+			this.waiting.set(id, { resolve: done, reject: fail });
+			const body = {
+				jsonrpc: "2.0",
+				id,
+				method: `aria2.${method}`,
+				params: [`token:${SECRET}`, ...params],
+			};
+			this.socket.send(JSON.stringify(body));
+		});
+	}
+
+	async finished(gids, timeoutMs) {
+		const deadline = performance.now() + timeoutMs;
+		while (!gids.every((gid) => this.done.has(gid))) {
+			const left = deadline - performance.now();
+			if (left <= 0) {
+				throw new Error("timed out");
+			}
+			await new Promise((done) => {
+				const timer = setTimeout(done, left);
+				this.onDone = () => {
+					clearTimeout(timer);
+					done();
+				};
+			});
+		}
+		for (const gid of gids) {
+			if (this.done.get(gid).event === "DownloadError") {
+				throw new Error(
+					JSON.stringify(await this.call("tellStatus", gid, ["errorMessage"])),
+				);
+			}
+		}
+		return Math.max(...gids.map((gid) => this.done.get(gid).at));
+	}
+
+	async stop(signal = "SIGTERM") {
+		this.socket?.close();
+		this.child.kill(signal);
+		const timer = setTimeout(() => this.child.kill("SIGKILL"), 8000);
+		await this.exited;
+		clearTimeout(timer);
+	}
+}
+
+async function runServers({ bin, work, sizes, seeds }) {
+	const server = spawn(
+		process.execPath,
+		[SELF, "--role", "files", "--work", work],
+		{
+			stdio: ["ignore", "inherit", "inherit"],
+		},
+	);
+	const ready = async () => {
+		for (;;) {
+			const probe = await fetch(`http://127.0.0.1:${HTTP_PORT}/small/0`).catch(
+				() => null,
+			);
+			if (probe?.ok) {
+				return;
+			}
+			await sleep(50);
+		}
+	};
+	const seeding = async (engine) => {
+		for (;;) {
+			const [task] = await engine.call("tellActive", ["seeder", "infoHash"]);
+			if (
+				task?.seeder === "true" &&
+				(await answersHandshake(engine.options.port, task.infoHash))
+			) {
+				return engine;
+			}
+			await sleep(100);
+		}
+	};
+	const seeder = (slot, home) =>
+		new Engine(bin, home, {
+			dir: join(work, "seeded"),
+			port: SEED_PORT + slot,
+			rpcPort: 23000 + slot,
+			system: { "seed-ratio": 0, "seed-time": 0 },
+			user: { "enable-seeding": true, "keep-seeding": true },
+		});
+	await ready();
+	rmSync(join(work, "seeded"), { recursive: true, force: true });
+	const engines = [];
+	for (const [group, size] of sizes.entries()) {
+		const template = join(work, "template");
+		rmSync(template, { recursive: true, force: true });
+		const first = await seeder(group * 100, template).start();
+		const torrent = join(work, `seed-${size}.torrent`);
+		const source = [
+			"--no-conf",
+			"-q",
+			"-d",
+			join(work, "data"),
+			"--check-integrity=true",
+			"--seed-ratio=0",
+		];
+		source.push("--enable-dht=false", `--listen-port=${SOURCE_PORT}`, torrent);
+		const aria = spawn("aria2c", source, { stdio: "ignore" });
+		while (!(await accepts(SOURCE_PORT))) {
+			await sleep(100);
+		}
+		await first.call("addTorrent", readFileSync(torrent, "base64"), []);
+		await (await seeding(first)).stop();
+		aria.kill("SIGKILL");
+		for (let i = 0; i < seeds; i++) {
+			const home = join(work, `seed-${group * 100 + i}`);
+			rmSync(home, { recursive: true, force: true });
+			cpSync(template, home, { recursive: true });
+			engines.push(seeder(group * 100 + i, home));
+		}
+	}
+	for (let i = 0; i < engines.length; i += 8) {
+		await Promise.all(
+			engines.slice(i, i + 8).map(async (engine) => {
+				await engine.start();
+				await engine.call("unpauseAll");
+				await seeding(engine);
+			}),
+		);
+	}
+	process.stdout.write("READY\n");
+	process.stdin.resume();
+	await new Promise((done) => process.stdin.on("end", done));
+	await Promise.all(engines.map((engine) => engine.stop("SIGKILL")));
+	server.kill();
+}
+
+function makeData(bin, work, sizes, swarm, host) {
+	const data = join(work, "data");
+	mkdirSync(data, { recursive: true });
+	for (const size of sizes) {
+		const file = join(data, `blob-${size}`);
+		if (existsSync(file) && statSync(file).size === size * MIB) {
+			continue;
+		}
+		const fd = openSync(file, "w");
+		for (let i = 0; i < size; i++) {
+			writeSync(fd, randomBytes(MIB));
+		}
+		closeSync(fd);
+	}
+	const seeded = [...new Set(swarm.map((spec) => spec.size))];
+	const torrent = (size, out, ...extra) =>
+		execFileSync(
+			bin,
+			[
+				"create-torrent",
+				join(data, `blob-${size}`),
+				"-o",
+				join(work, out),
+				"-f",
+				...extra,
+				...TORRENT_ARGS,
+			],
+			{ stdio: "ignore" },
+		);
+	for (const size of seeded) {
+		torrent(
+			size,
+			`seed-${size}.torrent`,
+			"-a",
+			"http://127.0.0.1:" +
+				HTTP_PORT +
+				"/127.0.0.1/" +
+				SOURCE_PORT +
+				"/1/announce",
+		);
+	}
+	for (const { size, seeds } of swarm) {
+		const first = SEED_PORT + seeded.indexOf(size) * 100;
+		const tracker =
+			"http://" +
+			host +
+			":" +
+			HTTP_PORT +
+			"/" +
+			host +
+			"/" +
+			first +
+			"/" +
+			seeds +
+			"/announce";
+		torrent(size, `leech-${size}-${seeds}.torrent`, "-a", tracker);
+	}
+	return seeded;
+}
+
+function makeCertificates(work, host) {
+	const dir = join(work, "tls");
+	mkdirSync(dir, { recursive: true });
+	const openssl = (...args) =>
+		execFileSync("openssl", args, { cwd: dir, stdio: "ignore" });
+	const key = [
+		"-newkey",
+		"ec",
+		"-pkeyopt",
+		"ec_paramgen_curve:P-256",
+		"-nodes",
+	];
+	openssl(
+		"req",
+		"-x509",
+		...key,
+		"-keyout",
+		"ca.key",
+		"-out",
+		"ca.pem",
+		"-days",
+		"30",
+		"-subj",
+		"/CN=bench ca",
+		"-addext",
+		"basicConstraints=critical,CA:TRUE",
+	);
+	openssl(
+		"req",
+		...key,
+		"-keyout",
+		"leaf.key",
+		"-out",
+		"leaf.csr",
+		"-subj",
+		"/CN=bench",
+	);
+	writeFileSync(
+		join(dir, "ext"),
+		"subjectAltName=IP:" +
+			host +
+			"\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n",
+	);
+	openssl(
+		"x509",
+		"-req",
+		"-in",
+		"leaf.csr",
+		"-CA",
+		"ca.pem",
+		"-CAkey",
+		"ca.key",
+		"-CAcreateserial",
+		"-out",
+		"leaf.pem",
+		"-days",
+		"30",
+		"-extfile",
+		"ext",
+	);
+	return dir;
+}
+
+async function sha256(file) {
+	const hash = createHash("sha256");
+	for await (const chunk of createReadStream(file, { highWaterMark: MIB })) {
+		hash.update(chunk);
+	}
+	return hash.digest("hex");
+}
+
+const TIME = ["/usr/bin/time", process.platform === "darwin" ? "-l" : "-v"];
+
+function runTool(timeout, command, args, env = {}) {
+	return new Promise((done, fail) => {
+		const started = performance.now();
+		const child = spawn(TIME[0], [TIME[1], command, ...args], {
+			stdio: ["ignore", "ignore", "pipe"],
+			env: { ...process.env, ...env },
+			detached: true,
+		});
+		const timer = setTimeout(
+			() => process.kill(-child.pid, "SIGKILL"),
+			timeout,
+		);
+		let text = "";
+		child.stderr.on("data", (chunk) => {
+			text = (text + chunk).slice(-8192);
+		});
+		child.on("error", fail);
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			if (code === 0) {
+				done({
+					secs: (performance.now() - started) / 1000,
+					...parseUsage(text),
+				});
+			} else {
+				fail(
+					new Error(
+						command + (code === null ? " timed out" : ` exited with ${code}`),
+					),
+				);
+			}
+		});
+	});
+}
+
+async function runShortTool(...run) {
+	const [command, args, env = {}] = run.slice(1);
+	const started = performance.now();
+	await new Promise((done, fail) => {
+		const child = spawn(command, args, {
+			stdio: "ignore",
+			env: { ...process.env, ...env },
+		});
+		child.on("error", fail);
+		child.on("exit", (code) =>
+			code === 0 ? done() : fail(new Error(`${command} failed`)),
+		);
+	});
+	const secs = (performance.now() - started) / 1000;
+	return { ...(await runTool(...run)), secs };
+}
+
+async function measureEngine(bench, _spec, add) {
+	const engine = await new Engine(bench.bin, join(bench.work, "home"), {
+		dir: bench.out,
+		port: LEECH_PORT,
+		rpcPort: 22999,
+		env: { SSL_CERT_FILE: join(bench.work, "tls/ca.pem") },
+	}).start();
+	let peak = 0;
+	const sampler =
+		process.platform === "linux"
+			? null
+			: setInterval(() => {
+					peak = Math.max(peak, peakRssMiB(engine.child.pid));
+				}, 250);
+	try {
+		await sleep(300);
+		const cpu = cpuSeconds(engine.child.pid);
+		const started = performance.now();
+		const gids = await add(engine);
+		const at = await engine.finished(gids, bench.timeoutMs);
+		return {
+			secs: (at - started) / 1000,
+			cpu: cpuSeconds(engine.child.pid) - cpu,
+			rss: Math.max(peak, peakRssMiB(engine.child.pid)),
+		};
+	} finally {
+		clearInterval(sampler);
+		await engine.stop();
+	}
+}
+
+async function runCase(bench, tool, spec) {
+	const blob = `blob-${spec.size}`;
+	const scheme = spec.kind === "https" ? "https" : "http";
+	const port = spec.kind === "https" ? HTTPS_PORT : HTTP_PORT;
+	const origin = `${scheme}://${bench.host}:${port}`;
+	const url = `${origin}/blob/${blob}`;
+	const target = join(bench.out, blob);
+	const ca = join(bench.work, "tls/ca.pem");
+	const leech = join(bench.work, `leech-${spec.size}-${spec.seeds}.torrent`);
+	const aria = [
+		"--no-conf",
+		"-q",
+		"-d",
+		bench.out,
+		"--file-allocation=none",
+		"--check-certificate=false",
+	];
+	if (spec.kind === "queue") {
+		const urls = Array.from(
+			{ length: spec.size },
+			(_, i) => `${origin}/small/${i}`,
+		);
+		if (tool === "risuko") {
+			return measureEngine(bench, spec, (engine) =>
+				Promise.all(
+					urls.map((link, i) =>
+						engine.call("addUri", [link], { dir: bench.out, out: String(i) }),
+					),
+				),
+			);
+		}
+		if (tool === "aria2c") {
+			const list = join(bench.work, "urls.txt");
+			writeFileSync(
+				list,
+				urls.map((link, i) => `${link}\n out=${i}`).join("\n"),
+			);
+			return runTool(bench.timeoutMs, "aria2c", [...aria, "-j5", "-i", list]);
+		}
+		return null;
+	}
+	if (spec.kind === "cli") {
+		const link = `${origin}/small/0`;
+		const out = ["-d", bench.out, "-o", "0"];
+		if (tool === "risuko") {
+			const home = join(bench.work, "cli-home");
+			const args = ["download", "--rpc-port", "22998", ...out, link];
+			const overwritten = join(bench.out, "0");
+			if (spec.warm) {
+				await runTool(bench.timeoutMs, bench.bin, args, { HOME: home });
+			}
+			rmSync(overwritten, { force: true });
+			return runShortTool(bench.timeoutMs, bench.bin, args, { HOME: home });
+		}
+		if (tool === "curl") {
+			return runShortTool(bench.timeoutMs, "curl", [
+				"-s",
+				"-o",
+				join(bench.out, "0"),
+				link,
+			]);
+		}
+		return runShortTool(bench.timeoutMs, "aria2c", [
+			...aria,
+			"--allow-overwrite=true",
+			"-o",
+			"0",
+			link,
+		]);
+	}
+	if (spec.kind === "bt") {
+		if (tool === "risuko") {
+			return measureEngine(bench, spec, async (engine) => [
+				await engine.call("addTorrent", readFileSync(leech, "base64"), [], {
+					dir: bench.out,
+				}),
+			]);
+		}
+		if (tool === "aria2c") {
+			return runTool(bench.timeoutMs, "aria2c", [
+				...aria,
+				"--seed-time=0",
+				`--listen-port=${LEECH_PORT + 1}`,
+				"--enable-dht=false",
+				"--enable-peer-exchange=false",
+				leech,
+			]);
+		}
+		return null;
+	}
+	if (tool === "risuko") {
+		return measureEngine(bench, spec, async (engine) => [
+			await engine.call("addUri", [url], { dir: bench.out, out: blob }),
+		]);
+	}
+	if (tool === "curl") {
+		return runTool(bench.timeoutMs, "curl", [
+			"-s",
+			"--cacert",
+			ca,
+			"-o",
+			target,
+			url,
+		]);
+	}
+	return runTool(bench.timeoutMs, "aria2c", [
+		...aria,
+		"-x16",
+		"-s16",
+		"-k1M",
+		"-o",
+		blob,
+		url,
+	]);
+}
+
+async function verify(bench, spec) {
+	if (spec.kind === "queue" || spec.kind === "cli") {
+		const count = spec.kind === "cli" ? 1 : spec.size;
+		for (let i = 0; i < count; i++) {
+			if (!readFileSync(join(bench.out, String(i))).equals(smallBody(i))) {
+				return false;
+			}
+		}
+		return true;
+	}
+	const blob = `blob-${spec.size}`;
+	bench.hashes[blob] ??= await sha256(join(bench.work, "data", blob));
+	return (await sha256(join(bench.out, blob))) === bench.hashes[blob];
+}
+
+function shapeLink({ rtt, loss, mbit }, blockTcp) {
+	const run = (text) =>
+		execFileSync("sh", ["-ec", text], {
+			stdio: ["ignore", "ignore", "inherit"],
+		});
+	const half = rtt / 2;
+	run(
+		"ip netns del bench 2>/dev/null || true; ip link del bench0 2>/dev/null || true",
+	);
+	run(
+		"ip netns add bench; ip link add bench0 type veth peer name bench1 netns bench",
+	);
+	run("ip addr add 10.9.0.1/24 dev bench0; ip link set bench0 up");
+	run(
+		"ip -n bench addr add 10.9.0.2/24 dev bench1; ip -n bench link set bench1 up; ip -n bench link set lo up",
+	);
+	run(
+		"ethtool -K bench0 tso off gso off gro off; ip netns exec bench ethtool -K bench1 tso off gso off gro off",
+	);
+	const rate = mbit ? ` rate ${mbit}mbit` : "";
+	run(
+		"ip netns exec bench tc qdisc add dev bench1 root netem delay " +
+			half +
+			"ms loss " +
+			loss +
+			"%" +
+			rate +
+			" limit 200000",
+	);
+	run(`tc qdisc add dev bench0 root netem delay ${half}ms limit 200000`);
+	if (blockTcp) {
+		run(
+			"ip netns exec bench iptables -A INPUT -i bench1 -p tcp --dport " +
+				SEED_PORT +
+				":" +
+				(SEED_PORT + 999) +
+				" -j REJECT --reject-with tcp-reset",
+		);
+	}
+}
+
+async function main() {
+	const { values } = parseArgs({
+		options: {
+			bin: { type: "string" },
+			"seed-bin": { type: "string" },
+			case: {
+				type: "string",
+				multiple: true,
+				default: ["cli", "queue:1000", "http:1024", "bt:1024:1"],
+			},
+			tool: { type: "string", multiple: true, default: ["risuko"] },
+			runs: { type: "string", default: "5" },
+			timeout: { type: "string", default: "300" },
+			work: { type: "string", default: join(tmpdir(), "risuko-bench") },
+			label: { type: "string", default: "" },
+			json: { type: "string" },
+			link: { type: "string" },
+			utp: { type: "boolean", default: false },
+			role: { type: "string" },
+			spec: { type: "string" },
+		},
+	});
+	const work = resolve(values.work);
+	if (values.role === "files") {
+		return runFileServer(join(work, "data"), join(work, "tls"));
+	}
+	if (values.role === "servers") {
+		return runServers(JSON.parse(values.spec)).catch((error) => {
+			console.error(error);
+			spawnSync("pkill", ["-9", "-P", String(process.pid)]);
+			process.exit(1);
+		});
+	}
+	if (!values.bin) {
+		throw new Error("pass --bin <path to a risuko CLI build>");
+	}
+
+	const specs = values.case.map(parseCase);
+	const blobs = specs.filter((spec) =>
+		["http", "https", "bt"].includes(spec.kind),
+	);
+	const sizes = [...new Set(blobs.map((spec) => spec.size))];
+	const swarm = specs.filter((spec) => spec.kind === "bt");
+	const host = values.link ? "10.9.0.2" : "127.0.0.1";
+	mkdirSync(work, { recursive: true });
+	const seedBin = resolve(values["seed-bin"] ?? values.bin);
+	const seeded = makeData(seedBin, work, sizes, swarm, host);
+	makeCertificates(work, host);
+	if (values.link) {
+		const [rtt, loss = 0, mbit = 0] = values.link.split(",").map(Number);
+		shapeLink({ rtt, loss, mbit }, values.utp);
+	}
+	const bin = resolve(values.bin);
+	const serverSpec = JSON.stringify({
+		bin: seedBin,
+		work,
+		sizes: seeded,
+		seeds: Math.max(0, ...swarm.map((spec) => spec.seeds)),
+	});
+	const command = [
+		process.execPath,
+		SELF,
+		"--role",
+		"servers",
+		"--spec",
+		serverSpec,
+	];
+	if (values.link) {
+		command.unshift("ip", "netns", "exec", "bench");
+	}
+	const servers = spawn(command[0], command.slice(1), {
+		stdio: ["pipe", "pipe", "inherit"],
+	});
+	await new Promise((done, fail) => {
+		servers.stdout.once("data", done);
+		servers.once("exit", () => fail(new Error("the servers did not start")));
+	});
+
+	const bench = {
+		bin,
+		work,
+		host,
+		out: join(work, "out"),
+		hashes: {},
+		timeoutMs: Number(values.timeout) * 1000,
+	};
+	const rows = [];
+	try {
+		for (const spec of specs) {
+			for (const tool of values.tool) {
+				const samples = [];
+				let error = null;
+				for (let i = 0; i < Number(values.runs) && !error; i++) {
+					for (const dir of ["out", "home", "cli-home"]) {
+						rmSync(join(work, dir), { recursive: true, force: true });
+					}
+					mkdirSync(bench.out, { recursive: true });
+					try {
+						const sample = await runCase(bench, tool, spec);
+						if (!sample) {
+							break;
+						}
+						if (!(await verify(bench, spec))) {
+							throw new Error("the downloaded bytes differ");
+						}
+						samples.push(sample);
+					} catch (cause) {
+						error = cause.message;
+					}
+				}
+				if (!samples.length && !error) {
+					continue;
+				}
+				const of = (key) =>
+					samples
+						.map((sample) => sample[key])
+						.filter((value) => value !== undefined);
+				const secs = of("secs");
+				const row = {
+					label: values.label,
+					link: values.link ?? "loopback",
+					utp: values.utp,
+					case: spec.name,
+					tool,
+					runs: samples.length,
+					median: secs.length ? median(secs) : null,
+					min: secs.length ? Math.min(...secs) : null,
+					max: secs.length ? Math.max(...secs) : null,
+					cpu: of("cpu").length ? median(of("cpu")) : null,
+					rss: of("rss").length ? Math.max(...of("rss")) : null,
+					error,
+				};
+				rows.push(row);
+				console.log(JSON.stringify(row));
+			}
+		}
+	} finally {
+		servers.stdin.end();
+		await new Promise((done) => servers.once("exit", done));
+		rmSync(bench.out, { recursive: true, force: true });
+	}
+	if (values.json) {
+		writeFileSync(values.json, `${JSON.stringify(rows, null, "\t")}\n`);
+	}
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === SELF) {
+	await main();
+}

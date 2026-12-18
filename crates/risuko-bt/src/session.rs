@@ -225,6 +225,7 @@ pub struct SessionOptions {
     pub lazy_discovery: bool,
     pub encryption: super::peer::EncryptionPolicy,
     pub p2p_proxy: Option<risuko_http::ProxyConnector>,
+    pub state_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Clone, Debug)]
@@ -933,6 +934,7 @@ impl Session {
             tracker_source_addr: self.tracker_source_addr,
             blocklist: self.blocklist.clone(),
             conn_budget: self.conn_budget.clone(),
+            state_signal: self.opts.state_signal.clone(),
         };
         let mut private_claim = info.private.then(|| {
             PrivateHashClaimGuard::claim(self.dht.lock().clone(), meta.announce_infohashes())

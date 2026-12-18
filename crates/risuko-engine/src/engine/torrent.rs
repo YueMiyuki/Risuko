@@ -33,6 +33,7 @@ pub struct BtTuning {
     pub dht_port: Option<u16>,
     pub dht_routing_state_path: Option<PathBuf>,
     pub p2p_proxy: Option<risuko_http::ProxyConnector>,
+    pub state_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl BtTuning {
@@ -58,7 +59,13 @@ impl BtTuning {
             dht_port: options.dht_listen_port(),
             dht_routing_state_path: None,
             p2p_proxy,
+            state_signal: None,
         }
+    }
+
+    pub fn with_state_signal(mut self, signal: Arc<tokio::sync::Notify>) -> Self {
+        self.state_signal = Some(signal);
+        self
     }
 
     pub fn with_config_dir(mut self, config_dir: &Path) -> Self {
@@ -91,6 +98,7 @@ impl BtTuning {
             lazy_discovery: true,
             encryption: encryption_policy_from_str(self.encryption_policy.as_deref()),
             p2p_proxy: self.p2p_proxy.clone(),
+            state_signal: self.state_signal.clone(),
             dht: self.dht_options(),
             ..Default::default()
         }
@@ -966,6 +974,7 @@ impl TorrentEngine {
             error: stats.error,
             storage_error: stats.storage_error,
             flush_failed: stats.flush_failed,
+            files_created: stats.files_created,
         })
     }
 
@@ -1415,6 +1424,7 @@ pub struct TorrentStats {
     pub error: Option<String>,
     pub storage_error: bool,
     pub flush_failed: bool,
+    pub files_created: bool,
 }
 
 pub use bt::PeerSnapshot;
