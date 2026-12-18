@@ -4280,6 +4280,7 @@ struct SingleBody<'a> {
     part_path: &'a Path,
     record: &'a ResumeMeta,
     completed: &'a Arc<AtomicU64>,
+    received: &'a Arc<AtomicU64>,
     held: Vec<Bytes>,
     held_bytes: usize,
     started: tokio::time::Instant,
@@ -4327,6 +4328,9 @@ impl SingleBody<'_> {
     }
 
     async fn push(&mut self, bytes: Bytes) -> Result<(), String> {
+        // Held bytes are not on the disk yet, but they did arrive, which is what the speed is made of
+        self.received
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         if self.part.is_some() {
             return self.send(bytes).await;
         }
@@ -4633,10 +4637,12 @@ async fn run_single_download(
         }
     }
 
+    let received = Arc::new(AtomicU64::new(completed.load(Ordering::Relaxed)));
     let mut body = SingleBody {
         part_path,
         record: &current,
         completed: &completed,
+        received: &received,
         held: Vec::new(),
         held_bytes: 0,
         started: tokio::time::Instant::now(),
@@ -4649,13 +4655,13 @@ async fn run_single_download(
     }
 
     let speed_cancel = cancel_token.clone();
-    let speed_completed = completed.clone();
+    let speed_received = received.clone();
     let speed_val = speed.clone();
     let speed_total = total.clone();
     let speed_stall = stall.clone();
     let speed_task = tokio::spawn(async move {
         run_speed_tracker(
-            speed_completed,
+            speed_received,
             speed_val,
             speed_total,
             speed_cancel,
@@ -5986,10 +5992,12 @@ mod tests {
             ..Default::default()
         };
         let completed = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicU64::new(0));
         let mut body = SingleBody {
             part_path: &part_path,
             record: &record,
             completed: &completed,
+            received: &received,
             held: Vec::new(),
             held_bytes: 0,
             started: tokio::time::Instant::now(),
@@ -6000,6 +6008,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!part_path.exists());
+        assert_eq!(completed.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            received.load(Ordering::Relaxed),
+            15,
+            "the speed counts bytes as they arrive"
+        );
 
         let paused = body.finish(Err("Download cancelled".to_string())).await;
 

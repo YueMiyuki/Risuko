@@ -1861,6 +1861,53 @@ async fn fetch_single(
     .await
 }
 
+async fn spawn_pausing_server(payload: Arc<Vec<u8>>, pause: std::time::Duration) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                let mut asked = Vec::new();
+                let mut part = [0u8; 1024];
+                while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match stream.read(&mut part).await {
+                        Ok(n) if n > 0 => asked.extend_from_slice(&part[..n]),
+                        _ => return,
+                    }
+                }
+                let len = payload.len();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&payload[..len - 1]).await;
+                let _ = stream.flush().await;
+                tokio::time::sleep(pause).await;
+                let _ = stream.write_all(&payload[len - 1..]).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn bytes_still_held_in_memory_count_toward_the_lowest_speed() {
+    let payload = Arc::new(small_payload(100 * 1024));
+    let pause = std::time::Duration::from_millis(1500);
+    let addr = spawn_pausing_server(payload.clone(), pause).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let limits = vec![
+        ("lowest-speed-limit", json!("1")),
+        ("lowest-speed-limit-timeout", json!("1")),
+        ("max-tries", json!("1")),
+    ];
+
+    let path = fetch_single(addr, &dir, limits).await;
+    let path = path.expect("what arrived a moment ago is not a stall");
+    assert_eq!(std::fs::read(path).unwrap(), *payload);
+}
+
 #[tokio::test]
 async fn an_empty_partial_does_not_outlive_the_download() {
     let payload = Arc::new(small_payload(4000));

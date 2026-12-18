@@ -217,11 +217,29 @@ impl SessionManager {
         if unflushed.iter().any(|lost| finished.contains(&lost.owner)) {
             return Err(SaveError::Unflushed);
         }
-        crate::traits::write_file_in_order(&self.path, data)
+        crate::traits::write_file_in_order_for(&self.path, data, &self.flush_owner())
             .map_err(|e| SaveError::Failed(format!("Failed to write session: {e}")))?;
 
         *last_hash = Some(new_hash);
         Ok(())
+    }
+
+    pub(crate) fn flush_owner(&self) -> String {
+        format!("session:{}", self.path.display())
+    }
+
+    // A save whose flush failed may not be the session on the disk, so the same tasks are written once more
+    pub(crate) fn take_lost_flush(&self) -> Option<String> {
+        let owner = self.flush_owner();
+        let mut failed = self.unflushed().into_iter();
+        let lost = failed.find(|flush| flush.owner == owner)?;
+        self.forget_unflushed(&[owner]);
+        let mut last_hash = self
+            .last_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last_hash = None;
+        Some(lost.error)
     }
 
     // The flush a save shares with other files can fail on their account, so the last save goes through its own file
