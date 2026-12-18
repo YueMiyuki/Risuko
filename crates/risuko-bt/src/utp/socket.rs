@@ -779,8 +779,6 @@ mod tests {
     use super::*;
     use crate::test_util::{eventually, ipv6_loopback_available};
     use std::net::Ipv6Addr;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn loopback_pair() -> (Arc<UtpSocket>, Arc<UtpSocket>) {
@@ -793,17 +791,72 @@ mod tests {
         (a, b)
     }
 
-    struct DelayedRelay {
-        addr: SocketAddr,
-        stopped: Arc<AtomicBool>,
+    #[cfg(not(windows))]
+    type Relay = tokio::task::JoinSet<()>;
+
+    // A throttled runner stretches every short thread sleep, which a busy runtime's timers are spared
+    #[cfg(not(windows))]
+    async fn delayed_relay(
+        target: SocketAddr,
+        one_way: Duration,
+        drop_every: u64,
+    ) -> (SocketAddr, Relay) {
+        let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let far = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        for socket in [&near, &far] {
+            grow_socket_buffers(socket);
+        }
+        let addr = near.local_addr().unwrap();
+        let client = Arc::new(OnceLock::new());
+        let mut tasks = tokio::task::JoinSet::new();
+        for (from, to, outbound) in [(&near, &far, true), (&far, &near, false)] {
+            let (tx, mut rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+            let (from, to) = (from.clone(), to.clone());
+            let seen = client.clone();
+            tasks.spawn(async move {
+                let mut buf = vec![0u8; MAX_DATAGRAM];
+                let mut count = 0u64;
+                loop {
+                    let Ok((n, src)) = from.recv_from(&mut buf).await else {
+                        continue;
+                    };
+                    if outbound {
+                        let _ = seen.set(src);
+                    }
+                    if relay_drops(outbound, drop_every, &mut count) {
+                        continue;
+                    }
+                    let due = tokio::time::Instant::now() + one_way;
+                    let _ = tx.send((due, buf[..n].to_vec()));
+                }
+            });
+            let client = client.clone();
+            tasks.spawn(async move {
+                while let Some((due, datagram)) = rx.recv().await {
+                    tokio::time::sleep_until(due).await;
+                    let to_addr = if outbound {
+                        target
+                    } else {
+                        *client.get().unwrap()
+                    };
+                    let _ = to.send_to(&datagram, to_addr).await;
+                }
+            });
+        }
+        (addr, tasks)
     }
 
-    impl Drop for DelayedRelay {
+    #[cfg(windows)]
+    struct Relay(Arc<std::sync::atomic::AtomicBool>);
+
+    #[cfg(windows)]
+    impl Drop for Relay {
         fn drop(&mut self) {
-            self.stopped.store(true, Ordering::Relaxed);
+            self.0.store(true, Ordering::Relaxed);
         }
     }
 
+    #[cfg(windows)]
     fn relay_socket() -> Arc<std::net::UdpSocket> {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let buffers = socket2::SockRef::from(&socket);
@@ -816,11 +869,17 @@ mod tests {
     }
 
     // Tokio timers fire every 15.6 ms on Windows, which reads as a queue on the path, so threads do the sleeping
-    fn delayed_relay(target: SocketAddr, one_way: Duration, drop_every: u64) -> DelayedRelay {
+    #[cfg(windows)]
+    async fn delayed_relay(
+        target: SocketAddr,
+        one_way: Duration,
+        drop_every: u64,
+    ) -> (SocketAddr, Relay) {
+        use std::time::Instant;
         let (near, far) = (relay_socket(), relay_socket());
         let addr = near.local_addr().unwrap();
         let client = Arc::new(OnceLock::new());
-        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for (from, to, outbound) in [(&near, &far, true), (&far, &near, false)] {
             let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
             let (from, to) = (from.clone(), to.clone());
@@ -835,9 +894,7 @@ mod tests {
                     if outbound {
                         let _ = seen.set(src);
                     }
-                    count += 1;
-                    let noise = count.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
-                    if outbound && drop_every > 0 && noise.is_multiple_of(drop_every) {
+                    if relay_drops(outbound, drop_every, &mut count) {
                         continue;
                     }
                     let _ = tx.send((Instant::now() + one_way, buf[..n].to_vec()));
@@ -856,14 +913,20 @@ mod tests {
                 }
             });
         }
-        DelayedRelay { addr, stopped }
+        (addr, Relay(stopped))
+    }
+
+    fn relay_drops(outbound: bool, drop_every: u64, count: &mut u64) -> bool {
+        *count += 1;
+        let noise = count.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40;
+        outbound && drop_every > 0 && noise.is_multiple_of(drop_every)
     }
 
     async fn relayed_transfer_secs(bytes: usize, one_way: Duration, drop_every: u64) -> f64 {
         let (a, b) = loopback_pair().await;
-        let relay = delayed_relay(b.local_addr(), one_way, drop_every);
+        let (relay, _running) = delayed_relay(b.local_addr(), one_way, drop_every).await;
         let payload: Arc<Vec<u8>> = Arc::new((0..bytes).map(|i| ((i * 31) >> 3) as u8).collect());
-        let mut stream = a.connect(relay.addr).await.unwrap();
+        let mut stream = a.connect(relay).await.unwrap();
         let started = std::time::Instant::now();
         let sent = payload.clone();
         let sender = tokio::spawn(async move {

@@ -496,8 +496,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("risuko-order-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (from, to) = (dir.join("a.tmp"), dir.join("a"));
-        std::fs::write(&from, b"new").unwrap();
-        super::order(&std::fs::File::open(&from).unwrap()).unwrap();
+        let mut file = std::fs::File::create(&from).unwrap();
+        io::Write::write_all(&mut file, b"new").unwrap();
+        super::order(&file).unwrap();
+        drop(file);
         std::fs::rename(&from, &to).unwrap();
         assert!(super::settle_other_devices(&to).is_empty());
         super::settle().unwrap();
