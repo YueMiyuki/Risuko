@@ -24,5 +24,6 @@ tracing = "0.1"
 libc = "0.2"
 
 [dev-dependencies]
+risuko-util = { workspace = true }
 sha2 = "0.11"
 tempfile = "3"

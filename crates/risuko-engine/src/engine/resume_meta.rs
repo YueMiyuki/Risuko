@@ -44,13 +44,6 @@ pub(crate) fn path(part_path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
-// `delete` also removes this file, so a crash never leaves one behind for good
-pub(crate) fn staging_path(part_path: &Path) -> PathBuf {
-    let mut staged = path(part_path).into_os_string();
-    staged.push(".tmp");
-    PathBuf::from(staged)
-}
-
 fn remove_if_present(path: &Path) {
     if let Err(e) = fs::remove_file(path) {
         if e.kind() != io::ErrorKind::NotFound {
@@ -80,7 +73,6 @@ pub(crate) fn save(part_path: &Path, meta: &ResumeMeta) {
 
 pub(crate) fn delete(part_path: &Path) {
     remove_if_present(&path(part_path));
-    remove_if_present(&staging_path(part_path));
 }
 
 pub(crate) fn relocate(old_part: &Path, new_part: &Path) {
@@ -154,12 +146,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("file.bin.part");
         save(&part, &full());
-        std::fs::write(dir.path().join("file.bin.part.resume.tmp"), b"{}").unwrap();
 
         save(&part, &ResumeMeta::default());
 
         assert!(!path(&part).exists());
-        assert!(!dir.path().join("file.bin.part.resume.tmp").exists());
         assert_eq!(load(&part), None);
     }
 

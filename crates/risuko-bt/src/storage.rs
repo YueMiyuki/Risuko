@@ -267,11 +267,13 @@ pub fn parts_dir_for(root: &Path, info_hash_hex: &str) -> PathBuf {
 
 const WRITE_LANES: usize = 16;
 
+pub(crate) type OwnedFiles = Arc<Mutex<Vec<bool>>>;
+
 pub struct FilesystemStorage {
     layout: FileSet,
     piece_length: u64,
     allow_existing_files: bool,
-    owned_files: Arc<Mutex<Vec<bool>>>,
+    owned_files: OwnedFiles,
     handles: Arc<HandleCache>,
     parts_dir: Option<PathBuf>,
     shadowed: Mutex<Vec<bool>>,
@@ -375,8 +377,36 @@ impl FilesystemStorage {
         self
     }
 
-    pub fn allows_existing_files(&self) -> bool {
-        self.allow_existing_files
+    pub fn with_owned_files(self, ranges: &[(u32, u32)]) -> Self {
+        {
+            let mut slots = self.owned_files.lock();
+            for &(first, last) in ranges {
+                let run = (last as usize).saturating_add(1);
+                for slot in slots.iter_mut().take(run).skip(first as usize) {
+                    *slot = true;
+                }
+            }
+        }
+        self
+    }
+
+    pub(crate) fn owned_files(&self) -> OwnedFiles {
+        Arc::clone(&self.owned_files)
+    }
+
+    pub(crate) fn readable_files(&self) -> Option<Vec<bool>> {
+        if self.allow_existing_files {
+            return None;
+        }
+        let shadowed = self.shadowed.lock().clone();
+        let owned = self.owned_files.lock();
+        Some(
+            owned
+                .iter()
+                .zip(shadowed)
+                .map(|(owned, shadowed)| *owned || shadowed)
+                .collect(),
+        )
     }
 
     fn shadow_path(&self, idx: usize) -> Option<PathBuf> {
@@ -1217,6 +1247,30 @@ mod tests {
         ]);
         let top = Value::Dict(vec![(b"info".to_vec(), info)]);
         encode_to_vec(&top)
+    }
+
+    #[tokio::test]
+    async fn a_resumed_storage_reopens_only_the_files_it_made_before() {
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"mine").unwrap();
+        std::fs::write(root.join("sub/b.bin"), b"someone else's").unwrap();
+        let storage = FilesystemStorage::new(&meta.info, &root)
+            .with_allow_existing_files(false)
+            .with_owned_files(&[(0, 0), (7, u32::MAX)]);
+        let only_a: HashSet<usize> = [0].into_iter().collect();
+        storage.preallocate_selected(Some(&only_a)).await.unwrap();
+        assert_eq!(std::fs::metadata(root.join("a.txt")).unwrap().len(), 10);
+
+        let refused = storage.preallocate().await.unwrap_err();
+        assert!(
+            matches!(&refused, StorageError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists),
+            "{refused:?}"
+        );
+        let untouched = std::fs::read(root.join("sub/b.bin")).unwrap();
+        assert_eq!(untouched, b"someone else's");
     }
 
     #[test]

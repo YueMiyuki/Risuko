@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use risuko_util::flush::FailedFlush;
+
 use super::task::{DownloadTask, TaskStatus};
 
 pub const SESSION_FILENAME: &str = "engine-session.json";
@@ -20,10 +22,33 @@ struct RawSessionData {
     tasks: Vec<serde_json::Value>,
 }
 
+pub enum SaveError {
+    Unflushed(Vec<FailedFlush>),
+    Failed(String),
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unflushed(failed) => {
+                let errors: Vec<&str> = failed.iter().map(|f| f.error.as_str()).collect();
+                write!(
+                    f,
+                    "Failed to flush finished downloads: {}",
+                    errors.join("; ")
+                )
+            }
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
 pub struct SessionManager {
     path: PathBuf,
     last_hash: Mutex<Option<u64>>,
     blocked: AtomicBool,
+    #[cfg(test)]
+    pub(crate) failing_flushes: Mutex<Vec<FailedFlush>>,
 }
 
 impl SessionManager {
@@ -33,6 +58,8 @@ impl SessionManager {
             path,
             last_hash: Mutex::new(None),
             blocked: AtomicBool::new(false),
+            #[cfg(test)]
+            failing_flushes: Mutex::new(Vec::new()),
         }
     }
 
@@ -162,12 +189,13 @@ impl SessionManager {
         .map_err(|e| e.to_string())
     }
 
-    pub fn write(&self, data: &[u8]) -> Result<(), String> {
+    // A download that finished on another volume is on the disk before the session calls it done
+    pub fn write(&self, data: &[u8]) -> Result<(), SaveError> {
         if self.blocked.load(Ordering::Relaxed) {
-            return Err(
+            return Err(SaveError::Failed(
                 "engine session was unreadable at startup and could not be moved aside; not overwriting it"
                     .to_string(),
-            );
+            ));
         }
         let new_hash = {
             let mut hasher = DefaultHasher::new();
@@ -183,18 +211,32 @@ impl SessionManager {
             return Ok(());
         }
 
-        risuko_util::flush::settle_other_devices(&self.path)
-            .map_err(|e| format!("Failed to flush finished downloads: {e}"))?;
+        let unflushed = risuko_util::flush::settle_other_devices(&self.path);
+        #[cfg(test)]
+        let unflushed = self.with_failing_flushes(unflushed);
+        if !unflushed.is_empty() {
+            return Err(SaveError::Unflushed(unflushed));
+        }
         crate::traits::write_file_in_order(&self.path, data)
-            .map_err(|e| format!("Failed to write session: {e}"))?;
+            .map_err(|e| SaveError::Failed(format!("Failed to write session: {e}")))?;
 
         *last_hash = Some(new_hash);
         Ok(())
     }
 
     #[cfg(test)]
+    fn with_failing_flushes(&self, mut found: Vec<FailedFlush>) -> Vec<FailedFlush> {
+        let mut forced = self
+            .failing_flushes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        found.append(&mut forced);
+        found
+    }
+
+    #[cfg(test)]
     pub fn save(&self, tasks: &[DownloadTask]) -> Result<(), String> {
-        self.write(&Self::encode(tasks)?)
+        self.write(&Self::encode(tasks)?).map_err(|e| e.to_string())
     }
 }
 

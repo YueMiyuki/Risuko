@@ -346,6 +346,10 @@ impl ConnState {
         self.in_flight
     }
 
+    fn flushed(&self) -> bool {
+        self.send_buf.is_empty() && self.in_flight == 0 && self.resend_count == 0
+    }
+
     fn account_removed(&mut self, p: &OutPacket) {
         if p.need_resend {
             self.resend_count = self.resend_count.saturating_sub(1);
@@ -1763,7 +1767,7 @@ impl AsyncWrite for UtpStream {
         if let Some(kind) = st.error {
             return Poll::Ready(Err(io::Error::from(kind)));
         }
-        if st.send_buf.is_empty() && st.bytes_in_flight() == 0 {
+        if st.flushed() {
             return Poll::Ready(Ok(()));
         }
         st.write_waker = Some(cx.waker().clone());
@@ -1984,6 +1988,18 @@ mod tests {
         st.fill_send_window();
         assert_eq!(st.outbox.len(), 2);
         assert_eq!(UtpHeader::decode(&st.outbox[0]).unwrap().0.seq_nr, 3);
+    }
+
+    #[test]
+    fn flush_waits_for_packets_that_still_need_a_resend() {
+        let shared = connected_initiator();
+        let mut st = shared.state.lock();
+        send_packets(&mut st, 3);
+        st.rto_base = Some(Instant::now() - Duration::from_secs(5));
+        st.check_timers();
+        st.handle_packet(&ack(2, None), &[]);
+        assert_eq!(st.bytes_in_flight(), 0);
+        assert!(st.resend_count > 0 && !st.flushed());
     }
 
     #[test]

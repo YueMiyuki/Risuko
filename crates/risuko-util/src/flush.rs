@@ -47,34 +47,59 @@ pub fn settle() -> io::Result<()> {
     Ok(())
 }
 
+pub struct FailedFlush {
+    pub device: u64,
+    pub error: String,
+}
+
+#[cfg(unix)]
+pub fn device_of(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    path.metadata().ok().map(|found| found.dev())
+}
+
+#[cfg(not(unix))]
+pub fn device_of(_path: &Path) -> Option<u64> {
+    None
+}
+
 // A barrier only orders writes on one device, so a record kept elsewhere has to wait for the rest
 #[cfg(target_os = "macos")]
-pub fn settle_other_devices(record: &Path) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let own = record
-        .parent()
-        .and_then(|dir| dir.metadata().ok())
-        .map(|dir| dir.dev());
-    macos::settle(|device| Some(device) != own)
+pub fn settle_other_devices(record: &Path) -> Vec<FailedFlush> {
+    let own = record.parent().and_then(device_of);
+    let _ = macos::settle(|device| Some(device) != own);
+    macos::take_failed()
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn settle_other_devices(_record: &Path) -> io::Result<()> {
-    Ok(())
+pub fn settle_other_devices(_record: &Path) -> Vec<FailedFlush> {
+    Vec::new()
+}
+
+fn open_parent(path: &Path) -> Option<File> {
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    File::open(parent.unwrap_or(Path::new("."))).ok()
 }
 
 pub fn sync_parent(path: &Path) {
-    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-    if let Ok(directory) = File::open(parent.unwrap_or(Path::new("."))) {
+    if let Some(directory) = open_parent(path) {
         let _ = sync_all(&directory);
     }
 }
 
-// The flush `order` promised on macOS covers the folder as well
+// The flush `order` promised may be over before the rename, so the folder asks for one of its own
+#[cfg(target_os = "macos")]
 pub fn order_parent(path: &Path) {
-    if !cfg!(target_os = "macos") {
+    let waiting =
+        open_parent(path).is_some_and(|directory| macos::settle_later(&directory).is_ok());
+    if !waiting {
         sync_parent(path);
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn order_parent(path: &Path) {
+    sync_parent(path);
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -88,6 +113,8 @@ mod group {
         finished: u64,
         last_ok: u64,
         running: bool,
+        #[cfg(test)]
+        waiting: usize,
     }
 
     #[derive(Default)]
@@ -116,10 +143,18 @@ mod group {
                 if !rounds.running {
                     break;
                 }
+                #[cfg(test)]
+                {
+                    rounds.waiting += 1;
+                }
                 rounds = self
                     .done
                     .wait(rounds)
                     .unwrap_or_else(PoisonError::into_inner);
+                #[cfg(test)]
+                {
+                    rounds.waiting -= 1;
+                }
             }
             rounds.running = true;
             rounds.started += 1;
@@ -136,6 +171,11 @@ mod group {
             self.done.notify_all();
             result
         }
+
+        #[cfg(test)]
+        pub fn waiting(&self) -> usize {
+            self.lock().waiting
+        }
     }
 }
 
@@ -150,6 +190,7 @@ mod macos {
     use std::time::Duration;
 
     use super::group::FlushGroup;
+    use super::FailedFlush;
 
     const SETTLE_TIME: Duration = Duration::from_millis(500);
 
@@ -172,12 +213,14 @@ mod macos {
     #[derive(Default)]
     struct Pending {
         devices: Option<HashMap<u64, Unsettled>>,
+        failed: Vec<FailedFlush>,
         marks: u64,
         settler: bool,
     }
 
     static PENDING: Mutex<Pending> = Mutex::new(Pending {
         devices: None,
+        failed: Vec::new(),
         marks: 0,
         settler: false,
     });
@@ -208,9 +251,11 @@ mod macos {
     fn run_settler() {
         loop {
             std::thread::sleep(SETTLE_TIME);
-            let settled = settle(|_| true);
+            if let Err(error) = settle(|_| true) {
+                tracing::error!("Failed to flush finished downloads: {error}");
+            }
             let mut pending = pending();
-            if settled.is_err() || pending.devices.as_ref().is_none_or(HashMap::is_empty) {
+            if pending.devices.as_ref().is_none_or(HashMap::is_empty) {
                 pending.settler = false;
                 return;
             }
@@ -223,9 +268,32 @@ mod macos {
             .iter()
             .flatten()
             .filter(|(device, _)| wanted(**device))
-            .map(|(_, unsettled)| unsettled.file.clone())
+            .map(|(device, unsettled)| (*device, unsettled.mark, unsettled.file.clone()))
             .collect();
-        files.iter().try_for_each(|file| sync_all(file))
+        let mut settled = Ok(());
+        for (device, mark, file) in files {
+            if let Err(error) = sync_all(&file) {
+                // Kept on the list, a file that cannot be flushed would fail every later call
+                forget(device, mark, &error);
+                settled = settled.and(Err(error));
+            }
+        }
+        settled
+    }
+
+    fn forget(device: u64, mark: u64, error: &io::Error) {
+        let mut pending = pending();
+        if let Some(devices) = &mut pending.devices {
+            devices.retain(|key, unsettled| *key != device || unsettled.mark != mark);
+        }
+        if pending.failed.iter().all(|failed| failed.device != device) {
+            let error = error.to_string();
+            pending.failed.push(FailedFlush { device, error });
+        }
+    }
+
+    pub fn take_failed() -> Vec<FailedFlush> {
+        std::mem::take(&mut pending().failed)
     }
 
     fn fsync(file: &File) -> io::Result<()> {
@@ -254,6 +322,11 @@ mod macos {
         pending().devices.as_ref().map_or(0, HashMap::len)
     }
 
+    #[cfg(test)]
+    pub fn marks() -> u64 {
+        pending().marks
+    }
+
     pub fn sync_all(file: &File) -> io::Result<()> {
         let device = file.metadata()?.dev();
         let covered = pending().marks;
@@ -278,27 +351,44 @@ mod tests {
     fn waiting_files_share_the_next_flush() {
         let group = Arc::new(FlushGroup::default());
         let flushes = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(Barrier::new(8));
-        let threads: Vec<_> = (0..8)
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let (group, flushes) = (group.clone(), flushes.clone());
+            std::thread::spawn(move || {
+                group
+                    .join(|| {
+                        flushes.fetch_add(1, Ordering::SeqCst);
+                        started.send(()).unwrap();
+                        released.recv().unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            })
+        };
+        running.recv().unwrap();
+        let waiters: Vec<_> = (0..7)
             .map(|_| {
-                let (group, flushes, gate) = (group.clone(), flushes.clone(), gate.clone());
+                let (group, flushes) = (group.clone(), flushes.clone());
                 std::thread::spawn(move || {
-                    gate.wait();
                     group
                         .join(|| {
                             flushes.fetch_add(1, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(50));
                             Ok(())
                         })
                         .unwrap();
                 })
             })
             .collect();
-        for thread in threads {
-            thread.join().unwrap();
+        while group.waiting() < 7 {
+            std::thread::yield_now();
         }
-        let flushes = flushes.load(Ordering::SeqCst);
-        assert!((1..=3).contains(&flushes), "{flushes} flushes");
+        release.send(()).unwrap();
+        first.join().unwrap();
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        assert_eq!(flushes.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -351,15 +441,65 @@ mod tests {
         }
     }
 
+    static PENDING_LIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_flush_that_failed_is_reported_once_and_not_tried_again() {
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let unflushable = std::fs::File::from(std::os::fd::OwnedFd::from(socket));
+        // A settler left by another test may take the first failure
+        let reported = (0..2).any(|_| {
+            super::macos::settle_later(&unflushable).unwrap();
+            super::settle().is_err()
+        });
+        assert!(reported, "the failed flush was never reported");
+        assert_eq!(super::macos::unsettled(), 0);
+        super::settle().unwrap();
+        let failed = super::settle_other_devices(std::path::Path::new("/"));
+        assert!(
+            !failed.is_empty(),
+            "the failure was not kept for the session"
+        );
+        assert!(super::settle_other_devices(std::path::Path::new("/")).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_rename_asks_for_a_flush_of_its_own() {
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = std::env::temp_dir().join(format!("risuko-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("a.tmp"), dir.join("a"));
+        std::fs::write(&from, b"new").unwrap();
+        super::order(&std::fs::File::open(&from).unwrap()).unwrap();
+        super::settle().unwrap();
+        std::fs::rename(&from, &to).unwrap();
+        let asked = super::macos::marks();
+        super::order_parent(&to);
+        assert_eq!(super::macos::marks(), asked + 1);
+        super::settle().unwrap();
+        assert_eq!(super::macos::unsettled(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn an_ordered_file_stays_on_the_list_until_a_full_flush() {
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("risuko-order-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (from, to) = (dir.join("a.tmp"), dir.join("a"));
         std::fs::write(&from, b"new").unwrap();
         super::order(&std::fs::File::open(&from).unwrap()).unwrap();
         std::fs::rename(&from, &to).unwrap();
-        super::settle_other_devices(&to).unwrap();
+        assert!(super::settle_other_devices(&to).is_empty());
         super::settle().unwrap();
         #[cfg(target_os = "macos")]
         assert_eq!(super::macos::unsettled(), 0);

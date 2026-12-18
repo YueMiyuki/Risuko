@@ -365,6 +365,8 @@ struct PoolKey {
     tcp_keepalive: Option<Duration>,
     tcp_nodelay: bool,
     http1_only: bool,
+    pool_idle_timeout: Option<Duration>,
+    pool_max_idle_per_host: Option<usize>,
 }
 
 struct ParkedPool {
@@ -392,6 +394,19 @@ fn take_parked(key: &PoolKey) -> Option<PooledClient> {
     Some(parked.remove(found).client)
 }
 
+struct ParkedUntilDropped(u64);
+
+impl Drop for ParkedUntilDropped {
+    fn drop(&mut self) {
+        let expired = {
+            let mut parked = parked_pools();
+            let found = parked.iter().position(|pool| pool.id == self.0);
+            found.map(|at| parked.remove(at))
+        };
+        drop(expired);
+    }
+}
+
 fn park(key: PoolKey, client: PooledClient) {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -407,14 +422,11 @@ fn park(key: PoolKey, client: PooledClient) {
         (parked.len() > MAX_PARKED_POOLS).then(|| parked.remove(0))
     };
     drop(evicted);
+    // Dropped with the task, so a runtime that stops first still lets the pool go
+    let parked = ParkedUntilDropped(id);
     runtime.spawn(async move {
         tokio::time::sleep(PARK_TIME).await;
-        let expired = {
-            let mut parked = parked_pools();
-            let found = parked.iter().position(|pool| pool.id == id);
-            found.map(|at| parked.remove(at))
-        };
-        drop(expired);
+        drop(parked);
     });
 }
 
@@ -590,6 +602,8 @@ impl ClientBuilder {
                 tcp_keepalive: self.tcp_keepalive,
                 tcp_nodelay: self.tcp_nodelay,
                 http1_only: self.http1_only,
+                pool_idle_timeout: self.pool_idle_timeout,
+                pool_max_idle_per_host: self.pool_max_idle_per_host,
             });
         let connector = Connector {
             tls,
@@ -895,24 +909,34 @@ mod tests {
             (root.der().clone(), leaf.der().clone())
         };
         let (root, known) = signed("known");
-        let (_, unknown) = signed("unknown");
-        let mut bundled = RootCertStore::empty();
-        bundled.add(root).unwrap();
+        let (other_root, unknown) = signed("unknown");
+        let trusting = |root: &CertificateDer<'static>| {
+            let mut store = RootCertStore::empty();
+            store.add(root.clone()).unwrap();
+            webpki_verifier(Arc::new(store))
+        };
         let trust = SystemTrust {
-            bundled: webpki_verifier(Arc::new(bundled)),
+            bundled: trusting(&root),
             full: std::sync::OnceLock::new(),
         };
-        let check = |leaf: &CertificateDer<'_>, host: &str| {
+        let check = |trust: &SystemTrust, leaf: &CertificateDer<'_>, host: &str| {
             let host = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
             let now = rustls::pki_types::UnixTime::now();
             trust.verify_server_cert(leaf, &[], &host, &[], now).is_ok()
         };
 
-        assert!(check(&known, &name));
+        assert!(check(&trust, &known, &name));
         assert!(trust.full.get().is_none());
-        assert!(!check(&unknown, &name));
+        assert!(!check(&trust, &unknown, &name));
         assert!(trust.full.get().is_some());
-        assert!(!check(&known, "elsewhere.example"));
+
+        let loaded = SystemTrust {
+            bundled: trusting(&other_root),
+            full: std::sync::OnceLock::from(trusting(&root)),
+        };
+        assert!(check(&loaded, &known, &name));
+        assert!(!check(&loaded, &known, "elsewhere.example"));
+        assert!(!check(&loaded, &unknown, &name));
     }
 
     async fn counting_server() -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
@@ -985,15 +1009,17 @@ mod tests {
         for (wanted, next) in [
             (1, builder()),
             (2, builder().connect_timeout(Duration::from_secs(3))),
+            (3, builder().pool_idle_timeout(Duration::from_secs(5))),
+            (4, builder().pool_max_idle_per_host(1)),
             (
-                3,
+                5,
                 Client::builder().hand_off_connections("http://elsewhere"),
             ),
             (
-                4,
+                6,
                 builder().local_socket_address(([127, 0, 0, 1], 0).into()),
             ),
-            (5, Client::builder()),
+            (7, Client::builder()),
         ] {
             let client = next.build().unwrap();
             fetch_ok(&client, address).await;
@@ -1017,6 +1043,27 @@ mod tests {
         tokio::time::sleep(PARK_TIME + Duration::from_millis(300)).await;
         fetch_ok(&build(), address).await;
         assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_parked_connection_does_not_outlive_its_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let id = runtime.handle().id();
+        let parked_here = || parked_pools().iter().any(|pool| pool.key.runtime == id);
+        runtime.block_on(async {
+            let (address, _opened) = counting_server().await;
+            let client = Client::builder()
+                .hand_off_connections(&*format!("http://{address}"))
+                .build()
+                .unwrap();
+            fetch_ok(&client, address).await;
+        });
+        assert!(parked_here());
+        drop(runtime);
+        assert!(!parked_here());
     }
 
     #[test]

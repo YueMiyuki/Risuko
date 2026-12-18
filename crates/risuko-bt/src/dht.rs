@@ -2033,7 +2033,7 @@ fn save_routing_state_file(
     }
     static WRITE_LOCK: Mutex<()> = Mutex::new(());
     let _write = WRITE_LOCK.lock();
-    if std::fs::read(path).is_ok_and(|saved| saved == data.as_bytes()) {
+    if risuko_util::io::file_holds(path, data.as_bytes()) {
         return Ok(written);
     }
     let temporary = path.with_extension("tmp");
@@ -3484,6 +3484,21 @@ mod tests {
             None
         );
         assert_eq!(recover_transaction_id(b"d1:tnope"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_routing_state_is_not_read_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dht-routing.state");
+        let target = dir.path().join("target");
+        let id = Id20::from_slice(&[1u8; 20]).unwrap();
+        let contacts = vec![(id, "8.8.8.8:6881".parse().unwrap())];
+        save_routing_state_file(&target, &contacts, &SavedIds::default()).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        save_routing_state_file(&path, &contacts, &SavedIds::default()).unwrap();
+        let saved = std::fs::symlink_metadata(&path).unwrap();
+        assert!(saved.file_type().is_file());
     }
 
     #[test]

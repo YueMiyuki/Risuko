@@ -144,6 +144,7 @@ pub struct TorrentInit {
     pub only_files: Option<Vec<usize>>,
     pub verified_files: Vec<super::create::FileStamp>,
     pub allow_existing_files: bool,
+    pub owned_files: Vec<(u32, u32)>,
     pub max_outstanding_per_peer: Option<usize>,
     pub max_peers: Option<usize>,
     pub hash_fail_ban_strikes: Option<u8>,
@@ -413,6 +414,24 @@ fn wanted_pieces(layout: &FileSet, lengths: &Lengths, only_files: Option<&[usize
         }
     }
     wanted
+}
+
+// A piece that reaches into a file this task did not make stays unread, or a client could test what that file holds
+fn readable_pieces(storage: &FilesystemStorage, lengths: &Lengths) -> Option<Vec<bool>> {
+    let files = storage.readable_files()?;
+    let piece_length = lengths.piece_length() as u64;
+    let mut readable = vec![true; lengths.total_pieces() as usize];
+    for (idx, file) in storage.layout().files().iter().enumerate() {
+        if file.padding || file.length == 0 || files.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let first = (file.offset / piece_length) as usize;
+        let last = ((file.offset + file.length - 1) / piece_length) as usize;
+        for flag in readable.iter_mut().take(last + 1).skip(first) {
+            *flag = false;
+        }
+    }
+    Some(readable)
 }
 
 fn selected_file_set(only_files: Option<&[usize]>) -> Option<HashSet<usize>> {
@@ -1887,11 +1906,13 @@ async fn torrent_loop(
     let storage = Arc::new(
         FilesystemStorage::new(&info, &init.root_dir)
             .with_allow_existing_files(init.allow_existing_files)
+            .with_owned_files(&init.owned_files)
             .with_parts_dir(super::storage::parts_dir_for(
                 &init.root_dir,
                 &info_hash.to_hex(),
             )),
     );
+    stats.lock().owned_files = Some(storage.owned_files());
     let mut piece_tracker = PieceTracker::new(lengths).with_order_salt(rand::rng().random::<u64>());
     let mut requested_files = init.only_files.clone();
     let mut selection_error: Option<String> = None;
@@ -1919,10 +1940,12 @@ async fn torrent_loop(
         let info = Arc::clone(&info);
         let stamps = init.verified_files;
         tokio::spawn(async move {
-            if !storage.allows_existing_files() {
+            let readable = readable_pieces(&storage, &lengths);
+            if readable.as_ref().is_some_and(|ok| !ok.contains(&true)) {
                 return;
             }
-            if stamped_files_unchanged(&storage, &info, stamps).await {
+            let whole = readable.is_none_or(|ok| !ok.contains(&false));
+            if whole && stamped_files_unchanged(&storage, &info, stamps).await {
                 mark_all_pieces_found(&lengths, scan_tx).await;
             } else if storage.has_existing_payload_files().await {
                 scan_existing_pieces(&verifier, &storage, &lengths, scan_tx).await;
@@ -5199,12 +5222,18 @@ async fn process_verify_result(
 }
 
 fn ask_others_first(peers: &mut HashMap<u32, Peer>, piece_index: u32, senders: &[u32]) {
-    let others_have_it = peers.iter().any(|(pid, peer)| {
+    let now = Instant::now();
+    let others_can_send_it = peers.iter().any(|(pid, peer)| {
         !senders.contains(pid)
             && request_peer_eligible(peer)
             && bitfield_has(&peer.bitfield, piece_index)
+            && (!peer.peer_choking || peer.remote_allowed_fast.contains(&piece_index))
+            && peer
+                .reject_backoff
+                .get(&piece_index)
+                .is_none_or(|&until| now >= until)
     });
-    if !others_have_it {
+    if !others_can_send_it {
         return;
     }
     for pid in senders {
@@ -7081,6 +7110,7 @@ struct LateChunks {
 fn late_chunks(
     pid: u32,
     peers: &HashMap<u32, Peer>,
+    piece_tracker: &PieceTracker,
     chunk_tracker: &ChunkTracker,
     room: usize,
     now: Instant,
@@ -7117,6 +7147,10 @@ fn late_chunks(
                         .reject_backoff
                         .get(&piece)
                         .is_none_or(|&until| now >= until)
+                    && piece_tracker
+                        .lengths()
+                        .validate_piece(piece)
+                        .is_ok_and(|piece| piece_tracker.is_useful(piece))
             });
             held.truncate(count);
             (!held.is_empty()).then_some(LateChunks {
@@ -7135,7 +7169,8 @@ fn take_over_late_chunks(
     room: usize,
     load: &mut RequestLoad,
 ) {
-    let Some(late) = late_chunks(pid, peers, chunk_tracker, room, Instant::now()) else {
+    let now = Instant::now();
+    let Some(late) = late_chunks(pid, peers, piece_tracker, chunk_tracker, room, now) else {
         return;
     };
     let Some(peer) = peers.get_mut(&pid) else {
@@ -7290,6 +7325,7 @@ async fn scan_existing_pieces(
         .unwrap_or(0)
         .max(1);
     let concurrency = (MAX_SCAN_BYTES / plen_hint).clamp(1, 16);
+    let readable = readable_pieces(storage, lengths);
     let mut set: JoinSet<(Option<u32>, Vec<u8>)> = JoinSet::new();
     let mut spare_bufs: Vec<Vec<u8>> = Vec::with_capacity(concurrency);
     let mut next: u32 = 0;
@@ -7299,6 +7335,12 @@ async fn scan_existing_pieces(
         while next < total && set.len() < concurrency {
             let i = next;
             next += 1;
+            if readable
+                .as_ref()
+                .is_some_and(|ok| !ok.get(i as usize).copied().unwrap_or(false))
+            {
+                continue;
+            }
             let Ok(vpi) = lengths.validate_piece(i) else {
                 continue;
             };
@@ -13408,6 +13450,40 @@ mod tests {
     }
 
     #[test]
+    fn nobody_takes_over_chunks_of_a_file_that_was_deselected() {
+        let held = [(1, 30, 10.0), (2, 0, 100.0)];
+        let (mut peers, mut pt, mut ct, _lanes) = late_chunk_swarm(&held, 30);
+        pt.set_wanted((0..30).map(|piece| piece < 10).collect());
+        drive_peer(2, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        let taken = peers[&2].outstanding.newest_first();
+        assert!(!taken.is_empty());
+        assert!(taken.iter().all(|&(piece, _, _)| piece < 10), "{taken:?}");
+    }
+
+    #[test]
+    fn a_failed_piece_stays_with_its_sender_when_nobody_else_can_send_it() {
+        let (mut peers, _pt, _ct, _lanes) = late_chunk_swarm(&[(1, 1, 10.0), (2, 0, 10.0)], 1);
+        let backed_off =
+            |peers: &HashMap<u32, Peer>, pid| peers[&pid].reject_backoff.contains_key(&0);
+        for peer in peers.values_mut() {
+            peer.bitfield = vec![0xff];
+        }
+        peers.get_mut(&2).unwrap().back_off_piece(0);
+        ask_others_first(&mut peers, 0, &[1]);
+        assert!(!backed_off(&peers, 1), "the other peer is backed off too");
+
+        let other = peers.get_mut(&2).unwrap();
+        other.reject_backoff.clear();
+        other.peer_choking = true;
+        other.remote_allowed_fast.insert(7);
+        ask_others_first(&mut peers, 0, &[1]);
+        assert!(!backed_off(&peers, 1), "the other peer is choking");
+        peers.get_mut(&2).unwrap().remote_allowed_fast.insert(0);
+        ask_others_first(&mut peers, 0, &[1]);
+        assert!(backed_off(&peers, 1));
+    }
+
+    #[test]
     fn a_piece_that_failed_its_hash_is_asked_of_someone_else_first() {
         let (mut peers, _pt, _ct, _lanes) = late_chunk_swarm(&[(1, 1, 10.0), (2, 0, 10.0)], 1);
         let backed_off =
@@ -16181,6 +16257,60 @@ mod tests {
             !piece_tracker.has_local(v1),
             "piece that spans the missing file must stay outstanding"
         );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_scan_reads_only_the_files_the_task_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let a_bytes: Vec<u8> = (0u8..15).collect();
+        let b_bytes: Vec<u8> = (15u8..30).collect();
+        let all: Vec<u8> = (0u8..30).collect();
+        let pieces: Vec<u8> = all
+            .chunks(10)
+            .flat_map(|piece| crate::core::hash::sha1(piece).as_bytes().to_vec())
+            .collect();
+        let file = |name: &str| TorrentMetaInfo {
+            path: vec![name.into()],
+            length: 15,
+            padding: false,
+            executable: false,
+        };
+        let info = ValidatedTorrentMetaV1Info {
+            name: "root".into(),
+            piece_length: 10,
+            pieces,
+            private: false,
+            files: vec![file("a"), file("b")],
+            single_file_mode: false,
+        };
+        tokio::fs::write(root.join("a"), &a_bytes).await.unwrap();
+        tokio::fs::write(root.join("b"), &b_bytes).await.unwrap();
+        let lengths = Lengths::new(30, 10).unwrap();
+        let verifier = PieceVerifier::V1Sha1 {
+            pieces: Arc::new(info.pieces.clone()),
+        };
+        let found_with = async |owned: &[(u32, u32)], allow: bool| {
+            let storage = Arc::new(
+                FilesystemStorage::new(&info, root)
+                    .with_allow_existing_files(allow)
+                    .with_owned_files(owned),
+            );
+            let (tx, mut rx) = mpsc::channel(16);
+            scan_existing_pieces(&verifier, &storage, &lengths, tx).await;
+            let mut found = Vec::new();
+            while let Some(batch) = rx.recv().await {
+                found.extend(batch);
+            }
+            found.sort_unstable();
+            found
+        };
+
+        assert_eq!(found_with(&[], true).await, [0, 1, 2]);
+        assert_eq!(found_with(&[(0, 1)], false).await, [0, 1, 2]);
+        assert_eq!(found_with(&[(1, 1)], false).await, [2]);
+        assert_eq!(found_with(&[(0, 0)], false).await, [0]);
+        assert_eq!(found_with(&[], false).await, [] as [u32; 0]);
     }
 
     #[test]

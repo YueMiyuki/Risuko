@@ -1,5 +1,23 @@
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
+use std::path::Path;
+
+// Reads no further than the data, and never through a link or from a pipe
+pub fn file_holds(path: &Path, data: &[u8]) -> bool {
+    let wanted = data.len() as u64;
+    let comparable = std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() == wanted);
+    if !comparable {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut saved = Vec::with_capacity(data.len());
+    file.take(wanted + 1)
+        .read_to_end(&mut saved)
+        .is_ok_and(|_| saved == data)
+}
 
 #[cfg(windows)]
 pub fn mark_sparse(file: &File) {
@@ -65,4 +83,29 @@ pub fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Resu
         offset += n as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_holds;
+
+    #[test]
+    fn file_holds_compares_regular_files_only() {
+        let dir = std::env::temp_dir().join(format!("risuko-holds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state");
+        assert!(!file_holds(&path, b"same"));
+        std::fs::write(&path, b"same").unwrap();
+        assert!(file_holds(&path, b"same"));
+        assert!(!file_holds(&path, b"sam"));
+        assert!(!file_holds(&path, b"else"));
+        assert!(!file_holds(&dir, b"same"));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(!file_holds(&link, b"same"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -438,6 +438,8 @@ pub struct DownloadTask {
     pub bt_file_stamps: Vec<TaskFileStamp>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_files_initialized: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bt_owned_files: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -535,6 +537,16 @@ impl DownloadTask {
 
     pub(crate) fn has_initialized_bt_files(&self) -> bool {
         self.bt_files_initialized || self.completed_length > 0 || !self.bt_file_stamps.is_empty()
+    }
+
+    // An RPC task reopens only the files it made, and one saved before they were listed keeps the whole torrent
+    pub(crate) fn grant_resumed_files(&self, options: &mut Map<String, Value>) {
+        if self.is_rpc_untrusted() && !self.bt_owned_files.is_empty() {
+            let owned = serde_json::json!(self.bt_owned_files);
+            options.insert(super::options::OWNED_FILES_KEY.into(), owned);
+        } else if self.has_initialized_bt_files() {
+            options.insert("risuko-resumed".into(), Value::Bool(true));
+        }
     }
 
     pub fn new_http(
@@ -1627,6 +1639,30 @@ mod tests {
             .is_some());
         let restored: DownloadTask = serde_json::from_value(legacy).unwrap();
         assert!(restored.bt_file_stamps.is_empty());
+    }
+
+    #[test]
+    fn a_resumed_rpc_torrent_is_granted_only_the_files_it_made() {
+        let untrusted = Map::from_iter([("risuko-rpc-untrusted".to_string(), json!(true))]);
+        let mut task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, untrusted);
+        let granted = |task: &DownloadTask| {
+            let mut options = Map::new();
+            task.grant_resumed_files(&mut options);
+            Value::Object(options)
+        };
+        assert_eq!(granted(&task), json!({}));
+        task.bt_files_initialized = true;
+        assert_eq!(granted(&task), json!({"risuko-resumed": true}));
+        task.bt_owned_files = vec![(0, 2), (5, 5)];
+        assert_eq!(
+            granted(&task),
+            json!({"risuko-owned-files": [[0, 2], [5, 5]]})
+        );
+        let saved = serde_json::to_value(&task).unwrap();
+        let restored: DownloadTask = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.bt_owned_files, task.bt_owned_files);
+        task.options.clear();
+        assert_eq!(granted(&task), json!({"risuko-resumed": true}));
     }
 
     #[test]

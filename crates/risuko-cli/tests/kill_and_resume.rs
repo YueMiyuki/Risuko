@@ -90,13 +90,10 @@ fn a_download_killed_while_paused_fetches_only_the_rest() {
     let gid = engine.call("addUri", params).unwrap();
     let gid = gid.as_str().unwrap();
     let served = || origin.served.bytes.load(Ordering::Relaxed);
-    while served() < 12 * MIB {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let often = Duration::from_millis(5);
+    engine.wait_until(gid, often, |_| served() >= 12 * MIB);
     engine.call("pause", json!([gid])).unwrap();
-    while engine.status(gid).as_deref() != Some("paused") {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    engine.wait_until(gid, often, |status| status == Some("paused"));
     std::thread::sleep(Duration::from_millis(500));
     engine.kill();
 

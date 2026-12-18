@@ -207,6 +207,7 @@ pub struct WorkspaceView {
     detail_focus: FocusHandle,
     section: NavSection,
     sidebar_layout: SidebarLayout,
+    sidebar_toggles: u64,
     filter: TaskViewFilter,
     tasks_criteria: TaskListCriteria,
     refresh_seq: u64,
@@ -471,6 +472,7 @@ impl WorkspaceView {
             detail_focus: cx.focus_handle(),
             section: init.section,
             sidebar_layout: cfg.sidebar_layout,
+            sidebar_toggles: 0,
             filter: init.criteria.filter,
             selected_tag: init.criteria.tag.clone(),
             sort_by: init.criteria.sort_by,
@@ -1658,6 +1660,8 @@ impl WorkspaceView {
         };
         cx.notify();
         let collapsed = self.sidebar_layout == SidebarLayout::Collapsed;
+        self.sidebar_toggles = self.sidebar_toggles.wrapping_add(1);
+        let toggle = self.sidebar_toggles;
         spawn_core_result(
             &self.core,
             move |c| async move {
@@ -1666,8 +1670,11 @@ impl WorkspaceView {
             },
             window,
             cx,
-            |ws, res, w, cx| {
-                ws.sidebar_layout = DesktopConfig::load(&ws.core).sidebar_layout;
+            move |ws, res, w, cx| {
+                // An earlier save that finishes late must not undo a newer click
+                if toggle == ws.sidebar_toggles {
+                    ws.sidebar_layout = DesktopConfig::load(&ws.core).sidebar_layout;
+                }
                 ws.preferences_view
                     .update(cx, |v, cx| v.reload_config_snapshot(w, cx));
                 if let Err(e) = res {

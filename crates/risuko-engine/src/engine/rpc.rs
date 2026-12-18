@@ -24,12 +24,13 @@ const ARIA2NEXT_VERSION: &str = "1.37.0";
 
 const RPC_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const RPC_BLOCKED_OPTION_STEM: &str = "risukocompletionscript";
-const RPC_BLOCKED_OPTION_NAMES: [&str; 6] = [
+const RPC_BLOCKED_OPTION_NAMES: [&str; 7] = [
     "usenetprofiles",
     "uploadsinkid",
     "risukoseedinplace",
     "risukorpcuntrusted",
     "risukoresumed",
+    "risukoownedfiles",
     "risukocookiemirrors",
 ];
 pub const ALLOW_ORIGIN_ALL_KEY: &str = "rpc-allow-origin-all";
@@ -2219,6 +2220,21 @@ mod tests {
         assert_eq!(options.len(), 1);
         assert_eq!(options.get("dir"), Some(&json!("/tmp")));
         assert!(task_options(&params, 5).is_empty());
+    }
+
+    #[test]
+    fn rpc_options_drop_the_resume_grants() {
+        let params = vec![
+            json!(["magnet:?xt=urn:btih:0"]),
+            json!({
+                "dir": "/tmp",
+                "risuko-resumed": true,
+                "risuko-owned-files": [[0, 9]],
+                "risuko_owned_files": [[0, 9]],
+            }),
+        ];
+        let options = task_options(&params, 1);
+        assert_eq!(options.keys().collect::<Vec<_>>(), vec!["dir"]);
     }
 
     #[test]

@@ -560,6 +560,10 @@ impl TorrentEngine {
                 .get("risuko-resumed")
                 .and_then(super::options::json_bool)
                 .unwrap_or(false);
+        let owned_files = options
+            .get(super::options::OWNED_FILES_KEY)
+            .and_then(|ranges| serde_json::from_value(ranges.clone()).ok())
+            .unwrap_or_default();
 
         let add_opts = bt::AddTorrentOptions {
             output_folder: Some(dir.to_string()),
@@ -578,6 +582,7 @@ impl TorrentEngine {
             upload_limit: task_limit(options, "max-upload-limit"),
             verified_files,
             allow_existing_files,
+            owned_files,
         };
 
         tracing::info!("Adding torrent bytes ({} bytes) to dir={}", data.len(), dir);
@@ -914,6 +919,7 @@ impl TorrentEngine {
         let stats = handle.stats();
         #[cfg(test)]
         let stats = with_forced_error(stats, &handle.root_dir);
+        let owned_files = stats.owned_file_ranges();
 
         let (download_speed, upload_speed, num_peers, num_seeders) = match &stats.live {
             Some(live) => {
@@ -975,6 +981,7 @@ impl TorrentEngine {
             storage_error: stats.storage_error,
             flush_failed: stats.flush_failed,
             files_created: stats.files_created,
+            owned_files,
         })
     }
 
@@ -1425,6 +1432,7 @@ pub struct TorrentStats {
     pub storage_error: bool,
     pub flush_failed: bool,
     pub files_created: bool,
+    pub owned_files: Vec<(u32, u32)>,
 }
 
 pub use bt::PeerSnapshot;

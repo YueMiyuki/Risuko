@@ -78,6 +78,7 @@ pub struct TorrentStats {
     pub storage_error: bool,
     pub flush_failed: bool,
     pub files_created: bool,
+    pub(crate) owned_files: Option<crate::storage::OwnedFiles>,
     pub live: Option<LiveStats>,
     pub peers: Arc<[PeerSnapshot]>,
     pub peers_seq: u64,
@@ -101,6 +102,7 @@ impl TorrentStats {
             storage_error: false,
             flush_failed: false,
             files_created: false,
+            owned_files: None,
             live: Some(LiveStats::default()),
             peers: Arc::from(Vec::new()),
             peers_seq: 0,
@@ -116,6 +118,21 @@ impl TorrentStats {
         if let Some(signal) = self.state_signal.as_ref().filter(|_| newly) {
             signal.notify_one();
         }
+    }
+
+    pub fn owned_file_ranges(&self) -> Vec<(u32, u32)> {
+        let Some(owned) = &self.owned_files else {
+            return Vec::new();
+        };
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for (index, _) in owned.lock().iter().enumerate().filter(|(_, owned)| **owned) {
+            let index = index as u32;
+            match ranges.last_mut() {
+                Some((_, end)) if *end + 1 == index => *end = index,
+                _ => ranges.push((index, index)),
+            }
+        }
+        ranges
     }
 
     pub(crate) fn set_files_created(&mut self) {
@@ -175,6 +192,15 @@ mod tests {
         assert!(signalled().await);
         stats.set_finished(true);
         assert!(!signalled().await);
+    }
+
+    #[test]
+    fn owned_files_are_reported_as_runs_of_indices() {
+        let mut stats = TorrentStats::initial(1, 1, vec![1]);
+        assert!(stats.owned_file_ranges().is_empty());
+        let owned = vec![true, true, false, true, false, false, true, true];
+        stats.owned_files = Some(Arc::new(risuko_util::sync::Mutex::new(owned)));
+        assert_eq!(stats.owned_file_ranges(), vec![(0, 1), (3, 3), (6, 7)]);
     }
 
     fn snap() -> PeerSnapshot {

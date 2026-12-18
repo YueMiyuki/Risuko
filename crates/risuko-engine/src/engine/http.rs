@@ -19,6 +19,7 @@ use super::options::json_bool;
 use super::resume_meta::{self, ResumeMeta};
 use super::speed_limiter::{parse_speed_limit, SpeedEma, SpeedLimiter, MIN_EMA_SAMPLE_SECS};
 use super::task::{MirrorStat, MirrorState};
+use crate::traits::TempFile;
 use risuko_bt::limiter::Throttle;
 
 const PART_SUFFIX: &str = ".part";
@@ -30,6 +31,8 @@ const MAX_PIECE_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_RUN_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_NEAR_RUN_BYTES: u64 = 16 * 1024 * 1024;
 const ROUND_TRIPS_PER_RUN: f64 = 64.0;
+const PIECES_PER_MIRROR_WORKER: u64 = 4;
+const PIECES_PER_RUN_WORKER: u64 = 64;
 const MAX_MULTI_CHUNK_LENGTH: u64 = MAX_PIECE_SIZE << 20;
 const MAX_FILENAME_BYTES: usize = 255 - PART_SUFFIX.len() - CHUNK_META_SUFFIX.len() - 8;
 const META_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -119,13 +122,8 @@ fn multi_chunk_eligible(probe: &ProbeResult, resume_multi: bool, min_split_size:
         && (resume_multi || probe.content_length / min_split_size >= 2)
 }
 
-fn choose_piece_size(content_length: u64, workers: usize) -> u64 {
-    let target = content_length / (workers.max(1) as u64).saturating_mul(4);
-    (target / PIECE_SIZE * PIECE_SIZE).clamp(PIECE_SIZE, MAX_PIECE_SIZE)
-}
-
-fn choose_run_piece_size(content_length: u64, workers: usize) -> u64 {
-    let target = content_length / (workers.max(1) as u64).saturating_mul(64);
+fn choose_piece_size(content_length: u64, workers: usize, pieces_per_worker: u64) -> u64 {
+    let target = content_length / (workers.max(1) as u64).saturating_mul(pieces_per_worker);
     (target / PIECE_SIZE * PIECE_SIZE).clamp(PIECE_SIZE, MAX_PIECE_SIZE)
 }
 
@@ -632,16 +630,7 @@ impl PieceQueue {
     }
 
     fn settle_run(&self, run: &PieceRun) -> bool {
-        let mut finished = true;
-        for i in run.pieces.start..run.begun {
-            let piece = &self.pieces[i];
-            if piece.completed.load(Ordering::Relaxed) >= piece.length {
-                self.complete(i);
-            } else {
-                finished = false;
-                self.release(i);
-            }
-        }
+        // Returned first: a worker woken by a finished piece leaves for good if it finds nothing
         let mine = PIECE_RESERVED + run.worker as u32;
         let mut returned = 0;
         for i in run.begun..run.pieces.end {
@@ -653,6 +642,16 @@ impl PieceQueue {
             self.free_count.fetch_add(returned, Ordering::AcqRel);
             self.next_hint.fetch_min(run.begun, Ordering::Relaxed);
             self.changed.notify_waiters();
+        }
+        let mut finished = true;
+        for i in run.pieces.start..run.begun {
+            let piece = &self.pieces[i];
+            if piece.completed.load(Ordering::Relaxed) >= piece.length {
+                self.complete(i);
+            } else {
+                finished = false;
+                self.release(i);
+            }
         }
         finished
     }
@@ -1713,8 +1712,9 @@ async fn run_single_uri_download(
     .filter(|d| !d.is_zero());
 
     let has_sidecar = existing_size > 0 && chunk_meta_path(&part_path).exists();
-    let wanted_start =
-        (existing_size == 0 && all_uris.len() <= 1).then(|| probe_bytes(split, min_split_size));
+    // A request for a part of the file is sent as it is, so the probe's answer cannot stand in
+    let wanted_start = (existing_size == 0 && all_uris.len() <= 1 && !headers.contains_key(RANGE))
+        .then(|| probe_bytes(split, min_split_size));
     let mut first_body: Option<FirstBody> = None;
     let mut probe_error: Option<String> = None;
     let probe_for_name: Option<ProbeResult> = if is_http && wants_range_probe && !has_cf_clearance {
@@ -1945,7 +1945,7 @@ async fn run_single_uri_download(
     let mut first_response = match first_body {
         Some(body) if body.is_whole_file && !part_path.exists() => Some(body.response),
         Some(body) => {
-            body.discard().await;
+            body.discard(idle_timeout, &cancel_token).await;
             None
         }
         None => None,
@@ -2334,12 +2334,15 @@ struct FirstBody {
 
 impl FirstBody {
     // Reading a short remainder keeps the connection usable for the next request
-    async fn discard(self) {
+    async fn discard(self, idle: Option<std::time::Duration>, cancel_token: &CancellationToken) {
         if self.end < SMALL_PROBE_BYTES {
-            let _ = self
-                .response
-                .bytes_limited(SMALL_PROBE_BYTES as usize)
-                .await;
+            read_body_prefix(
+                self.response,
+                SMALL_PROBE_BYTES as usize,
+                idle,
+                cancel_token,
+            )
+            .await;
         }
     }
 }
@@ -2513,7 +2516,7 @@ fn endpoint_key(uri: &str) -> String {
 struct PieceLease {
     mirror: usize,
     started: std::time::Instant,
-    start_completed: u32,
+    written: Arc<AtomicU64>,
     length: u32,
     completed: Arc<AtomicU32>,
     stop: CancellationToken,
@@ -2525,11 +2528,8 @@ impl PieceLease {
     }
 
     fn rate(&self, now: std::time::Instant) -> f64 {
-        let done = self
-            .completed
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.start_completed);
-        f64::from(done) / now.duration_since(self.started).as_secs_f64().max(0.001)
+        let done = self.written.load(Ordering::Relaxed);
+        done as f64 / now.duration_since(self.started).as_secs_f64().max(0.001)
     }
 
     fn remaining(&self) -> f64 {
@@ -2724,12 +2724,8 @@ impl MirrorPool {
     fn end_lease(&self, piece: usize) {
         let mut leases = self.leases.lock();
         if let Some(lease) = leases.remove(&piece) {
-            let done = lease
-                .completed
-                .load(Ordering::Relaxed)
-                .saturating_sub(lease.start_completed);
             if let Some(settled) = self.settled.get(lease.mirror) {
-                settled.fetch_add(u64::from(done), Ordering::Relaxed);
+                settled.fetch_add(lease.written.load(Ordering::Relaxed), Ordering::Relaxed);
             }
         }
     }
@@ -2751,11 +2747,7 @@ impl MirrorPool {
             .collect();
         for lease in leases.values() {
             if let Some(slot) = usage.get_mut(lease.mirror) {
-                let done = lease
-                    .completed
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(lease.start_completed);
-                slot.0 += u64::from(done);
+                slot.0 += lease.written.load(Ordering::Relaxed);
                 slot.1 += 1;
             }
         }
@@ -3056,11 +3048,12 @@ async fn run_multi_chunk(
         .as_ref()
         .map(|m| u64::from(m.piece_size))
         .unwrap_or_else(|| {
-            if uris.len() > 1 {
-                choose_piece_size(content_length, split)
+            let pieces_per_worker = if uris.len() > 1 {
+                PIECES_PER_MIRROR_WORKER
             } else {
-                choose_run_piece_size(content_length, split)
-            }
+                PIECES_PER_RUN_WORKER
+            };
+            choose_piece_size(content_length, split, pieces_per_worker)
         });
     let mut queue = PieceQueue::with_piece_size(content_length, piece_size);
     tracing::info!(
@@ -3420,6 +3413,8 @@ async fn piece_worker(
                 }
                 continue;
             }
+            // Pieces returned since the claim above would otherwise be left to their old owner
+            None if queue.has_free() => continue,
             None => return Ok(()),
         };
 
@@ -3476,12 +3471,14 @@ async fn piece_worker(
         let started = std::time::Instant::now();
         let mut observed_url: Option<String> = None;
         let transfer = cancel_token.child_token();
+        // The run may go on into later pieces, which the first piece's counter never sees
+        let lease_written = Arc::new(AtomicU64::new(0));
         pool.lease(
             idx,
             PieceLease {
                 mirror: mirror_idx,
                 started,
-                start_completed: already,
+                written: Arc::clone(&lease_written),
                 length: piece_length,
                 completed: Arc::clone(&piece_completed),
                 stop: transfer.clone(),
@@ -3500,6 +3497,7 @@ async fn piece_worker(
             expected_etag.as_deref(),
             expected_last_modified.as_deref(),
             worker_completed.as_ref(),
+            &lease_written,
             &queue,
             &mut run,
             &mut pace,
@@ -3626,6 +3624,7 @@ async fn download_piece_stream(
     expected_etag: Option<&str>,
     expected_last_modified: Option<&str>,
     worker_completed: Option<&Arc<AtomicU64>>,
+    lease_written: &Arc<AtomicU64>,
     queue: &Arc<PieceQueue>,
     run: &mut PieceRun,
     pace: &mut TransferPace,
@@ -3785,12 +3784,13 @@ async fn download_piece_stream(
     // Cap writes at the range length so an over-sending server cannot pwrite into the next piece
     let mut max_bytes = requested;
     let mut begun_bytes = queue.end_of(run.begun - 1) - range.start;
+    let mut counters = vec![Arc::clone(completed), Arc::clone(lease_written)];
+    counters.extend(worker_completed.cloned());
     let writer = ChunkWriter::spawn(
         Arc::clone(file),
         range.start,
         Some(max_bytes),
-        Arc::clone(completed),
-        worker_completed.cloned(),
+        counters,
         Some(Arc::clone(queue)),
     );
 
@@ -3975,9 +3975,11 @@ async fn sync_file(file: &Arc<std::fs::File>) -> Result<(), String> {
 const CHUNK_WRITE_BUF_BYTES: usize = 256 * 1024;
 const CHUNK_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 const CHUNK_CHANNEL_BYTES: usize = 1024 * 1024;
+// Without a floor a slow disk lets a million one-byte chunks queue up
+const CHUNK_MIN_COST: usize = CHUNK_CHANNEL_BYTES / 256;
 
 fn channel_cost(bytes: &Bytes) -> usize {
-    bytes.len().min(CHUNK_CHANNEL_BYTES)
+    bytes.len().clamp(CHUNK_MIN_COST, CHUNK_CHANNEL_BYTES)
 }
 
 struct ChunkQueue {
@@ -4024,8 +4026,7 @@ impl ChunkWriter {
         file: Arc<std::fs::File>,
         start_offset: u64,
         max_bytes: Option<u64>,
-        completed: Arc<AtomicU64>,
-        worker_completed: Option<Arc<AtomicU64>>,
+        counters: Vec<Arc<AtomicU64>>,
         pieces: Option<Arc<PieceQueue>>,
     ) -> Self {
         let channel = Arc::new(ChunkChannel {
@@ -4073,9 +4074,8 @@ impl ChunkWriter {
                 *written += n;
                 buf.clear();
                 *buf_since = None;
-                completed.fetch_add(n, Ordering::Relaxed);
-                if let Some(ref wc) = worker_completed {
-                    wc.fetch_add(n, Ordering::Relaxed);
+                for counter in &counters {
+                    counter.fetch_add(n, Ordering::Relaxed);
                 }
                 Ok(())
             };
@@ -4112,9 +4112,8 @@ impl ChunkWriter {
                     }
                     *offset += n;
                     *written += n;
-                    completed.fetch_add(n, Ordering::Relaxed);
-                    if let Some(ref wc) = worker_completed {
-                        wc.fetch_add(n, Ordering::Relaxed);
+                    for counter in &counters {
+                        counter.fetch_add(n, Ordering::Relaxed);
                     }
                     return Ok(());
                 }
@@ -4284,8 +4283,7 @@ impl SingleBody<'_> {
             Arc::clone(&file),
             write_offset,
             None,
-            Arc::clone(self.completed),
-            None,
+            vec![Arc::clone(self.completed)],
             None,
         );
         self.part = Some(OpenPart { file, writer });
@@ -4321,10 +4319,10 @@ impl SingleBody<'_> {
         Ok(())
     }
 
-    async fn finish(mut self, received: Result<(), String>) -> Result<PathBuf, String> {
-        // A cancelled task may already have had its files deleted, so nothing new is created for it
-        let failed = received.as_ref().is_err_and(|e| !e.contains("cancelled"));
-        if failed && self.part.is_none() && self.held_bytes > 0 {
+    // The body is in the partial when no staged file comes back
+    async fn finish(mut self, received: Result<(), String>) -> Result<Option<TempFile>, String> {
+        // A pause keeps what has arrived. A removed task is cleaned up after this worker is gone
+        if received.is_err() && self.part.is_none() && self.held_bytes > 0 {
             let _ = self.start_part().await;
         }
         if let Some(part) = self.part {
@@ -4332,31 +4330,48 @@ impl SingleBody<'_> {
             received?;
             written?;
             sync_file(&part.file).await?;
-            return Ok(self.part_path.to_path_buf());
+            return Ok(None);
         }
         received?;
-        let staged = resume_meta::staging_path(self.part_path);
-        let target = staged.clone();
+        let dir = self.part_path.parent().unwrap_or(Path::new("."));
+        let dir = dir.to_path_buf();
         let held = self.held;
-        tokio::task::spawn_blocking(move || write_whole_file(&target, &held))
+        let staged = tokio::task::spawn_blocking(move || write_whole_file(&dir, &held))
             .await
             .map_err(|e| format!("write task join error: {e}"))??;
         self.completed
             .fetch_add(self.held_bytes as u64, Ordering::Relaxed);
-        Ok(staged)
+        Ok(Some(staged))
     }
 }
 
-fn write_whole_file(path: &Path, chunks: &[Bytes]) -> Result<(), String> {
+fn write_whole_file(dir: &Path, chunks: &[Bytes]) -> Result<TempFile, String> {
     use std::io::Write;
-    let written = fs::File::create(path).and_then(|mut file| {
-        chunks.iter().try_for_each(|chunk| file.write_all(chunk))?;
-        risuko_util::flush::order(&file)
-    });
-    written.map_err(|e| {
-        let _ = fs::remove_file(path);
-        format!("Write failed: {e}")
-    })
+    static SWEPT: risuko_util::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+        risuko_util::sync::Mutex::new(None);
+    if SWEPT
+        .lock()
+        .get_or_insert_default()
+        .insert(dir.to_path_buf())
+    {
+        crate::traits::cleanup_stale_atomic_write_files(dir);
+    }
+    let (staged, mut file) = TempFile::create_in(dir, false)?;
+    chunks
+        .iter()
+        .try_for_each(|chunk| file.write_all(chunk))
+        .and_then(|()| risuko_util::flush::order(&file))
+        .map_err(|e| format!("Write failed: {e}"))?;
+    Ok(staged)
+}
+
+// A body that could not take its final name stays where the next attempt looks for it
+fn keep_as_partial(staged: TempFile, part_path: &Path, record: &ResumeMeta) {
+    if part_path.exists() || fs::rename(staged.path(), part_path).is_err() {
+        return;
+    }
+    staged.keep();
+    resume_meta::save(part_path, record);
 }
 
 async fn run_single_download(
@@ -4382,11 +4397,8 @@ async fn run_single_download(
         &Option<super::hasher::WholeChecksum>,
     ),
 ) -> Result<(PathBuf, Option<String>), String> {
-    let existing_size = if part_path.exists() {
-        fs::metadata(part_path).map(|m| m.len()).unwrap_or(0)
-    } else {
-        0
-    };
+    let part_size = fs::metadata(part_path).ok().map(|meta| meta.len());
+    let existing_size = part_size.unwrap_or(0);
     let saved = if existing_size > 0 {
         resume_meta::load(part_path)
     } else {
@@ -4600,7 +4612,8 @@ async fn run_single_download(
         started: tokio::time::Instant::now(),
         part: None,
     };
-    if existing_size > 0 {
+    // An empty .part is written in place, or it would be left behind next to the finished file
+    if part_size.is_some() {
         body.open_part(write_offset, write_offset == 0).await?;
     }
 
@@ -4659,9 +4672,16 @@ async fn run_single_download(
         match next {
             Some(Ok(bytes)) => {
                 let len = bytes.len();
-                throttle.acquire(len).await;
+                let paced = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => false,
+                    _ = throttle.acquire(len) => true,
+                };
                 if let Err(e) = body.push(bytes).await {
                     break Err(e);
+                }
+                if !paced {
+                    break Err("Download cancelled".to_string());
                 }
                 if idle_timeout.is_some() {
                     last_activity = tokio::time::Instant::now();
@@ -4689,14 +4709,29 @@ async fn run_single_download(
         ));
     }
 
-    let downloaded = result?;
-    verify_part(&downloaded, integrity).await?;
+    let staged = result?;
+    let downloaded = staged.as_ref().map_or(part_path, TempFile::path);
     tracing::debug!(
         "run_single_download finalizing: part_path={part_path:?}, final_filename={final_filename:?}"
     );
-    let final_path = finalize_download(&downloaded, &final_filename, dir_path, auto_rename)?;
-    resume_meta::delete(part_path);
-    Ok((final_path, resp_last_modified))
+    let finalized = match verify_part(downloaded, integrity).await {
+        Ok(()) => finalize_download(downloaded, &final_filename, dir_path, auto_rename),
+        Err(e) => Err(e),
+    };
+    match (finalized, staged) {
+        (Ok(final_path), staged) => {
+            if let Some(staged) = staged {
+                staged.keep();
+            }
+            resume_meta::delete(part_path);
+            Ok((final_path, resp_last_modified))
+        }
+        (Err(e), Some(staged)) => {
+            keep_as_partial(staged, part_path, &current);
+            Err(e)
+        }
+        (Err(e), None) => Err(e),
+    }
 }
 
 fn unsatisfied_range_total(headers: &HeaderMap) -> Option<u64> {
@@ -5788,6 +5823,50 @@ mod tests {
         assert_eq!(claim(&q, 0), Some(1..7));
     }
 
+    struct WorkSeenOnWake {
+        queue: Arc<PieceQueue>,
+        seen: std::sync::Mutex<Option<bool>>,
+    }
+
+    impl std::task::Wake for WorkSeenOnWake {
+        fn wake(self: Arc<Self>) {
+            let work = self.queue.has_inflight() || self.queue.has_free();
+            self.seen.lock().unwrap().get_or_insert(work);
+        }
+    }
+
+    #[test]
+    fn a_stretch_returns_its_untouched_pieces_before_it_wakes_a_waiting_worker() {
+        let q = Arc::new(shared_queue(18, 1));
+        let pieces = claim(&q, 0).unwrap();
+        for i in pieces.end..18 {
+            q.complete(i);
+        }
+        fill(&q, 0..1);
+        let run = PieceRun {
+            worker: 0,
+            pieces,
+            begun: 1,
+        };
+
+        let woken = Arc::new(WorkSeenOnWake {
+            queue: q.clone(),
+            seen: std::sync::Mutex::new(None),
+        });
+        let waker = std::task::Waker::from(woken.clone());
+        let mut changed = std::pin::pin!(q.changed.notified());
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(std::future::Future::poll(changed.as_mut(), &mut context).is_pending());
+
+        assert!(q.settle_run(&run));
+        assert_eq!(
+            *woken.seen.lock().unwrap(),
+            Some(true),
+            "woken while the leftover pieces were still reserved"
+        );
+        assert_eq!(claim(&q, 1), Some(1..5));
+    }
+
     #[test]
     fn written_bytes_are_credited_to_every_piece_they_span() {
         let q = PieceQueue::new(PIECE_SIZE * 3);
@@ -5846,8 +5925,7 @@ mod tests {
             file,
             0,
             Some(1),
-            Arc::clone(&completed),
-            None,
+            vec![Arc::clone(&completed)],
             Some(Arc::clone(&queue)),
         );
         let _ = writer.send(Bytes::from_static(b"x")).await;
@@ -5857,6 +5935,46 @@ mod tests {
         assert!(matches!(error, PieceDownloadError::Storage(_)));
         assert_eq!(completed.load(Ordering::Relaxed), 0);
         assert_eq!(queue.pieces[0].completed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn tiny_chunks_cannot_pile_up_in_the_writer_queue() {
+        let tiny = channel_cost(&Bytes::from_static(b"x"));
+        assert!(CHUNK_CHANNEL_BYTES / tiny <= 256);
+        assert_eq!(channel_cost(&Bytes::from(vec![0; 65536])), 65536);
+        let huge = Bytes::from(vec![0; CHUNK_CHANNEL_BYTES + 1]);
+        assert_eq!(channel_cost(&huge), CHUNK_CHANNEL_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_paused_download_keeps_the_bytes_it_was_holding() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("out.bin.part");
+        let record = ResumeMeta {
+            etag: Some("\"v1\"".to_string()),
+            ..Default::default()
+        };
+        let completed = Arc::new(AtomicU64::new(0));
+        let mut body = SingleBody {
+            part_path: &part_path,
+            record: &record,
+            completed: &completed,
+            held: Vec::new(),
+            held_bytes: 0,
+            started: tokio::time::Instant::now(),
+            part: None,
+        };
+        body.push(Bytes::from_static(b"the first bytes"))
+            .await
+            .unwrap();
+        assert!(!part_path.exists());
+
+        let paused = body.finish(Err("Download cancelled".to_string())).await;
+
+        assert_eq!(paused.err().as_deref(), Some("Download cancelled"));
+        assert_eq!(std::fs::read(&part_path).unwrap(), b"the first bytes");
+        assert_eq!(completed.load(Ordering::Relaxed), 15);
+        assert_eq!(resume_meta::load(&part_path), Some(record));
     }
 
     #[tokio::test]
@@ -5880,8 +5998,7 @@ mod tests {
             file,
             0,
             None,
-            Arc::clone(&completed),
-            Some(Arc::clone(&worker_completed)),
+            vec![Arc::clone(&completed), Arc::clone(&worker_completed)],
             Some(queue),
         );
 
@@ -6227,14 +6344,14 @@ mod tests {
 
     #[test]
     fn piece_size_scales_with_file_and_resume_keeps_saved_size() {
-        assert_eq!(choose_piece_size(100 * PIECE_SIZE, 16), PIECE_SIZE);
-        assert_eq!(choose_piece_size(1024 * PIECE_SIZE, 16), 16 * PIECE_SIZE);
-        assert_eq!(choose_piece_size(10_000 * PIECE_SIZE, 16), MAX_PIECE_SIZE);
-        assert_eq!(choose_run_piece_size(256 * PIECE_SIZE, 8), PIECE_SIZE);
-        assert_eq!(
-            choose_run_piece_size(100_000 * PIECE_SIZE, 8),
-            MAX_PIECE_SIZE
-        );
+        let mirrored =
+            |length, workers| choose_piece_size(length, workers, PIECES_PER_MIRROR_WORKER);
+        let in_runs = |length, workers| choose_piece_size(length, workers, PIECES_PER_RUN_WORKER);
+        assert_eq!(mirrored(100 * PIECE_SIZE, 16), PIECE_SIZE);
+        assert_eq!(mirrored(1024 * PIECE_SIZE, 16), 16 * PIECE_SIZE);
+        assert_eq!(mirrored(10_000 * PIECE_SIZE, 16), MAX_PIECE_SIZE);
+        assert_eq!(in_runs(256 * PIECE_SIZE, 8), PIECE_SIZE);
+        assert_eq!(in_runs(100_000 * PIECE_SIZE, 8), MAX_PIECE_SIZE);
         let (_dir, part, _) = meta_fixture("ps", 0, 8 * PIECE_SIZE);
         let q = PieceQueue::with_piece_size(8 * PIECE_SIZE, 4 * PIECE_SIZE);
         assert_eq!(q.pieces.len(), 2);
@@ -6340,7 +6457,7 @@ mod tests {
             PieceLease {
                 mirror,
                 started: std::time::Instant::now() - age,
-                start_completed: 0,
+                written: Arc::new(AtomicU64::new(u64::from(done))),
                 length: PIECE_SIZE as u32,
                 completed: Arc::new(AtomicU32::new(done)),
                 stop: stop.clone(),
@@ -6480,24 +6597,26 @@ mod tests {
     #[test]
     fn mirror_usage_counts_live_and_finished_bytes() {
         let pool = two_mirror_pool();
-        let completed = Arc::new(AtomicU32::new(100));
+        let written = Arc::new(AtomicU64::new(0));
         pool.lease(
             3,
             PieceLease {
                 mirror: 1,
                 started: std::time::Instant::now(),
-                start_completed: 100,
+                written: Arc::clone(&written),
                 length: PIECE_SIZE as u32,
-                completed: Arc::clone(&completed),
+                completed: Arc::new(AtomicU32::new(100)),
                 stop: CancellationToken::new(),
             },
         );
-        completed.store(600, Ordering::Relaxed);
+        written.store(500, Ordering::Relaxed);
         assert_eq!(pool.mirror_usage(), vec![(0, 0, false), (500, 1, false)]);
 
-        completed.store(900, Ordering::Relaxed);
+        // A run that went on into the next piece counts in full
+        written.store(PIECE_SIZE + 800, Ordering::Relaxed);
         pool.end_lease(3);
-        assert_eq!(pool.mirror_usage(), vec![(0, 0, false), (800, 0, false)]);
+        let finished = vec![(0, 0, false), (PIECE_SIZE + 800, 0, false)];
+        assert_eq!(pool.mirror_usage(), finished);
 
         for _ in 0..3 {
             pool.record_failure("fast.test:80");
@@ -6512,19 +6631,19 @@ mod tests {
         assert!(tracker.snapshot().is_empty());
         {
             let _attached = tracker.attach(Arc::clone(&pool));
-            let completed = Arc::new(AtomicU32::new(0));
+            let written = Arc::new(AtomicU64::new(0));
             pool.lease(
                 0,
                 PieceLease {
                     mirror: 0,
                     started: std::time::Instant::now(),
-                    start_completed: 0,
+                    written: Arc::clone(&written),
                     length: PIECE_SIZE as u32,
-                    completed: Arc::clone(&completed),
+                    completed: Arc::new(AtomicU32::new(0)),
                     stop: CancellationToken::new(),
                 },
             );
-            completed.store(4096, Ordering::Relaxed);
+            written.store(4096, Ordering::Relaxed);
             for _ in 0..3 {
                 pool.record_failure("slow.test:80");
             }
