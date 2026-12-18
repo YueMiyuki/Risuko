@@ -3300,7 +3300,7 @@ async fn run_multi_chunk(
             &meta_last_modified,
             &meta_origin,
         );
-        if sync_file(&file, None).await.is_ok() {
+        if order_ahead(&file).await.is_ok() {
             let part = part_path.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || write_piece_meta(&part, &meta)).await;
         }
@@ -3319,7 +3319,7 @@ async fn run_multi_chunk(
             &meta_last_modified,
             &meta_origin,
         );
-        if sync_file(&file, None).await.is_ok() {
+        if order_ahead(&file).await.is_ok() {
             let part = part_path.to_path_buf();
             let _ = tokio::task::spawn_blocking(move || write_piece_meta(&part, &meta)).await;
         }
@@ -3972,11 +3972,21 @@ fn pwrite_all(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<
     risuko_util::pwrite_all(file, offset, buf)
 }
 
+// Nobody would hear of a flush that fails later, so a download without an owner waits for its own
 fn order_file(file: &std::fs::File, owner: Option<&str>) -> std::io::Result<()> {
     match owner {
         Some(owner) => risuko_util::flush::order_for(file, owner),
-        None => risuko_util::flush::order(file),
+        None => risuko_util::flush::sync_all(file),
     }
+}
+
+// Keeps the pieces ahead of the record that lists them, which is all a download that goes on later needs
+async fn order_ahead(file: &Arc<std::fs::File>) -> Result<(), String> {
+    let file = Arc::clone(file);
+    tokio::task::spawn_blocking(move || risuko_util::flush::order(&file))
+        .await
+        .map_err(|e| format!("sync task join error: {e}"))?
+        .map_err(|e| format!("Sync failed: {e}"))
 }
 
 async fn sync_file(file: &Arc<std::fs::File>, owner: Option<&str>) -> Result<(), String> {

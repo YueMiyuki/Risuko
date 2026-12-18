@@ -368,13 +368,20 @@ fn open_to_read(path: &Path, made: Option<FileId>) -> io::Result<std::fs::File> 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // A pipe put in the file's place would hold a plain open until something wrote to it
+        let wait = if made.is_some() { libc::O_NONBLOCK } else { 0 };
+        opts.custom_flags(libc::O_NOFOLLOW | wait);
     }
     let file = opts.open(path)?;
     match made {
-        Some(made) if !is_same_file(made, file_id(&file)?) => Err(another_file()),
+        Some(made) if !is_the_file(made, &file)? => Err(another_file()),
         _ => Ok(file),
     }
+}
+
+// Whatever else a path can name, a torrent only ever made a plain file there
+fn is_the_file(made: FileId, found: &std::fs::File) -> io::Result<bool> {
+    Ok(found.metadata()?.is_file() && is_same_file(made, file_id(found)?))
 }
 
 // A file that is gone holds nothing to read, so only another one found in its place is left unread
@@ -402,7 +409,7 @@ fn open_to_write(
     let file = match made_at(owned, idx) {
         _ if allow_existing => opts.create(true).truncate(false).open(path)?,
         Some(made) => match opts.open(path) {
-            Ok(file) if is_same_file(made, file_id(&file)?) => file,
+            Ok(file) if is_the_file(made, &file)? => file,
             Ok(_) => return Err(another_file()),
             Err(gone) if gone.kind() == io::ErrorKind::NotFound => {
                 opts.create_new(true).open(path)?
@@ -1468,6 +1475,49 @@ mod tests {
         let found = file_id(&std::fs::File::open(&place).unwrap()).unwrap();
         assert!(is_same_file(remembered, found));
         assert!(!is_same_file(made[0].1, found));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipe_put_in_the_place_of_a_file_this_torrent_made_does_not_hold_the_scan() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let first = FilesystemStorage::new(&meta.info, &root).with_allow_existing_files(false);
+        first.preallocate().await.unwrap();
+        let made = files_made(&first.owned_files());
+        drop(first);
+        let resumed = || {
+            FilesystemStorage::new(&meta.info, &root)
+                .with_allow_existing_files(false)
+                .with_owned_files(&made)
+        };
+        let place = root.join("a.txt");
+        std::fs::remove_file(&place).unwrap();
+        let named = std::ffi::CString::new(place.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name is a C string that lives through the call
+        assert_eq!(unsafe { libc::mkfifo(named.as_ptr(), 0o600) }, 0);
+
+        let limit = std::time::Duration::from_secs(5);
+        let scanned = tokio::time::timeout(limit, resumed().readable_files()).await;
+        // A reader that did wait is let go here, so a scan that hangs fails the test instead of holding it
+        let mut writing = std::fs::OpenOptions::new();
+        let _writer = writing
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&place);
+        assert_eq!(scanned.ok().flatten(), Some(vec![false, true]));
+        let folder = std::fs::File::open(&root).unwrap();
+        assert!(!is_the_file((0, 0), &folder).unwrap());
+        let mut held = [0u8; 4];
+        let read = resumed().read_at(0, &mut held).await.unwrap_err();
+        assert!(matches!(&read, StorageError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists));
+        let written = resumed().write_at(0, b"x").await.unwrap_err();
+        assert!(
+            matches!(&written, StorageError::Io(e) if e.kind() == io::ErrorKind::AlreadyExists)
+        );
     }
 
     #[test]
