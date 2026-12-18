@@ -225,11 +225,13 @@ pub(crate) fn spawn_maintenance_loops(
     const EVENT_SAVE_SPACING: Duration = Duration::from_secs(1);
     const EVENT_SAVE_GATHER: Duration = Duration::from_millis(20);
     const FLUSH_LOOK: Duration = Duration::from_secs(1);
+    const CHECKPOINT: Duration = Duration::from_secs(30);
     let mgr_for_save = manager.clone();
     let mut events = mgr_for_save.subscribe_events();
     let auto_save_task = tokio::spawn(async move {
         let mut events_open = true;
         let mut flush_owed = false;
+        let mut checkpoint: Option<tokio::time::Instant> = None;
         let mut last_save: Option<tokio::time::Instant> = None;
         let save_delay = |last_save: Option<tokio::time::Instant>| {
             last_save.map_or(EVENT_SAVE_GATHER, |at| {
@@ -246,6 +248,7 @@ pub(crate) fn spawn_maintenance_loops(
                 !mgr_for_save.has_unsaved_session() && !mgr_for_save.has_progress_work().await;
             let mut for_flush = false;
             if idle {
+                checkpoint = None;
                 tokio::select! {
                     _ = mgr_for_save.wait_for_save_request() => {
                         tokio::time::sleep(save_delay(last_save)).await;
@@ -264,8 +267,11 @@ pub(crate) fn spawn_maintenance_loops(
                     }
                 }
             } else {
+                // Kept across the flush looks, which would otherwise put the checkpoint off for as long as they go on
+                let due =
+                    *checkpoint.get_or_insert_with(|| tokio::time::Instant::now() + CHECKPOINT);
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = tokio::time::sleep_until(due) => checkpoint = None,
                     _ = tokio::time::sleep(FLUSH_LOOK), if flush_owed => for_flush = true,
                     _ = mgr_for_save.wait_for_save_request() => {
                         tokio::time::sleep(save_delay(last_save)).await;
@@ -287,6 +293,7 @@ pub(crate) fn spawn_maintenance_loops(
                 continue;
             }
             let mgr = mgr_for_save.clone();
+            checkpoint = None;
             last_save = Some(tokio::time::Instant::now());
             match tokio::spawn(async move { mgr.save_session().await }).await {
                 Ok(Err(e)) => tracing::warn!("Auto-save session failed: {}", e),

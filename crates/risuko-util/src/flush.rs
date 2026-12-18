@@ -313,9 +313,17 @@ mod macos {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn hold_settler() -> MutexGuard<'static, ()> {
+        static HELD: Mutex<()> = Mutex::new(());
+        HELD.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn run_settler() {
         loop {
             std::thread::sleep(SETTLE_TIME);
+            #[cfg(test)]
+            let _held = hold_settler();
             if let Err(error) = settle(|_| true) {
                 tracing::error!("Failed to flush finished downloads: {error}");
             }
@@ -573,6 +581,8 @@ mod tests {
         let _alone = PENDING_LIST
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The settler in the background would otherwise flush between an order and the look at what is owed
+        let _held = super::macos::hold_settler();
         let charged = |owner: &str| super::failed().iter().any(|lost| lost.owner == owner);
         let path = std::env::temp_dir().join(format!("risuko-owner-{}", std::process::id()));
         let healthy = std::fs::File::create(&path).unwrap();

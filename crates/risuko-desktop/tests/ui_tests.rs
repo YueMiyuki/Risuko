@@ -22,7 +22,7 @@ use risuko_desktop::shell::windows::WindowRegistry;
 use risuko_desktop::shell::ShellBus;
 use risuko_desktop::ui::clip_prompt_view::ClipPromptView;
 use risuko_desktop::ui::flyout_view::FlyoutView;
-use risuko_desktop::ui::sidebar_intent::SidebarIntent;
+use risuko_desktop::ui::sidebar_intent::{SidebarIntent, SidebarLayout};
 use risuko_desktop::ui::theme::{apply_risuko_theme, RisukoPalette};
 use risuko_desktop::ui::toast::{LastToast, ToastKind};
 use risuko_desktop::ui::workspace_view::WorkspaceView;
@@ -381,6 +381,7 @@ fn sidebar_toggle_case(cx: &mut TestAppContext) -> Step<()> {
     let row = rig.bounds("filter-all")?;
     assert_eq!(f32::from(open.size.width), 240.);
 
+    rig.cx.run_until_parked();
     let start = rig
         .cx
         .update(|cx| cx.try_global::<LastToast>().map_or(0, |t| t.seq));
@@ -440,6 +441,7 @@ fn sidebar_order_case(cx: &mut TestAppContext) -> Step<()> {
             .and_then(|c| c.get("sidebar-collapsed")?.as_bool())
             == Some(collapsed)
     };
+    cx.run_until_parked();
     let start = cx.update(|cx| cx.try_global::<LastToast>().map_or(0, |t| t.seq));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -487,6 +489,45 @@ fn sidebar_order_case(cx: &mut TestAppContext) -> Step<()> {
 #[gpui_kit::test]
 fn the_sidebar_choice_made_last_is_the_one_stored(cx: &mut TestAppContext) {
     sidebar_order_case(cx).expect("order the sidebar choices");
+}
+
+fn sidebar_reopen_case(cx: &mut TestAppContext) -> Step<()> {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true)?;
+    let intent = cx.update(|cx| cx.default_global::<SidebarIntent>().clone());
+    assert!(
+        intent.want(SidebarLayout::Collapsed),
+        "a window that has since closed asked for this"
+    );
+    let handle = open_workspace(cx, &core, ShellBus::new(), tall_window_opts())?;
+    let width = |cx: &mut TestAppContext| -> Step<f32> {
+        let rail = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("sidebar").map(|found| found.bounds())
+            })
+            .map_err(|e| e.to_string())?
+            .ok_or("no sidebar")?;
+        Ok(f32::from(rail.size.width))
+    };
+    assert_eq!(width(cx)?, 64., "the choice on its way is the one shown");
+
+    cx.run_until_parked();
+    let start = cx.update(|cx| cx.try_global::<LastToast>().map_or(0, |t| t.seq));
+    let failing = |_| std::future::ready(Err("disk full".to_string()));
+    let mut save = std::pin::pin!(intent.write(failing));
+    let mut polling = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(save.as_mut(), &mut polling).is_ready());
+    let failed = wait_for_toast(cx, handle, start);
+    assert_eq!(failed.kind, ToastKind::Error, "{}", failed.message);
+    assert_eq!(failed.message, "disk full");
+    assert_eq!(width(cx)?, 240., "back to the layout that stayed stored");
+    Ok(())
+}
+
+#[gpui_kit::test]
+fn a_window_opened_during_a_sidebar_save_hears_that_it_failed(cx: &mut TestAppContext) {
+    sidebar_reopen_case(cx).expect("reopen during a sidebar save");
 }
 
 fn sidebar_writer_rests(cx: &mut TestAppContext) -> bool {

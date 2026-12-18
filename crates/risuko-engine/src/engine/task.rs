@@ -444,6 +444,10 @@ pub struct DownloadTask {
     pub bt_owned_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unflushed: bool,
+    #[serde(skip)]
+    pub flush_attempt: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m3u8_staging_migration: Option<M3u8StagingMigration>,
     pub created_at: u64,
