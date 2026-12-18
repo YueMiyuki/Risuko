@@ -36,6 +36,7 @@ const SEED_PORT = 20000;
 const LEECH_PORT = 21000;
 const SOURCE_PORT = 19999;
 const SLOTS_PER_SIZE = 100;
+const SEED_SLOTS = 1000;
 const STARTUP_GRACE_MS = 5000;
 const LONGEST_TIMER_MS = 2 ** 31 - 1;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -252,17 +253,34 @@ function accepts(port) {
 	});
 }
 
+const HANDSHAKE_START = Buffer.concat([
+	Buffer.from([19]),
+	Buffer.from("BitTorrent protocol"),
+]);
+
+// Any server answers something, and only a seed of this torrent answers with its hash
+export function isHandshakeFor(reply, infoHash) {
+	const hash = reply.subarray(28, 48).toString("hex");
+	return (
+		reply.subarray(0, 20).equals(HANDSHAKE_START) &&
+		hash.length === 40 &&
+		hash === String(infoHash).toLowerCase()
+	);
+}
+
 function answersHandshake(port, infoHash) {
 	return new Promise((done) => {
 		const socket = connect(port, "127.0.0.1");
-		const hello = [
-			Buffer.from([19]),
-			Buffer.from("BitTorrent protocol"),
-			Buffer.alloc(8),
-		];
+		const hello = [HANDSHAKE_START, Buffer.alloc(8)];
 		hello.push(Buffer.from(infoHash, "hex"), randomBytes(20));
+		let reply = Buffer.alloc(0);
 		socket.on("connect", () => socket.write(Buffer.concat(hello)));
-		socket.on("data", () => socket.destroy(done(true)));
+		socket.on("data", (part) => {
+			reply = Buffer.concat([reply, part]);
+			if (reply.length >= 48) {
+				socket.destroy(done(isHandshakeFor(reply, infoHash)));
+			}
+		});
 		socket.on("error", () => done(false)).on("close", () => done(false));
 	});
 }
@@ -621,6 +639,19 @@ export function requireCli(bin, run = execFileSync) {
 	}
 }
 
+// Seeds listen on SEED_SLOTS ports, and the ones above those belong to the leech and to RPC
+export function swarmSizes(specs) {
+	const swarm = specs.filter((spec) => spec.kind === "bt");
+	const sizes = [...new Set(swarm.map((spec) => spec.size))];
+	const most = SEED_SLOTS / SLOTS_PER_SIZE;
+	if (sizes.length > most) {
+		throw new Error(
+			`${sizes.length} torrent sizes in one run, and only ${most} fit`,
+		);
+	}
+	return sizes;
+}
+
 function makeData(bin, work, sizes, swarm, host) {
 	const data = join(work, "data");
 	mkdirSync(data, { recursive: true });
@@ -631,7 +662,7 @@ function makeData(bin, work, sizes, swarm, host) {
 		}
 		writeBlob(file, size);
 	}
-	const seeded = [...new Set(swarm.map((spec) => spec.size))];
+	const seeded = swarmSizes(swarm);
 	if (seeded.length > 0) {
 		requireCli(bin);
 	}
@@ -1007,7 +1038,7 @@ export function shapeLink({ rtt, loss, mbit }, blockTcp, shell = SHELL) {
 				"ip netns exec bench iptables -A INPUT -i bench1 -p tcp --dport " +
 					SEED_PORT +
 					":" +
-					(SEED_PORT + 999) +
+					(SEED_PORT + SEED_SLOTS - 1) +
 					" -j REJECT --reject-with tcp-reset",
 			);
 		}
@@ -1117,6 +1148,7 @@ async function main() {
 	);
 	const sizes = [...new Set(blobs.map((spec) => spec.size))];
 	const swarm = specs.filter((spec) => spec.kind === "bt");
+	swarmSizes(swarm);
 	const host = values.link ? "10.9.0.2" : "127.0.0.1";
 	const timeoutMs = parseTimeout(values.timeout);
 	const { work, remove: removeWork } = openWorkspace(values.work);

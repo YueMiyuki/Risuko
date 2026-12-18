@@ -18,6 +18,7 @@ import { test } from "node:test";
 import {
 	Engine,
 	fileHandler,
+	isHandshakeFor,
 	killTree,
 	median,
 	openWorkspace,
@@ -29,6 +30,7 @@ import {
 	serveRequest,
 	shapeLink,
 	smallBody,
+	swarmSizes,
 	trackerReply,
 	writeBlob,
 } from "./bench-downloads.mjs";
@@ -199,32 +201,31 @@ test("an engine that cannot be started says so and can still be stopped", async 
 test("a forced stop reaches the services under the supervisor", {
 	skip: process.platform === "win32",
 }, async () => {
+	// The service holds the pipe for as long as it runs, and a killed one that nobody reaped has let go of it
 	const nested =
 		"const { spawn } = require('node:child_process');" +
-		"const inner = spawn('sleep', ['60'], { stdio: 'ignore' });" +
-		"console.log(inner.pid); setInterval(() => {}, 1000);";
+		"spawn('sleep', ['60'], { stdio: ['ignore', 'inherit', 'ignore'] });" +
+		"console.log('up'); setInterval(() => {}, 1000);";
 	const outer = spawn(process.execPath, ["-e", nested], {
 		stdio: ["ignore", "pipe", "inherit"],
 		detached: true,
 	});
-	const [line] = await new Promise((done) => outer.stdout.once("data", done))
-		.then(String)
-		.then((text) => text.split("\n"));
-	const inner = Number(line);
-	const alive = () => {
+	const released = new Promise((done) => outer.stdout.once("end", done));
+	await new Promise((done) => outer.stdout.once("data", done));
+	let late;
+	const outlived = new Promise((_, fail) => {
+		const error = new Error("the service outlived the stop");
+		late = setTimeout(() => fail(error), 10_000);
+	});
+	try {
+		killTree(outer);
+		await Promise.race([released, outlived]);
+	} finally {
+		clearTimeout(late);
 		try {
-			process.kill(inner, 0);
-			return true;
-		} catch {
-			return false;
-		}
-	};
-	assert.equal(alive(), true);
-	killTree(outer);
-	for (let i = 0; i < 200 && alive(); i++) {
-		await new Promise((done) => setTimeout(done, 25));
+			process.kill(-outer.pid, "SIGKILL");
+		} catch {}
 	}
-	assert.equal(alive(), false);
 
 	const killed = [];
 	const groupless = { pid: undefined, kill: (signal) => killed.push(signal) };
@@ -232,6 +233,35 @@ test("a forced stop reaches the services under the supervisor", {
 		throw new Error("no such group");
 	});
 	assert.deepEqual(killed, ["SIGKILL"]);
+});
+
+test("only a seed of the torrent passes for one", () => {
+	const hash = "0123456789abcdef0123456789abcdef01234567";
+	const reply = (protocol, infoHash) =>
+		Buffer.concat([
+			Buffer.from([protocol.length]),
+			Buffer.from(protocol),
+			Buffer.alloc(8),
+			Buffer.from(infoHash, "hex"),
+			Buffer.alloc(20, 7),
+		]);
+	const seed = reply("BitTorrent protocol", hash);
+	assert.equal(isHandshakeFor(seed, hash), true);
+	assert.equal(isHandshakeFor(seed, hash.toUpperCase()), true);
+	assert.equal(isHandshakeFor(seed.subarray(0, 47), hash), false);
+	const other = reply("BitTorrent protocol", "ff".repeat(20));
+	assert.equal(isHandshakeFor(other, hash), false);
+	const web = Buffer.from(`HTTP/1.1 400 Bad Request\r\n${"x".repeat(60)}`);
+	assert.equal(isHandshakeFor(web, hash), false);
+});
+
+test("a run takes no more torrent sizes than its seed ports hold", () => {
+	const cases = (count) =>
+		Array.from({ length: count }, (_, i) => parseCase(`bt:${i + 1}:2`));
+	assert.equal(swarmSizes(cases(10)).length, 10);
+	const repeated = [...cases(10), parseCase("bt:3:5"), parseCase("http:99")];
+	assert.deepEqual(swarmSizes(repeated), swarmSizes(cases(10)));
+	assert.throws(() => swarmSizes(cases(11)), /only 10 fit/);
 });
 
 test("a binary without the torrent command is refused before it is run", () => {

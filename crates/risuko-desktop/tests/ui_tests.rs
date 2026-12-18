@@ -22,6 +22,7 @@ use risuko_desktop::shell::windows::WindowRegistry;
 use risuko_desktop::shell::ShellBus;
 use risuko_desktop::ui::clip_prompt_view::ClipPromptView;
 use risuko_desktop::ui::flyout_view::FlyoutView;
+use risuko_desktop::ui::sidebar_intent::SidebarIntent;
 use risuko_desktop::ui::theme::{apply_risuko_theme, RisukoPalette};
 use risuko_desktop::ui::toast::{LastToast, ToastKind};
 use risuko_desktop::ui::workspace_view::WorkspaceView;
@@ -427,6 +428,80 @@ fn sidebar_toggle_case(cx: &mut TestAppContext) -> Step<()> {
     rig.advance(250);
     assert!(near(rig.bounds("sidebar")?, open));
     Ok(())
+}
+
+fn sidebar_order_case(cx: &mut TestAppContext) -> Step<()> {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true)?;
+    let handle = open_workspace(cx, &core, ShellBus::new(), tall_window_opts())?;
+    let saved = |core: &RisukoCore, collapsed: bool| {
+        core.get_config()
+            .ok()
+            .and_then(|c| c.get("sidebar-collapsed")?.as_bool())
+            == Some(collapsed)
+    };
+    let start = cx.update(|cx| cx.try_global::<LastToast>().map_or(0, |t| t.seq));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sw-sidebar-collapsed").is_some());
+        window.click("sidebar-toggle", cx);
+        window.render_frame(cx);
+        window.click("sidebar-toggle", cx);
+        window.render_frame(cx);
+        window.click("sw-sidebar-collapsed", cx);
+    })
+    .map_err(|e| e.to_string())?;
+    let switched = wait_for_toast(cx, handle, start);
+    assert_eq!(switched.kind, ToastKind::Success, "{}", switched.message);
+    assert!(sidebar_writer_rests(cx));
+    assert!(saved(&core, true), "the switch came last and is kept");
+    let rail = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("sidebar").map(|found| found.bounds())
+        })
+        .map_err(|e| e.to_string())?
+        .ok_or("no sidebar")?;
+    assert_eq!(f32::from(rail.size.width), 64.);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("sidebar-toggle", cx);
+        window.render_frame(cx);
+        window.click("sidebar-toggle", cx);
+        window.remove_window();
+    })
+    .map_err(|e| e.to_string())?;
+    assert!(sidebar_writer_rests(cx));
+    assert!(
+        saved(&core, true),
+        "the last click is stored though its window closed"
+    );
+    Ok(())
+}
+
+#[gpui_kit::test]
+fn the_sidebar_choice_made_last_is_the_one_stored(cx: &mut TestAppContext) {
+    sidebar_order_case(cx).expect("order the sidebar choices");
+}
+
+fn sidebar_writer_rests(cx: &mut TestAppContext) -> bool {
+    for _ in 0..400 {
+        cx.executor().run_until_parked();
+        let idle = cx.update(|cx| {
+            cx.try_global::<SidebarIntent>()
+                .is_none_or(SidebarIntent::is_idle)
+        });
+        if idle {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
 }
 
 #[gpui_kit::test]

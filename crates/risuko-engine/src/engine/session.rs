@@ -43,6 +43,8 @@ pub struct SessionManager {
     blocked: AtomicBool,
     #[cfg(test)]
     pub(crate) failing_flushes: Mutex<Vec<FailedFlush>>,
+    #[cfg(test)]
+    pub(crate) flush_owed: AtomicBool,
 }
 
 impl SessionManager {
@@ -54,6 +56,8 @@ impl SessionManager {
             blocked: AtomicBool::new(false),
             #[cfg(test)]
             failing_flushes: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            flush_owed: AtomicBool::new(false),
         }
     }
 
@@ -234,6 +238,16 @@ impl SessionManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         found.extend(forced.iter().cloned());
         found
+    }
+
+    #[cfg(not(test))]
+    pub(crate) fn owes_flush(&self) -> bool {
+        risuko_util::flush::owed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owes_flush(&self) -> bool {
+        self.flush_owed.load(Ordering::Relaxed)
     }
 
     pub(crate) fn forget_unflushed(&self, owners: &[String]) {

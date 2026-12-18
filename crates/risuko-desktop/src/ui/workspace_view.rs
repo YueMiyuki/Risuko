@@ -55,6 +55,7 @@ use super::preferences_view::{PreferencesCallbacks, PreferencesView};
 use super::share_view::ShareView;
 use super::shared_element::{DetailMode, DetailMotion, FlightFrame, RowGeometry, SharedAnchor};
 use super::sidebar::{bottom_pill_y, render_sidebar, top_pill_y, SidebarProps};
+use super::sidebar_intent::SidebarIntent;
 use super::stats_view::StatsView;
 use super::task_detail::{HeaderTitle, TaskDetailPanel};
 use super::task_row::{render_row_face, row_radius, RowFaceProps};
@@ -67,12 +68,6 @@ use super::{input_is_composing, run_on_core, spawn_on_core, NavSection, TaskDens
 enum SortDir {
     Asc,
     Desc,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidebarSave {
-    Idle,
-    InFlight,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,7 +208,7 @@ pub struct WorkspaceView {
     detail_focus: FocusHandle,
     section: NavSection,
     sidebar_layout: SidebarLayout,
-    sidebar_save: SidebarSave,
+    sidebar_intent: SidebarIntent,
     filter: TaskViewFilter,
     tasks_criteria: TaskListCriteria,
     refresh_seq: u64,
@@ -470,6 +465,7 @@ impl WorkspaceView {
             build_child_views(&core, &weak, window, cx);
         let subs = Self::build_subscriptions(&search_input, window, cx);
         let init = Self::load_initial_view_state(&core, &search_input, window, cx);
+        let sidebar_intent = cx.default_global::<SidebarIntent>().clone();
 
         let mut ws = Self {
             core,
@@ -477,8 +473,8 @@ impl WorkspaceView {
             modal_focus: cx.focus_handle(),
             detail_focus: cx.focus_handle(),
             section: init.section,
-            sidebar_layout: cfg.sidebar_layout,
-            sidebar_save: SidebarSave::Idle,
+            sidebar_layout: sidebar_intent.pending().unwrap_or(cfg.sidebar_layout),
+            sidebar_intent,
             filter: init.criteria.filter,
             selected_tag: init.criteria.tag.clone(),
             sort_by: init.criteria.sort_by,
@@ -789,8 +785,8 @@ impl WorkspaceView {
             apply_risuko_theme(&raw, window.appearance(), cx);
             let cfg = DesktopConfig::from_value(&raw);
             self.legal_accepted = cfg.legal_accepted;
-            // A click that is still being saved is newer than what the config holds
-            if self.sidebar_save == SidebarSave::Idle {
+            // A choice that is still being saved is newer than what the config holds
+            if self.sidebar_intent.is_idle() {
                 self.sidebar_layout = cfg.sidebar_layout;
             }
             self.density = cfg.density;
@@ -1663,42 +1659,50 @@ impl WorkspaceView {
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_layout = match self.sidebar_layout {
+        let next = match self.sidebar_layout {
             SidebarLayout::Collapsed => SidebarLayout::Expanded,
             SidebarLayout::Expanded => SidebarLayout::Collapsed,
         };
-        cx.notify();
-        // One save at a time, so an earlier click is never written after a later one
-        if self.sidebar_save == SidebarSave::Idle {
-            self.save_sidebar_layout(window, cx);
-        }
+        self.set_sidebar_layout(next, window, cx);
     }
 
-    fn save_sidebar_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let layout = self.sidebar_layout;
-        let collapsed = layout == SidebarLayout::Collapsed;
-        self.sidebar_save = SidebarSave::InFlight;
+    // The toggle and the Appearance switch both come here, so one writer stores them in the order they came
+    fn set_sidebar_layout(
+        &mut self,
+        layout: SidebarLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_layout = layout;
+        cx.notify();
+        if !self.sidebar_intent.want(layout) {
+            return;
+        }
+        let intent = self.sidebar_intent.clone();
         spawn_core_result(
             &self.core,
-            move |c| async move {
-                c.save_preference(json!({ "sidebar-collapsed": collapsed }), false)
-                    .await
+            move |c| {
+                intent.write(move |layout| {
+                    let core = c.clone();
+                    let collapsed = layout == SidebarLayout::Collapsed;
+                    async move {
+                        let patch = json!({ "sidebar-collapsed": collapsed });
+                        core.save_preference(patch, false).await.map(|_| ())
+                    }
+                })
             },
             window,
             cx,
             move |ws, res, w, cx| {
-                ws.sidebar_save = SidebarSave::Idle;
                 match res {
-                    Ok(_) if ws.sidebar_layout != layout => {
-                        ws.save_sidebar_layout(w, cx);
-                        return;
-                    }
-                    Ok(_) => {
+                    Ok(()) => {
                         let saved = ws.core.i18n().t("preferences.save-success-message");
                         toast::success(saved, w, cx);
                     }
                     Err(e) => {
-                        ws.sidebar_layout = DesktopConfig::load(&ws.core).sidebar_layout;
+                        if ws.sidebar_intent.is_idle() {
+                            ws.sidebar_layout = DesktopConfig::load(&ws.core).sidebar_layout;
+                        }
                         toast::error(e, w, cx);
                     }
                 }
@@ -3030,6 +3034,7 @@ fn build_child_views(
         )
     });
     let w_pref = weak.clone();
+    let w_side = weak.clone();
     let w_login = weak.clone();
     let w_leave = weak.clone();
     let preferences_view = cx.new(|cx| {
@@ -3064,6 +3069,9 @@ fn build_child_views(
                         }
                         cx.notify();
                     });
+                }),
+                on_sidebar_layout: Box::new(move |layout, w, cx| {
+                    let _ = w_side.update(cx, |ws, cx| ws.set_sidebar_layout(layout, w, cx));
                 }),
                 on_open_login: Box::new(move |w, cx| {
                     let _ = w_login.update(cx, |ws, cx| ws.open_login(w, cx));

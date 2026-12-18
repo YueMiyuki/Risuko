@@ -79,6 +79,17 @@ pub fn forget_failed(owners: &[String]) {
 #[cfg(not(target_os = "macos"))]
 pub fn forget_failed(_owners: &[String]) {}
 
+// True while a full flush asked for with `order_for` is still to come
+#[cfg(target_os = "macos")]
+pub fn owed() -> bool {
+    macos::owed()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn owed() -> bool {
+    false
+}
+
 // A barrier only orders writes on one device, so a record kept elsewhere has to wait for the rest
 #[cfg(target_os = "macos")]
 pub fn settle_other_devices(record: &Path) {
@@ -220,16 +231,34 @@ mod macos {
             .clone()
     }
 
+    struct Asked {
+        mark: u64,
+        owner: String,
+        inode: u64,
+    }
+
+    struct Lost {
+        device: u64,
+        inode: u64,
+        flush: FailedFlush,
+    }
+
+    impl Lost {
+        fn is_of(&self, owner: &str, device: u64, inode: u64) -> bool {
+            self.flush.owner == owner && self.device == device && self.inode == inode
+        }
+    }
+
     struct Unsettled {
         file: Arc<File>,
         mark: u64,
-        owners: Vec<(u64, String)>,
+        owners: Vec<Asked>,
     }
 
     #[derive(Default)]
     struct Pending {
         devices: Option<HashMap<u64, Unsettled>>,
-        failed: Vec<FailedFlush>,
+        failed: Vec<Lost>,
         marks: u64,
         settler: bool,
     }
@@ -246,9 +275,12 @@ mod macos {
     }
 
     pub fn order(file: &File, owner: Option<&str>) -> io::Result<()> {
-        if let Some(owner) = owner {
-            // The flush asked for here is the one that decides, not one an earlier attempt lost
-            pending().failed.retain(|failed| failed.owner != owner);
+        if let (Some(owner), Ok(found)) = (owner, file.metadata()) {
+            // The flush asked for here decides for this file, and for no other file of the same owner
+            let (device, inode) = (found.dev(), found.ino());
+            pending()
+                .failed
+                .retain(|lost| !lost.is_of(owner, device, inode));
         }
         if barrier(file).is_ok() && settle_later(file, owner).is_ok() {
             return Ok(());
@@ -257,7 +289,8 @@ mod macos {
     }
 
     pub fn settle_later(file: &File, owner: Option<&str>) -> io::Result<()> {
-        let device = file.metadata()?.dev();
+        let found = file.metadata()?;
+        let (device, inode) = (found.dev(), found.ino());
         let file = Arc::new(file.try_clone()?);
         let mut pending = pending();
         if !pending.settler {
@@ -272,8 +305,9 @@ mod macos {
         let earlier = devices.remove(&device);
         let mut owners = earlier.map_or_else(Vec::new, |earlier| earlier.owners);
         if let Some(owner) = owner {
-            owners.retain(|(_, known)| known != owner);
-            owners.push((mark, owner.to_string()));
+            owners.retain(|asked| asked.owner != owner || asked.inode != inode);
+            let owner = owner.to_string();
+            owners.push(Asked { mark, owner, inode });
         }
         devices.insert(device, Unsettled { file, mark, owners });
         Ok(())
@@ -323,27 +357,46 @@ mod macos {
         };
         let owners = std::mem::take(&mut unsettled.owners);
         let (lost, later): (Vec<_>, Vec<_>) =
-            owners.into_iter().partition(|(asked, _)| *asked <= mark);
+            owners.into_iter().partition(|asked| asked.mark <= mark);
         if unsettled.mark == mark {
             devices.remove(&device);
         } else {
             unsettled.owners = later;
         }
-        for (_, owner) in lost {
-            pending.failed.retain(|failed| failed.owner != owner);
+        for Asked { owner, inode, .. } in lost {
+            pending
+                .failed
+                .retain(|known| !known.is_of(&owner, device, inode));
             let error = error.to_string();
-            pending.failed.push(FailedFlush { owner, error });
+            let flush = FailedFlush { owner, error };
+            pending.failed.push(Lost {
+                device,
+                inode,
+                flush,
+            });
         }
     }
 
     pub fn failed() -> Vec<FailedFlush> {
-        pending().failed.clone()
+        let mut found: Vec<FailedFlush> = Vec::new();
+        for lost in &pending().failed {
+            if !found.iter().any(|known| known.owner == lost.flush.owner) {
+                found.push(lost.flush.clone());
+            }
+        }
+        found
     }
 
     pub fn forget_failed(owners: &[String]) {
         pending()
             .failed
-            .retain(|failed| !owners.contains(&failed.owner));
+            .retain(|lost| !owners.contains(&lost.flush.owner));
+    }
+
+    pub fn owed() -> bool {
+        let pending = pending();
+        let mut waiting = pending.devices.iter().flatten();
+        waiting.any(|(_, unsettled)| !unsettled.owners.is_empty())
     }
 
     fn fsync(file: &File) -> io::Result<()> {
@@ -384,7 +437,7 @@ mod macos {
         group_for(device).join(|| file.sync_all())?;
         if let Some(devices) = &mut pending().devices {
             if let Some(unsettled) = devices.get_mut(&device) {
-                unsettled.owners.retain(|(asked, _)| *asked > covered);
+                unsettled.owners.retain(|asked| asked.mark > covered);
             }
             devices.retain(|key, unsettled| *key != device || unsettled.mark > covered);
         }
@@ -537,9 +590,20 @@ mod tests {
         );
 
         super::order_for(&healthy, "unlucky").unwrap();
-        assert!(!charged("unlucky"), "a new flush decides afresh");
+        assert!(super::owed());
+        assert!(
+            charged("unlucky"),
+            "another file of the same download does not answer for the lost one"
+        );
         super::settle().unwrap();
-        assert!(!charged("unlucky"));
+        assert!(!super::owed());
+        assert!(charged("unlucky"));
+
+        assert!(super::order_for(&unflushable, "unlucky").is_err());
+        assert!(
+            !charged("unlucky"),
+            "asked again, the file answers for itself"
+        );
 
         super::macos::settle_later(&unflushable, Some("unlucky")).unwrap();
         let _ = super::settle();

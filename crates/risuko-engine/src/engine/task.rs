@@ -549,13 +549,15 @@ impl DownloadTask {
         if !self.dir.is_empty() {
             options.insert("dir".into(), Value::String(self.dir.clone()));
         }
-        let listed = !self.bt_owned_files.is_empty() && !self.bt_owned_root.is_empty();
-        if self.is_rpc_untrusted() && listed {
-            let owned = serde_json::json!({
-                "root": self.bt_owned_root,
-                "files": self.bt_owned_files,
-            });
-            options.insert(OWNED_FILES_KEY.into(), owned);
+        if self.is_rpc_untrusted() && !self.bt_owned_files.is_empty() {
+            // A list whose folder was not saved cannot be checked, and that is no reason to hand out more
+            if !self.bt_owned_root.is_empty() {
+                let owned = serde_json::json!({
+                    "root": self.bt_owned_root,
+                    "files": self.bt_owned_files,
+                });
+                options.insert(OWNED_FILES_KEY.into(), owned);
+            }
         } else if self.has_initialized_bt_files() {
             options.insert(RESUMED_KEY.into(), Value::Bool(true));
         }
@@ -1669,8 +1671,8 @@ mod tests {
         task.bt_owned_files = vec![(0, 2), (5, 5)];
         assert_eq!(
             granted(&task),
-            whole,
-            "a list with no folder names no files"
+            json!({"dir": "/dl"}),
+            "a list with no folder is not widened to the whole torrent"
         );
         task.bt_owned_root = "/dl/pack".into();
         let listed = json!({"root": "/dl/pack", "files": [[0, 2], [5, 5]]});

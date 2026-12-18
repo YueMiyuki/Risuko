@@ -224,10 +224,12 @@ pub(crate) fn spawn_maintenance_loops(
 
     const EVENT_SAVE_SPACING: Duration = Duration::from_secs(1);
     const EVENT_SAVE_GATHER: Duration = Duration::from_millis(20);
+    const FLUSH_LOOK: Duration = Duration::from_secs(1);
     let mgr_for_save = manager.clone();
     let mut events = mgr_for_save.subscribe_events();
     let auto_save_task = tokio::spawn(async move {
         let mut events_open = true;
+        let mut flush_owed = false;
         let mut last_save: Option<tokio::time::Instant> = None;
         let save_delay = |last_save: Option<tokio::time::Instant>| {
             last_save.map_or(EVENT_SAVE_GATHER, |at| {
@@ -242,11 +244,13 @@ pub(crate) fn spawn_maintenance_loops(
             notified.as_mut().enable();
             let idle =
                 !mgr_for_save.has_unsaved_session() && !mgr_for_save.has_progress_work().await;
+            let mut for_flush = false;
             if idle {
                 tokio::select! {
                     _ = mgr_for_save.wait_for_save_request() => {
                         tokio::time::sleep(save_delay(last_save)).await;
                     }
+                    _ = tokio::time::sleep(FLUSH_LOOK), if flush_owed => for_flush = true,
                     _ = notified => {
                         continue;
                     }
@@ -262,6 +266,7 @@ pub(crate) fn spawn_maintenance_loops(
             } else {
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = tokio::time::sleep(FLUSH_LOOK), if flush_owed => for_flush = true,
                     _ = mgr_for_save.wait_for_save_request() => {
                         tokio::time::sleep(save_delay(last_save)).await;
                     }
@@ -275,7 +280,10 @@ pub(crate) fn spawn_maintenance_loops(
                     }
                 }
             }
-            if !mgr_for_save.has_unsaved_session() {
+            // Asked before the failures are read, so a flush that fails in between gets another look
+            flush_owed = mgr_for_save.owes_flush();
+            let failed = mgr_for_save.fail_unflushed_downloads().await;
+            if !mgr_for_save.has_unsaved_session() || (for_flush && !failed) {
                 continue;
             }
             let mgr = mgr_for_save.clone();

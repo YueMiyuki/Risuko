@@ -37,7 +37,7 @@ use crate::shell::{
     protocol_handlers::{self, DefaultProtocolClients},
 };
 use crate::ui::dialogs::modals::{render_script_approval_body, script_approval_copy};
-use crate::ui::model::BackgroundRefreshMode;
+use crate::ui::model::{BackgroundRefreshMode, SidebarLayout};
 use crate::ui::motion::page_swap;
 use crate::ui::spacing::{gap, inset, page_inset};
 use crate::ui::theme::RisukoPalette;
@@ -67,6 +67,7 @@ use self::state::{
 
 pub struct PreferencesCallbacks {
     pub on_config_changed: BoxUiAction,
+    pub on_sidebar_layout: BoxUiActionArg<SidebarLayout>,
     pub on_open_login: BoxUiAction,
     pub on_leave_section: BoxUiActionArg<NavSection>,
 }
@@ -151,6 +152,7 @@ pub struct PreferencesView {
     pending_scheme_patch: serde_json::Map<String, Value>,
     pending_scheme_save: Option<gpui_kit::Task<()>>,
     pub(super) on_config_changed: BoxUiAction,
+    pub(super) on_sidebar_layout: BoxUiActionArg<SidebarLayout>,
     pub(super) on_open_login: BoxUiAction,
     pub(super) on_leave_section: BoxUiActionArg<NavSection>,
     _subs: Vec<Subscription>,
@@ -246,6 +248,7 @@ impl PreferencesView {
             pending_scheme_patch: serde_json::Map::new(),
             pending_scheme_save: None,
             on_config_changed: callbacks.on_config_changed,
+            on_sidebar_layout: callbacks.on_sidebar_layout,
             on_open_login: callbacks.on_open_login,
             on_leave_section: callbacks.on_leave_section,
             _subs: subs,

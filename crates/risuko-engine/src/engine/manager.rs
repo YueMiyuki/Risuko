@@ -4334,6 +4334,7 @@ impl TaskManager {
                 let tl = task_speed_limiter.clone();
                 let base_options = merged_options.clone();
                 let cookie_store = cookie_store.clone();
+                let owner = gid.clone();
                 async move {
                     let mut options = (*base_options).clone();
                     Self::apply_stored_cookies_from(&cookie_store, &spec.uris, &mut options);
@@ -4368,7 +4369,8 @@ impl TaskManager {
                             }
                         }
                         None => {
-                            http::run_http_download_multi(
+                            let mirrors = http::MirrorTracker::default();
+                            http::run_http_download_tracked(
                                 &spec.uris,
                                 &spec.dir,
                                 &spec.out,
@@ -4382,6 +4384,8 @@ impl TaskManager {
                                 tl,
                                 spec.chunk,
                                 spec.adopted,
+                                &mirrors,
+                                Some(&owner),
                             )
                             .await
                         }
@@ -7897,8 +7901,12 @@ impl TaskManager {
 
     const SAVE_ROUNDS: usize = 4;
 
+    pub(crate) fn owes_flush(&self) -> bool {
+        self.session.owes_flush()
+    }
+
     // A failure waits on the flush list for a download that is still finishing, and goes when its task has
-    async fn fail_unflushed_downloads(&self) -> bool {
+    pub(crate) async fn fail_unflushed_downloads(&self) -> bool {
         let failed = self.session.unflushed();
         if failed.is_empty() {
             return false;
@@ -8569,7 +8577,7 @@ fn awaits_its_flush(status: TaskStatus) -> bool {
 
 fn remember_owned_files(task: &mut DownloadTask, owned: &[(u32, u32)], root: &str) -> bool {
     let known = task.bt_owned_files == owned && task.bt_owned_root == root;
-    if owned.is_empty() || !task.is_rpc_untrusted() || known {
+    if owned.is_empty() || root.is_empty() || !task.is_rpc_untrusted() || known {
         return false;
     }
     task.bt_owned_files = owned.to_vec();
@@ -9952,6 +9960,42 @@ mod tests {
         assert_eq!(status["errorMessage"], "Sync failed: disk gone");
         let saved = mgr.session.load();
         assert_eq!(saved[0].status, TaskStatus::Error);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_that_fails_after_the_last_save_still_fails_its_download() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mgr = Arc::new(make_test_manager_in(
+            &dir,
+            vec![make_task("last", TaskStatus::Complete)],
+        ));
+        let (progress, auto_save) = super::super::spawn_maintenance_loops(&mgr);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        mgr.session.flush_owed.store(true, Ordering::Relaxed);
+        mgr.events.send(EngineEvent::DownloadComplete {
+            gid: "last".into(),
+            seeded: false,
+        });
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!mgr.has_unsaved_session());
+
+        mgr.session
+            .failing_flushes
+            .lock()
+            .unwrap()
+            .push(failed_flush("last"));
+        mgr.session.flush_owed.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let saved = mgr.session.load();
+        assert_eq!(saved[0].status, TaskStatus::Error);
+        assert_eq!(
+            saved[0].error_message.as_deref(),
+            Some("Sync failed: disk gone")
+        );
+
+        progress.abort();
+        auto_save.abort();
     }
 
     #[tokio::test]
