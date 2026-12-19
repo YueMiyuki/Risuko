@@ -4361,6 +4361,18 @@ impl TaskManager {
         let mut specs: Vec<Spec> = Vec::new();
         let mut file_counters: Vec<(usize, Counters)> = Vec::new();
         let base_dir_path = Path::new(&dir);
+        // A file of the list whose name ends in .part is where the fetch of another one would be staged
+        let named_like_a_partial = |(at, file): (usize, &DownloadFile)| {
+            let path = Some(file.path.clone()).filter(|path| path.ends_with(".part"));
+            path.map(|path| (at, Value::String(path)))
+        };
+        let staged_in: Vec<(usize, Value)> = task
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(named_like_a_partial)
+            .collect();
+        let staged_in = Arc::new(staged_in);
         for (i, f) in task.files.iter().enumerate() {
             if f.selected == "false" {
                 continue;
@@ -4433,10 +4445,15 @@ impl TaskManager {
                 let base_options = merged_options.clone();
                 let cookie_store = cookie_store.clone();
                 let owner = file_flush_owner(&gid, worker_epoch, spec.idx);
+                let others = staged_in.iter().filter(|(at, _)| *at != spec.idx);
+                let of_others: Vec<Value> = others.map(|(_, path)| path.clone()).collect();
                 async move {
                     let mut options = (*base_options).clone();
                     Self::apply_stored_cookies_from(&cookie_store, &spec.uris, &mut options);
                     options.insert("out".to_string(), Value::String(spec.out.clone()));
+                    if !of_others.is_empty() {
+                        options.insert(RESERVED_PARTS_OPTION.into(), Value::Array(of_others));
+                    }
                     if let Some(cs) = spec.checksum {
                         options.insert("checksum".to_string(), Value::String(cs));
                     }
@@ -11065,6 +11082,18 @@ mod tests {
             "and not in the file"
         );
         assert_eq!(loaded.files[3].path, list.files[3].path);
+        let somebodys = dir.path().join("3.part.part");
+        std::fs::write(&somebodys, b"theirs").unwrap();
+        let bytes = SessionManager::encode(std::slice::from_ref(&list)).unwrap();
+        let all: Value = serde_json::from_slice(&bytes).unwrap();
+        let older_stages_in = all["tasks"][0]["files"][3]["path"].as_str().unwrap();
+        assert_eq!(
+            older_stages_in, list.files[3].path,
+            "nor in a file of theirs"
+        );
+        let (_, _, reloaded) = saved(&list);
+        assert_eq!(reloaded.files[3].path, list.files[3].path);
+        std::fs::remove_file(&somebodys).unwrap();
         assert_eq!(renames, true);
         assert!(!loaded.options.contains_key(renaming) && loaded.unflushed_options.is_empty());
         let counted = |task: &DownloadTask| -> Vec<String> {
@@ -12147,6 +12176,41 @@ mod tests {
             assert_ne!(fetched, path);
             assert_eq!(std::fs::read(&fetched).unwrap(), b"abc");
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_fetched_again_is_not_staged_in_another_file_of_its_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (changed, sibling) = (dir.path().join("1.bin"), dir.path().join("1.bin.part"));
+        std::fs::write(&changed, b"xyz").unwrap();
+        std::fs::write(&sibling, b"sib").unwrap();
+        let mut files = vec![mk_metalink_file("1", 3, 3), mk_metalink_file("2", 3, 3)];
+        files[0].path = changed.to_string_lossy().into_owned();
+        files[0].uris[0].uri = serve(b"abc").await;
+        files[1].path = sibling.to_string_lossy().into_owned();
+        files[1].uris[0].uri = "http://127.0.0.1:9/gone".into();
+        let mut options = Map::new();
+        options.insert("metalink-checksums".into(), serde_json::json!([OF_ABC]));
+        let at = dir.path().to_string_lossy().into_owned();
+        let mut list = DownloadTask::new_metalink("gm".into(), at, None, options, files);
+        list.status = TaskStatus::Paused;
+        list.unflushed = true;
+        list.completed_length = 6;
+
+        let mgr = make_test_manager(vec![list]);
+        let task = resumed_to_its_end(&mgr).await;
+        let why = &task.error_message;
+        assert_eq!(task.status, TaskStatus::Complete, "{why:?}");
+        assert_eq!(
+            std::fs::read(&sibling).unwrap(),
+            b"sib",
+            "not a partial of it"
+        );
+        assert_eq!(std::fs::read(&changed).unwrap(), b"xyz");
+        let fetched = PathBuf::from(&task.files[0].path);
+        assert!(fetched != changed && fetched != sibling, "{fetched:?}");
+        assert_eq!(std::fs::read(&fetched).unwrap(), b"abc");
+        assert_eq!(task.files[1].path, sibling.to_string_lossy());
     }
 
     #[tokio::test]

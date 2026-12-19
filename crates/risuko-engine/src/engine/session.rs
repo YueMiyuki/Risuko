@@ -331,7 +331,6 @@ impl SessionManager {
 }
 
 const STAGED: &str = ".part";
-const STAGED_TWICE: &str = ".part.part";
 
 // An engine from before the flag skips a file its counters call finished, so a list that owes a flush is saved with those as not fetched
 fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTask> {
@@ -350,9 +349,11 @@ fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTas
             saved.completed_length = saved.completed_length.saturating_sub(counted);
         }
         file.completed_length = "0".to_string();
-        // Such an engine stages a fetch in the file itself when its name ends in .part, so that one is saved under the name it was staged in
-        if file.path.ends_with(STAGED) {
-            file.path.push_str(STAGED);
+        // Such an engine stages a fetch in the file itself when its name ends in .part, so that one is saved under the name it was staged in. Not when something has that name, and what takes it after the save is not seen
+        let staged = format!("{}{STAGED}", file.path);
+        if file.path.ends_with(STAGED) && !Path::new(&staged).exists() {
+            let was = std::mem::replace(&mut file.path, staged);
+            saved.unflushed_paths.insert(at, was);
         }
         saved.unflushed_files.push(at);
     }
@@ -375,6 +376,7 @@ fn as_loaded(task: &mut DownloadTask) {
             None => task.options.remove(&name),
         };
     }
+    let mut paths = std::mem::take(&mut task.unflushed_paths);
     for at in std::mem::take(&mut task.unflushed_files) {
         let Some(file) = task.files.get_mut(at).filter(|_| task.unflushed) else {
             continue;
@@ -387,8 +389,8 @@ fn as_loaded(task: &mut DownloadTask) {
         if file.selected != "false" {
             task.completed_length = task.completed_length.saturating_add(len);
         }
-        if file.path.ends_with(STAGED_TWICE) {
-            file.path.truncate(file.path.len() - STAGED.len());
+        if let Some(was) = paths.remove(&at) {
+            file.path = was;
         }
     }
 }
