@@ -330,6 +330,9 @@ impl SessionManager {
     }
 }
 
+const STAGED: &str = ".part";
+const STAGED_TWICE: &str = ".part.part";
+
 // An engine from before the flag skips a file its counters call finished, so a list that owes a flush is saved with those as not fetched
 fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTask> {
     if task.kind != TaskKind::Metalink || !(task.unflushed || owes) {
@@ -343,14 +346,14 @@ fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTas
         if len == 0 || counted < len {
             continue;
         }
-        // Such an engine stages a fetch in the file itself when its name ends in .part, so that one stays counted
-        if file.path.ends_with(".part") {
-            continue;
-        }
         if file.selected != "false" {
             saved.completed_length = saved.completed_length.saturating_sub(counted);
         }
         file.completed_length = "0".to_string();
+        // Such an engine stages a fetch in the file itself when its name ends in .part, so that one is saved under the name it was staged in
+        if file.path.ends_with(STAGED) {
+            file.path.push_str(STAGED);
+        }
         saved.unflushed_files.push(at);
     }
     if !saved.unflushed_files.is_empty() {
@@ -383,6 +386,9 @@ fn as_loaded(task: &mut DownloadTask) {
         file.completed_length = len.to_string();
         if file.selected != "false" {
             task.completed_length = task.completed_length.saturating_add(len);
+        }
+        if file.path.ends_with(STAGED_TWICE) {
+            file.path.truncate(file.path.len() - STAGED.len());
         }
     }
 }

@@ -11052,8 +11052,19 @@ mod tests {
         let kept = loaded.options.get(renaming);
         assert_eq!(kept, Some(&Value::Null), "also when it is set to nothing");
         let (older_reads, renames, loaded) = saved(&list);
-        let all_but_its_own_staging = ["0", "1", "0", "3"];
-        assert_eq!(older_reads, all_but_its_own_staging, "skips no other");
+        assert_eq!(
+            older_reads,
+            ["0", "1", "0", "0"],
+            "its counters skip nothing"
+        );
+        let bytes = SessionManager::encode(std::slice::from_ref(&list)).unwrap();
+        let all: Value = serde_json::from_slice(&bytes).unwrap();
+        let older_stages_in = all["tasks"][0]["files"][3]["path"].as_str().unwrap();
+        assert!(
+            older_stages_in.ends_with("3.part.part"),
+            "and not in the file"
+        );
+        assert_eq!(loaded.files[3].path, list.files[3].path);
         assert_eq!(renames, true);
         assert!(!loaded.options.contains_key(renaming) && loaded.unflushed_options.is_empty());
         let counted = |task: &DownloadTask| -> Vec<String> {

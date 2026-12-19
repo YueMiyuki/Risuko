@@ -2012,7 +2012,8 @@ mod tests {
     async fn a_completion_told_by_a_stopping_engine_is_answered_by_that_engine() {
         // Both come of one error: the error itself, and the question about the script of its task
         async fn failure(told: &mut broadcast::Receiver<CoreEvent>) -> (String, bool) {
-            let (mut failed, mut asked) = (None, false);
+            // Android runs no scripts, so there nothing is asked about one
+            let (mut failed, mut asked) = (None, cfg!(target_os = "android"));
             loop {
                 match told.recv().await.unwrap() {
                     CoreEvent::DownloadError {
