@@ -101,6 +101,15 @@ pub fn owed_to(_asked: impl Fn(&str) -> bool) -> bool {
     false
 }
 
+// What the owner asked for is no longer wanted, so a flush of it that fails is nobody's
+#[cfg(target_os = "macos")]
+pub fn disown(owner: &str) {
+    macos::disown(owner);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn disown(_owner: &str) {}
+
 // A barrier only orders writes on one device, so a record kept elsewhere has to wait for the rest
 #[cfg(target_os = "macos")]
 pub fn settle_other_devices(record: &Path) {
@@ -113,6 +122,7 @@ pub fn settle_other_devices(record: &Path) {
 #[cfg(not(target_os = "macos"))]
 pub fn settle_other_devices(_record: &Path) {}
 
+#[cfg(unix)]
 fn parent_of(path: &Path) -> &Path {
     let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
     parent.unwrap_or(Path::new("."))
@@ -127,8 +137,24 @@ pub fn sync_parent(path: &Path) {
     let _ = try_sync_parent(path);
 }
 
+// Windows has no flush of a folder to ask for
+#[cfg(not(unix))]
+pub fn try_sync_parent(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
 pub fn try_sync_parent(path: &Path) -> io::Result<()> {
-    sync_all(&File::open(parent_of(path))?)
+    use io::ErrorKind::{InvalidInput, Unsupported};
+    match sync_all(&File::open(parent_of(path))?) {
+        // Off macOS a file system that has no flush for folders says so with one of these, and has nothing more to give
+        Err(none)
+            if !cfg!(target_os = "macos") && matches!(none.kind(), InvalidInput | Unsupported) =>
+        {
+            Ok(())
+        }
+        tried => tried,
+    }
 }
 
 // The flush `order` promised may be over before the rename, so the folder asks for one of its own
@@ -149,9 +175,7 @@ pub fn order_parent(path: &Path) {
 // The same, with a flush of the folder that fails later kept under the owner's name like the file's
 #[cfg(target_os = "macos")]
 pub fn order_parent_for(path: &Path, owner: &str) -> io::Result<()> {
-    let Some(directory) = open_parent(path) else {
-        return Ok(());
-    };
+    let directory = File::open(parent_of(path))?;
     if macos::settle_later(&directory, Some(owner)).is_ok() {
         return Ok(());
     }
@@ -160,8 +184,7 @@ pub fn order_parent_for(path: &Path, owner: &str) -> io::Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn order_parent_for(path: &Path, _owner: &str) -> io::Result<()> {
-    sync_parent(path);
-    Ok(())
+    try_sync_parent(path)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -549,10 +572,23 @@ mod macos {
         waiting.any(|(_, unsettled)| !unsettled.owners.is_empty())
     }
 
+    // Asked with the list let go, as the caller's own locks are not to be taken under it
     pub fn owed_to(asked: impl Fn(&str) -> bool) -> bool {
-        let pending = pending();
-        let mut waiting = pending.devices.iter().flatten();
-        waiting.any(|(_, unsettled)| unsettled.owners.iter().any(|known| asked(&known.owner)))
+        let owners: Vec<String> = {
+            let pending = pending();
+            let waiting = pending.devices.iter().flatten();
+            let known = waiting.flat_map(|(_, unsettled)| &unsettled.owners);
+            known.map(|known| known.owner.clone()).collect()
+        };
+        owners.iter().any(|owner| asked(owner))
+    }
+
+    pub fn disown(owner: &str) {
+        let mut pending = pending();
+        for unsettled in pending.devices.iter_mut().flatten().map(|(_, found)| found) {
+            unsettled.owners.retain(|asked| asked.owner != owner);
+        }
+        pending.failed.retain(|lost| lost.flush.owner != owner);
     }
 
     #[cfg(test)]
@@ -911,12 +947,77 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_folder_that_cannot_be_opened_is_an_error_only_where_it_is_asked_for() {
         let dir = std::env::temp_dir().join(format!("risuko-no-folder-{}", std::process::id()));
         let inside = dir.join("gone").join("file");
         super::sync_parent(&inside);
+        super::order_parent(&inside);
         assert!(super::try_sync_parent(&inside).is_err());
+        assert!(super::order_parent_for(&inside, "writer").is_err());
+        assert!(
+            super::failed().is_empty(),
+            "told at once, not kept for later"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_is_disowned_fails_nobody() {
+        use std::os::unix::fs::MetadataExt;
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _held = super::macos::hold_settler();
+        let dir = std::env::temp_dir().join(format!("risuko-disown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rejected = std::fs::File::create(dir.join("rejected")).unwrap();
+        let kept = std::fs::File::create(dir.join("kept")).unwrap();
+        *super::macos::UNFLUSHABLE.lock().unwrap() = vec![rejected.metadata().unwrap().ino()];
+        let owed_by = |owner: &'static str| super::owed_to(move |asked| asked == owner);
+
+        super::order_for(&kept, "other").unwrap();
+        super::order_for(&rejected, "run").unwrap();
+        assert!(owed_by("run"));
+        super::disown("run");
+        assert!(
+            !owed_by("run") && owed_by("other"),
+            "only its own claim goes"
+        );
+        let _ = super::settle();
+        assert!(
+            super::failed().is_empty(),
+            "nobody waits for the file any more"
+        );
+
+        super::order_for(&kept, "other").unwrap();
+        super::order_for(&rejected, "run").unwrap();
+        let _ = super::settle();
+        assert_eq!(super::failed().len(), 1, "a failure that was already found");
+        super::disown("run");
+        assert!(super::failed().is_empty());
+
+        super::order_for(&kept, "run").unwrap();
+        assert!(owed_by("run"), "what it asks for afterwards counts again");
+        super::settle().unwrap();
+        super::macos::UNFLUSHABLE.lock().unwrap().clear();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn owners_are_asked_about_with_the_list_let_go() {
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _held = super::macos::hold_settler();
+        let path = std::env::temp_dir().join(format!("risuko-asked-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        super::order_for(&file, "asker").unwrap();
+        assert!(super::owed_to(|owner| super::owed() && owner == "asker"));
+        super::settle().unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

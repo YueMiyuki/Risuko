@@ -174,15 +174,24 @@ impl SessionManager {
         }
     }
 
+    #[cfg(test)]
     pub fn encode(tasks: &[DownloadTask]) -> Result<Vec<u8>, String> {
-        struct Persisted<'a>(&'a [DownloadTask]);
+        Self::encode_owing(tasks, &|_| false)
+    }
+
+    // The same, with the lists that still wait for a flush saved like the ones whose flush was lost
+    pub(crate) fn encode_owing(
+        tasks: &[DownloadTask],
+        owes: &dyn Fn(&DownloadTask) -> bool,
+    ) -> Result<Vec<u8>, String> {
+        struct Persisted<'a>(&'a [DownloadTask], &'a dyn Fn(&DownloadTask) -> bool);
         impl Serialize for Persisted<'_> {
             fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 s.collect_seq(
                     self.0
                         .iter()
                         .filter(|t| !matches!(t.status, TaskStatus::Removed))
-                        .map(as_saved),
+                        .map(|task| as_saved(task, (self.1)(task))),
                 )
             }
         }
@@ -193,7 +202,7 @@ impl SessionManager {
         }
         serde_json::to_vec(&Out {
             version: 1,
-            tasks: Persisted(tasks),
+            tasks: Persisted(tasks, owes),
         })
         .map_err(|e| e.to_string())
     }
@@ -321,11 +330,12 @@ impl SessionManager {
 }
 
 // An engine from before the flag skips a file its counters call finished, so a list that owes a flush is saved with those as not fetched
-fn as_saved(task: &DownloadTask) -> std::borrow::Cow<'_, DownloadTask> {
-    if task.kind != TaskKind::Metalink || !task.unflushed {
+fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTask> {
+    if task.kind != TaskKind::Metalink || !(task.unflushed || owes) {
         return std::borrow::Cow::Borrowed(task);
     }
     let mut saved = task.clone();
+    saved.unflushed = true;
     for (at, file) in saved.files.iter_mut().enumerate() {
         let len: u64 = file.length.parse().unwrap_or(0);
         let counted: u64 = file.completed_length.parse().unwrap_or(0);
@@ -634,8 +644,62 @@ mod tests {
         assert!(mgr.flush().is_ok());
 
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
-        let shut = mgr.flush();
+        let (opened, shut) = (fs::File::open(&folder), mgr.flush());
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(shut.is_err(), "the folder could not be opened");
+        // Whoever may open any folder has nothing to be told
+        if opened.is_err() {
+            assert!(shut.is_err(), "the folder could not be opened");
+        }
+    }
+
+    #[test]
+    fn a_list_that_still_waits_for_a_flush_is_saved_as_one_whose_flush_was_lost() {
+        let file = |done: u64| crate::engine::task::DownloadFile {
+            index: "1".to_string(),
+            path: "/dl/1.bin".to_string(),
+            length: "3".to_string(),
+            completed_length: done.to_string(),
+            selected: "true".to_string(),
+            uris: Vec::new(),
+        };
+        let files = vec![file(3), file(1)];
+        let at = "/dl".to_string();
+        let mut list = DownloadTask::new_metalink("gm".into(), at, None, Map::new(), files);
+        list.status = TaskStatus::Active;
+        list.completed_length = 4;
+        let plain = make_http_task("gh", TaskStatus::Active);
+        let tasks = [list, plain];
+
+        let saved = |owes: bool| -> (Vec<DownloadTask>, serde_json::Value) {
+            let dir = TempDir::new().unwrap();
+            let mgr = SessionManager::new(dir.path());
+            let bytes = SessionManager::encode_owing(&tasks, &|_| owes).unwrap();
+            mgr.write(&bytes, &HashSet::new())
+                .map_err(|e| e.to_string())
+                .unwrap();
+            let loaded = mgr.load_with_clean_flag().0;
+            (loaded, serde_json::from_slice(&bytes).unwrap())
+        };
+        let (settled, written) = saved(false);
+        assert!(!settled[0].unflushed);
+        assert_eq!(written["tasks"][0]["files"][0]["completedLength"], "3");
+
+        let (waiting, written) = saved(true);
+        let older_reads = &written["tasks"][0]["files"];
+        assert_eq!(
+            older_reads[0]["completedLength"], "0",
+            "an older engine fetches it"
+        );
+        assert_eq!(older_reads[1]["completedLength"], "1");
+        assert!(waiting[0].unflushed, "its whole files are flushed again");
+        assert_eq!(
+            waiting[0].files[0].completed_length, "3",
+            "this engine knows"
+        );
+        assert_eq!(waiting[0].completed_length, 4);
+        assert!(
+            !waiting[1].unflushed,
+            "a single file is fetched again as it is"
+        );
     }
 }

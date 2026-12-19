@@ -1571,6 +1571,7 @@ pub async fn run_http_download_tracked(
                 if cancel_token.is_cancelled() {
                     return Err(e);
                 }
+                disown_rejected(flush_owner);
                 stats.record_failure(&super::uri_selector::host_of(uri));
                 tracing::warn!("Mirror {} failed: {e}", super::uri_selector::host_of(uri));
                 last_err = Some(e);
@@ -1583,6 +1584,24 @@ pub async fn run_http_download_tracked(
             }
         }
     }
+}
+
+#[cfg(test)]
+static DISOWNED: risuko_util::sync::Mutex<Vec<String>> = risuko_util::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn disowned() -> Vec<String> {
+    DISOWNED.lock().clone()
+}
+
+// What a mirror wrote is gone or will be written again, so a flush of it that fails later is not the download's
+fn disown_rejected(owner: Option<&str>) {
+    let Some(owner) = owner else {
+        return;
+    };
+    risuko_util::flush::disown(owner);
+    #[cfg(test)]
+    DISOWNED.lock().push(owner.to_string());
 }
 
 #[allow(clippy::too_many_arguments)]

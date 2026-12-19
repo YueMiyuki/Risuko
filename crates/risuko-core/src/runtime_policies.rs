@@ -1011,6 +1011,7 @@ impl RuntimePolicies {
                 let is_bt_event = event == "engine:bt-download-complete";
                 let this = self.clone();
                 let rt_handle = rt.clone();
+                let source = engine::manager_of_events();
                 rt.spawn(async move {
                     this.clear_retry_state(&gid);
                     if !is_bt_event {
@@ -1038,7 +1039,8 @@ impl RuntimePolicies {
                             return;
                         }
                     }
-                    let (name, folder, final_path, info_hash) = finalize_completed_task(&gid).await;
+                    let (name, folder, final_path, info_hash) =
+                        finalize_completed_task(source, &gid).await;
                     if let Some(mgr) = engine::get_manager().await {
                         let _ = mgr.save_session().await;
                     }
@@ -1064,12 +1066,13 @@ impl RuntimePolicies {
             "engine:download-error" => {
                 let this = self.clone();
                 let rt_handle = rt.clone();
+                let source = engine::manager_of_events();
                 rt.spawn(async move {
                     if let Some(mgr) = engine::get_manager().await {
                         let _ = mgr.save_session().await;
                     }
                     let (name, error_code, error_message, uri, path, hash, usenet_repair_failure) =
-                        fetch_error_details(&gid).await;
+                        fetch_error_details(source, &gid).await;
                     this.spawn_completion_script(&rt_handle, gid.clone(), path, hash, "error");
                     if error_code == "315" {
                         this.clear_retry_state(&gid);
@@ -1593,8 +1596,21 @@ async fn fetch_task_name(gid: &str) -> Option<String> {
     Some(task_display_name(&task, gid))
 }
 
-async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, String) {
-    let Some(mgr) = engine::get_manager().await else {
+type EventSource = Option<Arc<risuko_engine::engine::manager::TaskManager>>;
+
+// A stopping engine is off the instance before its last events are handled, so its tasks are asked of the engine that sent them
+async fn sender_of(source: EventSource) -> EventSource {
+    match source {
+        Some(sender) => Some(sender),
+        None => engine::get_manager().await,
+    }
+}
+
+async fn finalize_completed_task(
+    source: EventSource,
+    gid: &str,
+) -> (String, Option<String>, String, String) {
+    let Some(mgr) = sender_of(source).await else {
         return (gid.to_string(), None, String::new(), String::new());
     };
     let Ok(task) = mgr
@@ -1636,6 +1652,7 @@ async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, 
 }
 
 async fn fetch_error_details(
+    source: EventSource,
     gid: &str,
 ) -> (
     String,
@@ -1646,7 +1663,7 @@ async fn fetch_error_details(
     String,
     Option<Value>,
 ) {
-    let Some(mgr) = engine::get_manager().await else {
+    let Some(mgr) = sender_of(source).await else {
         return (
             gid.to_string(),
             String::new(),
@@ -1966,6 +1983,66 @@ mod tests {
         assert!(policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
         policies.clear_retry_state("g1");
         let _ = Map::new();
+    }
+
+    #[tokio::test]
+    async fn a_completion_told_by_a_stopping_engine_is_answered_by_that_engine() {
+        let (tmp, policies) = make_policies(json!({}));
+        let rt = tokio::runtime::Handle::current();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let mut config = ConfigManager::with_dir(tmp.path().join("engine")).unwrap();
+        let system = json!({
+            "rpc-listen-port": port,
+            "dir": tmp.path().join("downloads").display().to_string(),
+            "bt-enable-upnp": false,
+            "bt-enable-lsd": false,
+            "ed2k-enable-kad": false,
+            "ed2k-enable-upload": false,
+        });
+        config
+            .set_system_config_map(system.as_object().unwrap())
+            .unwrap();
+        let sink = Arc::new(CoreEventSink::new(policies.clone(), rt.clone()));
+        engine::start_engine(&config, sink, None).await.unwrap();
+        let mgr = engine::get_manager().await.unwrap();
+        let options = json!({ "pause": "true", "out": "named.bin" });
+        let uris = vec!["http://127.0.0.1:9/named.bin".to_string()];
+        let options = options.as_object().unwrap().clone();
+        let gid = mgr.add_http_task(uris, options).await.unwrap();
+        engine::stop_engine().await.unwrap();
+        assert!(engine::get_manager().await.is_none());
+
+        let mut told = policies.subscribe();
+        policies.handle_engine_event(&rt, "engine:download-complete", json!({ "gid": gid }));
+        let named = async {
+            loop {
+                let heard = told.recv().await.unwrap();
+                if let CoreEvent::DownloadComplete {
+                    name, folder_path, ..
+                } = heard
+                {
+                    return (name, folder_path);
+                }
+            }
+        };
+        let limit = Duration::from_secs(20);
+        let (name, folder) = tokio::time::timeout(limit, named).await.unwrap();
+        assert_eq!(name, "named.bin", "asked of the engine that has stopped");
+        assert!(folder.is_some());
+
+        policies.handle_engine_event(&rt, "engine:download-error", json!({ "gid": gid }));
+        let failed = async {
+            loop {
+                if let CoreEvent::DownloadError { name, .. } = told.recv().await.unwrap() {
+                    return name;
+                }
+            }
+        };
+        let name = tokio::time::timeout(limit, failed).await.unwrap();
+        assert_eq!(name, "named.bin");
+        drop(mgr);
     }
 
     #[test]

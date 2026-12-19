@@ -164,6 +164,14 @@ pub async fn usenet_credential_resolver() -> std::sync::Arc<dyn usenet::UsenetCr
         .unwrap_or_else(|| std::sync::Arc::new(EmptyUsenetCredentialResolver))
 }
 
+// A stopping engine is off the instance before its last events are sent, so they name the engine they come from here
+static EVENT_MANAGER: risuko_util::sync::Mutex<std::sync::Weak<TaskManager>> =
+    risuko_util::sync::Mutex::new(std::sync::Weak::new());
+
+pub fn manager_of_events() -> Option<Arc<TaskManager>> {
+    EVENT_MANAGER.lock().upgrade()
+}
+
 static ENGINE_STARTED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 static STARTUP_SNAPSHOT: std::sync::Mutex<
@@ -188,6 +196,7 @@ struct EngineInstance {
     progress_task: tokio::task::JoinHandle<()>,
     auto_save_task: tokio::task::JoinHandle<()>,
     event_bridge_task: tokio::task::JoinHandle<()>,
+    event_bridge_closing: tokio_util::sync::CancellationToken,
     event_bridge_stop: tokio_util::sync::CancellationToken,
     task_list_task: tokio::task::JoinHandle<()>,
 }
@@ -427,8 +436,11 @@ pub async fn start_engine(
     let mut event_rx = events.subscribe();
     let mgr_for_uploads = manager.clone();
     let upload_mgr = upload_sinks.clone();
+    let event_bridge_closing = tokio_util::sync::CancellationToken::new();
     let event_bridge_stop = tokio_util::sync::CancellationToken::new();
-    let bridge_stopped = event_bridge_stop.clone();
+    let (bridge_closing, bridge_stopped) =
+        (event_bridge_closing.clone(), event_bridge_stop.clone());
+    *EVENT_MANAGER.lock() = Arc::downgrade(&manager);
     let event_bridge_task = tokio::spawn(async move {
         use events::EngineEvent;
         loop {
@@ -439,6 +451,8 @@ pub async fn start_engine(
                 () = bridge_stopped.cancelled() => break,
             };
             match received {
+                // A stopping engine pauses what it was fetching, which is no news to whoever stops it
+                Ok(event) if bridge_closing.is_cancelled() && !event.ends_a_download() => {}
                 Ok(event) => {
                     let (name, gid) = match &event {
                         EngineEvent::DownloadStart { gid } => {
@@ -505,6 +519,7 @@ pub async fn start_engine(
         progress_task,
         auto_save_task,
         event_bridge_task,
+        event_bridge_closing,
         event_bridge_stop,
         task_list_task,
     };
@@ -557,7 +572,9 @@ async fn stop_engine_if(is_target: impl Fn(&Arc<TaskManager>) -> bool) {
     if let Some(mut instance) = instance {
         instance.progress_task.abort();
         instance.auto_save_task.abort();
-        // A download that waits for its flush would otherwise be told complete only after the bridge has gone
+        // Every result is in and told before the bridge goes, or a download that ends meanwhile would be complete with nobody told
+        instance.event_bridge_closing.cancel();
+        instance.manager.quiesce().await;
         instance.manager.finish_flushing().await;
         instance.event_bridge_stop.cancel();
         let bridge = &mut instance.event_bridge_task;
