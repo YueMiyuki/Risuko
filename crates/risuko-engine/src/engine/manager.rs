@@ -835,6 +835,7 @@ async fn finish_task_boxed(
     };
     let mut tasks_guard = tasks.write().await;
     let is_current = is_current && !tasks.is_closed();
+    let mut finished = false;
     if let Some(task) = tasks_guard
         .iter_mut()
         .find(|t| t.gid == gid)
@@ -873,10 +874,7 @@ async fn finish_task_boxed(
                     if task.kind != TaskKind::Usenet {
                         task.files = single_file(task, &path, file_completed);
                     }
-                    events.send(EngineEvent::DownloadComplete {
-                        gid: gid.to_string(),
-                        seeded: false,
-                    });
+                    finished = true;
                 }
             }
             Err(e) => {
@@ -904,6 +902,9 @@ async fn finish_task_boxed(
             }
         }
         pause_seed_clock(task, crate::engine::util::now_ms());
+    }
+    if finished {
+        tell_complete(tasks, &tasks_guard, events, gid, worker_epoch);
     }
     drop(tasks_guard);
 
@@ -1162,6 +1163,7 @@ async fn metalink_finish(
     let is_current = active.read().await.get(gid).map(|ad| ad.epoch) == Some(worker_epoch);
     let mut tasks_guard = tasks.write().await;
     let is_current = is_current && !tasks.is_closed();
+    let mut finished = false;
     if let Some(task) = tasks_guard
         .iter_mut()
         .find(|t| t.gid == gid)
@@ -1197,10 +1199,7 @@ async fn metalink_finish(
             let stopped = results.iter().any(|(_, _, r, _)| r.is_err());
             if failures.is_empty() && all_done && !owed {
                 finish_by(task, worker_epoch);
-                events.send(EngineEvent::DownloadComplete {
-                    gid: gid.to_string(),
-                    seeded: false,
-                });
+                finished = true;
             } else if failures.is_empty() && all_done && !stopped {
                 let message = "Sync failed: a file finished earlier has to be flushed again";
                 task.status = TaskStatus::Paused;
@@ -1228,6 +1227,9 @@ async fn metalink_finish(
                 });
             }
         }
+    }
+    if finished {
+        tell_complete(tasks, &tasks_guard, events, gid, worker_epoch);
     }
     drop(tasks_guard);
 
@@ -4316,7 +4318,6 @@ impl TaskManager {
             chunk: Vec<Arc<AtomicU64>>,
             adopted: Arc<risuko_util::sync::Mutex<Option<String>>>,
             finished: Option<(PathBuf, u64)>,
-            counted: bool,
         }
         let mut specs: Vec<Spec> = Vec::new();
         let mut file_counters: Vec<(usize, Counters)> = Vec::new();
@@ -4331,8 +4332,6 @@ impl TaskManager {
             if finished && !task.unflushed {
                 continue;
             }
-            // Such a list is saved with its finished files as not fetched, so a file with nothing counted may be one of them
-            let look = task.unflushed && len > 0 && (done == 0 || finished);
             let file_uris: Vec<String> = f.uris.iter().map(|u| u.uri.clone()).collect();
             let fpath = Path::new(&f.path);
             let out = fpath
@@ -4363,8 +4362,7 @@ impl TaskManager {
                 counters,
                 chunk,
                 adopted: Arc::new(risuko_util::sync::Mutex::new(None)),
-                finished: look.then(|| (PathBuf::from(&f.path), len)),
-                counted: finished,
+                finished: finished.then(|| (PathBuf::from(&f.path), len)),
             });
         }
 
@@ -4408,16 +4406,10 @@ impl TaskManager {
                         options.insert("checksum".to_string(), Value::String(cs));
                     }
                     let c = spec.counters;
-                    let sum = options.get("checksum").and_then(Value::as_str);
-                    // With nothing counted, only a checksum tells a file that was finished from one never fetched
-                    let told = spec.counted || sum.is_some_and(|sum| !sum.trim().is_empty());
-                    if let Some((path, len)) = spec.finished.filter(|_| told) {
+                    if let Some((path, len)) = spec.finished {
+                        let sum = options.get("checksum").and_then(Value::as_str);
                         match keep_finished(&path, len, sum, &owner, &c.cancel_token).await {
-                            Ok(true) => {
-                                c.total.store(len, Ordering::Relaxed);
-                                c.completed.store(len, Ordering::Relaxed);
-                                return (spec.idx, spec.out, Ok(path), "file");
-                            }
+                            Ok(true) => return (spec.idx, spec.out, Ok(path), "file"),
                             Ok(false) => c.completed.store(0, Ordering::Relaxed),
                             Err(e) => return (spec.idx, spec.out, Err(e), "file"),
                         }
@@ -7798,7 +7790,7 @@ impl TaskManager {
         &self,
         gid: &str,
     ) -> Option<(Vec<UploadFileSnapshot>, String, Option<String>)> {
-        let tasks = self.handed_on(gid).await?;
+        let tasks = self.tasks.read().await;
         let task = self.tasks.find_task(&tasks, gid)?;
         let kind = task.kind.as_str().to_string();
         let override_sink_id = task
@@ -7986,52 +7978,6 @@ impl TaskManager {
 
     pub(crate) fn owes_flush(&self) -> bool {
         self.session.owes_flush()
-    }
-
-    // What hands a finished download on, a script or an upload, asks here first: false means the run that finished lost its flush, or is no longer the last one the task had
-    pub async fn finished_on_disk(&self, gid: &str) -> bool {
-        self.handed_on(gid).await.is_some()
-    }
-
-    async fn handed_on(
-        &self,
-        gid: &str,
-    ) -> Option<tokio::sync::RwLockReadGuard<'_, Vec<DownloadTask>>> {
-        const LOOK: Duration = Duration::from_millis(50);
-        let owner = {
-            let tasks = self.tasks.read().await;
-            match self.tasks.find_task(&tasks, gid) {
-                Some(task) if task.unflushed => return None,
-                Some(task) if task.status == TaskStatus::Complete => {
-                    flush_owner(&task.gid, task.flush_attempt)
-                }
-                // A seeding torrent has no flush to wait for
-                _ => return Some(tasks),
-            }
-        };
-        while self.session.owes_flush_of(&owner) {
-            tokio::time::sleep(LOOK).await;
-        }
-        self.fail_unflushed_downloads().await;
-        let tasks = self.tasks.read().await;
-        // The wait is long enough for the task to be started again, and that run hands on its own files
-        let same = |task: &DownloadTask| match task.status {
-            TaskStatus::Complete => finished_by(task, &owner) && !task.unflushed,
-            TaskStatus::Removed => !task.unflushed,
-            _ => false,
-        };
-        let task = self.tasks.find_task(&tasks, gid);
-        task.is_none_or(same).then_some(tasks)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lose_flush_of(&self, gid: &str) {
-        let lost = risuko_util::flush::FailedFlush {
-            owner: flush_owner(gid, 0),
-            error: "disk gone".into(),
-        };
-        let mut failing = self.session.failing_flushes.lock();
-        failing.as_mut().unwrap().push(lost);
     }
 
     // A failure waits on the flush list while the run that asked is finishing, and goes when that run has
@@ -8772,6 +8718,86 @@ fn finish_by(task: &mut DownloadTask, attempt: u64) {
     task.status = TaskStatus::Complete;
     task.flush_attempt = attempt;
     task.unflushed = false;
+}
+
+// A run that left its flush for later is told complete once that flush has worked. One that fails is told as an error instead, when it is charged
+fn tell_complete(
+    tasks: &Arc<RevLock>,
+    list: &[DownloadTask],
+    events: &EventBroadcaster,
+    gid: &str,
+    attempt: u64,
+) {
+    const LOOK: Duration = Duration::from_millis(20);
+    let done = EngineEvent::DownloadComplete {
+        gid: gid.to_string(),
+        seeded: false,
+    };
+    let owner = flush_owner(gid, attempt);
+    if !flush_owed_by(&owner) {
+        if !flush_failed(&owner) {
+            events.send(done);
+        }
+        return;
+    }
+    // With nothing else under way no other download would share the flush, so it is not left for the next round
+    let under_way = |task: &DownloadTask| {
+        task.gid != gid && matches!(task.status, TaskStatus::Active | TaskStatus::Waiting)
+    };
+    let alone = !list.iter().any(under_way);
+    let (tasks, events) = (tasks.clone(), events.clone());
+    tokio::spawn(async move {
+        if alone {
+            let _ = tokio::task::spawn_blocking(risuko_util::flush::settle).await;
+        }
+        while flush_owed_by(&owner) {
+            tokio::time::sleep(LOOK).await;
+        }
+        // The wait is long enough for the task to be started again, and that run tells of itself
+        let list = tasks.read().await;
+        let lasts = |task: &DownloadTask| finished_by(task, &owner) && !task.unflushed;
+        if list.iter().any(lasts) && !flush_failed(&owner) {
+            events.send(done);
+        }
+    });
+}
+
+#[cfg(test)]
+static FLUSHES_HELD: std::sync::Mutex<Vec<(String, Option<bool>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn hold_flush(owner: &str, worked: Option<bool>) {
+    let mut held = FLUSHES_HELD.lock().unwrap();
+    held.retain(|(of, _)| of != owner);
+    held.push((owner.to_string(), worked));
+}
+
+#[cfg(test)]
+fn held_flush(owner: &str) -> Option<Option<bool>> {
+    let held = FLUSHES_HELD.lock().unwrap();
+    let found = held.iter().find(|(of, _)| of == owner);
+    found.map(|(_, worked)| *worked)
+}
+
+#[cfg(not(test))]
+fn held_flush(_owner: &str) -> Option<Option<bool>> {
+    None
+}
+
+fn flush_owed_by(owner: &str) -> bool {
+    match held_flush(owner) {
+        Some(worked) => worked.is_none(),
+        None => risuko_util::flush::owed_by(owner),
+    }
+}
+
+fn flush_failed(owner: &str) -> bool {
+    let lost = || risuko_util::flush::failed();
+    match held_flush(owner) {
+        Some(worked) => worked == Some(false),
+        None => lost().iter().any(|flush| flush.owner == owner),
+    }
 }
 
 fn finished_by(task: &DownloadTask, owner: &str) -> bool {
@@ -10675,8 +10701,8 @@ mod tests {
     #[tokio::test]
     async fn a_list_that_owes_a_flush_is_saved_so_that_an_older_engine_fetches_its_files() {
         let dir = tempfile::TempDir::new().unwrap();
-        // whole, cut short, whole with a checksum, never fetched
-        let had = [(3, b"abc"), (1, b"old"), (3, b"abc"), (0, b"old")];
+        // whole, cut short, never fetched
+        let had = [(3, b"abc"), (1, b"old"), (0, b"old")];
         let mut files = Vec::new();
         for (at, (done, bytes)) in had.iter().enumerate() {
             let mut file = mk_metalink_file(&(at + 1).to_string(), 3, *done);
@@ -10686,29 +10712,33 @@ mod tests {
             file.uris[0].uri = serve(b"xyz").await;
             files.push(file);
         }
-        let sums = serde_json::json!(["", "", OF_ABC, ""]);
-        let options = Map::from_iter([("metalink-checksums".to_string(), sums)]);
+        files[0].uris[0].uri = "http://127.0.0.1:9/gone".into();
         let at = dir.path().to_string_lossy().into_owned();
-        let mut list = DownloadTask::new_metalink("gm".into(), at, None, options, files);
+        let mut list = DownloadTask::new_metalink("gm".into(), at, None, Map::new(), files);
         list.status = TaskStatus::Paused;
-        list.completed_length = 7;
-        let saved = |list: &DownloadTask| -> DownloadTask {
+        list.completed_length = 4;
+        let session = SessionManager::new(dir.path());
+        let saved = |list: &DownloadTask| -> (Vec<Value>, DownloadTask) {
+            session.save(std::slice::from_ref(list)).unwrap();
             let bytes = SessionManager::encode(std::slice::from_ref(list)).unwrap();
-            let mut all: Value = serde_json::from_slice(&bytes).unwrap();
-            serde_json::from_value(all["tasks"][0].take()).unwrap()
+            let all: Value = serde_json::from_slice(&bytes).unwrap();
+            let files = all["tasks"][0]["files"].as_array().unwrap().iter();
+            let counted = files.map(|file| file["completedLength"].clone()).collect();
+            (counted, session.load_with_clean_flag().0.remove(0))
         };
+        let (older_reads, _) = saved(&list);
+        assert_eq!(older_reads, ["3", "1", "0"]);
+
+        list.unflushed = true;
+        let (older_reads, loaded) = saved(&list);
+        assert_eq!(older_reads, ["0", "1", "0"], "its counters skip nothing");
         let counted = |task: &DownloadTask| -> Vec<String> {
             let files = task.files.iter();
             files.map(|file| file.completed_length.clone()).collect()
         };
-        assert_eq!(counted(&saved(&list)), ["3", "1", "3", "0"]);
-        assert_eq!(saved(&list).completed_length, 7);
-
-        list.unflushed = true;
-        let loaded = saved(&list);
-        assert!(loaded.unflushed);
-        assert_eq!(counted(&loaded), ["0", "1", "0", "0"], "skips nothing");
-        assert_eq!(loaded.completed_length, 1);
+        assert!(loaded.unflushed && loaded.unflushed_files.is_empty());
+        assert_eq!(counted(&loaded), ["3", "1", "0"], "this engine knows");
+        assert_eq!(loaded.completed_length, 4);
 
         let mgr = make_test_manager(vec![loaded]);
         let task = resumed_to_its_end(&mgr).await;
@@ -10716,49 +10746,129 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Complete, "{why:?}");
         let files = task.files.iter();
         let now: Vec<Vec<u8>> = files.map(|f| std::fs::read(&f.path).unwrap()).collect();
-        let only_the_checked_one_is_kept = [b"xyz", b"xyz", b"abc", b"xyz"];
-        assert_eq!(now, only_the_checked_one_is_kept);
-        assert_eq!(counted(&task), ["3"; 4]);
+        let kept_without_its_mirror = [b"abc", b"xyz", b"xyz"];
+        assert_eq!(now, kept_without_its_mirror);
+        assert_eq!(counted(&task), ["3"; 3]);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn what_hands_a_finished_download_on_waits_for_its_flush() {
-        let mgr = Arc::new(make_test_manager(vec![
-            make_task("done", TaskStatus::Complete),
-            make_task("lost", TaskStatus::Complete),
-            make_task("again", TaskStatus::Complete),
-            make_task("twice", TaskStatus::Complete),
-            make_task("seeding", TaskStatus::Active),
-        ]));
-        mgr.session.flush_owed.store(true, Ordering::Relaxed);
-        let asked = tokio::spawn({
-            let mgr = mgr.clone();
-            async move {
-                let of = |gid: &'static str| mgr.finished_on_disk(gid);
-                tokio::join!(of("done"), of("lost"), of("again"), of("twice"))
+    async fn a_download_is_told_complete_once_its_flush_has_worked() {
+        let gids = ["told-kept", "told-lost", "told-again", "told-gone"];
+        let finished = gids.iter().map(|gid| make_task(gid, TaskStatus::Complete));
+        let mut list: Vec<DownloadTask> = finished.collect();
+        list.push(make_task("told-busy", TaskStatus::Active));
+        let mgr = make_test_manager(list);
+        let run = mgr.tasks.number_run(next_worker_epoch());
+        let mut events = mgr.events.subscribe();
+        let mut told = move || -> Vec<String> {
+            let heard = std::iter::from_fn(|| events.try_recv().ok());
+            heard.map(|event| event.gid().to_string()).collect()
+        };
+        {
+            let mut tasks = mgr.tasks.write().await;
+            for (task, gid) in tasks.iter_mut().zip(gids) {
+                finish_by(task, run);
+                hold_flush(&flush_owner(gid, run), None);
             }
-        });
+            for gid in gids {
+                tell_complete(&mgr.tasks, &tasks, &mgr.events, gid, run);
+            }
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(!asked.is_finished(), "the flush is still to come");
+        assert!(told().is_empty(), "no flush has worked yet");
 
-        mgr.lose_flush_of("lost");
         {
             let mut tasks = mgr.tasks.write().await;
             tasks[2].status = TaskStatus::Waiting;
-            tasks[3].flush_attempt = 9;
+            tasks[3].status = TaskStatus::Removed;
         }
-        mgr.session.flush_owed.store(false, Ordering::Relaxed);
-        let (done, lost, started_again, finished_again) = asked.await.unwrap();
-        assert!(done && !lost);
+        for gid in gids {
+            hold_flush(&flush_owner(gid, run), Some(gid != "told-lost"));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(told(), ["told-kept"]);
+
+        let tasks = mgr.tasks.read().await;
+        tell_complete(&mgr.tasks, &tasks, &mgr.events, "told-lost", run);
         assert!(
-            !started_again && !finished_again,
-            "that run hands on its own"
+            told().is_empty(),
+            "a flush that has failed is told by its charge"
         );
-        assert_eq!(mgr.tasks.read().await[1].status, TaskStatus::Error);
-        assert!(mgr.files_for_upload("done").await.is_some());
-        assert!(mgr.files_for_upload("lost").await.is_none());
-        assert!(mgr.finished_on_disk("seeding").await);
-        assert!(mgr.finished_on_disk("gone").await);
+        tell_complete(&mgr.tasks, &tasks, &mgr.events, "told-kept", run);
+        assert_eq!(told(), ["told-kept"], "one that has worked is told at once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_download_is_not_announced_before_its_flush_has_worked() {
+        let files = vec![mk_metalink_file("1", 3, 0)];
+        let at = "/dl".to_string();
+        let mut list = DownloadTask::new_metalink("held-list".into(), at, None, Map::new(), files);
+        list.status = TaskStatus::Active;
+        let file = make_task("held-file", TaskStatus::Active);
+        let busy = make_task("held-busy", TaskStatus::Active);
+        let mgr = make_test_manager(vec![file, list, busy]);
+        let mut events = mgr.subscribe_events();
+        let (file_run, list_run) = (next_worker_epoch(), next_worker_epoch());
+        let owners = [
+            flush_owner("held-file", file_run),
+            flush_owner("held-list", list_run),
+        ];
+        owners.iter().for_each(|owner| hold_flush(owner, None));
+
+        let counters = Counters::new(1024, 0);
+        let mut of_list = Counters::new(0, 0).to_active_plain(list_run);
+        let of_child = Counters::new(3, 1);
+        of_child.completed.store(3, Ordering::Relaxed);
+        of_list.metalink_files = vec![(0, of_child.clone())];
+        {
+            let mut active = mgr.active_downloads.write().await;
+            active.insert("held-file".into(), counters.to_active_plain(file_run));
+            active.insert("held-list".into(), of_list);
+        }
+        finish_task(
+            &mgr.tasks,
+            &mgr.active_downloads,
+            &mgr.events,
+            "held-file",
+            file_run,
+            "http",
+            &counters,
+            Ok(PathBuf::from("/dl/f.bin")),
+            |_| {},
+            |task, _| task.total_length,
+            |_, error| classify_error(error, "http"),
+        )
+        .await;
+        let fetched = vec![(
+            0,
+            "1.bin".to_string(),
+            Ok(PathBuf::from("/dl/1.bin")),
+            "http",
+        )];
+        metalink_finish(
+            &mgr.tasks,
+            &mgr.active_downloads,
+            &mgr.events,
+            "held-list",
+            list_run,
+            vec![(0, of_child)],
+            fetched,
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let finished = |task: &DownloadTask| task.status == TaskStatus::Complete;
+        assert!(mgr.tasks.read().await.iter().take(2).all(finished));
+        assert!(events.try_recv().is_err(), "neither flush has worked yet");
+
+        owners
+            .iter()
+            .for_each(|owner| hold_flush(owner, Some(true)));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let heard = std::iter::from_fn(|| events.try_recv().ok());
+        let mut told: Vec<String> = heard.map(|event| event.gid().to_string()).collect();
+        told.sort();
+        assert_eq!(told, ["held-file", "held-list"]);
     }
 
     #[tokio::test]

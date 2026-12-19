@@ -1038,13 +1038,6 @@ impl RuntimePolicies {
                             return;
                         }
                     }
-                    // A download whose flush then fails is told as an error instead, by the event that follows
-                    if let Some(mgr) = engine::get_manager().await {
-                        if !mgr.finished_on_disk(&gid).await {
-                            this.emit(CoreEvent::TaskListChanged);
-                            return;
-                        }
-                    }
                     let (name, folder, final_path, info_hash) = finalize_completed_task(&gid).await;
                     if let Some(mgr) = engine::get_manager().await {
                         let _ = mgr.save_session().await;

@@ -483,29 +483,6 @@ impl Policy {
                 Some(_) = self.scripts.join_next(), if !self.scripts.is_empty() => {}
             }
         }
-        // A completion still being looked at can turn into an error, which has a script of its own
-        loop {
-            self.handle_waiting(&mut events).await;
-            if self.scripts.is_empty() {
-                break;
-            }
-            tokio::select! {
-                _ = self.scripts.join_next() => {}
-                received = events.recv() => match received {
-                    Ok(event) => self.handle(event).await,
-                    Err(RecvError::Lagged(missed)) => {
-                        tracing::warn!("headless policies lagged by {missed} events");
-                    }
-                    Err(RecvError::Closed) => {
-                        while self.scripts.join_next().await.is_some() {}
-                    }
-                },
-            }
-        }
-        self.retries.clear();
-    }
-
-    async fn handle_waiting(&mut self, events: &mut Receiver<EngineEvent>) {
         loop {
             match events.try_recv() {
                 Ok(event) => self.handle(event).await,
@@ -515,6 +492,8 @@ impl Policy {
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
+        self.retries.clear();
+        while self.scripts.join_next().await.is_some() {}
     }
 
     async fn handle(&mut self, event: EngineEvent) {
@@ -551,7 +530,7 @@ impl Policy {
             }
         };
         if let Some(script_status) = script_status {
-            self.start_script(gid, &status, script_status);
+            self.start_script(&status, script_status);
         }
         if is_error {
             self.plan_retry(gid, &status);
@@ -564,7 +543,7 @@ impl Policy {
         self.retries.remove(gid);
     }
 
-    fn start_script(&mut self, gid: &str, status: &Value, script_status: &'static str) {
+    fn start_script(&mut self, status: &Value, script_status: &'static str) {
         let path = if script_status == "complete" {
             completed_path(status)
         } else {
@@ -583,14 +562,7 @@ impl Policy {
         ];
         let command = self.script.command.clone();
         let timeout = Duration::from_millis(self.script.timeout_ms);
-        let done = (script_status == "complete").then(|| (self.manager.clone(), gid.to_string()));
         self.scripts.spawn(async move {
-            if let Some((manager, gid)) = done {
-                // Nothing is handed to the script while the flush that makes the download last can still fail
-                if !manager.finished_on_disk(&gid).await {
-                    return;
-                }
-            }
             run_script(&command, args, envs, timeout).await.log(&path);
         });
     }
@@ -1201,28 +1173,6 @@ mod tests {
             std::fs::read_to_string(&runs).ok().as_deref(),
             Some("complete /srv/downloads/done.iso\n")
         );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_completion_whose_flush_fails_reaches_the_script_as_an_error() {
-        let harness = Harness::new(finished_task("d")).await;
-        let runs = harness.record_script_runs(0);
-        let policy = harness.spawn();
-        harness.manager.lose_flush_of("d");
-
-        harness.events.send(EngineEvent::DownloadComplete {
-            gid: "d".into(),
-            seeded: false,
-        });
-        tokio::time::timeout(Duration::from_secs(10), policy.stop())
-            .await
-            .expect("stop waits only for the scripts");
-
-        let ran = std::fs::read_to_string(&runs).unwrap_or_default();
-        assert_eq!(ran.lines().count(), 1, "{ran}");
-        assert!(ran.starts_with("error "), "{ran}");
-        assert_eq!(harness.status("d").await, "error");
     }
 
     #[cfg(unix)]

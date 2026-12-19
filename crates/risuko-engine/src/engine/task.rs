@@ -446,6 +446,8 @@ pub struct DownloadTask {
     pub bt_flush_failed_boot: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub unflushed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unflushed_files: Vec<usize>,
     #[serde(skip)]
     pub flush_attempt: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
