@@ -43,6 +43,7 @@ pub struct SessionManager {
     blocked: AtomicBool,
     lost_flushes: AtomicU64,
     written_after: AtomicU64,
+    pub(crate) written: tokio::sync::Notify,
     #[cfg(test)]
     pub(crate) failing_flushes: Mutex<Vec<FailedFlush>>,
     #[cfg(test)]
@@ -58,6 +59,7 @@ impl SessionManager {
             blocked: AtomicBool::new(false),
             lost_flushes: AtomicU64::new(0),
             written_after: AtomicU64::new(0),
+            written: tokio::sync::Notify::new(),
             #[cfg(test)]
             failing_flushes: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -229,6 +231,8 @@ impl SessionManager {
 
         *last_hash = Some(new_hash);
         self.written_after.store(lost, Ordering::Relaxed);
+        // Whoever wrote it, the flush it asked for can fail later with nobody else awake to find out
+        self.written.notify_one();
         Ok(())
     }
 

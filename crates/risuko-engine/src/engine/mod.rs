@@ -254,6 +254,10 @@ pub(crate) fn spawn_maintenance_loops(
                         tokio::time::sleep(save_delay(last_save)).await;
                     }
                     _ = tokio::time::sleep(FLUSH_LOOK), if flush_owed => for_flush = true,
+                    _ = mgr_for_save.wait_for_session_write() => {
+                        flush_owed = true;
+                        continue;
+                    }
                     _ = notified => {
                         continue;
                     }
@@ -273,6 +277,10 @@ pub(crate) fn spawn_maintenance_loops(
                 tokio::select! {
                     _ = tokio::time::sleep_until(due) => checkpoint = None,
                     _ = tokio::time::sleep(FLUSH_LOOK), if flush_owed => for_flush = true,
+                    _ = mgr_for_save.wait_for_session_write() => {
+                        flush_owed = true;
+                        continue;
+                    }
                     _ = mgr_for_save.wait_for_save_request() => {
                         tokio::time::sleep(save_delay(last_save)).await;
                     }
@@ -300,8 +308,6 @@ pub(crate) fn spawn_maintenance_loops(
                 Err(e) => tracing::error!("Auto-save session panicked: {}", e),
                 Ok(Ok(_)) => {}
             }
-            // The save asks for a flush of its own after the look above, and that one can fail with the engine idle
-            flush_owed = true;
         }
     });
 
