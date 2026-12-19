@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use risuko_util::flush::FailedFlush;
+use serde_json::Value;
 
 use super::task::{DownloadTask, TaskKind, TaskStatus};
 
@@ -348,11 +349,24 @@ fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTas
         file.completed_length = "0".to_string();
         saved.unflushed_files.push(at);
     }
+    if !saved.unflushed_files.is_empty() {
+        // Such an engine also fetches over whatever has the name of a file when told not to rename, so the saved list tells it to
+        let renaming = "auto-file-renaming".to_string();
+        let was = saved.options.insert(renaming.clone(), Value::Bool(true));
+        let was = was.unwrap_or(Value::Null);
+        saved.unflushed_options.insert(renaming, was);
+    }
     std::borrow::Cow::Owned(saved)
 }
 
 // This engine knows which files those were, and counts them again
 fn as_loaded(task: &mut DownloadTask) {
+    for (name, was) in std::mem::take(&mut task.unflushed_options) {
+        match was {
+            Value::Null => task.options.remove(&name),
+            was => task.options.insert(name, was),
+        };
+    }
     for at in std::mem::take(&mut task.unflushed_files) {
         let Some(file) = task.files.get_mut(at).filter(|_| task.unflushed) else {
             continue;

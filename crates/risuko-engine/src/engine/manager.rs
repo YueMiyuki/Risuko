@@ -4442,6 +4442,7 @@ impl TaskManager {
                     }
                     let c = spec.counters;
                     let published = c.published.clone();
+                    let mut out = spec.out.clone();
                     if let Some((path, len)) = spec.finished {
                         let sum = options.get("checksum").and_then(Value::as_str);
                         match keep_finished(&path, len, sum, &owner, &c.cancel_token).await {
@@ -4450,6 +4451,9 @@ impl TaskManager {
                                 // The file found changed is not this run's to replace, whatever is set for a name that is taken
                                 let renaming = "auto-file-renaming".to_string();
                                 options.insert(renaming, Value::Bool(true));
+                                // Nor to stage the new copy in, which is where a name that ends in .part is staged
+                                out = http::staged_apart(&out);
+                                options.insert("out".to_string(), Value::String(out.clone()));
                                 c.start_over()
                             }
                             Err(e) => return (spec.idx, spec.out, Err(e), "file"),
@@ -4461,7 +4465,7 @@ impl TaskManager {
                             let fetched = super::ftp::run_ftp_download(
                                 uri,
                                 &spec.dir,
-                                &spec.out,
+                                &out,
                                 &options,
                                 c.total,
                                 c.completed,
@@ -4485,7 +4489,7 @@ impl TaskManager {
                             http::run_http_download_tracked(
                                 &spec.uris,
                                 &spec.dir,
-                                &spec.out,
+                                &out,
                                 &options,
                                 c.total,
                                 c.completed,
@@ -8637,6 +8641,10 @@ impl TaskManager {
         }
     }
 
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
     // Workers are stopped and their results closed off first, so nothing finishes behind the back of whoever still listens
     pub(crate) async fn quiesce(&self) {
         if self.tasks.is_closed() {
@@ -11008,20 +11016,34 @@ mod tests {
         list.status = TaskStatus::Paused;
         list.completed_length = 4;
         let session = SessionManager::new(dir.path());
-        let saved = |list: &DownloadTask| -> (Vec<Value>, DownloadTask) {
+        let renaming = "auto-file-renaming";
+        let saved = |list: &DownloadTask| -> (Vec<Value>, Value, DownloadTask) {
             session.save(std::slice::from_ref(list)).unwrap();
             let bytes = SessionManager::encode(std::slice::from_ref(list)).unwrap();
             let all: Value = serde_json::from_slice(&bytes).unwrap();
             let files = all["tasks"][0]["files"].as_array().unwrap().iter();
             let counted = files.map(|file| file["completedLength"].clone()).collect();
-            (counted, session.load_with_clean_flag().0.remove(0))
+            let renames = all["tasks"][0]["options"][renaming].clone();
+            (counted, renames, session.load_with_clean_flag().0.remove(0))
         };
-        let (older_reads, _) = saved(&list);
+        let (older_reads, renames, _) = saved(&list);
         assert_eq!(older_reads, ["3", "1", "0"]);
+        assert_eq!(renames, Value::Null);
 
         list.unflushed = true;
-        let (older_reads, loaded) = saved(&list);
+        let mut never_renames = list.clone();
+        let unset = never_renames.options.insert(renaming.into(), false.into());
+        assert_eq!(unset, None);
+        let (_, renames, loaded) = saved(&never_renames);
+        assert_eq!(renames, true, "or it would fetch over a name that is taken");
+        assert_eq!(
+            loaded.options[renaming], false,
+            "this engine keeps what is set"
+        );
+        let (older_reads, renames, loaded) = saved(&list);
         assert_eq!(older_reads, ["0", "1", "0"], "its counters skip nothing");
+        assert_eq!(renames, true);
+        assert!(!loaded.options.contains_key(renaming) && loaded.unflushed_options.is_empty());
         let counted = |task: &DownloadTask| -> Vec<String> {
             let files = task.files.iter();
             files.map(|file| file.completed_length.clone()).collect()
@@ -11798,9 +11820,18 @@ mod tests {
         std::fs::write(dir.path().join("w.bin.part"), b"xyz").unwrap();
         let (mirror, refused) = serve_past_the_end(3).await;
         let owner = "7:whole-part";
-        let fetched = fetch_as(dir.path(), vec![mirror], "w.bin", &Map::new(), owner).await;
+        let unflushed = format!("7{}", http::REFUSED_ORDER);
+        let plain = Map::new();
+        let fetch = |owner| fetch_as(dir.path(), vec![mirror.clone()], "w.bin", &plain, owner);
+        let refused_its_flush = fetch(&unflushed).await;
+        assert!(refused_its_flush.is_err(), "{refused_its_flush:?}");
+        let partial = std::fs::read(dir.path().join("w.bin.part")).unwrap();
+        assert_eq!(partial, b"xyz", "kept for the next try");
+        assert!(!dir.path().join("w.bin").exists(), "not named unflushed");
+
+        let fetched = fetch(owner).await;
         assert_eq!(std::fs::read(fetched.unwrap()).unwrap(), b"xyz");
-        assert_eq!(refused.load(Ordering::Relaxed), 1, "taken as it was found");
+        assert_eq!(refused.load(Ordering::Relaxed), 2, "taken as it was found");
         let asked = http::ordered();
         assert!(asked.iter().any(|known| known == owner), "{asked:?}");
     }
@@ -12070,9 +12101,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_metalink_retry_fetches_a_finished_file_that_fails_its_checksum_again() {
-        for renaming in [true, false] {
+        let cases = [("1.bin", true), ("1.bin", false), ("clip.part", false)];
+        for (name, renaming) in cases {
             let dir = tempfile::TempDir::new().unwrap();
-            let path = dir.path().join("1.bin");
+            let path = dir.path().join(name);
             std::fs::write(&path, b"xyz").unwrap();
             let mirror = serve(b"abc").await;
             let mut options = Map::new();
@@ -12087,7 +12119,7 @@ mod tests {
             );
             assert!(!task.unflushed);
             let found = std::fs::read(&path).unwrap();
-            assert_eq!(found, b"xyz", "left as it was found, renaming {renaming}");
+            assert_eq!(found, b"xyz", "{name} left as it was found, {renaming}");
             let fetched = PathBuf::from(&task.files[0].path);
             assert_ne!(fetched, path);
             assert_eq!(std::fs::read(&fetched).unwrap(), b"abc");

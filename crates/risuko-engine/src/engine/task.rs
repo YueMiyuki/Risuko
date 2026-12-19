@@ -448,6 +448,8 @@ pub struct DownloadTask {
     pub unflushed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unflushed_files: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub unflushed_options: Map<String, Value>,
     #[serde(skip)]
     pub flush_attempt: u64,
     #[serde(skip)]

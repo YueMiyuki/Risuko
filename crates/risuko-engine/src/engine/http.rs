@@ -133,6 +133,15 @@ fn chunk_meta_path(part_path: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
+// A name that ends in .part is staged under itself, and one more suffix gives it a staging file of its own
+pub(crate) fn staged_apart(out: &str) -> String {
+    if sanitize_filename(out).ends_with(PART_SUFFIX) {
+        format!("{out}{PART_SUFFIX}")
+    } else {
+        out.to_string()
+    }
+}
+
 fn part_file_path(dir: &Path, out: &str) -> PathBuf {
     let out = sanitize_filename(out);
     let name = if out.ends_with(PART_SUFFIX) {
@@ -4001,10 +4010,18 @@ pub(crate) fn ordered() -> Vec<String> {
     ORDERED.lock().clone()
 }
 
+#[cfg(test)]
+pub(crate) const REFUSED_ORDER: &str = ":refused-order";
+
 // Nobody would hear of a flush that fails later, so a download without an owner waits for its own
 fn order_file(file: &std::fs::File, owner: Option<&str>) -> std::io::Result<()> {
     #[cfg(test)]
-    ORDERED.lock().extend(owner.map(str::to_string));
+    if let Some(owner) = owner {
+        ORDERED.lock().push(owner.to_string());
+        if owner.ends_with(REFUSED_ORDER) {
+            return Err(std::io::Error::other("planted"));
+        }
+    }
     match owner {
         Some(owner) => risuko_util::flush::order_for(file, owner),
         None => risuko_util::flush::sync_all(file),
@@ -4929,8 +4946,9 @@ fn finalize_download(
     } else {
         filename.to_string()
     };
+    // Taken before the rename, as a name only found free could be somebody else's file by then
     let final_path = if auto_rename {
-        super::util::dedup_path(dir_path, &final_name)
+        super::util::reserve_unique_path(dir_path, &final_name)?
     } else {
         dir_path.join(&final_name)
     };
@@ -4938,7 +4956,12 @@ fn finalize_download(
         "finalize_download: part_path={part_path:?}, filename={filename:?}, final_path={final_path:?}"
     );
     if part_path != final_path {
-        fs::rename(part_path, &final_path).map_err(|e| format!("Failed to rename: {e}"))?;
+        if let Err(e) = fs::rename(part_path, &final_path) {
+            if auto_rename {
+                let _ = fs::remove_file(&final_path);
+            }
+            return Err(format!("Failed to rename: {e}"));
+        }
     }
     Ok(final_path)
 }
@@ -6974,6 +6997,29 @@ mod tests {
             b"original"
         );
         assert_eq!(std::fs::read(&final_path).unwrap(), b"second download");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finalize_download_takes_no_name_that_is_only_seen_to_be_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path();
+        let taken = dir_path.join("Report.pdf");
+        std::os::unix::fs::symlink(dir_path.join("nowhere"), &taken).unwrap();
+        assert!(!taken.exists(), "a look at the name finds nothing");
+        let part = dir_path.join("Report.pdf.part");
+        std::fs::write(&part, b"download").unwrap();
+
+        let final_path = finalize_download(&part, "Report.pdf", dir_path, true).unwrap();
+        assert_eq!(final_path, dir_path.join("Report.1.pdf"));
+        assert!(taken.symlink_metadata().unwrap().is_symlink());
+
+        let gone = dir_path.join("Gone.pdf.part");
+        assert!(finalize_download(&gone, "Gone.pdf", dir_path, true).is_err());
+        assert!(
+            !dir_path.join("Gone.pdf").exists(),
+            "nothing left in its name"
+        );
     }
 
     #[test]

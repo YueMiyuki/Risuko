@@ -1071,6 +1071,7 @@ impl RuntimePolicies {
                     if let Some(mgr) = engine::get_manager().await {
                         let _ = mgr.save_session().await;
                     }
+                    let sender = source.clone();
                     let (name, error_code, error_message, uri, path, hash, usenet_repair_failure) =
                         fetch_error_details(source, &gid).await;
                     this.spawn_completion_script(&rt_handle, gid.clone(), path, hash, "error");
@@ -1110,12 +1111,15 @@ impl RuntimePolicies {
                         this.emit(CoreEvent::TaskListChanged);
                         return;
                     }
-                    let will_retry = this.maybe_schedule_auto_retry(
-                        &gid,
-                        &error_code,
-                        &error_message,
-                        &rt_handle,
-                    );
+                    // A stopping engine fetches nothing again, so a retry of its download would be a timer and no more
+                    let stopping = sender.is_some_and(|mgr| mgr.is_shutting_down());
+                    let will_retry = !stopping
+                        && this.maybe_schedule_auto_retry(
+                            &gid,
+                            &error_code,
+                            &error_message,
+                            &rt_handle,
+                        );
                     this.emit(CoreEvent::DownloadError {
                         gid,
                         name,
@@ -1987,8 +1991,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_completion_told_by_a_stopping_engine_is_answered_by_that_engine() {
+        async fn failure(told: &mut broadcast::Receiver<CoreEvent>) -> (String, bool) {
+            loop {
+                let heard = told.recv().await.unwrap();
+                if let CoreEvent::DownloadError {
+                    name, will_retry, ..
+                } = heard
+                {
+                    return (name, will_retry);
+                }
+            }
+        }
         let _turn = crate::ENGINE_TESTS.lock().await;
-        let (tmp, policies) = make_policies(json!({}));
+        let (tmp, policies) = make_policies(json!({ "auto-retry": true }));
         let rt = tokio::runtime::Handle::current();
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();
@@ -2012,10 +2027,16 @@ mod tests {
         let uris = vec!["http://127.0.0.1:9/named.bin".to_string()];
         let options = options.as_object().unwrap().clone();
         let gid = mgr.add_http_task(uris, options).await.unwrap();
+        let mut told = policies.subscribe();
+        let limit = Duration::from_secs(20);
+        policies.handle_engine_event(&rt, "engine:download-error", json!({ "gid": gid }));
+        let (_, retried) = tokio::time::timeout(limit, failure(&mut told))
+            .await
+            .unwrap();
+        assert!(retried, "an engine that runs fetches again");
         engine::stop_engine().await.unwrap();
         assert!(engine::get_manager().await.is_none());
 
-        let mut told = policies.subscribe();
         policies.handle_engine_event(&rt, "engine:download-complete", json!({ "gid": gid }));
         let named = async {
             loop {
@@ -2028,21 +2049,16 @@ mod tests {
                 }
             }
         };
-        let limit = Duration::from_secs(20);
         let (name, folder) = tokio::time::timeout(limit, named).await.unwrap();
         assert_eq!(name, "named.bin", "asked of the engine that has stopped");
         assert!(folder.is_some());
 
         policies.handle_engine_event(&rt, "engine:download-error", json!({ "gid": gid }));
-        let failed = async {
-            loop {
-                if let CoreEvent::DownloadError { name, .. } = told.recv().await.unwrap() {
-                    return name;
-                }
-            }
-        };
-        let name = tokio::time::timeout(limit, failed).await.unwrap();
+        let (name, retried) = tokio::time::timeout(limit, failure(&mut told))
+            .await
+            .unwrap();
         assert_eq!(name, "named.bin");
+        assert!(!retried, "one that has stopped does not");
         drop(mgr);
     }
 
