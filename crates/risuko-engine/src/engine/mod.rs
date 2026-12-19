@@ -188,6 +188,7 @@ struct EngineInstance {
     progress_task: tokio::task::JoinHandle<()>,
     auto_save_task: tokio::task::JoinHandle<()>,
     event_bridge_task: tokio::task::JoinHandle<()>,
+    event_bridge_stop: tokio_util::sync::CancellationToken,
     task_list_task: tokio::task::JoinHandle<()>,
 }
 
@@ -426,10 +427,18 @@ pub async fn start_engine(
     let mut event_rx = events.subscribe();
     let mgr_for_uploads = manager.clone();
     let upload_mgr = upload_sinks.clone();
+    let event_bridge_stop = tokio_util::sync::CancellationToken::new();
+    let bridge_stopped = event_bridge_stop.clone();
     let event_bridge_task = tokio::spawn(async move {
         use events::EngineEvent;
         loop {
-            match event_rx.recv().await {
+            // Taken first, so the bridge stops only with nothing left to pass on
+            let received = tokio::select! {
+                biased;
+                received = event_rx.recv() => received,
+                () = bridge_stopped.cancelled() => break,
+            };
+            match received {
                 Ok(event) => {
                     let (name, gid) = match &event {
                         EngineEvent::DownloadStart { gid } => {
@@ -496,6 +505,7 @@ pub async fn start_engine(
         progress_task,
         auto_save_task,
         event_bridge_task,
+        event_bridge_stop,
         task_list_task,
     };
 
@@ -533,6 +543,8 @@ pub async fn stop_engine() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+const BRIDGE_DRAIN: Duration = Duration::from_secs(2);
+
 async fn stop_engine_if(is_target: impl Fn(&Arc<TaskManager>) -> bool) {
     let mut guard = ENGINE_INSTANCE.lock().await;
     if guard.as_ref().is_some_and(|i| !is_target(&i.manager)) {
@@ -545,7 +557,13 @@ async fn stop_engine_if(is_target: impl Fn(&Arc<TaskManager>) -> bool) {
     if let Some(mut instance) = instance {
         instance.progress_task.abort();
         instance.auto_save_task.abort();
-        instance.event_bridge_task.abort();
+        // A download that waits for its flush would otherwise be told complete only after the bridge has gone
+        instance.manager.finish_flushing().await;
+        instance.event_bridge_stop.cancel();
+        let bridge = &mut instance.event_bridge_task;
+        if tokio::time::timeout(BRIDGE_DRAIN, bridge).await.is_err() {
+            instance.event_bridge_task.abort();
+        }
         instance.task_list_task.abort();
 
         instance.rpc_server.stop();
@@ -605,6 +623,10 @@ mod credential_tests {
     }
 }
 
+// One engine runs in a process, so the tests that start it take turns
+#[cfg(test)]
+pub(crate) static ENGINE_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::events::EngineEvent;
@@ -616,6 +638,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_late_shutdown_leaves_the_replacement_engine_running() {
+        let _alone = super::ENGINE_TEST_LOCK.lock().await;
         let dir = tempfile::TempDir::new().unwrap();
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();

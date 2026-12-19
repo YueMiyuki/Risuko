@@ -228,8 +228,12 @@ impl SessionManager {
         if unflushed.iter().any(|lost| finished.contains(&lost.owner)) {
             return Err(SaveError::Unflushed);
         }
-        crate::traits::write_file_in_order_for(&self.path, data, &self.flush_owner())
-            .map_err(|e| SaveError::Failed(format!("Failed to write session: {e}")))?;
+        let owner = self.flush_owner();
+        if let Err(e) = crate::traits::write_file_in_order_for(&self.path, data, &owner) {
+            // The file may have been replaced before the error, so nothing is known of what is on the disk
+            *last_hash = None;
+            return Err(SaveError::Failed(format!("Failed to write session: {e}")));
+        }
 
         *last_hash = Some(new_hash);
         self.written_after.store(lost, Ordering::Relaxed);
@@ -271,8 +275,7 @@ impl SessionManager {
             Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(other) => return Err(other),
         }
-        risuko_util::flush::sync_parent(&self.path);
-        Ok(())
+        risuko_util::flush::try_sync_parent(&self.path)
     }
 
     #[cfg(not(test))]
@@ -597,5 +600,42 @@ mod tests {
         assert!(!text.contains("1.2.3.4"));
         let parsed: SessionData = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed.tasks.len(), 1);
+    }
+
+    #[test]
+    fn a_save_that_failed_is_not_taken_for_what_is_on_the_disk() {
+        let dir = TempDir::new().unwrap();
+        let mgr = SessionManager::new(dir.path());
+        let none = HashSet::new();
+        let save = |data: &[u8]| mgr.write(data, &none).map_err(|e| e.to_string());
+        save(b"first").unwrap();
+
+        fs::remove_file(&mgr.path).unwrap();
+        fs::create_dir(&mgr.path).unwrap();
+        fs::write(mgr.path.join("held"), b"").unwrap();
+        assert!(save(b"second").is_err(), "a folder is in its place");
+        fs::remove_dir_all(&mgr.path).unwrap();
+        fs::write(&mgr.path, b"second").unwrap();
+
+        save(b"first").unwrap();
+        assert_eq!(fs::read(&mgr.path).unwrap(), b"first");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_last_flush_tells_of_a_folder_that_cannot_be_flushed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let folder = dir.path().join("kept");
+        fs::create_dir(&folder).unwrap();
+        let mgr = SessionManager::new(&folder);
+        assert!(mgr.flush().is_ok(), "no session yet");
+        assert!(mgr.write(b"saved", &HashSet::new()).is_ok());
+        assert!(mgr.flush().is_ok());
+
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
+        let shut = mgr.flush();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(shut.is_err(), "the folder could not be opened");
     }
 }

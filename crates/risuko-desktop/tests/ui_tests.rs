@@ -1876,50 +1876,46 @@ fn sync_category_buttons_stay_inside_the_card(cx: &mut TestAppContext) {
 fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true).expect("temp core");
-    assert_eq!(
-        core.get_config()
-            .expect("initial cfg")
-            .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
+    core.runtime_handle()
+        .block_on(core.save_preference(json!({ "clipboard-watch-notice-seen": true }), true))
+        .expect("mark the clipboard notice seen");
+    let refreshes = |core: &RisukoCore| {
+        let cfg = core.get_config().expect("cfg");
+        cfg.get("refresh-in-background")
+            .and_then(serde_json::Value::as_bool)
+    };
+    assert_eq!(refreshes(&core), Some(false));
     let handle =
         open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
-
-    cx.update_window(handle, |_, window, cx| {
-        window.click("nav-preferences", cx);
-        window.render_frame(cx);
-        window.click("pref-tab-appearance", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("sw-refresh-in-background").is_some());
-        window.click("sw-refresh-in-background", cx);
-        window.render_frame(cx);
-    })
-    .expect("enable refresh-in-background");
     cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(
-        core.get_config()
-            .expect("enabled cfg")
-            .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(true)
-    );
+
+    let before = cx
+        .update_window(handle, |_, window, cx| {
+            window.click("nav-preferences", cx);
+            window.render_frame(cx);
+            window.click("pref-tab-appearance", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("sw-refresh-in-background").is_some());
+            let prev = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            window.click("sw-refresh-in-background", cx);
+            window.render_frame(cx);
+            prev
+        })
+        .expect("enable refresh-in-background");
+    // The toast comes from the callback that hands the view the saved value, which the next click toggles from
+    let enabled = wait_for_toast(cx, handle, before);
+    assert_eq!(enabled.kind, ToastKind::Success, "{}", enabled.message);
+    assert_eq!(refreshes(&core), Some(true));
 
     cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         window.click("sw-refresh-in-background", cx);
         window.render_frame(cx);
     })
     .expect("disable refresh-in-background");
-    cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(
-        core.get_config()
-            .expect("disabled cfg")
-            .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
+    let disabled = wait_for_toast(cx, handle, enabled.seq);
+    assert_eq!(disabled.kind, ToastKind::Success, "{}", disabled.message);
+    assert_eq!(refreshes(&core), Some(false));
 }
 
 const LIGHT_SCHEME_TILES: [&str; 7] = [

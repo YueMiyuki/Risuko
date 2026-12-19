@@ -235,6 +235,8 @@ impl StandaloneEngine {
     pub async fn stop(mut self) {
         self.progress_task.abort();
         self.auto_save_task.abort();
+        // A download that waits for its flush would otherwise be told complete only after the policies have stopped
+        self.manager.finish_flushing().await;
         self.rpc_server.stop();
         if let Some(mut pbh) = self.pbh_rpc_server.take() {
             pbh.stop();

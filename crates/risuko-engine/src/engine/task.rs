@@ -450,6 +450,8 @@ pub struct DownloadTask {
     pub unflushed_files: Vec<usize>,
     #[serde(skip)]
     pub flush_attempt: u64,
+    #[serde(skip)]
+    pub flushing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m3u8_staging_migration: Option<M3u8StagingMigration>,
     pub created_at: u64,
@@ -500,7 +502,12 @@ pub struct UpdateTaskOutcome {
 
 impl DownloadTask {
     pub(crate) fn holds_download_slot(&self) -> bool {
-        self.kind != TaskKind::Torrent && !self.seeder
+        self.kind != TaskKind::Torrent && !self.seeder && !self.is_flushing()
+    }
+
+    // Fetched in full, and still active only until the flush it asked for has been tried
+    pub(crate) fn is_flushing(&self) -> bool {
+        self.flushing && self.status == TaskStatus::Active
     }
 
     pub(crate) fn seeding_total_ms(&self, now: u64) -> u64 {

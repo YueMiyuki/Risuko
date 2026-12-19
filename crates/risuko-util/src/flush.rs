@@ -90,14 +90,14 @@ pub fn owed() -> bool {
     false
 }
 
-// True while the full flush this owner asked for is still to come, so its outcome is not known yet
+// True while a full flush one of these owners asked for is still to come, so its outcome is not known yet
 #[cfg(target_os = "macos")]
-pub fn owed_by(owner: &str) -> bool {
-    macos::owed_by(owner)
+pub fn owed_to(asked: impl Fn(&str) -> bool) -> bool {
+    macos::owed_to(asked)
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn owed_by(_owner: &str) -> bool {
+pub fn owed_to(_asked: impl Fn(&str) -> bool) -> bool {
     false
 }
 
@@ -113,15 +113,22 @@ pub fn settle_other_devices(record: &Path) {
 #[cfg(not(target_os = "macos"))]
 pub fn settle_other_devices(_record: &Path) {}
 
-fn open_parent(path: &Path) -> Option<File> {
+fn parent_of(path: &Path) -> &Path {
     let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-    File::open(parent.unwrap_or(Path::new("."))).ok()
+    parent.unwrap_or(Path::new("."))
+}
+
+#[cfg(target_os = "macos")]
+fn open_parent(path: &Path) -> Option<File> {
+    File::open(parent_of(path)).ok()
 }
 
 pub fn sync_parent(path: &Path) {
-    if let Some(directory) = open_parent(path) {
-        let _ = sync_all(&directory);
-    }
+    let _ = try_sync_parent(path);
+}
+
+pub fn try_sync_parent(path: &Path) -> io::Result<()> {
+    sync_all(&File::open(parent_of(path))?)
 }
 
 // The flush `order` promised may be over before the rename, so the folder asks for one of its own
@@ -542,10 +549,10 @@ mod macos {
         waiting.any(|(_, unsettled)| !unsettled.owners.is_empty())
     }
 
-    pub fn owed_by(owner: &str) -> bool {
+    pub fn owed_to(asked: impl Fn(&str) -> bool) -> bool {
         let pending = pending();
         let mut waiting = pending.devices.iter().flatten();
-        waiting.any(|(_, unsettled)| unsettled.owners.iter().any(|asked| asked.owner == owner))
+        waiting.any(|(_, unsettled)| unsettled.owners.iter().any(|known| asked(&known.owner)))
     }
 
     #[cfg(test)]
@@ -790,13 +797,14 @@ mod tests {
         plant(&[&broken, &folder]);
         super::order_for(&healthy, "bystander").unwrap();
         super::macos::settle_later(&broken, Some("unlucky")).unwrap();
-        assert!(super::owed_by("unlucky") && super::owed_by("bystander"));
-        assert!(!super::owed_by("nobody"));
+        let owed_by = |owner: &str| super::owed_to(|asked| asked == owner);
+        assert!(owed_by("unlucky") && owed_by("bystander"));
+        assert!(!owed_by("nobody"));
         assert!(super::settle().is_err(), "the failure is still reported");
         assert!(charged("unlucky"));
         assert!(!charged("bystander"), "its own file vouched for the device");
         assert!(!super::owed());
-        assert!(!super::owed_by("unlucky") && !super::owed_by("bystander"));
+        assert!(!owed_by("unlucky") && !owed_by("bystander"));
         super::forget_failed(&["unlucky".to_string()]);
 
         super::order_for(&healthy, "bystander").unwrap();
@@ -901,6 +909,14 @@ mod tests {
         assert_eq!(super::macos::unsettled(), 0);
         assert_eq!(std::fs::read(&to).unwrap(), b"new");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_opened_is_an_error_only_where_it_is_asked_for() {
+        let dir = std::env::temp_dir().join(format!("risuko-no-folder-{}", std::process::id()));
+        let inside = dir.join("gone").join("file");
+        super::sync_parent(&inside);
+        assert!(super::try_sync_parent(&inside).is_err());
     }
 
     #[test]
