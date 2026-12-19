@@ -343,6 +343,10 @@ fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTas
         if len == 0 || counted < len {
             continue;
         }
+        // Such an engine stages a fetch in the file itself when its name ends in .part, so that one stays counted
+        if file.path.ends_with(".part") {
+            continue;
+        }
         if file.selected != "false" {
             saved.completed_length = saved.completed_length.saturating_sub(counted);
         }
@@ -353,7 +357,8 @@ fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTas
         // Such an engine also fetches over whatever has the name of a file when told not to rename, so the saved list tells it to
         let renaming = "auto-file-renaming".to_string();
         let was = saved.options.insert(renaming.clone(), Value::Bool(true));
-        let was = was.unwrap_or(Value::Null);
+        // None stands for an option that was not set, which is not the same as one set to null
+        let was = was.into_iter().collect();
         saved.unflushed_options.insert(renaming, was);
     }
     std::borrow::Cow::Owned(saved)
@@ -361,10 +366,10 @@ fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTas
 
 // This engine knows which files those were, and counts them again
 fn as_loaded(task: &mut DownloadTask) {
-    for (name, was) in std::mem::take(&mut task.unflushed_options) {
-        match was {
-            Value::Null => task.options.remove(&name),
-            was => task.options.insert(name, was),
+    for (name, mut was) in std::mem::take(&mut task.unflushed_options) {
+        match was.pop() {
+            Some(was) => task.options.insert(name, was),
+            None => task.options.remove(&name),
         };
     }
     for at in std::mem::take(&mut task.unflushed_files) {

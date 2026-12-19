@@ -1039,6 +1039,7 @@ impl RuntimePolicies {
                             return;
                         }
                     }
+                    let sender = source.clone();
                     let (name, folder, final_path, info_hash) =
                         finalize_completed_task(source, &gid).await;
                     if let Some(mgr) = engine::get_manager().await {
@@ -1046,6 +1047,7 @@ impl RuntimePolicies {
                     }
                     this.spawn_completion_script(
                         &rt_handle,
+                        sender,
                         gid.clone(),
                         final_path,
                         info_hash,
@@ -1074,7 +1076,15 @@ impl RuntimePolicies {
                     let sender = source.clone();
                     let (name, error_code, error_message, uri, path, hash, usenet_repair_failure) =
                         fetch_error_details(source, &gid).await;
-                    this.spawn_completion_script(&rt_handle, gid.clone(), path, hash, "error");
+                    let asked = sender.clone();
+                    this.spawn_completion_script(
+                        &rt_handle,
+                        asked,
+                        gid.clone(),
+                        path,
+                        hash,
+                        "error",
+                    );
                     if error_code == "315" {
                         this.clear_retry_state(&gid);
                         let host = extract_cloudflare_host(&error_message, &uri);
@@ -1287,6 +1297,7 @@ impl RuntimePolicies {
     fn spawn_completion_script(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
+        source: EventSource,
         gid: String,
         path: String,
         hash: String,
@@ -1294,12 +1305,19 @@ impl RuntimePolicies {
     ) {
         let this = self.clone();
         rt.spawn(async move {
-            this.maybe_run_completion_script(&gid, &path, &hash, status)
+            this.maybe_run_completion_script(source, &gid, &path, &hash, status)
                 .await;
         });
     }
 
-    async fn maybe_run_completion_script(&self, gid: &str, path: &str, hash: &str, status: &str) {
+    async fn maybe_run_completion_script(
+        &self,
+        source: EventSource,
+        gid: &str,
+        path: &str,
+        hash: &str,
+        status: &str,
+    ) {
         if cfg!(target_os = "android") {
             return;
         }
@@ -1325,7 +1343,8 @@ impl RuntimePolicies {
                     .and_then(parse_positive_timeout_ms),
             )
         };
-        let (task_opts, task_status) = match engine::get_manager().await {
+        // The engine that told of the download knows its options, also once it is no longer the one that runs
+        let (task_opts, task_status) = match sender_of(source).await {
             Some(mgr) => (
                 mgr.get_option(gid).await.ok(),
                 mgr.tell_status(gid, &["status".into(), "seeder".into()])
@@ -1991,14 +2010,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_completion_told_by_a_stopping_engine_is_answered_by_that_engine() {
+        // Both come of one error: the error itself, and the question about the script of its task
         async fn failure(told: &mut broadcast::Receiver<CoreEvent>) -> (String, bool) {
+            let (mut failed, mut asked) = (None, false);
             loop {
-                let heard = told.recv().await.unwrap();
-                if let CoreEvent::DownloadError {
-                    name, will_retry, ..
-                } = heard
-                {
-                    return (name, will_retry);
+                match told.recv().await.unwrap() {
+                    CoreEvent::DownloadError {
+                        name, will_retry, ..
+                    } => failed = Some((name, will_retry)),
+                    CoreEvent::ScriptApprovalRequired { status, .. } => asked |= status == "error",
+                    _ => {}
+                }
+                if let Some(failed) = failed.clone().filter(|_| asked) {
+                    return failed;
                 }
             }
         }
@@ -2023,7 +2047,11 @@ mod tests {
         let sink = Arc::new(CoreEventSink::new(policies.clone(), rt.clone()));
         engine::start_engine(&config, sink, None).await.unwrap();
         let mgr = engine::get_manager().await.unwrap();
-        let options = json!({ "pause": "true", "out": "named.bin" });
+        let options = json!({
+            "pause": "true",
+            "out": "named.bin",
+            "risuko-completion-script-command": "/bin/echo",
+        });
         let uris = vec!["http://127.0.0.1:9/named.bin".to_string()];
         let options = options.as_object().unwrap().clone();
         let gid = mgr.add_http_task(uris, options).await.unwrap();

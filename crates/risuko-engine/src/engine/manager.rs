@@ -11011,10 +11011,16 @@ mod tests {
             files.push(file);
         }
         files[0].uris[0].uri = "http://127.0.0.1:9/gone".into();
+        let mut staged_in_itself = mk_metalink_file("4", 3, 3);
+        let path = dir.path().join("3.part");
+        std::fs::write(&path, b"abc").unwrap();
+        staged_in_itself.path = path.to_string_lossy().into_owned();
+        staged_in_itself.uris[0].uri = "http://127.0.0.1:9/gone".into();
+        files.push(staged_in_itself);
         let at = dir.path().to_string_lossy().into_owned();
         let mut list = DownloadTask::new_metalink("gm".into(), at, None, Map::new(), files);
         list.status = TaskStatus::Paused;
-        list.completed_length = 4;
+        list.completed_length = 7;
         let session = SessionManager::new(dir.path());
         let renaming = "auto-file-renaming";
         let saved = |list: &DownloadTask| -> (Vec<Value>, Value, DownloadTask) {
@@ -11027,7 +11033,7 @@ mod tests {
             (counted, renames, session.load_with_clean_flag().0.remove(0))
         };
         let (older_reads, renames, _) = saved(&list);
-        assert_eq!(older_reads, ["3", "1", "0"]);
+        assert_eq!(older_reads, ["3", "1", "0", "3"]);
         assert_eq!(renames, Value::Null);
 
         list.unflushed = true;
@@ -11040,8 +11046,14 @@ mod tests {
             loaded.options[renaming], false,
             "this engine keeps what is set"
         );
+        never_renames.options.insert(renaming.into(), Value::Null);
+        let (_, renames, loaded) = saved(&never_renames);
+        assert_eq!(renames, true);
+        let kept = loaded.options.get(renaming);
+        assert_eq!(kept, Some(&Value::Null), "also when it is set to nothing");
         let (older_reads, renames, loaded) = saved(&list);
-        assert_eq!(older_reads, ["0", "1", "0"], "its counters skip nothing");
+        let all_but_its_own_staging = ["0", "1", "0", "3"];
+        assert_eq!(older_reads, all_but_its_own_staging, "skips no other");
         assert_eq!(renames, true);
         assert!(!loaded.options.contains_key(renaming) && loaded.unflushed_options.is_empty());
         let counted = |task: &DownloadTask| -> Vec<String> {
@@ -11049,8 +11061,8 @@ mod tests {
             files.map(|file| file.completed_length.clone()).collect()
         };
         assert!(loaded.unflushed && loaded.unflushed_files.is_empty());
-        assert_eq!(counted(&loaded), ["3", "1", "0"], "this engine knows");
-        assert_eq!(loaded.completed_length, 4);
+        assert_eq!(counted(&loaded), ["3", "1", "0", "3"], "this engine knows");
+        assert_eq!(loaded.completed_length, 7);
 
         let mgr = make_test_manager(vec![loaded]);
         let task = resumed_to_its_end(&mgr).await;
@@ -11058,9 +11070,9 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Complete, "{why:?}");
         let files = task.files.iter();
         let now: Vec<Vec<u8>> = files.map(|f| std::fs::read(&f.path).unwrap()).collect();
-        let kept_without_its_mirror = [b"abc", b"xyz", b"xyz"];
+        let kept_without_its_mirror = [b"abc", b"xyz", b"xyz", b"abc"];
         assert_eq!(now, kept_without_its_mirror);
-        assert_eq!(counted(&task), ["3"; 3]);
+        assert_eq!(counted(&task), ["3"; 4]);
     }
 
     fn told(events: &mut tokio::sync::broadcast::Receiver<EngineEvent>) -> Vec<String> {
