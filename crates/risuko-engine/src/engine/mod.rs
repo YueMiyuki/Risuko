@@ -300,6 +300,8 @@ pub(crate) fn spawn_maintenance_loops(
                 Err(e) => tracing::error!("Auto-save session panicked: {}", e),
                 Ok(Ok(_)) => {}
             }
+            // The save asks for a flush of its own after the look above, and that one can fail with the engine idle
+            flush_owed = true;
         }
     });
 

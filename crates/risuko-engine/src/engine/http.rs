@@ -3122,12 +3122,14 @@ async fn run_multi_chunk(
 
     let speed_cancel = cancel_token.clone();
     let speed_completed = completed.clone();
+    let speed_start = completed.load(Ordering::Relaxed);
     let speed_val = speed.clone();
     let speed_total = total.clone();
     let speed_stall = stall.clone();
     let speed_task = tokio::spawn(async move {
         run_speed_tracker(
             speed_completed,
+            speed_start,
             speed_val,
             speed_total,
             speed_cancel,
@@ -4656,12 +4658,14 @@ async fn run_single_download(
 
     let speed_cancel = cancel_token.clone();
     let speed_received = received.clone();
+    let speed_start = received.load(Ordering::Relaxed);
     let speed_val = speed.clone();
     let speed_total = total.clone();
     let speed_stall = stall.clone();
     let speed_task = tokio::spawn(async move {
         run_speed_tracker(
             speed_received,
+            speed_start,
             speed_val,
             speed_total,
             speed_cancel,
@@ -4802,8 +4806,10 @@ pub(super) fn spawn_speed_tracker(
     speed: Arc<AtomicU64>,
     cancel_token: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    let start = completed.load(Ordering::Relaxed);
     tokio::spawn(run_speed_tracker(
         completed,
+        start,
         speed,
         Arc::new(AtomicU64::new(0)),
         cancel_token,
@@ -4811,15 +4817,17 @@ pub(super) fn spawn_speed_tracker(
     ))
 }
 
+// The count to start from is read by the caller, so what arrives before this first runs is speed too
 async fn run_speed_tracker(
     completed: Arc<AtomicU64>,
+    start: u64,
     speed: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     cancel_token: CancellationToken,
     stall: StallWatchdog,
 ) {
     let started_at = tokio::time::Instant::now();
-    let mut last_bytes = completed.load(Ordering::Relaxed);
+    let mut last_bytes = start;
     let mut last_time = started_at;
     let mut ema = SpeedEma::new();
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -5981,6 +5989,19 @@ mod tests {
         assert_eq!(channel_cost(&Bytes::from(vec![0; 65536])), 65536);
         let huge = Bytes::from(vec![0; CHUNK_CHANNEL_BYTES + 1]);
         assert_eq!(channel_cost(&huge), CHUNK_CHANNEL_BYTES);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bytes_that_arrive_before_the_speed_is_first_looked_at_are_speed_too() {
+        let received = Arc::new(AtomicU64::new(0));
+        let speed = Arc::new(AtomicU64::new(0));
+        let stop = CancellationToken::new();
+        let tracker = spawn_speed_tracker(received.clone(), speed.clone(), stop.clone());
+        received.store(64 * 1024, Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(speed.load(Ordering::Relaxed) > 0);
+        stop.cancel();
+        tracker.await.unwrap();
     }
 
     #[tokio::test]

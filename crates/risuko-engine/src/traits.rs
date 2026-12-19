@@ -156,8 +156,8 @@ pub(crate) fn write_file_in_order(path: &Path, data: &[u8]) -> Result<(), String
 pub(crate) fn write_file_in_order_for(path: &Path, data: &[u8], owner: &str) -> Result<(), String> {
     let flush = |file: &std::fs::File| risuko_util::flush::order_for(file, owner);
     replace_file(path, data, |_| Ok(()), flush)?;
-    risuko_util::flush::order_parent(path);
-    Ok(())
+    risuko_util::flush::order_parent_for(path, owner)
+        .map_err(|e| format!("Failed to sync the folder of {}: {e}", path.display()))
 }
 
 pub(crate) struct TempFile {

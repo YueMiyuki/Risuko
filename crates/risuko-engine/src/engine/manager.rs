@@ -7895,7 +7895,7 @@ impl TaskManager {
     }
 
     pub(crate) fn has_unsaved_session(&self) -> bool {
-        self.saved_rev.load(Ordering::Relaxed) != self.tasks.rev()
+        self.saved_rev.load(Ordering::Relaxed) != self.tasks.rev() || self.session.owes_a_save()
     }
 
     pub(crate) async fn has_progress_work(&self) -> bool {
@@ -7940,8 +7940,7 @@ impl TaskManager {
 
     pub async fn save_session(&self) -> Result<(), String> {
         self.fail_unflushed_downloads().await;
-        let rev = self.tasks.rev();
-        if self.saved_rev.load(Ordering::Relaxed) == rev {
+        if !self.has_unsaved_session() {
             return Ok(());
         }
         let _gate = self.save_gate.lock().await;
@@ -7980,7 +7979,6 @@ impl TaskManager {
         let unsaved = self.session.take_lost_flush();
         if let Some(error) = &unsaved {
             tracing::warn!("Session flush failed, saving again: {error}");
-            self.saved_rev.store(u64::MAX, Ordering::Relaxed);
         }
         let failed = self.session.unflushed();
         if failed.is_empty() {
@@ -8011,18 +8009,18 @@ impl TaskManager {
             let tasks = self.tasks.read().await;
             (!charges(&tasks)).then(|| settled_owners(&tasks, &failed, &finishing, &[], here))
         };
-        let (settled, failed_any) = match unchanged {
+        let (settled, changed) = match unchanged {
             Some(settled) => (settled, false),
             None => {
                 // Charged under the one guard that changes the tasks, so a run that finished since the look above is seen
                 let mut tasks = self.tasks.write().await;
-                let lost = self.charge_failed_flushes(&mut tasks, &failed, &finishing);
+                let (lost, changed) = self.charge_failed_flushes(&mut tasks, &failed, &finishing);
                 let settled = settled_owners(&tasks, &failed, &finishing, &lost, here);
-                (settled, !lost.is_empty())
+                (settled, changed)
             }
         };
         self.session.forget_unflushed(&settled);
-        failed_any || unsaved.is_some()
+        changed || unsaved.is_some()
     }
 
     fn charge_failed_flushes(
@@ -8030,13 +8028,17 @@ impl TaskManager {
         tasks: &mut [DownloadTask],
         failed: &[risuko_util::flush::FailedFlush],
         finishing: &HashSet<String>,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, bool) {
         let mut lost = Vec::new();
+        let mut owed = false;
         for flush in failed {
             let running = finishing.contains(&flush.owner);
             for task in tasks.iter_mut() {
                 match charge_of(task, &flush.owner, running) {
-                    Some(Charge::Owed) => task.unflushed = true,
+                    Some(Charge::Owed) => {
+                        task.unflushed = true;
+                        owed = true;
+                    }
                     Some(Charge::Lost) => {
                         let message = format!("Sync failed: {}", flush.error);
                         tracing::error!("[task:{}] {message}", task.gid);
@@ -8053,7 +8055,8 @@ impl TaskManager {
                 }
             }
         }
-        lost
+        let changed = owed || !lost.is_empty();
+        (lost, changed)
     }
 
     const MAX_STOPPED_RESULTS: usize = 1000;
@@ -8777,7 +8780,8 @@ async fn keep_finished(
         return Err(stopped());
     }
     // What does not read as a checksum is left to the fetch, which says what is wrong with it
-    let parsed = checksum.map(super::hasher::WholeChecksum::parse);
+    let asked = checksum.map(str::trim).filter(|sum| !sum.is_empty());
+    let parsed = asked.map(super::hasher::WholeChecksum::parse);
     let Ok(expected) = parsed.transpose() else {
         return Ok(false);
     };
@@ -8808,9 +8812,8 @@ fn flush_file_again(
 ) -> std::io::Result<Finished> {
     use std::io::Read;
     // Windows flushes only through a handle that may write
-    let mut how = std::fs::OpenOptions::new();
-    let mut file = match how.read(true).write(cfg!(windows)).open(path) {
-        Ok(file) => file,
+    let (mut file, flushes) = match open_to_flush(path, cfg!(windows)) {
+        Ok(opened) => opened,
         // A lost flush can leave no file at all, so one that is gone is not taken for one that reached the disk
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Finished::Changed),
         Err(e) => return Err(e),
@@ -8834,8 +8837,23 @@ fn flush_file_again(
             return Ok(Finished::Changed);
         }
     }
+    if !flushes {
+        return Ok(Finished::Whole);
+    }
     // Asked for last, so a file that is fetched again leaves no flush of the old one in this run's name
     risuko_util::flush::order_for(&file, owner).map(|()| Finished::Whole)
+}
+
+// A file that may only be read is still looked at and kept: it cannot be flushed, and fetching it again would not change that
+fn open_to_flush(path: &Path, to_write: bool) -> std::io::Result<(std::fs::File, bool)> {
+    let mut how = std::fs::OpenOptions::new();
+    match how.read(true).write(to_write).open(path) {
+        Ok(file) => Ok((file, true)),
+        Err(e) if to_write && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Ok((std::fs::File::open(path)?, false))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn remember_owned_files(
@@ -10601,6 +10619,11 @@ mod tests {
         assert_eq!(kept(path.clone(), 3, None).await, Ok(true));
         assert_eq!(kept(path.clone(), 3, Some(OF_ABC)).await, Ok(true));
         assert_eq!(kept(path.clone(), 3, Some("sha-256=00")).await, Ok(false));
+        assert_eq!(
+            kept(path.clone(), 3, Some("  ")).await,
+            Ok(true),
+            "no checksum"
+        );
 
         let stopped = CancellationToken::new();
         stopped.cancel();
@@ -10612,6 +10635,46 @@ mod tests {
     }
 
     const OF_ABC: &str = "sha-256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[tokio::test]
+    async fn a_finished_file_that_may_only_be_read_is_kept() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("1.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let before = std::fs::metadata(&path).unwrap().permissions();
+        let mut only_read = before.clone();
+        only_read.set_readonly(true);
+        std::fs::set_permissions(&path, only_read).unwrap();
+        let writable = std::fs::OpenOptions::new().write(true).open(&path).is_ok();
+
+        let (_, flushes) = open_to_flush(&path, true).unwrap();
+        assert_eq!(
+            flushes, writable,
+            "looked at through a handle that only reads"
+        );
+        let go = CancellationToken::new();
+        assert_eq!(keep_finished(&path, 3, None, "1:gm", &go).await, Ok(true));
+        assert_eq!(keep_finished(&path, 4, None, "1:gm", &go).await, Ok(false));
+        std::fs::set_permissions(&path, before).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_flush_a_paused_list_owes_is_saved_with_the_look_that_found_it() {
+        let files = vec![
+            mk_metalink_file("1", 100, 100),
+            mk_metalink_file("2", 100, 0),
+        ];
+        let at = "/dl".to_string();
+        let mut task = DownloadTask::new_metalink("gm".into(), at, None, Map::new(), files);
+        task.status = TaskStatus::Paused;
+        let mgr = make_test_manager(vec![task]);
+        let lost = failed_flush("gm");
+        mgr.session.failing_flushes.lock().unwrap().push(lost);
+
+        assert!(mgr.fail_unflushed_downloads().await, "the list changed");
+        assert!(mgr.tasks.read().await[0].unflushed);
+        assert!(!mgr.fail_unflushed_downloads().await, "asked for once");
+    }
 
     #[tokio::test]
     async fn a_list_stopped_while_a_finished_file_is_looked_at_is_not_complete() {
@@ -10783,6 +10846,42 @@ mod tests {
         assert_eq!(task.status, TaskStatus::Paused);
         assert!(task.error_message.unwrap().contains("Sync failed"));
         assert!(task.unflushed, "the next retry flushes again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_save_whose_flush_fails_with_the_engine_idle_is_written_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mgr = Arc::new(make_test_manager_in(
+            &dir,
+            vec![make_task("done", TaskStatus::Complete)],
+        ));
+        let path = dir.path().join(super::super::session::SESSION_FILENAME);
+        let (progress, auto_save) = super::super::spawn_maintenance_loops(&mgr);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        mgr.events.send(EngineEvent::DownloadComplete {
+            gid: "done".into(),
+            seeded: false,
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!mgr.has_unsaved_session());
+        let saved = std::fs::read(&path).unwrap();
+
+        std::fs::write(&path, b"what a power cut brought back").unwrap();
+        let lost = risuko_util::flush::FailedFlush {
+            owner: mgr.session.flush_owner(),
+            error: "disk gone".into(),
+        };
+        mgr.session.failing_flushes.lock().unwrap().push(lost);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            saved,
+            "nothing else wakes an idle engine"
+        );
+
+        progress.abort();
+        auto_save.abort();
     }
 
     #[tokio::test(start_paused = true)]

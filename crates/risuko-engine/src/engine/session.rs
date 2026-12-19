@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use risuko_util::flush::FailedFlush;
@@ -41,6 +41,8 @@ pub struct SessionManager {
     path: PathBuf,
     last_hash: Mutex<Option<u64>>,
     blocked: AtomicBool,
+    lost_flushes: AtomicU64,
+    written_after: AtomicU64,
     #[cfg(test)]
     pub(crate) failing_flushes: Mutex<Vec<FailedFlush>>,
     #[cfg(test)]
@@ -54,6 +56,8 @@ impl SessionManager {
             path,
             last_hash: Mutex::new(None),
             blocked: AtomicBool::new(false),
+            lost_flushes: AtomicU64::new(0),
+            written_after: AtomicU64::new(0),
             #[cfg(test)]
             failing_flushes: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -203,12 +207,15 @@ impl SessionManager {
             data.hash(&mut hasher);
             hasher.finish()
         };
+        // Counted before the write, so a save whose own flush is found lost meanwhile does not pass for the one that followed it
+        let lost = self.lost_flushes.load(Ordering::Relaxed);
         // Held for the whole write so a save cut loose at shutdown cannot land after the newer one
         let mut last_hash = self
             .last_hash
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *last_hash == Some(new_hash) && self.path.exists() {
+            self.written_after.store(lost, Ordering::Relaxed);
             return Ok(());
         }
 
@@ -221,7 +228,12 @@ impl SessionManager {
             .map_err(|e| SaveError::Failed(format!("Failed to write session: {e}")))?;
 
         *last_hash = Some(new_hash);
+        self.written_after.store(lost, Ordering::Relaxed);
         Ok(())
+    }
+
+    pub(crate) fn owes_a_save(&self) -> bool {
+        self.written_after.load(Ordering::Relaxed) != self.lost_flushes.load(Ordering::Relaxed)
     }
 
     pub(crate) fn flush_owner(&self) -> String {
@@ -239,6 +251,7 @@ impl SessionManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *last_hash = None;
+        self.lost_flushes.fetch_add(1, Ordering::Relaxed);
         Some(lost.error)
     }
 

@@ -128,6 +128,24 @@ pub fn order_parent(path: &Path) {
     sync_parent(path);
 }
 
+// The same, with a flush of the folder that fails later kept under the owner's name like the file's
+#[cfg(target_os = "macos")]
+pub fn order_parent_for(path: &Path, owner: &str) -> io::Result<()> {
+    let Some(directory) = open_parent(path) else {
+        return Ok(());
+    };
+    if macos::settle_later(&directory, Some(owner)).is_ok() {
+        return Ok(());
+    }
+    sync_all(&directory)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn order_parent_for(path: &Path, _owner: &str) -> io::Result<()> {
+    sync_parent(path);
+    Ok(())
+}
+
 #[cfg(any(target_os = "macos", test))]
 mod group {
     use std::io;
@@ -790,6 +808,36 @@ mod tests {
         );
         super::forget_failed(&["unlucky".to_string(), "unluckier".to_string()]);
         plant(&[]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_that_cannot_be_flushed_fails_the_owner_of_the_file_put_in_it() {
+        use std::os::unix::fs::MetadataExt;
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _held = super::macos::hold_settler();
+        let dir = std::env::temp_dir().join(format!("risuko-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("record");
+        let file = std::fs::File::create(&path).unwrap();
+        *super::macos::UNFLUSHABLE.lock().unwrap() = vec![dir.metadata().unwrap().ino()];
+
+        super::order_for(&file, "bystander").unwrap();
+        super::order_parent(&path);
+        assert!(super::settle().is_err());
+        assert!(super::failed().is_empty(), "nobody asked for the folder");
+
+        super::order_for(&file, "writer").unwrap();
+        super::order_parent_for(&path, "writer").unwrap();
+        assert!(super::settle().is_err());
+        let charged = super::failed();
+        assert_eq!(charged.len(), 1, "the file itself was flushed");
+        assert_eq!(charged[0].owner, "writer");
+        super::forget_failed(&["writer".to_string()]);
+        super::macos::UNFLUSHABLE.lock().unwrap().clear();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
