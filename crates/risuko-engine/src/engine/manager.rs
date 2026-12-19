@@ -4446,7 +4446,12 @@ impl TaskManager {
                         let sum = options.get("checksum").and_then(Value::as_str);
                         match keep_finished(&path, len, sum, &owner, &c.cancel_token).await {
                             Ok(true) => return (spec.idx, spec.out, Ok(path), "file"),
-                            Ok(false) => c.start_over(),
+                            Ok(false) => {
+                                // The file found changed is not this run's to replace, whatever is set for a name that is taken
+                                let renaming = "auto-file-renaming".to_string();
+                                options.insert(renaming, Value::Bool(true));
+                                c.start_over()
+                            }
                             Err(e) => return (spec.idx, spec.out, Err(e), "file"),
                         }
                     }
@@ -11715,41 +11720,99 @@ mod tests {
         assert!(!owners.iter().any(|owner| owner.ends_with(":runs")));
     }
 
+    async fn fetch_as(
+        dir: &Path,
+        mirrors: Vec<String>,
+        out: &str,
+        options: &Map<String, Value>,
+        owner: &str,
+    ) -> Result<PathBuf, String> {
+        let limit = Arc::new(SpeedLimiter::new(0));
+        let c = Counters::new(0, 1);
+        let adopted = Arc::new(risuko_util::sync::Mutex::new(None));
+        let tracker = http::MirrorTracker::default();
+        http::run_http_download_tracked(
+            &mirrors,
+            &dir.to_string_lossy(),
+            out,
+            options,
+            c.total,
+            c.completed,
+            c.speed,
+            c.connections,
+            c.cancel_token,
+            limit.clone(),
+            limit,
+            Vec::new(),
+            adopted,
+            &tracker,
+            Some(owner),
+        )
+        .await
+    }
+
+    // Holds nothing past the length it is asked about, like a mirror whose file the partial already has in full
+    async fn serve_past_the_end(length: usize) -> (String, Arc<AtomicU64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let refused = Arc::new(AtomicU64::new(0));
+        let counted = refused.clone();
+        tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let mut asked = Vec::new();
+                    let mut part = [0u8; 1024];
+                    while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
+                        match peer.read(&mut part).await {
+                            Ok(n) if n > 0 => asked.extend_from_slice(&part[..n]),
+                            _ => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&asked).to_ascii_lowercase();
+                    let past = text.contains(&format!("range: bytes={length}-"));
+                    let status = if past {
+                        counted.fetch_add(1, Ordering::Relaxed);
+                        format!("416 Range Not Satisfiable\r\nContent-Range: bytes */{length}")
+                    } else {
+                        "200 OK".to_string()
+                    };
+                    let sent = if past { 0 } else { length };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {sent}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = peer.write_all(head.as_bytes()).await;
+                    if sent > 0 && !asked.starts_with(b"HEAD") {
+                        let _ = peer.write_all(&vec![b'-'; sent]).await;
+                    }
+                });
+            }
+        });
+        (format!("http://{at}/w.bin"), refused)
+    }
+
+    #[tokio::test]
+    async fn a_partial_that_is_found_whole_is_flushed_before_it_takes_its_name() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("w.bin.part"), b"xyz").unwrap();
+        let (mirror, refused) = serve_past_the_end(3).await;
+        let owner = "7:whole-part";
+        let fetched = fetch_as(dir.path(), vec![mirror], "w.bin", &Map::new(), owner).await;
+        assert_eq!(std::fs::read(fetched.unwrap()).unwrap(), b"xyz");
+        assert_eq!(refused.load(Ordering::Relaxed), 1, "taken as it was found");
+        let asked = http::ordered();
+        assert!(asked.iter().any(|known| known == owner), "{asked:?}");
+    }
+
     #[tokio::test]
     async fn a_mirror_that_is_rejected_takes_its_flush_with_it() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mgr = make_test_manager(Vec::new());
         let whole = "sha-256=3608bca1e44ea6c4d268eb6db02260269892c0b42b86bbf1e77a6fa16c3c9282";
         let mut options = Map::new();
         options.insert("checksum".into(), Value::String(whole.to_string()));
         options.insert("uri-selector".into(), Value::String("inorder".to_string()));
-        let fetch = |mirrors: Vec<String>, out: &'static str, owner: &'static str| {
-            let (dir, options) = (dir.path().to_string_lossy().into_owned(), options.clone());
-            let limit = mgr.global_speed_limiter.clone();
-            async move {
-                let c = Counters::new(0, 1);
-                let adopted = Arc::new(risuko_util::sync::Mutex::new(None));
-                let tracker = http::MirrorTracker::default();
-                http::run_http_download_tracked(
-                    &mirrors,
-                    &dir,
-                    out,
-                    &options,
-                    c.total,
-                    c.completed,
-                    c.speed,
-                    c.connections,
-                    c.cancel_token,
-                    limit.clone(),
-                    limit,
-                    Vec::new(),
-                    adopted,
-                    &tracker,
-                    Some(owner),
-                )
-                .await
-            }
-        };
+        let fetch = |mirrors, out, owner| fetch_as(dir.path(), mirrors, out, &options, owner);
         let (bad, good) = (serve(b"bad").await, serve(b"xyz").await);
         let after_a_bad_one = fetch(vec![bad, good.clone()], "a.bin", "7:rejected").await;
         assert_eq!(std::fs::read(after_a_bad_one.unwrap()).unwrap(), b"xyz");
@@ -12007,28 +12070,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_metalink_retry_fetches_a_finished_file_that_fails_its_checksum_again() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("1.bin");
-        std::fs::write(&path, b"xyz").unwrap();
-        let mirror = serve(b"abc").await;
-        let mut options = Map::new();
-        options.insert("metalink-checksums".into(), serde_json::json!([OF_ABC]));
-        let task = retry_of_a_list_after_a_lost_flush(&path, &mirror, options).await;
-        assert_eq!(
-            task.status,
-            TaskStatus::Complete,
-            "{:?}",
-            task.error_message
-        );
-        assert!(!task.unflushed);
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"xyz",
-            "left as it was found"
-        );
-        let fetched = PathBuf::from(&task.files[0].path);
-        assert_ne!(fetched, path);
-        assert_eq!(std::fs::read(&fetched).unwrap(), b"abc");
+        for renaming in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("1.bin");
+            std::fs::write(&path, b"xyz").unwrap();
+            let mirror = serve(b"abc").await;
+            let mut options = Map::new();
+            options.insert("metalink-checksums".into(), serde_json::json!([OF_ABC]));
+            options.insert("auto-file-renaming".into(), Value::Bool(renaming));
+            let task = retry_of_a_list_after_a_lost_flush(&path, &mirror, options).await;
+            assert_eq!(
+                task.status,
+                TaskStatus::Complete,
+                "{:?}",
+                task.error_message
+            );
+            assert!(!task.unflushed);
+            let found = std::fs::read(&path).unwrap();
+            assert_eq!(found, b"xyz", "left as it was found, renaming {renaming}");
+            let fetched = PathBuf::from(&task.files[0].path);
+            assert_ne!(fetched, path);
+            assert_eq!(std::fs::read(&fetched).unwrap(), b"abc");
+        }
     }
 
     #[tokio::test]

@@ -950,6 +950,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_folder_that_cannot_be_opened_is_an_error_only_where_it_is_asked_for() {
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("risuko-no-folder-{}", std::process::id()));
         let inside = dir.join("gone").join("file");
         super::sync_parent(&inside);

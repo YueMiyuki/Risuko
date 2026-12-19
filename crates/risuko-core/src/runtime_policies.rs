@@ -1987,6 +1987,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_completion_told_by_a_stopping_engine_is_answered_by_that_engine() {
+        let _turn = crate::ENGINE_TESTS.lock().await;
         let (tmp, policies) = make_policies(json!({}));
         let rt = tokio::runtime::Handle::current();
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

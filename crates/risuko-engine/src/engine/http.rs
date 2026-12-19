@@ -3993,8 +3993,18 @@ fn pwrite_all(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<
     risuko_util::pwrite_all(file, offset, buf)
 }
 
+#[cfg(test)]
+static ORDERED: risuko_util::sync::Mutex<Vec<String>> = risuko_util::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn ordered() -> Vec<String> {
+    ORDERED.lock().clone()
+}
+
 // Nobody would hear of a flush that fails later, so a download without an owner waits for its own
 fn order_file(file: &std::fs::File, owner: Option<&str>) -> std::io::Result<()> {
+    #[cfg(test)]
+    ORDERED.lock().extend(owner.map(str::to_string));
     match owner {
         Some(owner) => risuko_util::flush::order_for(file, owner),
         None => risuko_util::flush::sync_all(file),
@@ -4553,6 +4563,12 @@ async fn run_single_download(
         drain_response_body(resp).await;
         total.store(existing_size, Ordering::Relaxed);
         verify_part(part_path, integrity).await?;
+        // Whoever wrote this .part may never have flushed it, or the flush it asked for was given up
+        let whole = fs::OpenOptions::new()
+            .write(true)
+            .open(part_path)
+            .map_err(|e| format!("Failed to open file: {e}"))?;
+        sync_file(&Arc::new(whole), flush_owner).await?;
         let final_path = finalize_download(part_path, filename, dir_path, auto_rename)?;
         resume_meta::delete(part_path);
         return Ok((final_path, last_modified));
