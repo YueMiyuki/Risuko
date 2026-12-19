@@ -483,6 +483,29 @@ impl Policy {
                 Some(_) = self.scripts.join_next(), if !self.scripts.is_empty() => {}
             }
         }
+        // A completion still being looked at can turn into an error, which has a script of its own
+        loop {
+            self.handle_waiting(&mut events).await;
+            if self.scripts.is_empty() {
+                break;
+            }
+            tokio::select! {
+                _ = self.scripts.join_next() => {}
+                received = events.recv() => match received {
+                    Ok(event) => self.handle(event).await,
+                    Err(RecvError::Lagged(missed)) => {
+                        tracing::warn!("headless policies lagged by {missed} events");
+                    }
+                    Err(RecvError::Closed) => {
+                        while self.scripts.join_next().await.is_some() {}
+                    }
+                },
+            }
+        }
+        self.retries.clear();
+    }
+
+    async fn handle_waiting(&mut self, events: &mut Receiver<EngineEvent>) {
         loop {
             match events.try_recv() {
                 Ok(event) => self.handle(event).await,
@@ -492,8 +515,6 @@ impl Policy {
                 Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
-        self.retries.clear();
-        while self.scripts.join_next().await.is_some() {}
     }
 
     async fn handle(&mut self, event: EngineEvent) {
@@ -1194,11 +1215,9 @@ mod tests {
             gid: "d".into(),
             seeded: false,
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !runs.exists() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        policy.stop().await;
+        tokio::time::timeout(Duration::from_secs(10), policy.stop())
+            .await
+            .expect("stop waits only for the scripts");
 
         let ran = std::fs::read_to_string(&runs).unwrap_or_default();
         assert_eq!(ran.lines().count(), 1, "{ran}");
