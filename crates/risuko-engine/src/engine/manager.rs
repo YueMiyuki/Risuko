@@ -4451,9 +4451,7 @@ impl TaskManager {
                     let mut options = (*base_options).clone();
                     Self::apply_stored_cookies_from(&cookie_store, &spec.uris, &mut options);
                     options.insert("out".to_string(), Value::String(spec.out.clone()));
-                    if !of_others.is_empty() {
-                        options.insert(RESERVED_PARTS_OPTION.into(), Value::Array(of_others));
-                    }
+                    let mut reserved = of_others;
                     if let Some(cs) = spec.checksum {
                         options.insert("checksum".to_string(), Value::String(cs));
                     }
@@ -4471,10 +4469,22 @@ impl TaskManager {
                                 // Nor to stage the new copy in, which is where a name that ends in .part is staged
                                 out = http::staged_apart(&out);
                                 options.insert("out".to_string(), Value::String(out.clone()));
+                                // Nor to fetch into what already has the name the copy is staged under, as the run that finished the file left nothing there
+                                let staged = match file_transfer_mirror(&spec.uris) {
+                                    Some(uri) => {
+                                        super::ftp::initial_part_path(&spec.dir, &out, uri)
+                                    }
+                                    None => Some(http::initial_part_path(&spec.dir, &out, "")),
+                                };
+                                let staged = staged.map(|at| at.to_string_lossy().into_owned());
+                                reserved.extend(staged.map(Value::String));
                                 c.start_over()
                             }
                             Err(e) => return (spec.idx, spec.out, Err(e), "file"),
                         }
+                    }
+                    if !reserved.is_empty() {
+                        options.insert(RESERVED_PARTS_OPTION.into(), Value::Array(reserved));
                     }
                     let label = metalink_mirror_label(&spec.uris);
                     let r = match file_transfer_mirror(&spec.uris) {
@@ -12179,13 +12189,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_fetched_again_is_not_staged_in_another_file_of_its_list() {
+    async fn a_file_of_a_list_is_not_staged_in_another_file_of_that_list() {
         let dir = tempfile::TempDir::new().unwrap();
-        let (changed, sibling) = (dir.path().join("1.bin"), dir.path().join("1.bin.part"));
-        std::fs::write(&changed, b"xyz").unwrap();
+        let (wanted, sibling) = (dir.path().join("1.bin"), dir.path().join("1.bin.part"));
         std::fs::write(&sibling, b"sib").unwrap();
-        let mut files = vec![mk_metalink_file("1", 3, 3), mk_metalink_file("2", 3, 3)];
-        files[0].path = changed.to_string_lossy().into_owned();
+        let mut files = vec![mk_metalink_file("1", 3, 0), mk_metalink_file("2", 3, 3)];
+        files[0].path = wanted.to_string_lossy().into_owned();
         files[0].uris[0].uri = serve(b"abc").await;
         files[1].path = sibling.to_string_lossy().into_owned();
         files[1].uris[0].uri = "http://127.0.0.1:9/gone".into();
@@ -12194,8 +12203,7 @@ mod tests {
         let at = dir.path().to_string_lossy().into_owned();
         let mut list = DownloadTask::new_metalink("gm".into(), at, None, options, files);
         list.status = TaskStatus::Paused;
-        list.unflushed = true;
-        list.completed_length = 6;
+        list.completed_length = 3;
 
         let mgr = make_test_manager(vec![list]);
         let task = resumed_to_its_end(&mgr).await;
@@ -12206,11 +12214,45 @@ mod tests {
             b"sib",
             "not a partial of it"
         );
-        assert_eq!(std::fs::read(&changed).unwrap(), b"xyz");
         let fetched = PathBuf::from(&task.files[0].path);
-        assert!(fetched != changed && fetched != sibling, "{fetched:?}");
+        assert!(fetched != sibling, "{fetched:?}");
         assert_eq!(std::fs::read(&fetched).unwrap(), b"abc");
         assert_eq!(task.files[1].path, sibling.to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn a_file_fetched_again_is_not_staged_in_a_file_that_was_there() {
+        for changed_is_there in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (changed, theirs) = (dir.path().join("1.bin"), dir.path().join("1.bin.part"));
+            if changed_is_there {
+                std::fs::write(&changed, b"xyz").unwrap();
+            }
+            std::fs::write(&theirs, b"not of the list").unwrap();
+            let mut files = vec![mk_metalink_file("1", 3, 3)];
+            files[0].path = changed.to_string_lossy().into_owned();
+            files[0].uris[0].uri = serve(b"abc").await;
+            let mut options = Map::new();
+            options.insert("metalink-checksums".into(), serde_json::json!([OF_ABC]));
+            let at = dir.path().to_string_lossy().into_owned();
+            let mut list = DownloadTask::new_metalink("gm".into(), at, None, options, files);
+            list.status = TaskStatus::Paused;
+            list.unflushed = true;
+            list.completed_length = 3;
+
+            let mgr = make_test_manager(vec![list]);
+            let task = resumed_to_its_end(&mgr).await;
+            let why = &task.error_message;
+            assert_eq!(task.status, TaskStatus::Complete, "{why:?}");
+            assert_eq!(std::fs::read(&theirs).unwrap(), b"not of the list");
+            assert_eq!(
+                std::fs::read(&changed).ok(),
+                changed_is_there.then(|| b"xyz".to_vec())
+            );
+            let fetched = PathBuf::from(&task.files[0].path);
+            assert!(fetched != changed && fetched != theirs, "{fetched:?}");
+            assert_eq!(std::fs::read(&fetched).unwrap(), b"abc");
+        }
     }
 
     #[tokio::test]
