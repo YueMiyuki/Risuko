@@ -456,6 +456,10 @@ pub async fn start_engine(
                             let mgr = mgr_for_uploads.clone();
                             let gid_owned = gid.to_string();
                             tokio::spawn(async move {
+                                // Nothing is handed on while the flush that makes it last can still fail
+                                if !mgr.finished_on_disk(&gid_owned).await {
+                                    return;
+                                }
                                 let Some((files, kind, override_id)) =
                                     mgr.files_for_upload(&gid_owned).await
                                 else {

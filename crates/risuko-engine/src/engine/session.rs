@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use risuko_util::flush::FailedFlush;
 
-use super::task::{DownloadTask, TaskStatus};
+use super::task::{DownloadFile, DownloadTask, TaskKind, TaskStatus};
 
 pub const SESSION_FILENAME: &str = "engine-session.json";
 
@@ -180,7 +180,8 @@ impl SessionManager {
                 s.collect_seq(
                     self.0
                         .iter()
-                        .filter(|t| !matches!(t.status, TaskStatus::Removed)),
+                        .filter(|t| !matches!(t.status, TaskStatus::Removed))
+                        .map(as_saved),
                 )
             }
         }
@@ -290,6 +291,16 @@ impl SessionManager {
     }
 
     #[cfg(not(test))]
+    pub(crate) fn owes_flush_of(&self, owner: &str) -> bool {
+        risuko_util::flush::owed_by(owner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owes_flush_of(&self, _owner: &str) -> bool {
+        self.flush_owed.load(Ordering::Relaxed)
+    }
+
+    #[cfg(not(test))]
     pub(crate) fn owes_flush(&self) -> bool {
         risuko_util::flush::owed()
     }
@@ -313,6 +324,26 @@ impl SessionManager {
         self.write(&Self::encode(tasks)?, &HashSet::new())
             .map_err(|e| e.to_string())
     }
+}
+
+// An engine from before the flag skips a file its counters call finished, so a list that owes a flush is saved with those as not fetched
+fn as_saved(task: &DownloadTask) -> std::borrow::Cow<'_, DownloadTask> {
+    if task.kind != TaskKind::Metalink || !task.unflushed {
+        return std::borrow::Cow::Borrowed(task);
+    }
+    let finished = |file: &&mut DownloadFile| {
+        let len: u64 = file.length.parse().unwrap_or(0);
+        len > 0 && file.completed_length.parse::<u64>().unwrap_or(0) >= len
+    };
+    let mut saved = task.clone();
+    for file in saved.files.iter_mut().filter(finished) {
+        if file.selected != "false" {
+            let counted: u64 = file.completed_length.parse().unwrap_or(0);
+            saved.completed_length = saved.completed_length.saturating_sub(counted);
+        }
+        file.completed_length = "0".to_string();
+    }
+    std::borrow::Cow::Owned(saved)
 }
 
 #[cfg(test)]

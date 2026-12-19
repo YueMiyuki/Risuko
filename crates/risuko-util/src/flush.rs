@@ -90,6 +90,17 @@ pub fn owed() -> bool {
     false
 }
 
+// True while the full flush this owner asked for is still to come, so its outcome is not known yet
+#[cfg(target_os = "macos")]
+pub fn owed_by(owner: &str) -> bool {
+    macos::owed_by(owner)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn owed_by(_owner: &str) -> bool {
+    false
+}
+
 // A barrier only orders writes on one device, so a record kept elsewhere has to wait for the rest
 #[cfg(target_os = "macos")]
 pub fn settle_other_devices(record: &Path) {
@@ -531,6 +542,12 @@ mod macos {
         waiting.any(|(_, unsettled)| !unsettled.owners.is_empty())
     }
 
+    pub fn owed_by(owner: &str) -> bool {
+        let pending = pending();
+        let mut waiting = pending.devices.iter().flatten();
+        waiting.any(|(_, unsettled)| unsettled.owners.iter().any(|asked| asked.owner == owner))
+    }
+
     #[cfg(test)]
     pub static UNFLUSHABLE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
@@ -773,10 +790,13 @@ mod tests {
         plant(&[&broken, &folder]);
         super::order_for(&healthy, "bystander").unwrap();
         super::macos::settle_later(&broken, Some("unlucky")).unwrap();
+        assert!(super::owed_by("unlucky") && super::owed_by("bystander"));
+        assert!(!super::owed_by("nobody"));
         assert!(super::settle().is_err(), "the failure is still reported");
         assert!(charged("unlucky"));
         assert!(!charged("bystander"), "its own file vouched for the device");
         assert!(!super::owed());
+        assert!(!super::owed_by("unlucky") && !super::owed_by("bystander"));
         super::forget_failed(&["unlucky".to_string()]);
 
         super::order_for(&healthy, "bystander").unwrap();

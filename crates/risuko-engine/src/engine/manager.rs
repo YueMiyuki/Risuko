@@ -4330,6 +4330,8 @@ impl TaskManager {
             if finished && !task.unflushed {
                 continue;
             }
+            // Such a list is saved with its finished files as not fetched, so a file with nothing counted is looked for on the disk too
+            let look = task.unflushed && len > 0 && (done == 0 || finished);
             let file_uris: Vec<String> = f.uris.iter().map(|u| u.uri.clone()).collect();
             let fpath = Path::new(&f.path);
             let out = fpath
@@ -4360,7 +4362,7 @@ impl TaskManager {
                 counters,
                 chunk,
                 adopted: Arc::new(risuko_util::sync::Mutex::new(None)),
-                finished: finished.then(|| (PathBuf::from(&f.path), len)),
+                finished: look.then(|| (PathBuf::from(&f.path), len)),
             });
         }
 
@@ -4407,7 +4409,11 @@ impl TaskManager {
                     if let Some((path, len)) = spec.finished {
                         let sum = options.get("checksum").and_then(Value::as_str);
                         match keep_finished(&path, len, sum, &owner, &c.cancel_token).await {
-                            Ok(true) => return (spec.idx, spec.out, Ok(path), "file"),
+                            Ok(true) => {
+                                c.total.store(len, Ordering::Relaxed);
+                                c.completed.store(len, Ordering::Relaxed);
+                                return (spec.idx, spec.out, Ok(path), "file");
+                            }
                             Ok(false) => c.completed.store(0, Ordering::Relaxed),
                             Err(e) => return (spec.idx, spec.out, Err(e), "file"),
                         }
@@ -7978,6 +7984,38 @@ impl TaskManager {
         self.session.owes_flush()
     }
 
+    // What hands a finished download on, a script or an upload, asks here first: false means its flush failed and it is not handed on
+    pub async fn finished_on_disk(&self, gid: &str) -> bool {
+        const LOOK: Duration = Duration::from_millis(50);
+        loop {
+            let owner = {
+                let tasks = self.tasks.read().await;
+                let Some(task) = self.tasks.find_task(&tasks, gid) else {
+                    return true;
+                };
+                flush_owner(&task.gid, task.flush_attempt)
+            };
+            if !self.session.owes_flush_of(&owner) {
+                break;
+            }
+            tokio::time::sleep(LOOK).await;
+        }
+        self.fail_unflushed_downloads().await;
+        let tasks = self.tasks.read().await;
+        let task = self.tasks.find_task(&tasks, gid);
+        task.is_none_or(|task| !task.unflushed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lose_flush_of(&self, gid: &str) {
+        let lost = risuko_util::flush::FailedFlush {
+            owner: flush_owner(gid, 0),
+            error: "disk gone".into(),
+        };
+        let mut failing = self.session.failing_flushes.lock();
+        failing.as_mut().unwrap().push(lost);
+    }
+
     // A failure waits on the flush list while the run that asked is finishing, and goes when that run has
     pub(crate) async fn fail_unflushed_downloads(&self) -> bool {
         let unsaved = self.session.take_lost_flush();
@@ -10598,7 +10636,10 @@ mod tests {
         mgr.session.failing_flushes.lock().unwrap().push(lost);
         assert!(mgr.fail_unflushed_downloads().await);
         assert!(mgr.tasks.read().await[0].unflushed);
+        resumed_to_its_end(&mgr).await
+    }
 
+    async fn resumed_to_its_end(mgr: &TaskManager) -> DownloadTask {
         mgr.unpause("gm").await.unwrap();
         let settled = async {
             loop {
@@ -10611,6 +10652,77 @@ mod tests {
         };
         let limit = Duration::from_secs(60);
         tokio::time::timeout(limit, settled).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_list_that_owes_a_flush_is_saved_so_that_an_older_engine_fetches_its_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let on_disk = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let (whole, cut) = (on_disk("1.bin", b"abc"), on_disk("2.bin", b"old"));
+        let mut files = vec![mk_metalink_file("1", 3, 3), mk_metalink_file("2", 3, 1)];
+        for (file, path) in files.iter_mut().zip([&whole, &cut]) {
+            file.path = path.to_string_lossy().into_owned();
+            file.uris[0].uri = serve(b"xyz").await;
+        }
+        let at = dir.path().to_string_lossy().into_owned();
+        let mut list = DownloadTask::new_metalink("gm".into(), at, None, Map::new(), files);
+        list.status = TaskStatus::Paused;
+        list.completed_length = 4;
+        let saved = |list: &DownloadTask| -> DownloadTask {
+            let bytes = SessionManager::encode(std::slice::from_ref(list)).unwrap();
+            let mut all: Value = serde_json::from_slice(&bytes).unwrap();
+            serde_json::from_value(all["tasks"][0].take()).unwrap()
+        };
+        let plain = saved(&list);
+        assert_eq!(plain.files[0].completed_length, "3");
+        assert_eq!(plain.completed_length, 4);
+
+        list.unflushed = true;
+        let loaded = saved(&list);
+        assert!(loaded.unflushed);
+        assert_eq!(loaded.files[0].completed_length, "0", "skips nothing");
+        assert_eq!(loaded.files[1].completed_length, "1");
+        assert_eq!(loaded.completed_length, 1);
+
+        let mgr = make_test_manager(vec![loaded]);
+        let task = resumed_to_its_end(&mgr).await;
+        let why = &task.error_message;
+        assert_eq!(task.status, TaskStatus::Complete, "{why:?}");
+        assert_eq!(PathBuf::from(&task.files[0].path), whole, "found whole");
+        assert_eq!(task.files[0].completed_length, "3");
+        assert_eq!(std::fs::read(&whole).unwrap(), b"abc");
+        let fetched = std::fs::read(&task.files[1].path).unwrap();
+        assert_eq!(fetched, b"xyz", "it was never finished");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_hands_a_finished_download_on_waits_for_its_flush() {
+        let mgr = Arc::new(make_test_manager(vec![
+            make_task("done", TaskStatus::Complete),
+            make_task("lost", TaskStatus::Complete),
+            make_task("seeding", TaskStatus::Active),
+        ]));
+        mgr.session.flush_owed.store(true, Ordering::Relaxed);
+        let asked = tokio::spawn({
+            let mgr = mgr.clone();
+            async move {
+                let done = mgr.finished_on_disk("done").await;
+                (done, mgr.finished_on_disk("lost").await)
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!asked.is_finished(), "the flush is still to come");
+
+        mgr.lose_flush_of("lost");
+        mgr.session.flush_owed.store(false, Ordering::Relaxed);
+        assert_eq!(asked.await.unwrap(), (true, false));
+        assert_eq!(mgr.tasks.read().await[1].status, TaskStatus::Error);
+        assert!(mgr.finished_on_disk("seeding").await);
+        assert!(mgr.finished_on_disk("gone").await);
     }
 
     #[tokio::test]
