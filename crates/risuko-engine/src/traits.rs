@@ -140,75 +140,112 @@ pub fn write_file_atomically_with(
     data: &[u8],
     prepare: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    replace_file(path, data, prepare, risuko_util::flush::sync_all)?;
+    risuko_util::flush::sync_parent(path);
+    Ok(())
+}
+
+// Never leaves a torn file, but on macOS a power cut within half a second can bring the old one back
+pub(crate) fn write_file_in_order(path: &Path, data: &[u8]) -> Result<(), String> {
+    replace_file(path, data, |_| Ok(()), risuko_util::flush::order)?;
+    risuko_util::flush::order_parent(path);
+    Ok(())
+}
+
+// The same, with a flush that fails later kept under the owner's name for the writer to find
+pub(crate) fn write_file_in_order_for(path: &Path, data: &[u8], owner: &str) -> Result<(), String> {
+    let flush = |file: &std::fs::File| risuko_util::flush::order_for(file, owner);
+    replace_file(path, data, |_| Ok(()), flush)?;
+    risuko_util::flush::order_parent_for(path, owner)
+        .map_err(|e| format!("Failed to sync the folder of {}: {e}", path.display()))
+}
+
+pub(crate) struct TempFile {
+    path: PathBuf,
+    persisted: bool,
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if !self.persisted {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl TempFile {
+    pub(crate) fn create_in(parent: &Path, private: bool) -> Result<(Self, std::fs::File), String> {
+        for _ in 0..16 {
+            let candidate = parent.join(format!(
+                "{ATOMIC_TEMP_PREFIX}{}-{:016x}{ATOMIC_TEMP_SUFFIX}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            #[cfg(not(unix))]
+            let _ = private;
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    let created = Self {
+                        path: candidate,
+                        persisted: false,
+                    };
+                    return Ok((created, file));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to create temp file in {}: {e}",
+                        parent.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "Failed to create temp file in {}: too many collisions",
+            parent.display()
+        ))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn keep(mut self) {
+        self.persisted = true;
+    }
+}
+
+fn replace_file(
+    path: &Path,
+    data: &[u8],
+    prepare: impl FnOnce(&Path) -> Result<(), String>,
+    flush: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create dir {}: {e}", parent.display()))?;
 
-    struct TempAtomicGuard {
-        path: PathBuf,
-        persisted: bool,
-    }
-    impl Drop for TempAtomicGuard {
-        fn drop(&mut self) {
-            if !self.persisted {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
-    let mut created = None;
-    for _ in 0..16 {
-        let candidate = parent.join(format!(
-            "{ATOMIC_TEMP_PREFIX}{}-{:016x}{ATOMIC_TEMP_SUFFIX}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => {
-                created = Some((
-                    TempAtomicGuard {
-                        path: candidate,
-                        persisted: false,
-                    },
-                    file,
-                ));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!(
-                    "Failed to create temp file in {}: {e}",
-                    parent.display()
-                ));
-            }
-        }
-    }
-    let (mut guard, mut file) = created.ok_or_else(|| {
-        format!(
-            "Failed to create temp file in {}: too many collisions",
-            parent.display()
-        )
-    })?;
+    let (guard, mut file) = TempFile::create_in(parent, true)?;
     file.write_all(data)
         .map_err(|e| format!("Failed to write temporary file for {}: {e}", path.display()))?;
-    file.sync_all()
+    flush(&file)
         .map_err(|e| format!("Failed to sync temporary file for {}: {e}", path.display()))?;
     drop(file);
-    prepare(&guard.path)?;
+    prepare(guard.path())?;
     let mut attempt = 0;
     loop {
-        match std::fs::rename(&guard.path, path) {
+        match std::fs::rename(guard.path(), path) {
             Ok(()) => {
-                guard.persisted = true;
+                guard.keep();
                 break;
             }
             Err(error) if attempt < PERSIST_RETRY_LIMIT && persist_error_is_transient(&error) => {
@@ -221,9 +258,6 @@ pub fn write_file_atomically_with(
         }
     }
 
-    if let Ok(directory) = std::fs::File::open(parent) {
-        let _ = directory.sync_all();
-    }
     Ok(())
 }
 

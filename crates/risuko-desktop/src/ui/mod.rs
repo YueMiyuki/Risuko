@@ -11,6 +11,7 @@ pub(crate) mod preferences_view;
 pub(crate) mod share_view;
 pub(crate) mod shared_element;
 pub(crate) mod sidebar;
+pub mod sidebar_intent;
 pub(crate) mod spacing;
 pub(crate) mod stats_view;
 pub(crate) mod task_detail;

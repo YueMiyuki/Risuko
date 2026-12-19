@@ -1,6 +1,8 @@
+use risuko_engine::engine::events::EngineEvent;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 
 use crate::rpc_client::RpcClient;
 
@@ -15,15 +17,44 @@ const POLL_KEYS: &[&str] = &[
 ];
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const FIRST_POLL: Duration = Duration::from_millis(10);
+
+async fn finished(events: &mut Option<broadcast::Receiver<EngineEvent>>, gid: &str) {
+    let Some(receiver) = events else {
+        return std::future::pending().await;
+    };
+    loop {
+        match receiver.recv().await {
+            Ok(
+                EngineEvent::DownloadStop { gid: done }
+                | EngineEvent::DownloadComplete { gid: done, .. }
+                | EngineEvent::DownloadError { gid: done },
+            ) if done == gid => return,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => return,
+            Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+        }
+    }
+}
+
+fn next_poll(previous: Duration, watching_events: bool) -> Duration {
+    if watching_events {
+        POLL_INTERVAL
+    } else {
+        (previous * 2).min(POLL_INTERVAL)
+    }
+}
 
 pub async fn watch_download(
     client: &RpcClient,
     gid: &str,
     json_output: bool,
+    mut events: Option<broadcast::Receiver<EngineEvent>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut name_known = false;
     let mut cached_name = String::from("unknown");
+    let mut poll = FIRST_POLL / 2;
 
     loop {
         let with_files = json_output || !name_known;
@@ -85,7 +116,11 @@ pub async fn watch_download(
             _ => {}
         }
 
-        tokio::time::sleep(POLL_INTERVAL).await;
+        poll = next_poll(poll, events.is_some());
+        tokio::select! {
+            _ = tokio::time::sleep(poll) => {}
+            _ = finished(&mut events, gid) => {}
+        }
     }
 }
 
@@ -205,5 +240,41 @@ pub fn format_duration(d: Duration) -> String {
         format!("{:02}:{:02}:{:02}", hours, mins, s)
     } else {
         format!("{:02}:{:02}", mins, s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_end_of_this_download_wakes_the_wait_at_once() {
+        let (sender, receiver) = broadcast::channel(8);
+        let mut events = Some(receiver);
+        let other = EngineEvent::DownloadError { gid: "b".into() };
+        sender.send(other).unwrap();
+        let early = Duration::from_millis(50);
+        assert!(tokio::time::timeout(early, finished(&mut events, "a"))
+            .await
+            .is_err());
+
+        sender
+            .send(EngineEvent::DownloadError { gid: "a".into() })
+            .unwrap();
+        tokio::time::timeout(POLL_INTERVAL, finished(&mut events, "a"))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn a_remote_engine_is_polled_often_only_at_first() {
+        let mut poll = FIRST_POLL / 2;
+        let mut waits = Vec::new();
+        for _ in 0..9 {
+            poll = next_poll(poll, false);
+            waits.push(poll.as_millis());
+        }
+        assert_eq!(waits, [10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
+        assert_eq!(next_poll(FIRST_POLL / 2, true), POLL_INTERVAL);
     }
 }

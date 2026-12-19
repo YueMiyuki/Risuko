@@ -204,7 +204,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let written = (|| {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(data)?;
-        file.sync_all()?;
+        risuko_util::flush::order(&file)?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
@@ -212,16 +212,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return written;
     }
-    if let Some(dir) = path.parent() {
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
-        if let Ok(dir) = std::fs::File::open(dir) {
-            let _ = dir.sync_all();
-        }
-    }
+    risuko_util::flush::order_parent(path);
     Ok(())
 }
 

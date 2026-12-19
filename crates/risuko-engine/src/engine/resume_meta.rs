@@ -65,18 +65,14 @@ pub(crate) fn save(part_path: &Path, meta: &ResumeMeta) {
     let record = path(part_path);
     let written = serde_json::to_vec(meta)
         .map_err(|e| e.to_string())
-        .and_then(|json| crate::traits::write_file_atomically(&record, &json));
+        .and_then(|json| crate::traits::write_file_in_order(&record, &json));
     if let Err(e) = written {
         tracing::warn!("Failed to save resume record {}: {e}", record.display());
     }
 }
 
 pub(crate) fn delete(part_path: &Path) {
-    let record = path(part_path);
-    let mut tmp = record.clone().into_os_string();
-    tmp.push(".tmp");
-    remove_if_present(&record);
-    remove_if_present(Path::new(&tmp));
+    remove_if_present(&path(part_path));
 }
 
 pub(crate) fn relocate(old_part: &Path, new_part: &Path) {
@@ -150,12 +146,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("file.bin.part");
         save(&part, &full());
-        std::fs::write(dir.path().join("file.bin.part.resume.tmp"), b"{}").unwrap();
 
         save(&part, &ResumeMeta::default());
 
         assert!(!path(&part).exists());
-        assert!(!dir.path().join("file.bin.part.resume.tmp").exists());
         assert_eq!(load(&part), None);
     }
 

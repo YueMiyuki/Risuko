@@ -23,6 +23,17 @@ impl EngineEvent {
         }
     }
 
+    pub fn ends_a_download(&self) -> bool {
+        match self {
+            Self::DownloadComplete { .. }
+            | Self::DownloadError { .. }
+            | Self::BtDownloadComplete { .. } => true,
+            Self::DownloadStart { .. } | Self::DownloadPause { .. } | Self::DownloadStop { .. } => {
+                false
+            }
+        }
+    }
+
     pub fn gid(&self) -> &str {
         match self {
             Self::DownloadStart { gid }

@@ -22,6 +22,7 @@ use risuko_desktop::shell::windows::WindowRegistry;
 use risuko_desktop::shell::ShellBus;
 use risuko_desktop::ui::clip_prompt_view::ClipPromptView;
 use risuko_desktop::ui::flyout_view::FlyoutView;
+use risuko_desktop::ui::sidebar_intent::{SidebarIntent, SidebarLayout};
 use risuko_desktop::ui::theme::{apply_risuko_theme, RisukoPalette};
 use risuko_desktop::ui::toast::{LastToast, ToastKind};
 use risuko_desktop::ui::workspace_view::WorkspaceView;
@@ -362,6 +363,191 @@ fn sidebar_navigation_and_dialogs(cx: &mut TestAppContext) {
         }
     })
     .expect("update window");
+}
+
+fn sidebar_toggle_case(cx: &mut TestAppContext) -> Step<()> {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true)?;
+    let handle = open_workspace(cx, &core, ShellBus::new(), tall_window_opts())?;
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let saved = |core: &RisukoCore, collapsed: bool| {
+        core.get_config()
+            .ok()
+            .and_then(|c| c.get("sidebar-collapsed")?.as_bool())
+            == Some(collapsed)
+    };
+    let mut rig = DetailRig { cx, handle };
+    let open = rig.bounds("sidebar")?;
+    let row = rig.bounds("filter-all")?;
+    assert_eq!(f32::from(open.size.width), 240.);
+
+    rig.cx.run_until_parked();
+    let start = rig
+        .cx
+        .update(|cx| cx.try_global::<LastToast>().map_or(0, |t| t.seq));
+    rig.click("sidebar-toggle")?;
+    let mut widths = vec![f32::from(rig.bounds("sidebar")?.size.width)];
+    for _ in 0..3 {
+        rig.advance(50);
+        widths.push(f32::from(rig.bounds("sidebar")?.size.width));
+    }
+    assert!(widths.windows(2).all(|w| w[1] < w[0]), "{widths:?}");
+    rig.advance(100);
+    let rail = rig.bounds("sidebar")?;
+    let rail_row = rig.bounds("filter-all")?;
+    let toggle = rig.bounds("sidebar-toggle")?;
+    assert_eq!(f32::from(rail.size.width), 64.);
+    assert_eq!(rail_row.top(), row.top(), "rows keep their height");
+    assert!(
+        (f32::from(toggle.center().x) - f32::from(rail_row.center().x)).abs() < 0.6,
+        "toggle sits over the icons: {toggle:?} vs {rail_row:?}"
+    );
+    assert!(wait_until_window(rig.cx, handle, &|_| saved(&core, true)));
+    let collapsed = wait_for_toast(rig.cx, handle, start);
+    assert_eq!(collapsed.kind, ToastKind::Success, "{}", collapsed.message);
+
+    rig.click("sidebar-toggle")?;
+    rig.advance(250);
+    assert!(near(rig.bounds("sidebar")?, open));
+    assert!(near(rig.bounds("filter-all")?, row));
+    assert!(wait_until_window(rig.cx, handle, &|_| saved(&core, false)));
+    assert!(near(rig.bounds("sidebar")?, open), "the save keeps it open");
+    let opened = wait_for_toast(rig.cx, handle, collapsed.seq);
+    assert_eq!(opened.kind, ToastKind::Success, "{}", opened.message);
+
+    rig.cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-toggle".to_string(), cx);
+            window.render_frame(cx);
+            window.click("sidebar-toggle".to_string(), cx);
+        })
+        .map_err(|e| e.to_string())?;
+    let settled = wait_for_toast(rig.cx, handle, opened.seq);
+    assert_eq!(settled.kind, ToastKind::Success, "{}", settled.message);
+    assert!(saved(&core, false), "the last click is the one kept");
+    rig.advance(250);
+    assert!(near(rig.bounds("sidebar")?, open));
+    Ok(())
+}
+
+fn sidebar_order_case(cx: &mut TestAppContext) -> Step<()> {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true)?;
+    let handle = open_workspace(cx, &core, ShellBus::new(), tall_window_opts())?;
+    let saved = |core: &RisukoCore, collapsed: bool| {
+        core.get_config()
+            .ok()
+            .and_then(|c| c.get("sidebar-collapsed")?.as_bool())
+            == Some(collapsed)
+    };
+    cx.run_until_parked();
+    let start = cx.update(|cx| cx.try_global::<LastToast>().map_or(0, |t| t.seq));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-preferences", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.click("pref-tab-appearance", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("sw-sidebar-collapsed").is_some());
+        window.click("sidebar-toggle", cx);
+        window.render_frame(cx);
+        window.click("sidebar-toggle", cx);
+        window.render_frame(cx);
+        window.click("sw-sidebar-collapsed", cx);
+    })
+    .map_err(|e| e.to_string())?;
+    let switched = wait_for_toast(cx, handle, start);
+    assert_eq!(switched.kind, ToastKind::Success, "{}", switched.message);
+    assert!(sidebar_writer_rests(cx));
+    assert!(saved(&core, true), "the switch came last and is kept");
+    let rail = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("sidebar").map(|found| found.bounds())
+        })
+        .map_err(|e| e.to_string())?
+        .ok_or("no sidebar")?;
+    assert_eq!(f32::from(rail.size.width), 64.);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("sidebar-toggle", cx);
+        window.render_frame(cx);
+        window.click("sidebar-toggle", cx);
+        window.remove_window();
+    })
+    .map_err(|e| e.to_string())?;
+    assert!(sidebar_writer_rests(cx));
+    assert!(
+        saved(&core, true),
+        "the last click is stored though its window closed"
+    );
+    Ok(())
+}
+
+#[gpui_kit::test]
+fn the_sidebar_choice_made_last_is_the_one_stored(cx: &mut TestAppContext) {
+    sidebar_order_case(cx).expect("order the sidebar choices");
+}
+
+fn sidebar_reopen_case(cx: &mut TestAppContext) -> Step<()> {
+    cx.executor().allow_parking();
+    let (_tmp, core) = temp_core(true)?;
+    let intent = cx.update(|cx| cx.default_global::<SidebarIntent>().clone());
+    assert!(
+        intent.want(SidebarLayout::Collapsed),
+        "a window that has since closed asked for this"
+    );
+    let handle = open_workspace(cx, &core, ShellBus::new(), tall_window_opts())?;
+    let width = |cx: &mut TestAppContext| -> Step<f32> {
+        let rail = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("sidebar").map(|found| found.bounds())
+            })
+            .map_err(|e| e.to_string())?
+            .ok_or("no sidebar")?;
+        Ok(f32::from(rail.size.width))
+    };
+    assert_eq!(width(cx)?, 64., "the choice on its way is the one shown");
+
+    cx.run_until_parked();
+    let start = cx.update(|cx| cx.try_global::<LastToast>().map_or(0, |t| t.seq));
+    let failing = |_| std::future::ready(Err("disk full".to_string()));
+    let mut save = std::pin::pin!(intent.write(failing));
+    let mut polling = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(save.as_mut(), &mut polling).is_ready());
+    let failed = wait_for_toast(cx, handle, start);
+    assert_eq!(failed.kind, ToastKind::Error, "{}", failed.message);
+    assert_eq!(failed.message, "disk full");
+    assert_eq!(width(cx)?, 240., "back to the layout that stayed stored");
+    Ok(())
+}
+
+#[gpui_kit::test]
+fn a_window_opened_during_a_sidebar_save_hears_that_it_failed(cx: &mut TestAppContext) {
+    sidebar_reopen_case(cx).expect("reopen during a sidebar save");
+}
+
+fn sidebar_writer_rests(cx: &mut TestAppContext) -> bool {
+    for _ in 0..400 {
+        cx.executor().run_until_parked();
+        let idle = cx.update(|cx| {
+            cx.try_global::<SidebarIntent>()
+                .is_none_or(SidebarIntent::is_idle)
+        });
+        if idle {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
+#[gpui_kit::test]
+fn sidebar_toggle_collapses_to_icons_and_is_remembered(cx: &mut TestAppContext) {
+    sidebar_toggle_case(cx).expect("toggle the sidebar");
 }
 
 #[gpui_kit::test]
@@ -1690,50 +1876,46 @@ fn sync_category_buttons_stay_inside_the_card(cx: &mut TestAppContext) {
 fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true).expect("temp core");
-    assert_eq!(
-        core.get_config()
-            .expect("initial cfg")
-            .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
+    core.runtime_handle()
+        .block_on(core.save_preference(json!({ "clipboard-watch-notice-seen": true }), true))
+        .expect("mark the clipboard notice seen");
+    let refreshes = |core: &RisukoCore| {
+        let cfg = core.get_config().expect("cfg");
+        cfg.get("refresh-in-background")
+            .and_then(serde_json::Value::as_bool)
+    };
+    assert_eq!(refreshes(&core), Some(false));
     let handle =
         open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
-
-    cx.update_window(handle, |_, window, cx| {
-        window.click("nav-preferences", cx);
-        window.render_frame(cx);
-        window.click("pref-tab-appearance", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("sw-refresh-in-background").is_some());
-        window.click("sw-refresh-in-background", cx);
-        window.render_frame(cx);
-    })
-    .expect("enable refresh-in-background");
     cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(
-        core.get_config()
-            .expect("enabled cfg")
-            .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(true)
-    );
+
+    let before = cx
+        .update_window(handle, |_, window, cx| {
+            window.click("nav-preferences", cx);
+            window.render_frame(cx);
+            window.click("pref-tab-appearance", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("sw-refresh-in-background").is_some());
+            let prev = cx.try_global::<LastToast>().map_or(0, |t| t.seq);
+            window.click("sw-refresh-in-background", cx);
+            window.render_frame(cx);
+            prev
+        })
+        .expect("enable refresh-in-background");
+    // The toast comes from the callback that hands the view the saved value, which the next click toggles from
+    let enabled = wait_for_toast(cx, handle, before);
+    assert_eq!(enabled.kind, ToastKind::Success, "{}", enabled.message);
+    assert_eq!(refreshes(&core), Some(true));
 
     cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
         window.click("sw-refresh-in-background", cx);
         window.render_frame(cx);
     })
     .expect("disable refresh-in-background");
-    cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(
-        core.get_config()
-            .expect("disabled cfg")
-            .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
+    let disabled = wait_for_toast(cx, handle, enabled.seq);
+    assert_eq!(disabled.kind, ToastKind::Success, "{}", disabled.message);
+    assert_eq!(refreshes(&core), Some(false));
 }
 
 const LIGHT_SCHEME_TILES: [&str; 7] = [

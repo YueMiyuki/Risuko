@@ -44,31 +44,6 @@ pub(crate) fn reserve_unique_path(
     Err("Failed to reserve output filename".to_string())
 }
 
-pub(crate) fn dedup_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
-    }
-
-    let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
-        _ => (name, ""),
-    };
-
-    for n in 1u32.. {
-        let numbered = if ext.is_empty() {
-            format!("{stem}.{n}")
-        } else {
-            format!("{stem}.{n}{ext}")
-        };
-        let path = dir.join(&numbered);
-        if !path.exists() {
-            return path;
-        }
-    }
-    candidate
-}
-
 pub(crate) fn is_cross_device_error(e: &std::io::Error) -> bool {
     if e.kind() == std::io::ErrorKind::CrossesDevices {
         return true;

@@ -438,8 +438,22 @@ pub struct DownloadTask {
     pub bt_file_stamps: Vec<TaskFileStamp>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_files_initialized: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bt_owned_file_ids: Vec<risuko_bt::storage::OwnedFile>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bt_owned_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unflushed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unflushed_files: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub unflushed_options: Map<String, Value>,
+    #[serde(skip)]
+    pub flush_attempt: u64,
+    #[serde(skip)]
+    pub flushing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m3u8_staging_migration: Option<M3u8StagingMigration>,
     pub created_at: u64,
@@ -490,7 +504,12 @@ pub struct UpdateTaskOutcome {
 
 impl DownloadTask {
     pub(crate) fn holds_download_slot(&self) -> bool {
-        self.kind != TaskKind::Torrent && !self.seeder
+        self.kind != TaskKind::Torrent && !self.seeder && !self.is_flushing()
+    }
+
+    // Fetched in full, and still active only until the flush it asked for has been tried
+    pub(crate) fn is_flushing(&self) -> bool {
+        self.flushing && self.status == TaskStatus::Active
     }
 
     pub(crate) fn seeding_total_ms(&self, now: u64) -> u64 {
@@ -526,8 +545,37 @@ impl DownloadTask {
             .unwrap_or_default()
     }
 
+    pub(crate) fn is_rpc_untrusted(&self) -> bool {
+        self.options
+            .get("risuko-rpc-untrusted")
+            .and_then(super::options::json_bool)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn has_initialized_bt_files(&self) -> bool {
         self.bt_files_initialized || self.completed_length > 0 || !self.bt_file_stamps.is_empty()
+    }
+
+    // An RPC task reopens only the files it made, in the folder it made them in. One saved before they
+    // were listed keeps the whole torrent, and no option a caller set can move either
+    pub(crate) fn grant_resumed_files(&self, options: &mut Map<String, Value>) {
+        use super::options::{strip_grants, OWNED_FILES_KEY, RESUMED_KEY};
+        strip_grants(options);
+        if !self.dir.is_empty() {
+            options.insert("dir".into(), Value::String(self.dir.clone()));
+        }
+        if self.is_rpc_untrusted() && !self.bt_owned_file_ids.is_empty() {
+            // A list whose folder was not saved cannot be checked, and that is no reason to hand out more
+            if !self.bt_owned_root.is_empty() {
+                let owned = serde_json::json!({
+                    "root": self.bt_owned_root,
+                    "files": self.bt_owned_file_ids,
+                });
+                options.insert(OWNED_FILES_KEY.into(), owned);
+            }
+        } else if self.has_initialized_bt_files() {
+            options.insert(RESUMED_KEY.into(), Value::Bool(true));
+        }
     }
 
     pub fn new_http(
@@ -1620,6 +1668,68 @@ mod tests {
             .is_some());
         let restored: DownloadTask = serde_json::from_value(legacy).unwrap();
         assert!(restored.bt_file_stamps.is_empty());
+    }
+
+    #[test]
+    fn a_resumed_rpc_torrent_is_granted_only_the_files_it_made() {
+        let untrusted = Map::from_iter([("risuko-rpc-untrusted".to_string(), json!(true))]);
+        let mut task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, untrusted);
+        let granted = |task: &DownloadTask| {
+            let mut options = Map::new();
+            task.grant_resumed_files(&mut options);
+            Value::Object(options)
+        };
+        assert_eq!(granted(&task), json!({"dir": "/dl"}));
+        task.bt_files_initialized = true;
+        let whole = json!({"dir": "/dl", "risuko-resumed": true});
+        assert_eq!(granted(&task), whole);
+        task.bt_owned_file_ids = vec![(0, (7, 1)), (5, (9, u64::MAX))];
+        assert_eq!(
+            granted(&task),
+            json!({"dir": "/dl"}),
+            "a list with no folder is not widened to the whole torrent"
+        );
+        task.bt_owned_root = "/dl/pack".into();
+        let listed = json!({"root": "/dl/pack", "files": [[0, [7, 1]], [5, [9, u64::MAX]]]});
+        assert_eq!(
+            granted(&task),
+            json!({"dir": "/dl", "risuko-owned-files": listed})
+        );
+        let saved = serde_json::to_value(&task).unwrap();
+        let restored: DownloadTask = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.bt_owned_file_ids, task.bt_owned_file_ids);
+        assert_eq!(restored.bt_owned_root, task.bt_owned_root);
+        task.options.clear();
+        assert_eq!(granted(&task), whole);
+    }
+
+    #[test]
+    fn a_list_saved_without_what_tells_its_files_apart_still_loads_and_grants_nothing() {
+        let untrusted = Map::from_iter([("risuko-rpc-untrusted".to_string(), json!(true))]);
+        let task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, untrusted);
+        let mut saved = serde_json::to_value(&task).unwrap();
+        saved["bt_owned_files"] = json!([[0, 9]]);
+        saved["bt_owned_root"] = json!("/dl/pack");
+        let restored: DownloadTask = serde_json::from_value(saved).unwrap();
+        let mut options = Map::new();
+        restored.grant_resumed_files(&mut options);
+        assert_eq!(Value::Object(options), json!({"dir": "/dl"}));
+    }
+
+    #[test]
+    fn a_grant_a_caller_saved_with_the_task_is_not_honoured() {
+        let untrusted = Map::from_iter([("risuko-rpc-untrusted".to_string(), json!(true))]);
+        let task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, untrusted);
+        let mut options = Map::from_iter([
+            ("dir".to_string(), json!("/elsewhere")),
+            ("risuko-resumed".to_string(), json!(true)),
+            (
+                "risuko-owned-files".to_string(),
+                json!({"root": "/elsewhere/pack", "files": [[0, 9]]}),
+            ),
+        ]);
+        task.grant_resumed_files(&mut options);
+        assert_eq!(Value::Object(options), json!({"dir": "/dl"}));
     }
 
     #[test]

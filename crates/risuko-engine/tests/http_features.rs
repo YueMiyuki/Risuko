@@ -919,6 +919,107 @@ async fn small_file_reuses_probe_range_shape_on_412_cdn() {
     assert_eq!(got, *payload, "downloaded content must match payload");
 }
 
+async fn spawn_stalling_probe_server(payload: Arc<Vec<u8>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            let payload = payload.clone();
+            let stalls = std::mem::take(&mut first);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut tmp).await {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+                        _ => return,
+                    }
+                }
+                let len = payload.len();
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\nContent-Range: bytes 0-{}/{len}\r\nAccept-Ranges: bytes\r\n\r\n",
+                    len - 1
+                );
+                let sent = if stalls { len / 2 } else { len };
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&payload[..sent]).await;
+                let _ = stream.flush().await;
+                if stalls {
+                    std::future::pending::<()>().await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn fetch_behind_a_stalled_probe(
+    tmp: &tempfile::TempDir,
+    payload: Arc<Vec<u8>>,
+    extra: Vec<(&str, Value)>,
+    pause_after: Option<std::time::Duration>,
+) -> Result<PathBuf, String> {
+    let addr = spawn_stalling_probe_server(payload).await;
+    tokio::task::yield_now().await;
+    let dir = tmp.path().to_string_lossy().to_string();
+    std::fs::write(tmp.path().join("file.bin.part"), b"").unwrap();
+    let uris = vec![format!("http://{addr}/file.bin")];
+    let options = options_with(extra);
+    let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+    if let Some(delay) = pause_after {
+        let pause = ct.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            pause.cancel();
+        });
+    }
+    let download = run_http_download_multi(
+        &uris,
+        &dir,
+        "file.bin",
+        &options,
+        total,
+        completed,
+        speed,
+        conns,
+        ct,
+        gl,
+        tl,
+        cc,
+        Arc::new(risuko_util::sync::Mutex::new(None)),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(20), download)
+        .await
+        .expect("the stalled probe answer held the download up")
+}
+
+#[tokio::test]
+async fn a_probe_answer_that_stalls_is_given_up_after_the_idle_timeout() {
+    let payload = Arc::new(small_payload(5000));
+    let tmp = tempfile::tempdir().unwrap();
+    let result =
+        fetch_behind_a_stalled_probe(&tmp, payload.clone(), vec![("timeout", json!("1"))], None)
+            .await
+            .expect("the download must go on with a fresh request");
+    assert_eq!(std::fs::read(&result).unwrap(), *payload);
+}
+
+#[tokio::test]
+async fn a_probe_answer_that_stalls_does_not_hold_up_a_pause() {
+    let payload = Arc::new(small_payload(5000));
+    let tmp = tempfile::tempdir().unwrap();
+    let pause_after = Some(std::time::Duration::from_millis(300));
+    let error = fetch_behind_a_stalled_probe(&tmp, payload, vec![], pause_after)
+        .await
+        .expect_err("a paused download must stop");
+    assert!(error.contains("cancelled"), "{error}");
+}
+
 async fn spawn_flaky_server(payload: Arc<Vec<u8>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1760,6 +1861,176 @@ async fn fetch_single(
     .await
 }
 
+async fn spawn_pausing_server(payload: Arc<Vec<u8>>, pause: std::time::Duration) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                let mut asked = Vec::new();
+                let mut part = [0u8; 1024];
+                while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match stream.read(&mut part).await {
+                        Ok(n) if n > 0 => asked.extend_from_slice(&part[..n]),
+                        _ => return,
+                    }
+                }
+                let len = payload.len();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&payload[..len - 1]).await;
+                let _ = stream.flush().await;
+                tokio::time::sleep(pause).await;
+                let _ = stream.write_all(&payload[len - 1..]).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn bytes_still_held_in_memory_count_toward_the_lowest_speed() {
+    let payload = Arc::new(small_payload(100 * 1024));
+    let pause = std::time::Duration::from_millis(1500);
+    let addr = spawn_pausing_server(payload.clone(), pause).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let limits = vec![
+        ("lowest-speed-limit", json!("1")),
+        ("lowest-speed-limit-timeout", json!("1")),
+        ("max-tries", json!("1")),
+    ];
+
+    let path = fetch_single(addr, &dir, limits).await;
+    let path = path.expect("what arrived a moment ago is not a stall");
+    assert_eq!(std::fs::read(path).unwrap(), *payload);
+}
+
+#[tokio::test]
+async fn an_empty_partial_does_not_outlive_the_download() {
+    let payload = Arc::new(small_payload(4000));
+    let addr = spawn_careless_server(payload.clone(), "\"v1\"").await;
+    tokio::task::yield_now().await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let partial = tmp.path().join("out.bin.part");
+    std::fs::write(&partial, b"").unwrap();
+
+    let result = fetch_single(addr, &dir, vec![])
+        .await
+        .expect("an empty partial must not get in the way");
+
+    assert_eq!(std::fs::read(&result).unwrap(), *payload);
+    assert!(!partial.exists(), "the empty partial was left behind");
+}
+
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_small_download_leaves_other_files_in_the_folder_alone() {
+    let payload = Arc::new(small_payload(4000));
+    let addr = spawn_careless_server(payload.clone(), "\"v1\"").await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let theirs = format!("out.bin.part{RESUME_META_SUFFIX}.tmp");
+    std::fs::write(tmp.path().join(&theirs), b"someone else's").unwrap();
+
+    let result = fetch_single(addr, &dir, vec![]).await.unwrap();
+
+    assert_eq!(std::fs::read(&result).unwrap(), *payload);
+    assert_eq!(
+        std::fs::read(tmp.path().join(&theirs)).unwrap(),
+        b"someone else's"
+    );
+    assert_eq!(names_in(tmp.path()), vec!["out.bin".to_string(), theirs]);
+}
+
+#[tokio::test]
+async fn a_small_body_that_cannot_take_its_name_stays_resumable() {
+    let payload = Arc::new(small_payload(4000));
+    let addr = spawn_careless_server(payload.clone(), "\"v1\"").await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let in_the_way = tmp.path().join("out.bin");
+    std::fs::create_dir(&in_the_way).unwrap();
+    std::fs::write(in_the_way.join("keep"), b"").unwrap();
+    let keep_name = vec![("auto-file-renaming", json!("false"))];
+
+    let refused = fetch_single(addr, &dir, keep_name.clone()).await;
+
+    assert!(refused.unwrap_err().contains("Failed to rename"));
+    let record = format!("out.bin.part{RESUME_META_SUFFIX}");
+    assert_eq!(
+        names_in(tmp.path()),
+        vec!["out.bin".to_string(), "out.bin.part".to_string(), record]
+    );
+    assert_eq!(
+        std::fs::read(tmp.path().join("out.bin.part")).unwrap(),
+        *payload
+    );
+
+    std::fs::remove_dir_all(&in_the_way).unwrap();
+    let result = fetch_single(addr, &dir, keep_name).await.unwrap();
+    assert_eq!(std::fs::read(&result).unwrap(), *payload);
+    assert_eq!(names_in(tmp.path()), vec!["out.bin".to_string()]);
+}
+
+#[tokio::test]
+async fn an_explicit_range_request_is_not_answered_from_the_probe() {
+    let payload = Arc::new(small_payload(4000));
+    let asked = Arc::new(risuko_util::sync::Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let served = payload.clone();
+    let addr = serve_with(move |req| {
+        let range = req.headers().get(hyper::header::RANGE);
+        seen.lock()
+            .push(range.and_then(|v| v.to_str().ok()).map(str::to_string));
+        validated_response(&served, &req, "\"v1\"", true)
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let uris = vec![format!("http://{addr}/stream.bin")];
+    let options = options_with(vec![
+        ("split", json!("1")),
+        ("header", json!(["Range: bytes=10-19"])),
+    ]);
+    let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+    let result = run_http_download_multi(
+        &uris,
+        &dir,
+        "",
+        &options,
+        total,
+        completed,
+        speed,
+        conns,
+        ct,
+        gl,
+        tl,
+        cc,
+        Arc::new(risuko_util::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(std::fs::read(&result).unwrap(), payload[10..20]);
+    assert_eq!(asked.lock().last().unwrap().as_deref(), Some("bytes=10-19"));
+}
+
 #[tokio::test]
 async fn single_connection_resume_keeps_a_matching_partial() {
     let payload = Arc::new(small_payload(4000));
@@ -2241,6 +2512,7 @@ async fn each_mirror_reports_the_bytes_it_served() {
         cc,
         std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
         &tracker,
+        None,
     )
     .await
     .expect("download should succeed");
@@ -2259,6 +2531,48 @@ async fn each_mirror_reports_the_bytes_it_served() {
     assert!(mirrors
         .iter()
         .all(|m| m.speed == 0 && m.connections == 0 && m.state == MirrorState::Idle));
+}
+
+#[tokio::test]
+async fn one_mirror_reports_every_byte_of_a_long_run() {
+    let payload = Arc::new(small_payload(PIECE_SIZE as usize * 16));
+    let server = CountingState::healthy(payload.clone(), 0);
+    let addr = spawn_counting_server(server.clone()).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let uris = vec![format!("http://{addr}/file.bin")];
+    let options = options_with(vec![("split", json!("2"))]);
+    let tracker = MirrorTracker::default();
+    let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+    let path = run_http_download_tracked(
+        &uris,
+        &dir,
+        "file.bin",
+        &options,
+        total,
+        completed,
+        speed,
+        conns,
+        ct,
+        gl,
+        tl,
+        cc,
+        std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
+        &tracker,
+        None,
+    )
+    .await
+    .expect("download should succeed");
+
+    assert_eq!(std::fs::read(&path).unwrap(), *payload);
+    assert!(
+        server.hits() < 16,
+        "every piece was asked for on its own, so no run was long"
+    );
+    let mirrors = tracker.snapshot();
+    assert_eq!(mirrors.len(), 1);
+    assert_eq!(mirrors[0].completed, payload.len() as u64);
 }
 
 async fn spawn_tagged_server(

@@ -225,6 +225,7 @@ pub struct SessionOptions {
     pub lazy_discovery: bool,
     pub encryption: super::peer::EncryptionPolicy,
     pub p2p_proxy: Option<risuko_http::ProxyConnector>,
+    pub state_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +242,8 @@ pub struct AddTorrentOptions {
     pub upload_limit: u64,
     pub verified_files: Vec<super::create::FileStamp>,
     pub allow_existing_files: bool,
+    pub owned_files: Vec<super::storage::OwnedFile>,
+    pub owned_root: Option<PathBuf>,
 }
 
 impl Default for AddTorrentOptions {
@@ -258,6 +261,8 @@ impl Default for AddTorrentOptions {
             upload_limit: 0,
             verified_files: Vec::new(),
             allow_existing_files: true,
+            owned_files: Vec::new(),
+            owned_root: None,
         }
     }
 }
@@ -861,6 +866,12 @@ impl Session {
             root_dir.join(&*super::core::metainfo::fs_component(&info.name))
         };
 
+        // The same indices name other files once the torrent is laid out somewhere else
+        let owned_files = match &opts.owned_root {
+            Some(made_in) if *made_in != root_dir => Vec::new(),
+            _ => opts.owned_files,
+        };
+
         let lengths = Lengths::new(info.total_length(), info.piece_length)
             .map_err(|e| format!("bad lengths: {e}"))?;
         let mut meta = meta;
@@ -903,6 +914,7 @@ impl Session {
             only_files: opts.only_files,
             verified_files: opts.verified_files,
             allow_existing_files: opts.allow_existing_files,
+            owned_files,
             max_outstanding_per_peer: self.opts.max_outstanding_requests_per_peer,
             max_peers: self.opts.max_peers_per_torrent,
             hash_fail_ban_strikes: self.opts.hash_fail_ban_strikes,
@@ -933,6 +945,7 @@ impl Session {
             tracker_source_addr: self.tracker_source_addr,
             blocklist: self.blocklist.clone(),
             conn_budget: self.conn_budget.clone(),
+            state_signal: self.opts.state_signal.clone(),
         };
         let mut private_claim = info.private.then(|| {
             PrivateHashClaimGuard::claim(self.dht.lock().clone(), meta.announce_infohashes())

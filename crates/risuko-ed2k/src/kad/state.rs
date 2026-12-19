@@ -132,6 +132,9 @@ pub fn save(config_dir: &Path, node_id: NodeId, contacts: &[Contact]) -> io::Res
         sequence
     ));
     let payload = serialize(node_id, contacts).map_err(io::Error::other)?;
+    if risuko_util::io::file_holds(&path, &payload) {
+        return Ok(());
+    }
 
     let result = (|| {
         let mut file = OpenOptions::new()
@@ -140,7 +143,7 @@ pub fn save(config_dir: &Path, node_id: NodeId, contacts: &[Contact]) -> io::Res
             .write(true)
             .open(&temp_path)?;
         file.write_all(&payload)?;
-        file.sync_all()?;
+        risuko_util::flush::order(&file)?;
 
         let quarantined = match fs::symlink_metadata(&path) {
             Ok(metadata) if !metadata.file_type().is_file() => {
@@ -167,9 +170,7 @@ pub fn save(config_dir: &Path, node_id: NodeId, contacts: &[Contact]) -> io::Res
             }
             return Err(error);
         }
-        if let Ok(directory) = File::open(config_dir) {
-            let _ = directory.sync_all();
-        }
+        risuko_util::flush::order_parent(&path);
         Ok(())
     })();
     if result.is_err() {
@@ -258,6 +259,19 @@ mod tests {
             std::fs::read(backup.join("preserved.txt")).unwrap(),
             b"invalid path contents"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_equal_state_file_is_still_moved_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_id = NodeId::random();
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, serialize(node_id, &[contact(1)]).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state_path(dir.path())).unwrap();
+        save(dir.path(), node_id, &[contact(1)]).unwrap();
+        let saved = std::fs::symlink_metadata(state_path(dir.path())).unwrap();
+        assert!(saved.file_type().is_file());
     }
 
     #[test]

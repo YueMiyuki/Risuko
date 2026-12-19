@@ -164,6 +164,14 @@ pub async fn usenet_credential_resolver() -> std::sync::Arc<dyn usenet::UsenetCr
         .unwrap_or_else(|| std::sync::Arc::new(EmptyUsenetCredentialResolver))
 }
 
+// A stopping engine is off the instance before its last events are sent, so they name the engine they come from here
+static EVENT_MANAGER: risuko_util::sync::Mutex<std::sync::Weak<TaskManager>> =
+    risuko_util::sync::Mutex::new(std::sync::Weak::new());
+
+pub fn manager_of_events() -> Option<Arc<TaskManager>> {
+    EVENT_MANAGER.lock().upgrade()
+}
+
 static ENGINE_STARTED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 static STARTUP_SNAPSHOT: std::sync::Mutex<
@@ -188,6 +196,8 @@ struct EngineInstance {
     progress_task: tokio::task::JoinHandle<()>,
     auto_save_task: tokio::task::JoinHandle<()>,
     event_bridge_task: tokio::task::JoinHandle<()>,
+    event_bridge_closing: tokio_util::sync::CancellationToken,
+    event_bridge_stop: tokio_util::sync::CancellationToken,
     task_list_task: tokio::task::JoinHandle<()>,
 }
 
@@ -204,7 +214,17 @@ pub(crate) fn spawn_maintenance_loops(
                 notified.await;
                 continue;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let tick = tokio::time::sleep(Duration::from_secs(1));
+            tokio::pin!(tick);
+            loop {
+                tokio::select! {
+                    _ = &mut tick => break,
+                    _ = mgr_for_progress.wait_for_torrent_change() => break,
+                    _ = mgr_for_progress.wait_for_free_slot() => {
+                        mgr_for_progress.reconcile_active_set().await;
+                    }
+                }
+            }
             let mgr = mgr_for_progress.clone();
             if let Err(e) = tokio::spawn(async move { mgr.update_progress().await }).await {
                 tracing::error!("Progress update panicked: {}", e);
@@ -212,21 +232,41 @@ pub(crate) fn spawn_maintenance_loops(
         }
     });
 
-    const EVENT_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+    const EVENT_SAVE_SPACING: Duration = Duration::from_secs(1);
+    const EVENT_SAVE_GATHER: Duration = Duration::from_millis(20);
+    const FLUSH_LOOK: Duration = Duration::from_secs(1);
+    const CHECKPOINT: Duration = Duration::from_secs(30);
     let mgr_for_save = manager.clone();
     let mut events = mgr_for_save.subscribe_events();
     let auto_save_task = tokio::spawn(async move {
         let mut events_open = true;
+        let mut flush_owed = false;
+        let mut checkpoint: Option<tokio::time::Instant> = None;
+        let mut last_save: Option<tokio::time::Instant> = None;
+        let save_delay = |last_save: Option<tokio::time::Instant>| {
+            last_save.map_or(EVENT_SAVE_GATHER, |at| {
+                EVENT_SAVE_SPACING
+                    .saturating_sub(at.elapsed())
+                    .max(EVENT_SAVE_GATHER)
+            })
+        };
         loop {
             let notified = mgr_for_save.task_mutation_notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let idle =
                 !mgr_for_save.has_unsaved_session() && !mgr_for_save.has_progress_work().await;
+            let mut for_flush = false;
             if idle {
+                checkpoint = None;
                 tokio::select! {
                     _ = mgr_for_save.wait_for_save_request() => {
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                        tokio::time::sleep(save_delay(last_save)).await;
+                    }
+                    _ = tokio::time::sleep(FLUSH_LOOK), if flush_owed => for_flush = true,
+                    _ = mgr_for_save.wait_for_session_write() => {
+                        flush_owed = true;
+                        continue;
                     }
                     _ = notified => {
                         continue;
@@ -236,30 +276,43 @@ pub(crate) fn spawn_maintenance_loops(
                             events_open = false;
                             continue;
                         }
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                        tokio::time::sleep(save_delay(last_save)).await;
                         while events.try_recv().is_ok() {}
                     }
                 }
             } else {
+                // Kept across the flush looks, which would otherwise put the checkpoint off for as long as they go on
+                let due =
+                    *checkpoint.get_or_insert_with(|| tokio::time::Instant::now() + CHECKPOINT);
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = tokio::time::sleep_until(due) => checkpoint = None,
+                    _ = tokio::time::sleep(FLUSH_LOOK), if flush_owed => for_flush = true,
+                    _ = mgr_for_save.wait_for_session_write() => {
+                        flush_owed = true;
+                        continue;
+                    }
                     _ = mgr_for_save.wait_for_save_request() => {
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                        tokio::time::sleep(save_delay(last_save)).await;
                     }
                     received = events.recv(), if events_open => {
                         if let Err(tokio::sync::broadcast::error::RecvError::Closed) = received {
                             events_open = false;
                             continue;
                         }
-                        tokio::time::sleep(EVENT_SAVE_DEBOUNCE).await;
+                        tokio::time::sleep(save_delay(last_save)).await;
                         while events.try_recv().is_ok() {}
                     }
                 }
             }
-            if !mgr_for_save.has_unsaved_session() {
+            // Asked before the failures are read, so a flush that fails in between gets another look
+            flush_owed = mgr_for_save.owes_flush();
+            let failed = mgr_for_save.fail_unflushed_downloads().await;
+            if !mgr_for_save.has_unsaved_session() || (for_flush && !failed) {
                 continue;
             }
             let mgr = mgr_for_save.clone();
+            checkpoint = None;
+            last_save = Some(tokio::time::Instant::now());
             match tokio::spawn(async move { mgr.save_session().await }).await {
                 Ok(Err(e)) => tracing::warn!("Auto-save session failed: {}", e),
                 Err(e) => tracing::error!("Auto-save session panicked: {}", e),
@@ -383,10 +436,23 @@ pub async fn start_engine(
     let mut event_rx = events.subscribe();
     let mgr_for_uploads = manager.clone();
     let upload_mgr = upload_sinks.clone();
+    let event_bridge_closing = tokio_util::sync::CancellationToken::new();
+    let event_bridge_stop = tokio_util::sync::CancellationToken::new();
+    let (bridge_closing, bridge_stopped) =
+        (event_bridge_closing.clone(), event_bridge_stop.clone());
+    *EVENT_MANAGER.lock() = Arc::downgrade(&manager);
     let event_bridge_task = tokio::spawn(async move {
         use events::EngineEvent;
         loop {
-            match event_rx.recv().await {
+            // Taken first, so the bridge stops only with nothing left to pass on
+            let received = tokio::select! {
+                biased;
+                received = event_rx.recv() => received,
+                () = bridge_stopped.cancelled() => break,
+            };
+            match received {
+                // A stopping engine pauses what it was fetching, which is no news to whoever stops it
+                Ok(event) if bridge_closing.is_cancelled() && !event.ends_a_download() => {}
                 Ok(event) => {
                     let (name, gid) = match &event {
                         EngineEvent::DownloadStart { gid } => {
@@ -453,6 +519,8 @@ pub async fn start_engine(
         progress_task,
         auto_save_task,
         event_bridge_task,
+        event_bridge_closing,
+        event_bridge_stop,
         task_list_task,
     };
 
@@ -490,6 +558,8 @@ pub async fn stop_engine() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+const BRIDGE_DRAIN: Duration = Duration::from_secs(2);
+
 async fn stop_engine_if(is_target: impl Fn(&Arc<TaskManager>) -> bool) {
     let mut guard = ENGINE_INSTANCE.lock().await;
     if guard.as_ref().is_some_and(|i| !is_target(&i.manager)) {
@@ -502,7 +572,15 @@ async fn stop_engine_if(is_target: impl Fn(&Arc<TaskManager>) -> bool) {
     if let Some(mut instance) = instance {
         instance.progress_task.abort();
         instance.auto_save_task.abort();
-        instance.event_bridge_task.abort();
+        // Every result is in and told before the bridge goes, or a download that ends meanwhile would be complete with nobody told
+        instance.event_bridge_closing.cancel();
+        instance.manager.quiesce().await;
+        instance.manager.finish_flushing().await;
+        instance.event_bridge_stop.cancel();
+        let bridge = &mut instance.event_bridge_task;
+        if tokio::time::timeout(BRIDGE_DRAIN, bridge).await.is_err() {
+            instance.event_bridge_task.abort();
+        }
         instance.task_list_task.abort();
 
         instance.rpc_server.stop();
@@ -562,6 +640,10 @@ mod credential_tests {
     }
 }
 
+// One engine runs in a process, so the tests that start it take turns
+#[cfg(test)]
+pub(crate) static ENGINE_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::events::EngineEvent;
@@ -573,6 +655,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_late_shutdown_leaves_the_replacement_engine_running() {
+        let _alone = super::ENGINE_TEST_LOCK.lock().await;
         let dir = tempfile::TempDir::new().unwrap();
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();

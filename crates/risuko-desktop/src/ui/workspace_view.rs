@@ -55,6 +55,7 @@ use super::preferences_view::{PreferencesCallbacks, PreferencesView};
 use super::share_view::ShareView;
 use super::shared_element::{DetailMode, DetailMotion, FlightFrame, RowGeometry, SharedAnchor};
 use super::sidebar::{bottom_pill_y, render_sidebar, top_pill_y, SidebarProps};
+use super::sidebar_intent::{Settled, SidebarIntent};
 use super::stats_view::StatsView;
 use super::task_detail::{HeaderTitle, TaskDetailPanel};
 use super::task_row::{render_row_face, row_radius, RowFaceProps};
@@ -207,6 +208,7 @@ pub struct WorkspaceView {
     detail_focus: FocusHandle,
     section: NavSection,
     sidebar_layout: SidebarLayout,
+    sidebar_intent: SidebarIntent,
     filter: TaskViewFilter,
     tasks_criteria: TaskListCriteria,
     refresh_seq: u64,
@@ -445,6 +447,9 @@ impl WorkspaceView {
     }
 
     pub fn new(core: Arc<RisukoCore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Asked before the config is read, so a save that ends in between is not taken for the stored layout
+        let sidebar_intent = cx.default_global::<SidebarIntent>().clone();
+        let sidebar_pending = Self::hear_sidebar_saves(&sidebar_intent, window, cx);
         let raw_cfg = core.get_config().unwrap_or_else(|_| json!({}));
         apply_risuko_theme(&raw_cfg, window.appearance(), cx);
         let cfg = DesktopConfig::from_value(&raw_cfg);
@@ -470,7 +475,8 @@ impl WorkspaceView {
             modal_focus: cx.focus_handle(),
             detail_focus: cx.focus_handle(),
             section: init.section,
-            sidebar_layout: cfg.sidebar_layout,
+            sidebar_layout: sidebar_pending.unwrap_or(cfg.sidebar_layout),
+            sidebar_intent,
             filter: init.criteria.filter,
             selected_tag: init.criteria.tag.clone(),
             sort_by: init.criteria.sort_by,
@@ -777,11 +783,15 @@ impl WorkspaceView {
     }
 
     fn sync_config_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Asked before the config is read: a choice still being saved is newer than what the config holds
+        let sidebar_rests = self.sidebar_intent.is_idle();
         if let Ok(raw) = self.core.get_config() {
             apply_risuko_theme(&raw, window.appearance(), cx);
             let cfg = DesktopConfig::from_value(&raw);
             self.legal_accepted = cfg.legal_accepted;
-            self.sidebar_layout = cfg.sidebar_layout;
+            if sidebar_rests {
+                self.sidebar_layout = cfg.sidebar_layout;
+            }
             self.density = cfg.density;
             self.background_refresh = cfg.background_refresh;
             self.engine_mode = cfg.engine_mode;
@@ -1483,6 +1493,7 @@ impl WorkspaceView {
             WorkspaceAction::SelectFilter(flt) => self.select_filter(flt, window, cx),
             WorkspaceAction::SelectSection(sec) => self.select_section(sec, window, cx),
             WorkspaceAction::OpenAbout => self.open_about(cx),
+            WorkspaceAction::ToggleSidebar => self.toggle_sidebar(cx),
             WorkspaceAction::ToggleEngineMode => self.toggle_engine_mode(window, cx),
             WorkspaceAction::SelectTask { gid, modifiers } => {
                 self.select_task(gid, modifiers, cx);
@@ -1647,6 +1658,71 @@ impl WorkspaceView {
             gid,
             modifiers,
         );
+        cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        let next = match self.sidebar_layout {
+            SidebarLayout::Collapsed => SidebarLayout::Expanded,
+            SidebarLayout::Expanded => SidebarLayout::Collapsed,
+        };
+        self.set_sidebar_layout(next, cx);
+    }
+
+    // The toggle and the Appearance switch both come here, so one writer stores them in the order they came
+    fn set_sidebar_layout(&mut self, layout: SidebarLayout, cx: &mut Context<Self>) {
+        self.sidebar_layout = layout;
+        cx.notify();
+        if !self.sidebar_intent.want(layout) {
+            return;
+        }
+        let intent = self.sidebar_intent.clone();
+        spawn_on_core(&self.core, move |core| {
+            intent.write(move |layout| {
+                let core = core.clone();
+                let collapsed = layout == SidebarLayout::Collapsed;
+                async move {
+                    let patch = json!({ "sidebar-collapsed": collapsed });
+                    core.save_preference(patch, false).await.map(|_| ())
+                }
+            })
+        });
+    }
+
+    fn hear_sidebar_saves(
+        intent: &SidebarIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<SidebarLayout> {
+        let (pending, settled) = intent.listen();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(outcome) = settled.recv().await {
+                let heard = this.update_in(cx, |ws, w, cx| ws.sidebar_settled(outcome, w, cx));
+                if heard.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        pending
+    }
+
+    fn sidebar_settled(&mut self, outcome: Settled, window: &mut Window, cx: &mut Context<Self>) {
+        match outcome {
+            Ok(()) => {
+                let saved = self.core.i18n().t("preferences.save-success-message");
+                toast::success(saved, window, cx);
+            }
+            Err(error) => {
+                // Asked before the config is read, as a newer choice may be on its way to it
+                if self.sidebar_intent.is_idle() {
+                    self.sidebar_layout = DesktopConfig::load(&self.core).sidebar_layout;
+                }
+                toast::error(error, window, cx);
+            }
+        }
+        self.preferences_view
+            .update(cx, |v, cx| v.reload_config_snapshot(window, cx));
         cx.notify();
     }
 
@@ -2971,6 +3047,7 @@ fn build_child_views(
         )
     });
     let w_pref = weak.clone();
+    let w_side = weak.clone();
     let w_login = weak.clone();
     let w_leave = weak.clone();
     let preferences_view = cx.new(|cx| {
@@ -3005,6 +3082,9 @@ fn build_child_views(
                         }
                         cx.notify();
                     });
+                }),
+                on_sidebar_layout: Box::new(move |layout, _, cx| {
+                    let _ = w_side.update(cx, |ws, cx| ws.set_sidebar_layout(layout, cx));
                 }),
                 on_open_login: Box::new(move |w, cx| {
                     let _ = w_login.update(cx, |ws, cx| ws.open_login(w, cx));

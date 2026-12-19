@@ -760,6 +760,34 @@ async fn finished_seed(
     (dir, seed, addr)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_torrent_is_not_paced_by_the_housekeeping_tick() {
+    // More pieces than a choked peer may fetch under the fast extension
+    let payload = make_payload().repeat(16);
+    let meta = build_meta(&payload);
+    let (_seed_dir, _seed, seed_addr) = finished_seed(&meta, &payload).await;
+    let mut best = Duration::MAX;
+    for _ in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let leech = loopback_session(dir.path(), false).await;
+        let AddTorrentResponse::Added(_, handle) = leech
+            .add_from_meta(meta.clone(), AddTorrentOptions::default())
+            .await
+            .unwrap()
+        else {
+            panic!("expected Added");
+        };
+        let started = std::time::Instant::now();
+        leech.add_peer(meta.info_hash, seed_addr).await.unwrap();
+        while !handle.stats().finished {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        best = best.min(started.elapsed());
+    }
+    assert!(best < Duration::from_millis(300), "{best:?}");
+}
+
 fn flip_bytes_in_place(path: &std::path::Path, original: &[u8], at: usize, len: usize) {
     use std::io::Write;
     let mut corrupt = original.to_vec();

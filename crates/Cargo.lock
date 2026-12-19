@@ -8496,10 +8496,13 @@ version = "2.1.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
+ "libc",
  "risuko-bt",
  "risuko-engine",
  "risuko-http",
+ "risuko-util",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "tracing",
@@ -8681,6 +8684,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "rcgen",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -8748,6 +8752,7 @@ version = "2.1.0"
 dependencies = [
  "libc",
  "tokio",
+ "tracing",
  "windows-sys 0.61.2",
 ]
 

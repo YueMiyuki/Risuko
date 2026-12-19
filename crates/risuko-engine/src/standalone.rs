@@ -235,6 +235,9 @@ impl StandaloneEngine {
     pub async fn stop(mut self) {
         self.progress_task.abort();
         self.auto_save_task.abort();
+        // Every result is in and told before the policies stop, or a download that ends meanwhile would run no script
+        self.manager.quiesce().await;
+        self.manager.finish_flushing().await;
         self.rpc_server.stop();
         if let Some(mut pbh) = self.pbh_rpc_server.take() {
             pbh.stop();

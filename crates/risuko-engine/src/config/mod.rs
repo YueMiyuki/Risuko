@@ -5,7 +5,9 @@ use serde_json::{json, Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::traits::{cleanup_stale_atomic_write_files, write_file_atomically, ConfigDirProvider};
+use crate::traits::{
+    cleanup_stale_atomic_write_files, write_file_atomically, write_file_in_order, ConfigDirProvider,
+};
 use risuko_http::NoProxy;
 
 const PROXY_SCOPES: [&str; 3] = ["download", "update-app", "update-trackers"];
@@ -326,7 +328,7 @@ pub fn ensure_rpc_secret_on_disk(config_dir: &Path) -> bool {
     let written = fs::create_dir_all(config_dir)
         .map_err(|e| e.to_string())
         .and_then(|()| serde_json::to_string_pretty(&map).map_err(|e| e.to_string()))
-        .and_then(|data| write_file_atomically(&path, data.as_bytes()));
+        .and_then(|data| write_file_in_order(&path, data.as_bytes()));
     if let Err(err) = written {
         tracing::warn!("Failed to persist generated RPC secret: {}", err);
         return false;

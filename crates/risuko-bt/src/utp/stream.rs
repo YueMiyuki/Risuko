@@ -30,12 +30,23 @@ const MAX_DATAGRAM_V6: usize = 1452;
 const MTU_SEARCH_GRANULARITY: usize = 16;
 const MTU_REPROBE_INTERVAL: Duration = Duration::from_secs(600);
 const RECV_BUF_MAX: usize = 1024 * 1024;
+const RECV_BUF_CEILING: usize = 8 * 1024 * 1024;
+const MIN_RECV_ROUND: f64 = 0.001;
+const BLIND_RECV_ROUND: f64 = 0.25;
 const SEND_BUF_MAX: usize = 512 * 1024;
 const TARGET_MICROS: f64 = 100_000.0;
 const MAX_CWND_INCREASE_BYTES_PER_RTT: f64 = 3000.0;
+const QUEUE_FREE_MICROS: f64 = 4_000.0;
+const IDLE_PATH_GROWTH: f64 = 0.125;
+const MAX_IDLE_PATH_GROWTH: f64 = 0.5;
+const MAX_BACK_OFF: f64 = -4.0;
+const TOLERATED_LOSS: f64 = 0.02;
+const LOSS_SAMPLE_MIN: u32 = 256;
+const LOSS_SAMPLE_MAX: u32 = 2048;
 const MIN_WINDOW: usize = 150;
-const MAX_CWND: usize = 2 * 1024 * 1024;
-const INITIAL_CWND: usize = 3 * MSS;
+const MAX_CWND: usize = RECV_BUF_CEILING;
+const MAX_PACKETS_IN_FLIGHT: usize = 8192;
+const INITIAL_CWND: usize = 10 * MSS;
 const MIN_RTO: Duration = Duration::from_millis(500);
 const MAX_RTO: Duration = Duration::from_secs(10);
 const INITIAL_RTO: Duration = Duration::from_secs(1);
@@ -49,7 +60,11 @@ const PENDING_REORDER_PACKETS: usize = 16;
 const ACK_BATCH: usize = 64;
 const DUP_ACK_THRESHOLD: usize = 3;
 const MAX_SACK_BYTES: usize = 32;
-const MAX_REORDER_DISTANCE: u16 = 2048;
+const MAX_STATE_SACK_BYTES: usize = 252;
+const MAX_REORDER_DISTANCE: u16 = MAX_PACKETS_IN_FLIGHT as u16;
+const TAIL_PROBE_SLACK: Duration = Duration::from_millis(10);
+const DELAYED_ACK: Duration = Duration::from_millis(100);
+const MIN_REORDER_WINDOW: Duration = Duration::from_millis(2);
 const BASE_DELAY_BUCKET: Duration = Duration::from_secs(60);
 const BASE_DELAY_BUCKETS: usize = 2;
 const CUR_DELAY_SAMPLES: usize = 3;
@@ -57,6 +72,9 @@ const MIN_ZERO_WINDOW_PROBE: Duration = Duration::from_secs(1);
 const MIN_BURST_PACKETS: usize = 16;
 const MIN_PACE_INTERVAL: Duration = Duration::from_millis(1);
 const MAX_PACE_INTERVAL: Duration = Duration::from_millis(100);
+const PACE_CATCH_UP: Duration = Duration::from_millis(3);
+const SLOW_START_PACE_GAIN: f64 = 2.0;
+const PACE_GAIN: f64 = 1.25;
 const MAXED_OUT_WINDOW_MEMORY: Duration = Duration::from_secs(1);
 pub(crate) const INCOMING_QUEUE_PACKETS: usize = 1024;
 
@@ -182,12 +200,22 @@ pub(crate) struct ConnState {
     recv_ready: VecDeque<u8>,
     reorder: BTreeMap<u16, Vec<u8>>,
     reorder_bytes: usize,
+    recv_limit: usize,
+    recv_round: Option<Instant>,
+    recv_round_bytes: usize,
 
     peer_wnd: u32,
     max_window: usize,
     slow_start: bool,
     ss_thresh: usize,
     delay: DelayHistory,
+    queue_delay: Option<f64>,
+    idle_growth: f64,
+    idle_round: Option<Instant>,
+    sent_tally: u32,
+    lost_tally: u32,
+    newest_delivered: Option<Instant>,
+    tail_probed: bool,
 
     rtt: f64,
     rtt_var: f64,
@@ -210,6 +238,8 @@ pub(crate) struct ConnState {
     recovery_seq: Option<u16>,
     last_maxed_out: Option<Instant>,
     pace_at: Option<Instant>,
+    paced_at: Option<Instant>,
+    pace_credit: f64,
     fin_acked_at: Option<Instant>,
     reader_gone: bool,
     abort_on_drop: bool,
@@ -227,11 +257,37 @@ pub(crate) struct ConnState {
 impl ConnState {
     fn advertised_window(&self) -> u32 {
         let used = self.recv_ready.len().saturating_add(self.reorder_bytes);
-        RECV_BUF_MAX.saturating_sub(used) as u32
+        self.recv_limit.saturating_sub(used) as u32
+    }
+
+    fn note_consumed(&mut self, bytes: usize) {
+        self.recv_round_bytes += bytes;
+        let round = if self.rtt > 0.0 {
+            self.rtt.max(MIN_RECV_ROUND)
+        } else {
+            BLIND_RECV_ROUND
+        };
+        let now = Instant::now();
+        let round = Duration::from_secs_f64(round);
+        match self.recv_round {
+            Some(start) if now.duration_since(start) < round => return,
+            Some(start) if now.duration_since(start) < round * 2 => {
+                let wanted = self.recv_round_bytes.saturating_mul(2);
+                self.recv_limit = self.recv_limit.max(wanted.min(RECV_BUF_CEILING));
+            }
+            _ => {}
+        }
+        self.recv_round = Some(now);
+        self.recv_round_bytes = 0;
     }
 
     fn header(&self, packet_type: PacketType, connection_id: u16, seq_nr: u16) -> UtpHeader {
         let wnd_size = self.advertised_window();
+        let sack_bytes = if packet_type == PacketType::State {
+            MAX_STATE_SACK_BYTES
+        } else {
+            MAX_SACK_BYTES
+        };
         self.last_advertised.set(wnd_size);
         UtpHeader {
             packet_type,
@@ -241,7 +297,7 @@ impl ConnState {
             wnd_size,
             seq_nr,
             ack_nr: self.ack_nr,
-            selective_ack: self.build_selective_ack(),
+            selective_ack: self.build_selective_ack(sack_bytes),
         }
     }
 
@@ -260,26 +316,41 @@ impl ConnState {
             .encode(&[])
     }
 
-    fn build_selective_ack(&self) -> Option<Vec<u8>> {
+    fn build_selective_ack(&self, max_bytes: usize) -> Option<Vec<u8>> {
         if self.reorder.is_empty() {
             return None;
         }
         let base = self.ack_nr.wrapping_add(2);
-        let max_bits = MAX_SACK_BYTES * 8;
-        let mut mask = [0u8; MAX_SACK_BYTES];
+        let last = base.wrapping_add((max_bytes * 8 - 1) as u16);
+        let (head, wrapped) = if base <= last {
+            (base..=last, None)
+        } else {
+            (base..=u16::MAX, Some(0..=last))
+        };
+        let mut mask = [0u8; MAX_STATE_SACK_BYTES];
         let mut highest: Option<usize> = None;
-        for &seq in self.reorder.keys() {
+        let buffered = self.reorder.range(head).chain(
+            wrapped
+                .into_iter()
+                .flat_map(|tail| self.reorder.range(tail)),
+        );
+        for (&seq, _) in buffered {
             let bit = seq.wrapping_sub(base) as usize;
-            if bit < max_bits {
-                mask[bit / 8] |= 1 << (bit % 8);
-                highest = highest.max(Some(bit));
-            }
+            mask[bit / 8] |= 1 << (bit % 8);
+            highest = highest.max(Some(bit));
         }
         Some(mask[..(highest? / 32 + 1) * 4].to_vec())
     }
 
     fn bytes_in_flight(&self) -> usize {
         self.in_flight
+    }
+
+    // An empty FIN that waits for its resend holds no data back
+    fn flushed(&self) -> bool {
+        let waits = |p: &OutPacket| p.need_resend && !p.payload.is_empty();
+        let data_deferred = self.resend_count > 0 && self.unacked.iter().any(waits);
+        self.send_buf.is_empty() && self.in_flight == 0 && !data_deferred
     }
 
     fn account_removed(&mut self, p: &OutPacket) {
@@ -294,18 +365,41 @@ impl ConnState {
         !p.fast_resent || p.sent_at.elapsed() >= self.rto
     }
 
+    fn pace_rate(&self) -> f64 {
+        let window_packets = (self.max_window / self.packet_size.max(1)).max(1) as f64;
+        let gain = if self.slow_start {
+            SLOW_START_PACE_GAIN
+        } else {
+            PACE_GAIN
+        };
+        gain * window_packets / self.rtt
+    }
+
     fn burst_limit(&self) -> usize {
         if self.rtt <= 0.0 {
             return usize::MAX;
         }
-        let window_packets = (self.max_window / self.packet_size.max(1)).max(1) as f64;
-        let per_timer_tick = (window_packets * MIN_PACE_INTERVAL.as_secs_f64() / self.rtt).ceil();
+        let per_timer_tick = (self.pace_rate() * MIN_PACE_INTERVAL.as_secs_f64()).ceil();
         (per_timer_tick as usize).max(MIN_BURST_PACKETS)
     }
 
-    fn pace_interval(&self, burst: usize) -> Duration {
-        let window_packets = (self.max_window / self.packet_size.max(1)).max(1) as f64;
-        Duration::from_secs_f64(self.rtt * burst as f64 / window_packets)
+    // A late timer earns the packets it missed, or coarse timers would halve the rate
+    fn refill_pacer(&mut self, now: Instant) {
+        let last = self.paced_at.replace(now);
+        if self.rtt <= 0.0 {
+            self.pace_credit = f64::INFINITY;
+            return;
+        }
+        let rate = self.pace_rate();
+        let burst = self.burst_limit() as f64;
+        let earned = last.map_or(burst, |at| now.duration_since(at).as_secs_f64() * rate);
+        let ceiling = burst.max(rate * PACE_CATCH_UP.as_secs_f64());
+        self.pace_credit = (self.pace_credit + earned).min(ceiling);
+    }
+
+    fn pace_interval(&self) -> Duration {
+        let missing = (self.burst_limit() as f64 - self.pace_credit).max(0.0);
+        Duration::from_secs_f64(missing / self.pace_rate())
             .clamp(MIN_PACE_INTERVAL, MAX_PACE_INTERVAL)
     }
 
@@ -344,12 +438,12 @@ impl ConnState {
         if self.state == State::SynSent || self.state == State::Closed {
             return;
         }
-        if self.pace_at.is_some_and(|at| Instant::now() < at) {
+        let now = Instant::now();
+        if self.pace_at.is_some_and(|at| now < at) {
             return;
         }
         self.pace_at = None;
-        let burst = self.burst_limit();
-        let mut sent = 0usize;
+        self.refill_pacer(now);
         let mut paced = false;
         while self.resend_count > 0 {
             let Some(idx) = self.unacked.iter().position(|p| p.need_resend) else {
@@ -360,24 +454,24 @@ impl ConnState {
                 self.note_cwnd_block(len);
                 break;
             }
-            if sent >= burst {
+            if self.pace_credit < 1.0 {
                 paced = true;
                 break;
             }
             self.retransmit(idx);
-            sent += 1;
+            self.pace_credit -= 1.0;
         }
         if self.state == State::Connected && !paced {
             if !self.send_buf.is_empty() {
                 self.maybe_reopen_mtu_search();
             }
-            while !self.send_buf.is_empty() {
+            while !self.send_buf.is_empty() && self.unacked.len() < MAX_PACKETS_IN_FLIGHT {
                 if self.should_probe() {
                     let payload = self.probe_payload();
                     if self.send_buf.len() >= payload && self.may_send(payload) {
                         let payload = self.take_send(payload);
                         self.transmit_probe(payload);
-                        sent += 1;
+                        self.pace_credit -= 1.0;
                         continue;
                     }
                 }
@@ -389,18 +483,17 @@ impl ConnState {
                     self.note_cwnd_block(take);
                     break;
                 }
-                if sent >= burst {
+                if self.pace_credit < 1.0 {
                     paced = true;
                     break;
                 }
                 let payload = self.take_send(take);
                 self.transmit_new(PacketType::Data, payload);
-                sent += 1;
+                self.pace_credit -= 1.0;
             }
         }
         if paced {
-            let now = Instant::now();
-            self.pace_at = Some(now + self.pace_interval(burst));
+            self.pace_at = Some(now + self.pace_interval());
             self.last_maxed_out = Some(now);
         }
         let blocked = !self.send_buf.is_empty() || self.resend_count > 0;
@@ -450,7 +543,9 @@ impl ConnState {
     }
 
     fn probe_payload(&self) -> usize {
-        let sack = self.build_selective_ack().map_or(0, |mask| 2 + mask.len());
+        let sack = self
+            .build_selective_ack(MAX_SACK_BYTES)
+            .map_or(0, |mask| 2 + mask.len());
         (self.mtu_floor + self.mtu_ceiling) / 2 - HEADER_LEN - sack
     }
 
@@ -465,6 +560,7 @@ impl ConnState {
             fast_resent: false,
         };
         self.seq_nr = self.seq_nr.wrapping_add(1);
+        self.tally_sent();
         self.in_flight += p.payload.len();
         let bytes = self.encode(&p);
         self.mtu_probe = Some((p.seq_nr, bytes.len()));
@@ -521,6 +617,7 @@ impl ConnState {
             fast_resent: false,
         };
         self.seq_nr = self.seq_nr.wrapping_add(1);
+        self.tally_sent();
         self.in_flight += p.payload.len();
         self.outbox.push(self.encode(&p));
         self.unacked.push_back(p);
@@ -547,12 +644,40 @@ impl ConnState {
         self.needs_ack = false;
     }
 
-    fn on_loss(&mut self) {
-        if self.recovery_seq.is_none() {
+    fn tally_sent(&mut self) {
+        self.sent_tally += 1;
+        if self.sent_tally >= LOSS_SAMPLE_MAX {
+            self.sent_tally /= 2;
+            self.lost_tally /= 2;
+        }
+    }
+
+    // Loss on a path with no queue is noise until it passes the tolerated rate
+    fn loss_means_congestion(&self) -> bool {
+        let Some(queue) = self.queue_delay else {
+            return true;
+        };
+        let tolerated = f64::from(self.sent_tally.max(LOSS_SAMPLE_MIN)) * TOLERATED_LOSS;
+        queue >= QUEUE_FREE_MICROS || f64::from(self.lost_tally) > tolerated
+    }
+
+    fn lost_again(&self, p: &OutPacket) -> bool {
+        let window = Duration::from_secs_f64(self.rtt / 4.0).max(MIN_REORDER_WINDOW);
+        p.transmissions > 1
+            && self
+                .newest_delivered
+                .is_some_and(|newest| p.sent_at + window < newest)
+    }
+
+    fn on_loss(&mut self, packets: usize) {
+        self.lost_tally = self.lost_tally.saturating_add(packets as u32);
+        if self.recovery_seq.is_none() && self.loss_means_congestion() {
             self.recovery_seq = Some(self.seq_nr.wrapping_sub(1));
             self.max_window = (self.max_window / 2).max(MIN_WINDOW);
             self.ss_thresh = self.max_window;
             self.slow_start = false;
+            self.idle_growth = IDLE_PATH_GROWTH;
+            self.idle_round = None;
         }
     }
 
@@ -571,12 +696,14 @@ impl ConnState {
             acked_any = true;
             acked_bytes += p.payload.len();
             if p.transmissions == 1 {
+                self.newest_delivered = self.newest_delivered.max(Some(p.sent_at));
                 self.update_rtt(p.sent_at.elapsed());
                 self.on_mtu_probe_acked(p.seq_nr);
             }
         }
         if acked_any {
             self.dup_acks = 0;
+            self.tail_probed = false;
             if let Some(rseq) = self.recovery_seq {
                 if !seq_after(rseq, ack_nr) {
                     self.recovery_seq = None;
@@ -605,7 +732,7 @@ impl ConnState {
         {
             self.unacked[0].fast_resent = true;
             if !self.on_mtu_probe_lost(lost) {
-                self.on_loss();
+                self.on_loss(1);
             }
             self.retransmit(0);
         }
@@ -622,6 +749,7 @@ impl ConnState {
         let is_set = |bit: usize| bit < nbits && mask[bit / 8] & (1 << (bit % 8)) != 0;
         let mut acked_bytes = 0usize;
         let mut samples = Vec::new();
+        let mut newest = self.newest_delivered;
         let (mut gone_in_flight, mut gone_resend) = (0usize, 0usize);
         self.unacked.retain(|p| {
             if !is_set(bit_of(p.seq_nr)) {
@@ -634,10 +762,16 @@ impl ConnState {
                 gone_in_flight += p.payload.len();
             }
             if p.transmissions == 1 {
+                newest = newest.max(Some(p.sent_at));
                 samples.push((p.seq_nr, p.sent_at.elapsed()));
             }
             false
         });
+        self.newest_delivered = newest;
+        if acked_bytes > 0 && self.rto_base.is_some() {
+            self.rto_base = Some(Instant::now());
+            self.tail_probed = false;
+        }
         self.in_flight = self.in_flight.saturating_sub(gone_in_flight);
         self.resend_count = self.resend_count.saturating_sub(gone_resend);
         for (seq, sample) in samples {
@@ -647,10 +781,13 @@ impl ConnState {
         let mut lost: Vec<usize> = Vec::new();
         let (mut cursor, mut set_below) = (0usize, 0usize);
         for (idx, p) in self.unacked.iter().enumerate() {
-            if !self.may_fast_resend(p) {
+            let bit = bit_of(p.seq_nr);
+            if (nbits..0x8000).contains(&bit) {
+                break;
+            }
+            if p.need_resend || !(self.may_fast_resend(p) || self.lost_again(p)) {
                 continue;
             }
-            let bit = bit_of(p.seq_nr);
             let sacked_after = if bit >= 0x8000 {
                 total
             } else if bit >= nbits {
@@ -667,17 +804,24 @@ impl ConnState {
             }
         }
         if !lost.is_empty() {
-            let mut congestion = false;
+            let mut dropped = 0;
             for &idx in &lost {
                 let seq = self.unacked[idx].seq_nr;
-                congestion |= !self.on_mtu_probe_lost(seq);
+                dropped += usize::from(!self.on_mtu_probe_lost(seq));
             }
-            if congestion {
-                self.on_loss();
+            if dropped > 0 {
+                self.on_loss(dropped);
             }
-            for idx in lost {
-                self.unacked[idx].fast_resent = true;
-                self.retransmit(idx);
+            for (nth, idx) in lost.into_iter().enumerate() {
+                let p = &mut self.unacked[idx];
+                p.fast_resent = true;
+                if nth < MIN_BURST_PACKETS {
+                    self.retransmit(idx);
+                } else {
+                    p.need_resend = true;
+                    self.in_flight = self.in_flight.saturating_sub(p.payload.len());
+                    self.resend_count += 1;
+                }
             }
         }
         acked_bytes
@@ -696,19 +840,44 @@ impl ConnState {
         self.rto = rto.clamp(MIN_RTO, MAX_RTO);
     }
 
-    fn update_cwnd(&mut self, their_delay: u32, acked_bytes: usize) {
+    fn note_delay(&mut self, their_delay: u32) {
+        if their_delay == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let queued = f64::from(self.delay.add_sample(their_delay, now));
+        self.queue_delay = Some(queued);
+        if queued >= QUEUE_FREE_MICROS {
+            self.idle_growth = IDLE_PATH_GROWTH;
+            self.idle_round = None;
+            return;
+        }
+        let started = *self.idle_round.get_or_insert(now);
+        if now.duration_since(started).as_secs_f64() >= self.rtt {
+            self.idle_growth = (self.idle_growth * 2.0).min(MAX_IDLE_PATH_GROWTH);
+            self.idle_round = Some(now);
+        }
+    }
+
+    fn update_cwnd(&mut self, acked_bytes: usize) {
         if acked_bytes == 0 {
             return;
         }
-        let delay_factor = if their_delay == 0 {
-            0.0
-        } else {
-            let our_delay = self.delay.add_sample(their_delay, Instant::now()) as f64;
-            (TARGET_MICROS - our_delay) / TARGET_MICROS
-        };
+        let queue = self.queue_delay;
+        let delay_factor = queue.map_or(0.0, |queued| (TARGET_MICROS - queued) / TARGET_MICROS);
         let window = self.max_window.max(1) as f64;
         let window_factor = (acked_bytes as f64).min(window) / window.max(acked_bytes as f64);
-        let mut gain = MAX_CWND_INCREASE_BYTES_PER_RTT * delay_factor * window_factor;
+        let additive = MAX_CWND_INCREASE_BYTES_PER_RTT * delay_factor;
+        let per_rtt = match queue {
+            Some(queued) if queued < QUEUE_FREE_MICROS => {
+                additive.max(window * self.idle_growth * delay_factor)
+            }
+            Some(queued) if queued > TARGET_MICROS => {
+                additive.min(window * IDLE_PATH_GROWTH * delay_factor.max(MAX_BACK_OFF))
+            }
+            _ => additive,
+        };
+        let mut gain = per_rtt * window_factor;
         let window_limited = self
             .last_maxed_out
             .is_some_and(|at| at.elapsed() < MAXED_OUT_WINDOW_MEMORY);
@@ -790,11 +959,12 @@ impl ConnState {
         }
 
         let unacked_before = self.unacked.len();
+        self.note_delay(header.timestamp_diff_micros);
         let mut acked = self.process_ack(header);
         if let Some(mask) = &header.selective_ack {
             acked += self.process_selective_ack(header.ack_nr, mask);
         }
-        self.update_cwnd(header.timestamp_diff_micros, acked);
+        self.update_cwnd(acked);
         if self.unacked.len() < unacked_before {
             self.notify_write();
         }
@@ -819,7 +989,7 @@ impl ConnState {
         if self.pending_deadline.is_some() {
             PENDING_REORDER_PACKETS
         } else {
-            RECV_BUF_MAX / self.packet_size
+            self.recv_limit / MSS
         }
     }
 
@@ -917,6 +1087,9 @@ impl ConnState {
             return;
         }
         if now < base + self.rto {
+            if self.tail_probe_at().is_some_and(|at| now >= at) {
+                self.probe_tail(now);
+            }
             return;
         }
         if self
@@ -947,6 +1120,29 @@ impl ConnState {
         self.resend_count = self.unacked.len();
         self.rto_base = None;
         self.retransmit(0);
+    }
+
+    fn tail_probe_at(&self) -> Option<Instant> {
+        let base = self.rto_base?;
+        if self.tail_probed || self.rtt <= 0.0 || self.unacked.is_empty() {
+            return None;
+        }
+        let mut wait = Duration::from_secs_f64(self.rtt * 2.0) + TAIL_PROBE_SLACK;
+        if self.unacked.len() < DUP_ACK_THRESHOLD {
+            wait += DELAYED_ACK;
+        }
+        (wait < self.rto).then(|| base + wait)
+    }
+
+    fn probe_tail(&mut self, now: Instant) {
+        self.tail_probed = true;
+        self.rto_base = Some(now);
+        for idx in 0..self.unacked.len().min(MIN_BURST_PACKETS) {
+            if !self.unacked[idx].need_resend {
+                self.on_mtu_probe_lost(self.unacked[idx].seq_nr);
+                self.retransmit(idx);
+            }
+        }
     }
 
     fn maybe_send_fin(&mut self) {
@@ -988,6 +1184,7 @@ impl ConnState {
         let teardown = self.teardown_at();
         [
             retransmit_at,
+            self.tail_probe_at(),
             self.probe_at,
             self.send_retry_at,
             fin_wait,
@@ -1156,11 +1353,21 @@ pub(crate) fn new_shared(remote: SocketAddr, conn_id_send: u16, kind: RoleKind) 
             recv_ready: VecDeque::new(),
             reorder: BTreeMap::new(),
             reorder_bytes: 0,
+            recv_limit: RECV_BUF_MAX,
+            recv_round: None,
+            recv_round_bytes: 0,
             peer_wnd: RECV_BUF_MAX as u32,
             max_window: INITIAL_CWND,
             slow_start: true,
             ss_thresh: usize::MAX,
             delay: DelayHistory::default(),
+            queue_delay: None,
+            idle_growth: IDLE_PATH_GROWTH,
+            idle_round: None,
+            sent_tally: 0,
+            lost_tally: 0,
+            newest_delivered: None,
+            tail_probed: false,
             rtt: 0.0,
             rtt_var: 0.0,
             rto: INITIAL_RTO,
@@ -1179,6 +1386,8 @@ pub(crate) fn new_shared(remote: SocketAddr, conn_id_send: u16, kind: RoleKind) 
             recovery_seq: None,
             last_maxed_out: None,
             pace_at: None,
+            paced_at: None,
+            pace_credit: 0.0,
             fin_acked_at: None,
             reader_gone: false,
             abort_on_drop: false,
@@ -1510,6 +1719,7 @@ impl AsyncRead for UtpStream {
                 buf.put_slice(&second[..n - first_n]);
             }
             st.recv_ready.drain(..n);
+            st.note_consumed(n);
             let was_owed = st.needs_ack;
             st.note_window_update();
             let wake = st.needs_ack && !was_owed;
@@ -1560,7 +1770,7 @@ impl AsyncWrite for UtpStream {
         if let Some(kind) = st.error {
             return Poll::Ready(Err(io::Error::from(kind)));
         }
-        if st.send_buf.is_empty() && st.bytes_in_flight() == 0 {
+        if st.flushed() {
             return Poll::Ready(Ok(()));
         }
         st.write_waker = Some(cx.waker().clone());
@@ -1781,6 +1991,34 @@ mod tests {
         st.fill_send_window();
         assert_eq!(st.outbox.len(), 2);
         assert_eq!(UtpHeader::decode(&st.outbox[0]).unwrap().0.seq_nr, 3);
+    }
+
+    #[test]
+    fn flush_waits_for_packets_that_still_need_a_resend() {
+        let shared = connected_initiator();
+        let mut st = shared.state.lock();
+        send_packets(&mut st, 3);
+        st.rto_base = Some(Instant::now() - Duration::from_secs(5));
+        st.check_timers();
+        st.handle_packet(&ack(2, None), &[]);
+        assert_eq!(st.bytes_in_flight(), 0);
+        assert!(st.resend_count > 0 && !st.flushed());
+    }
+
+    #[test]
+    fn flush_does_not_wait_for_a_fin_that_needs_a_resend() {
+        let shared = connected_initiator();
+        let mut st = shared.state.lock();
+        send_packets(&mut st, 2);
+        st.transmit_new(PacketType::Fin, Vec::new());
+        st.rto_base = Some(Instant::now() - Duration::from_secs(5));
+        st.check_timers();
+        assert!(!st.flushed());
+        let last_data = st.unacked[1].seq_nr;
+        st.handle_packet(&ack(last_data, None), &[]);
+        assert_eq!(st.unacked.len(), 1);
+        assert!(st.unacked[0].need_resend && st.resend_count == 1);
+        assert!(st.flushed(), "every byte of data is acknowledged");
     }
 
     #[test]
@@ -2040,12 +2278,17 @@ mod tests {
         let mut st = shared.state.lock();
         st.reorder.insert(102, vec![1]);
         st.reorder.insert(172, vec![1]);
-        let mask = st.build_selective_ack().unwrap();
+        let mask = st.build_selective_ack(MAX_SACK_BYTES).unwrap();
         assert_eq!(mask.len(), 12);
         assert_eq!(mask[0] & 1, 1);
         assert_ne!(mask[70 / 8] & (1 << (70 % 8)), 0);
         st.reorder.insert(102 + 400, vec![1]);
-        assert_eq!(st.build_selective_ack().unwrap().len(), 12);
+        assert_eq!(st.build_selective_ack(MAX_SACK_BYTES).unwrap().len(), 12);
+        assert_eq!(
+            st.build_selective_ack(MAX_STATE_SACK_BYTES).unwrap().len(),
+            52,
+            "a bare acknowledgement reports further ahead"
+        );
     }
 
     #[test]
@@ -2094,19 +2337,31 @@ mod tests {
         let shared = connected_initiator();
         let mut st = shared.state.lock();
         let window = st.max_window;
+        let feed = |st: &mut ConnState, delay: u32, acked: usize| {
+            st.note_delay(delay);
+            st.update_cwnd(acked);
+        };
+        st.rtt = 10.0;
         st.last_maxed_out = Some(Instant::now());
-        st.update_cwnd(1_000, window);
-        assert!(st.max_window > window && st.max_window <= window + 3000);
+        feed(&mut st, 1_000, window);
+        assert!(st.max_window > window + 3000, "an empty path opens quickly");
+        assert!(st.max_window <= window + window / 8);
+        for _ in 0..CUR_DELAY_SAMPLES {
+            feed(&mut st, 21_000, MSS);
+        }
+        let queued = st.max_window;
+        feed(&mut st, 21_000, queued);
+        assert!(st.max_window > queued && st.max_window <= queued + 3000);
         let grown = st.max_window;
-        st.update_cwnd(400_000, grown);
+        feed(&mut st, 400_000, grown);
         assert!(st.max_window >= grown, "one high sample is filtered");
         for _ in 0..CUR_DELAY_SAMPLES {
-            st.update_cwnd(400_000, grown);
+            feed(&mut st, 400_000, grown);
         }
         assert!(st.max_window < grown);
         let current = st.max_window;
         st.last_maxed_out = None;
-        st.update_cwnd(1_000, MSS);
+        feed(&mut st, 1_000, MSS);
         assert_eq!(st.max_window, current);
     }
 
@@ -2229,8 +2484,10 @@ mod tests {
         st.fill_send_window();
         assert_eq!(st.unacked.len(), burst, "held until the pace timer fires");
         st.pace_at = Some(Instant::now() - Duration::from_millis(1));
+        st.paced_at = Some(Instant::now() - Duration::from_millis(2));
         st.fill_send_window();
-        assert_eq!(st.unacked.len(), 2 * burst);
+        let caught_up = st.unacked.len() - burst;
+        assert!((20..=30).contains(&caught_up), "{caught_up} after 2 ms");
         assert_counters(&st);
         st.rtt = 0.0001;
         assert!(st.burst_limit() > 800);

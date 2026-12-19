@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
+use risuko_engine::engine::events::EngineEvent;
 use risuko_engine::standalone::{StandaloneConfig, StandaloneEngine};
+use tokio::sync::broadcast;
 
 use crate::args::{DownloadArgs, PauseArgs, RemoveArgs, ResumeArgs, ServeArgs, StatusArgs};
 use crate::progress;
@@ -107,10 +109,14 @@ pub async fn download(host: &EngineHost, args: DownloadArgs) -> CliResult<()> {
     )
     .await?;
 
+    let events = headless_engine
+        .as_ref()
+        .map(|engine| engine.events.subscribe());
     let mut previous_doh = None;
+    let mut started = None;
     // Ctrl+C must still reach the shutdown below so an embedded engine saves its session
     let result = tokio::select! {
-        r = do_download(&client, &args, &mut previous_doh) => r,
+        r = do_download(&client, &args, &mut previous_doh, &mut started, events) => r,
         _ = crate::signal::shutdown_signal() => {
             eprintln!("\nInterrupted");
             Err("Interrupted".into())
@@ -124,10 +130,25 @@ pub async fn download(host: &EngineHost, args: DownloadArgs) -> CliResult<()> {
             .await;
     }
     if let Some(engine) = headless_engine {
+        let manager = engine.manager.clone();
         engine.stop().await;
+        // A flush that fails while the engine stops turns a finished download into a failed one
+        if let (Ok(()), Some(gid)) = (&result, &started) {
+            let keys = ["status".to_string(), "errorMessage".to_string()];
+            if let Ok(status) = manager.tell_status(gid, &keys).await {
+                return ended_well(&status);
+            }
+        }
     }
 
     result
+}
+
+fn ended_well(status: &Value) -> CliResult<()> {
+    if status["status"].as_str() != Some("error") {
+        return Ok(());
+    }
+    Err(status["errorMessage"].as_str().unwrap_or("error").into())
 }
 
 fn download_options(args: &DownloadArgs) -> Map<String, Value> {
@@ -199,6 +220,8 @@ async fn do_download(
     client: &RpcClient,
     args: &DownloadArgs,
     previous_doh: &mut Option<Map<String, Value>>,
+    started: &mut Option<String>,
+    events: Option<broadcast::Receiver<EngineEvent>>,
 ) -> CliResult<()> {
     let options = download_options(args);
 
@@ -250,12 +273,13 @@ async fn do_download(
     if gid.is_empty() {
         return Err("Failed to get task GID from engine".into());
     }
+    *started = Some(gid.clone());
 
     if !args.json {
         eprintln!("Download started (GID: {})", gid);
     }
 
-    progress::watch_download(client, &gid, args.json).await
+    progress::watch_download(client, &gid, args.json, events).await
 }
 
 fn absolute_dir(dir: &str) -> String {
@@ -504,6 +528,15 @@ mod tests {
     }
 
     #[test]
+    fn a_download_that_failed_while_stopping_is_an_error() {
+        assert!(ended_well(&json!({ "status": "complete" })).is_ok());
+        assert!(ended_well(&json!({ "status": "active" })).is_ok());
+        let lost = json!({ "status": "error", "errorMessage": "Sync failed: disk gone" });
+        let error = ended_well(&lost).unwrap_err();
+        assert_eq!(error.to_string(), "Sync failed: disk gone");
+    }
+
+    #[test]
     fn a_relative_dir_is_sent_as_an_absolute_one() {
         let here = std::env::current_dir().unwrap();
         assert_eq!(PathBuf::from(absolute_dir("saved")), here.join("saved"));
@@ -651,7 +684,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            do_download(&client, &args, &mut None),
+            do_download(&client, &args, &mut None, &mut None, None),
         )
         .await
         .expect("the download did not finish within 30 seconds");

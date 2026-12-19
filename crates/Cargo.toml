@@ -58,6 +58,42 @@ panic = "abort"
 [profile.release.package.risuko-util]
 opt-level = 3
 
+[profile.release.package.bytes]
+opt-level = 3
+
+[profile.release.package.hyper]
+opt-level = 3
+
+[profile.release.package.hyper-util]
+opt-level = 3
+
+[profile.release.package.httparse]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.mio]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.risuko-bt]
+opt-level = 3
+
+[profile.release.package.risuko-http]
+opt-level = 3
+
+[profile.release.package.rustls]
+opt-level = 3
+
+[profile.release.package.tokio]
+opt-level = 3
+
+[profile.release.package.tokio-util]
+opt-level = 3
+
 [profile.release.package.aes]
 opt-level = 3
 

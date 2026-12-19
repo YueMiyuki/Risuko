@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::motion::Interpolate as _;
 use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
@@ -17,10 +18,10 @@ use risuko_core::{TaskCounts, TaskViewFilter};
 
 use super::action::{Dispatch, WorkspaceAction};
 use super::model::filter_title_key;
-use super::motion::{glide_pill, smooth_f32, smooth_px};
+use super::motion::{glide_pill, rtl_icon, smooth_f32};
 use super::spacing::{gap, inset};
 use super::theme::{sp, tabular_nums, RisukoPalette};
-use super::NavSection;
+use super::{icon_button, NavSection};
 
 #[derive(Clone)]
 pub struct SidebarProps {
@@ -35,6 +36,10 @@ pub struct SidebarProps {
     pub engine_mode: EngineMode,
 }
 
+const RAIL_WIDTH: Pixels = px(64.0);
+const FULL_WIDTH: Pixels = px(240.0);
+const BORDER_WIDTH: Pixels = px(1.0);
+const TOGGLE_SIZE: f32 = 24.0;
 const NAV_ROW_HEIGHT: f32 = 30.0;
 const NAV_GROUP_GAP: Pixels = gap::GROUP;
 
@@ -70,6 +75,14 @@ pub fn bottom_pill_y(section: NavSection) -> Option<f32> {
     }
 }
 
+fn fading_text(expand: f32) -> Div {
+    div()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .opacity(expand)
+        .when(expand >= 1.0, |el| el.text_ellipsis())
+}
+
 struct NavRowSpec {
     id: &'static str,
     icon: IconName,
@@ -81,13 +94,14 @@ struct NavRowSpec {
 
 fn nav_row(
     spec: NavRowSpec,
-    collapsed: bool,
+    expand: f32,
     palette: RisukoPalette,
     dispatch: &Dispatch,
     cx: &App,
 ) -> impl IntoElement {
     let d = dispatch.clone();
     let act = spec.action;
+    let labelled = expand > 0.0;
     let tip = SharedString::from(spec.label.clone());
     let icon_color = if spec.active {
         palette.primary
@@ -103,16 +117,15 @@ fn nav_row(
         .id(spec.id)
         .flex_row_dir(cx)
         .h(px(NAV_ROW_HEIGHT))
-        .when(!collapsed, |el| el.px(inset::CONTROL))
+        .px(inset::WELL.interpolate(&inset::CONTROL, expand))
         .rounded(px(6.))
         .cursor_pointer()
         .items_center()
-        .when(collapsed, |el| {
-            el.justify_center()
-                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        .justify_between()
+        .when(!labelled, |el| {
+            el.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                 .tooltip_show_delay(Duration::from_millis(300))
         })
-        .when(!collapsed, |el| el.justify_between())
         .when(!spec.active, |el| {
             el.hover(|s| s.bg(palette.surface_2).text_color(palette.text_1))
                 .active(|s| s.bg(palette.border))
@@ -130,19 +143,18 @@ fn nav_row(
                         .text_color(icon_color)
                         .flex_shrink_0(),
                 )
-                .when(!collapsed, |el| {
+                .when(labelled, |el| {
                     el.child(
-                        div()
+                        fading_text(expand)
                             .text_size(sp(13.))
                             .text_color(label_color)
-                            .truncate()
                             .child(spec.label),
                     )
                 }),
         )
-        .when(!collapsed && spec.count > 0, |el| {
+        .when(labelled && spec.count > 0, |el| {
             el.child(
-                div()
+                fading_text(expand)
                     .text_size(sp(11.))
                     .font_features(tabular_nums())
                     .text_color(palette.text_3)
@@ -195,9 +207,10 @@ fn render_speed_card(
     t: &I18n,
     palette: RisukoPalette,
     dispatch: &Dispatch,
+    expand: f32,
     cx: &App,
 ) -> Option<Div> {
-    if props.collapsed {
+    if expand <= 0.0 {
         return None;
     }
     let is_max = props.engine_mode == EngineMode::Max;
@@ -239,6 +252,8 @@ fn render_speed_card(
             .border_color(palette.border)
             .items_center()
             .gap(gap::PEER)
+            .overflow_hidden()
+            .opacity(expand)
             .child(speed_stat(
                 IconName::ArrowDown,
                 props.download_speed,
@@ -254,8 +269,8 @@ fn render_nav_groups(
     t: &I18n,
     palette: RisukoPalette,
     dispatch: &Dispatch,
-    top_y: Pixels,
-    top_op: f32,
+    pill: Div,
+    expand: f32,
     cx: &App,
 ) -> Div {
     let filters = [
@@ -307,7 +322,7 @@ fn render_nav_groups(
                 active: props.section == NavSection::Tasks && props.filter == flt,
                 action: WorkspaceAction::SelectFilter(flt),
             },
-            props.collapsed,
+            expand,
             palette,
             dispatch,
             cx,
@@ -337,17 +352,13 @@ fn render_nav_groups(
                 active: props.section == sec,
                 action: WorkspaceAction::SelectSection(sec),
             },
-            props.collapsed,
+            expand,
             palette,
             dispatch,
             cx,
         ));
     }
-    v_flex()
-        .relative()
-        .child(pill_bg(top_y, top_op, palette))
-        .child(group1)
-        .child(group2)
+    v_flex().relative().child(pill).child(group1).child(group2)
 }
 
 fn render_bottom_nav(
@@ -355,14 +366,11 @@ fn render_bottom_nav(
     t: &I18n,
     palette: RisukoPalette,
     dispatch: &Dispatch,
-    bot_y: Pixels,
-    bot_op: f32,
+    pill: Div,
+    expand: f32,
     cx: &App,
 ) -> Div {
-    let mut bottom = v_flex()
-        .relative()
-        .gap(gap::BOUND)
-        .child(pill_bg(bot_y, bot_op, palette));
+    let mut bottom = v_flex().relative().gap(gap::BOUND).child(pill);
     for (sec, id, key, icon) in [
         (
             NavSection::Stats,
@@ -386,7 +394,7 @@ fn render_bottom_nav(
                 active: props.section == sec,
                 action: WorkspaceAction::SelectSection(sec),
             },
-            props.collapsed,
+            expand,
             palette,
             dispatch,
             cx,
@@ -401,45 +409,127 @@ fn render_bottom_nav(
             active: false,
             action: WorkspaceAction::OpenAbout,
         },
-        props.collapsed,
+        expand,
         palette,
         dispatch,
         cx,
     ))
 }
 
-fn render_brand_header(collapsed: bool, palette: RisukoPalette, cx: &App) -> Div {
+fn render_toggle(
+    collapsed: bool,
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+) -> impl IntoElement {
+    let d = dispatch.clone();
+    let (icon, label) = if collapsed {
+        (IconName::PanelLeftOpen, t.t("app.expand-sidebar"))
+    } else {
+        (IconName::PanelLeftClose, t.t("app.collapse-sidebar"))
+    };
+    // The header drags the window, so without this Windows reads a click here as a caption drag
+    div().flex_shrink_0().occlude().child(
+        icon_button("sidebar-toggle", label, TOGGLE_SIZE)
+            .text_color(palette.text_3)
+            .on_click(move |_, window, cx| d(WorkspaceAction::ToggleSidebar, window, cx))
+            .child(rtl_icon(icon, t.is_rtl()).size(px(15.))),
+    )
+}
+
+fn render_brand_header(
+    toggle: impl IntoElement,
+    palette: RisukoPalette,
+    expand: f32,
+    cx: &App,
+) -> Div {
     #[cfg(target_os = "macos")]
     let top_pad = super::spacing::TITLEBAR_HEIGHT;
     #[cfg(not(target_os = "macos"))]
     let top_pad = inset::CARD;
+    let centered = (RAIL_WIDTH - BORDER_WIDTH - px(TOGGLE_SIZE)) / 2.;
 
     h_flex()
         .flex_row_dir(cx)
         .window_control_area(WindowControlArea::Drag)
         .pt(top_pad)
-        .pb(inset::WELL)
-        .when(!collapsed, |el| el.px(inset::CARD))
+        .pb(inset::CONTROL)
+        .px(centered.interpolate(&inset::CARD, expand))
         .items_center()
-        .gap(gap::PEER)
-        .when(collapsed, |el| el.justify_center())
-        .child(img("logo.svg").size(px(20.)))
-        .when(!collapsed, |el| {
+        .when(expand > 0.0, |el| {
             el.child(
-                div()
-                    .text_size(sp(13.))
-                    .font_semibold()
-                    .text_color(palette.text_1)
-                    .child("Risuko"),
-            )
-            .child(
-                div()
-                    .text_size(sp(10.5))
-                    .font_features(tabular_nums())
-                    .text_color(palette.text_3)
-                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                h_flex()
+                    .flex_row_dir(cx)
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .opacity(expand)
+                    .items_center()
+                    .gap(gap::PEER)
+                    .child(img("logo.svg").size(px(20.)).flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(sp(13.))
+                            .font_semibold()
+                            .text_color(palette.text_1)
+                            .child("Risuko"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(sp(10.5))
+                            .font_features(tabular_nums())
+                            .text_color(palette.text_3)
+                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    ),
             )
         })
+        .child(toggle)
+}
+
+fn render_add_button(
+    t: &I18n,
+    palette: RisukoPalette,
+    dispatch: &Dispatch,
+    expand: f32,
+    cx: &App,
+) -> impl IntoElement {
+    let d_add = dispatch.clone();
+    let add_tip = SharedString::from(t.t("app.add-task"));
+    h_flex()
+        .id("sidebar-add-task")
+        .flex_row_dir(cx)
+        .h(px(30.))
+        .px(inset::WELL * expand)
+        .overflow_hidden()
+        .rounded(px(6.))
+        .bg(palette.primary)
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.border_2().border_color(palette.text_1))
+        .hover(|s| s.bg(palette.primary_hover))
+        .active(|s| s.bg(palette.primary_active))
+        .text_color(palette.primary_fg)
+        .items_center()
+        .justify_center()
+        .gap(gap::BOUND * expand)
+        .cursor_pointer()
+        .text_size(sp(12.5))
+        .font_semibold()
+        .tooltip(move |w, cx| Tooltip::new(add_tip.clone()).build(w, cx))
+        .tooltip_show_delay(Duration::from_millis(300))
+        .on_click(move |_, window, cx| d_add(WorkspaceAction::OpenAddTask, window, cx))
+        .child(Icon::new(IconName::Plus).size(px(15.)).flex_shrink_0())
+        .when(expand > 0.0, |el| {
+            el.child(
+                fading_text(expand)
+                    .max_w(FULL_WIDTH * expand)
+                    .child(t.t("app.add-task")),
+            )
+        })
+        .test_support()
 }
 
 pub fn render_sidebar(
@@ -450,13 +540,14 @@ pub fn render_sidebar(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    let width = smooth_px(
-        "sidebar-width",
-        if props.collapsed { px(64.) } else { px(240.) },
+    let expand = smooth_f32(
+        "sidebar-expand",
+        if props.collapsed { 0.0 } else { 1.0 },
         200,
         window,
         cx,
     );
+    let width = RAIL_WIDTH.interpolate(&FULL_WIDTH, expand);
     let top_target = top_pill_y(props.section, props.filter);
     let bot_target = bottom_pill_y(props.section);
     let top_y = glide_pill(
@@ -486,34 +577,6 @@ pub fn render_sidebar(
         cx,
     );
 
-    let d_add = dispatch.clone();
-    let add_tip = SharedString::from(t.t("app.add-task"));
-    let add_btn = h_flex()
-        .id("sidebar-add-task")
-        .flex_row_dir(cx)
-        .h(px(30.))
-        .when(!props.collapsed, |el| el.px(inset::WELL))
-        .rounded(px(6.))
-        .bg(palette.primary)
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |s| s.border_2().border_color(palette.text_1))
-        .hover(|s| s.bg(palette.primary_hover))
-        .active(|s| s.bg(palette.primary_active))
-        .text_color(palette.primary_fg)
-        .items_center()
-        .justify_center()
-        .gap(gap::BOUND)
-        .cursor_pointer()
-        .text_size(sp(12.5))
-        .font_semibold()
-        .tooltip(move |w, cx| Tooltip::new(add_tip.clone()).build(w, cx))
-        .tooltip_show_delay(Duration::from_millis(300))
-        .on_click(move |_, window, cx| d_add(WorkspaceAction::OpenAddTask, window, cx))
-        .child(Icon::new(IconName::Plus).size(px(15.)))
-        .when(!props.collapsed, |el| el.child(t.t("app.add-task")))
-        .test_support();
-
     v_flex()
         .id("sidebar")
         .w(width)
@@ -521,15 +584,20 @@ pub fn render_sidebar(
         .min_h_0()
         .flex_shrink_0()
         .bg(palette.surface_1)
-        .border_e(px(1.), cx)
+        .border_e(BORDER_WIDTH, cx)
         .border_color(palette.border)
-        .child(render_brand_header(props.collapsed, palette, cx))
+        .child(render_brand_header(
+            render_toggle(props.collapsed, t, palette, dispatch),
+            palette,
+            expand,
+            cx,
+        ))
         .child(
             div()
                 .px(inset::WELL)
                 .pt(inset::CHIP)
                 .pb(inset::WELL)
-                .child(add_btn),
+                .child(render_add_button(t, palette, dispatch, expand, cx)),
         )
         .child(
             v_flex()
@@ -539,7 +607,13 @@ pub fn render_sidebar(
                 .overflow_y_scroll()
                 .px(inset::WELL)
                 .child(render_nav_groups(
-                    props, t, palette, dispatch, top_y, top_op, cx,
+                    props,
+                    t,
+                    palette,
+                    dispatch,
+                    pill_bg(top_y, top_op, palette),
+                    expand,
+                    cx,
                 ))
                 .child(
                     div()
@@ -554,11 +628,17 @@ pub fn render_sidebar(
                 .px(inset::WELL)
                 .pb(inset::WELL)
                 .when_some(
-                    render_speed_card(props, t, palette, dispatch, cx),
+                    render_speed_card(props, t, palette, dispatch, expand, cx),
                     |el, card| el.child(card),
                 )
                 .child(render_bottom_nav(
-                    props, t, palette, dispatch, bot_y, bot_op, cx,
+                    props,
+                    t,
+                    palette,
+                    dispatch,
+                    pill_bg(bot_y, bot_op, palette),
+                    expand,
+                    cx,
                 )),
         )
         .test_support()

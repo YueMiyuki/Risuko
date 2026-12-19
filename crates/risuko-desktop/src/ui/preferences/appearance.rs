@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 use std::time::Duration;
 
 use crate::ui::control_select;
+use crate::ui::model::SidebarLayout;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{apply_risuko_theme, font_family_for_pref, sp, RisukoPalette};
 use crate::ui::widgets::{chip_btn, segmented_tabs, SegTabItem};
@@ -833,7 +834,12 @@ impl PreferencesView {
                 palette,
                 cx,
                 cx.listener(|v, val: &bool, w, cx| {
-                    v.save_immediate_patch(json!({ "sidebar-collapsed": *val }), w, cx);
+                    let layout = if *val {
+                        SidebarLayout::Collapsed
+                    } else {
+                        SidebarLayout::Expanded
+                    };
+                    (v.on_sidebar_layout)(layout, w, cx);
                 }),
             ))
             .child(checkbox_row(

@@ -147,60 +147,33 @@ impl ChunkTracker {
         peer: u32,
         asked: impl Fn(u32) -> bool,
     ) -> Option<ChunkRequest> {
-        let endgame = self.endgame;
         let lengths = self.lengths;
         let chunks = self.chunks_for(piece);
         let len = chunks.states.len();
-        if len == 0 || (chunks.missing == 0 && !endgame) {
+        if len == 0 || chunks.missing == 0 {
             return None;
         }
-        let chosen = if !endgame {
-            let mut found = None;
-            let mut skipped_missing = false;
-            let mut next_hint = chunks.first_missing;
-            for (i, state) in chunks.states.iter().enumerate().skip(chunks.first_missing) {
-                if matches!(state, ChunkState::Missing) {
-                    if !asked(i as u32) {
-                        if !skipped_missing {
-                            next_hint = i + 1;
-                        }
-                        found = Some(i);
-                        break;
-                    }
+        let mut chosen = None;
+        let mut skipped_missing = false;
+        let mut next_hint = chunks.first_missing;
+        for (i, state) in chunks.states.iter().enumerate().skip(chunks.first_missing) {
+            if matches!(state, ChunkState::Missing) {
+                if !asked(i as u32) {
                     if !skipped_missing {
-                        next_hint = i;
-                        skipped_missing = true;
+                        next_hint = i + 1;
                     }
-                } else if !skipped_missing {
-                    next_hint = i + 1;
+                    chosen = Some(i);
+                    break;
                 }
-            }
-            chunks.first_missing = next_hint;
-            found
-        } else {
-            let start = (peer as usize)
-                .wrapping_mul(2_654_435_761)
-                .wrapping_add(piece.get() as usize)
-                % len;
-            let mut candidate: Option<usize> = None;
-            let mut missing: Option<usize> = None;
-            for k in 0..len {
-                let i = (start + k) % len;
-                match chunks.states[i] {
-                    ChunkState::Missing if !asked(i as u32) => {
-                        missing = Some(i);
-                        break;
-                    }
-                    ChunkState::Requested { peer: p, .. }
-                        if p != peer && candidate.is_none() && !asked(i as u32) =>
-                    {
-                        candidate = Some(i);
-                    }
-                    _ => {}
+                if !skipped_missing {
+                    next_hint = i;
+                    skipped_missing = true;
                 }
+            } else if !skipped_missing {
+                next_hint = i + 1;
             }
-            missing.or(candidate)
-        };
+        }
+        chunks.first_missing = next_hint;
         let i = chosen?;
         let info = lengths.chunk_info(piece, i as u32)?;
         let prior_state = chunks.states[i];
@@ -213,6 +186,39 @@ impl ChunkTracker {
         );
         self.reindex(piece.get());
         Some(ChunkRequest { info, prior_state })
+    }
+
+    pub fn asked_of(&self, piece: u32, begin: u32) -> Option<u32> {
+        match self
+            .pieces
+            .get(&piece)?
+            .states
+            .get((begin / super::super::core::CHUNK_SIZE) as usize)?
+        {
+            ChunkState::Requested { peer, .. } => Some(*peer),
+            _ => None,
+        }
+    }
+
+    pub fn reassign(
+        &mut self,
+        piece: ValidPieceIndex,
+        chunk: u32,
+        from: u32,
+        to: u32,
+    ) -> Option<ChunkState> {
+        let chunks = self.pieces.get_mut(&piece.get())?;
+        let state = chunks.states.get_mut(chunk as usize)?;
+        match *state {
+            ChunkState::Requested { peer, .. } if peer == from => {
+                let since = Instant::now();
+                Some(std::mem::replace(
+                    state,
+                    ChunkState::Requested { peer: to, since },
+                ))
+            }
+            _ => None,
+        }
     }
 
     pub fn has_missing(&self, piece: ValidPieceIndex) -> bool {
@@ -234,6 +240,7 @@ impl ChunkTracker {
         self.contested.contains(&piece)
     }
 
+    #[cfg(test)]
     pub fn contested_pieces(&self) -> impl Iterator<Item = u32> + '_ {
         self.contested.iter().copied()
     }
@@ -397,16 +404,23 @@ mod tests {
     }
 
     #[test]
-    fn endgame_duplicates_request() {
+    fn a_requested_chunk_moves_only_from_the_peer_that_holds_it() {
         let l = Lengths::new(64 * 1024, 32 * 1024).unwrap();
         let mut t = ChunkTracker::new(l);
         let p = l.validate_piece(0).unwrap();
-        let _a = t.next_chunk(p, 1).unwrap();
-        let _b = t.next_chunk(p, 1).unwrap();
-        assert!(t.next_chunk(p, 2).is_none());
+        let first = t.next_chunk(p, 1).unwrap();
+        let second = t.next_chunk(p, 1).unwrap();
         t.set_endgame(true);
-        let dup = t.next_chunk(p, 2).unwrap();
-        assert_eq!(dup.info.chunk_index, 0);
+        assert!(t.next_chunk(p, 2).is_none());
+        assert!(t.reassign(p, 1, 3, 2).is_none());
+        let prior = t.reassign(p, 1, 1, 2).unwrap();
+        assert!(matches!(prior, ChunkState::Requested { peer: 1, .. }));
+        assert_eq!(t.asked_of(0, second.info.offset), Some(2));
+        t.mark_received(first.info);
+        assert_eq!(t.asked_of(0, first.info.offset), None);
+        assert!(t.reassign(p, 0, 1, 2).is_none());
+        t.release_peer(2);
+        assert!(t.has_missing(p));
     }
 
     #[test]
@@ -492,22 +506,14 @@ mod tests {
     }
 
     #[test]
-    fn endgame_never_hands_a_peer_a_chunk_it_already_asked_for() {
+    fn a_peer_is_never_handed_a_chunk_it_already_asked_for() {
         let l = Lengths::new(32 * 1024, 32 * 1024).unwrap();
         let mut t = ChunkTracker::new(l);
         let p = l.validate_piece(0).unwrap();
-        let a0 = t.next_chunk(p, 1).unwrap();
-        let a1 = t.next_chunk(p, 1).unwrap();
         t.set_endgame(true);
-        let dup = t.next_chunk(p, 2).unwrap();
-        assert!(matches!(
-            dup.prior_state,
-            ChunkState::Requested { peer: 1, .. }
-        ));
-        let asked_by_1 = [a0.info.chunk_index, a1.info.chunk_index];
-        assert!(t
-            .next_chunk_skipping(p, 1, |c| asked_by_1.contains(&c))
-            .is_none());
+        let next = t.next_chunk_skipping(p, 1, |c| c == 0).unwrap();
+        assert_eq!(next.info.chunk_index, 1);
+        assert!(t.next_chunk_skipping(p, 1, |c| c == 0).is_none());
     }
 
     #[test]
