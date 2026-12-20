@@ -4470,17 +4470,19 @@ fn write_whole_file(dir: &Path, chunks: &[Bytes], owner: Option<&str>) -> Result
 
 // A body that could not take its final name stays where the next attempt looks for it
 fn keep_as_partial(staged: TempFile, part_path: &Path, record: &ResumeMeta) {
-    // The empty file made along with the claim would hold the name against the body
-    super::part_claim::clear_made(part_path);
-    if part_path.symlink_metadata().is_ok() {
+    // The body is written into a file that is open and known to be this download's, so nothing under the name is replaced and no file system has to rename it there
+    let Some(part) = super::part_claim::open_own_empty(part_path) else {
         return;
-    }
+    };
     // The record is there before the body, which a later attempt would otherwise take up with nothing to tell it stale by
     resume_meta::save(part_path, record);
     let recorded = record.is_empty() || resume_meta::load(part_path).as_ref() == Some(record);
-    if recorded && super::util::rename_to_free_name(staged.path(), part_path) {
-        staged.keep();
-    } else {
+    let copied = || {
+        std::io::copy(&mut fs::File::open(staged.path())?, &mut &part)?;
+        order_file(&part, None)
+    };
+    if !recorded || copied().is_err() {
+        let _ = part.set_len(0);
         resume_meta::delete(part_path);
     }
 }
@@ -6165,10 +6167,42 @@ mod tests {
 
         let unrecorded = dir.path().join("unrecorded.bin.part");
         std::fs::create_dir(resume_meta::path(&unrecorded)).unwrap();
+        let claim = PartClaim::acquire(&unrecorded).unwrap();
         let staged = write_whole_file(dir.path(), &body, None).unwrap();
         keep_as_partial(staged, &unrecorded, &record);
-        assert!(!unrecorded.exists(), "not kept without its record");
+        assert_eq!(
+            std::fs::read(&unrecorded).unwrap(),
+            b"",
+            "no body without its record"
+        );
+        drop(claim);
+        assert!(
+            !unrecorded.exists(),
+            "what was made for the body goes with the claim"
+        );
         assert_eq!(left(), 5);
+
+        let free = dir.path().join("free.bin.part");
+        let claim = PartClaim::acquire(&free).unwrap();
+        let staged = write_whole_file(dir.path(), &body, None).unwrap();
+        keep_as_partial(staged, &free, &record);
+        drop(claim);
+        assert_eq!(std::fs::read(&free).unwrap(), b"the whole body");
+        assert_eq!(resume_meta::load(&free), Some(record.clone()));
+        assert_eq!(left(), 7);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.bin.part");
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+            let claim = PartClaim::acquire(&link).unwrap();
+            let staged = write_whole_file(dir.path(), &body, None).unwrap();
+            keep_as_partial(staged, &link, &record);
+            drop(claim);
+            assert!(!link.exists(), "nothing is written through the name");
+            assert!(resume_meta::load(&link).is_none());
+            assert_eq!(left(), 8);
+        }
     }
 
     #[tokio::test]

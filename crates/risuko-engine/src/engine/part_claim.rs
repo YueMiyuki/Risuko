@@ -51,28 +51,17 @@ pub(crate) fn writing(part_path: &Path) {
     }
 }
 
-// What was made for a claim and never opened to write gives the name up, to a body kept under it or along with the claim
+// What was made for a claim and never written to goes with it
 fn remove_unused_made(key: &Path) {
     let made = active_parts()
         .get_mut(key)
         .filter(|part| !part.has_writer)
         .and_then(|part| part.made.take());
-    let Some(made) = made.filter(MadePart::is_still_empty) else {
-        return;
-    };
-    // The record goes first, while the file still keeps for this claim the name it is under
-    super::resume_meta::delete(&made.path);
-    if made.gives_up_the_name() {
-        return;
+    if let Some(made) = made.filter(MadePart::is_still_empty) {
+        // The record goes first, while the file still keeps for this claim the name it is under
+        super::resume_meta::delete(&made.path);
+        made.gives_up_the_name();
     }
-    // What could not be moved yet is tried once more when the claim is let go
-    if let Some(part) = active_parts().get_mut(key) {
-        part.made = Some(made);
-    }
-}
-
-pub(crate) fn clear_made(part_path: &Path) {
-    remove_unused_made(&claim_key(part_path));
 }
 
 fn fold_component(name: &std::ffi::OsStr) -> std::ffi::OsString {
@@ -154,26 +143,50 @@ impl PartClaim {
 
     // A name only found free can be another program's file by the time it is written, so the file is made along with the claim
     fn making(self, part_path: &Path) -> Option<Self> {
-        let made = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(part_path);
-        match made {
-            Ok(file) => {
-                let made = MadePart {
-                    path: part_path.to_path_buf(),
-                    id: super::rpc_paths::identity_of(&file),
-                };
-                if let Some(part) = active_parts().get_mut(&self.key) {
-                    part.made = Some(made);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return None,
+        match make(&self.key, part_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
             // Where no file can be made yet, as in a folder the download has still to make, the claim stands without one
-            Err(_) => {}
+            _ => Some(self),
         }
-        Some(self)
     }
+}
+
+fn make(key: &Path, part_path: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(part_path)?;
+    let made = MadePart {
+        path: part_path.to_path_buf(),
+        id: super::rpc_paths::identity_of(&file),
+    };
+    if let Some(part) = active_parts().get_mut(key) {
+        part.made = Some(made);
+    }
+    Ok(file)
+}
+
+// A body kept for a later attempt goes only into a file that is this claim's, told by the open file and not by its name: one made just now under a name nothing had, or the empty one made along with the claim
+pub(crate) fn open_own_empty(part_path: &Path) -> Option<std::fs::File> {
+    let key = claim_key(part_path);
+    match make(&key, part_path) {
+        Ok(file) => return Some(file),
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return None,
+        Err(_) => {}
+    }
+    let made = active_parts()
+        .get(&key)
+        .filter(|part| !part.has_writer)
+        .and_then(|part| part.made.as_ref()?.id)?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(part_path)
+        .ok()?;
+    let is_made = super::rpc_paths::identity_of(&file) == Some(made)
+        && file
+            .metadata()
+            .is_ok_and(|part| part.is_file() && part.len() == 0);
+    is_made.then_some(file)
 }
 
 impl MadePart {
@@ -511,22 +524,30 @@ mod tests {
         assert!(!crate::traits::is_swept_when_stale(name));
     }
 
-    #[cfg(unix)]
     #[test]
-    fn a_made_file_that_could_not_be_moved_is_tried_again_with_the_claim() {
-        use std::os::unix::fs::PermissionsExt;
+    fn only_a_file_that_is_the_claims_is_opened_for_a_kept_body() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("file.bin.part");
         let claim = PartClaim::acquire(&part).unwrap().making(&part).unwrap();
+        assert!(open_own_empty(&part).is_some(), "made along with the claim");
 
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-        clear_made(&part);
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        if !part.exists() {
-            return;
-        }
+        std::fs::rename(&part, dir.path().join("file.bin")).unwrap();
+        std::fs::write(&part, b"").unwrap();
+        assert!(open_own_empty(&part).is_none(), "another program's file");
         drop(claim);
-        assert!(!part.exists());
+        assert!(part.exists());
+
+        std::fs::remove_file(&part).unwrap();
+        let claim = PartClaim::acquire(&part).unwrap();
+        assert!(open_own_empty(&part).is_some(), "made under a free name");
+        assert!(
+            open_own_empty(&part).is_some(),
+            "still the claim's and empty"
+        );
+        std::fs::write(&part, b"bytes").unwrap();
+        assert!(open_own_empty(&part).is_none(), "no longer empty");
+        drop(claim);
+        assert!(part.exists());
     }
 
     #[tokio::test(start_paused = true)]
