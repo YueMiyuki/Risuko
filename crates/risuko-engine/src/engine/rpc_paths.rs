@@ -207,7 +207,7 @@ fn dir_is_inside(dir: &str, roots: &[PathBuf]) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
+pub(crate) struct FileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -221,7 +221,7 @@ struct FileIdentity {
 }
 
 #[cfg(unix)]
-fn file_identity(path: &Path) -> Option<FileIdentity> {
+pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
     Some(FileIdentity {
@@ -230,19 +230,35 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
     })
 }
 
+#[cfg(unix)]
+pub(crate) fn identity_of(file: &std::fs::File) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    Some(FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
 #[cfg(windows)]
-fn file_identity(path: &Path) -> Option<FileIdentity> {
-    use std::mem::MaybeUninit;
+pub(crate) fn file_identity(path: &Path) -> Option<FileIdentity> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
     let file = std::fs::OpenOptions::new()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .ok()?;
+    identity_of(&file)
+}
+
+#[cfg(windows)]
+pub(crate) fn identity_of(file: &std::fs::File) -> Option<FileIdentity> {
+    use std::mem::MaybeUninit;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
     let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     // SAFETY: handle is valid for the duration of the call and info points to writable storage
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };

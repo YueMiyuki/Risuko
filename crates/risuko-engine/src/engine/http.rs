@@ -3123,6 +3123,7 @@ async fn run_multi_chunk(
     let queue = Arc::new(queue);
 
     let file = {
+        super::part_claim::writing(part_path);
         let f = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -4348,6 +4349,7 @@ struct SingleBody<'a> {
 
 impl SingleBody<'_> {
     async fn open_part(&mut self, write_offset: u64, stale: bool) -> Result<(), String> {
+        super::part_claim::writing(self.part_path);
         let file = fs::OpenOptions::new()
             .create(true)
             .write(true)

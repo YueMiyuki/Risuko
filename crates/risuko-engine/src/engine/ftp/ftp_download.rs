@@ -128,6 +128,7 @@ macro_rules! ftp_transfer {
                 tracing::info!("Resuming FTP download from byte {resume_offset}");
             }
 
+            crate::engine::part_claim::writing($part_path);
             let raw_file = if resume_offset > 0 {
                 tokio::fs::OpenOptions::new()
                     .write(true)

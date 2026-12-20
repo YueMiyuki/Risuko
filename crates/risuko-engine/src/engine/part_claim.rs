@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -14,17 +14,35 @@ pub(crate) const RESERVED_PARTS_OPTION: &str = "risuko-reserved-parts";
 
 pub(crate) struct PartClaim {
     key: PathBuf,
-    made: Option<PathBuf>,
+    made: Option<MadePart>,
 }
 
-static ACTIVE_PARTS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+struct MadePart {
+    path: PathBuf,
+    id: Option<super::rpc_paths::FileIdentity>,
+}
 
-pub fn is_part_claimed(path: &Path) -> bool {
-    let key = claim_key(path);
+type HasWriter = bool;
+
+static ACTIVE_PARTS: LazyLock<Mutex<HashMap<PathBuf, HasWriter>>> = LazyLock::new(Default::default);
+
+fn active_parts() -> std::sync::MutexGuard<'static, HashMap<PathBuf, HasWriter>> {
     ACTIVE_PARTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(&key)
+}
+
+pub fn is_part_claimed(path: &Path) -> bool {
+    let key = claim_key(path);
+    active_parts().contains_key(&key)
+}
+
+// A first write can still be on its way when its claim is let go, so a staging file that has had a writer stays even while it is empty
+pub(crate) fn writing(part_path: &Path) {
+    let key = claim_key(part_path);
+    if let Some(has_writer) = active_parts().get_mut(&key) {
+        *has_writer = true;
+    }
 }
 
 fn fold_component(name: &std::ffi::OsStr) -> std::ffi::OsString {
@@ -87,15 +105,14 @@ fn claim_key(path: &Path) -> PathBuf {
 impl PartClaim {
     pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
         let key = claim_key(path);
-        let mut active = ACTIVE_PARTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !active.insert(key.clone()) {
+        let mut active = active_parts();
+        if active.contains_key(&key) {
             return Err(format!(
                 "Another active download is already writing {}",
                 path.display()
             ));
         }
+        active.insert(key.clone(), false);
         Ok(Self { key, made: None })
     }
 
@@ -106,7 +123,12 @@ impl PartClaim {
             .create_new(true)
             .open(part_path);
         match made {
-            Ok(_) => self.made = Some(part_path.to_path_buf()),
+            Ok(file) => {
+                self.made = Some(MadePart {
+                    path: part_path.to_path_buf(),
+                    id: super::rpc_paths::identity_of(&file),
+                });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return None,
             // Where no file can be made yet, as in a folder the download has still to make, the claim stands without one
             Err(_) => {}
@@ -115,18 +137,26 @@ impl PartClaim {
     }
 }
 
+impl MadePart {
+    // The name can have gone to another program's file once this one's was given its own, and that one is not the claim's to remove
+    fn is_still_empty(&self) -> bool {
+        let empty = |part: std::fs::Metadata| part.is_file() && part.len() == 0;
+        std::fs::symlink_metadata(&self.path).is_ok_and(empty)
+            && self.id.is_some()
+            && super::rpc_paths::file_identity(&self.path) == self.id
+    }
+}
+
 impl Drop for PartClaim {
     fn drop(&mut self) {
-        // What was made for the claim and never written goes with it, before another download can claim the name
-        let unwritten = |made: &PathBuf| std::fs::metadata(made).is_ok_and(|part| part.len() == 0);
-        if let Some(made) = self.made.take().filter(unwritten) {
-            let _ = std::fs::remove_file(&made);
-            super::resume_meta::delete(&made);
+        let has_writer = active_parts().get(&self.key).copied().unwrap_or(false);
+        // What was made for the claim and never opened to write goes with it, before another download can claim the name
+        let unused = |made: &MadePart| !has_writer && made.is_still_empty();
+        if let Some(made) = self.made.take().filter(unused) {
+            let _ = std::fs::remove_file(&made.path);
+            super::resume_meta::delete(&made.path);
         }
-        ACTIVE_PARTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.key);
+        active_parts().remove(&self.key);
     }
 }
 
@@ -350,6 +380,27 @@ mod tests {
         let nowhere = dir_path.join("not-made-yet").join("file.1.bin.part");
         let claim = PartClaim::acquire(&nowhere).unwrap();
         assert!(claim.making(&nowhere).is_some());
+    }
+
+    #[test]
+    fn a_made_file_with_a_writer_or_another_in_its_place_outlives_the_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("file.bin.part");
+
+        let claim = PartClaim::acquire(&part).unwrap().making(&part).unwrap();
+        writing(&part);
+        drop(claim);
+        assert!(part.exists(), "a first write may still be on its way");
+        std::fs::remove_file(&part).unwrap();
+
+        let claim = PartClaim::acquire(&part).unwrap().making(&part).unwrap();
+        std::fs::rename(&part, dir.path().join("file.bin")).unwrap();
+        std::fs::write(&part, b"").unwrap();
+        drop(claim);
+        assert!(part.exists(), "another program's file took the name");
+
+        writing(&part);
+        assert!(!is_part_claimed(&part));
     }
 
     #[tokio::test(start_paused = true)]

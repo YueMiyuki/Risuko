@@ -486,6 +486,7 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         .handle
         .into();
 
+    crate::engine::part_claim::writing(part_path);
     let raw_file = if resume_offset > 0 {
         tokio::fs::OpenOptions::new()
             .write(true)

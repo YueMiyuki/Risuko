@@ -272,7 +272,13 @@ pub(crate) fn files_made(owned: &OwnedFiles) -> Vec<OwnedFile> {
     let owned = owned.lock();
     let made = owned.iter().enumerate();
     made.filter_map(|(index, id)| Some((index as u32, (*id)?)))
+        .filter(|&(_, id)| tells_apart(id))
         .collect()
+}
+
+// On Windows the second number is the volume's, which every file on it shares
+fn tells_apart(id: FileId) -> bool {
+    id.0 != 0 || (cfg!(unix) && id.1 != 0)
 }
 
 // A birth is shared by files made in one clock tick, so the number counts too where it stays with a file for life
@@ -346,10 +352,12 @@ pub(crate) fn file_id(file: &std::fs::File) -> io::Result<FileId> {
     Ok((number, u64::from(found.dwVolumeSerialNumber)))
 }
 
-// What a file system does not tell about a file gives no reason to refuse the one found
+// What a file system does not tell about a file gives no reason to refuse the one found. A file it tells nothing of is known only to the run that made it, and is not handed to a later one
 fn is_same_file(made: FileId, found: FileId) -> bool {
     let agrees = |made: u64, found: u64| made == 0 || found == 0 || made == found;
-    agrees(made.0, found.0) && agrees(made.1, found.1)
+    let shown = |made: u64, found: u64| made != 0 && made == found;
+    let known = shown(made.0, found.0) || (cfg!(unix) && shown(made.1, found.1));
+    agrees(made.0, found.0) && agrees(made.1, found.1) && (known || !tells_apart(made))
 }
 
 fn another_file() -> io::Error {
@@ -538,7 +546,7 @@ impl FilesystemStorage {
     pub fn with_owned_files(self, made: &[OwnedFile]) -> Self {
         {
             let mut slots = self.owned_files.lock();
-            for &(index, id) in made {
+            for &(index, id) in made.iter().filter(|(_, id)| tells_apart(*id)) {
                 if let Some(slot) = slots.get_mut(index as usize) {
                     *slot = Some(id);
                 }
@@ -1424,7 +1432,12 @@ mod tests {
         assert!(!is_same_file((5, 9), (6, 9)), "a number given out again");
         assert!(is_same_file((5, 0), (5, 9)), "saved before numbers counted");
         assert!(is_same_file((0, 9), (5, 9)));
-        assert!(is_same_file((0, 0), (5, 9)));
+        assert!(is_same_file((0, 0), (5, 9)), "made in this run");
+        assert!(
+            !is_same_file((5, 0), (0, 9)),
+            "nothing it told is found again"
+        );
+        assert_eq!(tells_apart((0, 9)), cfg!(unix));
 
         let tmp = tempfile::tempdir().unwrap();
         let made = |name: &str| {
@@ -1445,7 +1458,11 @@ mod tests {
         let first = FilesystemStorage::new(&meta.info, &root).with_allow_existing_files(false);
         first.preallocate().await.unwrap();
         let made = files_made(&first.owned_files());
-        assert_eq!(made.len(), 2);
+        let told = tells_apart(file_id(&std::fs::File::open(root.join("a.txt")).unwrap()).unwrap());
+        assert_eq!(made.len(), if told { 2 } else { 0 });
+        if !told {
+            return;
+        }
         drop(first);
         let resumed = || {
             FilesystemStorage::new(&meta.info, &root)
@@ -1475,6 +1492,22 @@ mod tests {
         let found = file_id(&std::fs::File::open(&place).unwrap()).unwrap();
         assert!(is_same_file(remembered, found));
         assert!(!is_same_file(made[0].1, found));
+    }
+
+    #[test]
+    fn a_file_nothing_tells_apart_is_not_handed_to_a_later_run() {
+        let slots: OwnedFiles = Arc::new(Mutex::new(vec![Some((0, 0)), Some((5, 0)), None]));
+        assert_eq!(files_made(&slots), vec![(1, (5, 0))]);
+
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let later = |made: FileId| {
+            FilesystemStorage::new(&meta.info, tmp.path())
+                .with_allow_existing_files(false)
+                .with_owned_files(&[(0, made)])
+        };
+        assert!(!later((0, 0)).owns_a_file());
+        assert!(later((5, 0)).owns_a_file());
     }
 
     #[cfg(unix)]
