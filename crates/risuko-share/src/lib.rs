@@ -32,6 +32,7 @@ use iroh_blobs::{
     BlobFormat, BlobsProtocol, Hash, HashAndFormat,
 };
 use n0_future::StreamExt;
+use risuko_util::rename::{is_existing_entry_error, rename_noreplace, NoReplace};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -2629,134 +2630,6 @@ impl Drop for StagingDir {
     }
 }
 
-fn is_existing_entry_error(err: &io::Error, path: &Path) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::AlreadyExists | io::ErrorKind::IsADirectory
-    ) || (err.kind() == io::ErrorKind::PermissionDenied && std::fs::symlink_metadata(path).is_ok())
-}
-
-enum RenameNoReplace {
-    Renamed,
-    Exists,
-    Unsupported,
-}
-
-fn try_rename_noreplace(src: &Path, dst: &Path) -> io::Result<RenameNoReplace> {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        const RENAME_EXCL: libc::c_uint = 0x0000_0004;
-        extern "C" {
-            fn renamex_np(
-                from: *const libc::c_char,
-                to: *const libc::c_char,
-                flags: libc::c_uint,
-            ) -> libc::c_int;
-        }
-
-        let src_c = CString::new(src.as_os_str().as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in source path")
-        })?;
-        let dst_c = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in target path")
-        })?;
-        // SAFETY: both CStrings are valid NUL-terminated paths for the duration of the call
-        let rc = unsafe { renamex_np(src_c.as_ptr(), dst_c.as_ptr(), RENAME_EXCL) };
-        if rc == 0 {
-            return Ok(RenameNoReplace::Renamed);
-        }
-        let err = io::Error::last_os_error();
-        if is_existing_entry_error(&err, dst) {
-            return Ok(RenameNoReplace::Exists);
-        }
-        if err.raw_os_error().is_some_and(|code| {
-            code == libc::ENOTSUP
-                || code == libc::EOPNOTSUPP
-                || code == libc::ENOSYS
-                || code == libc::EINVAL
-        }) {
-            return Ok(RenameNoReplace::Unsupported);
-        }
-        Err(err)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        const RENAME_NOREPLACE: libc::c_uint = 1;
-
-        let src_c = CString::new(src.as_os_str().as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in source path")
-        })?;
-        let dst_c = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "interior NUL in target path")
-        })?;
-        // SAFETY: both CStrings are valid NUL-terminated paths for the duration of the syscall
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                src_c.as_ptr(),
-                libc::AT_FDCWD,
-                dst_c.as_ptr(),
-                RENAME_NOREPLACE,
-            )
-        };
-        if rc == 0 {
-            return Ok(RenameNoReplace::Renamed);
-        }
-        let err = io::Error::last_os_error();
-        if is_existing_entry_error(&err, dst) {
-            return Ok(RenameNoReplace::Exists);
-        }
-        if err.raw_os_error().is_some_and(|code| {
-            code == libc::EINVAL
-                || code == libc::ENOSYS
-                || code == libc::ENOTSUP
-                || code == libc::EOPNOTSUPP
-        }) {
-            return Ok(RenameNoReplace::Unsupported);
-        }
-        Err(err)
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-        let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: both UTF-16 slices are NUL-terminated for the duration of MoveFileExW
-        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
-        if ok != 0 {
-            return Ok(RenameNoReplace::Renamed);
-        }
-        let err = io::Error::last_os_error();
-        if is_existing_entry_error(&err, dst) {
-            return Ok(RenameNoReplace::Exists);
-        }
-        Err(err)
-    }
-
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "linux",
-        target_os = "android",
-        target_os = "windows"
-    )))]
-    {
-        let _ = (src, dst);
-        Ok(RenameNoReplace::Unsupported)
-    }
-}
-
 fn copy_reader_with_cancel(
     src: &mut std::fs::File,
     dst: &mut std::fs::File,
@@ -2787,9 +2660,9 @@ fn probe_atomic_noreplace_in_dir(stage_dir: &Path) -> io::Result<()> {
     );
     let result = match std::fs::hard_link(&probe_src, &probe_dst) {
         Ok(()) => Ok(()),
-        Err(_) => match try_rename_noreplace(&probe_src, &probe_dst) {
-            Ok(RenameNoReplace::Renamed | RenameNoReplace::Exists) => Ok(()),
-            Ok(RenameNoReplace::Unsupported) => Err(io::Error::new(
+        Err(_) => match rename_noreplace(&probe_src, &probe_dst) {
+            Ok(NoReplace::Renamed | NoReplace::Exists) => Ok(()),
+            Ok(NoReplace::Unsupported) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
                     "destination filesystem does not support atomic no-replace publication in {}",
@@ -2841,11 +2714,11 @@ fn try_publish_file_fallback_inner(
     if cancel.is_some_and(CancelSignal::is_cancelled) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
-    match try_rename_noreplace(staged_path, candidate) {
-        Ok(RenameNoReplace::Renamed) => Ok(true),
-        Ok(RenameNoReplace::Exists) => Ok(false),
+    match rename_noreplace(staged_path, candidate) {
+        Ok(NoReplace::Renamed) => Ok(true),
+        Ok(NoReplace::Exists) => Ok(false),
         Err(err) => Err(err),
-        Ok(RenameNoReplace::Unsupported) => Err(io::Error::new(
+        Ok(NoReplace::Unsupported) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(
                 "destination filesystem does not support atomic no-replace publication for {}",

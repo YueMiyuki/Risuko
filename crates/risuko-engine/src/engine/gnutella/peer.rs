@@ -10,21 +10,13 @@ pub(crate) async fn finalize_part(
     out_path: &Path,
     auto_rename: bool,
 ) -> Result<PathBuf, GnutellaError> {
-    let (final_path, reserved) = match (auto_rename, out_path.parent(), out_path.file_name()) {
-        (true, Some(dir), Some(name)) => (
-            crate::engine::util::reserve_unique_path(dir, &name.to_string_lossy())
-                .map_err(GnutellaError::Network)?,
-            true,
-        ),
-        _ => (out_path.to_path_buf(), false),
-    };
-    if let Err(e) = tokio::fs::rename(part_path, &final_path).await {
-        if reserved {
-            let _ = tokio::fs::remove_file(&final_path).await;
-        }
-        return Err(e.into());
+    if let (true, Some(dir), Some(name)) = (auto_rename, out_path.parent(), out_path.file_name()) {
+        let name = name.to_string_lossy();
+        return crate::engine::util::rename_to_unique_path(part_path, dir, &name)
+            .map_err(GnutellaError::Network);
     }
-    Ok(final_path)
+    tokio::fs::rename(part_path, out_path).await?;
+    Ok(out_path.to_path_buf())
 }
 
 pub(crate) fn part_path_for(out_path: &Path) -> PathBuf {

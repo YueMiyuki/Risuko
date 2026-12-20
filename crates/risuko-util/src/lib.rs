@@ -5,6 +5,7 @@ pub mod io;
 pub mod limiter;
 pub mod net;
 pub mod rc4;
+pub mod rename;
 pub mod sync;
 pub mod time;
 pub mod uuid;

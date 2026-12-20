@@ -754,18 +754,12 @@ pub(super) fn finalize_download(
     } else {
         filename.to_string()
     };
-    let final_path = if auto_rename {
-        crate::engine::util::reserve_unique_path(dir_path, &final_name)?
-    } else {
-        dir_path.join(&final_name)
-    };
+    if auto_rename {
+        return crate::engine::util::rename_to_unique_path(part_path, dir_path, &final_name);
+    }
+    let final_path = dir_path.join(&final_name);
     if part_path != final_path {
-        if let Err(e) = fs::rename(part_path, &final_path) {
-            if auto_rename {
-                let _ = fs::remove_file(&final_path);
-            }
-            return Err(format!("Failed to rename: {e}"));
-        }
+        fs::rename(part_path, &final_path).map_err(|e| format!("Failed to rename: {e}"))?;
     }
     Ok(final_path)
 }

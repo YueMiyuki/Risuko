@@ -17,20 +17,22 @@ pub(crate) fn atomic_saturating_sub(counter: &std::sync::atomic::AtomicU64, amou
     }
 }
 
-pub(crate) fn reserve_unique_path(
-    dir: &std::path::Path,
-    name: &str,
-) -> Result<std::path::PathBuf, String> {
+fn numbered_paths<'a>(
+    dir: &'a std::path::Path,
+    name: &'a str,
+) -> impl Iterator<Item = std::path::PathBuf> + 'a {
     let (stem, ext) = match name.rfind('.') {
         Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
         _ => (name, ""),
     };
-    for n in 0u32.. {
-        let candidate = if n == 0 {
-            dir.join(name)
-        } else {
-            dir.join(format!("{stem}.{n}{ext}"))
-        };
+    (0u32..).map(move |n| match n {
+        0 => dir.join(name),
+        n => dir.join(format!("{stem}.{n}{ext}")),
+    })
+}
+
+fn reserve_unique_path(dir: &std::path::Path, name: &str) -> Result<std::path::PathBuf, String> {
+    for candidate in numbered_paths(dir, name) {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -42,6 +44,44 @@ pub(crate) fn reserve_unique_path(
         }
     }
     Err("Failed to reserve output filename".to_string())
+}
+
+// The rename itself refuses a name that is taken. A name taken first with an empty file would keep that file if the engine were killed before the rename
+fn renamed_unless_taken(
+    from: &std::path::Path,
+    dir: &std::path::Path,
+    name: &str,
+) -> Option<std::path::PathBuf> {
+    use risuko_util::rename::{rename_noreplace, NoReplace};
+    // An app on Android is killed over a system call its sandbox does not list, and this one is not known to be listed on every version
+    if cfg!(target_os = "android") {
+        return None;
+    }
+    for candidate in numbered_paths(dir, name) {
+        match rename_noreplace(from, &candidate) {
+            Ok(NoReplace::Renamed) => return Some(candidate),
+            Ok(NoReplace::Exists) => {}
+            Ok(NoReplace::Unsupported) | Err(_) => return None,
+        }
+    }
+    None
+}
+
+pub(crate) fn rename_to_unique_path(
+    from: &std::path::Path,
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(renamed) = renamed_unless_taken(from, dir, name) {
+        return Ok(renamed);
+    }
+    // Not every filesystem renames that way, and there the name is taken first
+    let reserved = reserve_unique_path(dir, name)?;
+    if let Err(e) = std::fs::rename(from, &reserved) {
+        let _ = std::fs::remove_file(&reserved);
+        return Err(format!("Failed to rename: {e}"));
+    }
+    Ok(reserved)
 }
 
 pub(crate) fn is_cross_device_error(e: &std::io::Error) -> bool {
@@ -127,7 +167,26 @@ pub(crate) fn redact_urls(raw: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_url, redact_urls};
+    use super::{redact_url, redact_urls, rename_to_unique_path, renamed_unless_taken};
+
+    #[test]
+    fn a_finished_file_takes_a_name_nothing_has_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path();
+        std::fs::write(dir_path.join("a.bin"), b"theirs").unwrap();
+        let part = dir_path.join("a.bin.part");
+        std::fs::write(&part, b"ours").unwrap();
+
+        let renamed = renamed_unless_taken(&part, dir_path, "a.bin");
+        assert_eq!(renamed, Some(dir_path.join("a.1.bin")));
+        assert_eq!(std::fs::read(dir_path.join("a.bin")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(dir_path.join("a.1.bin")).unwrap(), b"ours");
+        assert!(!part.exists());
+
+        assert!(rename_to_unique_path(&part, dir_path, "a.bin").is_err());
+        let left = std::fs::read_dir(dir_path).unwrap().count();
+        assert_eq!(left, 2, "a file that is gone leaves nothing in its name");
+    }
 
     #[test]
     fn redact_url_strips_user_info_query_and_fragment() {

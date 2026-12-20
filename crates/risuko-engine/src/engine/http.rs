@@ -4952,22 +4952,13 @@ fn finalize_download(
     } else {
         filename.to_string()
     };
-    // Taken before the rename, as a name only found free could be somebody else's file by then
-    let final_path = if auto_rename {
-        super::util::reserve_unique_path(dir_path, &final_name)?
-    } else {
-        dir_path.join(&final_name)
-    };
-    tracing::debug!(
-        "finalize_download: part_path={part_path:?}, filename={filename:?}, final_path={final_path:?}"
-    );
+    tracing::debug!("finalize_download: part_path={part_path:?}, filename={filename:?}");
+    if auto_rename {
+        return super::util::rename_to_unique_path(part_path, dir_path, &final_name);
+    }
+    let final_path = dir_path.join(&final_name);
     if part_path != final_path {
-        if let Err(e) = fs::rename(part_path, &final_path) {
-            if auto_rename {
-                let _ = fs::remove_file(&final_path);
-            }
-            return Err(format!("Failed to rename: {e}"));
-        }
+        fs::rename(part_path, &final_path).map_err(|e| format!("Failed to rename: {e}"))?;
     }
     Ok(final_path)
 }
