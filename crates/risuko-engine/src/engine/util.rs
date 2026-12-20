@@ -1,3 +1,4 @@
+use risuko_util::rename::NoReplace;
 pub(crate) use risuko_util::{now_ms, now_secs, safe_filename};
 
 pub(crate) const ERROR_SNIPPET_BYTES: usize = 512;
@@ -46,25 +47,37 @@ fn reserve_unique_path(dir: &std::path::Path, name: &str) -> Result<std::path::P
     Err("Failed to reserve output filename".to_string())
 }
 
+// An app on Android is killed over a system call its sandbox does not list, and the one behind this rename is not known to be listed on every version
+fn rename_noreplace(from: &std::path::Path, to: &std::path::Path) -> NoReplace {
+    if cfg!(target_os = "android") {
+        return NoReplace::Unsupported;
+    }
+    risuko_util::rename::rename_noreplace(from, to).unwrap_or(NoReplace::Unsupported)
+}
+
 // The rename itself refuses a name that is taken. A name taken first with an empty file would keep that file if the engine were killed before the rename
 fn renamed_unless_taken(
     from: &std::path::Path,
     dir: &std::path::Path,
     name: &str,
 ) -> Option<std::path::PathBuf> {
-    use risuko_util::rename::{rename_noreplace, NoReplace};
-    // An app on Android is killed over a system call its sandbox does not list, and this one is not known to be listed on every version
-    if cfg!(target_os = "android") {
-        return None;
-    }
     for candidate in numbered_paths(dir, name) {
         match rename_noreplace(from, &candidate) {
-            Ok(NoReplace::Renamed) => return Some(candidate),
-            Ok(NoReplace::Exists) => {}
-            Ok(NoReplace::Unsupported) | Err(_) => return None,
+            NoReplace::Renamed => return Some(candidate),
+            NoReplace::Exists => {}
+            NoReplace::Unsupported => return None,
         }
     }
     None
+}
+
+// Where the rename cannot refuse a taken name itself, the name is looked at first
+pub(crate) fn rename_to_free_name(from: &std::path::Path, to: &std::path::Path) -> bool {
+    match rename_noreplace(from, to) {
+        NoReplace::Renamed => true,
+        NoReplace::Exists => false,
+        NoReplace::Unsupported => !to.exists() && std::fs::rename(from, to).is_ok(),
+    }
 }
 
 pub(crate) fn rename_to_unique_path(
@@ -167,7 +180,23 @@ pub(crate) fn redact_urls(raw: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_url, redact_urls, rename_to_unique_path};
+    use super::{redact_url, redact_urls, rename_to_free_name, rename_to_unique_path};
+
+    #[test]
+    fn a_file_is_not_renamed_to_a_name_that_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("staged"), dir.path().join("a.bin.part"));
+        std::fs::write(&from, b"ours").unwrap();
+        std::fs::write(&to, b"theirs").unwrap();
+        assert!(!rename_to_free_name(&from, &to));
+        assert_eq!(std::fs::read(&to).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(&from).unwrap(), b"ours");
+
+        std::fs::remove_file(&to).unwrap();
+        assert!(rename_to_free_name(&from, &to));
+        assert_eq!(std::fs::read(&to).unwrap(), b"ours");
+        assert!(!from.exists());
+    }
 
     #[cfg(not(target_os = "android"))]
     #[test]

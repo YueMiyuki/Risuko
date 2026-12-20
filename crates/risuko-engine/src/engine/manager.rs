@@ -9173,14 +9173,13 @@ fn flush_through(
         }
     }
     if !flushes {
-        let how = "the file is read-only, so it cannot be flushed";
-        return Err(std::io::Error::new(PermissionDenied, how));
+        return Ok(Finished::Changed);
     }
     // Asked for last, so a file that is fetched again leaves no flush of the old one in this run's name
     risuko_util::flush::order_for(&file, owner).map(|()| Finished::Whole)
 }
 
-// A file that may only be read is still looked at, so one that has changed is fetched again. One found whole cannot be flushed, which is an error
+// A file that may only be read is still looked at. One found whole cannot be flushed, so it does not pass for flushed either and a copy is fetched in its stead
 fn open_to_flush(path: &Path, to_write: bool) -> std::io::Result<(std::fs::File, bool)> {
     let mut how = std::fs::OpenOptions::new();
     how.read(true).write(to_write);
@@ -12048,21 +12047,19 @@ mod tests {
         );
         let go = CancellationToken::new();
         let whole = flush_through(&path, true, 3, None, "1:gm", &go);
-        let denied = std::io::ErrorKind::PermissionDenied;
         match whole {
             Ok(Finished::Whole) => assert!(writable, "passed without a flush"),
-            Err(e) => assert!(!writable && e.kind() == denied, "{e}"),
-            Ok(_) => panic!("the file is as it was"),
+            Ok(Finished::Changed) => assert!(!writable, "the file is as it was"),
+            Ok(Finished::Stopped) | Err(_) => panic!("nothing stopped it"),
         }
         let cut_short = flush_through(&path, true, 4, None, "1:gm", &go);
         assert!(matches!(cut_short, Ok(Finished::Changed)));
         let asked = keep_finished(&path, 3, None, "1:gm", &go).await;
-        if cfg!(windows) {
-            let why = asked.unwrap_err();
-            assert!(why.starts_with("Sync failed"), "{why}");
-        } else {
-            assert_eq!(asked, Ok(true));
-        }
+        assert_eq!(
+            asked,
+            Ok(!cfg!(windows)),
+            "Windows flushes only what it may write"
+        );
         assert_eq!(keep_finished(&path, 4, None, "1:gm", &go).await, Ok(false));
         std::fs::set_permissions(&path, before).unwrap();
         assert_eq!(keep_finished(&path, 3, None, "1:gm", &go).await, Ok(true));

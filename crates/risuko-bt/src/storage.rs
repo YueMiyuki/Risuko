@@ -1413,6 +1413,10 @@ mod tests {
     }
 
     // A file made at once can share a birth, and a path made again can get the old number, so this waits for one that differs
+    fn is_told_apart(file: &Path) -> bool {
+        tells_apart(file_id(&std::fs::File::open(file).unwrap()).unwrap())
+    }
+
     fn put_another_file_at(place: &Path, made: FileId) -> bool {
         for _ in 0..10_000 {
             std::fs::write(place, b"someone else's").unwrap();
@@ -1461,7 +1465,7 @@ mod tests {
         let first = FilesystemStorage::new(&meta.info, &root).with_allow_existing_files(false);
         first.preallocate().await.unwrap();
         let made = files_made(&first.owned_files());
-        let told = tells_apart(file_id(&std::fs::File::open(root.join("a.txt")).unwrap()).unwrap());
+        let told = is_told_apart(&root.join("a.txt"));
         assert_eq!(made.len(), if told { 2 } else { 0 });
         if !told {
             return;
@@ -1524,9 +1528,10 @@ mod tests {
         let first = FilesystemStorage::new(&meta.info, &root).with_allow_existing_files(false);
         first.preallocate().await.unwrap();
         let made = files_made(&first.owned_files());
-        if made.is_empty() {
+        if !is_told_apart(&root.join("a.txt")) {
             return;
         }
+        assert_eq!(made.len(), 2);
         drop(first);
         let resumed = || {
             FilesystemStorage::new(&meta.info, &root)
@@ -2764,9 +2769,10 @@ mod tests {
         storage.preallocate().await.unwrap();
         storage.write_at(0, &[7u8; 14]).await.unwrap();
         let run = root.join("run.sh");
-        let Some(&(_, made)) = files_made(&storage.owned_files()).get(1) else {
+        if !is_told_apart(&run) {
             return;
-        };
+        }
+        let made = files_made(&storage.owned_files())[1].1;
         std::fs::rename(&run, root.join("moved away")).unwrap();
         if !put_another_file_at(&run, made) {
             return;

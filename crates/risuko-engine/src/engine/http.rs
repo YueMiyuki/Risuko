@@ -4470,7 +4470,7 @@ fn write_whole_file(dir: &Path, chunks: &[Bytes], owner: Option<&str>) -> Result
 
 // A body that could not take its final name stays where the next attempt looks for it
 fn keep_as_partial(staged: TempFile, part_path: &Path, record: &ResumeMeta) {
-    if part_path.exists() || fs::rename(staged.path(), part_path).is_err() {
+    if !super::util::rename_to_free_name(staged.path(), part_path) {
         return;
     }
     staged.keep();
