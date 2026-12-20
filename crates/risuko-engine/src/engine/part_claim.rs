@@ -14,7 +14,6 @@ pub(crate) const RESERVED_PARTS_OPTION: &str = "risuko-reserved-parts";
 
 pub(crate) struct PartClaim {
     key: PathBuf,
-    made: Option<MadePart>,
 }
 
 struct MadePart {
@@ -22,11 +21,16 @@ struct MadePart {
     id: Option<super::rpc_paths::FileIdentity>,
 }
 
-type HasWriter = bool;
+#[derive(Default)]
+struct ActivePart {
+    has_writer: bool,
+    made: Option<MadePart>,
+}
 
-static ACTIVE_PARTS: LazyLock<Mutex<HashMap<PathBuf, HasWriter>>> = LazyLock::new(Default::default);
+static ACTIVE_PARTS: LazyLock<Mutex<HashMap<PathBuf, ActivePart>>> =
+    LazyLock::new(Default::default);
 
-fn active_parts() -> std::sync::MutexGuard<'static, HashMap<PathBuf, HasWriter>> {
+fn active_parts() -> std::sync::MutexGuard<'static, HashMap<PathBuf, ActivePart>> {
     ACTIVE_PARTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -40,9 +44,26 @@ pub fn is_part_claimed(path: &Path) -> bool {
 // A first write can still be on its way when its claim is let go, so a staging file that has had a writer stays even while it is empty
 pub(crate) fn writing(part_path: &Path) {
     let key = claim_key(part_path);
-    if let Some(has_writer) = active_parts().get_mut(&key) {
-        *has_writer = true;
+    if let Some(part) = active_parts().get_mut(&key) {
+        part.has_writer = true;
     }
+}
+
+// What was made for a claim and never opened to write gives the name up, to a body kept under it or along with the claim
+fn remove_unused_made(key: &Path) {
+    let made = active_parts()
+        .get_mut(key)
+        .filter(|part| !part.has_writer)
+        .and_then(|part| part.made.take());
+    if let Some(made) = made.filter(MadePart::is_still_empty) {
+        // The record goes first, while the file still keeps for this claim the name it is under
+        super::resume_meta::delete(&made.path);
+        let _ = std::fs::remove_file(&made.path);
+    }
+}
+
+pub(crate) fn clear_made(part_path: &Path) {
+    remove_unused_made(&claim_key(part_path));
 }
 
 fn fold_component(name: &std::ffi::OsStr) -> std::ffi::OsString {
@@ -105,7 +126,7 @@ fn claim_key(path: &Path) -> PathBuf {
 #[cfg(test)]
 pub(crate) fn has_writer(part_path: &Path) -> bool {
     let key = claim_key(part_path);
-    active_parts().get(&key).copied().unwrap_or(false)
+    active_parts().get(&key).is_some_and(|part| part.has_writer)
 }
 
 impl PartClaim {
@@ -118,22 +139,25 @@ impl PartClaim {
                 path.display()
             ));
         }
-        active.insert(key.clone(), false);
-        Ok(Self { key, made: None })
+        active.insert(key.clone(), ActivePart::default());
+        Ok(Self { key })
     }
 
     // A name only found free can be another program's file by the time it is written, so the file is made along with the claim
-    fn making(mut self, part_path: &Path) -> Option<Self> {
+    fn making(self, part_path: &Path) -> Option<Self> {
         let made = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(part_path);
         match made {
             Ok(file) => {
-                self.made = Some(MadePart {
+                let made = MadePart {
                     path: part_path.to_path_buf(),
                     id: super::rpc_paths::identity_of(&file),
-                });
+                };
+                if let Some(part) = active_parts().get_mut(&self.key) {
+                    part.made = Some(made);
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return None,
             // Where no file can be made yet, as in a folder the download has still to make, the claim stands without one
@@ -155,14 +179,8 @@ impl MadePart {
 
 impl Drop for PartClaim {
     fn drop(&mut self) {
-        let has_writer = active_parts().get(&self.key).copied().unwrap_or(false);
-        // What was made for the claim and never opened to write goes with it, before another download can claim the name
-        let unused = |made: &MadePart| !has_writer && made.is_still_empty();
-        if let Some(made) = self.made.take().filter(unused) {
-            // The record goes first, while the file still keeps for this claim the name it is under
-            super::resume_meta::delete(&made.path);
-            let _ = std::fs::remove_file(&made.path);
-        }
+        // The file goes before another download can claim the name
+        remove_unused_made(&self.key);
         active_parts().remove(&self.key);
     }
 }

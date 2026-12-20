@@ -4470,6 +4470,8 @@ fn write_whole_file(dir: &Path, chunks: &[Bytes], owner: Option<&str>) -> Result
 
 // A body that could not take its final name stays where the next attempt looks for it
 fn keep_as_partial(staged: TempFile, part_path: &Path, record: &ResumeMeta) {
+    // The empty file made along with the claim would hold the name against the body
+    super::part_claim::clear_made(part_path);
     if !super::util::rename_to_free_name(staged.path(), part_path) {
         return;
     }
@@ -6113,6 +6115,42 @@ mod tests {
             assert_eq!(part_path.exists(), sent);
             assert_eq!(resume_meta::load(&part_path).is_some(), sent);
         }
+    }
+
+    #[tokio::test]
+    async fn a_body_kept_as_a_partial_takes_the_place_of_the_file_made_for_its_claim() {
+        use crate::engine::part_claim::{claim_or_rename, PartClaim, RESERVED_PARTS_OPTION};
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("out.bin.part");
+        let mut options = serde_json::Map::new();
+        let reserved = serde_json::json!([part_path.to_string_lossy()]);
+        options.insert(RESERVED_PARTS_OPTION.into(), reserved);
+        let record = ResumeMeta {
+            etag: Some("\"v1\"".to_string()),
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let body = [Bytes::from_static(b"the whole body")];
+
+        let claimed = claim_or_rename(dir.path(), "out.bin", &part_path, &options, true, &cancel);
+        let (claim, _) = claimed.await.unwrap();
+        assert_eq!(std::fs::metadata(&part_path).unwrap().len(), 0);
+        let staged = write_whole_file(dir.path(), &body, None).unwrap();
+        keep_as_partial(staged, &part_path, &record);
+        drop(claim);
+        assert_eq!(std::fs::read(&part_path).unwrap(), b"the whole body");
+        assert_eq!(resume_meta::load(&part_path), Some(record.clone()));
+
+        let of_another = dir.path().join("other.bin.part");
+        std::fs::write(&of_another, b"").unwrap();
+        let claim = PartClaim::acquire(&of_another).unwrap();
+        let staged = write_whole_file(dir.path(), &body, None).unwrap();
+        keep_as_partial(staged, &of_another, &record);
+        drop(claim);
+        assert_eq!(std::fs::read(&of_another).unwrap(), b"");
+        assert!(resume_meta::load(&of_another).is_none());
+        let left = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left, 3, "the body that found no name is not left behind");
     }
 
     #[tokio::test]
