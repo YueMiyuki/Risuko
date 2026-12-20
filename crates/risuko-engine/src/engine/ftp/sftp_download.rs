@@ -14,8 +14,8 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use super::ftp_download::{
-    claim_output, host_port, http_proxy_from_options, option_str, read_timeout_from_options,
-    retry_transient,
+    claim_output, host_port, http_proxy_from_options, option_str, publish,
+    read_timeout_from_options, retry_transient,
 };
 use super::{is_pasted_private_key, FtpUri};
 use crate::engine::resume_meta::{self, ResumeMeta};
@@ -264,6 +264,7 @@ pub async fn run_sftp_download(
     global_limiter: Arc<SpeedLimiter>,
     task_limiter: Arc<SpeedLimiter>,
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
+    flush_owner: Option<&str>,
 ) -> Result<PathBuf, String> {
     tracing::info!(
         "Starting SFTP download: host={}, path={}",
@@ -323,18 +324,7 @@ pub async fn run_sftp_download(
     };
     retry_transient(options, &cancel_token, || sftp_attempt(&job)).await?;
 
-    crate::engine::http::verify_checksum_option(&output.part_path, options).await?;
-    if cancel_token.is_cancelled() {
-        return Err("Download cancelled".to_string());
-    }
-
-    let final_path = super::ftp_download::finalize_download(
-        &output.part_path,
-        &output.filename,
-        dir_path,
-        output.auto_rename,
-    )?;
-    resume_meta::delete(&output.part_path);
+    let final_path = publish(&output, dir_path, options, &cancel_token, flush_owner).await?;
     tracing::info!("SFTP download complete: {}", final_path.display());
     Ok(final_path)
 }

@@ -4502,6 +4502,7 @@ impl TaskManager {
                                 gl,
                                 tl,
                                 spec.adopted,
+                                Some(&owner),
                             )
                             .await;
                             match fetched {
@@ -5105,6 +5106,7 @@ impl TaskManager {
                 global_limiter,
                 task_speed_limiter,
                 adopted_filename,
+                Some(&flush_owner(&gid, worker_epoch)),
             )
             .await;
 
@@ -11092,18 +11094,46 @@ mod tests {
             "and not in the file"
         );
         assert_eq!(loaded.files[3].path, list.files[3].path);
-        let somebodys = dir.path().join("3.part.part");
-        std::fs::write(&somebodys, b"theirs").unwrap();
-        let bytes = SessionManager::encode(std::slice::from_ref(&list)).unwrap();
-        let all: Value = serde_json::from_slice(&bytes).unwrap();
-        let older_stages_in = all["tasks"][0]["files"][3]["path"].as_str().unwrap();
-        assert_eq!(
-            older_stages_in, list.files[3].path,
-            "nor in a file of theirs"
-        );
+        let handed_over = |list: &DownloadTask| -> (String, Value) {
+            let bytes = SessionManager::encode(std::slice::from_ref(list)).unwrap();
+            let all: Value = serde_json::from_slice(&bytes).unwrap();
+            let file = &all["tasks"][0]["files"][3];
+            let path = Path::new(file["path"].as_str().unwrap())
+                .file_name()
+                .unwrap();
+            let name = path.to_string_lossy().into_owned();
+            (name, file["completedLength"].clone())
+        };
+        let mut theirs = vec![dir.path().join("3.part.part")];
+        std::fs::write(&theirs[0], b"theirs").unwrap();
+        #[cfg(unix)]
+        {
+            theirs.push(dir.path().join("3.1.part.part"));
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), &theirs[1]).unwrap();
+        }
+        let free = format!("3.{}.part.part", theirs.len());
+        let nor_theirs = "nor in a file of theirs, or where a link of theirs leads";
+        assert_eq!(handed_over(&list), (free, "0".into()), "{nor_theirs}");
         let (_, _, reloaded) = saved(&list);
         assert_eq!(reloaded.files[3].path, list.files[3].path);
-        std::fs::remove_file(&somebodys).unwrap();
+        for n in theirs.len()..=1000 {
+            theirs.push(dir.path().join(format!("3.{n}.part.part")));
+            std::fs::write(&theirs[n], b"").unwrap();
+        }
+        let its_own = ("3.part".to_string(), "3".into());
+        assert_eq!(
+            handed_over(&list),
+            its_own,
+            "and stays counted with no name left"
+        );
+        let (older_reads, _, reloaded) = saved(&list);
+        assert_eq!(older_reads, ["0", "1", "0", "3"]);
+        assert_eq!(reloaded.files[3].path, list.files[3].path);
+        assert_eq!(reloaded.files[3].completed_length, "3");
+        assert_eq!(reloaded.completed_length, 7);
+        for taken in theirs {
+            std::fs::remove_file(taken).unwrap();
+        }
         assert_eq!(renames, true);
         assert!(!loaded.options.contains_key(renaming) && loaded.unflushed_options.is_empty());
         let counted = |task: &DownloadTask| -> Vec<String> {
@@ -12253,6 +12283,71 @@ mod tests {
             assert!(fetched != changed && fetched != theirs, "{fetched:?}");
             assert_eq!(std::fs::read(&fetched).unwrap(), b"abc");
         }
+    }
+
+    // Has the file whole, which a download that holds every byte of it finds out without a transfer
+    async fn serve_ftp_file_of(len: u64, name: &str) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (asks, mut answers) = peer.split();
+                    let mut asks = BufReader::new(asks).lines();
+                    let _ = answers.write_all(b"220 ready\r\n").await;
+                    while let Ok(Some(asked)) = asks.next_line().await {
+                        let answer = match asked.split(' ').next() {
+                            Some("USER") => "230 in\r\n".to_string(),
+                            Some("TYPE") => "200 binary\r\n".to_string(),
+                            Some("SIZE") => format!("213 {len}\r\n"),
+                            Some("QUIT") => "221 bye\r\n".to_string(),
+                            _ => "502 not here\r\n".to_string(),
+                        };
+                        let _ = answers.write_all(answer.as_bytes()).await;
+                    }
+                });
+            }
+        });
+        format!("ftp://{at}/pub/{name}")
+    }
+
+    #[tokio::test]
+    async fn a_file_transfer_asks_for_its_flush_under_the_name_of_its_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("whole.bin.part"), b"abc").unwrap();
+        let mut task = make_task("gm", TaskStatus::Paused);
+        task.kind = TaskKind::Ftp;
+        task.uris = vec![serve_ftp_file_of(3, "whole.bin").await];
+        task.dir = dir.path().to_string_lossy().into_owned();
+
+        let mgr = make_test_manager(vec![task]);
+        let task = resumed_to_its_end(&mgr).await;
+        let why = &task.error_message;
+        assert_eq!(task.status, TaskStatus::Complete, "{why:?}");
+        assert_eq!(std::fs::read(dir.path().join("whole.bin")).unwrap(), b"abc");
+        let asked = http::ordered();
+        assert!(asked.contains(&flush_owner("gm", task.flush_attempt)));
+    }
+
+    #[tokio::test]
+    async fn a_file_of_a_list_that_is_transferred_asks_for_its_flush_as_well() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("1.bin.part"), b"abc").unwrap();
+        let mut files = vec![mk_metalink_file("1", 3, 0)];
+        files[0].path = dir.path().join("1.bin").to_string_lossy().into_owned();
+        files[0].uris[0].uri = serve_ftp_file_of(3, "1.bin").await;
+        let at = dir.path().to_string_lossy().into_owned();
+        let mut list = DownloadTask::new_metalink("gm".into(), at, None, Map::new(), files);
+        list.status = TaskStatus::Paused;
+
+        let mgr = make_test_manager(vec![list]);
+        let task = resumed_to_its_end(&mgr).await;
+        let why = &task.error_message;
+        assert_eq!(task.status, TaskStatus::Complete, "{why:?}");
+        assert_eq!(std::fs::read(dir.path().join("1.bin")).unwrap(), b"abc");
+        let asked = http::ordered();
+        assert!(asked.contains(&file_flush_owner("gm", task.flush_attempt, 0)));
     }
 
     #[tokio::test]

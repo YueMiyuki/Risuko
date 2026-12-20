@@ -286,6 +286,7 @@ pub async fn run_ftp_ftps_download(
     global_limiter: Arc<SpeedLimiter>,
     task_limiter: Arc<SpeedLimiter>,
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
+    flush_owner: Option<&str>,
 ) -> Result<PathBuf, String> {
     tracing::info!(
         "Starting FTP{} download: host={}, path={}",
@@ -356,11 +357,24 @@ pub async fn run_ftp_ftps_download(
     speed.store(0, Ordering::Relaxed);
     connections.store(0, Ordering::Relaxed);
 
+    let final_path = publish(&output, dir_path, options, &cancel_token, flush_owner).await?;
+    tracing::info!("FTP download complete: {}", final_path.display());
+    Ok(final_path)
+}
+
+pub(super) async fn publish(
+    output: &ClaimedOutput,
+    dir_path: &Path,
+    options: &Map<String, Value>,
+    cancel_token: &CancellationToken,
+    flush_owner: Option<&str>,
+) -> Result<PathBuf, String> {
     crate::engine::http::verify_checksum_option(&output.part_path, options).await?;
     if cancel_token.is_cancelled() {
         return Err("Download cancelled".to_string());
     }
-
+    // Nothing else flushes what a transfer wrote, and a download is not finished before it is on the disk
+    crate::engine::http::flush_part(&output.part_path, flush_owner).await?;
     let final_path = finalize_download(
         &output.part_path,
         &output.filename,
@@ -368,7 +382,6 @@ pub async fn run_ftp_ftps_download(
         output.auto_rename,
     )?;
     resume_meta::delete(&output.part_path);
-    tracing::info!("FTP download complete: {}", final_path.display());
     Ok(final_path)
 }
 
@@ -947,6 +960,36 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(named.part_path, dir.path().join("kept.iso.part"));
+    }
+
+    #[tokio::test]
+    async fn a_transfer_is_flushed_before_it_takes_its_name() {
+        use crate::engine::http::{ordered, REFUSED_ORDER};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let adopted = risuko_util::sync::Mutex::new(None);
+        let none = Map::new();
+        let claimed =
+            |remote: &'static str| claim_output(dir.path(), remote, "", &none, &cancel, &adopted);
+
+        let kept = claimed("/pub/kept.bin").await.unwrap();
+        fs::write(&kept.part_path, b"abc").unwrap();
+        let owner = "7:a-transfer-that-is-flushed";
+        let path = publish(&kept, dir.path(), &none, &cancel, Some(owner)).await;
+        assert_eq!(path.unwrap(), dir.path().join("kept.bin"));
+        assert!(ordered().iter().any(|asked| asked == owner));
+
+        let lost = claimed("/pub/lost.bin").await.unwrap();
+        fs::write(&lost.part_path, b"abc").unwrap();
+        let refused = format!("7:a-transfer-that-is-not{REFUSED_ORDER}");
+        let failed = publish(&lost, dir.path(), &none, &cancel, Some(&refused)).await;
+        assert!(failed.unwrap_err().starts_with("Sync failed"));
+        assert_eq!(fs::read(&lost.part_path).unwrap(), b"abc");
+        assert!(
+            !dir.path().join("lost.bin").exists(),
+            "named without a flush"
+        );
     }
 
     #[test]

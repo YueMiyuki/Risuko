@@ -331,6 +331,19 @@ impl SessionManager {
 }
 
 const STAGED: &str = ".part";
+const STAGING_NAMES_TRIED: u32 = 1000;
+
+// A name nothing has, where an engine that stages a file named .part in the file itself begins a fetch of its own
+fn unused_staging_name(path: &str) -> Option<String> {
+    let stem = path.strip_suffix(STAGED)?;
+    let numbered = (1..=STAGING_NAMES_TRIED).map(|n| format!("{stem}.{n}{STAGED}{STAGED}"));
+    let mut names = std::iter::once(format!("{path}{STAGED}")).chain(numbered);
+    // A link that leads nowhere has its name as well, and a fetch would write where it leads
+    names.find(|name| {
+        let found = std::fs::symlink_metadata(name);
+        matches!(found, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
 
 // An engine from before the flag skips a file its counters call finished, so a list that owes a flush is saved with those as not fetched
 fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTask> {
@@ -345,13 +358,18 @@ fn as_saved(task: &DownloadTask, owes: bool) -> std::borrow::Cow<'_, DownloadTas
         if len == 0 || counted < len {
             continue;
         }
+        // Such an engine stages a fetch in the file itself when its name ends in .part, so that one is saved under a name nothing has. What takes that name after the save is not seen
+        let named_staged = file.path.ends_with(STAGED);
+        let staged = unused_staging_name(&file.path).filter(|_| named_staged);
+        // With no such name the file stays counted, as a fetch of it would begin by emptying it
+        if named_staged && staged.is_none() {
+            continue;
+        }
         if file.selected != "false" {
             saved.completed_length = saved.completed_length.saturating_sub(counted);
         }
         file.completed_length = "0".to_string();
-        // Such an engine stages a fetch in the file itself when its name ends in .part, so that one is saved under the name it was staged in. Not when something has that name, and what takes it after the save is not seen
-        let staged = format!("{}{STAGED}", file.path);
-        if file.path.ends_with(STAGED) && !Path::new(&staged).exists() {
+        if let Some(staged) = staged {
             let was = std::mem::replace(&mut file.path, staged);
             saved.unflushed_paths.insert(at, was);
         }

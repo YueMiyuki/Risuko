@@ -110,6 +110,7 @@ pub async fn run_ftp_download(
     global_limiter: Arc<SpeedLimiter>,
     task_limiter: Arc<SpeedLimiter>,
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
+    flush_owner: Option<&str>,
 ) -> Result<PathBuf, String> {
     let parsed = parse_ftp_uri(uri)?;
 
@@ -128,6 +129,7 @@ pub async fn run_ftp_download(
                 global_limiter,
                 task_limiter,
                 adopted_filename,
+                flush_owner,
             )
             .await
         }
@@ -145,6 +147,7 @@ pub async fn run_ftp_download(
                 global_limiter,
                 task_limiter,
                 adopted_filename,
+                flush_owner,
             )
             .await
         }

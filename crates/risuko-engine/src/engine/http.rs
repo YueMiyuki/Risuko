@@ -4037,6 +4037,14 @@ async fn order_ahead(file: &Arc<std::fs::File>) -> Result<(), String> {
         .map_err(|e| format!("Sync failed: {e}"))
 }
 
+pub(crate) async fn flush_part(part_path: &Path, owner: Option<&str>) -> Result<(), String> {
+    let whole = fs::OpenOptions::new()
+        .write(true)
+        .open(part_path)
+        .map_err(|e| format!("Failed to open file: {e}"))?;
+    sync_file(&Arc::new(whole), owner).await
+}
+
 async fn sync_file(file: &Arc<std::fs::File>, owner: Option<&str>) -> Result<(), String> {
     let file = Arc::clone(file);
     let owner = owner.map(str::to_string);
@@ -4581,11 +4589,7 @@ async fn run_single_download(
         total.store(existing_size, Ordering::Relaxed);
         verify_part(part_path, integrity).await?;
         // Whoever wrote this .part may never have flushed it, or the flush it asked for was given up
-        let whole = fs::OpenOptions::new()
-            .write(true)
-            .open(part_path)
-            .map_err(|e| format!("Failed to open file: {e}"))?;
-        sync_file(&Arc::new(whole), flush_owner).await?;
+        flush_part(part_path, flush_owner).await?;
         let final_path = finalize_download(part_path, filename, dir_path, auto_rename)?;
         resume_meta::delete(part_path);
         return Ok((final_path, last_modified));
