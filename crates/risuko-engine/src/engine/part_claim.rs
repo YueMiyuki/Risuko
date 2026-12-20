@@ -12,7 +12,10 @@ const PART_CLAIM_POLL: Duration = Duration::from_millis(50);
 const MAX_NUMBERED_NAMES: u32 = 1000;
 pub(crate) const RESERVED_PARTS_OPTION: &str = "risuko-reserved-parts";
 
-pub(crate) struct PartClaim(PathBuf);
+pub(crate) struct PartClaim {
+    key: PathBuf,
+    made: Option<PathBuf>,
+}
 
 static ACTIVE_PARTS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
@@ -93,16 +96,37 @@ impl PartClaim {
                 path.display()
             ));
         }
-        Ok(Self(key))
+        Ok(Self { key, made: None })
+    }
+
+    // A name only found free can be another program's file by the time it is written, so the file is made along with the claim
+    fn making(mut self, part_path: &Path) -> Option<Self> {
+        let made = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(part_path);
+        match made {
+            Ok(_) => self.made = Some(part_path.to_path_buf()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return None,
+            // Where no file can be made yet, as in a folder the download has still to make, the claim stands without one
+            Err(_) => {}
+        }
+        Some(self)
     }
 }
 
 impl Drop for PartClaim {
     fn drop(&mut self) {
+        // What was made for the claim and never written goes with it, before another download can claim the name
+        let unwritten = |made: &PathBuf| std::fs::metadata(made).is_ok_and(|part| part.len() == 0);
+        if let Some(made) = self.made.take().filter(unwritten) {
+            let _ = std::fs::remove_file(&made);
+            super::resume_meta::delete(&made);
+        }
         ACTIVE_PARTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.0);
+            .remove(&self.key);
     }
 }
 
@@ -158,7 +182,7 @@ fn claim_numbered_part(dir_path: &Path, filename: &str) -> Option<(RenamedPart, 
         if part_path.exists() || dir_path.join(&numbered).exists() {
             return None;
         }
-        let claim = PartClaim::acquire(&part_path).ok()?;
+        let claim = PartClaim::acquire(&part_path).ok()?.making(&part_path)?;
         Some((
             RenamedPart {
                 filename: numbered,
@@ -287,6 +311,33 @@ mod tests {
 
         let (bare, _claim) = claim_numbered_part(dir_path, "download").unwrap();
         assert_eq!(bare.filename, "download.1");
+    }
+
+    #[test]
+    fn a_numbered_name_is_made_along_with_its_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path();
+
+        let (first, claim) = claim_numbered_part(dir_path, "file.bin").unwrap();
+        assert_eq!(std::fs::read(&first.part_path).unwrap(), b"");
+        drop(claim);
+        assert!(!first.part_path.exists(), "left behind with nothing in it");
+
+        let (again, claim) = claim_numbered_part(dir_path, "file.bin").unwrap();
+        assert_eq!(again.filename, "file.1.bin");
+        std::fs::write(&again.part_path, b"begun").unwrap();
+        drop(claim);
+        assert_eq!(std::fs::read(&again.part_path).unwrap(), b"begun");
+
+        let claim = PartClaim::acquire(&dir_path.join("taken.part")).unwrap();
+        std::fs::write(dir_path.join("taken.part"), b"").unwrap();
+        assert!(
+            claim.making(&dir_path.join("taken.part")).is_none(),
+            "a file that is there is another's"
+        );
+        let nowhere = dir_path.join("not-made-yet").join("file.1.bin.part");
+        let claim = PartClaim::acquire(&nowhere).unwrap();
+        assert!(claim.making(&nowhere).is_some());
     }
 
     #[tokio::test(start_paused = true)]

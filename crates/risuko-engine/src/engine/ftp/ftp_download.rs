@@ -375,6 +375,18 @@ pub(super) async fn publish(
     }
     // Nothing else flushes what a transfer wrote, and a download is not finished before it is on the disk
     crate::engine::http::flush_part(&output.part_path, flush_owner).await?;
+    name_flushed(output, dir_path, cancel_token)
+}
+
+// A pause that came while the flush was under way finds the transfer as it was, for the run that takes it up again
+fn name_flushed(
+    output: &ClaimedOutput,
+    dir_path: &Path,
+    cancel_token: &CancellationToken,
+) -> Result<PathBuf, String> {
+    if cancel_token.is_cancelled() {
+        return Err("Download cancelled".to_string());
+    }
     let final_path = finalize_download(
         &output.part_path,
         &output.filename,
@@ -989,6 +1001,33 @@ mod tests {
         assert!(
             !dir.path().join("lost.bin").exists(),
             "named without a flush"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transfer_paused_while_it_is_flushed_keeps_its_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let adopted = risuko_util::sync::Mutex::new(None);
+        let none = Map::new();
+        let paused = claim_output(dir.path(), "/pub/paused.bin", "", &none, &cancel, &adopted)
+            .await
+            .unwrap();
+        fs::write(&paused.part_path, b"abc").unwrap();
+        let record = ResumeMeta {
+            size: Some(3),
+            ..Default::default()
+        };
+        resume_meta::save(&paused.part_path, &record);
+        cancel.cancel();
+
+        let named = name_flushed(&paused, dir.path(), &cancel);
+        assert_eq!(named.unwrap_err(), "Download cancelled");
+        assert_eq!(fs::read(&paused.part_path).unwrap(), b"abc");
+        assert!(resume_meta::load(&paused.part_path).is_some());
+        assert!(
+            !dir.path().join("paused.bin").exists(),
+            "named after a pause"
         );
     }
 

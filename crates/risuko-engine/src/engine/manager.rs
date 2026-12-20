@@ -12285,6 +12285,65 @@ mod tests {
         }
     }
 
+    // Has the file for the first that asks for it, and nothing for whoever asks again
+    async fn serve_once(body: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let given = Arc::new(AtomicU64::new(0));
+        tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let given = given.clone();
+                tokio::spawn(async move {
+                    let mut asked = Vec::new();
+                    let mut part = [0u8; 1024];
+                    while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
+                        match peer.read(&mut part).await {
+                            Ok(n) if n > 0 => asked.extend_from_slice(&part[..n]),
+                            _ => return,
+                        }
+                    }
+                    let gets = !asked.starts_with(b"HEAD");
+                    if gets && given.fetch_add(1, Ordering::SeqCst) > 0 {
+                        let gone =
+                            "HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = peer.write_all(gone.as_bytes()).await;
+                        return;
+                    }
+                    let length = body.len();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = peer.write_all(head.as_bytes()).await;
+                    if gets {
+                        let _ = peer.write_all(body).await;
+                    }
+                });
+            }
+        });
+        format!("http://{at}/1.bin")
+    }
+
+    #[tokio::test]
+    async fn a_staging_file_made_with_its_claim_takes_the_first_answer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Another download of this engine is at work under the name, with nothing written yet
+        let theirs = dir.path().join("1.bin.part");
+        let _theirs = crate::engine::part_claim::PartClaim::acquire(&theirs).unwrap();
+        let mut task = make_task("gm", TaskStatus::Paused);
+        task.uris = vec![serve_once(b"abc").await];
+        task.dir = dir.path().to_string_lossy().into_owned();
+
+        let mgr = make_test_manager(vec![task]);
+        let task = resumed_to_its_end(&mgr).await;
+        let why = &task.error_message;
+        assert_eq!(task.status, TaskStatus::Complete, "{why:?}");
+        assert_eq!(std::fs::read(dir.path().join("1.1.bin")).unwrap(), b"abc");
+        let left = std::fs::read_dir(dir.path()).unwrap().flatten();
+        let staged = left.filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"));
+        assert_eq!(staged.count(), 0, "nothing is still staged");
+    }
+
     // Has the file whole, which a download that holds every byte of it finds out without a transfer
     async fn serve_ftp_file_of(len: u64, name: &str) -> String {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

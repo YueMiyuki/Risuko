@@ -1975,8 +1975,10 @@ async fn run_single_uri_download(
     } else {
         build_client(options, false, false, cookie_jar, None)?
     };
+    // A part with nothing in it, as one made along with its claim is, has nothing to go on from
+    let nothing_staged = fs::metadata(&part_path).map_or(true, |part| part.len() == 0);
     let mut first_response = match first_body {
-        Some(body) if body.is_whole_file && !part_path.exists() => Some(body.response),
+        Some(body) if body.is_whole_file && nothing_staged => Some(body.response),
         Some(body) => {
             body.discard(idle_timeout, &cancel_token).await;
             None
