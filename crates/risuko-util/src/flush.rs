@@ -157,11 +157,12 @@ pub fn try_sync_parent(path: &Path) -> io::Result<()> {
     }
 }
 
-// The flush `order` promised may be over before the rename, so the folder asks for one of its own
+// The flush `order` promised may be over before the rename, so the folder asks for one of its own. It waits behind a barrier that keeps the rename ahead of whatever is written after it, and is not waited for where there is no barrier to be had
 #[cfg(target_os = "macos")]
 pub fn order_parent(path: &Path) {
-    let waiting =
-        open_parent(path).is_some_and(|directory| macos::settle_later(&directory, None).is_ok());
+    let waiting = open_parent(path).is_some_and(|directory| {
+        macos::barrier(&directory).is_ok() && macos::settle_later(&directory, None).is_ok()
+    });
     if !waiting {
         sync_parent(path);
     }
@@ -176,7 +177,7 @@ pub fn order_parent(path: &Path) {
 #[cfg(target_os = "macos")]
 pub fn order_parent_for(path: &Path, owner: &str) -> io::Result<()> {
     let directory = File::open(parent_of(path))?;
-    if macos::settle_later(&directory, Some(owner)).is_ok() {
+    if macos::barrier(&directory).is_ok() && macos::settle_later(&directory, Some(owner)).is_ok() {
         return Ok(());
     }
     sync_all(&directory)
@@ -614,7 +615,17 @@ mod macos {
         }
     }
 
+    #[cfg(test)]
+    pub static UNBARRIERED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
     pub fn barrier(file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if let Ok(found) = file.metadata() {
+            let planted = UNBARRIERED.lock().unwrap_or_else(PoisonError::into_inner);
+            if planted.contains(&found.ino()) {
+                return Err(io::Error::other("planted"));
+            }
+        }
         // SAFETY: the descriptor stays open for as long as `file` is borrowed
         match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } {
             -1 => Err(io::Error::last_os_error()),
@@ -923,6 +934,38 @@ mod tests {
         assert_eq!(super::macos::marks(), asked + 1);
         super::settle().unwrap();
         assert_eq!(super::macos::unsettled(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_rename_with_no_barrier_to_keep_it_ahead_is_flushed_at_once() {
+        use std::os::unix::fs::MetadataExt;
+        let _alone = PENDING_LIST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _held = super::macos::hold_settler();
+        let dir = std::env::temp_dir().join(format!("risuko-ahead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let to = dir.join("a");
+        std::fs::write(&to, b"new").unwrap();
+        super::settle().unwrap();
+        *super::macos::UNBARRIERED.lock().unwrap() = vec![dir.metadata().unwrap().ino()];
+
+        let asked = super::macos::marks();
+        super::order_parent(&to);
+        super::order_parent_for(&to, "writer").unwrap();
+        assert_eq!(super::macos::marks(), asked, "left for later");
+        assert_eq!(super::macos::unsettled(), 0);
+        assert!(!super::owed());
+
+        super::macos::UNBARRIERED.lock().unwrap().clear();
+        super::order_parent(&to);
+        super::order_parent_for(&to, "writer").unwrap();
+        assert_eq!(super::macos::marks(), asked + 2);
+        drop(_held);
+        super::settle().unwrap();
+        assert!(super::failed().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -150,7 +150,7 @@ pub fn write_file_atomically_with(
     Ok(())
 }
 
-// Never leaves a torn file, but on macOS a power cut within half a second can bring the old one back
+// Never leaves a torn file, and nothing written after it outlasts it, but on macOS a power cut within half a second can bring the old one back
 pub(crate) fn write_file_in_order(path: &Path, data: &[u8]) -> Result<(), String> {
     replace_file(path, data, |_| Ok(()), risuko_util::flush::order)?;
     risuko_util::flush::order_parent(path);
