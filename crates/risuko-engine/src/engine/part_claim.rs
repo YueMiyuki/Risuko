@@ -55,10 +55,17 @@ fn remove_unused_made(key: &Path) {
         .get_mut(key)
         .filter(|part| !part.has_writer)
         .and_then(|part| part.made.take());
-    if let Some(made) = made.filter(MadePart::is_still_empty) {
-        // The record goes first, while the file still keeps for this claim the name it is under
-        super::resume_meta::delete(&made.path);
-        let _ = std::fs::remove_file(&made.path);
+    let Some(made) = made.filter(MadePart::is_still_empty) else {
+        return;
+    };
+    // The record goes first, while the file still keeps for this claim the name it is under
+    super::resume_meta::delete(&made.path);
+    if made.gives_up_the_name() {
+        return;
+    }
+    // What could not be moved yet is tried once more when the claim is let go
+    if let Some(part) = active_parts().get_mut(key) {
+        part.made = Some(made);
     }
 }
 
@@ -169,11 +176,29 @@ impl PartClaim {
 
 impl MadePart {
     // The name can have gone to another program's file once this one's was given its own, and that one is not the claim's to remove
-    fn is_still_empty(&self) -> bool {
+    fn is_empty_at(&self, path: &Path) -> bool {
         let empty = |part: std::fs::Metadata| part.is_file() && part.len() == 0;
-        std::fs::symlink_metadata(&self.path).is_ok_and(empty)
+        std::fs::symlink_metadata(path).is_ok_and(empty)
             && self.id.is_some()
-            && super::rpc_paths::file_identity(&self.path) == self.id
+            && super::rpc_paths::file_identity(path) == self.id
+    }
+
+    fn is_still_empty(&self) -> bool {
+        self.is_empty_at(&self.path)
+    }
+
+    // Another program's file can take the name after the look at it, so the file is moved to a name nothing else knows, looked at again there, and put back when it is another's
+    fn gives_up_the_name(&self) -> bool {
+        let aside = self.path.with_file_name(crate::traits::atomic_temp_name());
+        if !super::util::rename_to_free_name(&self.path, &aside) {
+            return false;
+        }
+        if self.is_empty_at(&aside) {
+            let _ = std::fs::remove_file(&aside);
+            return true;
+        }
+        let _ = super::util::rename_to_free_name(&aside, &self.path);
+        false
     }
 }
 
@@ -426,6 +451,52 @@ mod tests {
 
         writing(&part);
         assert!(!is_part_claimed(&part));
+    }
+
+    #[test]
+    fn a_file_that_takes_the_name_after_the_look_at_it_is_put_back() {
+        use crate::engine::rpc_paths::file_identity;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("file.bin.part");
+        std::fs::write(&part, b"").unwrap();
+        let made = MadePart {
+            path: part.clone(),
+            id: file_identity(&part),
+        };
+        std::fs::rename(&part, dir.path().join("file.bin")).unwrap();
+        std::fs::write(&part, b"").unwrap();
+        let of_another = file_identity(&part);
+
+        assert!(!made.gives_up_the_name());
+        assert_eq!(file_identity(&part), of_another);
+        let left = || std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left(), 2, "nothing stays under the other name");
+
+        let made = MadePart {
+            path: part.clone(),
+            id: of_another,
+        };
+        assert_eq!(made.gives_up_the_name(), of_another.is_some());
+        assert_eq!(part.exists(), of_another.is_none());
+        assert_eq!(left(), 2 - usize::from(of_another.is_some()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_made_file_that_could_not_be_moved_is_tried_again_with_the_claim() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("file.bin.part");
+        let claim = PartClaim::acquire(&part).unwrap().making(&part).unwrap();
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        clear_made(&part);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !part.exists() {
+            return;
+        }
+        drop(claim);
+        assert!(!part.exists());
     }
 
     #[tokio::test(start_paused = true)]
