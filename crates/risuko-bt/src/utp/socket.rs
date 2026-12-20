@@ -922,11 +922,25 @@ mod tests {
         outbound && drop_every > 0 && noise.is_multiple_of(drop_every)
     }
 
-    async fn relayed_transfer_secs(bytes: usize, one_way: Duration, drop_every: u64) -> f64 {
+    struct Relayed {
+        secs: f64,
+        most_in_flight: usize,
+    }
+
+    async fn relayed_transfer(bytes: usize, one_way: Duration, drop_every: u64) -> Relayed {
         let (a, b) = loopback_pair().await;
         let (relay, _running) = delayed_relay(b.local_addr(), one_way, drop_every).await;
         let payload: Arc<Vec<u8>> = Arc::new((0..bytes).map(|i| ((i * 31) >> 3) as u8).collect());
         let mut stream = a.connect(relay).await.unwrap();
+        let in_flight = stream.in_flight_gauge();
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = most.clone();
+        let watching = tokio::spawn(async move {
+            loop {
+                seen.fetch_max(in_flight(), Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
         let started = std::time::Instant::now();
         let sent = payload.clone();
         let sender = tokio::spawn(async move {
@@ -938,21 +952,30 @@ mod tests {
         let mut got = vec![0u8; bytes];
         inbound.read_exact(&mut got).await.unwrap();
         let secs = started.elapsed().as_secs_f64();
+        watching.abort();
         assert!(got == **payload, "the stream was reordered or damaged");
         sender.await.unwrap();
-        secs
+        Relayed {
+            secs,
+            most_in_flight: most.load(Ordering::Relaxed),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn random_loss_does_not_collapse_the_window() {
-        let secs = relayed_transfer_secs(8 << 20, Duration::from_millis(20), 100).await;
+        let Relayed { secs, .. } = relayed_transfer(8 << 20, Duration::from_millis(20), 100).await;
         assert!(secs < 4.0, "8 MiB with 1% loss took {secs:.1} s");
     }
 
+    // Told by what is on the path at once and not by the clock: a busy machine that lets a socket buffer overflow loses a burst of packets, and the seconds that costs say nothing of the window
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_long_clean_path_outgrows_the_first_megabyte() {
-        let secs = relayed_transfer_secs(32 << 20, Duration::from_millis(50), 0).await;
-        assert!(secs < 2.5, "32 MiB over 100 ms took {secs:.1} s");
+        let Relayed { most_in_flight, .. } =
+            relayed_transfer(32 << 20, Duration::from_millis(50), 0).await;
+        assert!(
+            most_in_flight > 1 << 20,
+            "no more than {most_in_flight} bytes were on a 100 ms path at once"
+        );
     }
 
     #[tokio::test]

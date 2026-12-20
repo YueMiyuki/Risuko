@@ -1663,6 +1663,12 @@ impl UtpStream {
         Self { shared }
     }
 
+    #[cfg(test)]
+    pub(crate) fn in_flight_gauge(&self) -> impl Fn() -> usize + Send + 'static {
+        let shared = self.shared.clone();
+        move || shared.state.lock().bytes_in_flight()
+    }
+
     pub fn peer_addr(&self) -> SocketAddr {
         self.shared.state.lock().remote
     }
