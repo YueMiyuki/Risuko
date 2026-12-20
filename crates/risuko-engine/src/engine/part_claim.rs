@@ -192,7 +192,8 @@ impl MadePart {
     // Another program's file can take the name after the look at it, so the file is moved to a name nothing else knows, looked at again there, and put back when it is another's
     fn gives_up_the_name(&self) -> bool {
         let aside = aside_path(&self.path);
-        if !super::util::rename_to_free_name(&self.path, &aside) {
+        // The move takes whatever is under the name in one step, and the random name it goes to has nothing under it to replace
+        if std::fs::rename(&self.path, &aside).is_err() {
             return false;
         }
         if self.is_empty_at(&aside) {

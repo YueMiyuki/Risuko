@@ -79,16 +79,20 @@ pub(crate) fn rename_to_free_name(from: &std::path::Path, to: &std::path::Path) 
     }
 }
 
-// A second name for the file is refused where the name is taken, as a plain rename is not. Only what cannot have a second name is renamed after a look at the name
+// A second name for the file is refused where the name is taken, as a plain rename is not, so where a second name is not to be had the file stays under its first
 fn linked_unless_taken(from: &std::path::Path, to: &std::path::Path) -> bool {
-    match std::fs::hard_link(from, to) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(from);
-            true
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(_) => !to.exists() && std::fs::rename(from, to).is_ok(),
+    use super::rpc_paths::file_identity;
+    if std::fs::hard_link(from, to).is_err() {
+        return false;
     }
+    if std::fs::remove_file(from).is_ok() {
+        return true;
+    }
+    // The file is not left under both names, and the second is taken back only while it is still this file's
+    if file_identity(to).is_some_and(|linked| file_identity(from) == Some(linked)) {
+        let _ = std::fs::remove_file(to);
+    }
+    false
 }
 
 pub(crate) fn rename_to_unique_path(
@@ -228,8 +232,31 @@ mod tests {
 
         let (folder, moved) = (dir.path().join("folder"), dir.path().join("moved"));
         std::fs::create_dir(&folder).unwrap();
-        assert!(super::linked_unless_taken(&folder, &moved));
-        assert!(moved.is_dir() && !folder.exists());
+        assert!(!super::linked_unless_taken(&folder, &moved));
+        assert!(
+            folder.is_dir() && !moved.exists(),
+            "not renamed after a look"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_give_up_its_first_name_does_not_keep_a_second() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().join("held");
+        std::fs::create_dir(&held).unwrap();
+        let (from, to) = (held.join("staged"), dir.path().join("a.bin.part"));
+        std::fs::write(&from, b"ours").unwrap();
+
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let moved = super::linked_unless_taken(&from, &to);
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if moved {
+            return;
+        }
+        assert_eq!(std::fs::read(&from).unwrap(), b"ours");
+        assert!(!to.exists());
     }
 
     #[cfg(not(target_os = "android"))]

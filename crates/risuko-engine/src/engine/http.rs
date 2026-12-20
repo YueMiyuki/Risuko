@@ -4472,11 +4472,17 @@ fn write_whole_file(dir: &Path, chunks: &[Bytes], owner: Option<&str>) -> Result
 fn keep_as_partial(staged: TempFile, part_path: &Path, record: &ResumeMeta) {
     // The empty file made along with the claim would hold the name against the body
     super::part_claim::clear_made(part_path);
-    if !super::util::rename_to_free_name(staged.path(), part_path) {
+    if part_path.symlink_metadata().is_ok() {
         return;
     }
-    staged.keep();
+    // The record is there before the body, which a later attempt would otherwise take up with nothing to tell it stale by
     resume_meta::save(part_path, record);
+    let recorded = record.is_empty() || resume_meta::load(part_path).as_ref() == Some(record);
+    if recorded && super::util::rename_to_free_name(staged.path(), part_path) {
+        staged.keep();
+    } else {
+        resume_meta::delete(part_path);
+    }
 }
 
 async fn run_single_download(
@@ -6142,15 +6148,27 @@ mod tests {
         assert_eq!(resume_meta::load(&part_path), Some(record.clone()));
 
         let of_another = dir.path().join("other.bin.part");
+        let their_record = ResumeMeta {
+            etag: Some("\"theirs\"".to_string()),
+            ..Default::default()
+        };
         std::fs::write(&of_another, b"").unwrap();
+        resume_meta::save(&of_another, &their_record);
         let claim = PartClaim::acquire(&of_another).unwrap();
         let staged = write_whole_file(dir.path(), &body, None).unwrap();
         keep_as_partial(staged, &of_another, &record);
         drop(claim);
         assert_eq!(std::fs::read(&of_another).unwrap(), b"");
-        assert!(resume_meta::load(&of_another).is_none());
-        let left = std::fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(left, 3, "the body that found no name is not left behind");
+        assert_eq!(resume_meta::load(&of_another), Some(their_record));
+        let left = || std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left(), 4, "the body that found no name is not left behind");
+
+        let unrecorded = dir.path().join("unrecorded.bin.part");
+        std::fs::create_dir(resume_meta::path(&unrecorded)).unwrap();
+        let staged = write_whole_file(dir.path(), &body, None).unwrap();
+        keep_as_partial(staged, &unrecorded, &record);
+        assert!(!unrecorded.exists(), "not kept without its record");
+        assert_eq!(left(), 5);
     }
 
     #[tokio::test]
