@@ -47,12 +47,9 @@ pub(crate) fn process_may_be_running(pid: u32) -> bool {
     }
 }
 
-pub(crate) fn atomic_temp_name() -> String {
-    format!(
-        "{ATOMIC_TEMP_PREFIX}{}-{:016x}{ATOMIC_TEMP_SUFFIX}",
-        std::process::id(),
-        rand::random::<u64>()
-    )
+#[cfg(test)]
+pub(crate) fn is_swept_when_stale(name: &str) -> bool {
+    atomic_temp_pid(name).is_some()
 }
 
 fn atomic_temp_pid(name: &str) -> Option<u32> {
@@ -184,7 +181,11 @@ impl Drop for TempFile {
 impl TempFile {
     pub(crate) fn create_in(parent: &Path, private: bool) -> Result<(Self, std::fs::File), String> {
         for _ in 0..16 {
-            let candidate = parent.join(atomic_temp_name());
+            let candidate = parent.join(format!(
+                "{ATOMIC_TEMP_PREFIX}{}-{:016x}{ATOMIC_TEMP_SUFFIX}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]

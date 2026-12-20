@@ -10,6 +10,8 @@ const PART_SUFFIX: &str = ".part";
 const PART_CLAIM_WAIT: Duration = Duration::from_secs(5);
 const PART_CLAIM_POLL: Duration = Duration::from_millis(50);
 const MAX_NUMBERED_NAMES: u32 = 1000;
+// Not a name the sweep of stale temporary files takes, as what waits under it can be another program's
+const ASIDE_PREFIX: &str = ".risuko-aside-";
 pub(crate) const RESERVED_PARTS_OPTION: &str = "risuko-reserved-parts";
 
 pub(crate) struct PartClaim {
@@ -189,7 +191,7 @@ impl MadePart {
 
     // Another program's file can take the name after the look at it, so the file is moved to a name nothing else knows, looked at again there, and put back when it is another's
     fn gives_up_the_name(&self) -> bool {
-        let aside = self.path.with_file_name(crate::traits::atomic_temp_name());
+        let aside = aside_path(&self.path);
         if !super::util::rename_to_free_name(&self.path, &aside) {
             return false;
         }
@@ -197,9 +199,24 @@ impl MadePart {
             let _ = std::fs::remove_file(&aside);
             return true;
         }
-        let _ = super::util::rename_to_free_name(&aside, &self.path);
+        if !super::util::rename_to_free_name(&aside, &self.path) {
+            tracing::warn!(
+                "{} is not this download's and its name was taken before it could be put back, it is kept as {}",
+                self.path.display(),
+                aside.display()
+            );
+        }
         false
     }
+}
+
+fn aside_path(path: &Path) -> PathBuf {
+    let name = format!(
+        "{ASIDE_PREFIX}{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    );
+    path.with_file_name(name)
 }
 
 impl Drop for PartClaim {
@@ -479,6 +496,18 @@ mod tests {
         assert_eq!(made.gives_up_the_name(), of_another.is_some());
         assert_eq!(part.exists(), of_another.is_none());
         assert_eq!(left(), 2 - usize::from(of_another.is_some()));
+
+        let _ = std::fs::remove_file(&part);
+        std::fs::create_dir(&part).unwrap();
+        std::fs::write(part.join("kept"), b"data").unwrap();
+        assert!(!made.gives_up_the_name());
+        assert_eq!(std::fs::read(part.join("kept")).unwrap(), b"data");
+        assert_eq!(left(), 2);
+
+        let aside = aside_path(&part);
+        let name = aside.file_name().unwrap().to_str().unwrap();
+        assert_eq!(aside.parent(), part.parent());
+        assert!(!crate::traits::is_swept_when_stale(name));
     }
 
     #[cfg(unix)]
