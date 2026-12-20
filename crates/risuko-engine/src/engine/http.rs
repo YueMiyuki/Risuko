@@ -4332,9 +4332,9 @@ const HELD_BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct OpenPart {
     file: Arc<std::fs::File>,
-    writer: ChunkWriter,
-    has_bytes: bool,
-    from_start: bool,
+    write_offset: u64,
+    // Started with the first bytes, once the record that goes ahead of them is written
+    writer: Option<ChunkWriter>,
 }
 
 struct SingleBody<'a> {
@@ -4361,42 +4361,31 @@ impl SingleBody<'_> {
             file.set_len(0)
                 .map_err(|e| format!("Failed to truncate stale .part: {e}"))?;
         }
-        let file = Arc::new(file);
-        let writer = ChunkWriter::spawn(
-            Arc::clone(&file),
-            write_offset,
-            None,
-            vec![Arc::clone(self.completed)],
-            None,
-        );
         self.part = Some(OpenPart {
-            file,
-            writer,
-            has_bytes: false,
-            from_start: write_offset == 0,
+            file: Arc::new(file),
+            write_offset,
+            writer: None,
         });
         Ok(())
     }
 
     async fn send(&mut self, bytes: Bytes) -> Result<(), String> {
-        let sent = match &mut self.part {
-            Some(part) => {
-                // The claim hears of the first bytes and not of the opening, and the record is written ahead of them and not at the opening, so a part given up before any is cleared away with nothing of its own beside it
-                if !std::mem::replace(&mut part.has_bytes, true) {
-                    super::part_claim::writing(self.part_path);
-                    if part.from_start {
-                        let (part_path, record) =
-                            (self.part_path.to_path_buf(), self.record.clone());
-                        let save = move || resume_meta::save(&part_path, &record);
-                        let _ = tokio::task::spawn_blocking(save).await;
-                    }
-                }
-                part.writer.send(bytes).await
+        let closed = || "Writer task closed unexpectedly".to_string();
+        let part = self.part.as_mut().ok_or_else(closed)?;
+        // The claim hears of the first bytes and not of the opening, and the record is written ahead of them and not at the opening, so a part given up before any is cleared away with nothing of its own beside it. The writer is started after the record, as each takes a thread and one waiting for the other would wait for good once none is left
+        if part.writer.is_none() {
+            super::part_claim::writing(self.part_path);
+            if part.write_offset == 0 {
+                let (part_path, record) = (self.part_path.to_path_buf(), self.record.clone());
+                let save = move || resume_meta::save(&part_path, &record);
+                let _ = tokio::task::spawn_blocking(save).await;
             }
-            None => false,
-        };
-        sent.then_some(())
-            .ok_or_else(|| "Writer task closed unexpectedly".to_string())
+        }
+        let (file, offset) = (&part.file, part.write_offset);
+        let counters = vec![Arc::clone(self.completed)];
+        let start = || ChunkWriter::spawn(Arc::clone(file), offset, None, counters, None);
+        let writer = part.writer.get_or_insert_with(start);
+        writer.send(bytes).await.then_some(()).ok_or_else(closed)
     }
 
     async fn push(&mut self, bytes: Bytes) -> Result<(), String> {
@@ -4414,8 +4403,17 @@ impl SingleBody<'_> {
         Ok(())
     }
 
+    // Bytes that were held go into a file made for them just now, and not into whatever took the name while they were held
     async fn start_part(&mut self) -> Result<(), String> {
-        self.open_part(0, false).await?;
+        let file = super::part_claim::open_own_empty(self.part_path).ok_or_else(|| {
+            let part = self.part_path.display();
+            format!("Failed to open file: {part} is not this download's")
+        })?;
+        self.part = Some(OpenPart {
+            file: Arc::new(file),
+            write_offset: 0,
+            writer: None,
+        });
         for bytes in std::mem::take(&mut self.held) {
             self.send(bytes).await?;
         }
@@ -4429,7 +4427,10 @@ impl SingleBody<'_> {
             let _ = self.start_part().await;
         }
         if let Some(part) = self.part {
-            let written = part.writer.finish().await;
+            let written = match part.writer {
+                Some(writer) => writer.finish().await,
+                None => Ok(0),
+            };
             received?;
             written?;
             sync_file(&part.file, self.owner).await?;
@@ -4468,6 +4469,14 @@ fn write_whole_file(dir: &Path, chunks: &[Bytes], owner: Option<&str>) -> Result
         .and_then(|()| order_file(&file, owner))
         .map_err(|e| format!("Write failed: {e}"))?;
     Ok(staged)
+}
+
+// The record beside the part is this download's to remove only where its body went through the part
+fn settle_staging(staged: Option<TempFile>, part_path: &Path) {
+    match staged {
+        Some(staged) => staged.keep(),
+        None => resume_meta::delete(part_path),
+    }
 }
 
 // A body that could not take its final name stays where the next attempt looks for it
@@ -4843,10 +4852,7 @@ async fn run_single_download(
     };
     match (finalized, staged) {
         (Ok(final_path), staged) => {
-            if let Some(staged) = staged {
-                staged.keep();
-            }
-            resume_meta::delete(part_path);
+            settle_staging(staged, part_path);
             Ok((final_path, resp_last_modified))
         }
         (Err(e), Some(staged)) => {
@@ -6120,6 +6126,8 @@ mod tests {
                 body.push(Bytes::from_static(b"x")).await.unwrap();
             }
             assert_eq!(has_writer(&part_path), sent);
+            let started = |part: &OpenPart| part.writer.is_some();
+            assert_eq!(body.part.as_ref().is_some_and(started), sent);
             let _ = body.finish(Err("Download cancelled".to_string())).await;
             drop(claim);
             assert_eq!(part_path.exists(), sent);
@@ -6205,6 +6213,57 @@ mod tests {
             assert!(resume_meta::load(&link).is_none());
             assert_eq!(left(), 8);
         }
+    }
+
+    #[tokio::test]
+    async fn held_bytes_do_not_go_into_a_file_that_took_the_name_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("out.bin.part");
+        let record = ResumeMeta {
+            etag: Some("\"v1\"".to_string()),
+            ..Default::default()
+        };
+        let completed = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicU64::new(0));
+        let mut body = SingleBody {
+            part_path: &part_path,
+            record: &record,
+            completed: &completed,
+            received: &received,
+            held: Vec::new(),
+            held_bytes: 0,
+            started: tokio::time::Instant::now(),
+            part: None,
+            owner: None,
+        };
+        body.push(Bytes::from_static(b"ours")).await.unwrap();
+        std::fs::write(&part_path, b"theirs!").unwrap();
+
+        let paused = body.finish(Err("Download cancelled".to_string())).await;
+
+        assert_eq!(paused.err().as_deref(), Some("Download cancelled"));
+        assert_eq!(std::fs::read(&part_path).unwrap(), b"theirs!");
+        assert!(resume_meta::load(&part_path).is_none());
+    }
+
+    #[test]
+    fn a_body_that_never_went_through_the_part_leaves_the_record_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("out.bin.part");
+        let record = ResumeMeta {
+            etag: Some("\"v1\"".to_string()),
+            ..Default::default()
+        };
+        resume_meta::save(&part_path, &record);
+        let staged = write_whole_file(dir.path(), &[Bytes::from_static(b"body")], None).unwrap();
+        let kept = staged.path().to_path_buf();
+
+        settle_staging(Some(staged), &part_path);
+        assert_eq!(std::fs::read(&kept).unwrap(), b"body");
+        assert_eq!(resume_meta::load(&part_path), Some(record));
+
+        settle_staging(None, &part_path);
+        assert!(resume_meta::load(&part_path).is_none());
     }
 
     #[tokio::test]
