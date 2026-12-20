@@ -128,11 +128,6 @@ fn parent_of(path: &Path) -> &Path {
     parent.unwrap_or(Path::new("."))
 }
 
-#[cfg(target_os = "macos")]
-fn open_parent(path: &Path) -> Option<File> {
-    File::open(parent_of(path)).ok()
-}
-
 pub fn sync_parent(path: &Path) {
     let _ = try_sync_parent(path);
 }
@@ -159,13 +154,17 @@ pub fn try_sync_parent(path: &Path) -> io::Result<()> {
 
 // The flush `order` promised may be over before the rename, so the folder asks for one of its own. It waits behind a barrier that keeps the rename ahead of whatever is written after it, and is not waited for where there is no barrier to be had
 #[cfg(target_os = "macos")]
-pub fn order_parent(path: &Path) {
-    let waiting = open_parent(path).is_some_and(|directory| {
-        macos::barrier(&directory).is_ok() && macos::settle_later(&directory, None).is_ok()
-    });
-    if !waiting {
-        sync_parent(path);
+fn ordered_parent(path: &Path, owner: Option<&str>) -> io::Result<()> {
+    let directory = File::open(parent_of(path))?;
+    if macos::barrier(&directory).is_ok() && macos::settle_later(&directory, owner).is_ok() {
+        return Ok(());
     }
+    sync_all(&directory)
+}
+
+#[cfg(target_os = "macos")]
+pub fn order_parent(path: &Path) {
+    let _ = ordered_parent(path, None);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -176,11 +175,7 @@ pub fn order_parent(path: &Path) {
 // The same, with a flush of the folder that fails later kept under the owner's name like the file's
 #[cfg(target_os = "macos")]
 pub fn order_parent_for(path: &Path, owner: &str) -> io::Result<()> {
-    let directory = File::open(parent_of(path))?;
-    if macos::barrier(&directory).is_ok() && macos::settle_later(&directory, Some(owner)).is_ok() {
-        return Ok(());
-    }
-    sync_all(&directory)
+    ordered_parent(path, Some(owner))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -958,6 +953,13 @@ mod tests {
         assert_eq!(super::macos::marks(), asked, "left for later");
         assert_eq!(super::macos::unsettled(), 0);
         assert!(!super::owed());
+
+        // The flush that stands in for the barrier is asked for there and then, so a folder that cannot be flushed is told of at once
+        *super::macos::UNFLUSHABLE.lock().unwrap() = vec![dir.metadata().unwrap().ino()];
+        assert!(super::ordered_parent(&to, None).is_err());
+        assert!(super::order_parent_for(&to, "writer").is_err());
+        assert!(super::failed().is_empty(), "kept for later");
+        super::macos::UNFLUSHABLE.lock().unwrap().clear();
 
         super::macos::UNBARRIERED.lock().unwrap().clear();
         super::order_parent(&to);
