@@ -71,12 +71,23 @@ fn renamed_unless_taken(
     None
 }
 
-// Where the rename cannot refuse a taken name itself, the name is looked at first
 pub(crate) fn rename_to_free_name(from: &std::path::Path, to: &std::path::Path) -> bool {
     match rename_noreplace(from, to) {
         NoReplace::Renamed => true,
         NoReplace::Exists => false,
-        NoReplace::Unsupported => !to.exists() && std::fs::rename(from, to).is_ok(),
+        NoReplace::Unsupported => linked_unless_taken(from, to),
+    }
+}
+
+// A second name for the file is refused where the name is taken, as a plain rename is not. Only what cannot have a second name is renamed after a look at the name
+fn linked_unless_taken(from: &std::path::Path, to: &std::path::Path) -> bool {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(from);
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(_) => !to.exists() && std::fs::rename(from, to).is_ok(),
     }
 }
 
@@ -196,6 +207,29 @@ mod tests {
         assert!(rename_to_free_name(&from, &to));
         assert_eq!(std::fs::read(&to).unwrap(), b"ours");
         assert!(!from.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_takes_a_second_name_only_where_nothing_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("staged"), dir.path().join("a.bin.part"));
+        std::fs::write(&from, b"ours").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &to).unwrap();
+        assert!(!to.exists(), "nothing is found through the name");
+        assert!(!super::linked_unless_taken(&from, &to));
+        assert!(to.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&from).unwrap(), b"ours");
+
+        std::fs::remove_file(&to).unwrap();
+        assert!(super::linked_unless_taken(&from, &to));
+        assert_eq!(std::fs::read(&to).unwrap(), b"ours");
+        assert!(!from.exists());
+
+        let (folder, moved) = (dir.path().join("folder"), dir.path().join("moved"));
+        std::fs::create_dir(&folder).unwrap();
+        assert!(super::linked_unless_taken(&folder, &moved));
+        assert!(moved.is_dir() && !folder.exists());
     }
 
     #[cfg(not(target_os = "android"))]
