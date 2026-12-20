@@ -135,18 +135,21 @@ pub(crate) struct RenamedPart {
     pub part_path: PathBuf,
 }
 
-fn part_reserved_elsewhere(options: &Map<String, Value>, part_path: &Path) -> bool {
+fn part_listed(options: &Map<String, Value>, part_path: &Path) -> bool {
     let target = normalized_path_key(part_path);
-    part_path.exists()
-        && options
-            .get(RESERVED_PARTS_OPTION)
-            .and_then(Value::as_array)
-            .is_some_and(|parts| {
-                parts
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|reserved| normalized_path_key(Path::new(reserved)) == target)
-            })
+    options
+        .get(RESERVED_PARTS_OPTION)
+        .and_then(Value::as_array)
+        .is_some_and(|parts| {
+            parts
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|reserved| normalized_path_key(Path::new(reserved)) == target)
+        })
+}
+
+fn part_reserved_elsewhere(options: &Map<String, Value>, part_path: &Path) -> bool {
+    part_path.exists() && part_listed(options, part_path)
 }
 
 async fn claim_part(
@@ -201,13 +204,22 @@ pub(crate) async fn claim_or_rename(
     auto_rename: bool,
     cancel_token: &CancellationToken,
 ) -> Result<(PartClaim, Option<RenamedPart>), String> {
-    let claimed = if part_reserved_elsewhere(options, part_path) {
-        Err(format!(
+    let of_another = || {
+        format!(
             "{} belongs to another unfinished download",
             part_path.display()
-        ))
+        )
+    };
+    let claimed = if part_reserved_elsewhere(options, part_path) {
+        Err(of_another())
     } else {
-        claim_part(part_path, cancel_token).await
+        match claim_part(part_path, cancel_token).await {
+            // A reserved name that nothing has yet is made along with its claim, as what turns up there afterwards is not this download's either
+            Ok(claim) if part_listed(options, part_path) => {
+                claim.making(part_path).ok_or_else(of_another)
+            }
+            claimed => claimed,
+        }
     };
     match claimed {
         Ok(claim) => Ok((claim, None)),
@@ -338,6 +350,35 @@ mod tests {
         let nowhere = dir_path.join("not-made-yet").join("file.1.bin.part");
         let claim = PartClaim::acquire(&nowhere).unwrap();
         assert!(claim.making(&nowhere).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reserved_name_that_nothing_has_is_made_along_with_its_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path();
+        let part = dir_path.join("file.bin.part");
+        let cancel = CancellationToken::new();
+        let mut reserved = Map::new();
+        reserved.insert(
+            RESERVED_PARTS_OPTION.into(),
+            serde_json::json!([part.to_string_lossy()]),
+        );
+
+        let (claim, renamed) =
+            claim_or_rename(dir_path, "file.bin", &part, &reserved, true, &cancel)
+                .await
+                .unwrap();
+        assert!(renamed.is_none());
+        assert_eq!(std::fs::read(&part).unwrap(), b"");
+        drop(claim);
+        assert!(!part.exists(), "left behind with nothing in it");
+
+        let (_claim, renamed) =
+            claim_or_rename(dir_path, "file.bin", &part, &Map::new(), true, &cancel)
+                .await
+                .unwrap();
+        assert!(renamed.is_none());
+        assert!(!part.exists(), "made for a name that is not reserved");
     }
 
     #[tokio::test(start_paused = true)]

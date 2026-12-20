@@ -75,7 +75,7 @@ pub(crate) fn rename_to_unique_path(
     if let Some(renamed) = renamed_unless_taken(from, dir, name) {
         return Ok(renamed);
     }
-    // Not every filesystem renames that way, and there the name is taken first
+    // Not every filesystem renames that way, nor is Android asked to. There the name is taken first, and a kill before the rename leaves it as an empty file
     let reserved = reserve_unique_path(dir, name)?;
     if let Err(e) = std::fs::rename(from, &reserved) {
         let _ = std::fs::remove_file(&reserved);
@@ -167,18 +167,33 @@ pub(crate) fn redact_urls(raw: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_url, redact_urls, rename_to_unique_path, renamed_unless_taken};
+    use super::{redact_url, redact_urls, rename_to_unique_path};
 
+    #[cfg(not(target_os = "android"))]
     #[test]
-    fn a_finished_file_takes_a_name_nothing_has_in_one_step() {
+    fn a_finished_file_takes_its_name_in_one_step() {
         let dir = tempfile::tempdir().unwrap();
         let dir_path = dir.path();
         std::fs::write(dir_path.join("a.bin"), b"theirs").unwrap();
         let part = dir_path.join("a.bin.part");
         std::fs::write(&part, b"ours").unwrap();
 
-        let renamed = renamed_unless_taken(&part, dir_path, "a.bin");
+        let renamed = super::renamed_unless_taken(&part, dir_path, "a.bin");
         assert_eq!(renamed, Some(dir_path.join("a.1.bin")));
+        assert_eq!(std::fs::read(dir_path.join("a.bin")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(dir_path.join("a.1.bin")).unwrap(), b"ours");
+    }
+
+    #[test]
+    fn a_finished_file_takes_a_name_nothing_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path();
+        std::fs::write(dir_path.join("a.bin"), b"theirs").unwrap();
+        let part = dir_path.join("a.bin.part");
+        std::fs::write(&part, b"ours").unwrap();
+
+        let renamed = rename_to_unique_path(&part, dir_path, "a.bin");
+        assert_eq!(renamed, Ok(dir_path.join("a.1.bin")));
         assert_eq!(std::fs::read(dir_path.join("a.bin")).unwrap(), b"theirs");
         assert_eq!(std::fs::read(dir_path.join("a.1.bin")).unwrap(), b"ours");
         assert!(!part.exists());
