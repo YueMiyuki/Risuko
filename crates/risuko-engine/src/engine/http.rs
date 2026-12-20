@@ -4334,6 +4334,7 @@ struct OpenPart {
     file: Arc<std::fs::File>,
     writer: ChunkWriter,
     has_bytes: bool,
+    from_start: bool,
 }
 
 struct SingleBody<'a> {
@@ -4360,12 +4361,6 @@ impl SingleBody<'_> {
             file.set_len(0)
                 .map_err(|e| format!("Failed to truncate stale .part: {e}"))?;
         }
-        if write_offset == 0 {
-            let part_path = self.part_path.to_path_buf();
-            let record = self.record.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || resume_meta::save(&part_path, &record)).await;
-        }
         let file = Arc::new(file);
         let writer = ChunkWriter::spawn(
             Arc::clone(&file),
@@ -4378,6 +4373,7 @@ impl SingleBody<'_> {
             file,
             writer,
             has_bytes: false,
+            from_start: write_offset == 0,
         });
         Ok(())
     }
@@ -4385,9 +4381,15 @@ impl SingleBody<'_> {
     async fn send(&mut self, bytes: Bytes) -> Result<(), String> {
         let sent = match &mut self.part {
             Some(part) => {
-                // The claim hears of the first bytes and not of the opening, so a part given up before any is still cleared away with it
+                // The claim hears of the first bytes and not of the opening, and the record is written ahead of them and not at the opening, so a part given up before any is cleared away with nothing of its own beside it
                 if !std::mem::replace(&mut part.has_bytes, true) {
                     super::part_claim::writing(self.part_path);
+                    if part.from_start {
+                        let (part_path, record) =
+                            (self.part_path.to_path_buf(), self.record.clone());
+                        let save = move || resume_meta::save(&part_path, &record);
+                        let _ = tokio::task::spawn_blocking(save).await;
+                    }
                 }
                 part.writer.send(bytes).await
             }
@@ -6203,6 +6205,37 @@ mod tests {
             assert!(resume_meta::load(&link).is_none());
             assert_eq!(left(), 8);
         }
+    }
+
+    #[tokio::test]
+    async fn a_part_taken_up_again_keeps_the_record_it_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("out.bin.part");
+        let had = ResumeMeta {
+            etag: Some("\"v1\"".to_string()),
+            ..Default::default()
+        };
+        std::fs::write(&part_path, b"first").unwrap();
+        resume_meta::save(&part_path, &had);
+        let record = ResumeMeta::default();
+        let completed = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicU64::new(0));
+        let mut body = SingleBody {
+            part_path: &part_path,
+            record: &record,
+            completed: &completed,
+            received: &received,
+            held: Vec::new(),
+            held_bytes: 0,
+            started: tokio::time::Instant::now(),
+            part: None,
+            owner: None,
+        };
+        body.open_part(5, false).await.unwrap();
+        body.push(Bytes::from_static(b" more")).await.unwrap();
+        assert!(matches!(body.finish(Ok(())).await, Ok(None)));
+        assert_eq!(std::fs::read(&part_path).unwrap(), b"first more");
+        assert_eq!(resume_meta::load(&part_path), Some(had));
     }
 
     #[tokio::test]

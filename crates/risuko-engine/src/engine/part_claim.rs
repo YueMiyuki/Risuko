@@ -51,15 +51,13 @@ pub(crate) fn writing(part_path: &Path) {
     }
 }
 
-// What was made for a claim and never written to goes with it
+// What was made for a claim and never written to goes with it. Nothing of a record is touched, as one is written only ahead of the first bytes and by what writes them
 fn remove_unused_made(key: &Path) {
     let made = active_parts()
         .get_mut(key)
         .filter(|part| !part.has_writer)
         .and_then(|part| part.made.take());
     if let Some(made) = made.filter(MadePart::is_still_empty) {
-        // The record goes first, while the file still keeps for this claim the name it is under
-        super::resume_meta::delete(&made.path);
         made.gives_up_the_name();
     }
 }
@@ -178,10 +176,12 @@ pub(crate) fn open_own_empty(part_path: &Path) -> Option<std::fs::File> {
         .get(&key)
         .filter(|part| !part.has_writer)
         .and_then(|part| part.made.as_ref()?.id)?;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(part_path)
-        .ok()?;
+    let mut reopen = std::fs::OpenOptions::new();
+    reopen.write(true);
+    // A pipe put under the name would hold the open until something read from it
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut reopen, libc::O_NONBLOCK);
+    let file = reopen.open(part_path).ok()?;
     let is_made = super::rpc_paths::identity_of(&file) == Some(made)
         && file
             .metadata()
@@ -546,6 +546,30 @@ mod tests {
         );
         std::fs::write(&part, b"bytes").unwrap();
         assert!(open_own_empty(&part).is_none(), "no longer empty");
+        drop(claim);
+        assert!(part.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_under_the_name_does_not_hold_the_open() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("file.bin.part");
+        let claim = PartClaim::acquire(&part).unwrap().making(&part).unwrap();
+        std::fs::remove_file(&part).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&part).status();
+        assert!(made.unwrap().success());
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let asked = part.clone();
+        std::thread::spawn(move || sender.send(open_own_empty(&asked).is_some()));
+        let opened = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&part);
+        assert_eq!(opened, Ok(false));
         drop(claim);
         assert!(part.exists());
     }
