@@ -4376,9 +4376,7 @@ impl SingleBody<'_> {
         if part.writer.is_none() {
             super::part_claim::writing(self.part_path);
             if part.write_offset == 0 {
-                let (part_path, record) = (self.part_path.to_path_buf(), self.record.clone());
-                let save = move || resume_meta::save(&part_path, &record);
-                let _ = tokio::task::spawn_blocking(save).await;
+                resume_meta::save_ahead_of_bytes(self.part_path, self.record).await?;
             }
         }
         let (file, offset) = (&part.file, part.write_offset);
@@ -4486,8 +4484,7 @@ fn keep_as_partial(staged: TempFile, part_path: &Path, record: &ResumeMeta) {
         return;
     };
     // The record is there before the body, which a later attempt would otherwise take up with nothing to tell it stale by
-    resume_meta::save(part_path, record);
-    let recorded = record.is_empty() || resume_meta::load(part_path).as_ref() == Some(record);
+    let recorded = resume_meta::save(part_path, record).is_ok();
     let copied = || {
         std::io::copy(&mut fs::File::open(staged.path())?, &mut &part)?;
         order_file(&part, None)
@@ -6165,7 +6162,7 @@ mod tests {
             ..Default::default()
         };
         std::fs::write(&of_another, b"").unwrap();
-        resume_meta::save(&of_another, &their_record);
+        resume_meta::save(&of_another, &their_record).unwrap();
         let claim = PartClaim::acquire(&of_another).unwrap();
         let staged = write_whole_file(dir.path(), &body, None).unwrap();
         keep_as_partial(staged, &of_another, &record);
@@ -6254,7 +6251,7 @@ mod tests {
             etag: Some("\"v1\"".to_string()),
             ..Default::default()
         };
-        resume_meta::save(&part_path, &record);
+        resume_meta::save(&part_path, &record).unwrap();
         let staged = write_whole_file(dir.path(), &[Bytes::from_static(b"body")], None).unwrap();
         let kept = staged.path().to_path_buf();
 
@@ -6267,6 +6264,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_body_whose_record_cannot_be_written_stops_before_its_first_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = ResumeMeta {
+            etag: Some("\"v1\"".to_string()),
+            ..Default::default()
+        };
+        let completed = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicU64::new(0));
+        for held in [false, true] {
+            let part_path = dir.path().join(format!("out-{held}.bin.part"));
+            std::fs::create_dir(resume_meta::path(&part_path)).unwrap();
+            let mut body = SingleBody {
+                part_path: &part_path,
+                record: &record,
+                completed: &completed,
+                received: &received,
+                held: Vec::new(),
+                held_bytes: 0,
+                started: tokio::time::Instant::now(),
+                part: None,
+                owner: None,
+            };
+            let sent = if held {
+                body.push(Bytes::from_static(b"held")).await.unwrap();
+                body.start_part().await
+            } else {
+                body.open_part(0, true).await.unwrap();
+                body.push(Bytes::from_static(b"sent")).await
+            };
+
+            let refused = sent.unwrap_err();
+            assert!(
+                refused.starts_with("Failed to save resume record"),
+                "{refused}"
+            );
+            assert!(!is_transient_single_error(&refused, true));
+            assert!(body.part.as_ref().is_some_and(|part| part.writer.is_none()));
+            let stopped = body.finish(Err(refused.clone())).await;
+            assert_eq!(stopped.err(), Some(refused));
+            assert_eq!(std::fs::metadata(&part_path).unwrap().len(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn a_part_taken_up_again_keeps_the_record_it_had() {
         let dir = tempfile::tempdir().unwrap();
         let part_path = dir.path().join("out.bin.part");
@@ -6275,7 +6316,7 @@ mod tests {
             ..Default::default()
         };
         std::fs::write(&part_path, b"first").unwrap();
-        resume_meta::save(&part_path, &had);
+        resume_meta::save(&part_path, &had).unwrap();
         let record = ResumeMeta::default();
         let completed = Arc::new(AtomicU64::new(0));
         let received = Arc::new(AtomicU64::new(0));
@@ -6494,7 +6535,7 @@ mod tests {
             etag: Some("\"v1\"".to_string()),
             ..Default::default()
         };
-        resume_meta::save(&old_part, &record);
+        resume_meta::save(&old_part, &record).unwrap();
 
         let moved = relocate_partial(
             old_dir.to_str().unwrap(),

@@ -501,9 +501,7 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
     };
     let mut local_file = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, raw_file);
     if resume_offset == 0 {
-        let meta_path = part_path.to_path_buf();
-        let meta = current.clone();
-        let _ = tokio::task::spawn_blocking(move || resume_meta::save(&meta_path, &meta)).await;
+        resume_meta::save_ahead_of_bytes(part_path, &current).await?;
     }
 
     let transfer_result = run_sftp_read_loop(

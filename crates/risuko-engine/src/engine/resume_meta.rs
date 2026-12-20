@@ -57,18 +57,29 @@ pub(crate) fn load(part_path: &Path) -> Option<ResumeMeta> {
     serde_json::from_slice(&data).ok()
 }
 
-pub(crate) fn save(part_path: &Path, meta: &ResumeMeta) {
+pub(crate) fn save(part_path: &Path, meta: &ResumeMeta) -> Result<(), String> {
     if meta.is_empty() {
         delete(part_path);
-        return;
+        return Ok(());
     }
     let record = path(part_path);
-    let written = serde_json::to_vec(meta)
+    serde_json::to_vec(meta)
         .map_err(|e| e.to_string())
-        .and_then(|json| crate::traits::write_file_in_order(&record, &json));
-    if let Err(e) = written {
-        tracing::warn!("Failed to save resume record {}: {e}", record.display());
-    }
+        .and_then(|json| crate::traits::write_file_in_order(&record, &json))
+        .map_err(|e| {
+            tracing::warn!("Failed to save resume record {}: {e}", record.display());
+            // The path stays out of what the task is told, where a word of it would be read as the kind of failure
+            let reason = e.rsplit_once(": ").map_or(e.as_str(), |(_, reason)| reason);
+            format!("Failed to save resume record: {reason}")
+        })
+}
+
+// A part with bytes and no record is taken up again with nothing to tell it stale by, so the record goes ahead of the first bytes and a transfer that cannot write it stops there
+pub(crate) async fn save_ahead_of_bytes(part_path: &Path, meta: &ResumeMeta) -> Result<(), String> {
+    let (part_path, meta) = (part_path.to_path_buf(), meta.clone());
+    tokio::task::spawn_blocking(move || save(&part_path, &meta))
+        .await
+        .map_err(|e| format!("Failed to save resume record: {e}"))?
 }
 
 pub(crate) fn delete(part_path: &Path) {
@@ -135,7 +146,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("file.bin.part");
 
-        save(&part, &full());
+        save(&part, &full()).unwrap();
 
         assert!(dir.path().join("file.bin.part.resume").exists());
         assert_eq!(load(&part), Some(full()));
@@ -145,12 +156,35 @@ mod tests {
     fn saving_an_empty_record_deletes_the_existing_one() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("file.bin.part");
-        save(&part, &full());
+        save(&part, &full()).unwrap();
 
-        save(&part, &ResumeMeta::default());
+        save(&part, &ResumeMeta::default()).unwrap();
 
         assert!(!path(&part).exists());
         assert_eq!(load(&part), None);
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_written_is_told_to_what_asked_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("file.bin.part");
+        std::fs::create_dir(path(&part)).unwrap();
+
+        let refused = save(&part, &full()).unwrap_err();
+        assert!(refused.starts_with("Failed to save resume record"));
+        let named = dir.path().file_name().unwrap().to_string_lossy();
+        assert!(!refused.contains("file.bin") && !refused.contains(&*named));
+        assert!(refused.len() > "Failed to save resume record: ".len());
+        let ahead = save_ahead_of_bytes(&part, &full()).await;
+        assert!(ahead.is_err_and(|e| e.starts_with("Failed to save resume record")));
+
+        let free = dir.path().join("free.bin.part");
+        save_ahead_of_bytes(&free, &full()).await.unwrap();
+        assert_eq!(load(&free), Some(full()));
+        save_ahead_of_bytes(&free, &ResumeMeta::default())
+            .await
+            .unwrap();
+        assert_eq!(load(&free), None);
     }
 
     #[test]
@@ -191,7 +225,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let old_part = dir.path().join("old.bin.part");
         let new_part = dir.path().join("new.bin.part");
-        save(&old_part, &full());
+        save(&old_part, &full()).unwrap();
         std::fs::write(path(&new_part), b"{\"etag\":\"\\\"stale\\\"\"}").unwrap();
 
         relocate(&old_part, &new_part);
@@ -212,7 +246,7 @@ mod tests {
     fn should_restart_is_false_for_a_matching_record() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("file.bin.part");
-        save(&part, &full());
+        save(&part, &full()).unwrap();
 
         assert!(!should_restart(&part, 100, &full()));
     }
@@ -221,7 +255,7 @@ mod tests {
     fn should_restart_is_true_when_the_size_changed() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("file.bin.part");
-        save(&part, &full());
+        save(&part, &full()).unwrap();
         let current = ResumeMeta {
             size: Some(8192),
             ..full()
@@ -235,7 +269,7 @@ mod tests {
     fn should_restart_is_true_when_the_mtime_changed() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("file.bin.part");
-        save(&part, &full());
+        save(&part, &full()).unwrap();
         let current = ResumeMeta {
             mtime: Some(1_793_000_001),
             ..full()
@@ -248,13 +282,11 @@ mod tests {
     fn should_restart_ignores_fields_only_one_side_has() {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("file.bin.part");
-        save(
-            &part,
-            &ResumeMeta {
-                size: Some(4096),
-                ..Default::default()
-            },
-        );
+        let sized = ResumeMeta {
+            size: Some(4096),
+            ..Default::default()
+        };
+        save(&part, &sized).unwrap();
         let current = ResumeMeta {
             mtime: Some(1_793_000_000),
             ..Default::default()

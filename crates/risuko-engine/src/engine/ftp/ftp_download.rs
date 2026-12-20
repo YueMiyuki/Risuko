@@ -143,10 +143,7 @@ macro_rules! ftp_transfer {
             };
             let mut file = tokio::io::BufWriter::with_capacity(WRITE_BUF_SIZE, raw_file);
             if resume_offset == 0 {
-                let meta_path = $part_path.to_path_buf();
-                let meta = current.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || resume_meta::save(&meta_path, &meta)).await;
+                resume_meta::save_ahead_of_bytes(&$part_path, &current).await?;
             }
 
             let transfer = copy_ftp_stream_to_file(
@@ -1013,7 +1010,7 @@ mod tests {
             size: Some(3),
             ..Default::default()
         };
-        resume_meta::save(&paused.part_path, &record);
+        resume_meta::save(&paused.part_path, &record).unwrap();
         cancel.cancel();
 
         let named = name_flushed(&paused, dir.path(), &cancel);
