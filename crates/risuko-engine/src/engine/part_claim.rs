@@ -102,6 +102,12 @@ fn claim_key(path: &Path) -> PathBuf {
     normalized_path_key(path)
 }
 
+#[cfg(test)]
+pub(crate) fn has_writer(part_path: &Path) -> bool {
+    let key = claim_key(part_path);
+    active_parts().get(&key).copied().unwrap_or(false)
+}
+
 impl PartClaim {
     pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
         let key = claim_key(path);
@@ -153,8 +159,9 @@ impl Drop for PartClaim {
         // What was made for the claim and never opened to write goes with it, before another download can claim the name
         let unused = |made: &MadePart| !has_writer && made.is_still_empty();
         if let Some(made) = self.made.take().filter(unused) {
-            let _ = std::fs::remove_file(&made.path);
+            // The record goes first, while the file still keeps for this claim the name it is under
             super::resume_meta::delete(&made.path);
+            let _ = std::fs::remove_file(&made.path);
         }
         active_parts().remove(&self.key);
     }

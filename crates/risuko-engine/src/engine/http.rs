@@ -4333,6 +4333,7 @@ const HELD_BODY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 struct OpenPart {
     file: Arc<std::fs::File>,
     writer: ChunkWriter,
+    has_bytes: bool,
 }
 
 struct SingleBody<'a> {
@@ -4349,7 +4350,6 @@ struct SingleBody<'a> {
 
 impl SingleBody<'_> {
     async fn open_part(&mut self, write_offset: u64, stale: bool) -> Result<(), String> {
-        super::part_claim::writing(self.part_path);
         let file = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -4374,13 +4374,23 @@ impl SingleBody<'_> {
             vec![Arc::clone(self.completed)],
             None,
         );
-        self.part = Some(OpenPart { file, writer });
+        self.part = Some(OpenPart {
+            file,
+            writer,
+            has_bytes: false,
+        });
         Ok(())
     }
 
-    async fn send(&self, bytes: Bytes) -> Result<(), String> {
-        let sent = match &self.part {
-            Some(part) => part.writer.send(bytes).await,
+    async fn send(&mut self, bytes: Bytes) -> Result<(), String> {
+        let sent = match &mut self.part {
+            Some(part) => {
+                // The claim hears of the first bytes and not of the opening, so a part given up before any is still cleared away with it
+                if !std::mem::replace(&mut part.has_bytes, true) {
+                    super::part_claim::writing(self.part_path);
+                }
+                part.writer.send(bytes).await
+            }
             None => false,
         };
         sent.then_some(())
@@ -6059,6 +6069,50 @@ mod tests {
         assert!(speed.load(Ordering::Relaxed) > 0);
         stop.cancel();
         tracker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_part_made_with_its_claim_goes_with_it_until_bytes_are_sent_to_it() {
+        use crate::engine::part_claim::{claim_or_rename, has_writer, RESERVED_PARTS_OPTION};
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("out.bin.part");
+        let mut options = serde_json::Map::new();
+        let reserved = serde_json::json!([part_path.to_string_lossy()]);
+        options.insert(RESERVED_PARTS_OPTION.into(), reserved);
+        let record = ResumeMeta {
+            etag: Some("\"v1\"".to_string()),
+            ..Default::default()
+        };
+        let completed = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicU64::new(0));
+        let cancel = CancellationToken::new();
+
+        for sent in [false, true] {
+            let claimed =
+                claim_or_rename(dir.path(), "out.bin", &part_path, &options, true, &cancel);
+            let (claim, renamed) = claimed.await.unwrap();
+            assert!(renamed.is_none() && part_path.exists());
+            let mut body = SingleBody {
+                part_path: &part_path,
+                record: &record,
+                completed: &completed,
+                received: &received,
+                held: Vec::new(),
+                held_bytes: 0,
+                started: tokio::time::Instant::now(),
+                part: None,
+                owner: None,
+            };
+            body.open_part(0, true).await.unwrap();
+            if sent {
+                body.push(Bytes::from_static(b"x")).await.unwrap();
+            }
+            assert_eq!(has_writer(&part_path), sent);
+            let _ = body.finish(Err("Download cancelled".to_string())).await;
+            drop(claim);
+            assert_eq!(part_path.exists(), sent);
+            assert_eq!(resume_meta::load(&part_path).is_some(), sent);
+        }
     }
 
     #[tokio::test]
