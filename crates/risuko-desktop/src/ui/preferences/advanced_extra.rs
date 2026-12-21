@@ -90,6 +90,218 @@ impl PreferencesView {
         )
     }
 
+    pub(super) fn render_adv_soulseek(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let save_btn = UiBtn::new("slsk-password-save", t.t("preferences.slsk-password-save"))
+            .size(BtnSize::Sm)
+            .on_click(cx.listener(|v, _, w, cx| v.save_slsk_password(w, cx)))
+            .render(palette, cx);
+        let forget_btn = UiBtn::new(
+            "slsk-password-forget",
+            t.t("preferences.slsk-password-forget"),
+        )
+        .size(BtnSize::Sm)
+        .on_click(cx.listener(|v, _, w, cx| v.forget_slsk_password(w, cx)))
+        .render(palette, cx);
+        let body = v_flex()
+            .w_full()
+            .gap(gap::GROUP)
+            .child(self.draft_checkbox_row(
+                "cb-slsk-enable",
+                "slsk-enable",
+                t.t("preferences.slsk-enable"),
+                Some(t.t("preferences.slsk-enable-tips")),
+                palette,
+                cx,
+            ))
+            .child(
+                fields_row(cx)
+                    .child(field_column(
+                        t.t("preferences.slsk-username"),
+                        None,
+                        control_input(&self.adv_inputs.slsk_username, palette).into_any_element(),
+                        palette,
+                    ))
+                    .child(field_column(
+                        t.t("preferences.slsk-password"),
+                        Some(t.t("preferences.slsk-password-tips")),
+                        control_input(&self.adv_inputs.slsk_password, palette).into_any_element(),
+                        palette,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .flex_row_dir(cx)
+                    .gap(gap::PEER)
+                    .child(save_btn)
+                    .child(forget_btn),
+            )
+            .child(field_column(
+                t.t("preferences.slsk-server"),
+                Some(t.t("preferences.slsk-server-tips")),
+                control_input(&self.adv_inputs.slsk_server, palette).into_any_element(),
+                palette,
+            ))
+            .child(field_column(
+                t.t("preferences.slsk-listen-port"),
+                Some(t.t("preferences.slsk-listen-port-tips")),
+                control_input(&self.adv_inputs.slsk_port, palette)
+                    .w(px(160.))
+                    .into_any_element(),
+                palette,
+            ))
+            .child(self.render_slsk_download_fields(t, palette, cx))
+            .child(self.draft_checkbox_row(
+                "cb-slsk-share",
+                "slsk-share-enable",
+                t.t("preferences.slsk-share-enable"),
+                Some(t.t("preferences.slsk-share-enable-tips")),
+                palette,
+                cx,
+            ))
+            .child(field_column(
+                t.t("preferences.slsk-share-dirs"),
+                Some(t.t("preferences.slsk-share-dirs-tips")),
+                control_textarea(&self.adv_inputs.slsk_share_dirs, palette).into_any_element(),
+                palette,
+            ))
+            .child(
+                fields_row(cx)
+                    .child(field_column(
+                        t.t("preferences.slsk-upload-slots"),
+                        Some(t.t("preferences.slsk-upload-slots-tips")),
+                        control_input(&self.adv_inputs.slsk_slots, palette).into_any_element(),
+                        palette,
+                    ))
+                    .child(field_column(
+                        t.t("preferences.slsk-max-queued-per-user"),
+                        Some(t.t("preferences.slsk-max-queued-per-user-tips")),
+                        control_input(&self.adv_inputs.slsk_queue, palette).into_any_element(),
+                        palette,
+                    )),
+            );
+
+        section_card(
+            SectionHeaderSpec {
+                icon: IconName::Server,
+                title: t.t("preferences.slsk"),
+                subtitle: None,
+                highlighted: self.highlight_starts_with("preferences.slsk"),
+                action: None,
+            },
+            body,
+            palette,
+            cx,
+        )
+    }
+
+    fn render_slsk_download_fields(
+        &self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        v_flex()
+            .w_full()
+            .gap(gap::GROUP)
+            .child(field_column(
+                t.t("preferences.slsk-download-dir"),
+                Some(t.t("preferences.slsk-download-dir-tips")),
+                h_flex()
+                    .flex_row_dir(cx)
+                    .w_full()
+                    .gap(gap::PEER)
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(control_input(&self.adv_inputs.slsk_dir, palette)),
+                    )
+                    .child(
+                        UiBtn::new(
+                            "slsk-dir-browse",
+                            t.t("preferences.slsk-download-dir-browse"),
+                        )
+                        .size(BtnSize::Sm)
+                        .on_click(cx.listener(|v, _, w, cx| v.pick_slsk_dir(w, cx)))
+                        .render(palette, cx),
+                    )
+                    .into_any_element(),
+                palette,
+            ))
+            .child(self.draft_checkbox_row(
+                "cb-slsk-parent-folder",
+                "slsk-file-in-parent-folder",
+                t.t("preferences.slsk-file-in-parent-folder"),
+                Some(t.t("preferences.slsk-file-in-parent-folder-tips")),
+                palette,
+                cx,
+            ))
+    }
+
+    fn pick_slsk_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = prompt_directory(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let value = path.to_string_lossy().to_string();
+                    let _ = this.update_in(cx, |v, w, cx| {
+                        set_input_value(&v.adv_inputs.slsk_dir, &value, w, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn save_slsk_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let password = self.adv_inputs.slsk_password.read(cx).value().to_string();
+        if password.is_empty() {
+            toast::warning(
+                self.core.i18n().t("preferences.slsk-password-empty"),
+                window,
+                cx,
+            );
+            return;
+        }
+        spawn_core_result(
+            &self.core,
+            move |c| async move { c.slsk_save_password(&password) },
+            window,
+            cx,
+            |v, res, w, cx| match res {
+                Ok(()) => {
+                    set_input_value(&v.adv_inputs.slsk_password, "", w, cx);
+                    toast::success(v.core.i18n().t("preferences.slsk-password-saved"), w, cx);
+                }
+                Err(e) => toast::error(e, w, cx),
+            },
+        );
+    }
+
+    fn forget_slsk_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        spawn_core_result(
+            &self.core,
+            move |c| async move { c.slsk_forget_password().await },
+            window,
+            cx,
+            |v, res, w, cx| match res {
+                Ok(()) => {
+                    set_input_value(&v.adv_inputs.slsk_password, "", w, cx);
+                    toast::success(
+                        v.core.i18n().t("preferences.slsk-password-forgotten"),
+                        w,
+                        cx,
+                    );
+                }
+                Err(e) => toast::error(e, w, cx),
+            },
+        );
+    }
+
     pub(super) fn render_adv_ftp_sftp(
         &self,
         t: &I18n,

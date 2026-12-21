@@ -57,7 +57,8 @@ pub fn top_pill_y(section: NavSection, filter: TaskViewFilter) -> Option<f32> {
             Some(nav_row_y(idx, 0))
         }
         NavSection::Share => Some(nav_row_y(6, 1)),
-        NavSection::Health => Some(nav_row_y(7, 1)),
+        NavSection::Soulseek => Some(nav_row_y(7, 1)),
+        NavSection::Health => Some(nav_row_y(8, 1)),
         NavSection::Stats | NavSection::Preferences => None,
     }
 }
@@ -66,7 +67,7 @@ pub fn bottom_pill_y(section: NavSection) -> Option<f32> {
     match section {
         NavSection::Stats => Some(0.0),
         NavSection::Preferences => Some(nav_row_y(1, 0)),
-        NavSection::Tasks | NavSection::Share | NavSection::Health => None,
+        NavSection::Tasks | NavSection::Share | NavSection::Soulseek | NavSection::Health => None,
     }
 }
 
@@ -320,6 +321,12 @@ fn render_nav_groups(
             "nav-share",
             "app.nav-share",
             IconName::Share2,
+        ),
+        (
+            NavSection::Soulseek,
+            "nav-soulseek",
+            "app.nav-soulseek",
+            IconName::Folder,
         ),
         (
             NavSection::Health,

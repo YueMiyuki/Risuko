@@ -181,6 +181,7 @@ pub enum TaskProtocol {
     BitTorrent,
     Magnet,
     Ed2k,
+    Soulseek,
     Usenet,
     Ftp,
     Sftp,
@@ -194,6 +195,7 @@ impl TaskProtocol {
             Self::BitTorrent => "BT",
             Self::Magnet => "Magnet",
             Self::Ed2k => "eD2K",
+            Self::Soulseek => "Soulseek",
             Self::Usenet => "Usenet",
             Self::Ftp => "FTP",
             Self::Sftp => "SFTP",
@@ -929,6 +931,9 @@ fn parse_protocol(v: &Value, is_bt: bool, copy_uri: Option<&str>) -> TaskProtoco
     {
         return TaskProtocol::Ed2k;
     }
+    if kind.eq_ignore_ascii_case("slsk") {
+        return TaskProtocol::Soulseek;
+    }
     if kind.eq_ignore_ascii_case("usenet") || v.get("usenet").is_some_and(|x| !x.is_null()) {
         return TaskProtocol::Usenet;
     }
@@ -942,6 +947,9 @@ fn parse_protocol(v: &Value, is_bt: bool, copy_uri: Option<&str>) -> TaskProtoco
         }
         if lower.starts_with("ed2k://") {
             return TaskProtocol::Ed2k;
+        }
+        if lower.starts_with("slsk://") {
+            return TaskProtocol::Soulseek;
         }
         if lower.starts_with("sftp://") {
             return TaskProtocol::Sftp;
@@ -1151,6 +1159,22 @@ mod tests {
         assert!(formatted
             .as_deref()
             .is_some_and(|s| s.len() == 16 && s.contains(':')));
+    }
+
+    #[test]
+    fn soulseek_tasks_get_their_own_protocol_badge() {
+        let by_kind = TaskItem::from_value(&json!({
+            "gid": "s1",
+            "status": "active",
+            "kind": "slsk",
+        }));
+        assert_eq!(by_kind.protocol, TaskProtocol::Soulseek);
+        let by_uri = TaskItem::from_value(&json!({
+            "gid": "s2",
+            "status": "waiting",
+            "files": [{"uris": [{"uri": "slsk://user/a/b.flac"}]}],
+        }));
+        assert_eq!(by_uri.protocol, TaskProtocol::Soulseek);
     }
 
     #[test]

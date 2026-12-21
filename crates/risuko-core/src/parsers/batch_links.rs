@@ -308,6 +308,7 @@ pub fn is_clipboard_download_candidate_with_config(
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("magnet:")
         || lower.starts_with("ed2k://")
+        || lower.starts_with("slsk://")
         || lower.starts_with("adc://")
         || lower.starts_with("adcs://")
         || lower.starts_with("dchub://")

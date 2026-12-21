@@ -54,6 +54,7 @@ pub enum TaskKind {
     Adc,
     Gnutella,
     G2,
+    Slsk,
 }
 
 impl TaskKind {
@@ -70,6 +71,7 @@ impl TaskKind {
             Self::Adc => "adc",
             Self::Gnutella => "gnutella",
             Self::G2 => "g2",
+            Self::Slsk => "slsk",
         }
     }
 }
@@ -511,7 +513,8 @@ impl DownloadTask {
             | TaskKind::Ftp
             | TaskKind::Adc
             | TaskKind::Gnutella
-            | TaskKind::G2 => !self.uris.is_empty(),
+            | TaskKind::G2
+            | TaskKind::Slsk => !self.uris.is_empty(),
             TaskKind::Metalink => !self.files.is_empty(),
             TaskKind::Usenet => self.usenet.is_some(),
             TaskKind::Torrent => true,

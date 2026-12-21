@@ -276,6 +276,9 @@ impl PreferencesView {
             "send-auth-to-all-mirrors",
             "ed2k-enable-kad",
             "ed2k-enable-upload",
+            "slsk-enable",
+            "slsk-share-enable",
+            "slsk-file-in-parent-folder",
             "auto-check-update",
             "rpc-allow-origin-all",
             "rpc-allow-any-dir",
@@ -448,6 +451,71 @@ impl PreferencesView {
         );
     }
 
+    fn collect_slsk_diff(
+        &self,
+        out: &mut Map<String, Value>,
+        orig: &Map<String, Value>,
+        cx: &App,
+    ) -> Result<(), String> {
+        let t = self.core.i18n();
+        let inputs = &self.adv_inputs;
+        insert_if_changed(
+            out,
+            orig,
+            "slsk-username",
+            json!(inputs.slsk_username.read(cx).value().trim().to_string()),
+        );
+        let server = inputs.slsk_server.read(cx).value().trim().to_string();
+        let server = if server.is_empty() {
+            "server.slsknet.org:2242".to_string()
+        } else {
+            server
+        };
+        insert_if_changed(out, orig, "slsk-server", json!(server));
+        let port_raw = inputs.slsk_port.read(cx).value().trim().to_string();
+        let port =
+            parse_validated_port(&port_raw, 2234, "preferences.slsk-listen-port-invalid", &t)?;
+        insert_if_changed(out, orig, "slsk-listen-port", json!(port));
+        insert_if_changed(
+            out,
+            orig,
+            "slsk-upload-slots",
+            json!(parse_u64_clamped(
+                &inputs.slsk_slots.read(cx).value(),
+                1,
+                64,
+                2
+            )),
+        );
+        insert_if_changed(
+            out,
+            orig,
+            "slsk-max-queued-per-user",
+            json!(parse_u64_clamped(
+                &inputs.slsk_queue.read(cx).value(),
+                1,
+                1000,
+                50
+            )),
+        );
+        insert_if_changed(
+            out,
+            orig,
+            "slsk-download-dir",
+            json!(inputs.slsk_dir.read(cx).value().trim().to_string()),
+        );
+        let dirs: Vec<String> = inputs
+            .slsk_share_dirs
+            .read(cx)
+            .value()
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        insert_if_changed(out, orig, "slsk-share-dirs", json!(dirs));
+        Ok(())
+    }
+
     fn collect_http_ed2k_ftp_diff(
         &self,
         out: &mut Map<String, Value>,
@@ -520,6 +588,7 @@ impl PreferencesView {
         let kad_port =
             parse_validated_port(&kad_raw, 4672, "preferences.ed2k-kad-port-invalid", &t)?;
         insert_if_changed(out, orig, "ed2k-kad-port", json!(kad_port));
+        self.collect_slsk_diff(out, orig, cx)?;
         insert_if_changed(
             out,
             orig,

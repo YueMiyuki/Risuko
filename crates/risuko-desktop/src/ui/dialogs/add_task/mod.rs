@@ -106,6 +106,7 @@ fn is_likely_task_link(s: &str) -> bool {
         "magnet:",
         "thunder://",
         "ed2k://",
+        "slsk://",
         "adc://",
         "adcs://",
         "dchub://",

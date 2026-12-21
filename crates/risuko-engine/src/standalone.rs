@@ -121,6 +121,7 @@ impl StandaloneEngine {
             .map_err(|e| format!("Failed to create config dir: {e}"))?;
         tracing::debug!("Config directory: {}", config_dir.display());
         crate::engine::set_file_usenet_credential_resolver(config_dir.clone()).await;
+        crate::engine::slsk::ensure_file_credential_resolver(&config_dir);
 
         let mut options = load_options_with_rpc_secret(&config_dir, cfg.enable_rpc);
         if let Some(port) = cfg.rpc_port {

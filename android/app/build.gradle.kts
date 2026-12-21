@@ -272,6 +272,7 @@ val mobileRustCrates = listOf(
     "risuko-engine",
     "risuko-bt",
     "risuko-ed2k",
+    "risuko-slsk",
     "risuko-http",
     "risuko-util",
     "risuko-share",

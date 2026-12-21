@@ -55,6 +55,7 @@ use super::preferences_view::{PreferencesCallbacks, PreferencesView};
 use super::share_view::ShareView;
 use super::shared_element::{DetailMode, DetailMotion, FlightFrame, RowGeometry, SharedAnchor};
 use super::sidebar::{bottom_pill_y, render_sidebar, top_pill_y, SidebarProps};
+use super::soulseek_view::SoulseekView;
 use super::stats_view::StatsView;
 use super::task_detail::{HeaderTitle, TaskDetailPanel};
 use super::task_row::{render_row_face, row_radius, RowFaceProps};
@@ -245,6 +246,7 @@ pub struct WorkspaceView {
     clipboard_notice_pending: bool,
     search_input: Entity<InputState>,
     share_view: Entity<ShareView>,
+    soulseek_view: Entity<SoulseekView>,
     stats_view: Entity<StatsView>,
     health_view: Entity<HealthView>,
     preferences_view: Entity<PreferencesView>,
@@ -461,6 +463,7 @@ impl WorkspaceView {
         let weak = cx.weak_entity();
         let (share_view, stats_view, health_view, preferences_view) =
             build_child_views(&core, &weak, window, cx);
+        let soulseek_view = cx.new(|cx| SoulseekView::new(core.clone(), window, cx));
         let subs = Self::build_subscriptions(&search_input, window, cx);
         let init = Self::load_initial_view_state(&core, &search_input, window, cx);
 
@@ -509,6 +512,7 @@ impl WorkspaceView {
             clipboard_notice_pending,
             search_input,
             share_view,
+            soulseek_view,
             stats_view,
             health_view,
             preferences_view,
@@ -597,6 +601,9 @@ impl WorkspaceView {
         }
         self.health_view.update(cx, |h, cx| {
             h.set_visible(next == NavSection::Health, window, cx)
+        });
+        self.soulseek_view.update(cx, |v, cx| {
+            v.set_visible(next == NavSection::Soulseek, window, cx)
         });
         self.sync_background_refresh_guard(window, cx);
     }
@@ -1634,6 +1641,9 @@ impl WorkspaceView {
             self.stats_view.update(cx, |v, cx| v.reload(window, cx));
         } else if sec == NavSection::Share {
             self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
+        } else if sec == NavSection::Soulseek {
+            self.soulseek_view
+                .update(cx, |v, cx| v.refresh_status(window, cx));
         }
         cx.notify();
     }
@@ -3064,6 +3074,7 @@ impl WorkspaceView {
             )
             .into_any_element(),
             NavSection::Share => self.share_view.clone().into_any_element(),
+            NavSection::Soulseek => self.soulseek_view.clone().into_any_element(),
             NavSection::Stats => self.stats_view.clone().into_any_element(),
             NavSection::Health => self.health_view.clone().into_any_element(),
             NavSection::Preferences => self.preferences_view.clone().into_any_element(),

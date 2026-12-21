@@ -125,7 +125,7 @@ async fn reserved_part_paths(tasks: &Arc<RevLock>, gid: &str, uri: Option<&str>)
                     super::ftp::initial_part_path(&task.dir, &task.out, uri)?
                 }
                 TaskKind::Ed2k => super::ed2k::partial::part_path(&ed2k_target(task)?.0),
-                TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 => {
+                TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk => {
                     legacy_partial_path(uri, &task.dir)?
                 }
                 _ => return None,
@@ -145,6 +145,8 @@ fn is_reserved(reserved: &[Value], path: &Path) -> bool {
 fn legacy_partial_path(uri: &str, dir: &str) -> Option<PathBuf> {
     if super::adc::is_adc_uri(uri) {
         super::adc::download::partial_path_for_uri(uri, dir)
+    } else if super::slsk::is_slsk_uri(uri) {
+        super::slsk::partial_path_for_uri(uri, dir)
     } else {
         super::gnutella::download::partial_path_for_uri(uri, dir)
     }
@@ -312,6 +314,8 @@ pub fn uri_kind(uri: &str, options: &Map<String, Value>) -> UriKind {
         UriKind::LegacyP2p(TaskKind::Gnutella)
     } else if super::g2::is_g2_uri(uri) {
         UriKind::LegacyP2p(TaskKind::G2)
+    } else if super::slsk::is_slsk_uri(uri) {
+        UriKind::LegacyP2p(TaskKind::Slsk)
     } else {
         UriKind::Http
     }
@@ -1928,6 +1932,7 @@ pub struct TaskManager {
     ed2k_user_hash: [u8; 16],
     ed2k_upload: risuko_util::sync::RwLock<UploadRuntime>,
     ed2k_port_mapper: Arc<risuko_util::sync::Mutex<Option<risuko_bt::session::PortMapper>>>,
+    slsk: Arc<super::slsk::SlskRuntime>,
     task_upload_limiters: Arc<risuko_util::sync::Mutex<HashMap<String, Arc<SpeedLimiter>>>>,
 }
 
@@ -2302,6 +2307,8 @@ impl TaskManager {
             },
         };
 
+        let slsk =
+            super::slsk::SlskRuntime::new(config_dir.to_path_buf(), global_upload_limiter.clone());
         let ed2k_shares = ShareRegistry::new();
         let ed2k_user_hash = {
             let dir = config_dir.to_path_buf();
@@ -2359,6 +2366,7 @@ impl TaskManager {
             ed2k_user_hash,
             ed2k_upload: risuko_util::sync::RwLock::new(ed2k_upload),
             ed2k_port_mapper: Arc::new(risuko_util::sync::Mutex::new(ed2k_port_mapper)),
+            slsk,
             task_upload_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
         };
 
@@ -3416,12 +3424,53 @@ impl TaskManager {
         .await
     }
 
+    async fn slsk_base_dir(&self, options: &Map<String, Value>, hint: &str) -> String {
+        let configured = self.options.read().await.slsk_download_dir();
+        match configured {
+            Some(dir) if !options.contains_key("dir") => dir,
+            Some(_) | None => self.resolve_routing_for_task(options, hint).await.0,
+        }
+    }
+
+    async fn slsk_single_file_options(
+        &self,
+        uri: &str,
+        out_hint: &str,
+        mut options: Map<String, Value>,
+    ) -> Map<String, Value> {
+        if options.contains_key("dir") {
+            return options;
+        }
+        let (configured, parent) = {
+            let global = self.options.read().await;
+            (global.slsk_download_dir(), global.slsk_parent_folder())
+        };
+        if configured.is_none() && !parent {
+            return options;
+        }
+        let base = match configured {
+            Some(dir) => dir,
+            None => self.resolve_routing_for_task(&options, out_hint).await.0,
+        };
+        options.insert(
+            "dir".into(),
+            Value::String(super::slsk::single_file_dir(&base, uri, parent)),
+        );
+        options
+    }
+
     pub async fn add_legacy_p2p_task(
         &self,
         kind: TaskKind,
         uri: &str,
         options: Map<String, Value>,
     ) -> Result<String, String> {
+        let options = if kind == TaskKind::Slsk {
+            let hint = super::slsk::file_name_for_uri(uri).unwrap_or_default();
+            self.slsk_single_file_options(uri, &hint, options).await
+        } else {
+            options
+        };
         let (out_hint, size_hint) = match kind {
             TaskKind::Adc => super::adc::parse_dchub_file_uri(uri)
                 .map(|p| (p.file_name, p.file_size))
@@ -3432,6 +3481,10 @@ impl TaskManager {
             TaskKind::G2 => super::g2::parse_g2_uri(uri)
                 .map(|p| (p.file_name, p.file_size))
                 .unwrap_or_default(),
+            TaskKind::Slsk => (
+                super::slsk::file_name_for_uri(uri).unwrap_or_default(),
+                super::slsk::size_hint_for_uri(uri),
+            ),
             _ => (String::new(), 0),
         };
 
@@ -3449,6 +3502,150 @@ impl TaskManager {
             options,
         ))
         .await
+    }
+
+    pub async fn slsk_status(&self) -> Value {
+        let options = self.options.read().await.clone();
+        self.slsk.status(&options).await
+    }
+
+    pub async fn slsk_search(
+        &self,
+        query: &str,
+        wait: std::time::Duration,
+        limit: usize,
+    ) -> Result<Value, String> {
+        let options = self.options.read().await.clone();
+        self.slsk.search(&options, query, wait, limit).await
+    }
+
+    pub async fn slsk_browse(&self, user: &str) -> Result<Value, String> {
+        let options = self.options.read().await.clone();
+        self.slsk.browse(&options, user).await
+    }
+
+    pub async fn slsk_browse_dirs(
+        &self,
+        user: &str,
+    ) -> Result<Vec<super::slsk::RemoteDir>, String> {
+        let options = self.options.read().await.clone();
+        self.slsk.browse_dirs(&options, user).await
+    }
+
+    pub fn slsk_browse_stage(&self, user: &str) -> Option<super::slsk::BrowseStage> {
+        self.slsk.browse_stage(user)
+    }
+
+    pub fn slsk_cancel_browse(&self, user: &str) -> bool {
+        self.slsk.cancel_browse(user)
+    }
+
+    pub async fn slsk_disconnect(&self) {
+        self.slsk.shutdown().await;
+    }
+
+    pub async fn slsk_search_start(&self, query: &str) -> Result<u64, String> {
+        let options = self.options.read().await.clone();
+        self.slsk.start_search(&options, query).await
+    }
+
+    pub fn slsk_search_poll(&self, id: u64, cursor: usize) -> Result<Value, String> {
+        self.slsk.poll_search(id, cursor)
+    }
+
+    pub fn slsk_search_stop(&self, id: u64, remove: bool) -> bool {
+        self.slsk.stop_search(id, remove)
+    }
+
+    pub async fn slsk_download_files(
+        &self,
+        user: &str,
+        files: Vec<(String, u64)>,
+        folder: Option<&str>,
+        options: Map<String, Value>,
+    ) -> Result<Vec<String>, String> {
+        if files.is_empty() {
+            return Err("Select at least one file".to_string());
+        }
+        let remote: Vec<risuko_slsk::RemoteFile> = files
+            .into_iter()
+            .map(|(path, size)| risuko_slsk::RemoteFile {
+                path,
+                size,
+                attributes: Vec::new(),
+            })
+            .collect();
+        let plan: Vec<(String, Option<String>)> = match folder {
+            Some(folder) => {
+                let base = self
+                    .slsk_base_dir(&options, strip_part_suffix(folder))
+                    .await;
+                super::slsk::folder_download_plan(user, folder, &remote, &base)
+                    .into_iter()
+                    .map(|(uri, dir, _)| (uri, Some(dir)))
+                    .collect()
+            }
+            None => remote
+                .iter()
+                .map(|file| {
+                    let target = risuko_slsk::SlskTarget {
+                        username: user.to_string(),
+                        path: file.path.clone(),
+                        size: Some(file.size),
+                    };
+                    (target.to_uri(), None)
+                })
+                .collect(),
+        };
+        if plan.is_empty() {
+            return Err("No files match the folder".to_string());
+        }
+        let mut gids = Vec::with_capacity(plan.len());
+        for (uri, dir) in plan {
+            let mut per_file = options.clone();
+            if let Some(dir) = dir {
+                per_file.insert("dir".into(), Value::String(dir));
+            }
+            gids.push(
+                self.add_legacy_p2p_task(TaskKind::Slsk, &uri, per_file)
+                    .await?,
+            );
+        }
+        Ok(gids)
+    }
+
+    pub async fn slsk_cancel_upload(&self, user: &str, path: &str) -> bool {
+        self.slsk.cancel_upload(user, path).await
+    }
+
+    pub async fn slsk_download_folder(
+        &self,
+        user: &str,
+        folder: &str,
+        options: Map<String, Value>,
+    ) -> Result<Vec<String>, String> {
+        let global = self.options.read().await.clone();
+        let files = self
+            .slsk
+            .folder_with_fallback(&global, user, folder)
+            .await?;
+        let base = self
+            .slsk_base_dir(&options, strip_part_suffix(folder))
+            .await;
+        let plan = super::slsk::folder_download_plan(user, folder, &files, &base);
+        if plan.is_empty() {
+            return Err("The folder has no files".to_string());
+        }
+        let mut gids = Vec::with_capacity(plan.len());
+        for (uri, dir, _) in plan {
+            let mut per_file = options.clone();
+            per_file.insert("dir".into(), Value::String(dir));
+            gids.push(
+                self.add_legacy_p2p_task(TaskKind::Slsk, &uri, per_file)
+                    .await?,
+            );
+        }
+        Ok(gids)
     }
 
     pub async fn list_routing_rules(&self) -> Vec<TaskRoutingRule> {
@@ -3522,11 +3719,15 @@ impl TaskManager {
         let tasks = self.tasks.clone();
         let active = self.active_downloads.clone();
         let options = self.options.clone();
+        let slsk = self.slsk.clone();
+        let global_speed = self.global_speed_limiter.clone();
+        let task_limiters = self.task_limiters.clone();
 
         let proto_label = match kind {
             TaskKind::Adc => "adc",
             TaskKind::Gnutella => "gnutella",
             TaskKind::G2 => "g2",
+            TaskKind::Slsk => "slsk",
             _ => "p2p",
         };
 
@@ -3573,7 +3774,7 @@ impl TaskManager {
             };
 
             let foreign = match kind {
-                TaskKind::Gnutella | TaskKind::G2 => {
+                TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk => {
                     foreign_partial(&tasks, &gid, &uri, &dir).await
                 }
                 _ => None,
@@ -3608,6 +3809,31 @@ impl TaskManager {
                             c.completed,
                             c.speed,
                             c.connections,
+                            c.cancel_token,
+                        )
+                        .await
+                    }
+                    TaskKind::Slsk => {
+                        let throttle = risuko_util::limiter::Throttle::new(
+                            global_speed.clone(),
+                            register_task_limiter(
+                                &task_limiters,
+                                &gid,
+                                super::torrent::task_limit(
+                                    &opts_snapshot.global,
+                                    "max-download-limit",
+                                ),
+                            ),
+                        );
+                        slsk.download(
+                            &uri,
+                            &dir,
+                            &opts_snapshot,
+                            c.total,
+                            c.completed,
+                            c.speed,
+                            c.connections,
+                            Some(Arc::new(throttle)),
                             c.cancel_token,
                         )
                         .await
@@ -3867,7 +4093,10 @@ impl TaskManager {
                 let merged = options_snapshot.merge_task_options(&task.options);
                 self.spawn_usenet_download(task, merged);
                 self.send_download_start(&task.gid);
-            } else if matches!(task.kind, TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2) {
+            } else if matches!(
+                task.kind,
+                TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk
+            ) {
                 task.status = TaskStatus::Active;
                 self.spawn_legacy_p2p_download(task);
                 self.send_download_start(&task.gid);
@@ -6651,7 +6880,7 @@ impl TaskManager {
                                 return Err(format!("Unsupported URI scheme: {bad}"));
                             }
                         }
-                        TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 => {
+                        TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk => {
                             if let Some(bad) = uris.iter().find(|uri| {
                                 !matches!(uri_kind(uri, &Map::new()), UriKind::LegacyP2p(_))
                             }) {
@@ -7029,7 +7258,12 @@ impl TaskManager {
     fn is_p2p_task_kind(kind: TaskKind) -> bool {
         matches!(
             kind,
-            TaskKind::Torrent | TaskKind::Ed2k | TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2
+            TaskKind::Torrent
+                | TaskKind::Ed2k
+                | TaskKind::Adc
+                | TaskKind::Gnutella
+                | TaskKind::G2
+                | TaskKind::Slsk
         )
     }
 
@@ -7353,6 +7587,7 @@ impl TaskManager {
             service.shutdown().await;
         }
         self.rebuild_upload_runtime(&new_options).await;
+        self.slsk.apply(&new_options).await;
         self.try_start_next_unlocked().await;
         Ok(())
     }
@@ -7562,8 +7797,9 @@ impl TaskManager {
 
         let touches_conns = opts.contains_key("bt-max-connections");
         let touches_ed2k_servers = opts.contains_key("ed2k-server");
+        let touches_slsk = opts.keys().any(|key| key.starts_with("slsk-"));
         let mut max_connections = None;
-        {
+        let slsk_options = {
             let mut options = self.options.write().await;
             for (k, v) in opts {
                 options.set(k, v);
@@ -7584,6 +7820,10 @@ impl TaskManager {
             if touches_limits {
                 self.apply_global_limits(&options);
             }
+            touches_slsk.then(|| options.clone())
+        };
+        if let Some(options) = slsk_options {
+            self.slsk.apply(&options).await;
         }
         if let Some(max) = max_connections {
             if let Some(engine) = self.torrent_engine.read().await.as_ref() {
@@ -7982,7 +8222,10 @@ impl TaskManager {
                 .iter()
                 .find(|t| {
                     t.gid == gid
-                        && matches!(t.kind, TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2)
+                        && matches!(
+                            t.kind,
+                            TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk
+                        )
                 })
                 .and_then(|t| {
                     let uri = t.uris.first()?;
@@ -9162,6 +9405,10 @@ mod tests {
             ed2k_user_hash: [7; 16],
             ed2k_upload: risuko_util::sync::RwLock::new(UploadRuntime::Disabled),
             ed2k_port_mapper: Arc::new(risuko_util::sync::Mutex::new(None)),
+            slsk: crate::engine::slsk::SlskRuntime::new(
+                dir.path().to_path_buf(),
+                Arc::new(SpeedLimiter::new(0)),
+            ),
             task_upload_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -11089,6 +11336,97 @@ mod tests {
         assert_eq!(untouched.0, routed_dir);
         let unset = mgr.resolve_routing_for_task(&Map::new(), "film.mkv").await;
         assert_eq!(unset.0, routed_dir);
+    }
+
+    async fn slsk_dirs(mgr: &TaskManager) -> Vec<String> {
+        let mut dirs: Vec<String> = mgr
+            .tasks
+            .read()
+            .await
+            .iter()
+            .filter(|task| task.kind == TaskKind::Slsk)
+            .map(|task| task.dir.replace('\\', "/"))
+            .collect();
+        dirs.sort();
+        dirs
+    }
+
+    fn paused() -> Map<String, Value> {
+        let mut options = Map::new();
+        options.insert("pause".into(), Value::Bool(true));
+        options
+    }
+
+    #[tokio::test]
+    async fn soulseek_downloads_use_their_own_directory_and_keep_folder_structure() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let general = dir.path().join("general").to_string_lossy().into_owned();
+        let soulseek = dir.path().join("soulseek").to_string_lossy().into_owned();
+        {
+            let mut options = mgr.options.write().await;
+            options
+                .global
+                .insert("dir".into(), Value::String(general.clone()));
+            options
+                .global
+                .insert("slsk-download-dir".into(), Value::String(soulseek.clone()));
+        }
+        let files = vec![
+            ("Music\\Artist\\Album\\01.mp3".to_string(), 1),
+            ("Music\\Artist\\Album\\CD2\\02.mp3".to_string(), 1),
+        ];
+        mgr.slsk_download_files("bob", files, Some("Music\\Artist\\Album"), paused())
+            .await
+            .unwrap();
+        let root = soulseek.replace('\\', "/");
+        assert_eq!(
+            slsk_dirs(&mgr).await,
+            [format!("{root}/Album"), format!("{root}/Album/CD2")]
+        );
+    }
+
+    #[tokio::test]
+    async fn single_files_follow_the_parent_folder_option() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let general = dir.path().join("general").to_string_lossy().into_owned();
+        {
+            let mut options = mgr.options.write().await;
+            options
+                .global
+                .insert("dir".into(), Value::String(general.clone()));
+        }
+        let single = vec![("Music\\Some Album\\01.mp3".to_string(), 1)];
+        mgr.slsk_download_files("bob", single.clone(), None, paused())
+            .await
+            .unwrap();
+        let base = general.replace('\\', "/");
+        assert_eq!(slsk_dirs(&mgr).await, std::slice::from_ref(&base));
+        mgr.tasks.write().await.clear();
+
+        mgr.options
+            .write()
+            .await
+            .global
+            .insert("slsk-file-in-parent-folder".into(), Value::Bool(true));
+        mgr.slsk_download_files("bob", single, None, paused())
+            .await
+            .unwrap();
+        assert_eq!(slsk_dirs(&mgr).await, [format!("{base}/Some Album")]);
+        mgr.tasks.write().await.clear();
+
+        let uri = "slsk://bob/Music/Album/x.mp3";
+        mgr.add_legacy_p2p_task(TaskKind::Slsk, uri, paused())
+            .await
+            .unwrap();
+        assert_eq!(slsk_dirs(&mgr).await, [format!("{base}/Album")]);
+        mgr.tasks.write().await.clear();
+
+        let mut explicit = paused();
+        explicit.insert("dir".into(), Value::String(format!("{base}/chosen")));
+        mgr.add_legacy_p2p_task(TaskKind::Slsk, uri, explicit)
+            .await
+            .unwrap();
+        assert_eq!(slsk_dirs(&mgr).await, [format!("{base}/chosen")]);
     }
 
     #[test]

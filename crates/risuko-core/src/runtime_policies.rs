@@ -1528,6 +1528,9 @@ fn infer_task_kind(task: &Value) -> String {
         if lower.starts_with("ed2k:") {
             return "ed2k".to_string();
         }
+        if lower.starts_with("slsk:") {
+            return "slsk".to_string();
+        }
         if lower.starts_with("ftp:") || lower.starts_with("ftps:") || lower.starts_with("sftp:") {
             return "ftp".to_string();
         }

@@ -212,7 +212,7 @@ jobs:
 
       - name: Tests
         working-directory: crates
-        run: cargo test -p risuko-util -p risuko-http -p risuko-bt -p risuko-ed2k -p risuko-engine -p risuko-core -p risuko-desktop --locked
+        run: cargo test -p risuko-util -p risuko-http -p risuko-bt -p risuko-ed2k -p risuko-slsk -p risuko-engine -p risuko-core -p risuko-desktop --locked
 
   android:
     name: Android (unit tests, arm64 debug APK & CLI)

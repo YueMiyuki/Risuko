@@ -71,7 +71,10 @@ fn load_fallback(path: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-fn with_fallback_lock<T>(path: &Path, op: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_fallback_lock<T>(
+    path: &Path,
+    op: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let _guard = FALLBACK_MUTEX
         .lock()
         .map_err(|_| "Credential fallback lock poisoned".to_string())?;
@@ -98,13 +101,13 @@ fn with_fallback_lock<T>(path: &Path, op: impl FnOnce() -> Result<T, String>) ->
 }
 
 #[cfg(unix)]
-fn set_owner_only_permissions(path: &Path) -> Result<(), String> {
+pub(crate) fn set_owner_only_permissions(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
-fn set_owner_only_permissions(path: &Path) -> Result<(), String> {
+pub(crate) fn set_owner_only_permissions(path: &Path) -> Result<(), String> {
     let username = std::env::var("USERNAME")
         .map_err(|_| "Windows user name is unavailable for credential ACL".to_string())?;
     let status = std::process::Command::new("icacls")
@@ -121,7 +124,7 @@ fn set_owner_only_permissions(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn set_owner_only_permissions(_path: &Path) -> Result<(), String> {
+pub(crate) fn set_owner_only_permissions(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 

@@ -41,6 +41,16 @@ pub fn system_defaults() -> Map<String, Value> {
     m.insert("ed2k-enable-upload".into(), json!(true));
     m.insert("ed2k-kad-port".into(), json!(4672));
     m.insert("ed2k-server".into(), json!("176.123.5.89:4725,45.82.80.155:5687,85.239.33.123:4232,91.208.162.87:4232,145.239.2.134:4661"));
+    m.insert("slsk-enable".into(), json!(false));
+    m.insert("slsk-username".into(), json!(""));
+    m.insert("slsk-server".into(), json!("server.slsknet.org:2242"));
+    m.insert("slsk-listen-port".into(), json!(2234));
+    m.insert("slsk-download-dir".into(), json!(""));
+    m.insert("slsk-file-in-parent-folder".into(), json!(false));
+    m.insert("slsk-share-enable".into(), json!(false));
+    m.insert("slsk-share-dirs".into(), json!([]));
+    m.insert("slsk-upload-slots".into(), json!(2));
+    m.insert("slsk-max-queued-per-user".into(), json!(50));
     m.insert("file-allocation".into(), json!(file_allocation));
     m.insert("listen-port".into(), json!(21301));
     m.insert("max-concurrent-downloads".into(), json!(5));
@@ -233,6 +243,9 @@ mod tests {
             "ed2k-enable-kad",
             "ed2k-enable-upload",
             "ed2k-kad-port",
+            "slsk-enable",
+            "slsk-share-enable",
+            "slsk-file-in-parent-folder",
         ];
         for key in required {
             assert!(sys.contains_key(key), "missing system key: {key}");

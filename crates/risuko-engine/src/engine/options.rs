@@ -5,6 +5,10 @@ use super::speed_limiter::parse_speed_limit;
 
 pub const DEFAULT_ED2K_PORT: u16 = 4662;
 pub const DEFAULT_ED2K_KAD_PORT: u16 = 4672;
+pub const DEFAULT_SLSK_SERVER: &str = "server.slsknet.org:2242";
+pub const DEFAULT_SLSK_PORT: u16 = 2234;
+pub const DEFAULT_SLSK_SLOTS: usize = 2;
+pub const DEFAULT_SLSK_QUEUE_PER_USER: usize = 50;
 pub const DEFAULT_PBH_LISTEN_PORT: u16 = 16801;
 const MAX_LISTEN_PORT_CANDIDATES: usize = 256;
 pub(crate) const TASK_P2P_PROXY_OVERRIDE_KEY: &str = "risuko-task-p2p-proxy-override";
@@ -468,6 +472,77 @@ impl EngineOptions {
     pub fn ed2k_kad_port(&self) -> u16 {
         self.ed2k_kad_port_checked()
             .unwrap_or(DEFAULT_ED2K_KAD_PORT)
+    }
+
+    pub fn slsk_enabled(&self) -> bool {
+        self.get_bool("slsk-enable").unwrap_or(false)
+    }
+
+    pub fn slsk_username(&self) -> String {
+        self.get_str("slsk-username")
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+
+    pub fn slsk_server(&self) -> String {
+        let server = self.get_str("slsk-server").unwrap_or("").trim();
+        if server.is_empty() {
+            DEFAULT_SLSK_SERVER.to_string()
+        } else {
+            server.to_string()
+        }
+    }
+
+    pub fn slsk_port(&self) -> u16 {
+        self.get_u64("slsk-listen-port")
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+            .unwrap_or(DEFAULT_SLSK_PORT)
+    }
+
+    pub fn slsk_download_dir(&self) -> Option<String> {
+        self.get_str("slsk-download-dir")
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_string)
+    }
+
+    pub fn slsk_parent_folder(&self) -> bool {
+        self.get_bool("slsk-file-in-parent-folder").unwrap_or(false)
+    }
+
+    pub fn slsk_share_enabled(&self) -> bool {
+        self.get_bool("slsk-share-enable").unwrap_or(false)
+    }
+
+    pub fn slsk_share_dirs(&self) -> Vec<String> {
+        match self.global.get("slsk-share-dirs") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|dir| dir.trim().to_string())
+                .filter(|dir| !dir.is_empty())
+                .collect(),
+            Some(Value::String(text)) => text
+                .lines()
+                .map(|dir| dir.trim().to_string())
+                .filter(|dir| !dir.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn slsk_upload_slots(&self) -> usize {
+        self.get_u64("slsk-upload-slots")
+            .map_or(DEFAULT_SLSK_SLOTS, |slots| slots as usize)
+            .clamp(1, 64)
+    }
+
+    pub fn slsk_queue_per_user(&self) -> usize {
+        self.get_u64("slsk-max-queued-per-user")
+            .map_or(DEFAULT_SLSK_QUEUE_PER_USER, |queued| queued as usize)
+            .clamp(1, 1000)
     }
 
     pub fn task_routing_rules(&self) -> Vec<super::routing::TaskRoutingRule> {

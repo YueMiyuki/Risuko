@@ -49,6 +49,7 @@ use crate::runtime_policies::{
 };
 use crate::search_index::{normalize_search_text, search_preferences, PreferenceSearchEntry};
 use crate::share_service::{ResolvedShareSession, ShareService, ShareTransfer};
+use crate::slsk_ops;
 use crate::storage::AppStorage;
 use crate::torrent_ops::{
     self, CreateTorrentProgress, CreateTorrentRequest, CreateTorrentResult, TorrentCreateState,
@@ -455,6 +456,10 @@ impl RisukoCore {
             self.paths.config_dir.clone(),
         ));
         engine::set_usenet_credential_resolver(resolver).await;
+        engine::slsk::set_credential_resolver(Some(Arc::new(slsk_ops::VaultSlskResolver::new(
+            self.vault.clone(),
+            self.paths.config_dir.clone(),
+        ))));
 
         let guard = engine::saved_login::SecretsLoading::begin();
         let sinks = self.upload_sinks.clone();
@@ -1901,7 +1906,15 @@ impl RisukoCore {
                 let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
                 let no_part_protocol = matches!(
                     kind,
-                    "torrent" | "media" | "m3u8" | "usenet" | "ed2k" | "adc" | "gnutella" | "g2"
+                    "torrent"
+                        | "media"
+                        | "m3u8"
+                        | "usenet"
+                        | "ed2k"
+                        | "adc"
+                        | "gnutella"
+                        | "g2"
+                        | "slsk"
                 );
                 let allow_clean =
                     is_torrent || status == "complete" || is_seeder || no_part_protocol;
@@ -2262,6 +2275,113 @@ impl RisukoCore {
 
     pub fn clear_cloudflare_retried(&self, gid: &str) {
         self.policies.clear_cloudflare_retried(gid);
+    }
+
+    pub async fn slsk_status(&self) -> Result<Value, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        Ok(mgr.slsk_status().await)
+    }
+
+    pub async fn slsk_search(&self, query: &str) -> Result<Value, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        mgr.slsk_search(query, std::time::Duration::from_secs(8), 400)
+            .await
+    }
+
+    pub async fn slsk_search_start(&self, query: &str) -> Result<u64, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        mgr.slsk_search_start(query).await
+    }
+
+    pub async fn slsk_search_poll(&self, id: u64, cursor: usize) -> Result<Value, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        mgr.slsk_search_poll(id, cursor)
+    }
+
+    pub async fn slsk_search_stop(&self, id: u64, remove: bool) -> bool {
+        match engine::get_manager().await {
+            Some(mgr) => mgr.slsk_search_stop(id, remove),
+            None => false,
+        }
+    }
+
+    pub async fn slsk_download_files(
+        &self,
+        user: &str,
+        files: Vec<(String, u64)>,
+        folder: Option<&str>,
+    ) -> Result<usize, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let gids = mgr
+            .slsk_download_files(user, files, folder, Map::new())
+            .await?;
+        let _ = mgr.save_session().await;
+        Ok(gids.len())
+    }
+
+    pub async fn slsk_browse(&self, user: &str) -> Result<Vec<engine::slsk::RemoteDir>, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        mgr.slsk_browse_dirs(user).await
+    }
+
+    pub async fn slsk_browse_stage(&self, user: &str) -> Option<engine::slsk::BrowseStage> {
+        engine::get_manager().await?.slsk_browse_stage(user)
+    }
+
+    pub async fn slsk_cancel_browse(&self, user: &str) -> bool {
+        match engine::get_manager().await {
+            Some(mgr) => mgr.slsk_cancel_browse(user),
+            None => false,
+        }
+    }
+
+    pub async fn slsk_download(&self, user: &str, path: &str, size: u64) -> Result<String, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let uri = engine::slsk::SlskTarget {
+            username: user.to_string(),
+            path: path.to_string(),
+            size: Some(size),
+        }
+        .to_uri();
+        let gid = mgr
+            .add_legacy_p2p_task(engine::task::TaskKind::Slsk, &uri, Map::new())
+            .await?;
+        let _ = mgr.save_session().await;
+        Ok(gid)
+    }
+
+    pub async fn slsk_download_folder(&self, user: &str, folder: &str) -> Result<usize, String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let gids = mgr.slsk_download_folder(user, folder, Map::new()).await?;
+        let _ = mgr.save_session().await;
+        Ok(gids.len())
+    }
+
+    pub async fn slsk_cancel_upload(&self, user: &str, path: &str) -> bool {
+        match engine::get_manager().await {
+            Some(mgr) => mgr.slsk_cancel_upload(user, path).await,
+            None => false,
+        }
+    }
+
+    pub fn slsk_save_password(&self, password: &str) -> Result<(), String> {
+        slsk_ops::save_password(&self.paths.config_dir, &self.vault, password)
+    }
+
+    pub async fn slsk_forget_password(&self) -> Result<(), String> {
+        self.slsk_clear_password()?;
+        if let Some(mgr) = engine::get_manager().await {
+            mgr.slsk_disconnect().await;
+        }
+        Ok(())
+    }
+
+    pub fn slsk_clear_password(&self) -> Result<(), String> {
+        slsk_ops::clear_password(&self.paths.config_dir, &self.vault)
+    }
+
+    pub fn slsk_has_password(&self) -> bool {
+        slsk_ops::has_password(&self.paths.config_dir, &self.vault)
     }
 
     pub fn usenet_save_credentials(
