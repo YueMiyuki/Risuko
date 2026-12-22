@@ -49,6 +49,10 @@ impl PeerEventSink {
     pub fn new(pid: u32, tx: mpsc::Sender<(u32, PeerEvent)>) -> Self {
         Self { pid, tx }
     }
+
+    pub(crate) async fn send(&self, ev: PeerEvent) -> bool {
+        self.tx.send((self.pid, ev)).await.is_ok()
+    }
 }
 
 enum EventOut {
@@ -60,7 +64,7 @@ impl EventOut {
     async fn send(&self, ev: PeerEvent) -> bool {
         match self {
             EventOut::Own(tx) => tx.send(ev).await.is_ok(),
-            EventOut::Sink(sink) => sink.tx.send((sink.pid, ev)).await.is_ok(),
+            EventOut::Sink(sink) => sink.send(ev).await,
         }
     }
 }
@@ -1404,6 +1408,8 @@ impl AsyncRead for Rc4ReadHalf {
     }
 }
 
+const RC4_CHUNK_BYTES: usize = 64 * 1024;
+
 struct Rc4WriteHalf {
     inner: Box<dyn AsyncWrite + Unpin + Send>,
     cipher: MseRc4,
@@ -1456,14 +1462,15 @@ impl AsyncWrite for Rc4WriteHalf {
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
+            let n = buf.len().min(RC4_CHUNK_BYTES);
             let me = &mut *self;
             me.pending.clear();
-            me.pending.extend_from_slice(buf);
+            me.pending.extend_from_slice(&buf[..n]);
             me.cipher.apply_keystream(&mut me.pending);
             me.pending_off = 0;
-            me.in_flight = Some(buf.len());
+            me.in_flight = Some(n);
         }
-        debug_assert_eq!(self.in_flight, Some(buf.len()));
+        debug_assert!(self.in_flight.is_some_and(|n| n <= buf.len()));
         match self.poll_drain(cx) {
             Poll::Ready(Ok(())) => Poll::Ready(Ok(self.in_flight.take().unwrap_or(0))),
             Poll::Ready(Err(e)) => {
@@ -1494,7 +1501,7 @@ async fn reader_task(
     out: &EventOut,
     gate: Arc<RecvGate>,
 ) -> String {
-    let mut buf = BytesMut::with_capacity(256 * 1024);
+    let mut buf = BytesMut::with_capacity(96 * 1024);
     loop {
         let mut block_bytes = 0usize;
         loop {
@@ -1533,6 +1540,7 @@ async fn reader_task(
 
 pub const PIECE_LANE_SLOTS: usize = 8;
 
+const MAX_BATCH_BYTES: usize = 96 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const DISCONNECT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1558,14 +1566,14 @@ async fn writer_task(
                 None => piece_open = false,
             },
         }
-        while !disconnect && batch.len() < 256 * 1024 {
+        while !disconnect && batch.len() < MAX_BATCH_BYTES {
             match rx.try_recv() {
                 Ok(PeerCommand::Send(msg)) => MessageEncoder::encode_into(&mut batch, &msg),
                 Ok(PeerCommand::Disconnect) => disconnect = true,
                 Err(_) => break,
             }
         }
-        while !disconnect && piece_open && batch.len() < 256 * 1024 {
+        while !disconnect && piece_open && batch.len() < MAX_BATCH_BYTES {
             match piece_rx.try_recv() {
                 Ok(msg) => MessageEncoder::encode_into(&mut batch, &msg),
                 Err(mpsc::error::TryRecvError::Empty) => break,
@@ -1770,6 +1778,77 @@ mod tests {
         let mut expected = vec![0x5a; 4096];
         mse::init_rc4(&key).apply_keystream(&mut expected);
         assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn rc4_write_encrypts_a_bounded_chunk_at_a_time() {
+        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let key = [7u8; 20];
+        let mut writer = Rc4WriteHalf::new(client, mse::init_rc4(&key));
+        let sent: Vec<u8> = (0..200 * 1024).map(|i| (i % 251) as u8).collect();
+
+        let first = writer.write(&sent).await.unwrap();
+        assert_eq!(first, RC4_CHUNK_BYTES);
+        writer.write_all(&sent[first..]).await.unwrap();
+        assert!(writer.pending.capacity() <= RC4_CHUNK_BYTES);
+
+        let mut received = vec![0u8; sent.len()];
+        server.read_exact(&mut received).await.unwrap();
+        let mut expected = sent;
+        mse::init_rc4(&key).apply_keystream(&mut expected);
+        assert_eq!(received, expected);
+    }
+
+    struct WriteSizes(Arc<std::sync::Mutex<Vec<usize>>>);
+
+    impl AsyncWrite for WriteSizes {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.lock().unwrap().push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_piece_lane_is_written_in_bounded_batches() {
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(8);
+        let (piece_tx, piece_rx) = mpsc::channel(PIECE_LANE_SLOTS);
+        for index in 0..PIECE_LANE_SLOTS as u32 {
+            piece_tx
+                .try_send(Message::Piece {
+                    index,
+                    begin: 0,
+                    data: bytes::Bytes::from(vec![7u8; 16 * 1024]),
+                })
+                .unwrap();
+        }
+        let task = tokio::spawn(writer_task(
+            Box::new(WriteSizes(sizes.clone())),
+            cmd_rx,
+            piece_rx,
+        ));
+        while piece_tx.capacity() < PIECE_LANE_SLOTS {
+            tokio::task::yield_now().await;
+        }
+        cmd_tx.send(PeerCommand::Disconnect).await.unwrap();
+        task.await.unwrap();
+
+        let frame = 16 * 1024 + 13;
+        let sizes = sizes.lock().unwrap();
+        assert_eq!(sizes.iter().sum::<usize>(), PIECE_LANE_SLOTS * frame);
+        assert!(sizes.iter().all(|&size| size <= 128 * 1024), "{sizes:?}");
     }
 
     #[tokio::test]

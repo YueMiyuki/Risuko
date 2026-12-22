@@ -865,6 +865,7 @@ impl Session {
             .map_err(|e| format!("bad lengths: {e}"))?;
         let mut meta = meta;
         append_extra_tracker_tier(&mut meta, extra_tracker_tier(opts.trackers, info.private));
+        let meta = Arc::new(meta);
         let id = {
             let mut inner = self.inner.lock();
             if let Some(&existing) = inner.by_hash.get(&meta.info_hash) {
@@ -897,7 +898,7 @@ impl Session {
             opts.p2p_proxy.clone().or(profile_proxy)
         };
         let init = TorrentInit {
-            meta: meta.clone(),
+            meta: Arc::clone(&meta),
             lengths,
             root_dir,
             only_files: opts.only_files,

@@ -16,7 +16,7 @@ use sha1::{Digest, Sha1};
 use super::blocklist::BlockList;
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::AbortHandle;
-use tokio::time::{interval, MissedTickBehavior};
+use tokio::time::{interval, interval_at, MissedTickBehavior};
 
 use super::core::{
     build_v2_tables, Id20, Lengths, MerkleProofTable, PieceVerifier, TorrentMeta, VerifyError,
@@ -50,6 +50,7 @@ const TORRENT_REQUEST_BUDGET: usize = 2048;
 const DEFAULT_MAX_PEERS: usize = 100;
 const MAX_PENDING_DIALS: usize = 48;
 const PRIORITY_DIAL_RESERVE: usize = 12;
+const HOLEPUNCH_DIAL_RESERVE: usize = 4;
 const MAX_BITFIELD_MESSAGES: u8 = 4;
 const MAX_PEER_BACKLOG: usize = 1024;
 const MAX_PEX_BACKLOG: usize = MAX_PEER_BACKLOG * 3 / 4;
@@ -84,6 +85,9 @@ const MAX_DHT_BURST: usize = 128;
 const MIN_UPLOAD_SLOTS: usize = 4;
 const MAX_UPLOAD_SLOTS: usize = 12;
 const SLOT_RATE_STEP_BPS: u64 = 1024;
+const TICK: Duration = Duration::from_millis(500);
+const IDLE_SEED_TICK: Duration = Duration::from_secs(2);
+const PAUSED_TICK: Duration = Duration::from_secs(30);
 const CHOKE_EVAL_INTERVAL: Duration = Duration::from_secs(10);
 const OPTIMISTIC_ROTATE_INTERVAL: Duration = Duration::from_secs(30);
 const PIPELINE_TARGET_SECS: f32 = 4.0;
@@ -131,7 +135,7 @@ const WEBSEED_RETRY_MAX: Duration = Duration::from_secs(600);
 const MAX_QUEUED_DISK_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct TorrentInit {
-    pub meta: TorrentMeta,
+    pub meta: Arc<TorrentMeta>,
     pub lengths: Lengths,
     pub root_dir: PathBuf,
     pub only_files: Option<Vec<usize>>,
@@ -472,8 +476,7 @@ pub async fn spawn(
         left_bytes,
         file_lens,
     )));
-    let meta_arc = Arc::new(init.meta.clone());
-    let metadata_swap = MetadataSlot::new(Some(meta_arc));
+    let metadata_swap = MetadataSlot::new(Some(Arc::clone(&init.meta)));
     let upload_only_flag = Arc::new(AtomicBool::new(false));
     let ext_handshake_builder: crate::peer::ExtHandshakeBuilder = {
         let ext = OurExtHandshake {
@@ -1134,6 +1137,18 @@ impl Peer {
         self.delivered_window = 0;
         self.window_start = now;
     }
+
+    fn unchoked(&mut self) {
+        if self.peer_choking {
+            self.window_start = Instant::now();
+            self.delivered_window = 0;
+            self.delivered_since_growth = 0;
+            if self.slow_start {
+                self.slow_start_rate = 0.0;
+            }
+        }
+        self.peer_choking = false;
+    }
 }
 
 fn release_webseed_inflight(
@@ -1511,8 +1526,7 @@ struct WebSeedContext {
     disabled: Arc<Mutex<HashSet<usize>>>,
     disabled_files: Arc<Mutex<HashSet<(usize, usize)>>>,
     backoff: Arc<Mutex<HashMap<usize, (u32, Instant)>>>,
-    info: Arc<super::core::ValidatedTorrentMetaV1Info>,
-    layout: FileSet,
+    meta: Arc<TorrentMeta>,
     storage: Arc<FilesystemStorage>,
     verifier: PieceVerifier,
     lengths: Lengths,
@@ -1525,7 +1539,7 @@ impl WebSeedContext {
     fn new(
         client: risuko_http::Client,
         bases: Vec<String>,
-        info: Arc<super::core::ValidatedTorrentMetaV1Info>,
+        meta: Arc<TorrentMeta>,
         storage: Arc<FilesystemStorage>,
         verifier: PieceVerifier,
         lengths: Lengths,
@@ -1538,8 +1552,7 @@ impl WebSeedContext {
             disabled: Default::default(),
             disabled_files: Default::default(),
             backoff: Default::default(),
-            info,
-            layout: storage.layout().clone(),
+            meta,
             storage,
             verifier,
             lengths,
@@ -1574,11 +1587,11 @@ impl WebSeedContext {
         if disabled.is_empty() {
             return true;
         }
-        let files: Vec<usize> = self
-            .layout
+        let layout = self.storage.layout();
+        let files: Vec<usize> = layout
             .spans_for(offset, len)
             .map(|span| span.file_index)
-            .filter(|&file| !self.layout.files()[file].padding)
+            .filter(|&file| !layout.files()[file].padding)
             .collect();
         (0..self.bases.len()).any(|mirror| {
             self.mirror_usable(mirror)
@@ -1661,7 +1674,7 @@ struct TorrentCtx<'a> {
     generation: &'a GenerationToken,
     verifier: &'a PieceVerifier,
     failed_copies: Option<&'a SharedFailedCopies>,
-    info_bytes: &'a Arc<Vec<u8>>,
+    info_bytes: &'a [u8],
     hash_tables: Option<&'a Arc<Vec<MerkleProofTable>>>,
     leaf_pool: &'a LeafHashPool,
     pipeline_floor: usize,
@@ -1685,9 +1698,8 @@ async fn torrent_loop(
     upload_only_flag: Arc<AtomicBool>,
     ext_handshake_builder: crate::peer::ExtHandshakeBuilder,
 ) {
-    let info = Arc::new(init.meta.info.clone());
+    let info = &init.meta.info;
     let info_hash = init.meta.info_hash;
-    let info_bytes: Arc<Vec<u8>> = Arc::new(init.meta.info_bytes.clone());
     let lengths = init.lengths;
     let encryption = init.encryption;
     let utp = init.utp.clone();
@@ -1738,7 +1750,7 @@ async fn torrent_loop(
         max_peers
     );
     let storage = Arc::new(
-        FilesystemStorage::new(&info, &init.root_dir)
+        FilesystemStorage::new(info, &init.root_dir)
             .with_allow_existing_files(init.allow_existing_files)
             .with_parts_dir(super::storage::parts_dir_for(
                 &init.root_dir,
@@ -1769,13 +1781,13 @@ async fn torrent_loop(
     let mut scan_task = Some({
         let verifier = verifier.clone();
         let storage = Arc::clone(&storage);
-        let info = Arc::clone(&info);
+        let meta = Arc::clone(&init.meta);
         let stamps = init.verified_files;
         tokio::spawn(async move {
             if !storage.allows_existing_files() {
                 return;
             }
-            if stamped_files_unchanged(&storage, &info, stamps).await {
+            if stamped_files_unchanged(&storage, &meta.info, stamps).await {
                 mark_all_pieces_found(&lengths, scan_tx).await;
             } else if storage.has_existing_payload_files().await {
                 scan_existing_pieces(&verifier, &storage, &lengths, scan_tx).await;
@@ -1844,8 +1856,9 @@ async fn torrent_loop(
     let mut useful_peers: HashMap<SocketAddr, usize> = HashMap::new();
     let registry_scope = Arc::new(());
     let mut paused = false;
-    let mut tick = interval(Duration::from_millis(500));
+    let mut tick = interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut slow_tick: Option<Duration> = None;
     let mut last_tick = Instant::now();
     let mut last_keepalive = Instant::now();
     let mut last_peer_snapshot = Instant::now()
@@ -1884,7 +1897,7 @@ async fn torrent_loop(
             Ok(client) => Some(WebSeedContext::new(
                 client,
                 init.meta.url_list.clone(),
-                Arc::clone(&info),
+                Arc::clone(&init.meta),
                 Arc::clone(&storage),
                 verifier.clone(),
                 lengths,
@@ -1932,7 +1945,7 @@ async fn torrent_loop(
         generation: &generation,
         verifier: &verifier,
         failed_copies: failed_copies.as_ref(),
-        info_bytes: &info_bytes,
+        info_bytes: &init.meta.info_bytes,
         hash_tables: hash_tables.as_ref(),
         leaf_pool: &leaf_pool,
         pipeline_floor,
@@ -1970,8 +1983,30 @@ async fn torrent_loop(
         };
     }
 
+    macro_rules! quiet_tick {
+        () => {
+            if scanning || last_finished != stats.lock().finished {
+                None
+            } else if paused {
+                Some(PAUSED_TICK)
+            } else {
+                (piece_tracker.is_complete()
+                    && peers.is_empty()
+                    && pending_dials.is_empty()
+                    && queues.len() == 0
+                    && write_tasks.is_empty())
+                .then_some(IDLE_SEED_TICK)
+            }
+        };
+    }
+
     let stop_ack = 'torrent: loop {
         conn_lease.sync(peers.len() + pending_dials.len());
+        if slow_tick.is_some() && quiet_tick!() != slow_tick {
+            slow_tick = None;
+            tick = interval(TICK);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        }
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else {
@@ -2286,7 +2321,7 @@ async fn torrent_loop(
                                 WebSeedContext::new(
                                     client,
                                     init.meta.url_list.clone(),
-                                    Arc::clone(&info),
+                                    Arc::clone(&init.meta),
                                     Arc::clone(&storage),
                                     verifier.clone(),
                                     lengths,
@@ -2422,7 +2457,7 @@ async fn torrent_loop(
                     {
                         None
                     } else {
-                        stamp_complete_files(&storage, &info).await
+                        stamp_complete_files(&storage, info).await
                     };
                     note_failed_flush(&storage, &stats);
                     let _ = ack.send(stamps);
@@ -2571,6 +2606,7 @@ async fn torrent_loop(
             }
             Some((first_pid, first_ev)) = peer_event_rx.recv() => {
                 let mut kicked: Vec<u32> = Vec::new();
+                let mut slots_dirty = false;
                 let mut current = Some((first_pid, first_ev));
                 let mut batch_count = 0usize;
                 while let Some((pid, ev)) = current {
@@ -2595,7 +2631,7 @@ async fn torrent_loop(
                             pex_source: &mut pex_source,
                             holepunch: &mut holepunch,
                             ip_budgets: &mut ip_budgets,
-                            choke_dirty: &mut choke_dirty,
+                            choke_dirty: &mut slots_dirty,
                         },
                         dht.as_ref(),
                         &tracker_authorized,
@@ -2609,6 +2645,10 @@ async fn torrent_loop(
                         break;
                     }
                     current = peer_event_rx.try_recv().ok();
+                }
+                if slots_dirty && !paused {
+                    choke_dirty = true;
+                    fill_choke_slots(&mut peers, piece_tracker.is_complete(), optimistic_pid);
                 }
                 if !kicked.is_empty() && !(paused || scanning) && !write_tasks.is_full() {
                     let mut load = RequestLoad::measure(&peers);
@@ -3048,6 +3088,20 @@ async fn torrent_loop(
                             ctx,
                             write_tasks.halted.is_some(),
                         );
+                    }
+                }
+                if slow_tick.is_none() {
+                    slow_tick = quiet_tick!();
+                    if let Some(period) = slow_tick {
+                        tick = interval_at(tokio::time::Instant::now() + period, period);
+                        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                        let mut s = stats.lock();
+                        s.live = Some(LiveStats::default());
+                        s.clear_peers();
+                        drop(s);
+                        if paused {
+                            storage.invalidate_read_cache();
+                        }
                     }
                 }
             }
@@ -3805,14 +3859,18 @@ async fn serve_upload(job: UploadJob) {
     } = job;
     let (index, begin, length) = request_key;
     let upload_len = length as u64;
-    limiter.acquire(piece_frame_cost(length as usize)).await;
-    if !pending.lock().contains(&request_key) {
-        return;
-    }
     let Ok(permit) = lane.reserve().await else {
         pending.lock().remove(&request_key);
         return;
     };
+    if !pending.lock().contains(&request_key) {
+        return;
+    }
+    limiter.acquire(piece_frame_cost(length as usize)).await;
+    if lane.is_closed() {
+        pending.lock().remove(&request_key);
+        return;
+    }
     if !pending.lock().contains(&request_key) {
         return;
     }
@@ -3866,6 +3924,13 @@ impl UploadLane {
         match piece_tx {
             Some(tx) => Self::Piece(tx.clone()),
             None => Self::Control(cmd_tx.clone()),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Piece(tx) => tx.is_closed(),
+            Self::Control(tx) => tx.is_closed(),
         }
     }
 
@@ -4321,21 +4386,21 @@ async fn process_peer_event(
                     }
                 }
                 Message::Unchoke => {
-                    peer.peer_choking = false;
+                    peer.unchoked();
                     peer.choke_rejected.clear();
                     peer.reject_backoff.clear();
-                    if peer.slow_start {
-                        peer.window_start = Instant::now();
-                        peer.delivered_since_growth = 0;
-                        peer.slow_start_rate = 0.0;
-                    }
                     kick = true;
                 }
                 Message::Interested => {
                     peer.peer_interested = true;
                     *choke_dirty = true;
                 }
-                Message::NotInterested => peer.peer_interested = false,
+                Message::NotInterested => {
+                    if peer.peer_interested && !peer.am_choking {
+                        *choke_dirty = true;
+                    }
+                    peer.peer_interested = false;
+                }
                 Message::Have { piece_index } => {
                     if let Ok(vpi) = lengths.validate_piece(piece_index) {
                         piece_tracker.update_peer_have(&mut peer.bitfield, vpi);
@@ -4953,7 +5018,9 @@ async fn process_verify_result(
     let Ok(vpi) = lengths.validate_piece(vr.piece_index) else {
         return None;
     };
-    piece_tracker.clear_in_flight(vpi);
+    if vr.write_error.is_some() || !vr.verify_ok {
+        piece_tracker.clear_in_flight(vpi);
+    }
     let ban = corruption.record_result(&vr);
     if !ban.is_empty() {
         ban_peers(&ban, blocklist, peers);
@@ -5135,10 +5202,16 @@ async fn fetch_webseed_batch(ctx: WebSeedContext, piece_indices: Vec<u32>) -> We
         .piece_offset(last)
         .saturating_add(ctx.lengths.piece_length_of(last) as u64)
         .saturating_sub(offset);
-    let spans = webseed_piece_spans(&ctx.layout, offset, batch_len);
+    let layout = ctx.storage.layout();
+    let info = &ctx.meta.info;
+    let spans = webseed_piece_spans(layout, offset, batch_len);
     if spans.is_empty() {
         return webseed_failed_batch(generation, &piece_indices);
     }
+    let direct = matches!(
+        spans.as_slice(),
+        [(file, _, len)] if !layout.files()[*file].padding && *len <= WEBSEED_MAX_RANGE_BYTES
+    );
     let mirrors = ctx.bases.len();
     let first_mirror = first_index as usize % mirrors.max(1);
     for mirror_idx in (0..mirrors).map(|k| (first_mirror + k) % mirrors) {
@@ -5148,26 +5221,27 @@ async fn fetch_webseed_batch(ctx: WebSeedContext, piece_indices: Vec<u32>) -> We
         let missing_file = {
             let disabled = ctx.disabled_files.lock();
             spans.iter().any(|(file, _, _)| {
-                !ctx.layout.files()[*file].padding && disabled.contains(&(mirror_idx, *file))
+                !layout.files()[*file].padding && disabled.contains(&(mirror_idx, *file))
             })
         };
         if missing_file {
             continue;
         }
-        let mut batch = BytesMut::zeroed(batch_len as usize);
+        let mut batch = BytesMut::zeroed(if direct { 0 } else { batch_len as usize });
+        let mut whole = None;
         let mut cursor = 0usize;
         let mut mirror_ok = true;
         for (file_idx, file_offset, span_len) in &spans {
-            let file = &ctx.layout.files()[*file_idx];
+            let file = &layout.files()[*file_idx];
             if file.padding {
                 cursor = cursor.saturating_add(*span_len as usize);
                 continue;
             }
             let url = match super::webseed::build_file_url(
                 &ctx.bases[mirror_idx],
-                &ctx.info.name,
-                &ctx.info.files[*file_idx].path,
-                ctx.info.single_file_mode,
+                &info.name,
+                &info.files[*file_idx].path,
+                info.single_file_mode,
             ) {
                 Ok(url) => url,
                 Err(_) => {
@@ -5253,12 +5327,16 @@ async fn fetch_webseed_batch(ctx: WebSeedContext, piece_indices: Vec<u32>) -> We
                     break;
                 };
                 let end_cursor = cursor.saturating_add(bytes.len());
-                if end_cursor > batch.len() || bytes.len() as u64 != request_len {
+                if end_cursor as u64 > batch_len || bytes.len() as u64 != request_len {
                     ctx.disable(mirror_idx);
                     mirror_ok = false;
                     break;
                 }
-                batch[cursor..end_cursor].copy_from_slice(&bytes);
+                if direct {
+                    whole = Some(bytes);
+                } else {
+                    batch[cursor..end_cursor].copy_from_slice(&bytes);
+                }
                 cursor = end_cursor;
                 span_cursor += request_len;
             }
@@ -5266,12 +5344,12 @@ async fn fetch_webseed_batch(ctx: WebSeedContext, piece_indices: Vec<u32>) -> We
                 break;
             }
         }
-        if !mirror_ok || cursor != batch.len() {
+        if !mirror_ok || cursor as u64 != batch_len {
             continue;
         }
         ctx.mirror_succeeded(mirror_idx);
 
-        let batch = batch.freeze();
+        let batch = whole.unwrap_or_else(|| batch.freeze());
         let mut pieces = Vec::with_capacity(piece_indices.len());
         let mut piece_cursor = 0usize;
         for &piece_index in &piece_indices {
@@ -5907,6 +5985,19 @@ fn dial_slot_available(
         && pending_dials < pending_limit
 }
 
+fn cold_dial_cap(live_peers: usize, has_useful: bool, holepunch: bool) -> usize {
+    let reserve = if live_peers >= 8 {
+        0
+    } else if has_useful {
+        PRIORITY_DIAL_RESERVE
+    } else if holepunch && live_peers > 0 {
+        HOLEPUNCH_DIAL_RESERVE
+    } else {
+        0
+    };
+    MAX_PENDING_DIALS.saturating_sub(reserve)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_peer_backlog(
     queues: &mut PeerQueues,
@@ -6027,11 +6118,7 @@ fn drain_peer_backlog(
         );
     }
 
-    let cold_cap = if live_peers < 8 {
-        MAX_PENDING_DIALS.saturating_sub(PRIORITY_DIAL_RESERVE)
-    } else {
-        MAX_PENDING_DIALS
-    };
+    let cold_cap = cold_dial_cap(live_peers, !useful_peers.is_empty(), holepunch.enabled);
     while dial_slot_available(
         live_peers,
         pending_dials.len(),
@@ -8695,7 +8782,7 @@ fn accept_dht_port(seen: &mut bool, port: u16) -> bool {
     true
 }
 
-fn serve_ut_metadata(peer: &Peer, payload: &Bytes, info_bytes: &Arc<Vec<u8>>, limiter: &Throttle) {
+fn serve_ut_metadata(peer: &Peer, payload: &Bytes, info_bytes: &[u8], limiter: &Throttle) {
     let Some(msg) = super::wire::extended::parse_ut_metadata(payload.clone()) else {
         return;
     };
@@ -11566,6 +11653,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_failed_piece_makes_the_picker_rewalk_its_dead_prefix() {
+        let info = ValidatedTorrentMetaV1Info {
+            name: "d.bin".into(),
+            piece_length: 4,
+            pieces: vec![0; 80],
+            private: false,
+            files: vec![TorrentMetaInfo {
+                path: vec!["d.bin".into()],
+                length: 16,
+                padding: false,
+                executable: false,
+            }],
+            single_file_mode: true,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&info, tmp.path()));
+        let lengths = Lengths::new(16, 4).unwrap();
+        let mut pieces = PieceTracker::new(lengths);
+        let mut chunks = ChunkTracker::new(lengths);
+        pieces.mark_in_flight(lengths.validate_piece(0).unwrap());
+        pieces.mark_in_flight(lengths.validate_piece(1).unwrap());
+        let mut cursor = 0;
+        pieces.next_requestable(&[0xf0], &mut cursor);
+        assert_eq!(pieces.dead_prefix(), 2);
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(16, 16, vec![16])));
+        let mut peers = HashMap::new();
+        let mut assemblies = HashMap::new();
+        let mut corruption = CorruptionTracker::new(Some(1));
+        let blocklist = RwLock::new(BlockList::default());
+
+        for (piece_index, verify_ok, dead_prefix) in [(1, true, 2), (0, false, 0)] {
+            let result = VerifyResult {
+                piece_index,
+                verify_ok,
+                ..Default::default()
+            };
+            process_verify_result(
+                result,
+                &lengths,
+                &mut pieces,
+                &mut chunks,
+                &mut peers,
+                &storage,
+                &stats,
+                &mut assemblies,
+                &mut corruption,
+                &blocklist,
+                false,
+            )
+            .await;
+            assert_eq!(pieces.dead_prefix(), dead_prefix);
+        }
+        assert!(pieces.is_requestable(lengths.validate_piece(0).unwrap()));
+    }
+
+    #[tokio::test]
     async fn verified_piece_withdraws_interest_from_a_choking_peer_with_nothing_left() {
         let piece_length = crate::core::CHUNK_SIZE;
         let info = ValidatedTorrentMetaV1Info {
@@ -13446,6 +13589,43 @@ mod tests {
         assert_eq!(unchoked, vec![1, 2, 3, 6]);
         fill_choke_slots(&mut peers, false, None);
         assert_eq!((1..=6).filter(|pid| !peers[pid].am_choking).count(), 4);
+    }
+
+    #[test]
+    fn unchoke_restarts_the_rate_window_only_after_a_choke() {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut peer = Peer::connected(test_peer(52_201), tx, 1, 200, 500, true, true, None);
+        peer.slow_start = false;
+        peer.delivered_window = 3;
+        peer.window_start = Instant::now() - Duration::from_secs(30);
+
+        peer.unchoked();
+        peer.delivered_window += 1;
+        assert!(pipeline_adjustment(
+            peer.slow_start,
+            peer.delivered_since_growth,
+            peer.delivered_window,
+            peer.window_start.elapsed(),
+            6,
+            500,
+            peer.max_outstanding,
+        )
+        .is_none());
+
+        peer.window_start = Instant::now() - Duration::from_secs(2);
+        peer.unchoked();
+        assert!(peer.window_start.elapsed() >= Duration::from_secs(2));
+        assert_eq!(peer.delivered_window, 1);
+    }
+
+    #[test]
+    fn dial_slots_are_held_back_only_for_dials_that_can_use_them() {
+        assert_eq!(cold_dial_cap(0, false, true), 48);
+        assert_eq!(cold_dial_cap(0, true, true), 36);
+        assert_eq!(cold_dial_cap(3, false, true), 44);
+        assert_eq!(cold_dial_cap(3, false, false), 48);
+        assert_eq!(cold_dial_cap(7, true, false), 36);
+        assert_eq!(cold_dial_cap(8, true, true), 48);
     }
 
     #[test]
@@ -15378,6 +15558,26 @@ mod tests {
         );
     }
 
+    fn meta_of(info: &ValidatedTorrentMetaV1Info) -> Arc<TorrentMeta> {
+        Arc::new(TorrentMeta {
+            info: info.clone(),
+            announce: None,
+            announce_list: Vec::new(),
+            obfuscate_announce_list: Vec::new(),
+            url_list: Vec::new(),
+            bootstrap_nodes: Vec::new(),
+            bootstrap_hosts: Vec::new(),
+            comment: None,
+            creation_date: None,
+            info_hash: Id20::new([0; 20]),
+            info_v2: None,
+            info_hash_v2: None,
+            meta_version: crate::core::MetaVersion::V1,
+            piece_layers: Default::default(),
+            info_bytes: Vec::new(),
+        })
+    }
+
     fn four_byte_piece_info(payload: &[u8]) -> (Arc<ValidatedTorrentMetaV1Info>, Vec<u8>) {
         let mut piece_hashes = Vec::new();
         for piece in payload.chunks(4) {
@@ -15433,7 +15633,7 @@ mod tests {
         let ctx = WebSeedContext::new(
             build_webseed_client(None).unwrap(),
             vec![format!("http://{addr}/")],
-            info,
+            meta_of(&info),
             Arc::clone(&storage),
             PieceVerifier::V1Sha1 {
                 pieces: Arc::new(piece_hashes),
@@ -15484,7 +15684,7 @@ mod tests {
                     socket.write_all(&payload[start..=end]).await.unwrap();
                 }
             });
-            let ctx = WebSeedContext::new(build_webseed_client(None).unwrap(), vec![format!("http://{addr}/")], info, Arc::clone(&storage), PieceVerifier::V1Sha1 { pieces: Arc::new(piece_hashes) }, Lengths::new(payload.len() as u64, 4).unwrap(), GenerationToken::new(), Throttle::unlimited());
+            let ctx = WebSeedContext::new(build_webseed_client(None).unwrap(), vec![format!("http://{addr}/")], meta_of(&info), Arc::clone(&storage), PieceVerifier::V1Sha1 { pieces: Arc::new(piece_hashes) }, Lengths::new(payload.len() as u64, 4).unwrap(), GenerationToken::new(), Throttle::unlimited());
 
             let first = fetch_webseed_batch(ctx.clone(), vec![0]).await;
             let second = fetch_webseed_batch(ctx.clone(), vec![1]).await;
@@ -15542,7 +15742,7 @@ mod tests {
         let ctx = WebSeedContext::new(
             build_webseed_client(None).unwrap(),
             vec![format!("http://{addr}/")],
-            info,
+            meta_of(&info),
             Arc::clone(&storage),
             PieceVerifier::V1Sha1 {
                 pieces: Arc::new(piece_hashes),
@@ -16307,6 +16507,112 @@ mod tests {
         }
     }
 
+    async fn ticks_in(handle: &ManagedTorrent, time: Duration) -> u32 {
+        handle.stats.lock().live_mut().download_speed.mbps = 1.0;
+        tokio::time::sleep(time).await;
+        let left = handle.stats.lock().live_mut().download_speed.mbps;
+        (left.ln() / 0.7f32.ln()).round() as u32
+    }
+
+    async fn fake_leecher(
+        handle: &ManagedTorrent,
+        n: u8,
+    ) -> (
+        crate::peer::connection::PeerEventSink,
+        mpsc::Receiver<PeerCommand>,
+        mpsc::Receiver<Message>,
+    ) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (piece_tx, piece_rx) = mpsc::channel(8);
+        let (bind, bound) = oneshot::channel();
+        handle
+            .cmd_tx()
+            .send(TorrentCommand::AddInboundPeer {
+                addr: SocketAddr::from(([127, 0, 0, n], 40_000)),
+                cmd_tx,
+                piece_tx,
+                bind,
+                reserved: [0; 8],
+                peer_id: Id20::new([n; 20]),
+                io_abort: tokio::spawn(async {}).abort_handle(),
+                encrypted: false,
+                utp: false,
+            })
+            .await
+            .unwrap();
+        (bound.await.unwrap(), cmd_rx, piece_rx)
+    }
+
+    async fn unchoke_delay(commands: &mut mpsc::Receiver<PeerCommand>) -> Duration {
+        let asked = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                commands.recv().await.expect("peer dropped"),
+                PeerCommand::Send(Message::Unchoke)
+            ) {}
+        })
+        .await
+        .expect("never unchoked");
+        asked.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_and_idle_seeding_torrents_tick_slowly() {
+        let (_tmp, session, handle, _root, _) = two_stamped_files(Some(4), None).await;
+        eventually("the payload to verify", || handle.stats().finished).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(ticks_in(&handle, Duration::from_secs(20)).await <= 11);
+
+        let (sink, _commands, _pieces) = fake_leecher(&handle, 2).await;
+        assert!(ticks_in(&handle, Duration::from_secs(5)).await >= 9);
+        let gone = PeerEvent::Disconnected {
+            reason: "gone".into(),
+        };
+        assert!(sink.send(gone).await);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(ticks_in(&handle, Duration::from_secs(20)).await <= 11);
+
+        session.pause(&handle).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(ticks_in(&handle, Duration::from_secs(61)).await <= 3);
+
+        session.unpause(&handle).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!((8..=11).contains(&ticks_in(&handle, Duration::from_secs(20)).await));
+        session.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_free_upload_slot_is_filled_without_waiting() {
+        let (_tmp, session, handle, _root, _) = two_stamped_files(Some(4), None).await;
+        eventually("the payload to verify", || handle.stats().finished).await;
+        let mut leechers = Vec::new();
+        for n in 2..8 {
+            leechers.push(fake_leecher(&handle, n).await);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let interested = || PeerEvent::Message(Message::Interested);
+        for (sink, commands, _) in &mut leechers[..4] {
+            assert!(sink.send(interested()).await);
+            assert_eq!(unchoke_delay(commands).await, Duration::ZERO);
+        }
+        for (sink, _, _) in &leechers[4..] {
+            assert!(sink.send(interested()).await);
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        let lost_interest = PeerEvent::Message(Message::NotInterested);
+        assert!(leechers[0].0.send(lost_interest).await);
+        assert_eq!(unchoke_delay(&mut leechers[4].1).await, Duration::ZERO);
+
+        let gone = PeerEvent::Disconnected {
+            reason: "gone".into(),
+        };
+        assert!(leechers[1].0.send(gone).await);
+        assert_eq!(unchoke_delay(&mut leechers[5].1).await, Duration::ZERO);
+        session.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_complete_torrent_stamps_every_file() {
         let (_tmp, session, handle, root, _) = two_stamped_files(Some(4), None).await;
@@ -16756,6 +17062,60 @@ mod tracker_list_tests {
             MIN_PIECE_FRAME_COST + PIECE_FRAME_OVERHEAD
         );
         assert_eq!(piece_frame_cost(16384), 16384 + PIECE_FRAME_OVERHEAD);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_requests_do_not_book_the_upload_limiter() {
+        let piece = 512 * 1024;
+        let payload = vec![7u8; piece];
+        let (_tmp, storage, pending, _tx, _rx) = upload_fixture(piece, &payload).await;
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+        let one_block_a_second = Arc::new(RateLimiter::new(piece_frame_cost(16384) as u64));
+        let limiter = Throttle::new(one_block_a_second, Arc::new(RateLimiter::unlimited()));
+        let (tx, mut rx) = mpsc::channel(1);
+        for block in 0..20u32 {
+            let mut job = upload_job(&storage, &pending, &tx, &stats, block * 16384, piece as u64);
+            job.limiter = limiter.clone();
+            tokio::spawn(serve_upload(job));
+            tokio::task::yield_now().await;
+        }
+        for block in 1..19u32 {
+            pending.lock().remove(&(0, block * 16384, 16384));
+        }
+
+        let started = tokio::time::Instant::now();
+        for expected in [0, 19 * 16384] {
+            let Some(Message::Piece { begin, .. }) = rx.recv().await else {
+                panic!("expected a piece");
+            };
+            assert_eq!(begin, expected);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_leaves_during_the_limiter_wait_is_not_credited() {
+        let piece = 64 * 1024;
+        let payload = vec![7u8; piece];
+        let (_tmp, storage, pending, tx, rx) = upload_fixture(piece, &payload).await;
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+        let mut job = upload_job(&storage, &pending, &tx, &stats, 0, piece as u64);
+        let slow = Arc::new(RateLimiter::new(1024));
+        job.limiter = Throttle::new(slow, Arc::new(RateLimiter::unlimited()));
+        let tick = job.upload_tick.clone();
+        let served = tokio::spawn(serve_upload(job));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(rx);
+        served.await.unwrap();
+
+        assert_eq!(tick.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.lock().uploaded_bytes, 0);
+        assert_eq!(storage.read_cache_loads(), 0);
+        assert!(pending.lock().keys.is_empty());
     }
 
     #[tokio::test]
