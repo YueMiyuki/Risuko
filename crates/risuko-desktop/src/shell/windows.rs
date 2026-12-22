@@ -743,10 +743,10 @@ fn popup_window_placement(win_size: Size<Pixels>, cx: &App) -> (Option<DisplayId
             })
             .unwrap_or((0.0, 28.0, 1440.0, 872.0));
         let (x, y) = popup_origin(None, work, (win_w, win_h), false);
-        return (
+        (
             display_id,
             Bounds::new(point(px(x as f32), px(y as f32)), win_size),
-        );
+        )
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -937,7 +937,7 @@ fn open_popup_window<V: Render>(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = namespace;
-    gpui_kit::open_window(popup_window_opts(win_size, cx), cx, build)
+    gpui_kit::open_window(popup_window_opts(win_size, cx), cx, &mut build)
 }
 
 pub fn toggle_flyout(core: Arc<RisukoCore>, cx: &mut App) {
