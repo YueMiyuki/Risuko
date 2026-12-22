@@ -1,3 +1,4 @@
+use risuko_bt::KnownFiles;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,8 +26,8 @@ use super::session::SessionManager;
 use super::speed_limiter::{parse_speed_limit, SpeedLimiter};
 use super::task::{
     generate_gid, ChunkProgress, DownloadFile, DownloadTask, Ed2kKadTaskStatus, FileUri,
-    M3u8StagingMigration, MirrorStat, PeerInfo, TaskFileStamp, TaskKind, TaskPatch, TaskStatus,
-    UpdateTaskOutcome,
+    M3u8StagingMigration, MirrorStat, PeerInfo, TaskFileStamp, TaskKind, TaskPatch,
+    TaskResumeRecord, TaskStatus, UpdateTaskOutcome,
 };
 use super::task::{
     UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,
@@ -2703,7 +2704,7 @@ impl TaskManager {
         torrent_data: Vec<u8>,
         options: Map<String, Value>,
     ) -> Result<String, String> {
-        self.add_torrent_task_with(torrent_data, options, Vec::new())
+        self.add_torrent_task_with(torrent_data, options, KnownFiles::Unchecked)
             .await
     }
 
@@ -2716,7 +2717,7 @@ impl TaskManager {
         self.add_torrent_task_with(
             torrent_data,
             Self::seed_in_place_options(dir),
-            verified_files,
+            KnownFiles::Complete(verified_files),
         )
         .await
     }
@@ -2725,7 +2726,7 @@ impl TaskManager {
         &self,
         torrent_data: Vec<u8>,
         mut options: Map<String, Value>,
-        verified_files: Vec<risuko_bt::create::FileStamp>,
+        known_files: KnownFiles,
     ) -> Result<String, String> {
         let _p2p_reload_guard = self.p2p_reload_lock.lock().await;
         let gid = generate_gid();
@@ -2755,7 +2756,7 @@ impl TaskManager {
             let te_guard = self.torrent_engine.read().await;
             if let Some(ref te) = *te_guard {
                 Some(
-                    te.add_verified_torrent_bytes(&torrent_data, &merged, verified_files)
+                    te.add_verified_torrent_bytes(&torrent_data, &merged, known_files)
                         .await,
                 )
             } else {
@@ -3230,14 +3231,14 @@ impl TaskManager {
                 }
 
                 let mut resolve_options = options.clone();
-                let mut verified_files = Vec::new();
+                let mut known_files = KnownFiles::Unchecked;
                 {
                     let guard = tasks.read().await;
                     if let Some(task) = guard
                         .iter()
                         .find(|task| is_live_magnet(task, &gid, &magnet_uri))
                     {
-                        verified_files = task.verified_files();
+                        known_files = task.known_files();
                         if task.has_initialized_bt_files() {
                             resolve_options.insert("risuko-resumed".into(), Value::Bool(true));
                         }
@@ -3264,7 +3265,7 @@ impl TaskManager {
                                 &resolve_options,
                                 MAGNET_METADATA_ATTEMPT_TIMEOUT_SECS,
                                 engine_generation,
-                                verified_files,
+                                known_files,
                             )
                             .await
                     }
@@ -3328,7 +3329,7 @@ impl TaskManager {
                                         .entry("select-file".to_string())
                                         .or_insert(Value::String(selection));
                                 }
-                                task.bt_file_stamps.clear();
+                                task.forget_known_files();
                                 attached = true;
                             }
                         }
@@ -5576,14 +5577,7 @@ impl TaskManager {
     }
 
     async fn restore_saved_torrent_files(&self) {
-        type Candidate = (
-            String,
-            String,
-            Map<String, Value>,
-            Vec<risuko_bt::create::FileStamp>,
-            bool,
-            bool,
-        );
+        type Candidate = (String, String, Map<String, Value>, KnownFiles, bool, bool);
         let candidates: Vec<Candidate> = {
             let torrent_ids = self.torrent_ids.read().await;
             let tasks = self.tasks.read().await;
@@ -5602,14 +5596,15 @@ impl TaskManager {
                         task.gid.clone(),
                         task.info_hash.clone().unwrap_or_default(),
                         options.merge_task_options(&task.options),
-                        task.verified_files(),
-                        !task.bt_file_stamps.is_empty(),
+                        task.known_files(),
+                        task.has_known_files(),
                         task.has_initialized_bt_files(),
                     )
                 })
                 .collect()
         };
-        for (gid, info_hash, merged, verified_files, had_stamps, initialized_files) in candidates {
+        for (gid, info_hash, merged, known_files, had_known_files, initialized_files) in candidates
+        {
             let Some(path) = self.saved_torrent_path(&info_hash) else {
                 continue;
             };
@@ -5647,23 +5642,23 @@ impl TaskManager {
             if let Some(moved) = moved.filter(|moved| *moved > 0) {
                 tracing::info!("[task:{gid}] moved {moved} file(s) out of an earlier layout");
             }
-            let verified_files = if moved == Some(0) {
-                verified_files
+            let known_files = if moved == Some(0) {
+                known_files
             } else {
-                Vec::new()
+                KnownFiles::Unchecked
             };
             let mut resumed_merged = merged.clone();
             if initialized_files {
                 resumed_merged.insert("risuko-resumed".into(), Value::Bool(true));
             }
             match engine
-                .add_verified_torrent_bytes(&data, &resumed_merged, verified_files)
+                .add_verified_torrent_bytes(&data, &resumed_merged, known_files)
                 .await
             {
                 Ok(handle) => {
                     tracing::info!("[task:{gid}] re-added saved torrent as id={}", handle.id);
-                    if had_stamps {
-                        self.use_up_file_stamps(&gid).await;
+                    if had_known_files {
+                        self.use_up_known_files(&gid).await;
                     }
                     self.remember_torrent_id(&gid, handle.id).await;
                     let still_active = self
@@ -5682,10 +5677,10 @@ impl TaskManager {
         }
     }
 
-    async fn use_up_file_stamps(&self, gid: &str) {
+    async fn use_up_known_files(&self, gid: &str) {
         self.stamp_attempts.lock().remove(gid);
         if let Some(task) = self.tasks.write().await.iter_mut().find(|t| t.gid == gid) {
-            task.bt_file_stamps.clear();
+            task.forget_known_files();
         }
     }
 
@@ -8482,36 +8477,42 @@ impl TaskManager {
         }
     }
 
-    async fn remember_flushes_failed_at_shutdown(&self, failed: &[usize]) {
-        if failed.is_empty() {
-            return;
-        }
-        let gids: HashSet<String> = self
-            .torrent_ids
-            .read()
-            .await
+    async fn remember_stopped_torrents(
+        &self,
+        stopped: torrent::StoppedTorrents,
+        torrent_ids: &HashMap<String, usize>,
+    ) {
+        let failed: HashSet<String> = torrent_ids
             .iter()
-            .filter(|(_, tid)| failed.contains(tid))
+            .filter(|(_, tid)| stopped.flush_failed.contains(tid))
             .map(|(gid, _)| gid.clone())
             .collect();
-        if !self
-            .tasks
-            .read()
-            .await
+        let resume: HashMap<usize, risuko_bt::ResumeRecord> = stopped.resume.into_iter().collect();
+        let records: HashMap<&str, TaskResumeRecord> = torrent_ids
             .iter()
-            .any(|task| misses_flush_mark(task, &gids))
-        {
+            .filter_map(|(gid, tid)| {
+                let record = resume.get(tid)?;
+                Some((gid.as_str(), TaskResumeRecord::from_record(record)))
+            })
+            .collect();
+        let news = |task: &DownloadTask| {
+            misses_flush_mark(task, &failed)
+                || (takes_resume_record(task) && records.contains_key(task.gid.as_str()))
+        };
+        if !self.tasks.read().await.iter().any(news) {
             return;
         }
-        let changed = mark_flushes_failed_at_shutdown(
-            &mut self.tasks.write().await,
-            &gids,
-            super::boot_id::current(),
-        );
-        if changed {
-            if let Err(e) = self.save_session().await {
-                tracing::error!("Failed to save session after a failed flush at shutdown: {e}");
+        {
+            let mut tasks = self.tasks.write().await;
+            mark_flushes_failed_at_shutdown(&mut tasks, &failed, super::boot_id::current());
+            for task in tasks.iter_mut().filter(|task| takes_resume_record(task)) {
+                if let Some(record) = records.get(task.gid.as_str()) {
+                    task.bt_resume = Some(record.clone());
+                }
             }
+        }
+        if let Err(e) = self.save_session().await {
+            tracing::error!("Failed to save session after stopping the torrents: {e}");
         }
     }
 
@@ -8547,11 +8548,20 @@ impl TaskManager {
             tracing::error!("Failed to save session on shutdown: {}", e);
         }
 
-        let mut te_guard = self.torrent_engine.write().await;
-        let failed = match te_guard.take() {
-            Some(mut te) => te.shutdown().await,
-            None => Vec::new(),
+        // Taken first, the tick waits for the engine while it holds the ids
+        let torrent_ids = self.torrent_ids.read().await.clone();
+        let recorded: HashSet<usize> = {
+            let tasks = self.tasks.read().await;
+            let recorded = tasks.iter().filter(|task| takes_resume_record(task));
+            recorded
+                .filter_map(|task| torrent_ids.get(&task.gid).copied())
+                .collect()
         };
+        let mut te_guard = self.torrent_engine.write().await;
+        if let Some(mut te) = te_guard.take() {
+            let stopped = te.shutdown(|tid| recorded.contains(&tid)).await;
+            self.remember_stopped_torrents(stopped, &torrent_ids).await;
+        }
 
         drop(self.stop_uploader().await);
 
@@ -8560,7 +8570,6 @@ impl TaskManager {
             service.shutdown().await;
         }
         drop(te_guard);
-        self.remember_flushes_failed_at_shutdown(&failed).await;
     }
 }
 
@@ -8618,7 +8627,7 @@ fn remember_failed_flush(task: &mut DownloadTask, flush_failed: bool, boot: Opti
         return false;
     }
     task.bt_flush_failed_boot = Some(boot.unwrap_or(super::boot_id::UNKNOWN).to_string());
-    task.bt_file_stamps.clear();
+    task.forget_known_files();
     true
 }
 
@@ -8627,6 +8636,13 @@ fn takes_late_file_stamps(task: &DownloadTask, gid: &str) -> bool {
         && task.kind == TaskKind::Torrent
         && task.bt_file_stamps.is_empty()
         && task.bt_flush_failed_boot.is_none()
+}
+
+fn takes_resume_record(task: &DownloadTask) -> bool {
+    task.kind == TaskKind::Torrent
+        && task.bt_file_stamps.is_empty()
+        && task.bt_flush_failed_boot.is_none()
+        && task.has_initialized_bt_files()
 }
 
 fn misses_flush_mark(task: &DownloadTask, gids: &HashSet<String>) -> bool {
@@ -14775,11 +14791,22 @@ mod tests {
         add_complete_torrent_with_rule(mgr, dir, &[("keep-seeding", "true")]).await
     }
 
+    async fn add_unfinished_torrent(mgr: &TaskManager, dir: &Path) -> (String, PathBuf) {
+        let (torrent, pack) = pack_torrent(dir);
+        std::fs::remove_file(pack.join("b.bin")).unwrap();
+        (add_pack(mgr, torrent, &pack, &[]).await, pack)
+    }
+
     async fn add_complete_torrent_with_rule(
         mgr: &TaskManager,
         dir: &Path,
         rule: &[(&str, &str)],
     ) -> (String, PathBuf) {
+        let (torrent, pack) = pack_torrent(dir);
+        (add_pack(mgr, torrent, &pack, rule).await, pack)
+    }
+
+    fn pack_torrent(dir: &Path) -> (Vec<u8>, PathBuf) {
         use risuko_bt::create::{create_torrent, CreateOptions};
         let source = dir.join("source");
         let pack = source.join("pack");
@@ -14796,14 +14823,23 @@ mod tests {
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
+        (created.bytes, pack)
+    }
+
+    async fn add_pack(
+        mgr: &TaskManager,
+        torrent: Vec<u8>,
+        pack: &Path,
+        rule: &[(&str, &str)],
+    ) -> String {
+        let source = pack.parent().unwrap().to_string_lossy();
         let mut options = Map::new();
-        options.insert("dir".into(), Value::from(source.to_string_lossy().as_ref()));
+        options.insert("dir".into(), Value::from(source.as_ref()));
         options.extend(
             rule.iter()
                 .map(|&(key, value)| (key.to_string(), Value::from(value))),
         );
-        let gid = mgr.add_torrent_task(created.bytes, options).await.unwrap();
-        (gid, pack)
+        mgr.add_torrent_task(torrent, options).await.unwrap()
     }
 
     async fn task_stamps(mgr: &TaskManager, gid: &str) -> Vec<TaskFileStamp> {
@@ -15357,6 +15393,69 @@ mod tests {
         assert!(task_stamps(&mgr, &gid).await.is_empty());
     }
 
+    async fn task_record(mgr: &TaskManager, gid: &str) -> Option<TaskResumeRecord> {
+        let tasks = mgr.tasks.read().await;
+        tasks.iter().find(|t| t.gid == gid)?.bt_resume.clone()
+    }
+
+    async fn resume_after_a_restart(mgr: &TaskManager, gid: &str) {
+        mgr.unpause(gid).await.unwrap();
+        mgr.restore_saved_torrent_files().await;
+    }
+
+    async fn settled_progress(mgr: &TaskManager, gid: &str, expected: u64) {
+        restored_stats(mgr, gid, &format!("{expected} bytes"), |stats| {
+            stats.downloaded_bytes == expected
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (te, tid) = mgr.torrent_target(gid).await.unwrap();
+        let stats = te.get_torrent_stats(tid).unwrap();
+        assert_eq!(stats.downloaded_bytes, expected);
+        assert!(!stats.is_finished);
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_torrent_skips_the_check_only_after_a_clean_quit() {
+        const HAVE: u64 = 3 * STAMPED_PIECE as u64;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        let (gid, pack) = add_unfinished_torrent(&mgr, dir.path()).await;
+        settled_progress(&mgr, &gid, HAVE).await;
+        mgr.update_progress().await;
+        assert_eq!(task_record(&mgr, &gid).await, None);
+        mgr.shutdown().await;
+        let record = task_record(&mgr, &gid).await;
+        assert!(record.is_some());
+        assert_eq!(mgr.saved_rev.load(Ordering::Relaxed), mgr.tasks.rev());
+
+        let a = pack.join("a.bin");
+        let date = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&a).unwrap();
+        bytes[..STAMPED_PIECE].fill(0);
+        std::fs::write(&a, &bytes).unwrap();
+        set_modified(&a, date);
+
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        mgr.shutdown().await;
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        assert_eq!(
+            task_record(&mgr, &gid).await,
+            record,
+            "a paused torrent keeps its record"
+        );
+        resume_after_a_restart(&mgr, &gid).await;
+        assert_eq!(task_record(&mgr, &gid).await, None);
+        settled_progress(&mgr, &gid, HAVE).await;
+        mgr.save_session().await.unwrap();
+        drop(mgr);
+
+        let mgr = make_test_manager_with_engine_in(&dir).await;
+        resume_after_a_restart(&mgr, &gid).await;
+        settled_progress(&mgr, &gid, HAVE - STAMPED_PIECE as u64).await;
+        mgr.shutdown().await;
+    }
+
     #[tokio::test]
     async fn restoring_uses_the_stamps_up_and_the_tick_records_new_ones() {
         let (mgr, dir) = make_test_manager_with_engine().await;
@@ -15413,23 +15512,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_flush_failed_at_shutdown_is_saved_once_more_only_when_it_marks_a_task() {
+    async fn stopped_torrents_are_saved_once_more_only_when_they_bring_news() {
         let (mgr, dir) = make_test_manager_with_engine().await;
         let mut failed = make_torrent_task("failed", TaskStatus::Paused);
         failed.bt_file_stamps = vec![TaskFileStamp::default()];
-        let other = make_torrent_task("other", TaskStatus::Complete);
-        mgr.tasks.write().await.extend([failed, other]);
-        mgr.torrent_ids
-            .write()
-            .await
-            .extend([("failed".to_string(), 5), ("other".to_string(), 6)]);
+        let mut other = make_torrent_task("other", TaskStatus::Complete);
+        other.bt_files_initialized = true;
+        let untouched = make_torrent_task("untouched", TaskStatus::Active);
+        mgr.tasks.write().await.extend([failed, other, untouched]);
+        let ids = HashMap::from(
+            [("failed", 5), ("other", 6), ("untouched", 8)].map(|(gid, id)| (gid.to_string(), id)),
+        );
+        let record = risuko_bt::ResumeRecord {
+            pieces: vec![0x80],
+            disk_state: [7; 32],
+        };
+        let stopped = |flush_failed: &[usize], recorded: &[usize]| torrent::StoppedTorrents {
+            flush_failed: flush_failed.to_vec(),
+            resume: recorded.iter().map(|id| (*id, record.clone())).collect(),
+        };
         mgr.save_session().await.unwrap();
         let rev = mgr.tasks.rev();
 
-        mgr.remember_flushes_failed_at_shutdown(&[7]).await;
+        mgr.remember_stopped_torrents(stopped(&[7], &[5, 7, 8]), &ids)
+            .await;
         assert_eq!(mgr.tasks.rev(), rev);
 
-        mgr.remember_flushes_failed_at_shutdown(&[5]).await;
+        mgr.remember_stopped_torrents(stopped(&[5], &[5, 6]), &ids)
+            .await;
         assert_ne!(mgr.tasks.rev(), rev);
         assert_eq!(mgr.saved_rev.load(Ordering::Relaxed), mgr.tasks.rev());
         let saved = SessionManager::new(dir.path()).load();
@@ -15438,11 +15548,16 @@ mod tests {
             task("failed").bt_flush_failed_boot.as_deref(),
             Some(super::super::boot_id::current().unwrap_or("unknown"))
         );
-        assert!(task("failed").bt_file_stamps.is_empty());
+        assert_eq!(task("failed").known_files(), KnownFiles::Unchecked);
         assert_eq!(task("other").bt_flush_failed_boot, None);
+        assert_eq!(
+            task("other").known_files(),
+            KnownFiles::Resumed(record.clone())
+        );
 
         let rev = mgr.tasks.rev();
-        mgr.remember_flushes_failed_at_shutdown(&[5]).await;
+        mgr.remember_stopped_torrents(stopped(&[5], &[]), &ids)
+            .await;
         assert_eq!(mgr.tasks.rev(), rev);
     }
 

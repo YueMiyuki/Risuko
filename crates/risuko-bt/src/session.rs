@@ -240,7 +240,7 @@ pub struct AddTorrentOptions {
     pub p2p_proxy_is_task_override: bool,
     pub download_limit: u64,
     pub upload_limit: u64,
-    pub verified_files: Vec<super::create::FileStamp>,
+    pub known_files: super::resume::KnownFiles,
     pub allow_existing_files: bool,
 }
 
@@ -257,7 +257,7 @@ impl Default for AddTorrentOptions {
             p2p_proxy_is_task_override: false,
             download_limit: 0,
             upload_limit: 0,
-            verified_files: Vec::new(),
+            known_files: super::resume::KnownFiles::Unchecked,
             allow_existing_files: true,
         }
     }
@@ -907,7 +907,7 @@ impl Session {
             lengths,
             root_dir,
             only_files: opts.only_files,
-            verified_files: opts.verified_files,
+            known_files: opts.known_files,
             allow_existing_files: opts.allow_existing_files,
             max_outstanding_per_peer: self.opts.max_outstanding_requests_per_peer,
             max_peers: self.opts.max_peers_per_torrent,
@@ -1334,6 +1334,13 @@ impl Session {
     }
 
     pub async fn shutdown(&self) {
+        self.shutdown_with_records(|_| false).await;
+    }
+
+    pub async fn shutdown_with_records(
+        &self,
+        wants_record: impl Fn(usize) -> bool,
+    ) -> Vec<(usize, super::resume::ResumeRecord)> {
         let (handles, removals): (Vec<Arc<ManagedTorrent>>, Vec<watch::Receiver<()>>) = {
             let inner = self.inner.lock();
             (
@@ -1344,10 +1351,17 @@ impl Session {
         let removals = removals.into_iter().map(|mut done| async move {
             let _ = done.changed().await;
         });
-        let stops = handles.iter().map(|handle| async move {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            if handle.cmd_tx().send(TorrentCommand::Stop(tx)).await.is_ok() {
-                let _ = rx.await;
+        let records = Mutex::new(Vec::new());
+        let stops = handles.iter().map(|handle| {
+            let (records, record) = (&records, wants_record(handle.id));
+            async move {
+                let (ack, stopped) = tokio::sync::oneshot::channel();
+                let stop = TorrentCommand::Stop { record, ack };
+                if handle.cmd_tx().send(stop).await.is_ok() {
+                    if let Ok(Some(record)) = stopped.await {
+                        records.lock().push((handle.id, record));
+                    }
+                }
             }
         });
         let all = futures_util::future::join(
@@ -1373,6 +1387,7 @@ impl Session {
         if let Some(dht) = dht {
             dht.persist_routing_state().await;
         }
+        records.into_inner()
     }
 
     pub async fn add_peer(&self, info_hash: Id20, addr: SocketAddr) -> Result<(), String> {

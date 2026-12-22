@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -270,6 +271,31 @@ impl TaskFileStamp {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskResumeRecord {
+    pub pieces: String,
+    pub disk_state: String,
+}
+
+impl TaskResumeRecord {
+    pub fn from_record(record: &risuko_bt::ResumeRecord) -> Self {
+        Self {
+            pieces: BASE64.encode(&record.pieces),
+            disk_state: hex::encode(record.disk_state),
+        }
+    }
+
+    fn to_record(&self) -> Option<risuko_bt::ResumeRecord> {
+        let mut disk_state = [0; 32];
+        hex::decode_to_slice(&self.disk_state, &mut disk_state).ok()?;
+        Some(risuko_bt::ResumeRecord {
+            pieces: BASE64.decode(&self.pieces).ok()?,
+            disk_state,
+        })
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ed2kKadTaskStatus {
@@ -447,6 +473,8 @@ pub struct DownloadTask {
     pub bt_announce_list: Vec<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bt_file_stamps: Vec<TaskFileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bt_resume: Option<TaskResumeRecord>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_files_initialized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -538,12 +566,32 @@ impl DownloadTask {
         }
     }
 
-    pub fn verified_files(&self) -> Vec<risuko_bt::create::FileStamp> {
+    pub(crate) fn verified_files(&self) -> Vec<risuko_bt::create::FileStamp> {
         self.bt_file_stamps
             .iter()
             .map(TaskFileStamp::to_stamp)
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default()
+    }
+
+    pub fn known_files(&self) -> risuko_bt::KnownFiles {
+        let stamps = self.verified_files();
+        if !stamps.is_empty() {
+            return risuko_bt::KnownFiles::Complete(stamps);
+        }
+        self.bt_resume
+            .as_ref()
+            .and_then(TaskResumeRecord::to_record)
+            .map_or_else(Default::default, risuko_bt::KnownFiles::Resumed)
+    }
+
+    pub(crate) fn has_known_files(&self) -> bool {
+        !self.bt_file_stamps.is_empty() || self.bt_resume.is_some()
+    }
+
+    pub(crate) fn forget_known_files(&mut self) {
+        self.bt_file_stamps.clear();
+        self.bt_resume = None;
     }
 
     pub(crate) fn has_initialized_bt_files(&self) -> bool {
@@ -1661,12 +1709,45 @@ mod tests {
     }
 
     #[test]
-    fn file_stamps_are_not_sent_to_clients() {
+    fn a_resume_record_survives_the_session_file_and_a_broken_one_counts_as_none() {
+        use risuko_bt::{KnownFiles, ResumeRecord};
+        let mut task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, Map::new());
+        assert!(serde_json::to_value(&task)
+            .unwrap()
+            .get("bt_resume")
+            .is_none());
+
+        let record = ResumeRecord {
+            pieces: vec![0xff, 0x81, 0],
+            disk_state: std::array::from_fn(|i| i as u8),
+        };
+        task.bt_resume = Some(TaskResumeRecord::from_record(&record));
+        let encoded = serde_json::to_string(&task).unwrap();
+        let mut restored: DownloadTask = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.known_files(), KnownFiles::Resumed(record));
+
+        for (pieces, disk_state) in [("/4EA", "00".repeat(31)), ("*", "00".repeat(32))] {
+            restored.bt_resume = Some(TaskResumeRecord {
+                pieces: pieces.into(),
+                disk_state,
+            });
+            assert!(restored.has_known_files());
+            assert_eq!(restored.known_files(), KnownFiles::Unchecked);
+        }
+    }
+
+    #[test]
+    fn what_is_known_about_the_files_is_not_sent_to_clients() {
         let mut task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, Map::new());
         task.bt_file_stamps = vec![TaskFileStamp::default()];
+        task.bt_resume = Some(TaskResumeRecord {
+            pieces: "marked-pieces".into(),
+            disk_state: "marked-state".into(),
+        });
         let status = serde_json::to_string(&task.to_rpc_status(&[])).unwrap();
-        assert!(!status.contains("modifiedSecs"));
-        assert!(!status.contains("bt_file_stamps"));
+        for hidden in ["modifiedSecs", "bt_file_stamps", "bt_resume", "marked"] {
+            assert!(!status.contains(hidden), "{hidden}");
+        }
     }
 
     #[test]

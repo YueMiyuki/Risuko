@@ -74,6 +74,7 @@ const MAX_NZB_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_METALINK_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MEDIA_INFO_TIMEOUT_SECS: u64 = 30;
 const AUTO_SYNC_TRACKER_INTERVAL_MS: u64 = 12 * 60 * 60 * 1000;
+const RUNTIME_STOP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -184,10 +185,14 @@ pub struct RisukoCore {
 
 impl Drop for RisukoCore {
     fn drop(&mut self) {
-        if let Some(rt) = self.runtime.take() {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                rt.shutdown_background();
-            }
+        let Some(rt) = self.runtime.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            rt.shutdown_background();
+        } else {
+            // A drive that does not answer would hold up the end of the app for good
+            rt.shutdown_timeout(RUNTIME_STOP_LIMIT);
         }
     }
 }
@@ -4821,5 +4826,21 @@ mod tests {
         let fallback = infer_out_from_uri("https://example.com/download?id=42");
         assert!(fallback.starts_with("download-"));
         assert_eq!(fallback.len(), "download-".len() + 8);
+    }
+
+    #[test]
+    fn a_job_that_hangs_does_not_hold_up_the_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_root(tmp.path().to_path_buf());
+        let core = RisukoCore::boot_with_paths(paths, false).unwrap();
+        let (started, has_started) = std::sync::mpsc::channel();
+        core.runtime_handle().spawn_blocking(move || {
+            started.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        has_started.recv().unwrap();
+        let dropped = std::time::Instant::now();
+        drop(core);
+        assert!(dropped.elapsed() < Duration::from_secs(30));
     }
 }

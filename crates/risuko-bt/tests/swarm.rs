@@ -896,6 +896,84 @@ async fn a_paused_download_resumes_and_completes() {
     assert_eq!(got, payload, "payload mismatch");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_continues_after_a_clean_stop_without_reading_its_data_again() {
+    let payload = make_payload();
+    let meta = build_meta(&payload);
+    let (_seed_dir, _seed, seed_addr) = finished_seed(&meta, &payload).await;
+    let leech_dir = tempfile::tempdir().unwrap();
+    let file = leech_dir.path().join(&meta.info.name);
+
+    let leech = loopback_session(leech_dir.path(), false).await;
+    let AddTorrentResponse::Added(id, handle) = leech
+        .add_from_meta(
+            meta.clone(),
+            AddTorrentOptions {
+                download_limit: 64 * 1024,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    leech.add_peer(meta.info_hash, seed_addr).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while handle.stats().progress_bytes == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the transfer never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut records = leech.shutdown_with_records(|_| true).await;
+    let (recorded, record) = records.pop().expect("a clean stop leaves a record");
+    assert_eq!(recorded, id);
+    let done = handle.stats().progress_bytes;
+    assert!(done > 0 && done < TOTAL, "stopped at {done}");
+    let have: Vec<u32> = (0..4)
+        .filter(|i| record.pieces[0] & (0x80 >> i) != 0)
+        .collect();
+    assert_eq!(have.len() as u64 * u64::from(PIECE_LEN), done);
+
+    let stopped = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let mut on_disk = std::fs::read(&file).unwrap();
+    let marked = have[0] as usize * PIECE_LEN as usize;
+    on_disk[marked] ^= 1;
+    std::fs::write(&file, &on_disk).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(stopped)
+        .unwrap();
+
+    let leech = loopback_session(leech_dir.path(), false).await;
+    let AddTorrentResponse::Added(_, handle) = leech
+        .add_from_meta(
+            meta.clone(),
+            AddTorrentOptions {
+                known_files: risuko_bt::KnownFiles::Resumed(record),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    leech.add_peer(meta.info_hash, seed_addr).await.unwrap();
+    wait_until_finished(&handle, Duration::from_secs(30)).await;
+
+    let mut expected = payload;
+    expected[marked] ^= 1;
+    assert!(
+        std::fs::read(&file).unwrap() == expected,
+        "the finished pieces were read again, or the rest is wrong"
+    );
+}
+
 mod v2 {
     use super::*;
     use risuko_bt::bencode::{encode_to_vec, Value};

@@ -6,6 +6,7 @@ pub mod core;
 pub mod create;
 pub mod dht;
 pub(crate) mod external_ip;
+mod file_watch;
 pub use risuko_util::limiter;
 pub(crate) mod lsd;
 pub mod magnet;
@@ -15,6 +16,7 @@ pub mod peer;
 mod peer_priority;
 pub(crate) mod piece;
 pub(crate) mod read_cache;
+pub(crate) mod resume;
 pub mod session;
 pub mod storage;
 #[cfg(test)]
@@ -34,6 +36,7 @@ pub use core::metainfo::{
 };
 pub use core::{Id20, Magnet};
 pub use peer::EncryptionPolicy;
+pub use resume::{KnownFiles, ResumeRecord};
 pub use session::{
     split_initial_peer_sources, AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions,
     Session, SessionOptions,

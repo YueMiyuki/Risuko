@@ -1,13 +1,17 @@
 use std::collections::{HashMap, HashSet};
+use std::fs::Metadata;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::{Instant, UNIX_EPOCH};
 
 use risuko_util::sync::Mutex;
+use sha2::{Digest, Sha256};
 use tokio::task;
 
 use super::core::metainfo::ValidatedTorrentMetaV1Info;
+use super::file_watch::{FileWatch, WatchedFile};
 
 pub mod file_info;
 
@@ -243,7 +247,7 @@ impl Drop for CountedHandle {
 
 #[derive(Clone)]
 struct HandleSlot {
-    file: Arc<std::fs::File>,
+    file: Arc<WatchedFile>,
     path: PathBuf,
     writable: bool,
     used: u64,
@@ -252,7 +256,7 @@ struct HandleSlot {
 
 type HandleCache = Mutex<HashMap<usize, HandleSlot>>;
 type Span = (usize, u64, usize, usize);
-type SpanJob = (Arc<std::fs::File>, u64, usize, usize);
+type SpanJob = (Arc<WatchedFile>, u64, usize, usize);
 
 fn next_tick() -> u64 {
     HANDLE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -267,6 +271,46 @@ pub(crate) static FAIL_SYNC_UNDER: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(crate) static HOLD_PREPARE_UNDER: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+#[derive(Default)]
+pub(crate) struct PlainDirs(HashSet<PathBuf>);
+
+impl PlainDirs {
+    // A link does not count, so the full check runs and file preparation refuses it
+    pub(crate) fn lead_to(&mut self, path: &Path, root: &Path) -> bool {
+        path.ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(root))
+            .all(|dir| {
+                self.0.contains(dir)
+                    || (std::fs::symlink_metadata(dir).is_ok_and(|m| !m.is_symlink())
+                        && self.0.insert(dir.to_path_buf()))
+            })
+    }
+}
+
+const ABSENT_STAMP: [u8; 24] = [0xff; 24];
+
+fn plain_file(path: &Path, root: &Path, dirs: &mut PlainDirs) -> io::Result<Option<Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && dirs.lead_to(path, root) => Ok(Some(meta)),
+        Ok(_) => Err(io::ErrorKind::InvalidInput.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn disk_stamp(file: Option<&Metadata>) -> io::Result<[u8; 24]> {
+    let Some(meta) = file else {
+        return Ok(ABSENT_STAMP);
+    };
+    let modified = meta.modified()?.duration_since(UNIX_EPOCH);
+    let modified = modified.map_err(io::Error::other)?.as_nanos();
+    let mut stamp = [0; 24];
+    stamp[..8].copy_from_slice(&meta.len().to_le_bytes());
+    stamp[8..].copy_from_slice(&modified.to_le_bytes());
+    Ok(stamp)
+}
+
 pub const PARTS_DIR: &str = ".risuko-parts";
 
 pub fn parts_dir_for(root: &Path, info_hash_hex: &str) -> PathBuf {
@@ -278,6 +322,7 @@ pub struct FilesystemStorage {
     piece_length: u64,
     allow_existing_files: bool,
     owned_files: Arc<Mutex<Vec<bool>>>,
+    watch: Arc<FileWatch>,
     handles: Arc<HandleCache>,
     parts_dir: Option<PathBuf>,
     shadowed: Arc<Mutex<Vec<bool>>>,
@@ -317,6 +362,7 @@ impl FilesystemStorage {
             piece_length: info.piece_length as u64,
             allow_existing_files: true,
             owned_files: Arc::new(Mutex::new(vec![false; files])),
+            watch: Arc::new(FileWatch::new(files)),
             handles,
             parts_dir: None,
             shadowed: Arc::new(Mutex::new(vec![false; files])),
@@ -447,11 +493,22 @@ impl FilesystemStorage {
         };
         let file = &self.layout.files()[idx];
         let ranges = boundary_ranges(file.offset, file.length, self.piece_length);
+        // Closed before the move, on Windows that can still change the date of the part file
+        if self.shadow_handles.lock().remove(&idx).is_some() {
+            self.unsynced.lock().insert(shadow_path.clone());
+        }
         let copy_from = shadow_path.clone();
-        let shadow = task::spawn_blocking(move || open_part_file(&copy_from))
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))??;
-        let real = self.handle(idx, true).await?;
+        let watch = Arc::clone(&self.watch);
+        let shadow = task::spawn_blocking(move || {
+            let part = open_part_file(&copy_from)?;
+            watch.moves_from(idx, part.as_ref());
+            Ok::<_, io::Error>(part)
+        })
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))??;
+        let real = self.handle(idx, true).await;
+        // The part file stays in use, but nothing is known about it anymore
+        let real = real.inspect_err(|_| self.watch.distrust(idx))?;
         let target = [(idx, Arc::clone(&real))];
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
@@ -468,7 +525,7 @@ impl FilesystemStorage {
                 }
                 let mut buf = vec![0u8; (end - start) as usize];
                 pread_exact(&shadow, start, &mut buf)?;
-                pwrite_all(&real, start, &buf)?;
+                real.write(|file| pwrite_all(file, start, &buf))?;
             }
             Ok(())
         })
@@ -476,7 +533,6 @@ impl FilesystemStorage {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         copied.map_err(|e| io::Error::other(e.to_string()))??;
         self.shadowed.lock()[idx] = false;
-        self.shadow_handles.lock().remove(&idx);
         self.queue_evicted_targets(&target);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         let parts_dir = self.parts_dir.clone();
@@ -561,6 +617,100 @@ impl FilesystemStorage {
         .unwrap_or(false)
     }
 
+    pub(crate) fn watch_files(&self) {
+        self.watch.restart(self.layout.files().len());
+    }
+
+    pub(crate) fn stop_watching(&self) {
+        self.watch.restart(0);
+    }
+
+    pub(crate) fn distrust(&self, offset: u64, len: u64) {
+        for (idx, ..) in self.split_spans(offset, len).0 {
+            self.watch.distrust(idx);
+        }
+    }
+
+    pub(crate) async fn disk_state(&self) -> Option<[u8; 32]> {
+        let watch = Arc::clone(&self.watch);
+        let note = move |idx, file: Option<&Metadata>| {
+            if let Some(meta) = file {
+                watch.found(idx, meta);
+            }
+            false
+        };
+        self.survey(None, note).await.map(|(state, _)| state)
+    }
+
+    // Also names the files that may not hold what was written, `needed` is how far each has to reach
+    pub(crate) async fn settled_disk_state(
+        &self,
+        needed: Vec<u64>,
+        deadline: Instant,
+    ) -> Option<([u8; 32], Vec<usize>)> {
+        if !self.watch.is_active() {
+            return None;
+        }
+        let watch = Arc::clone(&self.watch);
+        let lengths: Vec<u64> = self.layout.files().iter().map(|file| file.length).collect();
+        let is_doubtful = move |idx: usize, file: Option<&Metadata>| {
+            let holds_all = |meta: &Metadata| {
+                (needed[idx]..=lengths[idx]).contains(&meta.len()) && watch.is_unchanged(idx, meta)
+            };
+            needed[idx] > 0 && !file.is_some_and(holds_all)
+        };
+        self.survey(Some(deadline), is_doubtful).await
+    }
+
+    async fn survey(
+        &self,
+        deadline: Option<Instant>,
+        picks: impl Fn(usize, Option<&Metadata>) -> bool + Send + 'static,
+    ) -> Option<([u8; 32], Vec<usize>)> {
+        let root = self.layout.root().to_path_buf();
+        let parts_dir = self.parts_dir.clone();
+        let files: Vec<(usize, PathBuf, Option<PathBuf>, bool)> = self
+            .layout
+            .files()
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| !file.padding && file.length > 0)
+            .map(|(idx, file)| {
+                let part = self.shadow_path(idx);
+                (idx, file.path.clone(), part, self.is_shadowed(idx))
+            })
+            .collect();
+        let survey = move || -> io::Result<([u8; 32], Vec<usize>)> {
+            let has_parts = parts_dir.is_some_and(|dir| dir.exists());
+            let mut dirs = PlainDirs::default();
+            let mut state = Sha256::new();
+            let mut picked = Vec::new();
+            for (idx, path, part, shadowed) in files {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let file = plain_file(&path, &root, &mut dirs)?;
+                let part = match part.filter(|_| has_parts) {
+                    Some(part) => plain_file(&part, &root, &mut dirs)?,
+                    None => None,
+                };
+                state.update(disk_stamp(file.as_ref())?);
+                state.update(disk_stamp(part.as_ref())?);
+                // The next start reads the real file as soon as there is one
+                let in_use = if shadowed && file.is_none() {
+                    part
+                } else {
+                    file.filter(|_| !shadowed)
+                };
+                if picks(idx, in_use.as_ref()) {
+                    picked.push(idx);
+                }
+            }
+            Ok((state.finalize().into(), picked))
+        };
+        task::spawn_blocking(survey).await.ok()?.ok()
+    }
+
     pub async fn write_at_owned(&self, offset: u64, buf: bytes::Bytes) -> Result<(), StorageError> {
         let total = self.layout.total_length();
         let end = offset
@@ -597,7 +747,8 @@ impl FilesystemStorage {
         self.pause_at_write_hold().await;
         let res = task::spawn_blocking(move || -> io::Result<()> {
             for (handle, file_offset, cursor, len) in jobs {
-                pwrite_all(&handle, file_offset, &buf[cursor..cursor + len])?;
+                let part = &buf[cursor..cursor + len];
+                handle.write(|file| pwrite_all(file, file_offset, part))?;
             }
             Ok(())
         })
@@ -638,7 +789,7 @@ impl FilesystemStorage {
         self.layout.files()[idx].padding
     }
 
-    fn queue_evicted_targets(&self, targets: &[(usize, Arc<std::fs::File>)]) {
+    fn queue_evicted_targets(&self, targets: &[(usize, Arc<WatchedFile>)]) {
         for (idx, handle) in targets {
             let shadow = self
                 .is_shadowed(*idx)
@@ -660,17 +811,14 @@ impl FilesystemStorage {
         }
     }
 
-    async fn span_handle(
-        &self,
-        idx: usize,
-        write: bool,
-    ) -> Result<Arc<std::fs::File>, StorageError> {
+    async fn span_handle(&self, idx: usize, write: bool) -> Result<Arc<WatchedFile>, StorageError> {
         if self.is_shadowed(idx) {
             if let Some(path) = self.shadow_path(idx) {
                 let root = self.parts_dir.as_deref().unwrap_or(self.layout.root());
                 return open_cached(
                     &self.shadow_handles,
                     &self.unsynced,
+                    &self.watch,
                     self.quota,
                     idx,
                     root,
@@ -685,10 +833,11 @@ impl FilesystemStorage {
         self.handle(idx, write).await
     }
 
-    async fn handle(&self, idx: usize, write: bool) -> Result<Arc<std::fs::File>, StorageError> {
+    async fn handle(&self, idx: usize, write: bool) -> Result<Arc<WatchedFile>, StorageError> {
         open_cached(
             &self.handles,
             &self.unsynced,
+            &self.watch,
             self.quota,
             idx,
             self.layout.root(),
@@ -701,7 +850,7 @@ impl FilesystemStorage {
     }
 
     pub async fn close_handles(&self) -> Result<(), StorageError> {
-        let snapshot: Vec<Arc<std::fs::File>> = [&self.handles, &self.shadow_handles]
+        let snapshot: Vec<Arc<WatchedFile>> = [&self.handles, &self.shadow_handles]
             .into_iter()
             .flat_map(|cache| {
                 let mut guard = cache.lock();
@@ -742,7 +891,7 @@ impl FilesystemStorage {
 
     async fn sync_all(
         &self,
-        handles: Vec<Arc<std::fs::File>>,
+        handles: Vec<Arc<WatchedFile>>,
         evicted: Vec<PathBuf>,
     ) -> Result<(), StorageError> {
         #[cfg(test)]
@@ -757,7 +906,7 @@ impl FilesystemStorage {
             .chain(evicted.into_iter().map(Unsynced::Evicted))
             .collect();
         let synced = in_blocking_jobs(targets, SYNC_JOBS, |target| match target {
-            Unsynced::Open(file) => risuko_util::sync_data(&file),
+            Unsynced::Open(file) => file.flush(),
             Unsynced::Evicted(path) => sync_path(&path),
         })
         .await;
@@ -814,6 +963,7 @@ impl FilesystemStorage {
         let shadowed = Arc::clone(&self.shadowed);
         let gate = Arc::clone(&self.io_gate);
         let epoch = Arc::clone(&self.prepare_epoch);
+        let watch = Arc::clone(&self.watch);
         let started = epoch.load(Ordering::SeqCst);
         task::spawn_blocking(move || -> io::Result<()> {
             let stopped = || epoch.load(Ordering::SeqCst) != started;
@@ -866,9 +1016,12 @@ impl FilesystemStorage {
                     *slot = true;
                 }
                 mark_sparse(&file);
+                let file = WatchedFile::new(file, idx, &watch);
                 drop(shared);
-                let set_len = std::fs::File::set_len;
-                resize_in_steps(&file, target_len, &gate, stopped, set_len)?;
+                if file.metadata()?.len() != target_len {
+                    let set_len = std::fs::File::set_len;
+                    file.write(|file| resize_in_steps(file, target_len, &gate, stopped, set_len))?;
+                }
                 #[cfg(unix)]
                 if _executable && target_len == 0 {
                     if let Err(e) = set_executable(&path) {
@@ -948,7 +1101,7 @@ impl FilesystemStorage {
                 buf[c..c + n].fill(0);
             }
             read_spans(&jobs, &mut buf)?;
-            let ok = verify(&buf[..len]);
+            let ok = !(skip_holes && is_all_zero(&buf[..len])) && verify(&buf[..len]);
             Ok((ok, buf))
         })
         .await
@@ -1074,6 +1227,7 @@ fn verify_no_symlink_components(root: &Path, target: &Path) -> io::Result<()> {
 async fn open_cached(
     cache: &HandleCache,
     unsynced: &Mutex<HashSet<PathBuf>>,
+    watch: &Arc<FileWatch>,
     quota: HandleQuota,
     idx: usize,
     root: &Path,
@@ -1081,7 +1235,7 @@ async fn open_cached(
     write: bool,
     allow_existing: bool,
     owned_files: Option<&Arc<Mutex<Vec<bool>>>>,
-) -> Result<Arc<std::fs::File>, StorageError> {
+) -> Result<Arc<WatchedFile>, StorageError> {
     if let Some(slot) = cache.lock().get_mut(&idx) {
         if slot.writable || !write {
             slot.used = next_tick();
@@ -1092,7 +1246,8 @@ async fn open_cached(
     let path = path.to_path_buf();
     let slot_path = path.clone();
     let owned_files = owned_files.cloned();
-    let file = task::spawn_blocking(move || -> io::Result<std::fs::File> {
+    let watch = Arc::clone(watch);
+    let file = task::spawn_blocking(move || -> io::Result<WatchedFile> {
         verify_no_symlink_components(&root, &path)?;
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
@@ -1102,7 +1257,7 @@ async fn open_cached(
             opts.custom_flags(libc::O_NOFOLLOW);
         }
         if !write {
-            return opts.open(&path);
+            return Ok(WatchedFile::new(opts.open(&path)?, idx, &watch));
         }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1125,7 +1280,7 @@ async fn open_cached(
         if file.metadata().is_ok_and(|m| m.len() == 0) {
             mark_sparse(&file);
         }
-        Ok(file)
+        Ok(WatchedFile::new(file, idx, &watch))
     })
     .await
     .map_err(|e| io::Error::other(e.to_string()))??;
@@ -1156,7 +1311,7 @@ async fn open_cached(
     Ok(arc)
 }
 
-fn writable_handles(slots: impl IntoIterator<Item = HandleSlot>) -> Vec<Arc<std::fs::File>> {
+fn writable_handles(slots: impl IntoIterator<Item = HandleSlot>) -> Vec<Arc<WatchedFile>> {
     slots
         .into_iter()
         .filter(|slot| slot.writable)
@@ -1200,7 +1355,7 @@ fn evict_lru(slots: &mut HashMap<usize, HandleSlot>, keep: usize, cap: usize) ->
 }
 
 enum Unsynced {
-    Open(Arc<std::fs::File>),
+    Open(Arc<WatchedFile>),
     Evicted(PathBuf),
 }
 
@@ -1234,6 +1389,11 @@ async fn in_blocking_jobs<T: Send + 'static>(
         first = first.and(res.and_then(|r| r));
     }
     first
+}
+
+fn is_all_zero(data: &[u8]) -> bool {
+    data.split_first()
+        .is_some_and(|(first, rest)| *first == 0 && *rest == data[..rest.len()])
 }
 
 fn read_spans(jobs: &[SpanJob], buf: &mut [u8]) -> io::Result<()> {
@@ -1406,6 +1566,90 @@ mod tests {
         ]);
         let top = Value::Dict(vec![(b"info".to_vec(), info)]);
         encode_to_vec(&top)
+    }
+
+    #[test]
+    fn only_a_buffer_of_zeros_is_all_zero() {
+        for (data, expected) in [
+            (vec![], false),
+            (vec![0], true),
+            (vec![0; 5000], true),
+            (vec![1; 5000], false),
+            (vec![1, 0, 0], false),
+            (vec![0, 0, 1], false),
+        ] {
+            assert_eq!(is_all_zero(&data), expected, "{} bytes", data.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_longer_than_the_torrent_says_is_doubtful() {
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        for (extra, doubtful) in [(0, vec![]), (4, vec![0])] {
+            std::fs::write(tmp.path().join("a.txt"), vec![7; 10 + extra]).unwrap();
+            let storage = FilesystemStorage::new(&meta.info, tmp.path());
+            storage.read_owned(0, 10).await.unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            let settled = storage.settled_disk_state(vec![10, 0], deadline).await;
+            assert_eq!(settled.unwrap().1, doubtful);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_beside_its_part_file_is_doubtful() {
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let storage =
+            FilesystemStorage::new(&meta.info, &root).with_parts_dir(parts_dir_for(&root, "abcd"));
+        let only_second: HashSet<usize> = [1].into_iter().collect();
+        storage.set_selection(Some(&only_second)).await;
+        storage.write_at(0, &[7; 30]).await.unwrap();
+        storage.close_handles().await.unwrap();
+        let doubtful = || async {
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            let settled = storage.settled_disk_state(vec![10, 20], deadline).await;
+            settled.unwrap().1
+        };
+        assert!(doubtful().await.is_empty());
+
+        // What a move out of the part files leaves behind when the disk is full
+        std::fs::write(root.join("a.txt"), [7; 10]).unwrap();
+        assert_eq!(doubtful().await, [0]);
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+
+        storage.set_selection(None).await;
+        storage.promote_file(0).await.unwrap();
+        storage.close_handles().await.unwrap();
+        assert!(doubtful().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_promotion_leaves_its_file_in_doubt() {
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        for fails_first in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("root");
+            let parts = parts_dir_for(&root, "abcd");
+            let storage = FilesystemStorage::new(&meta.info, &root).with_parts_dir(parts.clone());
+            let only_second: HashSet<usize> = [1].into_iter().collect();
+            storage.set_selection(Some(&only_second)).await;
+            storage.write_at(0, &[7; 30]).await.unwrap();
+            storage.set_selection(None).await;
+            if fails_first {
+                std::fs::create_dir(root.join("a.txt")).unwrap();
+                assert!(storage.promote_file(0).await.is_err());
+                std::fs::remove_dir(root.join("a.txt")).unwrap();
+                std::fs::remove_file(parts.join("0")).unwrap();
+            }
+            storage.promote_file(0).await.unwrap();
+            storage.preallocate().await.unwrap();
+            storage.close_handles().await.unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            let settled = storage.settled_disk_state(vec![10, 20], deadline).await;
+            assert_eq!(settled.unwrap().1.contains(&0), fails_first);
+        }
     }
 
     #[test]
@@ -1620,7 +1864,9 @@ mod tests {
     fn handle_cache_evicts_least_recently_used() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("f");
-        let file = Arc::new(std::fs::File::create(&path).unwrap());
+        let watch = Arc::new(FileWatch::new(1));
+        let file = std::fs::File::create(&path).unwrap();
+        let file = Arc::new(WatchedFile::new(file, 0, &watch));
         let quota = private_quota(usize::MAX);
         let mut slots: HashMap<usize, HandleSlot> = (0..MAX_OPEN_HANDLES + 5)
             .map(|i| {

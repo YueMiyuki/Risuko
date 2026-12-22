@@ -485,7 +485,7 @@ impl TorrentEngine {
             Vec::new(),
             Vec::new(),
             None,
-            Vec::new(),
+            bt::KnownFiles::Unchecked,
         )
         .await
     }
@@ -494,7 +494,7 @@ impl TorrentEngine {
         &self,
         data: &[u8],
         options: &Map<String, Value>,
-        verified_files: Vec<bt::create::FileStamp>,
+        known_files: bt::KnownFiles,
     ) -> Result<TorrentHandle, String> {
         self.add_torrent_bytes_with_peer_sources(
             data,
@@ -502,7 +502,7 @@ impl TorrentEngine {
             Vec::new(),
             Vec::new(),
             None,
-            verified_files,
+            known_files,
         )
         .await
     }
@@ -514,7 +514,7 @@ impl TorrentEngine {
         initial_peers: Vec<std::net::SocketAddr>,
         initial_tracker_peers: Vec<std::net::SocketAddr>,
         magnet_select: Option<&[usize]>,
-        verified_files: Vec<bt::create::FileStamp>,
+        known_files: bt::KnownFiles,
     ) -> Result<TorrentHandle, String> {
         let session = self.get_session()?;
 
@@ -570,7 +570,7 @@ impl TorrentEngine {
             p2p_proxy_is_task_override: task_p2p_proxy_is_override,
             download_limit: task_limit(options, "max-download-limit"),
             upload_limit: task_limit(options, "max-upload-limit"),
-            verified_files,
+            known_files,
             allow_existing_files,
         };
 
@@ -601,7 +601,7 @@ impl TorrentEngine {
         options: &Map<String, Value>,
         timeout_secs: u64,
         expected_generation: u64,
-        verified_files: Vec<bt::create::FileStamp>,
+        known_files: bt::KnownFiles,
     ) -> Result<TorrentHandle, String> {
         let cancellation = self
             .magnet_cache
@@ -612,7 +612,7 @@ impl TorrentEngine {
             options,
             timeout_secs,
             cancellation,
-            verified_files,
+            known_files,
         )
         .await
     }
@@ -627,7 +627,7 @@ impl TorrentEngine {
         options: &Map<String, Value>,
         timeout_secs: u64,
         cancellation: CancellationToken,
-        verified_files: Vec<bt::create::FileStamp>,
+        known_files: bt::KnownFiles,
     ) -> Result<TorrentHandle, String> {
         let saved = load_saved_torrent_metadata(magnet_uri, options, &self.output_dir).await;
         let loaded = saved.is_some();
@@ -677,7 +677,7 @@ impl TorrentEngine {
             initial_peers,
             tracker_peers,
             magnet_select.as_deref(),
-            verified_files,
+            known_files,
         )
         .await
     }
@@ -1063,19 +1063,23 @@ impl TorrentEngine {
             .map_err(|e| format!("Failed to remove torrent: {}", e))
     }
 
-    pub async fn shutdown(&mut self) -> Vec<usize> {
+    pub async fn shutdown(&mut self, wants_record: impl Fn(usize) -> bool) -> StoppedTorrents {
         let Some(session) = self.session.take() else {
-            return Vec::new();
+            return StoppedTorrents::default();
         };
         let handles: Vec<(usize, Arc<bt::ManagedTorrent>)> =
             session.with_torrents(|iter| iter.collect());
-        session.shutdown().await;
+        let resume = session.shutdown_with_records(wants_record).await;
         drop(session);
-        handles
+        let flush_failed = handles
             .into_iter()
             .filter(|(_, handle)| handle.stats().flush_failed)
             .map(|(id, _)| id)
-            .collect()
+            .collect();
+        StoppedTorrents {
+            flush_failed,
+            resume,
+        }
     }
 }
 
@@ -1369,6 +1373,12 @@ fn build_announce_list(meta: &bt::TorrentMeta) -> Vec<Vec<String>> {
         Some(url) if !url.is_empty() => vec![vec![url.clone()]],
         _ => Vec::new(),
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StoppedTorrents {
+    pub flush_failed: Vec<usize>,
+    pub resume: Vec<(usize, bt::ResumeRecord)>,
 }
 
 pub struct TorrentHandle {
@@ -2334,7 +2344,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(engine.get_session().unwrap().listen_port(), free);
-        engine.shutdown().await;
+        engine.shutdown(|_| false).await;
         drop(held);
     }
 
@@ -2361,7 +2371,7 @@ mod tests {
             engine.get_session().unwrap().encryption_policy(),
             bt::EncryptionPolicy::RequireEncryption
         );
-        engine.shutdown().await;
+        engine.shutdown(|_| false).await;
     }
 
     #[tokio::test]
@@ -2397,7 +2407,7 @@ mod tests {
 
         engine.remove(handle.id, false).await.unwrap();
         assert!(engine.file_details_cache.lock().is_empty());
-        engine.shutdown().await;
+        engine.shutdown(|_| false).await;
     }
 
     #[tokio::test]
@@ -2420,7 +2430,7 @@ mod tests {
             error.starts_with("Failed to add torrent: parse torrent: "),
             "{error}"
         );
-        engine.shutdown().await;
+        engine.shutdown(|_| false).await;
     }
 
     #[tokio::test]
@@ -2461,8 +2471,8 @@ mod tests {
         }
         assert!(!engine.get_torrent_stats(handle.id).unwrap().flush_failed);
 
-        assert_eq!(engine.shutdown().await, Vec::<usize>::new());
-        assert_eq!(engine.shutdown().await, Vec::<usize>::new());
+        assert_eq!(engine.shutdown(|_| false).await, StoppedTorrents::default());
+        assert_eq!(engine.shutdown(|_| true).await, StoppedTorrents::default());
     }
 
     #[test]

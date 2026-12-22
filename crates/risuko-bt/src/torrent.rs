@@ -29,7 +29,8 @@ use super::peer::{
 };
 use super::peer_priority::PeerRanker;
 use super::piece::{ChunkTracker, PieceTracker};
-use super::storage::{FileSet, FilesystemStorage, StorageError};
+use super::resume::{KnownFiles, ResumeRecord};
+use super::storage::{FileInfo, FileSet, FilesystemStorage, PlainDirs, StorageError};
 use super::tracker::{AnnounceEvent, AnnounceRequest, AnnounceResponse, RetryIn, TrackerError};
 use super::utp::UtpSocket;
 use super::wire::extended::{
@@ -140,13 +141,14 @@ const WEBSEED_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSEED_RETRY_BASE: Duration = Duration::from_secs(5);
 const WEBSEED_RETRY_MAX: Duration = Duration::from_secs(600);
 const MAX_QUEUED_DISK_BYTES: u64 = 64 * 1024 * 1024;
+const RESUME_RECORD_LIMIT: Duration = Duration::from_secs(2);
 
 pub struct TorrentInit {
     pub meta: Arc<TorrentMeta>,
     pub lengths: Lengths,
     pub root_dir: PathBuf,
     pub only_files: Option<Vec<usize>>,
-    pub verified_files: Vec<super::create::FileStamp>,
+    pub known_files: KnownFiles,
     pub allow_existing_files: bool,
     pub max_outstanding_per_peer: Option<usize>,
     pub max_peers: Option<usize>,
@@ -307,8 +309,20 @@ pub enum TorrentCommand {
         ack: oneshot::Sender<(u32, u32)>,
     },
     FileStamps(oneshot::Sender<Option<Vec<super::create::FileStamp>>>),
-    Stop(oneshot::Sender<()>),
+    Stop {
+        record: bool,
+        ack: oneshot::Sender<Option<ResumeRecord>>,
+    },
     Remove(oneshot::Sender<()>, watch::Sender<()>),
+}
+
+enum Ending {
+    Dropped,
+    Stopped {
+        record: bool,
+        ack: oneshot::Sender<Option<ResumeRecord>>,
+    },
+    Removed(oneshot::Sender<()>),
 }
 
 pub struct MetadataSlot(Option<Arc<TorrentMeta>>);
@@ -1839,30 +1853,31 @@ async fn torrent_loop(
         let verifier = verifier.clone();
         let storage = Arc::clone(&storage);
         let meta = Arc::clone(&init.meta);
-        let stamps = init.verified_files;
+        let known_files = init.known_files;
         let selection = Arc::clone(&selection);
         let hold = scan_hold.subscribe();
         tokio::spawn(async move {
             // The torrent stays scanning until this closes, after the files are prepared
             let open = scan_tx.clone();
-            let mut stamped = false;
+            let mut complete = false;
             if storage.allows_existing_files() {
-                if stamped_files_unchanged(&storage, &meta.info, stamps).await {
-                    stamped = true;
-                    mark_all_pieces_found(&lengths, scan_tx).await;
-                } else if storage.has_existing_payload_files().await {
+                let known = known_pieces(&storage, &meta.info, &lengths, known_files).await;
+                complete = known.len() == lengths.total_pieces() as usize;
+                mark_pieces_found(&known, &scan_tx).await;
+                if !complete && storage.has_existing_payload_files().await {
                     scan_existing_pieces(
                         &SCAN_BUDGET,
                         &verifier,
                         &storage,
                         &lengths,
+                        &known,
                         hold,
                         scan_tx,
                     )
                     .await;
                 }
             }
-            let prepared = prepare_files(&storage, &selection, stamped).await;
+            let prepared = prepare_files(&storage, &selection, complete).await;
             drop(open);
             prepared
         })
@@ -2083,7 +2098,7 @@ async fn torrent_loop(
         };
     }
 
-    let stop_ack = 'torrent: loop {
+    let ending = 'torrent: loop {
         conn_lease.sync(peers.len() + pending_dials.len());
         if slow_tick.is_some() && quiet_tick!() != slow_tick {
             slow_tick = None;
@@ -2095,7 +2110,7 @@ async fn torrent_loop(
                 let Some(cmd) = cmd else {
                     tracing::debug!("torrent {torrent_id} command channel closed; shutting down");
                     generation.bump();
-                    break 'torrent None;
+                    break 'torrent Ending::Dropped;
                 };
                 match cmd {
                 TorrentCommand::AddPeer(PeerCandidate { addr, source }) => {
@@ -2551,16 +2566,16 @@ async fn torrent_loop(
                     note_failed_flush(&storage, &stats);
                     let _ = ack.send(stamps);
                 }
-                TorrentCommand::Stop(ack) => {
+                TorrentCommand::Stop { record, ack } => {
                     storage.invalidate_read_cache();
                     generation.bump();
-                    break 'torrent Some(ack)
+                    break 'torrent Ending::Stopped { record, ack }
                 },
                 TorrentCommand::Remove(ack, done) => {
                     removal = Some(done);
                     storage.invalidate_read_cache();
                     generation.bump();
-                    break 'torrent Some(ack)
+                    break 'torrent Ending::Removed(ack)
                 },
                 }
             },
@@ -3242,7 +3257,8 @@ async fn torrent_loop(
     pex_source.clear();
     holepunch.clear();
 
-    let drain_writes = async {
+    let wants_record = matches!(ending, Ending::Stopped { record: true, .. });
+    let finish_files = async {
         while let Some(result) = write_tasks.join_next().await {
             match result {
                 Ok(vr) => {
@@ -3270,6 +3286,16 @@ async fn torrent_loop(
                 Err(_) => {}
             }
         }
+        if let Err(e) = storage.close_handles().await {
+            tracing::warn!("failed to close storage handles on shutdown: {e}");
+        }
+        let settled =
+            !recheck_on_resume && write_tasks.halted.is_none() && !storage.flush_has_failed();
+        if wants_record && settled {
+            resume_record(&storage, &lengths, piece_tracker.bitfield()).await
+        } else {
+            None
+        }
     };
     let previous_stop = tracker_stop.take();
     let stop_trackers = async move {
@@ -3280,28 +3306,69 @@ async fn torrent_loop(
         };
         tokio::join!(tracker_tasks.shutdown(true), pending_stop);
     };
-    if let Some(done) = removal {
+    // A tracker that does not answer may use up the time there is for a quit
+    let record = if let Some(done) = removal {
         tokio::spawn(async move {
             let _done = done;
             stop_trackers.await;
         });
-        drain_writes.await;
+        finish_files.await
     } else {
-        tokio::join!(stop_trackers, drain_writes);
-    }
-
-    if let Err(e) = storage.close_handles().await {
-        tracing::warn!("failed to close storage handles on shutdown: {e}");
-    }
+        tokio::join!(finish_files, stop_trackers).0
+    };
     note_failed_flush(&storage, &stats);
     {
         let mut stats = stats.lock();
         stats.live_mut().snapshot.peer_stats.live = 0;
         stats.clear_peers();
     }
-    if let Some(ack) = stop_ack {
-        let _ = ack.send(());
+    match ending {
+        Ending::Dropped => {}
+        Ending::Stopped { ack, .. } => {
+            let _ = ack.send(record);
+        }
+        Ending::Removed(ack) => {
+            let _ = ack.send(());
+        }
     }
+}
+
+async fn resume_record(
+    storage: &FilesystemStorage,
+    lengths: &Lengths,
+    mut pieces: Vec<u8>,
+) -> Option<ResumeRecord> {
+    let has_any = |pieces: &[u8]| pieces.iter().any(|byte| *byte != 0);
+    if !has_any(&pieces) {
+        return None;
+    }
+    let needed = verified_file_lengths(storage.layout(), lengths, &pieces);
+    let state = storage.settled_disk_state(needed, Instant::now() + RESUME_RECORD_LIMIT);
+    // The deadline alone would not end one lookup that hangs
+    let (disk_state, doubtful) = tokio::time::timeout(RESUME_RECORD_LIMIT, state)
+        .await
+        .ok()??;
+    let doubtful = wanted_pieces(storage.layout(), lengths, Some(&doubtful));
+    for (index, _) in doubtful.iter().enumerate().filter(|(_, lost)| **lost) {
+        pieces[index / 8] &= !(0x80 >> (index % 8));
+    }
+    has_any(&pieces).then_some(ResumeRecord { pieces, disk_state })
+}
+
+fn verified_file_lengths(layout: &FileSet, lengths: &Lengths, pieces: &[u8]) -> Vec<u64> {
+    let piece_length = u64::from(lengths.piece_length());
+    let verified = |file: &FileInfo| {
+        if file.padding || file.length == 0 {
+            return 0;
+        }
+        let end = file.offset + file.length;
+        let spanned = (file.offset / piece_length) as u32..=((end - 1) / piece_length) as u32;
+        let last = spanned.rev().find(|&index| bitfield_has(pieces, index));
+        last.map_or(0, |index| {
+            end.min((u64::from(index) + 1) * piece_length) - file.offset
+        })
+    };
+    layout.files().iter().map(verified).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3335,6 +3402,7 @@ async fn restart_verification(
         s.left_bytes = piece_tracker.bytes_left();
         s.finished = false;
     }
+    storage.watch_files();
     let (tx, rx) = mpsc::channel::<Vec<u32>>(16);
     *scan_rx = Some(rx);
     let verifier = verifier.clone();
@@ -3342,7 +3410,7 @@ async fn restart_verification(
     let selection = Arc::clone(selection);
     *scan_task = Some(tokio::spawn(async move {
         let open = tx.clone();
-        scan_existing_pieces(&SCAN_BUDGET, &verifier, &storage, &lengths, hold, tx).await;
+        scan_existing_pieces(&SCAN_BUDGET, &verifier, &storage, &lengths, &[], hold, tx).await;
         let prepared = prepare_files(&storage, &selection, false).await;
         drop(open);
         prepared
@@ -4108,6 +4176,7 @@ async fn serve_upload(job: UploadJob) {
     };
     record_upload_read(read.as_ref().map(|_| ()), wanted, &read_failures, &stats);
     let Ok(data) = read else {
+        storage.distrust(offset, upload_len);
         if pending.lock().remove(&request_key) && supports_fast {
             permit.send(Message::RejectRequest {
                 index,
@@ -7042,7 +7111,7 @@ enum PickStage {
     Done,
 }
 
-fn bitfield_has(bitfield: &[u8], index: u32) -> bool {
+pub(crate) fn bitfield_has(bitfield: &[u8], index: u32) -> bool {
     let i = index as usize;
     bitfield
         .get(i / 8)
@@ -7398,6 +7467,7 @@ async fn scan_existing_pieces(
     verifier: &PieceVerifier,
     storage: &Arc<FilesystemStorage>,
     lengths: &Lengths,
+    known: &[u32],
     mut hold: watch::Receiver<bool>,
     found: mpsc::Sender<Vec<u32>>,
 ) {
@@ -7431,7 +7501,8 @@ async fn scan_existing_pieces(
     loop {
         while next < total && set.len() < concurrency && !*hold.borrow() {
             let i = next;
-            let Ok(vpi) = lengths.validate_piece(i) else {
+            let unknown = known.binary_search(&i).is_err();
+            let Some(vpi) = lengths.validate_piece(i).ok().filter(|_| unknown) else {
                 next += 1;
                 continue;
             };
@@ -7531,19 +7602,9 @@ async fn stamped_files_unchanged(
     };
     let root = storage.layout().root().to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let mut plain_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut plain_dirs = PlainDirs::default();
         expected.iter().all(|(path, length, modified)| {
-            // A link fails the stamps, so the full check runs and file preparation refuses it
-            let no_linked_dir = path
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| dir.starts_with(&root))
-                .all(|dir| {
-                    plain_dirs.contains(dir)
-                        || (std::fs::symlink_metadata(dir).is_ok_and(|m| !m.is_symlink())
-                            && plain_dirs.insert(dir.to_path_buf()))
-                });
-            no_linked_dir
+            plain_dirs.lead_to(path, &root)
                 && std::fs::symlink_metadata(path).is_ok_and(|m| {
                     m.is_file() && m.len() == *length && m.modified().ok() == Some(*modified)
                 })
@@ -7601,12 +7662,35 @@ async fn stamp_complete_files(
     .filter(|stamps| !stamps.is_empty())
 }
 
-async fn mark_all_pieces_found(lengths: &Lengths, found: mpsc::Sender<Vec<u32>>) {
-    const BATCH: u32 = 4096;
+async fn known_pieces(
+    storage: &FilesystemStorage,
+    info: &super::core::metainfo::ValidatedTorrentMetaV1Info,
+    lengths: &Lengths,
+    known: KnownFiles,
+) -> Vec<u32> {
     let total = lengths.total_pieces();
-    for start in (0..total).step_by(BATCH as usize) {
-        let batch = (start..total.min(start.saturating_add(BATCH))).collect();
-        if found.send(batch).await.is_err() {
+    match known {
+        KnownFiles::Unchecked => Vec::new(),
+        KnownFiles::Complete(stamps) => {
+            if !stamped_files_unchanged(storage, info, stamps).await {
+                return Vec::new();
+            }
+            storage.stop_watching();
+            (0..total).collect()
+        }
+        KnownFiles::Resumed(record) => {
+            let pieces = record.piece_indices(total).unwrap_or_default();
+            if storage.disk_state().await != Some(record.disk_state) {
+                return Vec::new();
+            }
+            pieces
+        }
+    }
+}
+
+async fn mark_pieces_found(pieces: &[u32], found: &mpsc::Sender<Vec<u32>>) {
+    for batch in pieces.chunks(4096) {
+        if found.send(batch.to_vec()).await.is_err() {
             return;
         }
     }
@@ -16612,6 +16696,7 @@ mod tests {
             &verifier,
             &storage,
             &lengths,
+            &[],
             watch::channel(false).1,
             tx,
         )
@@ -17699,13 +17784,13 @@ mod tests {
         let add = || {
             let meta = crate::parse_torrent(&bytes).unwrap();
             let session = Arc::clone(&session);
-            let verified_files = stamps.clone();
+            let known_files = KnownFiles::Complete(stamps.clone());
             async move {
                 match session
                     .add_from_meta(
                         meta,
                         AddTorrentOptions {
-                            verified_files,
+                            known_files,
                             ..Default::default()
                         },
                     )
@@ -18396,6 +18481,34 @@ mod tracker_list_tests {
     }
 
     #[tokio::test]
+    async fn a_failed_read_leaves_only_its_own_file_in_doubt() {
+        let (tmp, storage, _) = two_file_upload_storage(true).await;
+        let second = [7; 16384];
+        storage.write_at(SPLIT_PIECE as u64, &second).await.unwrap();
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(0, 0, vec![])));
+        let (tx, _rx) = mpsc::channel(64);
+        let path = storage.layout().files()[0].path.clone();
+        let moved = tmp.path().join("moved");
+        for (is_gone, doubtful) in [(false, vec![]), (true, vec![0])] {
+            storage.close_handles().await.unwrap();
+            if is_gone {
+                std::fs::rename(&path, &moved).unwrap();
+            }
+            let pending = Arc::new(Mutex::new(PendingUploads::default()));
+            let mut job = upload_job(&storage, &pending, &tx, &stats, 0, SPLIT_PIECE as u64);
+            job.extent = None;
+            serve_upload(job).await;
+            if is_gone {
+                std::fs::rename(&moved, &path).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let needed = vec![SPLIT_PIECE as u64, second.len() as u64];
+            let settled = storage.settled_disk_state(needed, deadline).await;
+            assert_eq!(settled.unwrap().1, doubtful);
+        }
+    }
+
+    #[tokio::test]
     async fn failed_reads_of_unwanted_data_are_rejected_without_an_error() {
         let (_tmp, storage, _) = two_file_upload_storage(false).await;
         let stats = Arc::new(Mutex::new(TorrentStats::initial(
@@ -18549,6 +18662,214 @@ mod tracker_list_tests {
         session.shutdown().await;
     }
 
+    const RESUMED: [[u8; 1024]; 3] = [[1; 1024], [2; 1024], [3; 1024]];
+
+    fn resumed_torrent() -> TorrentMeta {
+        files_torrent(&[&RESUMED[0], &RESUMED[1], &RESUMED[2]], 1024)
+    }
+
+    async fn stopped_with_one_of_three_files(
+        tmp: &std::path::Path,
+    ) -> Option<crate::resume::ResumeRecord> {
+        std::fs::write(tmp.join("f0"), RESUMED[0]).unwrap();
+        let session = quiet_session(tmp).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            ..Default::default()
+        };
+        let (id, handle) = add_flat(&session, resumed_torrent(), opts).await;
+        eventually("the selected file to verify", || handle.stats().finished).await;
+        handle.set_only_files(None).await.unwrap();
+        assert!(!handle.stats().finished);
+        let mut records = session.shutdown_with_records(|_| true).await;
+        let (stopped, record) = records.pop()?;
+        assert_eq!((stopped, records.len()), (id, 0));
+        Some(record)
+    }
+
+    async fn progress_after_restart(
+        tmp: &std::path::Path,
+        record: &crate::resume::ResumeRecord,
+        only_files: Option<Vec<usize>>,
+    ) -> u64 {
+        let session = quiet_session(tmp).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files,
+            known_files: KnownFiles::Resumed(record.clone()),
+            ..Default::default()
+        };
+        let (_, handle) = add_flat(&session, resumed_torrent(), opts).await;
+        eventually("the files to be prepared", || {
+            ["f0", "f1", "f2"]
+                .iter()
+                .all(|name| std::fs::metadata(tmp.join(name)).is_ok_and(|m| m.len() == 1024))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let progress = handle.stats().progress_bytes;
+        session.shutdown().await;
+        progress
+    }
+
+    fn overwrite_keeping_the_date(path: &std::path::Path, data: &[u8]) {
+        let date = std::fs::metadata(path).unwrap().modified().unwrap();
+        std::fs::write(path, data).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(date).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clean_stop_lets_an_unfinished_torrent_skip_the_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = stopped_with_one_of_three_files(tmp.path()).await.unwrap();
+        assert_eq!(record.pieces, [0b1000_0000]);
+        overwrite_keeping_the_date(&tmp.path().join("f0"), &[9; 1024]);
+        let progress = progress_after_restart(tmp.path(), &record, None).await;
+        assert_eq!(progress, 1024, "the data was read again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_file_brings_the_full_check_back() {
+        for change in ["date", "length", "vanished", "extra part file"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let record = stopped_with_one_of_three_files(tmp.path()).await.unwrap();
+            let (f0, f1) = (tmp.path().join("f0"), tmp.path().join("f1"));
+            overwrite_keeping_the_date(&f0, &[9; 1024]);
+            match change {
+                "date" => {
+                    let file = std::fs::File::options().write(true).open(&f0).unwrap();
+                    let date = file.metadata().unwrap().modified().unwrap();
+                    file.set_modified(date + Duration::from_secs(5)).unwrap();
+                }
+                "length" => std::fs::write(&f1, [2; 512]).unwrap(),
+                "vanished" => std::fs::remove_file(&f1).unwrap(),
+                _ => {
+                    let hash = resumed_torrent().info_hash.to_hex();
+                    let parts = crate::storage::parts_dir_for(tmp.path(), &hash);
+                    std::fs::create_dir_all(&parts).unwrap();
+                    std::fs::write(parts.join("2"), [3; 10]).unwrap();
+                }
+            }
+            let progress = progress_after_restart(tmp.path(), &record, None).await;
+            assert_eq!(progress, 0, "{change}: the wrong data was trusted");
+        }
+    }
+
+    async fn loaded_with_files(
+        tmp: &std::path::Path,
+        names: &[&str],
+    ) -> (Arc<crate::session::Session>, Arc<ManagedTorrent>) {
+        for name in names {
+            let index: usize = name[1..].parse().unwrap();
+            std::fs::write(tmp.join(name), RESUMED[index]).unwrap();
+        }
+        let session = quiet_session(tmp).await;
+        let (_, handle) = add_flat(&session, resumed_torrent(), Default::default()).await;
+        eventually("the files to be checked and prepared", || {
+            handle.stats().progress_bytes == 1024 * names.len() as u64
+                && std::fs::metadata(tmp.join("f2")).is_ok_and(|m| m.len() == 1024)
+        })
+        .await;
+        (session, handle)
+    }
+
+    async fn pieces_on_record(session: &crate::session::Session) -> Option<Vec<u8>> {
+        let mut records = session.shutdown_with_records(|_| true).await;
+        records.pop().map(|(_, record)| record.pieces)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_leaves_out_the_files_that_somebody_touched() {
+        for change in ["none", "deleted", "shortened", "edited"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let f0 = tmp.path().join("f0");
+            let (session, _handle) = loaded_with_files(tmp.path(), &["f0", "f1"]).await;
+            match change {
+                "none" => {}
+                "deleted" => std::fs::remove_file(&f0).unwrap(),
+                "shortened" => overwrite_keeping_the_date(&f0, &RESUMED[0][..512]),
+                _ => std::fs::write(&f0, [9; 1024]).unwrap(),
+            }
+            let expected = if change == "none" {
+                0b1100_0000
+            } else {
+                0b0100_0000
+            };
+            let pieces = pieces_on_record(&session).await;
+            assert_eq!(pieces, Some(vec![expected]), "{change}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torrent_whose_only_data_is_gone_leaves_no_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, _handle) = loaded_with_files(tmp.path(), &["f0"]).await;
+        std::fs::remove_file(tmp.path().join("f0")).unwrap();
+        assert_eq!(pieces_on_record(&session).await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn data_that_turned_up_while_running_is_found_at_the_next_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (session, _handle) = loaded_with_files(tmp.path(), &["f0"]).await;
+        std::fs::write(tmp.path().join("f1"), RESUMED[1]).unwrap();
+        let mut records = session.shutdown_with_records(|_| true).await;
+        let record = records.pop().unwrap().1;
+        assert_eq!(record.pieces, [0b1000_0000]);
+        let progress = progress_after_restart(tmp.path(), &record, None).await;
+        assert_eq!(progress, 2048);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_the_check_keeps_what_it_found() {
+        use crate::storage::HOLD_PREPARE_UNDER;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::write(dir.join("f0"), RESUMED[0]).unwrap();
+        HOLD_PREPARE_UNDER.lock().push(dir.clone());
+        let session = quiet_session(&dir).await;
+        let (_, handle) = add_flat(&session, resumed_torrent(), Default::default()).await;
+        eventually("the first file", || handle.stats().progress_bytes == 1024).await;
+        let pieces = pieces_on_record(&session).await;
+        HOLD_PREPARE_UNDER.lock().retain(|held| *held != dir);
+        assert_eq!(pieces, Some(vec![0b1000_0000]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_flush_leaves_no_record() {
+        use crate::storage::FAIL_SYNC_UNDER;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::write(dir.join("f0"), RESUMED[0]).unwrap();
+        let session = quiet_session(&dir).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            ..Default::default()
+        };
+        let (_, handle) = add_flat(&session, resumed_torrent(), opts).await;
+        eventually("the selected file to verify", || handle.stats().finished).await;
+        FAIL_SYNC_UNDER.lock().push(dir.clone());
+        let records = session.shutdown_with_records(|_| true).await;
+        FAIL_SYNC_UNDER.lock().retain(|listed| *listed != dir);
+        assert!(records.is_empty(), "recorded after a failed flush");
+        assert!(handle.stats().flush_failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_wanted_torrents_leave_a_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f0"), RESUMED[0]).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            ..Default::default()
+        };
+        let (id, handle) = add_flat(&session, resumed_torrent(), opts).await;
+        eventually("the selected file to verify", || handle.stats().finished).await;
+        let records = session.shutdown_with_records(|torrent| torrent != id).await;
+        assert!(records.is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stamped_torrent_only_prepares_its_empty_files() {
@@ -18560,11 +18881,11 @@ mod tracker_list_tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
         let session = quiet_session(tmp.path()).await;
         let opts = crate::session::AddTorrentOptions {
-            verified_files: vec![crate::create::FileStamp {
+            known_files: KnownFiles::Complete(vec![crate::create::FileStamp {
                 path: vec!["f0".into()],
                 length: 100,
                 modified: std::fs::metadata(&path).unwrap().modified().unwrap(),
-            }],
+            }]),
             ..Default::default()
         };
         let meta = files_torrent(&[&[3u8; 100], &[]], 1024);
@@ -18611,6 +18932,7 @@ mod tracker_list_tests {
         budget: &'static Semaphore,
         storage: &Arc<FilesystemStorage>,
         meta: &TorrentMeta,
+        known: &[u32],
     ) -> Vec<u32> {
         let lengths = Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap();
         let verifier = PieceVerifier::from_meta(meta).unwrap();
@@ -18620,6 +18942,7 @@ mod tracker_list_tests {
             &verifier,
             storage,
             &lengths,
+            known,
             watch::channel(false).1,
             tx,
         )
@@ -18650,7 +18973,12 @@ mod tracker_list_tests {
         file.write_all(&payload[3 * PIECE..]).unwrap();
         let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
 
-        assert_eq!(scanned(&SCAN_BUDGET, &storage, &meta).await, vec![0, 1, 3]);
+        assert_eq!(
+            scanned(&SCAN_BUDGET, &storage, &meta, &[]).await,
+            vec![0, 1, 3]
+        );
+        let the_rest = scanned(&SCAN_BUDGET, &storage, &meta, &[0, 2]).await;
+        assert_eq!(the_rest, vec![1, 3]);
     }
 
     #[tokio::test]
@@ -18661,7 +18989,7 @@ mod tracker_list_tests {
         let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
         static BUSY: Semaphore = Semaphore::const_new(0);
 
-        let check = scanned(&BUSY, &storage, &meta);
+        let check = scanned(&BUSY, &storage, &meta, &[]);
         tokio::pin!(check);
         assert!(tokio::time::timeout(Duration::from_millis(200), &mut check)
             .await
@@ -18678,7 +19006,7 @@ mod tracker_list_tests {
         let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
         static STUCK: Semaphore = Semaphore::const_new(0);
 
-        let check = scanned(&STUCK, &storage, &meta);
+        let check = scanned(&STUCK, &storage, &meta, &[]);
         let found = tokio::time::timeout(Duration::from_secs(20), check).await;
         assert_eq!(found.expect("the check must not hang").len(), 40);
     }
@@ -18694,7 +19022,7 @@ mod tracker_list_tests {
         meta.info.piece_length = length as u32;
         let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
 
-        let check = scanned(&SCAN_BUDGET, &storage, &meta);
+        let check = scanned(&SCAN_BUDGET, &storage, &meta, &[]);
         let found = tokio::time::timeout(Duration::from_secs(60), check).await;
         assert_eq!(found.expect("the check must not hang"), Vec::<u32>::new());
     }
