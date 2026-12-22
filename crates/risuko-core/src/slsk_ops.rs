@@ -33,30 +33,42 @@ fn fallback_path(config_dir: &Path) -> PathBuf {
 pub struct VaultSlskResolver {
     vault: Arc<VaultManager>,
     fallback: FileCredentialResolver,
+    path: PathBuf,
 }
 
 impl VaultSlskResolver {
     pub fn new(vault: Arc<VaultManager>, config_dir: PathBuf) -> Self {
         Self {
             vault,
+            path: fallback_path(&config_dir),
             fallback: FileCredentialResolver::new(config_dir),
         }
+    }
+
+    fn password_or(&self, keychain: impl FnOnce() -> Option<String>) -> Option<String> {
+        if let Some(password) = self.fallback.password() {
+            return Some(password);
+        }
+        // A copy that could not be removed must not sign in again
+        if is_marked(&self.path, FORGOTTEN) {
+            return None;
+        }
+        keychain()
     }
 }
 
 impl SlskCredentialResolver for VaultSlskResolver {
     fn password(&self) -> Option<String> {
-        if let Some(password) = self.fallback.password() {
-            return Some(password);
-        }
-        if !self.vault.enabled() {
-            return None;
-        }
-        let value = self.vault.get(VAULT_KEY).ok().flatten()?;
-        value
-            .get("password")
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        self.password_or(|| {
+            if !self.vault.enabled() {
+                return None;
+            }
+            let value = self.vault.get(VAULT_KEY).ok().flatten()?;
+            value
+                .get("password")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
     }
 }
 
@@ -68,12 +80,18 @@ pub enum PasswordStore {
 
 // Set once a copy sits in the keychain, so forgetting cannot claim more than it removed
 const IN_KEYCHAIN: &str = "keychain";
+// Set when that copy could not be removed, until a new password is saved
+const FORGOTTEN: &str = "forgotten";
 
-fn keychain_holds_a_copy(path: &Path) -> bool {
+fn is_marked(path: &Path, mark: &str) -> bool {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|data| serde_json::from_str::<Value>(&data).ok())
-        .is_some_and(|value| value.get(IN_KEYCHAIN).and_then(Value::as_bool) == Some(true))
+        .is_some_and(|value| value.get(mark).and_then(Value::as_bool) == Some(true))
+}
+
+fn keychain_holds_a_copy(path: &Path) -> bool {
+    is_marked(path, IN_KEYCHAIN)
 }
 
 fn write_file(path: &Path, contents: &Value) -> Result<(), String> {
@@ -149,7 +167,7 @@ pub fn clear_password(config_dir: &Path, vault: &VaultManager) -> Result<(), Str
         Ok(()) => remove_fallback(&path),
         Err(error) => {
             // Drops any password kept in the file, and remembers the copy still to be removed
-            write_file(&path, &json!({ IN_KEYCHAIN: true }))?;
+            write_file(&path, &json!({ IN_KEYCHAIN: true, FORGOTTEN: true }))?;
             Err(error)
         }
     }
@@ -187,6 +205,27 @@ mod tests {
         note_keychain_copy(&path).unwrap();
         assert!(keychain_holds_a_copy(&path));
         assert!(std::fs::read_to_string(&path).unwrap().contains("old"));
+    }
+
+    #[test]
+    fn a_password_that_could_not_be_removed_is_not_used_until_one_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fallback_path(dir.path());
+        std::fs::write(&path, r#"{"keychain":true}"#).unwrap();
+        let disabled = VaultManager::for_test(false);
+        let resolver = VaultSlskResolver::new(
+            Arc::new(VaultManager::for_test(false)),
+            dir.path().to_path_buf(),
+        );
+        let kept = || Some("kept".to_string());
+        assert_eq!(resolver.password_or(kept).as_deref(), Some("kept"));
+
+        assert!(clear_password(dir.path(), &disabled).is_err());
+        assert_eq!(resolver.password_or(kept), None);
+
+        save_password(dir.path(), &disabled, "new").unwrap();
+        assert_eq!(resolver.password_or(kept).as_deref(), Some("new"));
+        assert!(!is_marked(&path, FORGOTTEN));
     }
 
     #[test]
