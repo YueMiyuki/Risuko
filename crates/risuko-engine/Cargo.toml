@@ -46,7 +46,7 @@ rust-par2 = "=0.2.0"
 url = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-russh = { version = "0.65", default-features = false, features = ["ring"] }
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

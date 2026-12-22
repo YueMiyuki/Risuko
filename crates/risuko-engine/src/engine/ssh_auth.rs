@@ -5,8 +5,6 @@ use std::time::Duration;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
 use russh::{cipher, client, Preferred};
 
-use super::ssh_known_hosts::TofuHandler;
-
 const RSA_HASH_TIMEOUT: Duration = Duration::from_secs(5);
 
 const AES_FIRST: &[cipher::Name] = &[
@@ -44,8 +42,8 @@ pub(crate) fn preferred_algorithms() -> Preferred {
     }
 }
 
-pub(crate) async fn authenticate(
-    session: &mut client::Handle<TofuHandler>,
+pub(crate) async fn authenticate<H: client::Handler>(
+    session: &mut client::Handle<H>,
     user: &str,
     key: Option<PrivateKey>,
     password: Option<&str>,
@@ -88,7 +86,101 @@ pub(crate) async fn authenticate(
 
 #[cfg(test)]
 mod tests {
+    use russh::keys::{decode_secret_key, Algorithm, PublicKey, PublicKeyOrCertificate};
+    use russh::server::{self, Auth, VerifiedPublicKey};
+
     use super::*;
+
+    const RSA_OPENSSH: &str = "\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAlwAAAAdzc2gtcn
+NhAAAAAwEAAQAAAIEAmwcXmeqp5E8zM8wBD5iNdEqfn8Fk/MOG7J7RsJyhbGJhcDWnBOHx
+cS5l49Jy/EbnIIN70QCtzZZC0dk9byxdaPwnwucEWy8U6geG/3IZpwuXntUEOryT33dqPR
+E2l+5sCtwrrcmI17Kf1HmiJy1osLfAN0MzHQHens1aXr6UuokAAAIASQGgl0kBoJcAAAAH
+c3NoLXJzYQAAAIEAmwcXmeqp5E8zM8wBD5iNdEqfn8Fk/MOG7J7RsJyhbGJhcDWnBOHxcS
+5l49Jy/EbnIIN70QCtzZZC0dk9byxdaPwnwucEWy8U6geG/3IZpwuXntUEOryT33dqPRE2
+l+5sCtwrrcmI17Kf1HmiJy1osLfAN0MzHQHens1aXr6UuokAAAADAQABAAAAgBkqopMy/B
+d7H/XFpVpxymzZfGZDz/AUkb+x3JqOIspkgirkGtP5Fefov1Ono1D+9aBal+wK7ywTu48z
+c/yrOBKFO3R1Bcm2wrM21/fosnW+Cu7DbSdTCnvI9uIxDTbm8CWd2VB/Ofk1EAWZdxGf/U
+2o7V6q8WPR0+GBJJpJIXgBAAAAQHGG3P6P0c+jARw3dJg/2mNijxH3iNic7IBWtcjVxuKe
+mTBow/znpgboBqhopG2Xia9UG8i3jV1OUHJisLaGTLwAAABBAM6YkBFVGCE1c/UnkBEaB7
+yu2bX6hd7QVilBaHXKZKYoilfUMM9l3RFs7xnmZtzAG5rVYRoIdoAFRvFFWnoIoYkAAABB
+AMAZnPA+XhAmG+u/i9pP9MQNisLhgRRLOn15Y0ArEIIoGwu+GyZ/FFn+HHcU+PTi3r0HJM
+oL54TEi5fi+wjCEQEAAAAEdGVzdAECAwQFBgc=";
+
+    const RSA_PKCS1: &str = "\
+MIICWwIBAAKBgQCbBxeZ6qnkTzMzzAEPmI10Sp+fwWT8w4bsntGwnKFsYmFwNacE
+4fFxLmXj0nL8Rucgg3vRAK3NlkLR2T1vLF1o/CfC5wRbLxTqB4b/chmnC5ee1QQ6
+vJPfd2o9ETaX7mwK3CutyYjXsp/UeaInLWiwt8A3QzMdAd6ezVpevpS6iQIDAQAB
+AoGAGSqikzL8F3sf9cWlWnHKbNl8ZkPP8BSRv7Hcmo4iymSCKuQa0/kV5+i/U6ej
+UP71oFqX7ArvLBO7jzNz/Ks4EoU7dHUFybbCszbX9+iydb4K7sNtJ1MKe8j24jEN
+NubwJZ3ZUH85+TUQBZl3EZ/9TajtXqrxY9HT4YEkmkkheAECQQDOmJARVRghNXP1
+J5ARGge8rtm1+oXe0FYpQWh1ymSmKIpX1DDPZd0RbO8Z5mbcwBua1WEaCHaABUbx
+RVp6CKGJAkEAwBmc8D5eECYb67+L2k/0xA2KwuGBFEs6fXljQCsQgigbC74bJn8U
+Wf4cdxT49OLevQckygvnhMSLl+L7CMIRAQJAe4pzrEmscj9apiEQX4mnUsdkXRQA
+daszutvoMXfkFBBuGfNDdOI+/iqcGGrU2/DtEPvEYyLoacm+EI0ee5cpsQJADQXv
+gM4JnHio7euXdJ51DpGIdbvJ/3E2Lul61A/XV6uWYc5qksqMu6khjuUqF5gF17TT
+RqtV78dPW2W09RwLAQJAcYbc/o/Rz6MBHDd0mD/aY2KPEfeI2JzsgFa1yNXG4p6Z
+MGjD/OemBugGqGikbZeJr1QbyLeNXU5QcmKwtoZMvA==";
+
+    fn test_key(label: &str, body: &str) -> PrivateKey {
+        let pem = format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n");
+        decode_secret_key(&pem, None).unwrap()
+    }
+
+    struct OnlyKey(PublicKey);
+
+    impl server::Handler for OnlyKey {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            key: VerifiedPublicKey<'_>,
+        ) -> Result<Auth, russh::Error> {
+            let sha2 = matches!(key.algorithm, Algorithm::Rsa { hash: Some(_) });
+            let known = key.public_key.key_data() == self.0.key_data();
+            Ok(if sha2 && known {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            })
+        }
+    }
+
+    struct RsaHost;
+
+    impl client::Handler for RsaHost {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            key: &PublicKeyOrCertificate,
+        ) -> Result<bool, russh::Error> {
+            Ok(key.public_key().algorithm().is_rsa())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_rsa_key_signs_in_to_a_server_that_only_has_an_rsa_key() {
+        let host = test_key("OPENSSH PRIVATE KEY", RSA_OPENSSH);
+        let user = test_key("RSA PRIVATE KEY", RSA_PKCS1);
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let allowed = OnlyKey(user.public_key().clone());
+        let config = Arc::new(server::Config {
+            keys: vec![host],
+            ..Default::default()
+        });
+        tokio::spawn(async move { server::run_stream(config, far, allowed).await?.await });
+        let config = Arc::new(client::Config {
+            preferred: preferred_algorithms(),
+            ..Default::default()
+        });
+        let mut session = client::connect_stream(config, near, RsaHost).await.unwrap();
+        assert_eq!(
+            authenticate(&mut session, "me", Some(user), None).await,
+            Ok(true)
+        );
+    }
 
     #[test]
     fn aes_leads_only_with_aes_instructions_and_no_cipher_is_dropped() {
