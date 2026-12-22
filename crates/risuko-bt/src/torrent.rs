@@ -852,7 +852,7 @@ fn holepunch_supported(private: bool, utp: Option<&Arc<UtpSocket>>, listen_port:
 
 #[derive(Default, Debug)]
 struct OutstandingRequests {
-    entries: HashMap<(u32, u32), u32>,
+    entries: HashMap<(u32, u32), (u32, Instant)>,
     by_piece: HashMap<u32, u32>,
 }
 
@@ -866,7 +866,8 @@ impl OutstandingRequests {
     }
 
     fn insert(&mut self, piece: u32, begin: u32, length: u32) {
-        if self.entries.insert((piece, begin), length).is_none() {
+        let asked = (length, Instant::now());
+        if self.entries.insert((piece, begin), asked).is_none() {
             *self.by_piece.entry(piece).or_insert(0) += 1;
         }
     }
@@ -876,7 +877,7 @@ impl OutstandingRequests {
     }
 
     fn remove_exact(&mut self, piece: u32, begin: u32, length: u32) -> bool {
-        if self.entries.get(&(piece, begin)) != Some(&length) {
+        if self.entries.get(&(piece, begin)).map(|asked| asked.0) != Some(length) {
             return false;
         }
         self.entries.remove(&(piece, begin));
@@ -884,10 +885,16 @@ impl OutstandingRequests {
         true
     }
 
-    fn remove_chunk(&mut self, piece: u32, begin: u32) -> Option<(u32, u32, u32)> {
-        let length = self.entries.remove(&(piece, begin))?;
-        self.dec_piece(piece);
-        Some((piece, begin, length))
+    fn take_overdue(&mut self, now: Instant, patience: Duration) -> Vec<(u32, u32, u32)> {
+        let overdue: Vec<_> = self
+            .entries
+            .extract_if(|_, asked| now.saturating_duration_since(asked.1) >= patience)
+            .map(|((piece, begin), (length, _))| (piece, begin, length))
+            .collect();
+        for &(piece, _, _) in &overdue {
+            self.dec_piece(piece);
+        }
+        overdue
     }
 
     fn take_piece(&mut self, piece: u32) -> Vec<(u32, u32, u32)> {
@@ -895,7 +902,7 @@ impl OutstandingRequests {
             return Vec::new();
         };
         let mut removed = Vec::with_capacity(count as usize);
-        self.entries.retain(|&(p, b), &mut l| {
+        self.entries.retain(|&(p, b), &mut (l, _)| {
             if p == piece {
                 removed.push((p, b, l));
                 false
@@ -908,7 +915,10 @@ impl OutstandingRequests {
 
     fn drain_all(&mut self) -> Vec<(u32, u32, u32)> {
         self.by_piece.clear();
-        self.entries.drain().map(|((p, b), l)| (p, b, l)).collect()
+        self.entries
+            .drain()
+            .map(|((p, b), (l, _))| (p, b, l))
+            .collect()
     }
 
     #[cfg(test)]
@@ -936,7 +946,7 @@ impl PartialEq<Vec<(u32, u32, u32)>> for OutstandingRequests {
         }
         other
             .iter()
-            .all(|&(p, b, l)| self.entries.get(&(p, b)) == Some(&l))
+            .all(|&(p, b, l)| self.entries.get(&(p, b)).is_some_and(|asked| asked.0 == l))
     }
 }
 
@@ -961,6 +971,8 @@ struct Peer {
 
     snubbing: bool,
     last_recv: Instant,
+    last_block: Option<Instant>,
+    slow: bool,
     snub_since: Option<Instant>,
     consecutive_rejects: u32,
     reqq_cap: Option<usize>,
@@ -1071,6 +1083,8 @@ impl Peer {
             optimistic_tried: false,
             snubbing: false,
             last_recv: Instant::now(),
+            last_block: None,
+            slow: false,
             snub_since: None,
             consecutive_rejects: 0,
             reqq_cap: None,
@@ -1138,6 +1152,17 @@ impl Peer {
         }
     }
 
+    fn rests_from(&self, index: u32) -> bool {
+        self.reject_backoff
+            .get(&index)
+            .is_some_and(|&until| Instant::now() < until)
+    }
+
+    fn delivers(&self, now: Instant, timeout: Duration) -> bool {
+        self.last_block
+            .is_some_and(|at| now.saturating_duration_since(at) < timeout)
+    }
+
     fn mark_snubbed(&mut self) {
         let now = Instant::now();
         self.snubbing = true;
@@ -1185,6 +1210,7 @@ struct PendingUploads {
     live: usize,
     live_bytes: u64,
     owed: VecDeque<(u32, u32, u32)>,
+    turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl PendingUploads {
@@ -2879,36 +2905,14 @@ async fn torrent_loop(
                     ),
                     queued_chunks,
                 );
-                let reclaimed = chunk_tracker.reclaim_stale(request_timeout);
-                let mut reclaimed_requests = 0usize;
-                if !reclaimed.is_empty() {
-                    let mut unblocked_pieces: HashSet<u32> = HashSet::new();
-                    for r in &reclaimed {
-                        if let Some(p) = peers.get_mut(&r.peer) {
-                            if !p.snubbing {
-                                p.mark_snubbed();
-                                p.shrink_window(pipeline_floor, pipeline_cap);
-                            }
-                            if let Some((index, begin, length)) =
-                                p.outstanding.remove_chunk(r.piece, r.begin)
-                            {
-                                remember_canceled_request(p, (index, begin, length));
-                                let _ = p.cmd_tx.try_send(PeerCommand::Send(Message::Cancel {
-                                    index,
-                                    begin,
-                                    length,
-                                }));
-                                reclaimed_requests += 1;
-                            }
-                        }
-                        unblocked_pieces.insert(r.piece);
-                    }
-                    for pi in unblocked_pieces {
-                        if let Ok(vpi) = lengths.validate_piece(pi) {
-                            piece_tracker.clear_in_flight(vpi);
-                        }
-                    }
-                }
+                let reclaimed_requests = reclaim_overdue_requests(
+                    &mut peers,
+                    &mut piece_tracker,
+                    &mut chunk_tracker,
+                    now,
+                    request_timeout,
+                    (pipeline_floor, pipeline_cap),
+                );
                 {
                     let mut to_evict: Vec<u32> = Vec::new();
                     let mut recycled: HashSet<u32> = HashSet::new();
@@ -4073,10 +4077,14 @@ async fn serve_upload(job: UploadJob) {
         pending.lock().remove(&request_key);
         return;
     };
-    if !pending.lock().contains(&request_key) {
-        return;
+    let turn = Arc::clone(&pending.lock().turn);
+    {
+        // One block per peer books the limiter at a time, so canceled ones use no upload budget
+        let _turn = turn.lock().await;
+        if !lane.is_closed() && pending.lock().contains(&request_key) {
+            limiter.acquire(piece_frame_cost(length as usize)).await;
+        }
     }
-    limiter.acquire(piece_frame_cost(length as usize)).await;
     if lane.is_closed() {
         pending.lock().remove(&request_key);
         return;
@@ -4763,15 +4771,8 @@ async fn process_peer_event(
                         abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
                         return false;
                     };
-                    if !peer.outstanding.contains_chunk(index, begin)
-                        || !peer.outstanding.remove_exact(index, begin, data_len_u32)
-                    {
-                        let late_key = (index, begin, data_len_u32);
-                        if peer.canceled_requests.remove(&late_key) {
-                            peer.snubbing = false;
-                            peer.snub_since = None;
-                            return false;
-                        }
+                    let late = !peer.outstanding.remove_exact(index, begin, data_len_u32);
+                    if late && !peer.canceled_requests.remove(&(index, begin, data_len_u32)) {
                         abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
                         return false;
                     }
@@ -4782,6 +4783,7 @@ async fn process_peer_event(
                     }
                     peer.snubbing = false;
                     peer.snub_since = None;
+                    peer.last_block = Some(Instant::now());
                     peer.consecutive_rejects = 0;
                     peer.choke_rejected.clear();
                     peer.downloaded_window += data.len() as u64;
@@ -4789,7 +4791,8 @@ async fn process_peer_event(
                     peer.delivered_window += 1;
                     peer.delivered_since_growth = peer.delivered_since_growth.saturating_add(1);
                     let peer_cap = peer.reqq_cap.unwrap_or(pipeline_cap).min(pipeline_cap);
-                    let peer_floor = pipeline_floor.min(peer_cap);
+                    let peer_floor = if peer.slow { 1 } else { pipeline_floor };
+                    let peer_floor = peer_floor.min(peer_cap);
                     let window = peer.window_start.elapsed();
                     match pipeline_adjustment(
                         peer.slow_start,
@@ -4831,13 +4834,16 @@ async fn process_peer_event(
                                 );
                             }
                             peer.max_outstanding = target;
+                            peer.slow &= target < pipeline_floor;
                             peer.delivered_since_growth = 0;
                             peer.delivered_window = 0;
                             peer.window_start = Instant::now();
                         }
                         None => {}
                     }
-                    if piece_tracker.has_local(vpi) {
+                    let unwanted =
+                        late && (!piece_tracker.is_useful(vpi) || peer.rests_from(index));
+                    if piece_tracker.has_local(vpi) || unwanted {
                         kick = true;
                         return kick;
                     }
@@ -4866,7 +4872,8 @@ async fn process_peer_event(
                         assembly.buf[begin_usz..end_usz].copy_from_slice(&data);
                         bytes_this_tick.0 += chunk_len as u64;
                     }
-                    if accepted && chunk_tracker.endgame() {
+                    let overdue = chunk_tracker.take_overdue(vpi, chunk_index);
+                    if accepted && (late || overdue || chunk_tracker.endgame()) {
                         cancel_outstanding(peers, pid, index, begin, chunk_len as u32);
                     }
                     let cinfo = super::core::ChunkInfo {
@@ -6622,7 +6629,7 @@ fn pipeline_target(
 ) -> usize {
     let secs = window.as_secs_f32().max(0.001);
     let rate = delivered_chunks as f32 / secs;
-    let raw = ((rate * PIPELINE_TARGET_SECS) as usize).clamp(floor, cap);
+    let raw = ((rate * PIPELINE_TARGET_SECS).ceil() as usize).clamp(floor, cap);
     if raw > current {
         current
             .saturating_add(current.max(PIPELINE_ADDITIVE_GROWTH))
@@ -6922,6 +6929,55 @@ fn cancel_piece_outstanding(peers: &mut HashMap<u32, Peer>, piece_index: u32) {
             }));
         }
     }
+}
+
+fn reclaim_overdue_requests(
+    peers: &mut HashMap<u32, Peer>,
+    piece_tracker: &mut PieceTracker,
+    chunk_tracker: &mut ChunkTracker,
+    now: Instant,
+    timeout: Duration,
+    pipeline: (usize, usize),
+) -> usize {
+    let mut unblocked: HashSet<u32> = HashSet::new();
+    for chunk in chunk_tracker.reclaim_stale(now, timeout) {
+        unblocked.insert(chunk.piece);
+        if let Some(peer) = peers.get_mut(&chunk.peer) {
+            if peer.delivers(now, timeout) {
+                peer.slow = true;
+                peer.slow_start = false;
+            }
+        }
+    }
+    for index in unblocked {
+        if let Ok(piece) = piece_tracker.lengths().validate_piece(index) {
+            piece_tracker.clear_in_flight(piece);
+        }
+    }
+    let mut canceled = 0;
+    for peer in peers.values_mut() {
+        let delivers = peer.delivers(now, timeout);
+        // Canceling what a slow peer is about to send wastes its bandwidth
+        let patience = if delivers { timeout * 4 } else { timeout };
+        let overdue = peer.outstanding.take_overdue(now, patience);
+        if overdue.is_empty() {
+            continue;
+        }
+        if !delivers && !peer.snubbing {
+            peer.mark_snubbed();
+            peer.shrink_window(pipeline.0, pipeline.1);
+        }
+        canceled += overdue.len();
+        for (index, begin, length) in overdue {
+            remember_canceled_request(peer, (index, begin, length));
+            let _ = peer.cmd_tx.try_send(PeerCommand::Send(Message::Cancel {
+                index,
+                begin,
+                length,
+            }));
+        }
+    }
+    canceled
 }
 
 fn remember_canceled_request(peer: &mut Peer, request: (u32, u32, u32)) {
@@ -12030,6 +12086,7 @@ mod tests {
     fn pipeline_target_tracks_delivery_rate() {
         assert_eq!(pipeline_target(128, Duration::from_secs(2), 6, 256, 6), 14);
         assert_eq!(pipeline_target(2, Duration::from_secs(2), 6, 256, 6), 6);
+        assert_eq!(pipeline_target(3, Duration::from_secs(8), 1, 256, 6), 2);
         assert_eq!(pipeline_target(20, Duration::from_secs(2), 6, 256, 6), 14);
         assert_eq!(pipeline_target(128, Duration::from_secs(2), 32, 32, 32), 32);
         assert_eq!(pipeline_target(128, Duration::from_secs(2), 6, 256, 14), 28);
@@ -13862,6 +13919,31 @@ mod tests {
             apply_request_reject(1, peer, &mut pt, &mut ct, &lengths, (0, 0, 16384), (4, 8)),
             Some(false)
         );
+    }
+
+    #[test]
+    fn a_slow_peer_keeps_its_requests_as_long_as_it_delivers() {
+        let timeout = Duration::from_secs(8);
+        for delivers in [true, false] {
+            let (mut peers, mut pt, mut ct, mut rx) = driven_peer(3);
+            drive_peer(1, &mut peers, &mut pt, &mut ct, &HashSet::new());
+            assert_eq!(sent_requests(&mut rx).len(), 3);
+            assert_eq!(pt.requestable_remaining(), 0);
+
+            let mut reclaim_at = |after: u32, peers: &mut HashMap<u32, Peer>| {
+                let now = Instant::now() + timeout * after;
+                if delivers {
+                    peers.get_mut(&1).unwrap().last_block = Some(now - timeout / 2);
+                }
+                reclaim_overdue_requests(peers, &mut pt, &mut ct, now, timeout, (6, 256))
+            };
+            assert_eq!(reclaim_at(1, &mut peers), if delivers { 0 } else { 3 });
+            let peer = &peers[&1];
+            assert_eq!((peer.slow, peer.snubbing), (delivers, !delivers));
+            assert_eq!(peer.outstanding.len(), if delivers { 3 } else { 0 });
+            assert_eq!(reclaim_at(4, &mut peers), if delivers { 3 } else { 0 });
+            assert_eq!(pt.requestable_remaining(), 3);
+        }
     }
 
     #[test]
@@ -17451,6 +17533,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_block_that_arrives_after_its_cancel_is_used() {
+        let (_tmp, session, handle, _root, _) = two_stamped_files(None, None).await;
+        let (sink, mut commands, _pieces) = fake_leecher(&handle, 2).await;
+        for message in [
+            Message::Bitfield(vec![0b1100_0000].into()),
+            Message::Unchoke,
+        ] {
+            assert!(sink.send(PeerEvent::Message(message)).await);
+        }
+        let (index, begin, length) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(PeerCommand::Send(Message::Request {
+                    index,
+                    begin,
+                    length,
+                })) = commands.recv().await
+                {
+                    return (index, begin, length);
+                }
+            }
+        })
+        .await
+        .expect("never asked");
+        let data = vec![4u8; length as usize].into();
+        for message in [Message::Choke, Message::Piece { index, begin, data }] {
+            assert!(sink.send(PeerEvent::Message(message)).await);
+        }
+        eventually("the late block to finish the torrent", || {
+            handle.stats().finished
+        })
+        .await;
+        session.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_free_upload_slot_is_filled_without_waiting() {
         let (_tmp, session, handle, _root, _) = two_stamped_files(Some(4), None).await;
         eventually("the payload to verify", || handle.stats().finished).await;
@@ -17937,33 +18054,36 @@ mod tracker_list_tests {
     async fn cancelled_requests_do_not_book_the_upload_limiter() {
         let piece = 512 * 1024;
         let payload = vec![7u8; piece];
-        let (_tmp, storage, pending, _tx, _rx) = upload_fixture(piece, &payload).await;
-        let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
-        let one_block_a_second = Arc::new(RateLimiter::new(piece_frame_cost(16384) as u64));
-        let limiter = Throttle::new(one_block_a_second, Arc::new(RateLimiter::unlimited()));
-        let (tx, mut rx) = mpsc::channel(1);
-        for block in 0..20u32 {
-            let mut job = upload_job(&storage, &pending, &tx, &stats, block * 16384, piece as u64);
-            job.limiter = limiter.clone();
-            tokio::spawn(serve_upload(job));
-            tokio::task::yield_now().await;
-        }
-        for block in 1..19u32 {
-            pending.lock().remove(&(0, block * 16384, 16384));
-        }
+        for lane_slots in [1, crate::peer::connection::PIECE_LANE_SLOTS] {
+            let (_tmp, storage, pending, _tx, _rx) = upload_fixture(piece, &payload).await;
+            let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+            let one_block_a_second = Arc::new(RateLimiter::new(piece_frame_cost(16384) as u64));
+            let limiter = Throttle::new(one_block_a_second, Arc::new(RateLimiter::unlimited()));
+            let (tx, mut rx) = mpsc::channel(lane_slots);
+            for block in 0..20u32 {
+                let mut job =
+                    upload_job(&storage, &pending, &tx, &stats, block * 16384, piece as u64);
+                job.limiter = limiter.clone();
+                tokio::spawn(serve_upload(job));
+                tokio::task::yield_now().await;
+            }
+            for block in 1..19u32 {
+                pending.lock().remove(&(0, block * 16384, 16384));
+            }
 
-        let started = tokio::time::Instant::now();
-        for expected in [0, 19 * 16384] {
-            let Some(Message::Piece { begin, .. }) = rx.recv().await else {
-                panic!("expected a piece");
-            };
-            assert_eq!(begin, expected);
+            let started = tokio::time::Instant::now();
+            for expected in [0, 19 * 16384] {
+                let Some(Message::Piece { begin, .. }) = rx.recv().await else {
+                    panic!("expected a piece");
+                };
+                assert_eq!(begin, expected);
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{lane_slots} slots: {:?}",
+                started.elapsed()
+            );
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "{:?}",
-            started.elapsed()
-        );
     }
 
     #[tokio::test(start_paused = true)]
