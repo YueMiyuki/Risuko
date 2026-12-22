@@ -174,10 +174,12 @@ pub(crate) async fn run_m3u8_download_with_resume(
     std::fs::create_dir_all(dir_path).map_err(|e| format!("Failed to create dir: {e}"))?;
 
     let headers = RequestHeaders::new(options, uri);
-    let client = build_client(options)?;
+    let concurrency = segment_concurrency(options);
+    let client = build_client(options, concurrency > 1)?;
 
-    let playlist = parser::fetch_and_parse_playlist(uri, &client, &headers).await?;
+    let playlist = parser::fetch_and_parse_playlist(uri, &client, &headers, &cancel_token).await?;
 
+    let mut bandwidth = 0;
     let (media_playlist_url, media_playlist) = match playlist {
         ParsedPlaylist::Master { variants } => {
             if variants.is_empty() {
@@ -194,7 +196,10 @@ pub(crate) async fn run_m3u8_download_with_resume(
                 variant.bandwidth,
                 crate::engine::util::redact_url(&variant.url)
             );
-            let media = parser::fetch_and_parse_playlist(&variant.url, &client, &headers).await?;
+            bandwidth = variant.bandwidth;
+            let media =
+                parser::fetch_and_parse_playlist(&variant.url, &client, &headers, &cancel_token)
+                    .await?;
             (variant.url.clone(), media)
         }
         media @ ParsedPlaylist::Media { .. } => (uri.to_string(), media),
@@ -225,25 +230,18 @@ pub(crate) async fn run_m3u8_download_with_resume(
         crate::engine::util::redact_url(&media_playlist_url)
     );
 
-    let split = options
-        .get("split")
-        .and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        })
-        .unwrap_or(5)
-        .max(1) as usize;
-
     let filename = if out.is_empty() {
         infer_filename_from_uri(uri)
     } else {
         out.to_string()
     };
-    let (temp_dir, resolved, _staging_lease) = resolve_m3u8_temp_dir(
+    let (temp_dir, resolved, _staging_lease) = resolve_playlist_temp_dir(
         dir_path,
         gid,
         &filename,
+        uri,
         &media_playlist_url,
+        bandwidth,
         &segments,
         media_sequence,
         staging_resume.as_ref(),
@@ -275,7 +273,7 @@ pub(crate) async fn run_m3u8_download_with_resume(
         cancel_token.clone(),
         global_limiter,
         task_limiter,
-        split,
+        concurrency,
     )
     .await;
 
@@ -294,7 +292,8 @@ pub(crate) async fn run_m3u8_download_with_resume(
 
     check_cancelled(&cancel_token)?;
 
-    let final_ts_path = concatenate_segments_unique(&seg_paths, dir_path, &filename).await?;
+    let final_ts_path =
+        concatenate_segments_unique(&seg_paths, dir_path, &filename, &cancel_token).await?;
 
     if let Ok(meta) = tokio::fs::metadata(&final_ts_path).await {
         let file_size = meta.len();
@@ -307,13 +306,35 @@ pub(crate) async fn run_m3u8_download_with_resume(
         .and_then(|v| v.as_str())
         .unwrap_or("ts");
 
+    let final_path = finish_output(final_ts_path, output_format, &cancel_token).await?;
+
+    segment::cleanup_progress(&progress);
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    speed.store(0, Ordering::Relaxed);
+
+    tracing::info!("[m3u8] Download complete: {}", final_path.display());
+    Ok(final_path)
+}
+
+async fn finish_output(
+    final_ts_path: PathBuf,
+    output_format: &str,
+    cancel_token: &CancellationToken,
+) -> Result<PathBuf, String> {
     let final_path = if output_format == "mp4" {
-        match remux_to_mp4(&final_ts_path, &cancel_token).await {
+        match remux_to_mp4(&final_ts_path, cancel_token).await {
             Ok(mp4_path) => {
+                if let Err(e) = sync_file(mp4_path.clone()).await {
+                    let _ = tokio::fs::remove_file(&mp4_path).await;
+                    return Err(e);
+                }
                 let _ = tokio::fs::remove_file(&final_ts_path).await;
                 mp4_path
             }
-            Err(e) if e == "cancelled" => return Err(e),
+            Err(e) if e == "cancelled" => {
+                let _ = tokio::fs::remove_file(&final_ts_path).await;
+                return Err(e);
+            }
             Err(e) => {
                 tracing::warn!("[m3u8] ffmpeg remux failed, keeping .ts output: {e}");
                 final_ts_path
@@ -322,13 +343,24 @@ pub(crate) async fn run_m3u8_download_with_resume(
     } else {
         final_ts_path
     };
-
-    segment::cleanup_progress(&progress);
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    speed.store(0, Ordering::Relaxed);
-
-    tracing::info!("[m3u8] Download complete: {}", final_path.display());
+    // the segments are still on disk, so a paused task keeps no output and merges again on resume
+    if let Err(e) = check_cancelled(cancel_token) {
+        let _ = tokio::fs::remove_file(&final_path).await;
+        return Err(e);
+    }
     Ok(final_path)
+}
+
+async fn sync_file(path: PathBuf) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .sync_all()
+    })
+    .await
+    .map_err(|e| format!("Output flush task failed: {e}"))?
+    .map_err(|e| format!("Failed to flush output: {e}"))
 }
 
 fn check_cancelled(cancel_token: &CancellationToken) -> Result<(), String> {
@@ -371,6 +403,11 @@ async fn run_speed_tracker(
 fn select_variant<'a>(variants: &'a [Variant], options: &Map<String, Value>) -> &'a Variant {
     if let Some(chosen_url) = options.get("m3u8-variant-url").and_then(|v| v.as_str()) {
         if let Some(v) = variants.iter().find(|v| v.url == chosen_url) {
+            return v;
+        }
+        let path = url_path(chosen_url);
+        let mut same_path = variants.iter().filter(|v| url_path(&v.url) == path);
+        if let (Some(v), None) = (same_path.next(), same_path.next()) {
             return v;
         }
     }
@@ -500,7 +537,22 @@ fn client_headers(options: &Map<String, Value>) -> risuko_http::header::HeaderMa
     headers
 }
 
-fn build_client(options: &Map<String, Value>) -> Result<risuko_http::Client, String> {
+fn segment_concurrency(options: &Map<String, Value>) -> usize {
+    let count = |key: &str| {
+        options.get(key).and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+    };
+    let split = count("split").unwrap_or(5).max(1);
+    let per_server = count("max-connection-per-server").map_or(split, |n| n.max(1));
+    usize::try_from(split.min(per_server)).unwrap_or(usize::MAX)
+}
+
+fn build_client(
+    options: &Map<String, Value>,
+    http1_only: bool,
+) -> Result<risuko_http::Client, String> {
     let connect_timeout = options
         .get("connect-timeout")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
@@ -508,6 +560,8 @@ fn build_client(options: &Map<String, Value>) -> Result<risuko_http::Client, Str
         .unwrap_or(30);
     let mut builder = risuko_http::Client::builder()
         .redirect(risuko_http::redirect::Policy::limited(10))
+        // HTTP/1.1 gives every concurrent segment its own connection
+        .http1_only(http1_only)
         .connect_timeout(std::time::Duration::from_secs(connect_timeout))
         .tcp_nodelay(true)
         .tcp_keepalive(std::time::Duration::from_secs(60));
@@ -579,6 +633,77 @@ fn playlist_hash(playlist_url: &str, segments: &[parser::Segment], media_sequenc
         }
     }
     hasher.finish()
+}
+
+fn url_path(url: &str) -> String {
+    url::Url::parse(url).map_or_else(|_| url.to_string(), |parsed| parsed.path().to_string())
+}
+
+fn token_free_identity(
+    task_uri: &str,
+    media_url: &str,
+    bandwidth: u64,
+    segments: &[parser::Segment],
+) -> Option<(String, Vec<parser::Segment>)> {
+    let has_query = |url: &str| url::Url::parse(url).is_ok_and(|u| u.query().is_some());
+    let server_issued_query = media_url != task_uri && has_query(media_url);
+    if !server_issued_query && !segments.iter().any(|seg| has_query(&seg.url)) {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut bare = segments.to_vec();
+    for seg in &mut bare {
+        seg.url = url_path(&seg.url);
+        let range = seg.byte_range.as_ref().map(|r| (r.offset, r.length));
+        if !seen.insert((seg.url.clone(), range)) {
+            return None;
+        }
+    }
+    let playlist = format!("{task_uri}\n{bandwidth}\n{}", url_path(media_url));
+    Some((playlist, bare))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_playlist_temp_dir(
+    dir_path: &Path,
+    gid: &str,
+    filename: &str,
+    task_uri: &str,
+    media_url: &str,
+    bandwidth: u64,
+    segments: &[parser::Segment],
+    media_sequence: u64,
+    resume: Option<&M3u8StagingResume>,
+) -> Result<(PathBuf, ResolvedM3u8TempDir, Option<M3u8StagingLeaseGuard>), String> {
+    // a partial download already named after the full URLs keeps that name
+    let named_in_full = || {
+        let source = resume.and_then(|r| r.source_gid.as_deref());
+        std::iter::once(gid)
+            .chain(source)
+            .map(|gid| temp_dir_name_for(gid, filename, media_url, segments, media_sequence))
+            .chain([legacy_temp_dir_name_for(
+                filename,
+                media_url,
+                segments,
+                media_sequence,
+            )])
+            .any(|name| is_real_dir(&dir_path.join(name)))
+    };
+    let stable = token_free_identity(task_uri, media_url, bandwidth, segments);
+    let (key_url, key_segments) = match &stable {
+        Some((url, bare)) if !named_in_full() => (url.as_str(), bare.as_slice()),
+        _ => (media_url, segments),
+    };
+    resolve_m3u8_temp_dir(
+        dir_path,
+        gid,
+        filename,
+        key_url,
+        key_segments,
+        media_sequence,
+        resume,
+    )
+    .await
 }
 
 const MAX_DIR_NAME_BYTES: usize = 255;
@@ -1386,22 +1511,27 @@ async fn concatenate_segments_unique(
     segment_paths: &[PathBuf],
     output_dir: &Path,
     filename: &str,
+    cancel_token: &CancellationToken,
 ) -> Result<PathBuf, String> {
     let output_path = reserve_unique_output_path(output_dir, filename).await?;
-    if let Err(e) = concatenate_segments(segment_paths, &output_path).await {
+    if let Err(e) = concatenate_segments(segment_paths, &output_path, cancel_token).await {
         let _ = tokio::fs::remove_file(&output_path).await;
         return Err(e);
     }
     Ok(output_path)
 }
 
-async fn concatenate_segments(segment_paths: &[PathBuf], output_path: &Path) -> Result<(), String> {
+async fn concatenate_segments(
+    segment_paths: &[PathBuf],
+    output_path: &Path,
+    cancel_token: &CancellationToken,
+) -> Result<(), String> {
     let segment_paths = segment_paths.to_vec();
     let output_path = output_path.to_path_buf();
+    let cancel_token = cancel_token.clone();
     tokio::task::spawn_blocking(move || {
         #[cfg(not(target_os = "linux"))]
-        use std::io::Read;
-        use std::io::Write;
+        use std::io::{Read, Write};
         let mut output = std::fs::OpenOptions::new()
             .write(true)
             .truncate(true)
@@ -1410,6 +1540,7 @@ async fn concatenate_segments(segment_paths: &[PathBuf], output_path: &Path) -> 
         #[cfg(not(target_os = "linux"))]
         let mut buf = vec![0u8; 2 * 1024 * 1024];
         for path in &segment_paths {
+            check_cancelled(&cancel_token)?;
             let mut seg_file = std::fs::File::open(path)
                 .map_err(|e| format!("Failed to open segment {}: {e}", path.display()))?;
             #[cfg(target_os = "linux")]
@@ -1433,7 +1564,7 @@ async fn concatenate_segments(segment_paths: &[PathBuf], output_path: &Path) -> 
             }
         }
         output
-            .flush()
+            .sync_all()
             .map_err(|e| format!("Failed to flush output: {e}"))
     })
     .await
@@ -1462,7 +1593,7 @@ async fn remux_to_mp4(ts_path: &Path, cancel_token: &CancellationToken) -> Resul
         .ok_or_else(|| "M3U8 output filename is not valid UTF-8".to_string())?;
     let mp4_path = reserve_unique_output_path(parent, &mp4_name).await?;
 
-    let mut command = tokio::process::Command::new(ffmpeg);
+    let mut command = crate::engine::media::hidden_command(ffmpeg);
     command
         .arg("-i")
         .arg(ts_path)
@@ -1535,7 +1666,7 @@ mod tests {
         assert!(!defaults.contains_key(risuko_http::header::AUTHORIZATION));
         assert!(!defaults.contains_key(risuko_http::header::COOKIE));
         assert_eq!(defaults["referer"], "https://site.example/");
-        assert!(build_client(&options).is_ok());
+        assert!(build_client(&options, true).is_ok());
     }
 
     fn cookie_options(scope: Option<&str>) -> Map<String, Value> {
@@ -1647,6 +1778,271 @@ mod tests {
         assert!(has_auth(PRIMARY));
         assert!(has_auth("https://site.example/1.ts"));
         assert!(!has_auth("https://cdn.example/1.ts"));
+    }
+
+    #[tokio::test]
+    async fn split_downloads_use_one_connection_per_segment() {
+        use tokio::io::AsyncReadExt;
+        async fn client_hello(options: &Map<String, Value>) -> Vec<u8> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "https://127.0.0.1:{}/",
+                listener.local_addr().unwrap().port()
+            );
+            let client = build_client(options, segment_concurrency(options) > 1).unwrap();
+            let request = tokio::spawn(async move { client.get(&url).send().await.map(drop) });
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hello = vec![0u8; 5];
+            stream.read_exact(&mut hello).await.unwrap();
+            let body = u16::from_be_bytes([hello[3], hello[4]]);
+            hello.resize(5 + usize::from(body), 0);
+            stream.read_exact(&mut hello[5..]).await.unwrap();
+            request.abort();
+            hello
+        }
+        let offers_h2 = |hello: &[u8]| hello.windows(3).any(|w| w == b"\x02h2");
+        let mut options = Map::new();
+        options.insert("split".into(), 16.into());
+        assert!(!offers_h2(&client_hello(&options).await));
+        options.insert("split".into(), 1.into());
+        assert!(offers_h2(&client_hello(&options).await));
+    }
+
+    #[test]
+    fn segment_concurrency_respects_the_per_server_limit() {
+        let mut options = Map::new();
+        assert_eq!(segment_concurrency(&options), 5);
+        options.insert("split".into(), "16".into());
+        assert_eq!(segment_concurrency(&options), 16);
+        options.insert("max-connection-per-server".into(), "3".into());
+        assert_eq!(segment_concurrency(&options), 3);
+        options.insert("max-connection-per-server".into(), 32.into());
+        assert_eq!(segment_concurrency(&options), 16);
+        options.insert("max-connection-per-server".into(), 0.into());
+        assert_eq!(segment_concurrency(&options), 1);
+    }
+
+    #[test]
+    fn a_chosen_variant_with_a_new_token_is_still_chosen() {
+        let variant = |url: &str, bandwidth| Variant {
+            bandwidth,
+            url: url.to_string(),
+            separate_audio: false,
+        };
+        let variants = [
+            variant("https://e.com/low.m3u8?t=2", 1),
+            variant("https://e.com/high.m3u8?t=2", 2),
+        ];
+        let mut options = Map::new();
+        options.insert(
+            "m3u8-variant-url".into(),
+            "https://e.com/low.m3u8?t=1".into(),
+        );
+        assert_eq!(select_variant(&variants, &options).bandwidth, 1);
+
+        let same_path = [
+            variant("https://e.com/v.m3u8?q=low", 1),
+            variant("https://e.com/v.m3u8?q=high", 2),
+        ];
+        options.insert(
+            "m3u8-variant-url".into(),
+            "https://e.com/v.m3u8?q=gone".into(),
+        );
+        assert_eq!(select_variant(&same_path, &options).bandwidth, 2);
+    }
+
+    #[test]
+    fn only_tokens_are_left_out_of_the_playlist_identity() {
+        let task = "https://e.com/p.m3u8?video=1";
+        let identity = |task: &str, media: &str, segments: &[parser::Segment]| {
+            token_free_identity(task, media, 0, segments)
+                .map(|(playlist, bare)| temp_dir_name_for("g", "v.ts", &playlist, &bare, 0))
+        };
+        let first = [
+            seg("https://a.example/0.ts?t=1"),
+            seg("https://a.example/1.ts?t=1"),
+        ];
+        let again = [
+            seg("https://b.example/0.ts?t=2"),
+            seg("https://b.example/1.ts?t=2"),
+        ];
+        assert_eq!(identity(task, task, &first), identity(task, task, &again));
+        assert!(identity(task, task, &first).is_some());
+        assert_ne!(
+            identity(task, task, &first),
+            identity("https://e.com/p.m3u8?video=2", task, &first)
+        );
+        let numbered = [seg("https://e.com/get?n=0"), seg("https://e.com/get?n=1")];
+        assert_eq!(identity(task, task, &numbered), None);
+        assert_eq!(identity(task, task, &[seg("https://e.com/0.ts")]), None);
+        assert!(identity(
+            task,
+            "https://e.com/m.m3u8?t=1",
+            &[seg("https://e.com/0.ts")]
+        )
+        .is_some());
+    }
+
+    #[tokio::test]
+    async fn a_partial_download_named_after_full_urls_is_still_found() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://e.com/p.m3u8";
+        let segments = [seg("https://e.com/0.ts?sig=stable")];
+        let moved_task = M3u8StagingResume {
+            source_gid: Some("old".to_string()),
+            blocked_dirs: Vec::new(),
+            can_adopt_source: true,
+            leases: None,
+            resolved_dir: None,
+        };
+        for (old_name, resume) in [
+            (temp_dir_name_for("g1", "v.ts", url, &segments, 0), None),
+            (legacy_temp_dir_name_for("v.ts", url, &segments, 0), None),
+            (
+                temp_dir_name_for("old", "v.ts", url, &segments, 0),
+                Some(&moved_task),
+            ),
+        ] {
+            std::fs::create_dir_all(root.path().join(&old_name)).unwrap();
+            std::fs::write(root.path().join(&old_name).join("kept"), b"x").unwrap();
+            let (path, _, _) = resolve_playlist_temp_dir(
+                root.path(),
+                "g1",
+                "v.ts",
+                url,
+                url,
+                0,
+                &segments,
+                0,
+                resume,
+            )
+            .await
+            .unwrap();
+            assert!(path.join("kept").exists(), "{old_name}");
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    async fn download(uri: &str, dir: &Path, token: CancellationToken) -> Result<PathBuf, String> {
+        let mut options = Map::new();
+        options.insert("split".into(), 1.into());
+        options.insert("no-netrc".into(), true.into());
+        run_m3u8_download_with_resume(
+            "g1",
+            uri,
+            dir.to_str().unwrap(),
+            "v.ts",
+            &options,
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            token,
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_resume_with_new_tokens_keeps_the_finished_segments() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!(
+            "http://127.0.0.1:{}/p.m3u8",
+            listener.local_addr().unwrap().port()
+        );
+        let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            let mut fetches = 0;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0u8; 4096];
+                let n = stream.read(&mut head).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&head[..n]);
+                let path = head.split(' ').nth(1).unwrap_or_default().to_string();
+                seen.lock().unwrap().push(path.clone());
+                let body = if path == "/p.m3u8" {
+                    fetches += 1;
+                    format!(
+                        "#EXTM3U\n#EXTINF:1,\nseg0.ts?t={fetches}\n#EXTINF:1,\nseg1.ts?t={fetches}\n#EXT-X-ENDLIST\n"
+                    )
+                } else if path == "/seg1.ts?t=1" {
+                    tokio::spawn(async move {
+                        let _stream = stream;
+                        std::future::pending::<()>().await;
+                    });
+                    continue;
+                } else {
+                    path[1..5].to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = CancellationToken::new();
+        let (stop, seen) = (token.clone(), requests.clone());
+        tokio::spawn(async move {
+            while !seen.lock().unwrap().iter().any(|p| p == "/seg1.ts?t=1") {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            stop.cancel();
+        });
+        assert_eq!(
+            download(&uri, dir.path(), token).await,
+            Err("cancelled".to_string())
+        );
+
+        let output = download(&uri, dir.path(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), b"seg0seg1");
+        let first_segment = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.starts_with("/seg0"))
+            .count();
+        assert_eq!(first_segment, 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_paused_merge_leaves_no_output_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let segment = dir.path().join("a");
+        std::fs::write(&segment, b"data").unwrap();
+        let token = CancellationToken::new();
+        token.cancel();
+        let merged =
+            concatenate_segments_unique(std::slice::from_ref(&segment), dir.path(), "v.ts", &token)
+                .await;
+        assert_eq!(merged, Err("cancelled".to_string()));
+        assert!(!dir.path().join("v.ts").exists());
+        assert!(segment.exists());
+    }
+
+    #[tokio::test]
+    async fn a_pause_after_the_merge_removes_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = CancellationToken::new();
+        token.cancel();
+        for format in ["ts", "mp4"] {
+            let merged = dir.path().join("v.ts");
+            std::fs::write(&merged, b"data").unwrap();
+            assert_eq!(
+                finish_output(merged, format, &token).await,
+                Err("cancelled".to_string()),
+                "{format}"
+            );
+            assert!(!dir.path().join("v.ts").exists(), "{format}");
+        }
     }
 
     #[test]
@@ -2136,7 +2532,9 @@ mod tests {
         std::fs::write(&a, b"hello ").unwrap();
         std::fs::write(&b, b"world").unwrap();
         std::fs::write(&out, b"").unwrap();
-        concatenate_segments(&[a, b], &out).await.unwrap();
+        concatenate_segments(&[a, b], &out, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"hello world");
         let _ = std::fs::remove_dir_all(&dir);
     }

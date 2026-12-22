@@ -1,3 +1,4 @@
+mod aes_cbc;
 pub mod disk_space;
 mod filename;
 pub mod gf16;
@@ -11,6 +12,7 @@ pub mod time;
 pub mod uuid;
 pub mod yenc;
 
+pub use aes_cbc::aes128_cbc_decrypt_in_place;
 pub use disk_space::{available_space, total_space};
 pub use filename::{
     is_invisible_format_char, is_windows_device_name, safe_filename, truncate_filename,

@@ -1,3 +1,4 @@
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::download::RequestHeaders;
@@ -67,24 +68,49 @@ pub fn resolve_segment_url(base_url: &str, segment_uri: &str) -> Result<String, 
 }
 
 const PLAYLIST_FETCH_ATTEMPTS: u32 = 3;
+const PLAYLIST_OFFLINE_ATTEMPTS: u32 = 5;
 const MAX_PLAYLIST_BYTES: usize = 4 * 1024 * 1024;
 const PLAYLIST_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Debug)]
+enum FetchError {
+    Network(String),
+    Other(String),
+}
+
+fn retry_after(error: &FetchError, attempt: u32) -> Option<std::time::Duration> {
+    match error {
+        FetchError::Network(_) => (attempt < PLAYLIST_OFFLINE_ATTEMPTS)
+            .then(|| std::time::Duration::from_secs(1 << attempt)),
+        FetchError::Other(_) => (attempt < PLAYLIST_FETCH_ATTEMPTS)
+            .then(|| std::time::Duration::from_millis(500 * u64::from(attempt))),
+    }
+}
 
 pub(super) async fn fetch_and_parse_playlist(
     url: &str,
     client: &risuko_http::Client,
     headers: &RequestHeaders,
+    cancel_token: &CancellationToken,
 ) -> Result<ParsedPlaylist, String> {
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match fetch_playlist_bytes(url, client, headers).await {
+        let fetched = tokio::select! {
+            fetched = fetch_playlist_bytes(url, client, headers) => fetched,
+            _ = cancel_token.cancelled() => return Err("cancelled".to_string()),
+        };
+        let error = match fetched {
             Ok(bytes) => return parse_playlist_bytes(&bytes, url),
-            Err(e) if attempt >= PLAYLIST_FETCH_ATTEMPTS => return Err(e),
-            Err(_) => {
-                tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
-                    .await;
-            }
+            Err(error) => error,
+        };
+        let Some(delay) = retry_after(&error, attempt) else {
+            let (FetchError::Network(message) | FetchError::Other(message)) = error;
+            return Err(message);
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = cancel_token.cancelled() => return Err("cancelled".to_string()),
         }
     }
 }
@@ -93,30 +119,36 @@ async fn fetch_playlist_bytes(
     url: &str,
     client: &risuko_http::Client,
     headers: &RequestHeaders,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, FetchError> {
     let fetch = async {
         let resp = client
             .get(url)
             .headers(headers.for_url(url))
             .send()
             .await
-            .map_err(|e| format!("Failed to fetch playlist: {e}"))?;
+            .map_err(|e| FetchError::Network(format!("Failed to fetch playlist: {e}")))?;
 
         if !resp.status().is_success() {
-            return Err(format!(
+            return Err(FetchError::Other(format!(
                 "Playlist fetch failed with status {}",
                 resp.status()
-            ));
+            )));
         }
 
         resp.bytes_limited(MAX_PLAYLIST_BYTES)
             .await
             .map(|b| b.to_vec())
-            .map_err(|e| format!("Failed to read playlist body: {e}"))
+            .map_err(|e| {
+                let message = format!("Failed to read playlist body: {e}");
+                match e {
+                    risuko_http::Error::Body(_) => FetchError::Other(message),
+                    _ => FetchError::Network(message),
+                }
+            })
     };
     tokio::time::timeout(PLAYLIST_FETCH_TIMEOUT, fetch)
         .await
-        .map_err(|_| "Playlist fetch timed out".to_string())?
+        .map_err(|_| FetchError::Network("Playlist fetch timed out".to_string()))?
 }
 
 fn parse_playlist_bytes(bytes: &[u8], base_url: &str) -> Result<ParsedPlaylist, String> {
@@ -416,12 +448,13 @@ mod tests {
         let headers = RequestHeaders::new(&options, &master_url);
         let client = risuko_http::Client::builder().build().unwrap();
 
-        let master = fetch_and_parse_playlist(&master_url, &client, &headers)
+        let token = CancellationToken::new();
+        let master = fetch_and_parse_playlist(&master_url, &client, &headers, &token)
             .await
             .unwrap();
         assert!(matches!(master, ParsedPlaylist::Master { .. }));
         let media_url = format!("http://127.0.0.1:{media_port}/low.m3u8");
-        let media = fetch_and_parse_playlist(&media_url, &client, &headers)
+        let media = fetch_and_parse_playlist(&media_url, &client, &headers, &token)
             .await
             .unwrap();
         assert!(matches!(media, ParsedPlaylist::Media { .. }));
@@ -445,7 +478,79 @@ mod tests {
         let error = fetch_playlist_bytes(&url, &client, &headers)
             .await
             .unwrap_err();
+        let FetchError::Other(error) = error else {
+            panic!("an oversized playlist is not a network failure: {error:?}");
+        };
         assert!(error.contains("Failed to read playlist body"), "{error}");
+    }
+
+    #[test]
+    fn playlist_waits_are_longer_without_a_network() {
+        let waits = |error: FetchError| -> Vec<u128> {
+            (1..)
+                .map_while(|attempt| retry_after(&error, attempt))
+                .map(|delay| delay.as_millis())
+                .collect()
+        };
+        assert_eq!(
+            waits(FetchError::Network(String::new())),
+            [2000, 4000, 8000, 16000]
+        );
+        assert_eq!(waits(FetchError::Other(String::new())), [500, 1000]);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_waits_before_the_playlist_is_asked_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/a.m3u8",
+            listener.local_addr().unwrap().port()
+        );
+        tokio::spawn(async move {
+            drop(listener.accept().await);
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0u8; 4096]).await;
+                let body = "#EXTM3U\n#EXTINF:1,\nseg.ts\n#EXT-X-ENDLIST\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let client = risuko_http::Client::builder().build().unwrap();
+        let headers = RequestHeaders::new(&serde_json::Map::new(), &url);
+        let started = std::time::Instant::now();
+        fetch_and_parse_playlist(&url, &client, &headers, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(1900));
+    }
+
+    #[tokio::test]
+    async fn cancelling_ends_the_wait_for_an_unreachable_playlist() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://127.0.0.1:{}/a.m3u8",
+            listener.local_addr().unwrap().port()
+        );
+        drop(listener);
+        let client = risuko_http::Client::builder().build().unwrap();
+        let headers = RequestHeaders::new(&serde_json::Map::new(), &url);
+        let token = CancellationToken::new();
+        let stop = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            stop.cancel();
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fetch_and_parse_playlist(&url, &client, &headers, &token),
+        )
+        .await
+        .expect("a cancelled task must not sit out the retry wait");
+        assert_eq!(result.err().as_deref(), Some("cancelled"));
     }
 
     #[test]
