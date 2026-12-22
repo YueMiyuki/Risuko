@@ -15,6 +15,7 @@ const POLL_KEYS: &[&str] = &[
 ];
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const FIRST_POLL_WAIT: Duration = Duration::from_millis(20);
 
 pub async fn watch_download(
     client: &RpcClient,
@@ -24,6 +25,8 @@ pub async fn watch_download(
     let start = Instant::now();
     let mut name_known = false;
     let mut cached_name = String::from("unknown");
+    let mut wait = FIRST_POLL_WAIT;
+    let mut printed: Option<(Instant, String)> = None;
 
     loop {
         let with_files = json_output || !name_known;
@@ -52,10 +55,15 @@ pub async fn watch_download(
         }
         let name = cached_name.clone();
 
-        if json_output {
-            println!("{}", serde_json::to_string(&status)?);
-        } else {
-            print_progress(&name, task_status, total, completed, speed);
+        let last = printed.as_ref().map(|(at, status)| (*at, status.as_str()));
+        let now = Instant::now();
+        if print_due(last, now, task_status) {
+            printed = Some((now, task_status.to_string()));
+            if json_output {
+                println!("{}", serde_json::to_string(&status)?);
+            } else {
+                print_progress(&name, task_status, total, completed, speed);
+            }
         }
 
         match task_status {
@@ -85,8 +93,13 @@ pub async fn watch_download(
             _ => {}
         }
 
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(POLL_INTERVAL);
     }
+}
+
+fn print_due(last: Option<(Instant, &str)>, now: Instant, status: &str) -> bool {
+    last.is_none_or(|(at, printed)| printed != status || now.duration_since(at) >= POLL_INTERVAL)
 }
 
 pub fn parse_num(val: &Value, key: &str) -> u64 {
@@ -205,5 +218,61 @@ pub fn format_duration(d: Duration) -> String {
         format!("{:02}:{:02}:{:02}", hours, mins, s)
     } else {
         format!("{:02}:{:02}", mins, s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn serve_statuses(statuses: &'static [&'static str]) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for status in statuses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    let mut chunk = [0u8; 1024];
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let body = json!({"jsonrpc": "2.0", "id": 1, "result": {"status": status}});
+                let body = body.to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_download_that_ends_quickly_is_reported_quickly() {
+        let port = serve_statuses(&["active", "complete"]).await;
+        let client = RpcClient::new_with_host("127.0.0.1", port, None);
+        let start = Instant::now();
+        watch_download(&client, "g", true).await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(800));
+    }
+
+    #[test]
+    fn faster_polls_print_only_once_a_second_or_on_a_new_status() {
+        let start = Instant::now();
+        let soon = start + FIRST_POLL_WAIT;
+        assert!(print_due(None, start, "active"));
+        assert!(!print_due(Some((start, "active")), soon, "active"));
+        assert!(print_due(Some((start, "active")), soon, "complete"));
+        assert!(print_due(
+            Some((start, "active")),
+            start + POLL_INTERVAL,
+            "active"
+        ));
     }
 }

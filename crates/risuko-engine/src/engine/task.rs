@@ -393,10 +393,13 @@ pub struct DownloadTask {
     pub out: String,
     pub total_length: u64,
     pub completed_length: u64,
+    #[serde(serialize_with = "zero_u64")]
     pub download_speed: u64,
+    #[serde(serialize_with = "zero_u64")]
     pub upload_speed: u64,
     #[serde(default)]
     pub upload_length: u64,
+    #[serde(serialize_with = "zero_u32")]
     pub connections: u32,
     pub files: Vec<DownloadFile>,
     pub error_code: Option<String>,
@@ -467,6 +470,15 @@ pub struct DownloadTask {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+// Loading discards these live values, so saving them would only rewrite an unchanged session
+fn zero_u64<S: serde::Serializer>(_: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(0)
+}
+
+fn zero_u32<S: serde::Serializer>(_: &u32, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u32(0)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

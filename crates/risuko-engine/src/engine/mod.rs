@@ -196,17 +196,36 @@ pub(crate) fn spawn_maintenance_loops(
 ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
     let mgr_for_progress = manager.clone();
     let progress_task = tokio::spawn(async move {
+        let mut next_tick = None;
         loop {
             let notified = mgr_for_progress.task_mutation_notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if !mgr_for_progress.has_progress_work().await {
+                next_tick = None;
                 notified.await;
                 continue;
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            let tick = *next_tick
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(1));
+            let full_update = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(tick) => true,
+                _ = mgr_for_progress.torrent_finished() => true,
+                _ = mgr_for_progress.slot_freed() => false,
+            };
+            if full_update {
+                next_tick = None;
+            }
             let mgr = mgr_for_progress.clone();
-            if let Err(e) = tokio::spawn(async move { mgr.update_progress().await }).await {
+            let step = tokio::spawn(async move {
+                if full_update {
+                    mgr.update_progress().await
+                } else {
+                    mgr.try_start_next().await
+                }
+            });
+            if let Err(e) = step.await {
                 tracing::error!("Progress update panicked: {}", e);
             }
         }

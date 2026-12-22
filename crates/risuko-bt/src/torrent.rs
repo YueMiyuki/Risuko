@@ -156,6 +156,7 @@ pub struct TorrentInit {
     pub tracker_source_addr: Option<SocketAddr>,
     pub blocklist: Arc<RwLock<BlockList>>,
     pub conn_budget: Arc<super::conn_budget::ConnBudget>,
+    pub finished_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -471,11 +472,9 @@ pub async fn spawn(
         init.only_files.as_deref(),
     );
     let left_bytes = PieceTracker::bytes_of(&init.lengths, |i| wanted[i]);
-    let stats = Arc::new(Mutex::new(TorrentStats::initial(
-        init.lengths.total_length(),
-        left_bytes,
-        file_lens,
-    )));
+    let mut initial = TorrentStats::initial(init.lengths.total_length(), left_bytes, file_lens);
+    initial.finished_signal = init.finished_signal.clone();
+    let stats = Arc::new(Mutex::new(initial));
     let metadata_swap = MetadataSlot::new(Some(Arc::clone(&init.meta)));
     let upload_only_flag = Arc::new(AtomicBool::new(false));
     let ext_handshake_builder: crate::peer::ExtHandshakeBuilder = {
@@ -5100,7 +5099,14 @@ async fn finish_if_complete(
             return Some(error);
         }
     }
-    stats.lock().finished = complete && !halted;
+    let mut s = stats.lock();
+    let finished = complete && !halted;
+    if finished && !s.finished {
+        if let Some(signal) = &s.finished_signal {
+            signal.notify_one();
+        }
+    }
+    s.finished = finished;
     None
 }
 
@@ -8064,6 +8070,7 @@ fn publish_swarm_counts(lifecycle: &Mutex<TrackerLifecycle>, stats: &Mutex<Torre
 
 async fn announce_stopped(ctx: &TrackerCtx, tiers: &[Vec<String>], info_hash: Id20) {
     let now = Instant::now();
+    let finished = ctx.stats.lock().finished;
     let started = {
         let mut lifecycle = ctx.lifecycle.lock();
         let mut started = Vec::new();
@@ -8078,6 +8085,7 @@ async fn announce_stopped(ctx: &TrackerCtx, tiers: &[Vec<String>], info_hash: Id
                     entry.url.clone(),
                     tier < ctx.obfuscated_tiers,
                     entry.tracker_id.clone(),
+                    finished && !entry.completed_sent,
                 ));
                 entry.started_sent = false;
                 if entry.failures == 0 {
@@ -8088,11 +8096,25 @@ async fn announce_stopped(ctx: &TrackerCtx, tiers: &[Vec<String>], info_hash: Id
         started
     };
     let mut stops = tokio::task::JoinSet::new();
-    for (url, obfuscate, tracker_id) in started {
+    for (url, obfuscate, tracker_id, owes_completed) in started {
+        // A pause can arrive before the next tick has announced the completion
+        let completed = owes_completed.then(|| {
+            let event = AnnounceEvent::Completed;
+            ctx.request(info_hash, event, 0, obfuscate, tracker_id.clone())
+        });
         let stopped = ctx.request(info_hash, AnnounceEvent::Stopped, 0, obfuscate, tracker_id);
         let ctx = ctx.clone();
         stops.spawn(async move {
             let shown = super::tracker::redacted_tracker_url(&url);
+            if let Some(completed) = completed {
+                let timeout = super::tracker::STOPPED_ANNOUNCE_TIMEOUT;
+                if let Err(e) = ctx.announce(&url, &completed, timeout).await {
+                    tracing::debug!(
+                        "tracker COMPLETED failed url={shown}: {}",
+                        redacted_tracker_error(&e, &url)
+                    );
+                }
+            }
             match ctx
                 .announce(&url, &stopped, super::tracker::STOPPED_ANNOUNCE_TIMEOUT)
                 .await
@@ -16303,6 +16325,172 @@ mod tests {
         assert!(!stats.finished);
         assert_eq!(stats.error.as_deref(), Some(error.as_str()));
         assert!(stats.storage_error);
+    }
+
+    #[tokio::test]
+    async fn completion_is_signalled_only_when_a_torrent_turns_finished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (storage, _) = two_single_piece_files(tmp.path());
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let mut initial = TorrentStats::initial(32, 0, vec![16, 16]);
+        initial.finished_signal = Some(Arc::clone(&signal));
+        let stats = Mutex::new(initial);
+        let signalled = || tokio::time::timeout(Duration::ZERO, signal.notified());
+
+        finish_if_complete(&storage, &stats, false, false).await;
+        assert!(signalled().await.is_err());
+        finish_if_complete(&storage, &stats, true, false).await;
+        assert!(signalled().await.is_ok());
+        finish_if_complete(&storage, &stats, true, false).await;
+        assert!(signalled().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_session_signal_reaches_its_torrents() {
+        use crate::bencode::{encode_to_vec, Value};
+        use crate::session::{AddTorrentOptions, ListenerOptions, Session, SessionOptions};
+
+        let payload = vec![7u8; 1024];
+        let info = Value::Dict(vec![
+            (b"length".to_vec(), Value::Int(1024)),
+            (b"name".to_vec(), Value::Bytes(b"done.bin".to_vec())),
+            (b"piece length".to_vec(), Value::Int(1024)),
+            (
+                b"pieces".to_vec(),
+                Value::Bytes(crate::core::hash::sha1(&payload).as_bytes().to_vec()),
+            ),
+        ]);
+        let bytes = encode_to_vec(&Value::Dict(vec![(b"info".to_vec(), info)]));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("done.bin"), &payload).unwrap();
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let opts = SessionOptions {
+            disable_dht: true,
+            disable_local_service_discovery: true,
+            listen: Some(ListenerOptions {
+                listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+                enable_upnp_port_forwarding: false,
+                ..Default::default()
+            }),
+            finished_signal: Some(Arc::clone(&signal)),
+            ..Default::default()
+        };
+        let session = Session::new_with_opts(dir.path().to_path_buf(), opts)
+            .await
+            .unwrap();
+        session
+            .add_from_meta(
+                crate::parse_torrent(&bytes).unwrap(),
+                AddTorrentOptions::default(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), signal.notified())
+            .await
+            .expect("no completion signal");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torrent_paused_as_soon_as_it_finishes_still_tells_the_tracker() {
+        use crate::bencode::{encode_to_vec, Value};
+        use crate::session::{AddTorrentOptions, AddTorrentResponse, ListenerOptions};
+        use crate::session::{Session, SessionOptions};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let announce = format!("http://{}/announce", listener.local_addr().unwrap());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                let event = ["started", "completed", "stopped"]
+                    .into_iter()
+                    .find(|event| request.contains(&format!("event={event}")));
+                seen.lock().extend(event);
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 27\r\nConnection: close\r\n\r\nd8:intervali1800e5:peers0:e")
+                    .await;
+            }
+        });
+
+        let payload = vec![7u8; 1024];
+        let info = Value::Dict(vec![
+            (b"length".to_vec(), Value::Int(1024)),
+            (b"name".to_vec(), Value::Bytes(b"done.bin".to_vec())),
+            (b"piece length".to_vec(), Value::Int(1024)),
+            (
+                b"pieces".to_vec(),
+                Value::Bytes(crate::core::hash::sha1(&payload).as_bytes().to_vec()),
+            ),
+        ]);
+        let plain = encode_to_vec(&Value::Dict(vec![(b"info".to_vec(), info.clone())]));
+        let tracked = encode_to_vec(&Value::Dict(vec![
+            (b"announce".to_vec(), Value::Bytes(announce.into_bytes())),
+            (b"info".to_vec(), info),
+        ]));
+        let (seed_dir, leech_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(seed_dir.path().join("done.bin"), &payload).unwrap();
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let opts = SessionOptions {
+            disable_dht: true,
+            disable_local_service_discovery: true,
+            listen: Some(ListenerOptions {
+                listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+                enable_upnp_port_forwarding: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let seed = Session::new_with_opts(seed_dir.path().to_path_buf(), opts.clone())
+            .await
+            .unwrap();
+        let leech = Session::new_with_opts(
+            leech_dir.path().to_path_buf(),
+            SessionOptions {
+                finished_signal: Some(Arc::clone(&signal)),
+                ..opts
+            },
+        )
+        .await
+        .unwrap();
+        let add = |session: Arc<Session>, bytes: Vec<u8>| async move {
+            let meta = crate::parse_torrent(&bytes).unwrap();
+            match session
+                .add_from_meta(meta, AddTorrentOptions::default())
+                .await
+                .unwrap()
+            {
+                AddTorrentResponse::Added(_, handle) => handle,
+                _ => panic!("expected Added"),
+            }
+        };
+        let seeding = add(Arc::clone(&seed), plain).await;
+        eventually("the seed to verify", || seeding.stats().finished).await;
+        let handle = add(Arc::clone(&leech), tracked).await;
+        eventually("the first announce", || events.lock().contains(&"started")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let seed_addr: SocketAddr = format!("127.0.0.1:{}", seed.listen_port()).parse().unwrap();
+        leech.add_peer(handle.info_hash(), seed_addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), signal.notified())
+            .await
+            .expect("no completion signal");
+        leech.pause(&handle).await.unwrap();
+        eventually("the stop announce", || events.lock().contains(&"stopped")).await;
+
+        assert_eq!(*events.lock(), ["started", "completed", "stopped"]);
+        leech.shutdown().await;
+        seed.shutdown().await;
     }
 
     #[tokio::test]

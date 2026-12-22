@@ -284,13 +284,16 @@ impl FlyoutView {
         toast::spawn_core(
             &self.core,
             move |core| async move {
-                let mut failed = Vec::new();
-                for uri in uris {
-                    if let Err(e) = core.add_uri(vec![uri.clone()], None, None).await {
-                        failed.push((uri, e));
+                core.add_batch(async {
+                    let mut failed = Vec::new();
+                    for uri in uris {
+                        if let Err(e) = core.add_uri(vec![uri.clone()], None, None).await {
+                            failed.push((uri, e));
+                        }
                     }
-                }
-                failed
+                    failed
+                })
+                .await
             },
             window,
             cx,

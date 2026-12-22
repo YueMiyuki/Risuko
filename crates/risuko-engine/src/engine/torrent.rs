@@ -33,6 +33,7 @@ pub struct BtTuning {
     pub dht_port: Option<u16>,
     pub dht_routing_state_path: Option<PathBuf>,
     pub p2p_proxy: Option<risuko_http::ProxyConnector>,
+    pub finished_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl BtTuning {
@@ -58,6 +59,7 @@ impl BtTuning {
             dht_port: options.dht_listen_port(),
             dht_routing_state_path: None,
             p2p_proxy,
+            finished_signal: None,
         }
     }
 
@@ -92,6 +94,7 @@ impl BtTuning {
             encryption: encryption_policy_from_str(self.encryption_policy.as_deref()),
             p2p_proxy: self.p2p_proxy.clone(),
             dht: self.dht_options(),
+            finished_signal: self.finished_signal.clone(),
             ..Default::default()
         }
     }

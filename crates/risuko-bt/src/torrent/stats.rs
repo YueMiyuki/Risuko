@@ -82,6 +82,7 @@ pub struct TorrentStats {
     pub peers_seq: u64,
     pub swarm_seeders: Option<u32>,
     pub swarm_leechers: Option<u32>,
+    pub(crate) finished_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl TorrentStats {
@@ -103,6 +104,7 @@ impl TorrentStats {
             peers_seq: 0,
             swarm_seeders: None,
             swarm_leechers: None,
+            finished_signal: None,
         }
     }
 

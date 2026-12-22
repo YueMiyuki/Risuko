@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 use tokio::sync::broadcast;
 
 use crate::completion_script::{run_script, ApprovalStore, ScriptPair};
+use crate::facade::into_array;
 use crate::preferences::record_history_directory;
 use crate::torrent_ops::rename_part_file;
 
@@ -25,6 +26,7 @@ const UI_PAUSE_TTL: Duration = Duration::from_secs(5);
 const SHUTDOWN_COUNTDOWN_SECS: u32 = 60;
 const LOW_SPEED_RECOVER_COOLDOWN_MS: u64 = 30_000;
 const SESSION_SAVE_DEBOUNCE_MS: u64 = 250;
+const TASK_END_SAVE_GAP: Duration = Duration::from_secs(1);
 const PAUSE_NOTICE_COALESCE_MS: u64 = 400;
 const LIST_CHANGE_COALESCE: Duration = Duration::from_millis(50);
 
@@ -177,6 +179,7 @@ pub struct RuntimePolicies {
     paused_elsewhere: Mutex<Vec<String>>,
     pause_notice_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     session_save_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    last_task_end_save: Mutex<Option<Instant>>,
     shutdown_cancel: Mutex<Option<Arc<AtomicBool>>>,
     upload_sinks: std::sync::OnceLock<Arc<risuko_engine::engine::upload::UploadSinkManager>>,
     on_stats_recorded: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
@@ -216,6 +219,7 @@ impl RuntimePolicies {
             paused_elsewhere: Mutex::new(Vec::new()),
             pause_notice_handle: Mutex::new(None),
             session_save_handle: Mutex::new(None),
+            last_task_end_save: Mutex::new(None),
             shutdown_cancel: Mutex::new(None),
             upload_sinks: std::sync::OnceLock::new(),
             on_stats_recorded: std::sync::OnceLock::new(),
@@ -421,6 +425,28 @@ impl RuntimePolicies {
         }
     }
 
+    fn claim_task_end_save(&self, now: Instant) -> bool {
+        let mut last = self
+            .last_task_end_save
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|at| now.saturating_duration_since(at) >= TASK_END_SAVE_GAP);
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
+
+    // Skipped saves are covered by the engine auto-save, which runs 1 s after the same event
+    async fn save_after_task_end(&self) {
+        if !self.claim_task_end_save(Instant::now()) {
+            return;
+        }
+        if let Some(mgr) = engine::get_manager().await {
+            let _ = mgr.save_session().await;
+        }
+    }
+
     pub fn cancel_shutdown_countdown(&self) {
         if let Ok(mut guard) = self.shutdown_cancel.lock() {
             if let Some(flag) = guard.take() {
@@ -512,21 +538,20 @@ impl RuntimePolicies {
                 let upload_speed = parse_u64(stat.get("uploadSpeed"));
 
                 let active_tasks = if num_active > 0 {
-                    mgr.tell_active(&[
-                        "gid".into(),
-                        "status".into(),
-                        "kind".into(),
-                        "totalLength".into(),
-                        "completedLength".into(),
-                        "downloadSpeed".into(),
-                        "uploadSpeed".into(),
-                        "seeder".into(),
-                        "usenetStage".into(),
-                    ])
-                    .await
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
+                    into_array(
+                        mgr.tell_active(&[
+                            "gid".into(),
+                            "status".into(),
+                            "kind".into(),
+                            "totalLength".into(),
+                            "completedLength".into(),
+                            "downloadSpeed".into(),
+                            "uploadSpeed".into(),
+                            "seeder".into(),
+                            "usenetStage".into(),
+                        ])
+                        .await,
+                    )
                 } else {
                     Vec::new()
                 };
@@ -1038,9 +1063,7 @@ impl RuntimePolicies {
                     if !is_bt_event {
                         this.clear_seeding_notified(&gid);
                         if seeded {
-                            if let Some(mgr) = engine::get_manager().await {
-                                let _ = mgr.save_session().await;
-                            }
+                            this.save_after_task_end().await;
                             this.notify_task_list_changed(&rt_handle);
                             this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                             return;
@@ -1061,9 +1084,7 @@ impl RuntimePolicies {
                         }
                     }
                     let (name, folder, final_path, info_hash) = finalize_completed_task(&gid).await;
-                    if let Some(mgr) = engine::get_manager().await {
-                        let _ = mgr.save_session().await;
-                    }
+                    this.save_after_task_end().await;
                     this.spawn_completion_script(
                         &rt_handle,
                         gid.clone(),
@@ -1087,9 +1108,7 @@ impl RuntimePolicies {
                 let this = self.clone();
                 let rt_handle = rt.clone();
                 rt.spawn(async move {
-                    if let Some(mgr) = engine::get_manager().await {
-                        let _ = mgr.save_session().await;
-                    }
+                    this.save_after_task_end().await;
                     let (name, error_code, error_message, uri, path, hash, usenet_repair_failure) =
                         fetch_error_details(&gid).await;
                     this.spawn_completion_script(&rt_handle, gid.clone(), path, hash, "error");
@@ -1388,6 +1407,10 @@ impl RuntimePolicies {
                 status: status.to_string(),
             });
             return;
+        }
+        // The finished state has to be on disk first, or a crash would run the script again
+        if let Some(mgr) = engine::get_manager().await {
+            let _ = mgr.save_session().await;
         }
         let res = run_script(&command, &args, path, hash, status, timeout_ms).await;
         if !res.success {
@@ -1926,6 +1949,15 @@ mod tests {
             "totalLength": "1024",
             "usenetStage": "extracting"
         })));
+    }
+
+    #[test]
+    fn finished_tasks_force_a_session_write_at_most_once_a_second() {
+        let (_tmp, policies) = make_policies(json!({}));
+        let start = Instant::now();
+        assert!(policies.claim_task_end_save(start));
+        assert!(!policies.claim_task_end_save(start + Duration::from_millis(999)));
+        assert!(policies.claim_task_end_save(start + TASK_END_SAVE_GAP));
     }
 
     #[test]

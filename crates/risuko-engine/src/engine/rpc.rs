@@ -23,6 +23,7 @@ const ARIA2NEXT_PRODUCT: &str = "aria2-next";
 const ARIA2NEXT_VERSION: &str = "1.37.0";
 
 const RPC_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+const ACCEPT_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 const RPC_BLOCKED_OPTION_STEM: &str = "risukocompletionscript";
 const RPC_BLOCKED_OPTION_NAMES: [&str; 6] = [
     "usenetprofiles",
@@ -261,9 +262,18 @@ impl RpcServer {
                     biased;
                     _ = rx.changed() => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, peer)) = accepted else {
-                            continue;
+                        let (stream, peer) = match accepted {
+                            Ok(accepted) => accepted,
+                            Err(e) => {
+                                // Out of file descriptors, accept fails again at once
+                                tracing::debug!("RPC accept failed: {e}");
+                                tokio::select! {
+                                    _ = rx.changed() => break,
+                                    _ = tokio::time::sleep(ACCEPT_RETRY_PAUSE) => continue,
+                                }
+                            }
                         };
+                        let _ = stream.set_nodelay(true);
                         let loopback = peer.ip().to_canonical().is_loopback()
                             && stream.local_addr().is_ok_and(|a| a.ip().to_canonical().is_loopback());
                         let state = state.clone();
@@ -895,11 +905,7 @@ async fn process_single_request(state: &RpcState, mut request: Value) -> Option<
     };
 
     Some(match result {
-        Ok(value) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": value,
-        }),
+        Ok(value) => rpc_result(id, value),
         Err(RpcError { code, message }) => rpc_error(id, code, &message),
     })
 }
@@ -1417,6 +1423,15 @@ fn decode_base64(data: &str) -> Result<Vec<u8>, RpcError> {
     base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|e| RpcError::from(format!("Invalid base64: {e}")))
+}
+
+// json! would deep copy the result, which can be very large
+fn rpc_result(id: Value, result: Value) -> Value {
+    let mut envelope = Map::with_capacity(3);
+    envelope.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
+    envelope.insert("id".to_string(), id);
+    envelope.insert("result".to_string(), result);
+    Value::Object(envelope)
 }
 
 fn rpc_error(id: Value, code: i64, message: &str) -> Value {

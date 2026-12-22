@@ -229,6 +229,12 @@ impl RisukoCore {
             .unwrap_or(4);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
+            // Each HTTP range parks a blocking thread, and 32-bit cannot hold this many stacks
+            .max_blocking_threads(if cfg!(target_pointer_width = "64") {
+                2048
+            } else {
+                512
+            })
             .enable_all()
             .thread_name("risuko-core")
             .build()
@@ -1862,7 +1868,7 @@ impl RisukoCore {
     pub async fn batch_pause(&self, gids: &[String]) -> Result<(), String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         let mut first_err: Option<String> = None;
-        for gid in gids {
+        for gid in &running_last(gids, &mgr.tell_active(&["gid".into()]).await) {
             self.policies.mark_ui_pause(gid);
             if let Err(e) = mgr.pause(gid).await {
                 first_err.get_or_insert(e);
@@ -1907,7 +1913,7 @@ impl RisukoCore {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         let mut first_task_err: Option<String> = None;
         let mut cleanups = Vec::new();
-        for gid in gids {
+        for gid in &running_last(gids, &mgr.tell_active(&["gid".into()]).await) {
             match self.remove_task_internal(gid, delete_files).await {
                 Ok(cleanup) => cleanups.extend(cleanup),
                 Err(e) => {
@@ -3281,7 +3287,7 @@ fn trash_deleted_files(
     first_err
 }
 
-fn into_array(value: Value) -> Vec<Value> {
+pub(crate) fn into_array(value: Value) -> Vec<Value> {
     match value {
         Value::Array(items) => items,
         _ => Vec::new(),
@@ -3329,6 +3335,19 @@ fn arrange_task_view(
             .collect(),
     };
     (counts, tasks)
+}
+
+// A slot freed by a running task would start a queued one that is next in the same batch
+fn running_last(gids: &[String], active: &Value) -> Vec<String> {
+    let running: HashSet<&str> = active
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|task| task.get("gid").and_then(Value::as_str))
+        .collect();
+    let mut ordered = gids.to_vec();
+    ordered.sort_by_key(|gid| running.contains(gid.as_str()));
+    ordered
 }
 
 async fn collect_paginated_tasks<F, Fut>(mut fetch_page: F) -> Vec<Value>
@@ -4059,6 +4078,16 @@ mod tests {
         assert_eq!(cfg2["cloud-sync-category-revs"], json!({}));
         assert_eq!(cfg2["cloud-sync-last-at"], json!(0));
         assert!(matches!(rx.try_recv(), Ok(CoreEvent::AuthChanged)));
+    }
+
+    #[test]
+    fn a_batch_handles_running_tasks_after_the_queued_ones() {
+        let gids = ["run1", "wait1", "run2", "wait2"].map(String::from);
+        let active = json!([{ "gid": "run1" }, { "gid": "run2" }, { "gid": "other" }]);
+        assert_eq!(
+            running_last(&gids, &active),
+            ["wait1", "wait2", "run1", "run2"]
+        );
     }
 
     #[test]
