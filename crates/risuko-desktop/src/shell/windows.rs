@@ -680,6 +680,11 @@ fn non_macos_popup_work_and_icon(cx: &App) -> PopupWorkAndIcon {
         .unwrap_or((0.0, 28.0, 1440.0, 872.0));
 
     let icon = raw_anchor.map(|a| {
+        #[cfg(target_os = "linux")]
+        if is_wayland_session() {
+            // Wayland StatusNotifierItem coordinates are already logical pixels
+            return (a.x, a.y, a.width, a.height);
+        }
         let disp_w = primary
             .as_ref()
             .map(|d| f64::from(f32::from(d.bounds().size.width)))
@@ -689,16 +694,6 @@ fn non_macos_popup_work_and_icon(cx: &App) -> PopupWorkAndIcon {
         } else {
             1.0
         };
-        #[cfg(target_os = "linux")]
-        let scale = if is_wayland_session() {
-            fallback_scale
-        } else {
-            cx.try_global::<WindowRegistry>()
-                .and_then(|r| r.last_scale_factor)
-                .filter(|&s| s > 0.0)
-                .unwrap_or(fallback_scale)
-        };
-        #[cfg(not(target_os = "linux"))]
         let scale = cx
             .try_global::<WindowRegistry>()
             .and_then(|r| r.last_scale_factor)
@@ -879,19 +874,20 @@ fn layer_shell_placement(
 
 #[cfg(target_os = "linux")]
 fn wayland_layer_shell_opts(namespace: &str, win_size: Size<Pixels>, cx: &App) -> WindowOptions {
-    let (_display_id, work, icon) = non_macos_popup_work_and_icon(cx);
+    let (display_id, work, icon) = non_macos_popup_work_and_icon(cx);
     let win = (
         f64::from(f32::from(win_size.width)),
         f64::from(f32::from(win_size.height)),
     );
     let (anchor, margin) = layer_shell_placement(icon, work, win);
+    // Match the output whose work area computed left_margin; let the compositor pick when anchored to top-right
+    let target_display = if icon.is_some() { display_id } else { None };
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(0.), px(0.)),
             win_size,
         ))),
-        // Leave display_id unset so the compositor opens the layer surface on the focused output
-        display_id: None,
+        display_id: target_display,
         window_decorations: Some(WindowDecorations::Client),
         app_id: Some("app.risuko.Risuko".to_string()),
         kind: WindowKind::LayerShell(LayerShellOptions {
@@ -1126,5 +1122,21 @@ mod tests {
         assert_eq!(anchor, Anchor::BOTTOM | Anchor::LEFT);
         assert_eq!(margin.2, px(0.));
         assert_eq!(margin.3, px(1920.0 - 396.0 - POPUP_MARGIN_X as f32));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_layer_shell_converts_secondary_output_global_x_to_output_local_margin() {
+        use super::{layer_shell_placement, Anchor};
+        use gpui_kit::px;
+
+        let (anchor, margin) = layer_shell_placement(
+            Some((3000.0, 14.0, 1.0, 1.0)),
+            (2560.0, 0.0, 1280.0, 800.0),
+            (396.0, 540.0),
+        );
+        assert_eq!(anchor, Anchor::TOP | Anchor::LEFT);
+        assert_eq!(margin.0, px(0.));
+        assert_eq!(margin.3, px(242.5));
     }
 }
