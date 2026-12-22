@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use risuko_core::slsk_view::{HitFile, SearchHit};
 use risuko_engine::engine::slsk::{RemoteDir, RemoteFile};
-use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileItem {
@@ -70,27 +70,19 @@ impl Format {
 }
 
 impl FileItem {
-    pub fn from_value(value: &Value) -> Option<FileItem> {
-        let size = value.get("size")?.as_u64()?;
-        let path = value.get("path")?.as_str()?.to_string();
-        let attr = |key: &str| {
-            value
-                .get(key)
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-        };
-        let name = base_name(&path).to_string();
+    fn from_hit(file: &HitFile) -> FileItem {
+        let name = base_name(&file.path).to_string();
         let ext = extension_of(&name);
-        Some(FileItem {
-            path,
+        FileItem {
+            path: file.path.clone(),
             name,
-            size,
-            bitrate: attr("bitrate"),
-            duration: attr("duration"),
-            sample_rate: attr("sampleRate"),
-            bit_depth: attr("bitDepth"),
+            size: file.size,
+            bitrate: file.bitrate,
+            duration: file.duration,
+            sample_rate: file.sample_rate,
+            bit_depth: file.bit_depth,
             ext,
-        })
+        }
     }
 
     fn from_remote(file: RemoteFile) -> FileItem {
@@ -197,11 +189,9 @@ pub struct Results {
 }
 
 impl Results {
-    pub fn ingest(&mut self, responses: &[Value]) {
+    pub fn ingest(&mut self, responses: &[SearchHit]) {
         for response in responses {
-            let Some(user) = response.get("username").and_then(Value::as_str) else {
-                continue;
-            };
+            let user = response.username.as_str();
             let next = self.users.len();
             let at = *self.index.entry(user.to_string()).or_insert(next);
             if at == next {
@@ -216,29 +206,15 @@ impl Results {
                 });
             }
             let group = &mut self.users[at];
-            group.slot_free |= response
-                .get("slotFree")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            group.speed = group.speed.max(u32_field(response, "uploadSpeed"));
-            group.queue = u32_field(response, "queueLength");
-            let files = response.get("files").and_then(Value::as_array);
-            for file in files.into_iter().flatten() {
-                if let Some(item) = FileItem::from_value(file) {
-                    group.push(item);
-                    self.files += 1;
-                }
+            group.slot_free |= response.slot_free;
+            group.speed = group.speed.max(response.upload_speed);
+            group.queue = response.queue_length;
+            for file in &response.files {
+                group.push(FileItem::from_hit(file));
+                self.files += 1;
             }
         }
     }
-}
-
-fn u32_field(value: &Value, key: &str) -> u32 {
-    value
-        .get(key)
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(0)
 }
 
 impl UserGroup {
@@ -452,11 +428,28 @@ impl Library {
         self.folders[at].path.matches('\\').count()
     }
 
+    // Names such as "Music!" sort between a folder and its children
     pub fn has_children(&self, at: usize) -> bool {
-        let prefix = format!("{}\\", self.folders[at].path);
+        let prefix = format!("{}\\", self.folders[at].path).to_lowercase();
+        let first = self
+            .folders
+            .partition_point(|folder| folder.path.to_lowercase() < prefix);
         self.folders
-            .get(at + 1)
-            .is_some_and(|next| next.path.to_lowercase().starts_with(&prefix.to_lowercase()))
+            .get(first)
+            .is_some_and(|folder| folder.path.to_lowercase().starts_with(&prefix))
+    }
+
+    pub fn matching_files(&self, at: usize, filter: &str) -> Vec<usize> {
+        let needle = filter.trim().to_lowercase();
+        let folder = &self.folders[at];
+        let whole = needle.is_empty() || folder.path.to_lowercase().contains(&needle);
+        folder
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| whole || file.name.to_lowercase().contains(&needle))
+            .map(|(at, _)| at)
+            .collect()
     }
 
     pub fn visible_folders(&self, filter: &str, open: &HashSet<String>) -> Vec<usize> {
@@ -501,8 +494,12 @@ mod tests {
 
     use super::*;
 
-    fn responses() -> Vec<Value> {
-        vec![
+    fn hit(value: serde_json::Value) -> SearchHit {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn responses() -> Vec<SearchHit> {
+        [
             json!({"username": "slow", "slotFree": false, "uploadSpeed": 100, "queueLength": 9,
             "files": [
                 {"path": "Music\\A\\01.mp3", "size": 5, "bitrate": 128},
@@ -516,6 +513,8 @@ mod tests {
             json!({"username": "slow", "slotFree": false, "uploadSpeed": 100, "queueLength": 9,
                 "files": [{"path": "Music\\C\\03.mp3", "size": 7, "bitrate": 256}]}),
         ]
+        .map(hit)
+        .into()
     }
 
     fn all_open(results: &Results) -> (HashSet<usize>, HashSet<(usize, usize)>) {
@@ -609,12 +608,13 @@ mod tests {
     #[test]
     fn thousands_of_results_flatten_quickly() {
         let mut results = Results::default();
-        let batch: Vec<Value> = (0..2000)
+        let batch: Vec<SearchHit> = (0..2000)
             .map(|user| {
-                let files: Vec<Value> = (0..40)
+                let files: Vec<serde_json::Value> = (0..40)
                     .map(|n| json!({"path": format!("M\\album {}\\{n:02}.mp3", n % 4), "size": n}))
                     .collect();
-                json!({"username": format!("user{user}"), "uploadSpeed": user, "files": files})
+                hit(json!({"username": format!("user{user}"), "slotFree": false,
+                    "uploadSpeed": user, "queueLength": 0, "files": files}))
             })
             .collect();
         results.ingest(&batch);
@@ -636,13 +636,11 @@ mod tests {
 
     #[test]
     fn quality_and_durations_read_naturally() {
-        let flac = FileItem::from_value(
-            &json!({"path": "a\\b.flac", "size": 1, "sampleRate": 44100, "bitDepth": 16}),
-        )
-        .unwrap();
+        let item = |value| FileItem::from_hit(&serde_json::from_value(value).unwrap());
+        let flac =
+            item(json!({"path": "a\\b.flac", "size": 1, "sampleRate": 44100, "bitDepth": 16}));
         assert_eq!(quality_label(&flac), "16-bit 44.1 kHz");
-        let mp3 =
-            FileItem::from_value(&json!({"path": "a\\b.mp3", "size": 1, "bitrate": 320})).unwrap();
+        let mp3 = item(json!({"path": "a\\b.mp3", "size": 1, "bitrate": 320}));
         assert_eq!(quality_label(&mp3), "320 kbps");
         assert_eq!(format_duration(225), "3:45");
         assert_eq!(format_duration(3725), "1:02:05");
@@ -726,5 +724,37 @@ mod tests {
             vec!["Music\\Album\\01.mp3", "Music\\Album\\CD2\\02.mp3"]
         );
         assert!(lib.subtree("Mus").is_empty());
+    }
+
+    fn library_of(folders: &[(&str, &[&str])]) -> Library {
+        let dirs = folders
+            .iter()
+            .map(|(path, files)| RemoteDir {
+                path: path.to_string(),
+                files: files
+                    .iter()
+                    .map(|name| risuko_engine::engine::slsk::RemoteFile {
+                        path: format!("{path}\\{name}"),
+                        size: 1,
+                        attributes: Vec::new(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        Library::from_dirs("bob".into(), dirs)
+    }
+
+    #[test]
+    fn a_sibling_sorting_first_does_not_hide_the_children() {
+        let library = library_of(&[("Music", &[]), ("Music!", &[]), ("Music\\Album", &[])]);
+        assert!(library.has_children(0));
+        assert!(!library.has_children(1));
+    }
+
+    #[test]
+    fn a_folder_matching_the_filter_keeps_its_files() {
+        let library = library_of(&[("Album", &["01.mp3", "cover.jpg"])]);
+        assert_eq!(library.matching_files(0, "album"), [0, 1]);
+        assert_eq!(library.matching_files(0, "cover"), [1]);
     }
 }

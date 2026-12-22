@@ -52,7 +52,8 @@ const WEBSITE_BLOCKED_METHODS: [&str; 16] = [
     "risuko.updateRoutingRule",
     "risuko.removeRoutingRule",
 ];
-const APP_ONLY_OPTIONS: [&str; 5] = [
+const APP_ONLY_OPTIONS: [&str; 6] = [
+    "slsk-enable",
     "slsk-server",
     "slsk-download-dir",
     "slsk-username",
@@ -1803,12 +1804,18 @@ fn dispatch_method<'a>(
 
             "risuko.unpause" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
+                if state.from_website && state.manager.is_slsk_task(&gid).await {
+                    return Err("Websites cannot resume Soulseek downloads"
+                        .to_string()
+                        .into());
+                }
                 state.manager.unpause(&gid).await?;
                 Ok(Value::String(gid))
             }
 
             "risuko.unpauseAll" => {
-                state.manager.unpause_all().await;
+                let skipped = state.from_website.then_some(TaskKind::Slsk);
+                state.manager.unpause_all_but(skipped).await;
                 Ok(Value::String("OK".into()))
             }
 
@@ -3480,6 +3487,7 @@ mod tests {
         for options in [
             json!({"slsk-share-dirs": ["/"]}),
             json!({"slsk-share-enable": true}),
+            json!({"slsk-enable": true}),
             json!({"slsk-server": "attacker.example:2242"}),
             json!({"slsk-download-dir": "/"}),
             json!({"slsk-username": "someone"}),
@@ -3527,6 +3535,26 @@ mod tests {
         .await
         .unwrap();
         assert!(response.get("error").is_some(), "{response}");
+
+        let paused = Map::from_iter([("pause".to_string(), json!("true"))]);
+        let gid = state
+            .manager
+            .add_legacy_p2p_task(TaskKind::Slsk, "slsk://bob/a.mp3", paused)
+            .await
+            .unwrap();
+        for (method, params) in [
+            ("risuko.unpause", json!([gid])),
+            ("risuko.unpauseAll", json!([])),
+        ] {
+            process_single_request(
+                &state,
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+            )
+            .await
+            .unwrap();
+            let status = state.manager.tell_status(&gid, &[]).await.unwrap();
+            assert_eq!(status["status"], "paused", "{method}");
+        }
     }
 
     #[tokio::test]

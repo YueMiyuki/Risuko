@@ -530,6 +530,11 @@ impl WorkspaceView {
         };
         windows::register_main_window(window.window_handle(), weak, cx);
         windows::install_shell_runtime(ws.core.clone(), cx);
+        // A restored section never went through set_section
+        if ws.section == NavSection::Soulseek {
+            ws.soulseek_view
+                .update(cx, |v, cx| v.set_visible(true, window, cx));
+        }
         ws.finish_boot_setup(init.pending_update, window, cx);
         ws
     }

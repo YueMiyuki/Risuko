@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,7 +38,19 @@ pub(crate) fn spawn_scheduler(inner: Arc<Inner>) {
     });
 }
 
+struct Waiter<'a> {
+    inner: &'a Inner,
+    token: u32,
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        lock(&self.inner.state).up_waiters.remove(&self.token);
+    }
+}
+
 struct Started {
+    real: PathBuf,
     progress: Arc<Mutex<Option<(Instant, u64)>>>,
     id: u64,
     user: String,
@@ -76,7 +89,7 @@ impl Inner {
                 return;
             }
             let queued = state.queue.iter().filter(|item| item.user == user).count();
-            if queued >= self.cfg.max_queued_per_user {
+            if queued >= self.queue_limit.load(Ordering::Relaxed) {
                 drop(state);
                 return deny("Too many files queued.");
             }
@@ -84,6 +97,8 @@ impl Inner {
                 user: user.to_string(),
                 vpath: vpath.to_string(),
                 size: file.size,
+                real: file.real_path,
+                link: link.clone(),
             });
         }
         self.wake_uploads.notify_one();
@@ -119,12 +134,15 @@ impl Inner {
                 user: item.user.clone(),
                 vpath: item.vpath.clone(),
                 size: item.size,
+                real: item.real.clone(),
+                link: item.link,
                 sent: sent.clone(),
                 progress: progress.clone(),
                 cancel: cancel.clone(),
             },
         );
         Some(Started {
+            real: item.real,
             progress,
             id,
             user: item.user,
@@ -150,12 +168,47 @@ impl Inner {
         self.send_server(Writer::new().u32(speed).frame32(121));
     }
 
-    pub(crate) fn drop_all_uploads(&self) {
-        let mut state = lock(&self.state);
-        state.queue.clear();
-        for item in state.active.values() {
-            item.cancel.cancel();
+    // The downloader is told, or it would wait in our queue for ever
+    fn retire_uploads(&self, reason: &str, hit: impl Fn(&str, &str, &Path) -> bool) -> bool {
+        let mut denied = Vec::new();
+        {
+            let mut state = lock(&self.state);
+            state.queue.retain(|item| {
+                let retired = hit(&item.user, &item.vpath, &item.real);
+                if retired {
+                    denied.push((item.user.clone(), item.vpath.clone(), item.link.clone()));
+                }
+                !retired
+            });
+            for item in state.active.values() {
+                if !item.cancel.is_cancelled() && hit(&item.user, &item.vpath, &item.real) {
+                    item.cancel.cancel();
+                    denied.push((item.user.clone(), item.vpath.clone(), item.link.clone()));
+                }
+            }
         }
+        for (user, vpath, link) in &denied {
+            let frame = Writer::new()
+                .str(vpath)
+                .str(reason)
+                .frame32(CODE_UPLOAD_DENIED);
+            if link.is_open() {
+                link.send(frame);
+            } else {
+                self.send_to(user, frame);
+            }
+        }
+        !denied.is_empty()
+    }
+
+    pub(crate) fn drop_all_uploads(&self) {
+        self.retire_uploads("File not shared.", |_, _, _| true);
+    }
+
+    pub(crate) fn drop_stale_uploads(&self) {
+        self.retire_uploads("File not shared.", |_, vpath, real| {
+            self.cfg.shares.indexed_path(vpath).as_deref() != Some(real)
+        });
     }
 
     pub(crate) fn on_transfer_response(&self, payload: &[u8]) -> Result<(), SlskError> {
@@ -174,7 +227,12 @@ impl Inner {
     }
 
     async fn run_upload(self: Arc<Self>, job: Started) {
-        let result = self.transfer_upload(&job).await;
+        let result = tokio::select! {
+            biased;
+            () = job.cancel.cancelled() => Err(SlskError::Cancelled),
+            () = self.closed.cancelled() => Err(SlskError::Disconnected),
+            result = self.transfer_upload(&job) => result,
+        };
         lock(&self.state).active.remove(&job.id);
         if let Ok((bytes, elapsed)) = &result {
             self.record_upload_speed(*bytes, *elapsed);
@@ -185,10 +243,13 @@ impl Inner {
                 job.vpath,
                 job.user
             );
-            self.send_to(
-                &job.user,
-                Writer::new().str(&job.vpath).frame32(CODE_UPLOAD_FAILED),
-            );
+            // A cancelled upload was already refused, reporting a failure would have it asked again
+            if !job.cancel.is_cancelled() {
+                self.send_to(
+                    &job.user,
+                    Writer::new().str(&job.vpath).frame32(CODE_UPLOAD_FAILED),
+                );
+            }
         }
         self.wake_uploads.notify_one();
     }
@@ -200,16 +261,19 @@ impl Inner {
         if !self.sharing.load(Ordering::Relaxed) {
             return Err(SlskError::Denied("sharing is turned off".into()));
         }
+        let gone = || SlskError::Denied("file is no longer shared".into());
         let file = self
             .cfg
             .shares
             .resolve(&job.vpath)
-            .ok_or_else(|| SlskError::Denied("file is no longer shared".into()))?;
+            .filter(|file| file.real_path == job.real)
+            .ok_or_else(gone)?;
         let size = file.size;
         let link = self.peer_link(&job.user).await?;
         let token = self.new_token();
         let (tx, rx) = oneshot::channel();
         lock(&self.state).up_waiters.insert(token, tx);
+        let waiter = Waiter { inner: self, token };
         link.send(
             Writer::new()
                 .u32(1)
@@ -218,14 +282,8 @@ impl Inner {
                 .u64(size)
                 .frame32(CODE_TRANSFER_REQUEST),
         );
-        let answer = tokio::select! {
-            answer = timeout(RESPONSE_TIMEOUT, rx) => answer,
-            () = job.cancel.cancelled() => {
-                lock(&self.state).up_waiters.remove(&token);
-                return Err(SlskError::Cancelled);
-            }
-        };
-        lock(&self.state).up_waiters.remove(&token);
+        let answer = timeout(RESPONSE_TIMEOUT, rx).await;
+        drop(waiter);
         if answer.is_err() {
             self.close_link(&job.user, link.id);
         }
@@ -244,7 +302,15 @@ impl Inner {
         if offset > size {
             return Err(SlskError::Denied("invalid resume offset".into()));
         }
-        let mut handle = tokio::fs::File::open(&file.real_path).await?;
+        let shares = self.cfg.shares.clone();
+        let vpath = job.vpath.clone();
+        let (handle, _) = tokio::task::spawn_blocking(move || shares.open(&vpath))
+            .await
+            .ok()
+            .flatten()
+            .filter(|(_, file)| file.real_path == job.real)
+            .ok_or_else(gone)?;
+        let mut handle = tokio::fs::File::from_std(handle);
         handle.seek(std::io::SeekFrom::Start(offset)).await?;
         job.sent.store(offset, Ordering::Relaxed);
         let started = Instant::now();
@@ -260,13 +326,9 @@ impl Inner {
             if let Some(throttle) = &self.cfg.upload_throttle {
                 throttle.acquire(count).await;
             }
-            tokio::select! {
-                written = timeout(WRITE_IDLE, stream.write_all(&buf[..count])) => {
-                    written.map_err(|_| SlskError::Timeout("sending file data"))??;
-                }
-                () = job.cancel.cancelled() => return Err(SlskError::Cancelled),
-                () = self.closed.cancelled() => return Err(SlskError::Disconnected),
-            }
+            timeout(WRITE_IDLE, stream.write_all(&buf[..count]))
+                .await
+                .map_err(|_| SlskError::Timeout("sending file data"))??;
             position += count as u64;
             job.sent.store(position, Ordering::Relaxed);
         }
@@ -311,22 +373,19 @@ impl Session {
     }
 
     pub fn cancel_upload(&self, user: &str, path: &str) -> bool {
-        let mut state = lock(&self.inner.state);
-        let before = state.queue.len();
-        state
-            .queue
-            .retain(|item| !(item.user == user && item.vpath == path));
-        let mut found = state.queue.len() != before;
-        for item in state.active.values() {
-            if item.user == user && item.vpath == path {
-                item.cancel.cancel();
-                found = true;
-            }
-        }
-        found
+        self.inner.retire_uploads("Cancelled", |owner, vpath, _| {
+            owner == user && vpath == path
+        })
     }
 
     pub fn clear_upload_queue(&self) {
-        lock(&self.inner.state).queue.clear();
+        let waiting: Vec<_> = lock(&self.inner.state)
+            .queue
+            .iter()
+            .map(|item| (item.user.clone(), item.vpath.clone()))
+            .collect();
+        for (user, path) in waiting {
+            self.cancel_upload(&user, &path);
+        }
     }
 }

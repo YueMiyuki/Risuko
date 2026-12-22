@@ -8,8 +8,8 @@ use gpui_kit::{
     Styled as _,
 };
 use risuko_core::i18n::I18n;
+use risuko_core::slsk_view::{Phase, Status};
 use risuko_core::utils::format::bytes_to_size;
-use serde_json::Value;
 
 use crate::ui::soulseek_model::base_name;
 use crate::ui::spacing::{gap, inset};
@@ -33,7 +33,7 @@ pub(super) struct UploadItem {
 pub(super) struct DownloadItem {
     pub user: String,
     pub path: String,
-    pub phase: String,
+    pub phase: Phase,
     pub queue: Option<u64>,
 }
 
@@ -45,39 +45,32 @@ pub(super) enum TransferRow {
     Download(usize),
 }
 
-pub(super) fn parse_uploads(status: &Value) -> Vec<UploadItem> {
+pub(super) fn upload_rows(status: &Status) -> Vec<UploadItem> {
     status
-        .get("uploads")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|upload| {
-            Some(UploadItem {
-                user: upload.get("username")?.as_str()?.to_string(),
-                path: upload.get("path")?.as_str()?.to_string(),
-                size: upload.get("size").and_then(Value::as_u64).unwrap_or(0),
-                sent: upload.get("sent").and_then(Value::as_u64).unwrap_or(0),
-                speed: upload.get("speed").and_then(Value::as_u64).unwrap_or(0),
-                queue: upload.get("queuePosition").and_then(Value::as_u64),
-            })
+        .uploads
+        .iter()
+        .map(|upload| UploadItem {
+            user: upload.username.clone(),
+            path: upload.path.clone(),
+            size: upload.size,
+            sent: upload.sent,
+            speed: upload.speed,
+            queue: upload.queue_position,
         })
         .collect()
 }
 
-pub(super) fn parse_downloads(status: &Value) -> Vec<DownloadItem> {
+pub(super) fn download_rows(status: &Status) -> Vec<DownloadItem> {
     status
-        .get("downloads")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .downloads
+        .iter()
         .filter_map(|download| {
-            let uri = download.get("uri")?.as_str()?;
-            let (user, path) = risuko_core::slsk_ops::describe(uri)?;
+            let (user, path) = risuko_core::slsk_ops::describe(&download.uri)?;
             Some(DownloadItem {
                 user,
                 path,
-                phase: download.get("phase")?.as_str()?.to_string(),
-                queue: download.get("queuePosition").and_then(Value::as_u64),
+                phase: download.phase,
+                queue: download.queue_position,
             })
         })
         .collect()
@@ -133,7 +126,7 @@ pub(super) fn transfer_rows(
 impl SoulseekView {
     pub(super) fn rebuild_transfers(&mut self) {
         let (uploads, downloads) = match &self.status {
-            Some(status) => (parse_uploads(status), parse_downloads(status)),
+            Some(status) => (upload_rows(status), download_rows(status)),
             None => (Vec::new(), Vec::new()),
         };
         self.transfer_rows = transfer_rows(
@@ -308,17 +301,17 @@ impl SoulseekView {
         let Some(item) = self.downloads.get(at) else {
             return div().into_any_element();
         };
-        let label = match (item.phase.as_str(), item.queue) {
-            ("queued", Some(place)) => t.t_args(
+        let label = match (item.phase, item.queue) {
+            (Phase::Queued, Some(place)) => t.t_args(
                 "app.soulseek-upload-queued",
                 &[("place", &place.to_string())],
             ),
-            ("queued", None) => t.t("app.soulseek-phase-queued"),
-            ("transferring", _) => t.t("app.soulseek-phase-transferring"),
-            ("unreachable", _) => t.t("app.soulseek-phase-unreachable"),
-            ("offline", _) => t.t("app.soulseek-phase-offline"),
-            ("retrying", _) => t.t("app.soulseek-phase-retrying"),
-            (_, _) => t.t("app.soulseek-phase-connecting"),
+            (Phase::Queued, None) => t.t("app.soulseek-phase-queued"),
+            (Phase::Transferring, _) => t.t("app.soulseek-phase-transferring"),
+            (Phase::Unreachable, _) => t.t("app.soulseek-phase-unreachable"),
+            (Phase::Offline, _) => t.t("app.soulseek-phase-offline"),
+            (Phase::Retrying, _) => t.t("app.soulseek-phase-retrying"),
+            (Phase::Connecting, _) => t.t("app.soulseek-phase-connecting"),
         };
         row_shell(format!("slsk-dl-{at}"), false, palette, cx)
             .child(cell(150., item.user.clone(), false, palette))
@@ -392,7 +385,7 @@ mod tests {
         let downloads = vec![DownloadItem {
             user: "bob".into(),
             path: "x\\y.mp3".into(),
-            phase: "queued".into(),
+            phase: Phase::Queued,
             queue: Some(3),
         }];
         let rows = transfer_rows(&uploads, &downloads, UploadSort::Name, true);
@@ -403,14 +396,14 @@ mod tests {
     }
 
     #[test]
-    fn status_json_parses_into_rows() {
-        let status = json!({
-            "uploads": [{"username": "u", "path": "a\\b.mp3", "size": 5, "sent": 2, "speed": 7, "queuePosition": null}],
+    fn download_rows_name_the_user_and_path_from_the_link() {
+        let status: Status = serde_json::from_value(json!({
             "downloads": [{"uri": "slsk://bob/Music/a%20b.mp3", "phase": "offline", "queuePosition": null}],
-        });
-        assert_eq!(parse_uploads(&status)[0].speed, 7);
-        let downloads = parse_downloads(&status);
-        assert_eq!(downloads[0].user, "bob");
-        assert_eq!(downloads[0].path, "Music\\a b.mp3");
+        }))
+        .unwrap();
+        let rows = download_rows(&status);
+        assert_eq!(rows[0].user, "bob");
+        assert_eq!(rows[0].path, "Music\\a b.mp3");
+        assert_eq!(rows[0].phase, Phase::Offline);
     }
 }

@@ -15,8 +15,8 @@ use gpui_kit::{
     Task, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
+use risuko_core::slsk_view::{Connection, Download, Phase as DownloadPhase, Status};
 use risuko_core::RisukoCore;
-use serde_json::Value;
 
 use crate::ui::spacing::{gap, inset, page_inset};
 
@@ -150,7 +150,7 @@ pub struct SoulseekView {
     library_selected: HashSet<(usize, usize)>,
     upload_sort: UploadSort,
     upload_ascending: bool,
-    status: Option<Value>,
+    status: Option<Status>,
     ctx: Option<ContextMenu>,
     status_loop: Option<Task<()>>,
     tree_rows: Vec<usize>,
@@ -159,6 +159,37 @@ pub struct SoulseekView {
     uploads: Vec<uploads_tab::UploadItem>,
     downloads: Vec<uploads_tab::DownloadItem>,
     transfer_rows: Vec<uploads_tab::TransferRow>,
+}
+
+fn downloads_text(t: &I18n, downloads: &[Download]) -> String {
+    if downloads.is_empty() {
+        return String::new();
+    }
+    let count = |wanted: &[DownloadPhase]| {
+        downloads
+            .iter()
+            .filter(|download| wanted.contains(&download.phase))
+            .count()
+            .to_string()
+    };
+    t.t_args(
+        "app.soulseek-downloads-line",
+        &[
+            ("active", &count(&[DownloadPhase::Transferring])),
+            (
+                "queued",
+                &count(&[DownloadPhase::Queued, DownloadPhase::Connecting]),
+            ),
+            (
+                "waiting",
+                &count(&[
+                    DownloadPhase::Unreachable,
+                    DownloadPhase::Offline,
+                    DownloadPhase::Retrying,
+                ]),
+            ),
+        ],
+    )
 }
 
 impl SoulseekView {
@@ -210,104 +241,53 @@ impl SoulseekView {
         }
     }
 
-    fn status_str(&self, key: &str) -> Option<&str> {
-        self.status.as_ref()?.get(key)?.as_str()
-    }
-
-    fn status_u64(&self, key: &str) -> u64 {
-        self.status
-            .as_ref()
-            .and_then(|status| status.get(key))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    }
-
     fn connection_text(&self, t: &I18n) -> (String, bool) {
         let Some(status) = &self.status else {
             return (t.t("app.soulseek-connecting"), false);
         };
-        if status.get("enabled").and_then(Value::as_bool) != Some(true) {
+        if !status.enabled {
             return (t.t("app.soulseek-disabled"), true);
         }
-        match self.status_str("state") {
-            Some("error") => (
-                self.status_str("error").unwrap_or_default().to_string(),
-                true,
+        match status.state {
+            Connection::Error => (status.error.clone(), true),
+            Connection::Online => (
+                t.t_args("app.soulseek-online", &[("user", &status.username)]),
+                false,
             ),
-            Some("online") => {
-                let user = self.status_str("username").unwrap_or_default();
-                (t.t_args("app.soulseek-online", &[("user", user)]), false)
-            }
-            Some("connecting") => (t.t("app.soulseek-signing-in"), false),
-            Some(_) | None => (t.t("app.soulseek-connecting"), false),
+            Connection::Connecting => (t.t("app.soulseek-signing-in"), false),
+            Connection::Idle | Connection::Disabled => (t.t("app.soulseek-connecting"), false),
         }
     }
 
     fn banner_text(&self, t: &I18n) -> String {
         let (connection, _) = self.connection_text(t);
-        let files = self.status_u64("sharedFiles");
-        let sharing = self
-            .status
-            .as_ref()
-            .and_then(|s| s.get("sharing"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let share = if sharing && files > 0 {
+        let status = self.status.clone().unwrap_or_default();
+        let share = if status.sharing && status.shared_files > 0 {
             t.t_args(
                 "app.soulseek-sharing",
                 &[
-                    ("files", &files.to_string()),
-                    ("folders", &self.status_u64("sharedFolders").to_string()),
+                    ("files", &status.shared_files.to_string()),
+                    ("folders", &status.shared_folders.to_string()),
                 ],
             )
         } else {
             t.t("app.soulseek-not-sharing")
         };
         let mut parts = vec![connection, share];
-        if let Some(port) = self
-            .status
-            .as_ref()
-            .and_then(|s| s.get("listenPort"))
-            .and_then(Value::as_u64)
-        {
+        if status.unreadable_shares > 0 {
+            parts.push(t.t_args(
+                "app.soulseek-unreadable",
+                &[("count", &status.unreadable_shares.to_string())],
+            ));
+        }
+        if let Some(port) = status.listen_port {
             parts.push(t.t_args("app.soulseek-listening", &[("port", &port.to_string())]));
-        } else if let Some(reason) = self.status_str("listenError") {
+        } else if let Some(reason) = &status.listen_error {
             parts.push(t.t_args("app.soulseek-not-listening", &[("reason", reason)]));
         }
-        parts.push(self.downloads_text(t));
+        parts.push(downloads_text(t, &status.downloads));
         parts.retain(|part| !part.is_empty());
         parts.join("  ·  ")
-    }
-
-    fn downloads_text(&self, t: &I18n) -> String {
-        let Some(downloads) = self
-            .status
-            .as_ref()
-            .and_then(|s| s.get("downloads"))
-            .and_then(Value::as_array)
-            .filter(|downloads| !downloads.is_empty())
-        else {
-            return String::new();
-        };
-        let count = |names: &[&str]| {
-            downloads
-                .iter()
-                .filter(|d| {
-                    d.get("phase")
-                        .and_then(Value::as_str)
-                        .is_some_and(|phase| names.contains(&phase))
-                })
-                .count()
-                .to_string()
-        };
-        t.t_args(
-            "app.soulseek-downloads-line",
-            &[
-                ("active", &count(&["transferring"])),
-                ("queued", &count(&["queued", "connecting"])),
-                ("waiting", &count(&["unreachable", "offline", "retrying"])),
-            ],
-        )
     }
 
     fn render_tabs(
@@ -394,7 +374,7 @@ impl Render for SoulseekView {
         let tabs = self.render_tabs(&t, palette, window, cx);
         let body = match self.tab {
             Tab::Search => self.render_search_tab(&t, palette, cx),
-            Tab::Library => self.render_library_tab(&t, palette, cx),
+            Tab::Library => self.render_library_tab(&t, palette, width, cx),
             Tab::Uploads => self.render_uploads_tab(&t, palette, cx),
         };
         let content = v_flex()

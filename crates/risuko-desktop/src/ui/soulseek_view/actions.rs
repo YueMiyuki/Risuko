@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui_kit::{Context, Task, Window};
-use serde_json::Value;
+use risuko_core::slsk_view::{SearchPoll, SearchState};
 
 use crate::ui::soulseek_model::{Flat, Library, View};
 use crate::ui::{run_on_core, toast};
@@ -90,6 +90,11 @@ impl SoulseekView {
         self.phase = Phase::Starting;
         self.results = Default::default();
         self.auto_opened = 0;
+        let started = self
+            .core
+            .i18n()
+            .t_args("app.soulseek-search-started", &[("query", &text)]);
+        toast::info(started, window, cx);
         self.open_users.clear();
         self.open_folders.clear();
         self.selected.clear();
@@ -103,9 +108,17 @@ impl SoulseekView {
             cx,
             move |view, result, window, cx| {
                 if view.generation != generation {
+                    if let Ok(id) = result {
+                        view.end_search(id, true);
+                    }
                     return;
                 }
                 match result {
+                    // Stop was pressed while the search was still being sent
+                    Ok(id) if view.phase == Phase::Stopped => {
+                        view.search_id = Some(id);
+                        view.end_search(id, false);
+                    }
                     Ok(id) => {
                         view.search_id = Some(id);
                         view.phase = Phase::Running;
@@ -124,24 +137,22 @@ impl SoulseekView {
 
     fn release_search(&mut self) {
         if let Some(id) = self.search_id.take() {
-            drop(crate::ui::run_on_core(&self.core, move |c| async move {
-                c.slsk_search_stop(id, true).await
-            }));
+            self.end_search(id, true);
         }
     }
 
+    fn end_search(&self, id: u64, remove: bool) {
+        drop(run_on_core(&self.core, move |c| async move {
+            c.slsk_search_stop(id, remove).await
+        }));
+    }
+
     pub(super) fn stop_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.search_id else {
-            return;
-        };
         self.phase = Phase::Stopped;
-        toast::spawn_core_result(
-            &self.core,
-            move |c| async move { Ok(c.slsk_search_stop(id, false).await) },
-            window,
-            cx,
-            |_, _, _, cx| cx.notify(),
-        );
+        if let Some(id) = self.search_id {
+            self.end_search(id, false);
+        }
+        toast::info(self.core.i18n().t("app.soulseek-search-halted"), window, cx);
         cx.notify();
     }
 
@@ -185,7 +196,7 @@ impl SoulseekView {
                     return;
                 }
                 match result {
-                    Ok(value) => view.apply_poll(&value, window, cx),
+                    Ok(poll) => view.apply_poll(&poll, window, cx),
                     Err(_) => view.phase = Phase::Finished,
                 }
                 cx.notify();
@@ -193,30 +204,16 @@ impl SoulseekView {
         );
     }
 
-    fn apply_poll(&mut self, value: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        let batch = value
-            .get("results")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let next = value
-            .get("next")
-            .and_then(Value::as_u64)
-            .map_or(self.cursor, |n| n as usize);
-        let total = value
-            .get("responses")
-            .and_then(Value::as_u64)
-            .map_or(next, |n| n as usize);
-        if !batch.is_empty() {
-            self.results.ingest(&batch);
+    fn apply_poll(&mut self, poll: &SearchPoll, window: &mut Window, cx: &mut Context<Self>) {
+        if !poll.results.is_empty() {
+            self.results.ingest(&poll.results);
             self.auto_open_new_users();
             self.rebuild();
         }
-        self.cursor = next;
-        let running = value.get("state").and_then(Value::as_str) == Some("running");
-        if next < total {
+        self.cursor = poll.next;
+        if poll.next < poll.responses {
             self.poll_once(window, cx);
-        } else if !running && self.phase == Phase::Running {
+        } else if poll.state != SearchState::Running && self.phase == Phase::Running {
             self.phase = Phase::Finished;
             self.fetch_status(window, cx);
         }
@@ -317,37 +314,47 @@ impl SoulseekView {
         self.set_keys(keys, true, cx);
     }
 
+    // Each tab acts on its own selection, the other one is not on screen
     pub(super) fn selected_count(&self) -> usize {
-        self.selected.len() + self.library_selected.len()
+        match self.tab {
+            Tab::Search => self.selected.len(),
+            Tab::Library => self.library_selected.len(),
+            Tab::Uploads => 0,
+        }
     }
 
     pub(super) fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.selected.clear();
-        self.library_selected.clear();
         cx.notify();
     }
 
     pub(super) fn download_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut by_user: HashMap<String, Vec<(String, u64)>> = HashMap::new();
-        for (u, f, i) in &self.selected {
-            let user = &self.results.users[*u];
-            let file = &user.folders[*f].files[*i];
-            by_user
-                .entry(user.user.clone())
-                .or_default()
-                .push((file.path.clone(), file.size));
-        }
-        if let Some(library) = self.library.ready() {
-            for (f, i) in &self.library_selected {
-                let file = &library.folders[*f].files[*i];
-                by_user
-                    .entry(library.user.clone())
-                    .or_default()
-                    .push((file.path.clone(), file.size));
+        match self.tab {
+            Tab::Search => {
+                for (u, f, i) in std::mem::take(&mut self.selected) {
+                    let user = &self.results.users[u];
+                    let file = &user.folders[f].files[i];
+                    by_user
+                        .entry(user.user.clone())
+                        .or_default()
+                        .push((file.path.clone(), file.size));
+                }
             }
+            Tab::Library => {
+                let picked = std::mem::take(&mut self.library_selected);
+                if let Some(library) = self.library.ready() {
+                    for (f, i) in picked {
+                        let file = &library.folders[f].files[i];
+                        by_user
+                            .entry(library.user.clone())
+                            .or_default()
+                            .push((file.path.clone(), file.size));
+                    }
+                }
+            }
+            Tab::Uploads => {}
         }
-        self.selected.clear();
-        self.library_selected.clear();
         for (user, files) in by_user {
             self.download_files(user, files, None, window, cx);
         }
@@ -459,13 +466,18 @@ impl SoulseekView {
             cx.notify();
             return;
         }
-        self.abandon_browse(window, cx);
+        self.abandon_browse();
         self.library_folder = None;
         self.library_open.clear();
         self.library_selected.clear();
         self.library_rev += 1;
         self.library_requests += 1;
         let request = self.library_requests;
+        let connecting = self
+            .core
+            .i18n()
+            .t_args("app.soulseek-library-connecting", &[("user", &user)]);
+        toast::info(connecting, window, cx);
         self.library = LibraryState::Loading {
             user: user.clone(),
             stage: None,
@@ -480,7 +492,7 @@ impl SoulseekView {
         toast::spawn_core_result(
             &self.core,
             move |c| async move {
-                let dirs = c.slsk_browse(&user).await?;
+                let dirs = c.slsk_browse(&user, request).await?;
                 tokio::task::spawn_blocking(move || Library::from_dirs(user, dirs))
                     .await
                     .map_err(|error| error.to_string())
@@ -507,7 +519,14 @@ impl SoulseekView {
             return;
         }
         self.library = match result {
-            Ok(library) => LibraryState::Ready(library),
+            Ok(library) => {
+                let loaded = self.core.i18n().t_args(
+                    "app.soulseek-library-loaded",
+                    &[("user", &user), ("count", &library.files.to_string())],
+                );
+                toast::success(loaded, window, cx);
+                LibraryState::Ready(library)
+            }
             Err(reason) => {
                 toast::error(reason.clone(), window, cx);
                 LibraryState::Failed { user, reason }
@@ -543,22 +562,21 @@ impl SoulseekView {
         })
     }
 
-    fn abandon_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
-        let user = self.library.loading_user()?.to_string();
+    fn abandon_browse(&mut self) -> Option<String> {
+        let LibraryState::Loading { user, request, .. } = &self.library else {
+            return None;
+        };
+        let (user, request) = (user.clone(), *request);
         self.library = LibraryState::Empty;
         let name = user.clone();
-        toast::spawn_core_result(
-            &self.core,
-            move |c| async move { Ok(c.slsk_cancel_browse(&name).await) },
-            window,
-            cx,
-            |_, _: Result<bool, String>, _, _| {},
-        );
+        drop(run_on_core(&self.core, move |c| async move {
+            c.slsk_cancel_browse(&name, request).await
+        }));
         Some(user)
     }
 
     pub(super) fn cancel_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(user) = self.abandon_browse(window, cx) {
+        if let Some(user) = self.abandon_browse() {
             let message = self
                 .core
                 .i18n()
@@ -592,12 +610,28 @@ impl SoulseekView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let name = user.clone();
         toast::spawn_core_result(
             &self.core,
-            move |c| async move { Ok(c.slsk_cancel_upload(&user, &path).await) },
+            move |c| async move { Ok(c.slsk_cancel_upload(&name, &path).await) },
             window,
             cx,
-            |view, _, window, cx| view.fetch_status(window, cx),
+            move |view, result: Result<bool, String>, window, cx| {
+                match result {
+                    Ok(true) => toast::success(
+                        view.core
+                            .i18n()
+                            .t_args("app.soulseek-upload-cancelled", &[("user", &user)]),
+                        window,
+                        cx,
+                    ),
+                    Ok(false) => {
+                        toast::info(view.core.i18n().t("app.soulseek-upload-gone"), window, cx)
+                    }
+                    Err(error) => toast::error(error, window, cx),
+                }
+                view.fetch_status(window, cx);
+            },
         );
     }
 }

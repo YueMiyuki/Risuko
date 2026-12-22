@@ -2307,8 +2307,12 @@ impl TaskManager {
             },
         };
 
-        let slsk =
-            super::slsk::SlskRuntime::new(config_dir.to_path_buf(), global_upload_limiter.clone());
+        let shared_options = Arc::new(RwLock::new(options.clone()));
+        let slsk = super::slsk::SlskRuntime::new(
+            config_dir.to_path_buf(),
+            global_upload_limiter.clone(),
+            shared_options.clone(),
+        );
         let ed2k_shares = ShareRegistry::new();
         let ed2k_user_hash = {
             let dir = config_dir.to_path_buf();
@@ -2344,7 +2348,7 @@ impl TaskManager {
             torrent_upload_bases: risuko_util::sync::Mutex::new(HashMap::new()),
             torrent_ids: Arc::new(RwLock::new(HashMap::new())),
             pending_magnets: Arc::new(RwLock::new(HashSet::new())),
-            options: Arc::new(RwLock::new(options)),
+            options: shared_options,
             events,
             session: Arc::new(session),
             save_gate: tokio::sync::Mutex::new(()),
@@ -3482,7 +3486,14 @@ impl TaskManager {
                 .map(|p| (p.file_name, p.file_size))
                 .unwrap_or_default(),
             TaskKind::Slsk => (
-                super::slsk::file_name_for_uri(uri).unwrap_or_default(),
+                options
+                    .get("out")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|out| !out.is_empty())
+                    .map(risuko_slsk::sanitize_component)
+                    .or_else(|| super::slsk::file_name_for_uri(uri))
+                    .unwrap_or_default(),
                 super::slsk::size_hint_for_uri(uri),
             ),
             _ => (String::new(), 0),
@@ -3515,29 +3526,27 @@ impl TaskManager {
         wait: std::time::Duration,
         limit: usize,
     ) -> Result<Value, String> {
-        let options = self.options.read().await.clone();
-        self.slsk.search(&options, query, wait, limit).await
+        self.slsk.search(query, wait, limit).await
     }
 
     pub async fn slsk_browse(&self, user: &str) -> Result<Value, String> {
-        let options = self.options.read().await.clone();
-        self.slsk.browse(&options, user).await
+        self.slsk.browse(user).await
     }
 
     pub async fn slsk_browse_dirs(
         &self,
         user: &str,
+        request: u64,
     ) -> Result<Vec<super::slsk::RemoteDir>, String> {
-        let options = self.options.read().await.clone();
-        self.slsk.browse_dirs(&options, user).await
+        self.slsk.browse_dirs(user, request).await
     }
 
     pub fn slsk_browse_stage(&self, user: &str) -> Option<super::slsk::BrowseStage> {
         self.slsk.browse_stage(user)
     }
 
-    pub fn slsk_cancel_browse(&self, user: &str) -> bool {
-        self.slsk.cancel_browse(user)
+    pub fn slsk_cancel_browse(&self, user: &str, request: u64) {
+        self.slsk.cancel_browse(user, request);
     }
 
     pub async fn slsk_disconnect(&self) {
@@ -3545,8 +3554,7 @@ impl TaskManager {
     }
 
     pub async fn slsk_search_start(&self, query: &str) -> Result<u64, String> {
-        let options = self.options.read().await.clone();
-        self.slsk.start_search(&options, query).await
+        self.slsk.start_search(query).await
     }
 
     pub fn slsk_search_poll(&self, id: u64, cursor: usize) -> Result<Value, String> {
@@ -3624,11 +3632,7 @@ impl TaskManager {
         folder: &str,
         options: Map<String, Value>,
     ) -> Result<Vec<String>, String> {
-        let global = self.options.read().await.clone();
-        let files = self
-            .slsk
-            .folder_with_fallback(&global, user, folder)
-            .await?;
+        let files = self.slsk.folder_with_fallback(user, folder).await?;
         let base = self
             .slsk_base_dir(&options, strip_part_suffix(folder))
             .await;
@@ -3714,6 +3718,7 @@ impl TaskManager {
         let uri = task.uris.first().cloned().unwrap_or_default();
         let dir = task.dir.clone();
         let kind = task.kind;
+        let out = task.out.clone();
         let task_options = task.options.clone();
         let events = self.events.clone();
         let tasks = self.tasks.clone();
@@ -3828,6 +3833,7 @@ impl TaskManager {
                         slsk.download(
                             &uri,
                             &dir,
+                            &out,
                             &opts_snapshot,
                             c.total,
                             c.completed,
@@ -6882,7 +6888,7 @@ impl TaskManager {
                         }
                         TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2 | TaskKind::Slsk => {
                             if let Some(bad) = uris.iter().find(|uri| {
-                                !matches!(uri_kind(uri, &Map::new()), UriKind::LegacyP2p(_))
+                                uri_kind(uri, &Map::new()) != UriKind::LegacyP2p(task.kind)
                             }) {
                                 return Err(format!("Unsupported URI scheme: {bad}"));
                             }
@@ -7327,6 +7333,7 @@ impl TaskManager {
         }
 
         self.p2p_route_generation.fetch_add(1, Ordering::AcqRel);
+        let slsk_route = self.slsk.suspend().await;
 
         let active_p2p: Vec<(String, TaskKind)> = {
             let mut tasks = self.tasks.write().await;
@@ -7504,6 +7511,7 @@ impl TaskManager {
                 Value::String(new_udp_bypass),
             );
         }
+        drop(slsk_route);
 
         let mut torrent_to_resume = Vec::new();
         {
@@ -7587,7 +7595,7 @@ impl TaskManager {
             service.shutdown().await;
         }
         self.rebuild_upload_runtime(&new_options).await;
-        self.slsk.apply(&new_options).await;
+        self.slsk.apply().await;
         self.try_start_next_unlocked().await;
         Ok(())
     }
@@ -7797,9 +7805,11 @@ impl TaskManager {
 
         let touches_conns = opts.contains_key("bt-max-connections");
         let touches_ed2k_servers = opts.contains_key("ed2k-server");
-        let touches_slsk = opts.keys().any(|key| key.starts_with("slsk-"));
+        let touches_slsk = opts
+            .keys()
+            .any(|key| key.starts_with("slsk-") || key.starts_with("p2p-"));
         let mut max_connections = None;
-        let slsk_options = {
+        {
             let mut options = self.options.write().await;
             for (k, v) in opts {
                 options.set(k, v);
@@ -7820,10 +7830,9 @@ impl TaskManager {
             if touches_limits {
                 self.apply_global_limits(&options);
             }
-            touches_slsk.then(|| options.clone())
-        };
-        if let Some(options) = slsk_options {
-            self.slsk.apply(&options).await;
+        }
+        if touches_slsk {
+            self.slsk.apply().await;
         }
         if let Some(max) = max_connections {
             if let Some(engine) = self.torrent_engine.read().await.as_ref() {
@@ -8460,7 +8469,18 @@ impl TaskManager {
         }
     }
 
+    pub async fn is_slsk_task(&self, gid: &str) -> bool {
+        let tasks = self.tasks.read().await;
+        self.tasks
+            .find_task(&tasks, gid)
+            .is_some_and(|task| task.kind == TaskKind::Slsk)
+    }
+
     pub async fn unpause_all(&self) {
+        self.unpause_all_but(None).await;
+    }
+
+    pub(crate) async fn unpause_all_but(&self, skipped: Option<TaskKind>) {
         let global_seed_goal = self.options.read().await.seed_goal();
         let torrent_gids = {
             let mut tasks = self.tasks.write().await;
@@ -8492,7 +8512,7 @@ impl TaskManager {
                 if task.status == TaskStatus::Complete && torrent_gids.contains(&task.gid) {
                     finished.insert(task.gid.clone());
                 }
-                if task.status != TaskStatus::Paused {
+                if task.status != TaskStatus::Paused || Some(task.kind) == skipped {
                     continue;
                 }
                 if task.kind != TaskKind::Torrent {
@@ -8632,6 +8652,13 @@ impl TaskManager {
         };
 
         drop(self.stop_uploader().await);
+        // Uploads run without any task, so the workers above say nothing about them
+        if tokio::time::timeout(SHUTDOWN_WORKER_WAIT, self.slsk.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("[slsk] still signing in while the engine stops");
+        }
 
         let runtime = self.kad_runtime.read().clone();
         if let KadRuntime::Running(service) = &runtime {
@@ -9369,6 +9396,7 @@ mod tests {
         let events = EventBroadcaster::new(16);
         let global_speed_limiter = Arc::new(SpeedLimiter::new(0));
         let cookie_store = Arc::new(CookieStore::new(dir.path()));
+        let shared_options = Arc::new(RwLock::new(options));
 
         TaskManager {
             config_dir: dir.path().to_path_buf(),
@@ -9385,7 +9413,7 @@ mod tests {
             torrent_upload_bases: risuko_util::sync::Mutex::new(HashMap::new()),
             torrent_ids: Arc::new(RwLock::new(HashMap::new())),
             pending_magnets: Arc::new(RwLock::new(HashSet::new())),
-            options: Arc::new(RwLock::new(options)),
+            options: shared_options.clone(),
             events,
             session: Arc::new(session),
             save_gate: tokio::sync::Mutex::new(()),
@@ -9408,6 +9436,7 @@ mod tests {
             slsk: crate::engine::slsk::SlskRuntime::new(
                 dir.path().to_path_buf(),
                 Arc::new(SpeedLimiter::new(0)),
+                shared_options,
             ),
             task_upload_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
         }
@@ -11427,6 +11456,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(slsk_dirs(&mgr).await, [format!("{base}/chosen")]);
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_task_takes_the_requested_name_and_only_soulseek_links() {
+        let (mgr, _dir) = make_test_manager_with_engine().await;
+        let mut options = paused();
+        options.insert("out".into(), "mine.mp3".into());
+        let gid = mgr
+            .add_legacy_p2p_task(TaskKind::Slsk, "slsk://bob/Music/x.mp3", options)
+            .await
+            .unwrap();
+        assert_eq!(mgr.tasks.read().await[0].out, "mine.mp3");
+
+        let other = mgr
+            .update_task(
+                &gid,
+                TaskPatch {
+                    uris: Some(vec!["gnutella:?xt=urn:sha1:abc".into()]),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(other.is_err_and(|error| error.starts_with("Unsupported URI scheme")));
     }
 
     #[test]

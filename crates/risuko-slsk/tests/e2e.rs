@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -218,6 +218,7 @@ fn job(user: &str, path: &str, dir: &Path) -> (DownloadJob, Arc<AtomicU64>) {
         },
         part_path: dir.join("song.bin.part"),
         final_path: dir.join("song.bin"),
+        keep_existing: true,
         total: Arc::new(AtomicU64::new(0)),
         completed: completed.clone(),
         phase: Arc::new(Mutex::new(DownloadPhase::default())),
@@ -1085,4 +1086,86 @@ async fn a_queued_download_survives_the_uploader_closing_the_idle_connection() {
         .unwrap()
         .unwrap();
     assert_eq!(std::fs::read(path).unwrap(), b"hello");
+}
+
+async fn queued_behind_one_upload(
+    files: usize,
+    queue_limit: usize,
+) -> (
+    TempDir,
+    TempDir,
+    Arc<SharedIndex>,
+    Session,
+    Vec<tokio::task::JoinHandle<Result<PathBuf, SlskError>>>,
+    Vec<CancellationToken>,
+) {
+    let (server, _) = fake_server().await;
+    let (keep, shares) = many_files_library(files);
+    let alice = Session::connect(throttled(&server, 1, 8, shares.clone()))
+        .await
+        .unwrap();
+    alice.set_max_queued_per_user(queue_limit);
+    let bob = Session::connect(config(&server, "bob", true, SharedIndex::new()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let out = tempfile::tempdir().unwrap();
+    let mut tasks = Vec::new();
+    let mut cancels = Vec::new();
+    for n in 0..files {
+        let job = named_job(
+            "alice",
+            &format!("Music\\Album\\song{n}.bin"),
+            out.path(),
+            &format!("f{n}.bin"),
+        );
+        cancels.push(job.cancel.clone());
+        let session = bob.clone();
+        tasks.push(tokio::spawn(async move { session.download(job).await }));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    (keep, out, shares, alice, tasks, cancels)
+}
+
+async fn refusal(task: tokio::task::JoinHandle<Result<PathBuf, SlskError>>) -> String {
+    let result = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the downloader was never told")
+        .unwrap();
+    match result {
+        Err(SlskError::Denied(reason)) => reason,
+        other => panic!("unexpected result {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn removing_a_queued_upload_tells_the_downloader() {
+    let (_keep, _out, _shares, alice, mut tasks, cancels) = queued_behind_one_upload(2, 8).await;
+    assert_eq!(alice.uploads().len(), 2);
+    assert!(alice.cancel_upload("bob", "Music\\Album\\song1.bin"));
+    assert_eq!(refusal(tasks.pop().unwrap()).await, "Cancelled");
+    for cancel in cancels {
+        cancel.cancel();
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_stops_being_shared_stops_uploading() {
+    let (_keep, _out, shares, alice, tasks, _cancels) = queued_behind_one_upload(2, 8).await;
+    shares.rescan(&[]);
+    alice.set_sharing(true);
+    for task in tasks {
+        assert_eq!(refusal(task).await, "File not shared.");
+    }
+    assert!(alice.uploads().is_empty(), "{:?}", alice.uploads());
+}
+
+#[tokio::test]
+async fn a_lower_queue_limit_applies_to_the_running_session() {
+    let (_keep, _out, _shares, alice, _tasks, cancels) = queued_behind_one_upload(3, 1).await;
+    assert_eq!(alice.uploads().len(), 2, "{:?}", alice.uploads());
+    for cancel in cancels {
+        cancel.cancel();
+    }
 }

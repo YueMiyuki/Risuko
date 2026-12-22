@@ -1304,16 +1304,18 @@ fn sync_slsk_inputs(inputs: &AdvancedInputs, cfg: &Value, window: &mut Window, c
         window,
         cx,
     );
-    let share_dirs = cfg
-        .get("slsk-share-dirs")
-        .and_then(Value::as_array)
-        .map(|dirs| {
-            dirs.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+    // The engine also accepts one folder per line in a single string
+    let share_dirs = match cfg.get("slsk-share-dirs") {
+        Some(Value::String(lines)) => lines.clone(),
+        Some(Value::Array(dirs)) => dirs
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_)) | None => {
+            String::new()
+        }
+    };
     set_textarea_value(&inputs.slsk_share_dirs, &share_dirs, window, cx);
 }
 

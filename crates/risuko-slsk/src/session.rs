@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -107,12 +108,16 @@ pub(crate) struct QueuedUpload {
     pub user: String,
     pub vpath: String,
     pub size: u64,
+    pub real: PathBuf,
+    pub link: PeerLink,
 }
 
 pub(crate) struct ActiveUpload {
     pub user: String,
     pub vpath: String,
     pub size: u64,
+    pub real: PathBuf,
+    pub link: PeerLink,
     pub sent: Arc<AtomicU64>,
     pub progress: Arc<Mutex<Option<(std::time::Instant, u64)>>>,
     pub cancel: CancellationToken,
@@ -144,6 +149,7 @@ pub(crate) struct Inner {
     next_token: AtomicU32,
     next_id: AtomicU64,
     pub slots: AtomicUsize,
+    pub queue_limit: AtomicUsize,
     pub wake_uploads: Notify,
     pub sharing: AtomicBool,
     pub avg_upload_speed: AtomicU32,
@@ -858,6 +864,7 @@ impl Session {
         let (server_tx, mut server_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let inner = Arc::new(Inner {
             slots: AtomicUsize::new(cfg.upload_slots.clamp(1, 64)),
+            queue_limit: AtomicUsize::new(cfg.max_queued_per_user),
             cfg,
             server_tx,
             public_ip,
@@ -877,6 +884,8 @@ impl Session {
             peer_locks: Mutex::new(HashMap::new()),
             search_replies: Arc::new(Semaphore::new(16)),
         });
+        // A caller that stops waiting must not leave a signed in session behind
+        let abandoned = inner.closed.clone().drop_guard();
         let sharing = !inner.cfg.shares.is_empty();
         inner.sharing.store(sharing, Ordering::Relaxed);
 
@@ -939,6 +948,7 @@ impl Session {
         inner.send_server(Writer::new().str(inner.username()).frame32(127));
         inner.send_server(Writer::new().bool(false).frame32(100));
         crate::uploads::spawn_scheduler(inner.clone());
+        abandoned.disarm();
         Ok(session)
     }
 
@@ -1034,7 +1044,9 @@ impl Session {
 
     pub fn set_sharing(&self, enabled: bool) {
         self.inner.sharing.store(enabled, Ordering::Relaxed);
-        if !enabled {
+        if enabled {
+            self.inner.drop_stale_uploads();
+        } else {
             self.inner.drop_all_uploads();
         }
         self.inner.advertise_shares();
@@ -1042,6 +1054,10 @@ impl Session {
 
     pub fn shares_changed(&self) {
         self.inner.advertise_shares();
+    }
+
+    pub fn set_max_queued_per_user(&self, limit: usize) {
+        self.inner.queue_limit.store(limit, Ordering::Relaxed);
     }
 
     pub fn set_upload_slots(&self, slots: usize) {

@@ -50,6 +50,7 @@ use crate::runtime_policies::{
 use crate::search_index::{normalize_search_text, search_preferences, PreferenceSearchEntry};
 use crate::share_service::{ResolvedShareSession, ShareService, ShareTransfer};
 use crate::slsk_ops;
+use crate::slsk_view;
 use crate::storage::AppStorage;
 use crate::torrent_ops::{
     self, CreateTorrentProgress, CreateTorrentRequest, CreateTorrentResult, TorrentCreateState,
@@ -662,6 +663,16 @@ impl RisukoCore {
         }
         for sink in self.upload_sinks.list_sinks().await {
             let _ = upload_ops::remove_sink(&self.upload_sinks, &self.vault, &sink.id).await;
+        }
+        {
+            let config_dir = self.paths.config_dir.clone();
+            let vault = self.vault.clone();
+            let cleared =
+                tokio::task::spawn_blocking(move || slsk_ops::clear_password(&config_dir, &vault))
+                    .await;
+            if let Ok(Err(error)) = cleared {
+                tracing::warn!("[slsk] factory reset: {error}");
+            }
         }
         self.approvals.clear();
         let _ = self.stats.clear().await;
@@ -1906,15 +1917,7 @@ impl RisukoCore {
                 let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
                 let no_part_protocol = matches!(
                     kind,
-                    "torrent"
-                        | "media"
-                        | "m3u8"
-                        | "usenet"
-                        | "ed2k"
-                        | "adc"
-                        | "gnutella"
-                        | "g2"
-                        | "slsk"
+                    "torrent" | "media" | "m3u8" | "usenet" | "ed2k" | "adc" | "gnutella" | "g2"
                 );
                 let allow_clean =
                     is_torrent || status == "complete" || is_seeder || no_part_protocol;
@@ -2277,9 +2280,9 @@ impl RisukoCore {
         self.policies.clear_cloudflare_retried(gid);
     }
 
-    pub async fn slsk_status(&self) -> Result<Value, String> {
+    pub async fn slsk_status(&self) -> Result<slsk_view::Status, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        Ok(mgr.slsk_status().await)
+        slsk_view::decode(mgr.slsk_status().await)
     }
 
     pub async fn slsk_search(&self, query: &str) -> Result<Value, String> {
@@ -2293,9 +2296,13 @@ impl RisukoCore {
         mgr.slsk_search_start(query).await
     }
 
-    pub async fn slsk_search_poll(&self, id: u64, cursor: usize) -> Result<Value, String> {
+    pub async fn slsk_search_poll(
+        &self,
+        id: u64,
+        cursor: usize,
+    ) -> Result<slsk_view::SearchPoll, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        mgr.slsk_search_poll(id, cursor)
+        slsk_view::decode(mgr.slsk_search_poll(id, cursor)?)
     }
 
     pub async fn slsk_search_stop(&self, id: u64, remove: bool) -> bool {
@@ -2319,19 +2326,22 @@ impl RisukoCore {
         Ok(gids.len())
     }
 
-    pub async fn slsk_browse(&self, user: &str) -> Result<Vec<engine::slsk::RemoteDir>, String> {
+    pub async fn slsk_browse(
+        &self,
+        user: &str,
+        request: u64,
+    ) -> Result<Vec<engine::slsk::RemoteDir>, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        mgr.slsk_browse_dirs(user).await
+        mgr.slsk_browse_dirs(user, request).await
     }
 
     pub async fn slsk_browse_stage(&self, user: &str) -> Option<engine::slsk::BrowseStage> {
         engine::get_manager().await?.slsk_browse_stage(user)
     }
 
-    pub async fn slsk_cancel_browse(&self, user: &str) -> bool {
-        match engine::get_manager().await {
-            Some(mgr) => mgr.slsk_cancel_browse(user),
-            None => false,
+    pub async fn slsk_cancel_browse(&self, user: &str, request: u64) {
+        if let Some(mgr) = engine::get_manager().await {
+            mgr.slsk_cancel_browse(user, request);
         }
     }
 
@@ -2364,16 +2374,16 @@ impl RisukoCore {
         }
     }
 
-    pub fn slsk_save_password(&self, password: &str) -> Result<(), String> {
+    pub fn slsk_save_password(&self, password: &str) -> Result<slsk_ops::PasswordStore, String> {
         slsk_ops::save_password(&self.paths.config_dir, &self.vault, password)
     }
 
     pub async fn slsk_forget_password(&self) -> Result<(), String> {
-        self.slsk_clear_password()?;
+        let cleared = self.slsk_clear_password();
         if let Some(mgr) = engine::get_manager().await {
             mgr.slsk_disconnect().await;
         }
-        Ok(())
+        cleared
     }
 
     pub fn slsk_clear_password(&self) -> Result<(), String> {

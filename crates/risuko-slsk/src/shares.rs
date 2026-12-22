@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::types::{write_file_entry, RemoteFile};
@@ -7,7 +9,15 @@ use crate::wire::{compress, Writer};
 
 const MAX_DEPTH: usize = 32;
 const MAX_FILES: usize = 500_000;
-const PARTIAL_SUFFIXES: [&str; 4] = [".part", ".met", ".slsk-part", ".risuko"];
+const PARTIAL_SUFFIXES: [&str; 7] = [
+    ".part",
+    ".met",
+    ".slsk-part",
+    ".risuko",
+    ".crdownload",
+    ".!qb",
+    ".!ut",
+];
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -15,7 +25,6 @@ struct Entry {
     key: Arc<str>,
     size: u64,
     real: PathBuf,
-    root: usize,
 }
 
 #[derive(Default)]
@@ -23,12 +32,15 @@ struct Index {
     roots: Vec<PathBuf>,
     folders: BTreeMap<String, Vec<Entry>>,
     files: HashMap<String, Entry>,
+    unreadable: u32,
+    ticket: u64,
     listing: OnceLock<Arc<Vec<u8>>>,
 }
 
 #[derive(Default)]
 pub struct SharedIndex {
     inner: RwLock<Index>,
+    tickets: AtomicU64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +54,7 @@ pub struct SharedFile {
 pub struct ShareCounts {
     pub folders: u32,
     pub files: u32,
+    pub unreadable: u32,
 }
 
 pub fn validate_root(root: &Path) -> Result<PathBuf, String> {
@@ -85,21 +98,34 @@ fn is_hidden(name: &str) -> bool {
             .any(|suffix| name.to_ascii_lowercase().ends_with(suffix))
 }
 
-fn scan(root: &Path, prefix: &str, root_id: usize, index: &mut Index, depth: usize) {
-    if depth > MAX_DEPTH || index.files.len() >= MAX_FILES {
+struct Scan<'a> {
+    index: &'a mut Index,
+    limit: usize,
+}
+
+fn scan(root: &Path, prefix: &str, out: &mut Scan<'_>, depth: usize) {
+    if depth > MAX_DEPTH || out.index.files.len() >= out.limit {
         return;
     }
     let Ok(read) = std::fs::read_dir(root) else {
+        out.index.unreadable += 1;
         return;
     };
     let mut subdirs = Vec::new();
     let mut entries = Vec::new();
-    for item in read.flatten() {
+    for item in read {
+        let Ok(item) = item else {
+            out.index.unreadable += 1;
+            continue;
+        };
         let name = item.file_name().to_string_lossy().into_owned();
         if is_hidden(&name) {
             continue;
         }
-        let Ok(kind) = item.file_type() else { continue };
+        let Ok(kind) = item.file_type() else {
+            out.index.unreadable += 1;
+            continue;
+        };
         if kind.is_symlink() {
             continue;
         }
@@ -109,7 +135,10 @@ fn scan(root: &Path, prefix: &str, root_id: usize, index: &mut Index, depth: usi
             }
             subdirs.push((name, item.path()));
         } else if kind.is_file() {
-            let Ok(meta) = item.metadata() else { continue };
+            let Ok(meta) = item.metadata() else {
+                out.index.unreadable += 1;
+                continue;
+            };
             if is_os_hidden(&meta) {
                 continue;
             }
@@ -118,28 +147,64 @@ fn scan(root: &Path, prefix: &str, root_id: usize, index: &mut Index, depth: usi
                 name,
                 size: meta.len(),
                 real: item.path(),
-                root: root_id,
             });
         }
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.truncate(out.limit.saturating_sub(out.index.files.len()));
     for entry in &mut entries {
         let virtual_path = format!("{prefix}\\{}", entry.name);
         entry.key = Arc::from(virtual_path.to_lowercase().replace('\\', " "));
-        if index.files.len() < MAX_FILES {
-            index.files.insert(virtual_path, entry.clone());
-        }
+        out.index.files.insert(virtual_path, entry.clone());
     }
-    index.folders.insert(prefix.to_string(), entries);
+    out.index.folders.insert(prefix.to_string(), entries);
     subdirs.sort();
     for (name, path) in subdirs {
-        scan(
-            &path,
-            &format!("{prefix}\\{name}"),
-            root_id,
-            index,
-            depth + 1,
-        );
+        scan(&path, &format!("{prefix}\\{name}"), out, depth + 1);
+    }
+}
+
+fn unused_name(base: &str, used: &mut HashSet<String>) -> String {
+    let mut name = base.to_string();
+    let mut count = 1;
+    while !used.insert(name.to_lowercase()) {
+        count += 1;
+        name = format!("{base} ({count})");
+    }
+    name
+}
+
+fn build_index(roots: &[PathBuf], limit: usize) -> Index {
+    let mut index = Index::default();
+    let mut used = HashSet::new();
+    for root in roots {
+        let Ok(root) = validate_root(root) else {
+            index.unreadable += 1;
+            continue;
+        };
+        if index.roots.contains(&root) {
+            continue;
+        }
+        let base = root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "share".into());
+        let name = unused_name(&base, &mut used);
+        index.roots.push(root.clone());
+        let mut out = Scan {
+            index: &mut index,
+            limit,
+        };
+        scan(&root, &name, &mut out, 0);
+    }
+    index
+}
+
+fn counts_of(index: &Index) -> ShareCounts {
+    ShareCounts {
+        folders: index.folders.len() as u32,
+        files: index.files.len() as u32,
+        unreadable: index.unreadable,
     }
 }
 
@@ -148,48 +213,31 @@ impl SharedIndex {
         Arc::new(Self::default())
     }
 
+    // A ticket taken when the settings are read keeps a slow old scan from replacing a newer one
+    pub fn ticket(&self) -> u64 {
+        self.tickets.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     pub fn rescan(&self, roots: &[PathBuf]) -> ShareCounts {
-        let mut index = Index::default();
-        let mut used = HashMap::<String, usize>::new();
-        for root in roots {
-            let Ok(root) = validate_root(root) else {
-                continue;
-            };
-            if index.roots.contains(&root) {
-                continue;
-            }
-            let base = root
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "share".into());
-            let count = used.entry(base.clone()).or_default();
-            *count += 1;
-            let name = if *count == 1 {
-                base
-            } else {
-                format!("{base} ({count})")
-            };
-            let id = index.roots.len();
-            index.roots.push(root.clone());
-            scan(&root, &name, id, &mut index, 0);
-        }
-        let counts = ShareCounts {
-            folders: index.folders.len() as u32,
-            files: index.files.len() as u32,
+        self.rescan_as(self.ticket(), roots)
+    }
+
+    pub fn rescan_as(&self, ticket: u64, roots: &[PathBuf]) -> ShareCounts {
+        let mut index = build_index(roots, MAX_FILES);
+        index.ticket = ticket;
+        let Ok(mut guard) = self.inner.write() else {
+            return ShareCounts::default();
         };
-        if let Ok(mut guard) = self.inner.write() {
+        if ticket > guard.ticket {
             *guard = index;
         }
-        counts
+        counts_of(&guard)
     }
 
     pub fn counts(&self) -> ShareCounts {
         self.inner
             .read()
-            .map(|index| ShareCounts {
-                folders: index.folders.len() as u32,
-                files: index.files.len() as u32,
-            })
+            .map(|index| counts_of(&index))
             .unwrap_or_default()
     }
 
@@ -197,23 +245,36 @@ impl SharedIndex {
         self.counts().files == 0
     }
 
-    pub fn resolve(&self, virtual_path: &str) -> Option<SharedFile> {
+    pub(crate) fn indexed_path(&self, virtual_path: &str) -> Option<PathBuf> {
         let index = self.inner.read().ok()?;
-        let entry = index.files.get(virtual_path)?;
-        let root = index.roots.get(entry.root)?;
-        let meta = std::fs::symlink_metadata(&entry.real).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let canonical = entry.real.canonicalize().ok()?;
-        if !canonical.starts_with(root) {
+        index
+            .files
+            .get(virtual_path)
+            .map(|entry| entry.real.clone())
+    }
+
+    pub fn resolve(&self, virtual_path: &str) -> Option<SharedFile> {
+        let real = self.indexed_path(virtual_path)?;
+        let meta = std::fs::symlink_metadata(&real).ok()?;
+        if !meta.is_file() || real.canonicalize().ok()? != real {
             return None;
         }
         Some(SharedFile {
             virtual_path: virtual_path.to_string(),
             size: meta.len(),
-            real_path: canonical,
+            real_path: real,
         })
+    }
+
+    pub fn open(&self, virtual_path: &str) -> Option<(File, SharedFile)> {
+        let real = self.indexed_path(virtual_path)?;
+        let (file, size) = crate::handle::open_exact(&real)?;
+        let shared = SharedFile {
+            virtual_path: virtual_path.to_string(),
+            size,
+            real_path: real,
+        };
+        Some((file, shared))
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Vec<RemoteFile> {
@@ -305,6 +366,7 @@ mod tests {
         std::fs::write(root.join("Album One").join("Track 01.flac"), b"aaaa").unwrap();
         std::fs::write(root.join("Album One").join("cover.jpg"), b"jj").unwrap();
         std::fs::write(root.join("Album One").join("half.mp3.part"), b"p").unwrap();
+        std::fs::write(root.join("Album One").join("half.iso.CRDOWNLOAD"), b"p").unwrap();
         std::fs::write(root.join(".secret"), b"s").unwrap();
         std::fs::write(root.join(".hidden").join("x.txt"), b"x").unwrap();
         std::fs::write(root.join("top.txt"), b"t").unwrap();
@@ -370,6 +432,90 @@ mod tests {
         assert!(!parse_shared_list(&index.listing()).unwrap().is_empty());
         index.rescan(&[]);
         assert!(parse_shared_list(&index.listing()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn folder_listings_stop_at_the_file_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Music");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        for name in ["a", "b", "c", "sub/d", "sub/e"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let index = build_index(&[root], 2);
+        assert_eq!(index.files.len(), 2);
+        assert_eq!(index.folders.values().map(Vec::len).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn folders_with_the_same_name_never_share_a_virtual_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots: Vec<PathBuf> = ["a/Music", "b/Music", "c/Music (2)"]
+            .iter()
+            .enumerate()
+            .map(|(at, path)| {
+                let root = dir.path().join(path);
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(root.join(format!("{at}.mp3")), b"x").unwrap();
+                root
+            })
+            .collect();
+        let index = SharedIndex::new();
+        let counts = index.rescan(&roots);
+        assert_eq!((counts.folders, counts.files), (3, 3));
+        assert!(index.resolve("Music\\0.mp3").is_some());
+        assert!(index.resolve("Music (2)\\1.mp3").is_some());
+        assert!(index.resolve("Music (2) (2)\\2.mp3").is_some());
+    }
+
+    #[test]
+    fn a_slow_old_scan_cannot_restore_a_removed_folder() {
+        let (dir, index) = fixture();
+        let older = index.ticket();
+        let newer = index.ticket();
+        index.rescan_as(newer, &[]);
+        let counts = index.rescan_as(older, &[dir.path().join("Music")]);
+        assert_eq!(counts.files, 0);
+        assert!(index.resolve("Music\\top.txt").is_none());
+    }
+
+    #[test]
+    fn folders_that_cannot_be_read_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SharedIndex::new();
+        let counts = index.rescan(&[dir.path().join("missing")]);
+        assert_eq!((counts.files, counts.unreadable), (0, 1));
+    }
+
+    #[test]
+    fn a_directory_swapped_for_a_link_is_not_served() {
+        let (dir, index) = fixture();
+        let album = dir.path().join("Music").join("Album One");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("Track 01.flac"), b"secret").unwrap();
+        assert!(index.open("Music\\Album One\\Track 01.flac").is_some());
+        std::fs::remove_dir_all(&album).unwrap();
+        if !link_directory(&outside, &album) {
+            return;
+        }
+        assert!(index.open("Music\\Album One\\Track 01.flac").is_none());
+        assert!(index.resolve("Music\\Album One\\Track 01.flac").is_none());
+    }
+
+    #[cfg(unix)]
+    fn link_directory(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn link_directory(target: &Path, link: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|output| output.status.success())
     }
 
     #[test]

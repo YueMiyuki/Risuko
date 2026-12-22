@@ -183,23 +183,36 @@ pub fn parse_search_response(payload: &[u8]) -> Result<SearchResponse, SlskError
 pub fn parse_shared_list(payload: &[u8]) -> Result<Vec<RemoteDir>, SlskError> {
     let data = decompress_max(payload, MAX_INFLATED_SHARES)?;
     let mut reader = Reader::new(&data);
-    let mut dirs = read_dirs(&mut reader)?;
+    let mut budget = MAX_DECODED_SHARES;
+    let mut dirs = read_dirs(&mut reader, &mut budget)?;
     if reader.remaining() >= 8 {
         reader.u32()?;
-        dirs.extend(read_dirs(&mut reader).unwrap_or_default());
+        dirs.extend(read_dirs(&mut reader, &mut budget).unwrap_or_default());
     }
     Ok(dirs)
 }
 
-pub fn read_dirs(reader: &mut Reader<'_>) -> Result<Vec<RemoteDir>, SlskError> {
+// Folder names are repeated in every file path, so the inflated size does not bound the result
+const MAX_DECODED_SHARES: usize = 256 << 20;
+const MAX_DECODED_FOLDER: usize = 32 << 20;
+
+fn read_dirs(reader: &mut Reader<'_>, budget: &mut usize) -> Result<Vec<RemoteDir>, SlskError> {
+    let mut spend = |bytes: usize| {
+        *budget = budget
+            .checked_sub(bytes)
+            .ok_or(SlskError::Malformed("the file list is too large"))?;
+        Ok::<_, SlskError>(())
+    };
     let count = reader.count(8)?;
     let mut dirs = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
         let path = reader.str()?;
+        spend(size_of::<RemoteDir>() + path.len())?;
         let files = reader.count(14)?;
         let mut entries = Vec::with_capacity(files.min(4096));
         for _ in 0..files {
             let mut file = read_file_entry(reader)?;
+            spend(size_of::<RemoteFile>() + path.len() + 1 + file.path.len())?;
             file.path = format!("{path}\\{}", file.path);
             entries.push(file);
         }
@@ -216,7 +229,8 @@ pub fn parse_folder_contents(payload: &[u8]) -> Result<(u32, String, Vec<RemoteD
     let mut reader = Reader::new(&data);
     let token = reader.u32()?;
     let folder = reader.str()?;
-    Ok((token, folder, read_dirs(&mut reader)?))
+    let mut budget = MAX_DECODED_FOLDER;
+    Ok((token, folder, read_dirs(&mut reader, &mut budget)?))
 }
 
 pub fn sanitize_component(name: &str) -> String {
@@ -233,7 +247,7 @@ pub fn sanitize_component(name: &str) -> String {
     let cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
     let cleaned = match cleaned.as_str() {
         "" | "." | ".." => return "_".into(),
-        _ => cap_length(&cleaned, MAX_COMPONENT),
+        _ => cap_length(&cap_by(&cleaned, MAX_COMPONENT, |_| 1), MAX_COMPONENT_BYTES),
     };
     if is_reserved_device_name(&cleaned) {
         format!("_{cleaned}")
@@ -243,19 +257,35 @@ pub fn sanitize_component(name: &str) -> String {
 }
 
 pub const MAX_COMPONENT: usize = 120;
+// Leaves room below the 255 byte limit for numbering and the partial file suffix
+pub const MAX_COMPONENT_BYTES: usize = 200;
 
-pub fn cap_length(name: &str, max: usize) -> String {
-    if name.chars().count() <= max {
+pub fn cap_length(name: &str, max_bytes: usize) -> String {
+    cap_by(name, max_bytes, char::len_utf8)
+}
+
+fn cap_by(name: &str, max: usize, measure: fn(char) -> usize) -> String {
+    let size = |text: &str| text.chars().map(measure).sum::<usize>();
+    if size(name) <= max {
         return name.to_string();
     }
     let (stem, extension) = match name.rfind('.') {
-        Some(at) if at > 0 && name.chars().count() - name[..at].chars().count() <= 12 => {
+        Some(at) if at > 0 && name[at..].chars().count() <= 12 && size(&name[at..]) < max => {
             (&name[..at], &name[at..])
         }
         Some(_) | None => (name, ""),
     };
-    let keep = max.saturating_sub(extension.chars().count()).max(1);
-    let stem: String = stem.chars().take(keep).collect();
+    let mut left = max.saturating_sub(size(extension));
+    let stem: String = stem
+        .chars()
+        .take_while(|c| match left.checked_sub(measure(*c)) {
+            Some(rest) => {
+                left = rest;
+                true
+            }
+            None => false,
+        })
+        .collect();
     let capped = format!("{}{extension}", stem.trim_end_matches(['.', ' ']));
     if capped.is_empty() {
         "_".into()
@@ -319,8 +349,28 @@ mod tests {
         let multibyte = "\u{e9}".repeat(300);
         assert_eq!(
             sanitize_component(&multibyte).chars().count(),
-            MAX_COMPONENT
+            MAX_COMPONENT_BYTES / 2
         );
+        let wide = format!("{}.flac", "\u{97f3}".repeat(300));
+        let capped = sanitize_component(&wide);
+        assert!(capped.len() <= MAX_COMPONENT_BYTES, "{}", capped.len());
+        assert!(capped.ends_with("\u{97f3}.flac"));
+        assert!(cap_length(&wide, 8).len() <= 8);
+    }
+
+    #[test]
+    fn repeated_folder_names_cannot_exhaust_memory() {
+        let folder = "d".repeat(60_000);
+        let mut body = Writer::new().u32(1).str(&folder).u32(8);
+        for _ in 0..8 {
+            body = write_file_entry(body, "f", 1, &[]);
+        }
+        let data = body.finish();
+        let mut small = 200_000;
+        assert!(read_dirs(&mut Reader::new(&data), &mut small).is_err());
+        let mut enough = 1 << 20;
+        let dirs = read_dirs(&mut Reader::new(&data), &mut enough).unwrap();
+        assert_eq!(dirs[0].files.len(), 8);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod error;
+mod handle;
 mod peers;
 pub mod session;
 pub mod shares;

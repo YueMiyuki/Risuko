@@ -253,6 +253,9 @@ pub fn detect_uri_protocol_opt(uri: &str) -> Option<&'static str> {
     if lower.starts_with("ed2k:") {
         return Some("ED2K");
     }
+    if lower.starts_with("slsk://") {
+        return Some("Soulseek");
+    }
     if lower.starts_with("adc:")
         || lower.starts_with("adcs:")
         || lower.starts_with("dchub:")
@@ -399,6 +402,10 @@ mod tests {
         assert_eq!(
             detect_uri_protocol_opt("adc://hub.example:1511"),
             Some("ADC / Direct Connect")
+        );
+        assert_eq!(
+            detect_uri_protocol_opt("slsk://bob/Music/a.mp3"),
+            Some("Soulseek")
         );
         assert_eq!(
             detect_uri_protocol_opt("g2:?xt=urn:sha1:abc"),

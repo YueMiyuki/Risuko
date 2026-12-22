@@ -5,8 +5,9 @@ use gpui_kit::base::LogicalStyledExt as _;
 use gpui_kit::component::input::Enter as InputEnter;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::{
-    div, px, uniform_list, AnyElement, Context, Div, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    div, px, relative, uniform_list, AnyElement, Context, Div, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
+    Styled as _,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::bytes_to_size;
@@ -21,7 +22,14 @@ use crate::ui::widgets::{card_box, BtnSize, UiBtn};
 use super::parts::{cell, checkbox, hint, row_shell, slice_rows, with_context_menu};
 use super::{LibraryState, SoulseekView, Target};
 
+#[derive(Debug, Clone, Copy)]
+enum Panes {
+    Beside,
+    Stacked,
+}
+
 const TREE_WIDTH: f32 = 340.0;
+const STACK_BELOW: f32 = 900.0;
 const INDENT: f32 = 14.0;
 
 impl SoulseekView {
@@ -42,16 +50,22 @@ impl SoulseekView {
         &mut self,
         t: &I18n,
         palette: RisukoPalette,
+        width: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
         self.refresh_tree(cx);
+        let panes = if width < px(STACK_BELOW) {
+            Panes::Stacked
+        } else {
+            Panes::Beside
+        };
         v_flex()
             .flex_1()
             .min_h_0()
             .w_full()
             .gap(gap::GROUP)
             .child(self.render_user_bar(t, palette, cx))
-            .child(self.render_library_body(t, palette, cx))
+            .child(self.render_library_body(t, palette, panes, cx))
     }
 
     fn render_user_bar(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
@@ -63,7 +77,7 @@ impl SoulseekView {
             .child(
                 div()
                     .w(px(TREE_WIDTH))
-                    .flex_shrink_0()
+                    .min_w_0()
                     .on_action(cx.listener(|this, ev: &InputEnter, window, cx| {
                         if !ev.secondary && !ev.shift && !this.user.read(cx).is_composing() {
                             cx.stop_propagation();
@@ -84,13 +98,19 @@ impl SoulseekView {
                     }))
                     .render(palette, cx),
             )
-            .child(div().flex_1().child(control_input(&self.filter, palette)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(control_input(&self.filter, palette)),
+            )
     }
 
     fn render_library_body(
         &mut self,
         t: &I18n,
         palette: RisukoPalette,
+        panes: Panes,
         cx: &mut Context<Self>,
     ) -> Div {
         let frame = || card_box(palette).p(px(0.)).min_h_0().overflow_hidden();
@@ -137,7 +157,12 @@ impl SoulseekView {
                 ("folders", &library.folders.len().to_string()),
             ],
         );
-        let tree = frame().w(px(TREE_WIDTH)).flex_shrink_0().child(
+        let tree = match panes {
+            Panes::Stacked => frame().w_full().h(relative(0.4)),
+            Panes::Beside => frame().w(px(TREE_WIDTH)),
+        }
+        .flex_shrink_0()
+        .child(
             div().flex_1().min_h_0().w_full().p(inset::CHIP).child(
                 uniform_list(
                     "slsk-tree",
@@ -167,15 +192,16 @@ impl SoulseekView {
             )
             .child(
                 // Not h_flex: it centres its children, which collapses both lists to no height
-                div()
-                    .flex()
-                    .flex_row_dir(cx)
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .gap(gap::PEER)
-                    .child(tree)
-                    .child(files),
+                match panes {
+                    Panes::Stacked => div().flex().flex_col(),
+                    Panes::Beside => div().flex().flex_row_dir(cx),
+                }
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .gap(gap::PEER)
+                .child(tree)
+                .child(files),
             )
     }
 
@@ -236,14 +262,7 @@ impl SoulseekView {
         let (Some(library), Some(folder)) = (self.library.ready(), self.library_folder) else {
             return Vec::new();
         };
-        let needle = self.tree_key.1.trim().to_lowercase();
-        library.folders[folder]
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| needle.is_empty() || file.name.to_lowercase().contains(&needle))
-            .map(|(at, _)| at)
-            .collect()
+        library.matching_files(folder, &self.tree_key.1)
     }
 
     fn render_library_files(

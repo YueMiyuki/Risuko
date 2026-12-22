@@ -16,6 +16,7 @@ pub mod runtime_policies;
 pub mod search_index;
 pub mod share_service;
 pub mod slsk_ops;
+pub mod slsk_view;
 pub mod stats_timeline;
 pub mod storage;
 pub mod theme;

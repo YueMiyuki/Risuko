@@ -1,3 +1,4 @@
+use risuko_core::slsk_ops::PasswordStore;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -245,16 +246,28 @@ impl PreferencesView {
     fn pick_slsk_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = prompt_directory(cx);
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(path) = paths.into_iter().next() {
-                    let value = path.to_string_lossy().to_string();
-                    let _ = this.update_in(cx, |v, w, cx| {
-                        set_input_value(&v.adv_inputs.slsk_dir, &value, w, cx);
-                    });
+            let picked = match rx.await {
+                Ok(Ok(picked)) => Ok(picked.and_then(|paths| paths.into_iter().next())),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update_in(cx, |v, w, cx| match picked {
+                Ok(Some(path)) => {
+                    set_input_value(&v.adv_inputs.slsk_dir, &path.to_string_lossy(), w, cx);
+                    toast::info(v.core.i18n().t("preferences.slsk-dir-picked"), w, cx);
                 }
-            }
+                Ok(None) => {}
+                Err(error) => toast::error(error, w, cx),
+            });
         })
         .detach();
+    }
+
+    // Anything typed while the keychain was busy is kept
+    fn clear_slsk_password_if(&mut self, was: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.adv_inputs.slsk_password.read(cx).value() == was {
+            set_input_value(&self.adv_inputs.slsk_password, "", window, cx);
+        }
     }
 
     fn save_slsk_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -267,15 +280,27 @@ impl PreferencesView {
             );
             return;
         }
+        let typed = password.clone();
         spawn_core_result(
             &self.core,
             move |c| async move { c.slsk_save_password(&password) },
             window,
             cx,
-            |v, res, w, cx| match res {
-                Ok(()) => {
-                    set_input_value(&v.adv_inputs.slsk_password, "", w, cx);
-                    toast::success(v.core.i18n().t("preferences.slsk-password-saved"), w, cx);
+            move |v, res, w, cx| match res {
+                Ok(store) => {
+                    v.clear_slsk_password_if(&typed, w, cx);
+                    match store {
+                        PasswordStore::Keychain => toast::success(
+                            v.core.i18n().t("preferences.slsk-password-saved"),
+                            w,
+                            cx,
+                        ),
+                        PasswordStore::File => toast::warning(
+                            v.core.i18n().t("preferences.slsk-password-saved-file"),
+                            w,
+                            cx,
+                        ),
+                    }
                 }
                 Err(e) => toast::error(e, w, cx),
             },
@@ -283,14 +308,15 @@ impl PreferencesView {
     }
 
     fn forget_slsk_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.adv_inputs.slsk_password.read(cx).value().to_string();
         spawn_core_result(
             &self.core,
             move |c| async move { c.slsk_forget_password().await },
             window,
             cx,
-            |v, res, w, cx| match res {
+            move |v, res, w, cx| match res {
                 Ok(()) => {
-                    set_input_value(&v.adv_inputs.slsk_password, "", w, cx);
+                    v.clear_slsk_password_if(&typed, w, cx);
                     toast::success(
                         v.core.i18n().t("preferences.slsk-password-forgotten"),
                         w,

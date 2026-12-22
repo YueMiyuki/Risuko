@@ -60,26 +60,55 @@ impl SlskCredentialResolver for VaultSlskResolver {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordStore {
+    Keychain,
+    File,
+}
+
+// Set once a copy sits in the keychain, so forgetting cannot claim more than it removed
+const IN_KEYCHAIN: &str = "keychain";
+
+fn keychain_holds_a_copy(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+        .is_some_and(|value| value.get(IN_KEYCHAIN).and_then(Value::as_bool) == Some(true))
+}
+
+fn write_file(path: &Path, contents: &Value) -> Result<(), String> {
+    with_fallback_lock(path, || {
+        risuko_engine::traits::write_file_atomically_with(
+            path,
+            contents.to_string().as_bytes(),
+            set_owner_only_permissions,
+        )
+    })
+}
+
 pub fn save_password(
     config_dir: &Path,
     vault: &VaultManager,
     password: &str,
-) -> Result<(), String> {
+) -> Result<PasswordStore, String> {
     if password.is_empty() {
         return Err("The Soulseek password cannot be empty".into());
     }
-    let credentials = json!({ "password": password });
     let path = fallback_path(config_dir);
-    if vault.enabled() && vault.put(VAULT_KEY, &credentials).is_ok() {
-        return remove_fallback(&path);
+    if vault.enabled()
+        && vault
+            .put(VAULT_KEY, &json!({ "password": password }))
+            .is_ok()
+    {
+        write_file(&path, &json!({ IN_KEYCHAIN: true }))?;
+        return Ok(PasswordStore::Keychain);
     }
-    with_fallback_lock(&path, || {
-        risuko_engine::traits::write_file_atomically_with(
-            &path,
-            credentials.to_string().as_bytes(),
-            set_owner_only_permissions,
-        )
-    })
+    let mut contents = json!({ "password": password });
+    if keychain_holds_a_copy(&path) {
+        contents[IN_KEYCHAIN] = true.into();
+    }
+    write_file(&path, &contents)?;
+    Ok(PasswordStore::File)
 }
 
 fn remove_fallback(path: &Path) -> Result<(), String> {
@@ -91,11 +120,17 @@ fn remove_fallback(path: &Path) -> Result<(), String> {
 }
 
 pub fn clear_password(config_dir: &Path, vault: &VaultManager) -> Result<(), String> {
-    remove_fallback(&fallback_path(config_dir))?;
+    let path = fallback_path(config_dir);
     if vault.enabled() {
         vault.remove(VAULT_KEY)?;
+    } else if keychain_holds_a_copy(&path) {
+        write_file(&path, &json!({ IN_KEYCHAIN: true }))?;
+        return Err(
+            "The system keychain is unavailable, so the password saved there was not removed"
+                .into(),
+        );
     }
-    Ok(())
+    remove_fallback(&path)
 }
 
 pub fn has_password(config_dir: &Path, vault: &VaultManager) -> bool {
@@ -103,4 +138,33 @@ pub fn has_password(config_dir: &Path, vault: &VaultManager) -> bool {
         return true;
     }
     vault.enabled() && matches!(vault.get(VAULT_KEY), Ok(Some(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_a_keychain_the_password_is_reported_as_stored_in_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = VaultManager::for_test(false);
+        assert_eq!(
+            save_password(dir.path(), &vault, "pw").unwrap(),
+            PasswordStore::File
+        );
+        assert!(has_password(dir.path(), &vault));
+        clear_password(dir.path(), &vault).unwrap();
+        assert!(!has_password(dir.path(), &vault));
+    }
+
+    #[test]
+    fn forgetting_does_not_claim_to_remove_an_unreachable_keychain_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fallback_path(dir.path());
+        std::fs::write(&path, r#"{"keychain":true,"password":"pw"}"#).unwrap();
+        let vault = VaultManager::for_test(false);
+        assert!(clear_password(dir.path(), &vault).is_err());
+        assert!(!has_password(dir.path(), &vault));
+        assert!(clear_password(dir.path(), &vault).is_err(), "still there");
+    }
 }

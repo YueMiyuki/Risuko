@@ -40,6 +40,10 @@ impl PeerLink {
     pub fn send(&self, frame: Vec<u8>) {
         let _ = self.tx.send(frame);
     }
+
+    pub fn is_open(&self) -> bool {
+        !self.closed.is_cancelled()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +72,8 @@ impl From<ListError> for SlskError {
 type ListReply = Result<Vec<RemoteDir>, ListError>;
 
 pub(crate) struct Browse {
+    // A list parsed for an earlier request must not complete a later one
+    generation: u64,
     waiters: Vec<(u64, oneshot::Sender<ListReply>)>,
     stage: BrowseStage,
     receiving_on: Option<u64>,
@@ -86,6 +92,13 @@ impl State {
             .iter()
             .filter(|link| !link.closed.is_cancelled())
             .max_by_key(|link| (link.origin, link.id))
+    }
+
+    fn take_browse(&mut self, user: &str, generation: u64) -> Option<Browse> {
+        if self.browses.get(user)?.generation != generation {
+            return None;
+        }
+        self.browses.remove(user)
     }
 
     fn in_use(&self, user: &str) -> bool {
@@ -229,8 +242,10 @@ impl Inner {
                 MAX_FRAME
             };
             if length > limit {
-                if wanted_list {
-                    self.finish_browse(user, Err(ListError::TooLarge));
+                if let Some(generation) =
+                    wanted_list.then(|| self.browse_generation(user)).flatten()
+                {
+                    self.finish_browse(user, generation, Err(ListError::TooLarge));
                 }
                 return false;
             }
@@ -309,8 +324,16 @@ impl Inner {
         }
     }
 
-    fn finish_browse(&self, user: &str, reply: ListReply) {
-        let Some(browse) = lock(&self.state).browses.remove(user) else {
+    fn browse_generation(&self, user: &str) -> Option<u64> {
+        lock(&self.state)
+            .browses
+            .get(user)
+            .map(|browse| browse.generation)
+    }
+
+    fn finish_browse(&self, user: &str, generation: u64, reply: ListReply) {
+        let browse = lock(&self.state).take_browse(user, generation);
+        let Some(browse) = browse else {
             return;
         };
         for (_, waiter) in browse.waiters {
@@ -319,9 +342,9 @@ impl Inner {
     }
 
     pub fn on_shared_list(self: &Arc<Self>, user: &str, frame: Vec<u8>) {
-        if !lock(&self.state).browses.contains_key(user) {
+        let Some(generation) = self.browse_generation(user) else {
             return;
-        }
+        };
         self.set_stage(user, BrowseStage::Reading);
         let inner = self.clone();
         let user = user.to_string();
@@ -330,7 +353,7 @@ impl Inner {
                 tracing::debug!("[slsk] unreadable share list from {user}: {error}");
                 ListError::Malformed
             });
-            inner.finish_browse(&user, reply);
+            inner.finish_browse(&user, generation, reply);
         });
     }
 
@@ -454,6 +477,7 @@ impl Session {
                 .browses
                 .entry(user.to_string())
                 .or_insert_with(|| Browse {
+                    generation: inner.new_id(),
                     waiters: Vec::new(),
                     stage: BrowseStage::Connecting,
                     receiving_on: None,
@@ -479,4 +503,26 @@ impl Session {
 fn read_u32(data: &[u8], at: usize) -> Option<u32> {
     let bytes = data.get(at..at + 4)?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_list_cannot_complete_a_newer_browse() {
+        let mut state = State::default();
+        state.browses.insert(
+            "bob".into(),
+            Browse {
+                generation: 2,
+                waiters: Vec::new(),
+                stage: BrowseStage::Waiting,
+                receiving_on: None,
+            },
+        );
+        assert!(state.take_browse("bob", 1).is_none());
+        assert!(state.browses.contains_key("bob"));
+        assert!(state.take_browse("bob", 2).is_some());
+    }
 }
