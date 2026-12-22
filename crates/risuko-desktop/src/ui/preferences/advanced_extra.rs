@@ -25,7 +25,8 @@ use crate::ui::widgets::{pill_badge, BtnSize, IconBtn, UiBtn};
 use crate::ui::{control_input, control_select, control_textarea, prompt_directory};
 
 use super::helpers::{
-    cfg_u64, checkbox_row, field_column, fields_row, pref_banner, section_card, SectionHeaderSpec,
+    cfg_u64, checkbox_row, field_column, fields_row, pending_checkbox_row, pref_banner,
+    section_card, SectionHeaderSpec,
 };
 use super::state::{set_input_value, set_textarea_value, PrefModal};
 use super::PreferencesView;
@@ -713,16 +714,16 @@ impl PreferencesView {
     ) -> Div {
         let mut body = v_flex().w_full().gap(gap::BOUND);
         for (group, _) in protocol_handlers::PROTOCOL_GROUPS {
-            let checked = self
-                .default_clients
-                .groups
-                .get(group)
-                .copied()
-                .unwrap_or(false);
+            let id = SharedString::from(format!("proto-{group}"));
+            let title = t.t(&format!("preferences.protocols-{group}"));
+            let Some(checked) = self.default_clients.groups.get(group).copied() else {
+                body = body.child(pending_checkbox_row(id, title, palette));
+                continue;
+            };
             let group_s = group.to_string();
             body = body.child(checkbox_row(
-                SharedString::from(format!("proto-{group}")),
-                t.t(&format!("preferences.protocols-{group}")),
+                id,
+                title,
                 None,
                 checked,
                 palette,
@@ -1219,6 +1220,7 @@ impl PreferencesView {
     ) {
         match protocol_handlers::set_default_client(&group, enabled) {
             Ok(next) => {
+                self.default_clients_seq += 1;
                 self.default_clients = next;
                 let mut off: Vec<String> = self
                     .config
@@ -1245,8 +1247,7 @@ impl PreferencesView {
                     t.t("preferences.protocols-change-failed")
                 };
                 toast::error(msg, window, cx);
-                self.default_clients = protocol_handlers::query_default_clients();
-                cx.notify();
+                self.refresh_default_clients(window, cx);
             }
         }
     }

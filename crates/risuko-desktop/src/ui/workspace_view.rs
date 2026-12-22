@@ -3643,9 +3643,14 @@ fn push_error_toast(
             action_label,
             duration,
             move |w, cx| {
-                if os_services::open_url(&url).is_err() {
-                    toast::error(open_failed.clone(), w, cx);
-                }
+                let url = url.clone();
+                let failed = open_failed.clone();
+                toast::open_off_thread(
+                    move || os_services::open_url(&url).map_err(|_| failed),
+                    |_, _| {},
+                    w,
+                    cx,
+                );
             },
             window,
             cx,

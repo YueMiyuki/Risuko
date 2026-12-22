@@ -14,6 +14,7 @@ use gpui_kit::{
 use risuko_core::cloud_auth::ServerAuthConfig;
 use risuko_core::RisukoCore;
 
+use crate::shell::os_services;
 use crate::ui::motion::swap_content;
 use crate::ui::spacing::gap;
 use crate::ui::theme::{sp, RisukoPalette};
@@ -329,6 +330,34 @@ impl LoginDialogView {
             .into_any_element()
     }
 
+    fn open_github_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.core.github_oauth_url();
+        let failed = self.core.i18n().t("app.open-url-failed");
+        self.step = LoginStep::Email {
+            waiting_github: true,
+        };
+        self.error = None;
+        cx.notify();
+        let opened = cx
+            .background_executor()
+            .spawn(async move { os_services::open_url(&url) });
+        cx.spawn_in(window, async move |this, cx| {
+            if opened.await.is_ok() {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if matches!(this.step, LoginStep::Email { .. }) {
+                    this.step = LoginStep::Email {
+                        waiting_github: false,
+                    };
+                }
+                toast::error(failed, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_email_step(
         &self,
         waiting_github: bool,
@@ -400,14 +429,7 @@ impl LoginDialogView {
                                     .loading(waiting_github)
                                     .disabled(self.busy)
                                     .on_click(cx.listener(|this, _, w, cx| {
-                                        let url = this.core.github_oauth_url();
-                                        if toast::open_url(&url, &this.core.i18n(), w, cx) {
-                                            this.step = LoginStep::Email {
-                                                waiting_github: true,
-                                            };
-                                            this.error = None;
-                                            cx.notify();
-                                        }
+                                        this.open_github_login(w, cx);
                                     }))
                                     .render(palette, cx),
                             ),

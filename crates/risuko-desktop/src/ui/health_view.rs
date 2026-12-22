@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -271,14 +270,17 @@ impl HealthView {
                     .as_ref()
                     .map(|r| r.log_path.trim())
                     .filter(|p| !p.is_empty())
-                    .map(Path::new);
-                let res = match target_path {
-                    Some(p) => os_services::reveal_in_folder(p),
-                    None => os_services::open_path(&self.core.log_dir),
-                };
-                if let Err(e) = res {
-                    toast::error(e, window, cx);
-                }
+                    .map(std::path::PathBuf::from);
+                let log_dir = self.core.log_dir.clone();
+                toast::open_off_thread(
+                    move || match target_path {
+                        Some(p) => os_services::reveal_in_folder(&p),
+                        None => os_services::open_path(&log_dir),
+                    },
+                    |_, _| {},
+                    window,
+                    cx,
+                );
             }
             HealthFixKind::RestartEngine => {
                 if self.restarting_engine {

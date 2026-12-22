@@ -374,14 +374,34 @@ pub fn copy_text(
     success(ok_msg, window, cx);
 }
 
-pub fn open_url(url: &str, t: &I18n, window: &mut Window, cx: &mut App) -> bool {
-    match os_services::open_url(url) {
-        Ok(()) => true,
-        Err(_) => {
-            error(t.t("app.open-url-failed"), window, cx);
-            false
-        }
-    }
+// opening can block for a launcher or a Windows prompt, so it stays off the UI thread
+pub fn open_off_thread(
+    open: impl FnOnce() -> Result<(), String> + Send + 'static,
+    on_opened: impl FnOnce(&mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let opened = cx.background_executor().spawn(async move { open() });
+    window
+        .spawn(cx, async move |cx| {
+            let result = opened.await;
+            let _ = cx.update(|window, cx| match result {
+                Ok(()) => on_opened(window, cx),
+                Err(message) => error(message, window, cx),
+            });
+        })
+        .detach();
+}
+
+pub fn open_url(url: &str, t: &I18n, window: &mut Window, cx: &mut App) {
+    let url = url.to_string();
+    let failed = t.t("app.open-url-failed");
+    open_off_thread(
+        move || os_services::open_url(&url).map_err(|_| failed),
+        |_, _| {},
+        window,
+        cx,
+    );
 }
 
 pub fn open_path(path: &str, task_name: &str, t: &I18n, window: &mut Window, cx: &mut App) {
@@ -390,14 +410,14 @@ pub fn open_path(path: &str, task_name: &str, t: &I18n, window: &mut Window, cx:
         error(t.t("task.file-not-exist"), window, cx);
         return;
     }
-    match os_services::open_path(p) {
-        Ok(()) => info(
-            t.t_args("task.opening-task-message", &[("taskName", task_name)]),
-            window,
-            cx,
-        ),
-        Err(e) => error(e, window, cx),
-    }
+    let p = p.to_path_buf();
+    let opening = t.t_args("task.opening-task-message", &[("taskName", task_name)]);
+    open_off_thread(
+        move || os_services::open_path(&p),
+        move |window, cx| info(opening, window, cx),
+        window,
+        cx,
+    );
 }
 
 pub fn reveal_folder(path: &str, t: &I18n, window: &mut Window, cx: &mut App) {
@@ -411,24 +431,38 @@ pub fn reveal_folder_with_fallback(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let primary = path.trim();
-    let fallback = fallback_dir.map(str::trim).filter(|s| !s.is_empty());
+    let primary = path.trim().to_string();
+    let fallback = fallback_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let missing = t.t("task.file-not-exist");
+    open_off_thread(
+        move || {
+            reveal_either(&primary, fallback.as_deref())
+                .then_some(())
+                .ok_or(missing)
+        },
+        |_, _| {},
+        window,
+        cx,
+    );
+}
+
+fn reveal_either(primary: &str, fallback: Option<&str>) -> bool {
     if !primary.is_empty() {
         let p = Path::new(primary);
         if p.is_absolute()
             && (p.exists() || p.parent().is_some_and(Path::exists))
             && os_services::reveal_in_folder(p).is_ok()
         {
-            return;
+            return true;
         }
     }
-    if let Some(dir) = fallback.filter(|d| *d != primary) {
+    fallback.filter(|d| *d != primary).is_some_and(|dir| {
         let fp = Path::new(dir);
-        if fp.is_absolute() && fp.exists() && os_services::reveal_in_folder(fp).is_ok() {
-            return;
-        }
-    }
-    error(t.t("task.file-not-exist"), window, cx);
+        fp.is_absolute() && fp.exists() && os_services::reveal_in_folder(fp).is_ok()
+    })
 }
 
 pub enum CoreOutcome<T> {
@@ -505,4 +539,57 @@ pub fn spawn_core_result<V, T, F, Fut, H>(
         let _ = this.update_in(cx, |view, window, cx| on_done(view, res, window, cx));
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
+    use risuko_core::i18n::I18n;
+
+    use super::{open_off_thread, open_url, reveal_folder, LastToast};
+
+    #[gpui_kit::test]
+    fn opening_runs_off_the_ui_thread_and_still_toasts_failures(cx: &mut TestAppContext) {
+        let t = I18n::new("en-US");
+        let ran = Arc::new(AtomicBool::new(false));
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| gpui_kit::Empty)
+            })
+            .expect("open window")
+        });
+        let message = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            cx.read(|cx| cx.global::<LastToast>().message.to_string())
+        };
+
+        let flag = ran.clone();
+        cx.update_window(window, |_, window, cx| {
+            let open = move || {
+                flag.store(true, Ordering::SeqCst);
+                Err("launcher failed".to_string())
+            };
+            open_off_thread(open, |_, _| {}, window, cx);
+            assert!(!ran.load(Ordering::SeqCst), "opened on the UI thread");
+        })
+        .expect("open");
+        assert_eq!(message(cx), "launcher failed");
+        assert!(ran.load(Ordering::SeqCst));
+
+        cx.update_window(window, |_, window, cx| {
+            open_url("file:///etc/passwd", &t, window, cx)
+        })
+        .expect("open url");
+        assert_eq!(message(cx), t.t("app.open-url-failed"));
+
+        cx.update_window(window, |_, window, cx| {
+            reveal_folder("/risuko-missing/file", &t, window, cx)
+        })
+        .expect("reveal");
+        assert_eq!(message(cx), t.t("task.file-not-exist"));
+    }
 }

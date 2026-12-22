@@ -12,7 +12,7 @@ pub struct ClipboardWatcherHandle {
     #[cfg(target_os = "macos")]
     stop: Arc<(Mutex<bool>, std::sync::Condvar)>,
     #[cfg(target_os = "linux")]
-    stop: Mutex<Option<clipboard_rs::WatcherShutdown>>,
+    stop: Mutex<Option<LinuxStop>>,
     #[cfg(target_os = "windows")]
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
 }
@@ -34,27 +34,19 @@ impl ClipboardWatcherHandle {
         }
         #[cfg(target_os = "linux")]
         {
-            use clipboard_rs::{ClipboardWatcher, ClipboardWatcherContext};
-            let shutdown = ClipboardWatcherContext::new().ok().and_then(|mut watcher| {
-                let ch = watcher
-                    .add_handler(LinuxClipboardHandler {
-                        core,
-                        bus,
-                        last_seen,
-                    })
-                    .get_shutdown_channel();
-                std::thread::Builder::new()
-                    .name("risuko-clipboard-watch".into())
-                    .spawn(move || {
-                        if linux_watcher_reachable(&watcher) {
-                            watcher.start_watch();
-                        }
-                    })
-                    .ok()
-                    .map(|_| ch)
-            });
+            use wl_clipboard_rs::{paste::Seat, watch};
+
+            let handler = LinuxClipboardHandler {
+                core,
+                bus,
+                last_seen,
+            };
+            let stop = match watch::Watcher::new(watch::ClipboardType::Regular, Seat::Unspecified) {
+                Ok(watcher) => watch_wayland(watcher, handler),
+                Err(_) => watch_with_clipboard_rs(handler),
+            };
             Self {
-                stop: Mutex::new(shutdown),
+                stop: Mutex::new(stop),
             }
         }
         #[cfg(target_os = "windows")]
@@ -81,8 +73,10 @@ impl ClipboardWatcherHandle {
         }
         #[cfg(target_os = "linux")]
         {
-            if let Some(ch) = self.stop.lock().ok().and_then(|mut g| g.take()) {
-                ch.stop();
+            match self.stop.lock().ok().and_then(|mut g| g.take()) {
+                Some(LinuxStop::Events(cancel)) => cancel.cancel(),
+                Some(LinuxStop::ClipboardRs(shutdown)) => shutdown.stop(),
+                None => {}
             }
         }
         #[cfg(target_os = "windows")]
@@ -206,6 +200,75 @@ fn watch_macos(
 }
 
 #[cfg(target_os = "linux")]
+enum LinuxStop {
+    Events(wl_clipboard_rs::watch::CancelHandle),
+    ClipboardRs(clipboard_rs::WatcherShutdown),
+}
+
+#[cfg(target_os = "linux")]
+fn watch_wayland(
+    mut watcher: wl_clipboard_rs::watch::Watcher,
+    handler: LinuxClipboardHandler,
+) -> Option<LinuxStop> {
+    let cancel = watcher.cancel_handle();
+    std::thread::Builder::new()
+        .name("risuko-clipboard-watch".into())
+        .spawn(move || {
+            follow_selection(
+                || match watcher.next_event() {
+                    Ok(event) => event.is_some(),
+                    Err(err) => {
+                        tracing::warn!("Clipboard watch stopped: {err}");
+                        false
+                    }
+                },
+                || handler.read(),
+                |text| {
+                    handle_clipboard_text(&handler.core, &handler.bus, &handler.last_seen, text);
+                },
+            );
+        })
+        .ok()
+        .map(|_| LinuxStop::Events(cancel))
+}
+
+// a clipboard manager re-taking the selection raises an event for unchanged text
+#[cfg(any(target_os = "linux", test))]
+fn follow_selection(
+    mut next_event: impl FnMut() -> bool,
+    mut read: impl FnMut() -> Option<String>,
+    mut on_new: impl FnMut(&str),
+) {
+    let mut last = read();
+    while next_event() {
+        let text = read();
+        if text != last {
+            if let Some(text) = &text {
+                on_new(text);
+            }
+            last = text;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_with_clipboard_rs(handler: LinuxClipboardHandler) -> Option<LinuxStop> {
+    use clipboard_rs::{ClipboardWatcher, ClipboardWatcherContext};
+
+    let mut watcher = ClipboardWatcherContext::new().ok()?;
+    let shutdown = watcher.add_handler(handler).get_shutdown_channel();
+    std::thread::Builder::new()
+        .name("risuko-clipboard-watch".into())
+        .spawn(move || {
+            if linux_watcher_reachable(&watcher) {
+                watcher.start_watch();
+            }
+        })
+        .ok()
+        .map(|_| LinuxStop::ClipboardRs(shutdown))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_watcher_reachable(
     watcher: &clipboard_rs::ClipboardWatcherContext<LinuxClipboardHandler>,
 ) -> bool {
@@ -224,12 +287,19 @@ struct LinuxClipboardHandler {
 }
 
 #[cfg(target_os = "linux")]
+impl LinuxClipboardHandler {
+    fn read(&self) -> Option<String> {
+        self.core
+            .clipboard_watch_enabled()
+            .then(super::os_services::read_clipboard_text)
+            .flatten()
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl clipboard_rs::ClipboardHandler for LinuxClipboardHandler {
     fn on_clipboard_change(&mut self) {
-        if !self.core.clipboard_watch_enabled() {
-            return;
-        }
-        if let Some(text) = super::os_services::read_clipboard_text() {
+        if let Some(text) = self.read() {
             handle_clipboard_text(&self.core, &self.bus, &self.last_seen, &text);
         }
     }
@@ -438,4 +508,34 @@ pub fn clear_prev_focus() {
 pub fn restore_prev_focus() {
     #[cfg(target_os = "macos")]
     prev_focus::restore();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::follow_selection;
+
+    fn prompted(reads: &[Option<&str>]) -> Vec<String> {
+        let events = std::cell::Cell::new(reads.len() - 1);
+        let mut reads = reads.iter();
+        let mut seen = Vec::new();
+        follow_selection(
+            || {
+                let more = events.get() > 0;
+                events.set(events.get().saturating_sub(1));
+                more
+            },
+            || reads.next().copied().flatten().map(str::to_string),
+            |text| seen.push(text.to_string()),
+        );
+        seen
+    }
+
+    #[test]
+    fn selection_events_report_only_new_text() {
+        // the first read is what was there at startup, the rest are one per event
+        let a = Some("a");
+        let b = Some("b");
+        assert_eq!(prompted(&[a, a, b, b, None, b]), ["b", "b"]);
+        assert_eq!(prompted(&[None, a]), ["a"]);
+    }
 }

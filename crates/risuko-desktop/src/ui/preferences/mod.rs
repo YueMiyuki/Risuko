@@ -130,6 +130,7 @@ pub struct PreferencesView {
     pub(super) modal: PrefModal,
     pub(super) cookie_entries: Vec<CookieEntryView>,
     pub(super) default_clients: DefaultProtocolClients,
+    pub(super) default_clients_seq: u64,
     pub(super) sinks: Vec<UploadSinkRecord>,
     pub(super) default_sink_id: Option<String>,
     pub(super) upload_rules: Vec<UploadRule>,
@@ -225,7 +226,8 @@ impl PreferencesView {
             rule_dlg: RuleDialogState::default(),
             modal: PrefModal::None,
             cookie_entries: Vec::new(),
-            default_clients: protocol_handlers::query_default_clients(),
+            default_clients: DefaultProtocolClients::unqueried(),
+            default_clients_seq: 0,
             sinks: Vec::new(),
             default_sink_id: None,
             upload_rules: Vec::new(),
@@ -274,6 +276,28 @@ impl PreferencesView {
                     v.draft.set_flag("open-at-login", enabled);
                     v.original_snapshot
                         .insert("open-at-login".to_string(), json!(enabled));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_default_clients(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.default_clients.supported {
+            return;
+        }
+        self.default_clients_seq += 1;
+        let seq = self.default_clients_seq;
+        cx.spawn_in(window, async move |this, cx| {
+            let next = cx
+                .background_executor()
+                .spawn(async move { protocol_handlers::query_default_clients() })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                // a toggle made since has newer state
+                if v.default_clients_seq == seq {
+                    v.default_clients = next;
                     cx.notify();
                 }
             });
@@ -915,7 +939,7 @@ impl PreferencesView {
         match next {
             PreferenceTab::Advanced => {
                 self.load_cookie_entries(window, cx);
-                self.default_clients = protocol_handlers::query_default_clients();
+                self.refresh_default_clients(window, cx);
             }
             PreferenceTab::Usenet => self.refresh_usenet_cred_statuses(window, cx),
             PreferenceTab::CloudSinks => self.refresh_cloud_sinks_data(window, cx),
@@ -1820,5 +1844,60 @@ mod tests {
             classify_preference_effect(&prev, &json!({ "hide-app-menu": false }), false),
             PreferenceApplyEffect::Live
         );
+    }
+
+    #[gpui_kit::test]
+    fn default_link_handlers_are_queried_only_when_their_tab_opens(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = risuko_core::paths::AppPaths::with_root(dir.path().to_path_buf());
+        let core = RisukoCore::boot_with_paths(paths, false).expect("boot core");
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                let callbacks = PreferencesCallbacks {
+                    on_config_changed: Box::new(|_, _| {}),
+                    on_open_login: Box::new(|_, _| {}),
+                    on_leave_section: Box::new(|_, _, _| {}),
+                };
+                cx.new(|cx| PreferencesView::new(core, window, cx, callbacks))
+            })
+            .expect("open window")
+        });
+        let groups = |cx: &mut gpui_kit::TestAppContext| {
+            cx.run_until_parked();
+            cx.read(|cx| view.read(cx).default_clients.groups.len())
+        };
+        assert_eq!(groups(cx), 0);
+        let expected = cx.read(|cx| {
+            let supported = view.read(cx).default_clients.supported;
+            if supported {
+                protocol_handlers::PROTOCOL_GROUPS.len()
+            } else {
+                0
+            }
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.refresh_default_clients(window, cx);
+                // as a toggle does: the query already running must be dropped
+                v.default_clients_seq += 1;
+            });
+        })
+        .expect("superseded query");
+        assert_eq!(groups(cx), 0);
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.request_tab_switch(PreferenceTab::Advanced, window, cx);
+            });
+        })
+        .expect("open Advanced");
+        assert_eq!(groups(cx), expected);
     }
 }

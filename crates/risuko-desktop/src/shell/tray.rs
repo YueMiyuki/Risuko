@@ -172,7 +172,7 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, show_speedometer: bool) 
         "tray-show" => bus_for_menu.send(ShellCommand::ShowMain),
         "tray-quick-panel" => bus_for_menu.send(ShellCommand::ToggleFlyout),
         "tray-manual" => {
-            let _ = super::os_services::open_url("https://risuko.app/docs");
+            super::os_services::open_url_detached("https://risuko.app/docs");
         }
         "tray-check-updates" => bus_for_menu.send(ShellCommand::CheckForUpdates),
         "tray-task-list" => bus_for_menu.send(ShellCommand::NavigateTasks),

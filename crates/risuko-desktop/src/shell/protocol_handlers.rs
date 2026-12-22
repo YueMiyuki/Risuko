@@ -48,12 +48,22 @@ pub fn ensure_app_scheme_registered() {
     }
 }
 
+impl DefaultProtocolClients {
+    pub fn unqueried() -> Self {
+        Self {
+            supported: platform::supported(),
+            groups: BTreeMap::new(),
+        }
+    }
+}
+
 pub fn query_default_clients() -> DefaultProtocolClients {
     let supported = platform::supported();
+    let is_default = platform::default_check();
     let groups = PROTOCOL_GROUPS
         .iter()
         .map(|(group, schemes)| {
-            let all = supported && schemes.iter().all(|s| platform::is_default(s));
+            let all = supported && schemes.iter().all(|s| is_default(s));
             ((*group).to_string(), all)
         })
         .collect();
@@ -115,6 +125,10 @@ mod platform {
         handlers.iter().map(|h| h.to_string()).collect()
     }
 
+    pub fn default_check() -> fn(&str) -> bool {
+        is_default
+    }
+
     pub fn is_default(scheme: &str) -> bool {
         default_handler(scheme).is_some_and(|h| h.eq_ignore_ascii_case(APP_IDENTIFIER))
     }
@@ -164,6 +178,10 @@ mod platform {
             .ok()
             .and_then(|k| k.get_string("").ok())
             .is_some_and(|cmd| cmd.to_ascii_lowercase().contains(exe_lower))
+    }
+
+    pub fn default_check() -> fn(&str) -> bool {
+        is_default
     }
 
     pub fn is_default(scheme: &str) -> bool {
@@ -538,10 +556,19 @@ mod platform {
         }
     }
 
-    pub fn is_default(scheme: &str) -> bool {
+    fn handles(scheme: &str, ours: &[String]) -> bool {
         let mime = format!("x-scheme-handler/{scheme}");
-        let ours = our_desktop_ids();
         effective_default(&mime).is_some_and(|id| ours.contains(&id))
+    }
+
+    pub fn is_default(scheme: &str) -> bool {
+        handles(scheme, &our_desktop_ids())
+    }
+
+    // finding our desktop ids reads every desktop file, so once serves all the schemes
+    pub fn default_check() -> impl Fn(&str) -> bool {
+        let ours = our_desktop_ids();
+        move |scheme| handles(scheme, &ours)
     }
 
     pub fn set_default(scheme: &str, enabled: bool) -> Result<(), String> {

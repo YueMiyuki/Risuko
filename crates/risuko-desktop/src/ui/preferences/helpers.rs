@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::base::{Disableable as _, LogicalStyledExt as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
@@ -531,6 +531,31 @@ pub fn checkbox_row(
     _cx: &App,
     on_toggle: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> Div {
+    div().w_full().py(inset::CHIP).child(
+        labelled_checkbox(id, title, desc, palette)
+            .cursor_pointer()
+            .checked(checked)
+            .on_click(on_toggle),
+    )
+}
+
+pub fn pending_checkbox_row(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    palette: RisukoPalette,
+) -> Div {
+    div()
+        .w_full()
+        .py(inset::CHIP)
+        .child(labelled_checkbox(id, title, None, palette).disabled(true))
+}
+
+fn labelled_checkbox(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    desc: Option<String>,
+    palette: RisukoPalette,
+) -> Checkbox {
     let label_block = v_flex()
         .flex_1()
         .min_w_0()
@@ -545,15 +570,10 @@ pub fn checkbox_row(
         .when_some(desc, |el, d| {
             el.child(div().text_size(sp(12.)).text_color(palette.text_2).child(d))
         });
-    div().w_full().py(inset::CHIP).child(
-        Checkbox::new(id)
-            .w_full()
-            .gap(gap::GROUP)
-            .cursor_pointer()
-            .checked(checked)
-            .on_click(on_toggle)
-            .child(label_block),
-    )
+    Checkbox::new(id)
+        .w_full()
+        .gap(gap::GROUP)
+        .child(label_block)
 }
 
 pub fn control_row(

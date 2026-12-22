@@ -433,9 +433,13 @@ impl LogInspectorView {
                         UiBtn::new("log-open-folder", t.t("health.fixes.open-log-dir"))
                             .icon(IconName::FolderOpen)
                             .on_click(move |_, window, cx| {
-                                if let Err(e) = os_services::open_path(&log_dir) {
-                                    toast::error(e, window, cx);
-                                }
+                                let dir = log_dir.clone();
+                                toast::open_off_thread(
+                                    move || os_services::open_path(&dir),
+                                    |_, _| {},
+                                    window,
+                                    cx,
+                                );
                             })
                             .render(palette, cx),
                     )

@@ -975,9 +975,13 @@ impl ShareView {
                     .size_px(24., 13.)
                     .tooltip(t.t("task.show-in-folder"))
                     .on_click(move |_, window, cx| {
-                        if let Err(e) = os_services::open_path(Path::new(&dir)) {
-                            toast::error(e, window, cx);
-                        }
+                        let dir = dir.clone();
+                        toast::open_off_thread(
+                            move || os_services::open_path(Path::new(&dir)),
+                            |_, _| {},
+                            window,
+                            cx,
+                        );
                     })
                     .render(palette),
                 )

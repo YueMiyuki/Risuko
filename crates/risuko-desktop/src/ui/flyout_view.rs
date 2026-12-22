@@ -629,10 +629,18 @@ impl FlyoutView {
                         )
                         .tooltip(t.t("task.show-in-folder"))
                         .on_click(move |_, window, cx| {
-                            let p = std::path::Path::new(&path);
-                            if !p.exists() || os_services::open_path(p).is_err() {
-                                toast::error(core.i18n().t("task.file-not-exist"), window, cx);
-                            }
+                            let p = std::path::PathBuf::from(&path);
+                            let missing = core.i18n().t("task.file-not-exist");
+                            toast::open_off_thread(
+                                move || {
+                                    (p.exists() && os_services::open_path(&p).is_ok())
+                                        .then_some(())
+                                        .ok_or(missing)
+                                },
+                                |_, _| {},
+                                window,
+                                cx,
+                            );
                         })
                         .render(palette),
                     );
