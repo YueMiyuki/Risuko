@@ -98,6 +98,7 @@ impl SftpSink {
             maximum_packet_size: 256 * 1024,
             nodelay: true,
             keepalive_interval: Some(Duration::from_secs(30)),
+            preferred: crate::engine::ssh_auth::preferred_algorithms(),
             ..Default::default()
         });
         let addr = format!("{}:{}", self.cfg.host, self.cfg.port);

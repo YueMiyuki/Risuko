@@ -26,6 +26,8 @@ const BUF_SIZE: usize = 64 * 1024;
 const MAX_READ_LEN: usize = 256 * 1024;
 const WRITE_BUF_SIZE: usize = 512 * 1024;
 const SFTP_READ_AHEAD: usize = 64;
+const SFTP_MAX_READ_AHEAD: usize = 256;
+const SFTP_READ_WINDOW: usize = 16 * 1024 * 1024;
 const SFTP_CANCEL_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 
 struct SftpReadChunk {
@@ -70,6 +72,12 @@ fn next_sftp_read_len(file_size: u64, offset: u64, max_len: usize) -> Option<usi
     } else {
         Some(max_len)
     }
+}
+
+fn can_read_more(in_flight: usize, span: u64, max_read_len: usize) -> bool {
+    let depth =
+        (SFTP_READ_WINDOW / max_read_len.max(1)).clamp(SFTP_READ_AHEAD, SFTP_MAX_READ_AHEAD);
+    in_flight < depth && span < (depth * max_read_len) as u64
 }
 
 fn short_read_gap(chunk: &SftpReadChunk, file_size: u64) -> Option<(u64, usize)> {
@@ -150,7 +158,7 @@ where
     let mut reads = FuturesUnordered::new();
     let mut ordered = OrderedChunkBuffer::new(resume_offset);
 
-    while reads.len() < SFTP_READ_AHEAD {
+    while can_read_more(reads.len(), next_read_offset - resume_offset, max_read_len) {
         let Some(len) = next_sftp_read_len(file_size, next_read_offset, max_read_len) else {
             break;
         };
@@ -226,7 +234,13 @@ where
             }
         }
 
-        while !saw_eof && reads.len() < SFTP_READ_AHEAD {
+        while !saw_eof
+            && can_read_more(
+                reads.len(),
+                next_read_offset.saturating_sub(ordered.next_offset),
+                max_read_len,
+            )
+        {
             let Some(len) = next_sftp_read_len(file_size, next_read_offset, max_read_len) else {
                 break;
             };
@@ -321,7 +335,12 @@ pub async fn run_sftp_download(
         throttle: &throttle,
         read_timeout: read_timeout_from_options(options),
     };
-    retry_transient(options, &cancel_token, || sftp_attempt(&job)).await?;
+    retry_transient(options, &cancel_token, &completed, || async {
+        sftp_attempt(&job)
+            .await
+            .inspect_err(|_| speed.store(0, Ordering::Relaxed))
+    })
+    .await?;
 
     crate::engine::http::verify_checksum_option(&output.part_path, options).await?;
     if cancel_token.is_cancelled() {
@@ -377,22 +396,30 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         maximum_packet_size: 256 * 1024,
         nodelay: true,
         keepalive_interval: Some(std::time::Duration::from_secs(30)),
+        preferred: crate::engine::ssh_auth::preferred_algorithms(),
         ..Default::default()
     });
 
     let addr = host_port(&parsed.host, parsed.port);
     let http_proxy = http_proxy_from_options(options)?;
-    let session_result = if let Some(proxy) = http_proxy {
-        let stream = proxy
-            .connect_tcp(&parsed.host, parsed.port)
+    let connect = async {
+        if let Some(proxy) = http_proxy {
+            let stream = proxy
+                .connect_tcp(&parsed.host, parsed.port)
+                .await
+                .map_err(|e| format!("SFTP proxy connect failed: {e}"))?;
+            client::connect_stream(config, stream, TofuHandler::new(addr.clone())).await
+        } else {
+            client::connect(config, &addr, TofuHandler::new(addr.clone())).await
+        }
+        .map_err(|e| format!("SSH connect failed: {e}"))
+    };
+    let mut session = match read_timeout {
+        Some(limit) => tokio::time::timeout(limit, connect)
             .await
-            .map_err(|e| format!("SFTP proxy connect failed: {e}"))?;
-        client::connect_stream(config, stream, TofuHandler::new(addr.clone())).await
-    } else {
-        client::connect(config, &addr, TofuHandler::new(addr.clone())).await
-    }
-    .map_err(|e| format!("SSH connect failed: {e}"));
-    let mut session = session_result?;
+            .map_err(|_| "SSH connect failed: timed out".to_string())??,
+        None => connect.await?,
+    };
 
     let key = match private_key_source.filter(|source| !source.is_empty()) {
         Some(source) => match load_private_key(source, key_passphrase).await {
@@ -886,5 +913,108 @@ mod tests {
             inner.written.is_empty(),
             "newer buffered bytes must not be flushed after a write error"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_reply_stops_the_reads_one_window_ahead() {
+        let requests = std::cell::Cell::new(0);
+        let mut local_file = tokio::io::BufWriter::new(Vec::new());
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+        let result = run_sftp_read_loop(
+            |offset, len| {
+                requests.set(requests.get() + 1);
+                async move {
+                    if offset == 0 {
+                        std::future::pending().await
+                    } else {
+                        Ok(chunk(offset, len, &vec![0u8; len]))
+                    }
+                }
+            },
+            &mut local_file,
+            64 * 1024,
+            0,
+            64,
+            &AtomicU64::new(0),
+            &AtomicU64::new(0),
+            &CancellationToken::new(),
+            &throttle,
+            Some(std::time::Duration::from_secs(60)),
+        )
+        .await;
+
+        assert_eq!(result, Err("SFTP read error: timed out".to_string()));
+        assert_eq!(requests.get(), SFTP_MAX_READ_AHEAD);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn small_reads_are_queued_deeper() {
+        for (max_read_len, depth) in [(64 * 1024, 256), (255 * 1024, 64)] {
+            let requests = std::cell::Cell::new(0);
+            let mut local_file = tokio::io::BufWriter::new(Vec::new());
+            let throttle = Throttle::new(
+                Arc::new(SpeedLimiter::new(0)),
+                Arc::new(SpeedLimiter::new(0)),
+            );
+            let result = run_sftp_read_loop(
+                |_, _| {
+                    requests.set(requests.get() + 1);
+                    std::future::pending()
+                },
+                &mut local_file,
+                64 << 20,
+                0,
+                max_read_len,
+                &AtomicU64::new(0),
+                &AtomicU64::new(0),
+                &CancellationToken::new(),
+                &throttle,
+                Some(std::time::Duration::from_secs(60)),
+            )
+            .await;
+
+            assert_eq!(result, Err("SFTP read error: timed out".to_string()));
+            assert_eq!(requests.get(), depth, "{max_read_len}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_never_sends_its_banner_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let parsed =
+            super::super::parse_ftp_uri(&format!("sftp://127.0.0.1:{port}/file.bin")).unwrap();
+        let options = Map::new();
+        let counter = Arc::new(AtomicU64::new(0));
+        let connections = Arc::new(AtomicU32::new(0));
+        let cancel = CancellationToken::new();
+        let throttle = Throttle::new(
+            Arc::new(SpeedLimiter::new(0)),
+            Arc::new(SpeedLimiter::new(0)),
+        );
+        let job = SftpJob {
+            parsed: &parsed,
+            options: &options,
+            part_path: Path::new("unused.part"),
+            user: "user",
+            password: None,
+            private_key_source: None,
+            key_passphrase: None,
+            total: &counter,
+            completed: &counter,
+            speed: &counter,
+            connections: &connections,
+            cancel_token: &cancel,
+            throttle: &throttle,
+            read_timeout: Some(std::time::Duration::from_secs(60)),
+        };
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(600), sftp_attempt(&job))
+            .await
+            .expect("the connect never gave up");
+        assert_eq!(result, Err("SSH connect failed: timed out".to_string()));
     }
 }

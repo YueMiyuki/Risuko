@@ -20,7 +20,7 @@ const UNSIGNED: &str = "UNSIGNED-PAYLOAD";
 
 const MULTIPART_THRESHOLD: u64 = 128 * 1024 * 1024;
 
-const PART_ATTEMPTS: u32 = 3;
+const PART_ATTEMPTS: u32 = 6;
 
 const DEFAULT_PART_SIZE: u64 = 64 * 1024 * 1024;
 
@@ -246,7 +246,7 @@ impl S3Sink {
 
         parts.sort_by_key(|(pn, _)| *pn);
 
-        self.complete_multipart(url, upload_id, &parts).await?;
+        self.complete_multipart(ctl, url, upload_id, &parts).await?;
         ctl.report(total, total);
         Ok(url.to_string())
     }
@@ -329,14 +329,14 @@ impl S3Sink {
             };
             let sent = part_last.load(Ordering::Relaxed);
             crate::engine::util::atomic_saturating_sub(uploaded, sent);
-            if !retryable || attempt >= PART_ATTEMPTS || ctl.cancel.is_cancelled() {
+            let backoff = retry_delay(attempt).filter(|_| retryable && !ctl.cancel.is_cancelled());
+            let Some(backoff) = backoff else {
                 return Err(UploadError {
                     message: err,
                     retryable,
                 });
-            }
+            };
             tracing::warn!("S3 UploadPart {part_number} attempt {attempt} failed: {err}");
-            let backoff = Duration::from_secs(1 << (attempt - 1));
             tokio::select! {
                 _ = ctl.cancel.cancelled() => return Err(UploadError::fatal("cancelled")),
                 _ = tokio::time::sleep(backoff) => {}
@@ -429,6 +429,37 @@ impl S3Sink {
     }
 
     async fn complete_multipart(
+        &self,
+        ctl: &UploadControl,
+        url: &Url,
+        upload_id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<(), UploadError> {
+        let mut attempt = 1;
+        let mut earlier: Option<UploadError> = None;
+        loop {
+            let error = match self.complete_multipart_once(url, upload_id, parts).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+            // the upload is gone when an earlier request got through and only its answer was lost
+            if error.message.contains("<Code>NoSuchUpload</Code>") {
+                return Err(earlier.unwrap_or(error));
+            }
+            let Some(backoff) = retry_delay(attempt).filter(|_| error.retryable) else {
+                return Err(error);
+            };
+            tracing::warn!("S3 CompleteMultipart attempt {attempt} failed: {error}");
+            tokio::select! {
+                _ = ctl.cancel.cancelled() => return Err(UploadError::fatal("cancelled")),
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            earlier = Some(error);
+            attempt += 1;
+        }
+    }
+
+    async fn complete_multipart_once(
         &self,
         url: &Url,
         upload_id: &str,
@@ -710,6 +741,10 @@ fn epoch_to_ymdhms(secs: u64) -> (i64, u8, u8, u8, u8, u8) {
     let mo = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
     let y = if mo <= 2 { y + 1 } else { y };
     (y, mo, d, h, mi, s)
+}
+
+fn retry_delay(attempt: u32) -> Option<Duration> {
+    (attempt < PART_ATTEMPTS).then(|| Duration::from_secs((1u64 << (attempt - 1)).min(16)))
 }
 
 fn is_retryable_status(code: u16) -> bool {
@@ -1208,5 +1243,107 @@ mod tests {
                 .is_err(),
             "redirect target must not be contacted"
         );
+    }
+
+    #[test]
+    fn a_part_is_tried_six_times_with_a_capped_back_off() {
+        let waits: Vec<u64> = (1..)
+            .map_while(retry_delay)
+            .map(|wait| wait.as_secs())
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16]);
+    }
+
+    async fn upload_with_complete_answers(
+        answers: &'static [(&'static str, &'static str)],
+    ) -> (Result<String, UploadError>, Vec<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(risuko_util::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let server = tokio::spawn(async move {
+            let mut answers = answers.iter();
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let body = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:").map(str::to_string))
+                    .map_or(0, |value| value.trim().parse().unwrap());
+                tokio::io::copy(&mut (&mut socket).take(body), &mut tokio::io::sink())
+                    .await
+                    .unwrap();
+                let line = head.lines().next().unwrap();
+                let method = line.split(' ').next().unwrap().to_string();
+                let (status, body) = if line.contains("uploads=") {
+                    ("200 OK", "<UploadId>id</UploadId>")
+                } else if method == "PUT" {
+                    ("200 OK", "")
+                } else if method == "POST" {
+                    *answers.next().unwrap()
+                } else {
+                    ("204 No Content", "")
+                };
+                seen.lock().push(method);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nETag: \"e\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let local_path = dir.path().join("payload.bin");
+        std::fs::write(&local_path, b"hello").unwrap();
+        let sink = S3Sink::new(cfg(&format!("http://127.0.0.1:{port}"), "bkt", "", true)).unwrap();
+        let (tx, _rx) = tokio::sync::watch::channel(super::super::sink::UploadProgress {
+            uploaded: 0,
+            total: 0,
+        });
+        let ctl = UploadControl {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: tx,
+        };
+        let file = UploadFile {
+            local_path,
+            remote_relative: "file.bin".into(),
+            size: 5,
+        };
+        let result = sink.upload_multipart(&file, &ctl).await;
+        server.abort();
+        let requests = requests.lock().clone();
+        (result, requests)
+    }
+
+    #[tokio::test]
+    async fn a_failed_complete_is_retried_without_sending_the_parts_again() {
+        let (result, requests) = upload_with_complete_answers(&[
+            ("503 Service Unavailable", ""),
+            ("200 OK", "<CompleteMultipartUploadResult/>"),
+        ])
+        .await;
+        result.unwrap();
+        assert_eq!(requests, ["POST", "PUT", "POST", "POST"]);
+    }
+
+    #[tokio::test]
+    async fn an_upload_gone_after_a_lost_answer_reports_the_first_failure() {
+        let (result, requests) = upload_with_complete_answers(&[
+            ("500 Internal Server Error", ""),
+            ("404 Not Found", "<Error><Code>NoSuchUpload</Code></Error>"),
+        ])
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.retryable, "{error}");
+        assert!(error.message.contains("500"), "{error}");
+        assert_eq!(requests, ["POST", "PUT", "POST", "POST", "DELETE"]);
     }
 }
