@@ -95,6 +95,16 @@ pub(crate) fn partial_path_for_uri(uri: &str, dir: &str) -> Option<PathBuf> {
     )))
 }
 
+pub(crate) fn content_for_uri(uri: &str) -> Option<(u64, String)> {
+    if is_gnutella_uri(uri) {
+        let link = parse_gnutella_uri(uri)?;
+        Some((link.file_size, link.urn?))
+    } else {
+        let link = crate::engine::g2::parse_g2_uri(uri)?;
+        Some((link.file_size, link.urn?))
+    }
+}
+
 pub(crate) struct UrnFetch<'a> {
     pub sources: Vec<SourceAddr>,
     pub urn: &'a str,

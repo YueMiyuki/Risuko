@@ -18,8 +18,12 @@ use super::types::{GnutellaError, SourceAddr};
 use crate::engine::blockcheck::{self, BlockChecks, PartFile};
 
 const SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
+const FIRST_CLAIM: u64 = 512 * 1024;
+const MIN_CLAIM: u64 = 256 * 1024;
+const CLAIM_SECONDS: u64 = 15;
 const MAX_WORKERS: usize = 4;
 const MAX_SOURCES: usize = 32;
+const MAX_SEEN_SOURCES: usize = 128;
 const MAX_FAILURES: u32 = 3;
 const MAX_BUSY_REPLIES: u32 = 20;
 const MAX_HEAD: usize = 32 * 1024;
@@ -117,6 +121,7 @@ pub(crate) struct Plan {
     size: u64,
     done: RangeSet,
     busy: Vec<(u64, u64)>,
+    grain: u64,
 }
 
 impl Plan {
@@ -125,7 +130,12 @@ impl Plan {
             size,
             done,
             busy: Vec::new(),
+            grain: 1,
         }
+    }
+
+    pub(crate) fn set_grain(&mut self, block: u64) {
+        self.grain = block.max(1);
     }
 
     pub(crate) fn done(&self) -> &RangeSet {
@@ -142,6 +152,16 @@ impl Plan {
         for &(a, b) in &self.busy {
             taken.insert(a, b);
         }
+        // ending on a hash block leaves one sender to blame for it
+        let cut = |from: u64, limit: u64| {
+            let end = limit.min(from + max);
+            let aligned = end - end % self.grain;
+            if end < limit && aligned > from {
+                aligned
+            } else {
+                end
+            }
+        };
         for (gap_start, gap_end) in taken.gaps(self.size) {
             let start = match at {
                 Some(pos) if pos >= gap_start && pos < gap_end => pos,
@@ -149,7 +169,7 @@ impl Plan {
                 None => gap_start,
             };
             let Some(ranges) = available else {
-                return Some((start, gap_end.min(start + max)));
+                return Some((start, cut(start, gap_end)));
             };
             for &(a, b) in &ranges.0 {
                 let from = start.max(a);
@@ -160,7 +180,7 @@ impl Plan {
                 if at.is_some() && from != start {
                     break;
                 }
-                return Some((from, to.min(from + max)));
+                return Some((from, cut(from, to)));
             }
         }
         None
@@ -175,6 +195,20 @@ impl Plan {
         let found = self.find(max, available, at)?;
         self.busy.push(found);
         Some(found)
+    }
+
+    pub(crate) fn claim_paced(
+        &mut self,
+        rate: Option<u64>,
+        max: u64,
+        available: Option<&RangeSet>,
+        at: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        let want = rate.map_or(FIRST_CLAIM, |rate| {
+            rate.saturating_mul(CLAIM_SECONDS).max(MIN_CLAIM)
+        });
+        let want = (want - want % self.grain).max(self.grain);
+        self.claim(want.min(max), available, at)
     }
 
     pub(crate) fn settle(&mut self, claim: (u64, u64), received: u64) {
@@ -202,6 +236,10 @@ impl Plan {
         self.busy[0] = fresh;
         Some(fresh)
     }
+}
+
+pub(crate) fn rate_since(bytes: u64, since: Instant) -> u64 {
+    (bytes as f64 / since.elapsed().as_secs_f64()) as u64
 }
 
 #[derive(Clone, Copy)]
@@ -269,6 +307,7 @@ struct Source {
     whole_only: bool,
     tree_asked: bool,
     available: Option<RangeSet>,
+    rate: Option<u64>,
 }
 
 impl Source {
@@ -284,6 +323,7 @@ impl Source {
             whole_only: false,
             tree_asked: false,
             available: None,
+            rate: None,
         }
     }
 
@@ -310,6 +350,7 @@ struct Report {
     available: Option<RangeSet>,
     whole_only: bool,
     tree_asked: bool,
+    rate: Option<u64>,
 }
 
 struct View {
@@ -320,6 +361,7 @@ struct View {
     whole_only: bool,
     tree_asked: bool,
     tree_uri: Option<String>,
+    rate: Option<u64>,
 }
 
 struct Held {
@@ -914,6 +956,7 @@ async fn run_worker(
     available: Option<RangeSet>,
     whole_only: bool,
     tree_asked: bool,
+    rate: Option<u64>,
 ) -> Report {
     let mut view = View {
         sender: index as u32,
@@ -923,6 +966,7 @@ async fn run_worker(
         whole_only,
         tree_asked,
         tree_uri: None,
+        rate,
     };
     let exit = work(&shared, &addr, &mut view).await;
     Report {
@@ -933,6 +977,7 @@ async fn run_worker(
         available: view.available,
         whole_only: view.whole_only,
         tree_asked: view.tree_asked,
+        rate: view.rate,
     }
 }
 
@@ -954,14 +999,19 @@ async fn work(shared: &Shared, addr: &SourceAddr, view: &mut View) -> Exit {
             return exit;
         }
         let at = view.whole_only.then_some(0);
-        let claimed = shared
-            .plan()
-            .claim(shared.segment, view.available.as_ref(), at);
+        let claimed =
+            shared
+                .plan()
+                .claim_paced(view.rate, shared.segment, view.available.as_ref(), at);
         let Some(claim) = claimed else {
             return Exit::Idle;
         };
         let mut held = Held { claim, received: 0 };
+        let started = Instant::now();
         let result = transfer(shared, addr, &mut conn, &mut file, &mut held, view).await;
+        if held.received > 0 {
+            view.rate = Some(rate_since(held.received, started));
+        }
         let settled = settle(shared, &mut file, &held, view.sender).await;
         match (result, settled) {
             (Err(Exit::Cancelled), _) => return Exit::Cancelled,
@@ -980,12 +1030,12 @@ pub(crate) async fn prepare(part: &Path, size: u64, urn: &str) -> Result<RangeSe
         _ => None,
     };
     let saved = match tokio::fs::read(map_path_for(part)).await {
-        Ok(bytes) => read_map(&bytes, size, urn),
+        Ok(bytes) => Some(read_map(&bytes, size, urn)),
         Err(_) => None,
     };
     let mut done = RangeSet::default();
     match (existing, saved) {
-        (Some(len), Some(saved)) if len == size => done = saved,
+        (Some(len), Some(Some(saved))) if len == size => done = saved,
         (Some(len), None) if len > 0 && len < size => done.insert(0, len),
         _ => {}
     }
@@ -999,7 +1049,7 @@ pub(crate) async fn prepare(part: &Path, size: u64, urn: &str) -> Result<RangeSe
     Ok(done)
 }
 
-fn read_map(bytes: &[u8], size: u64, urn: &str) -> Option<RangeSet> {
+pub(crate) fn read_map(bytes: &[u8], size: u64, urn: &str) -> Option<RangeSet> {
     let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     if value.get("size")?.as_u64()? != size
         || !value.get("urn")?.as_str()?.eq_ignore_ascii_case(urn)
@@ -1035,8 +1085,9 @@ pub(crate) async fn write_map(part: &Path, size: u64, urn: &str, done: &RangeSet
 }
 
 fn admit(sources: &mut Vec<Source>, from_local: bool, found: Vec<SourceAddr>) {
+    let mut live = sources.iter().filter(|source| !source.dead).count();
     for addr in found {
-        if sources.len() >= MAX_SOURCES {
+        if live >= MAX_SOURCES || sources.len() >= MAX_SEEN_SOURCES {
             return;
         }
         if !addr.wire_safe() || (is_local_host(&addr.host) && !from_local) {
@@ -1047,6 +1098,7 @@ fn admit(sources: &mut Vec<Source>, from_local: bool, found: Vec<SourceAddr>) {
             .any(|source| source.addr.host == addr.host && source.addr.port == addr.port);
         if !known {
             sources.push(Source::new(addr));
+            live += 1;
         }
     }
 }
@@ -1060,6 +1112,7 @@ pub(crate) async fn fetch(
 ) -> Result<PathBuf, GnutellaError> {
     let part_path = part_path_for(req.out_path);
     let done = prepare(&part_path, req.file_size, req.urn).await?;
+    write_map(&part_path, req.file_size, req.urn, &done).await;
     completed.store(done.total(), Ordering::Relaxed);
     let mut saved_total = done.total();
     let shared = Arc::new(Shared {
@@ -1135,6 +1188,7 @@ pub(crate) async fn fetch(
                 source.available.clone(),
                 source.whole_only,
                 source.tree_asked,
+                source.rate,
             ));
         }
         connections.store(running.len() as u32, Ordering::Relaxed);
@@ -1188,6 +1242,7 @@ pub(crate) async fn fetch(
                     source.available = report.available;
                     source.whole_only = report.whole_only;
                     source.tree_asked = report.tree_asked;
+                    source.rate = report.rate;
                     if report.served {
                         source.failures = 0;
                         source.busy_replies = 0;
@@ -1289,6 +1344,7 @@ mod tests {
         have: Option<(u64, u64)>,
         alt: Option<String>,
         busy: usize,
+        busy_at: Option<usize>,
         cut_after: Option<usize>,
         ignore_range: bool,
         gone: bool,
@@ -1416,7 +1472,7 @@ mod tests {
                                 .await;
                             continue;
                         }
-                        if hit < behaviour.busy {
+                        if hit < behaviour.busy || behaviour.busy_at == Some(hit) {
                             let _ = sock
                                 .write_all(
                                     b"HTTP/1.1 503 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n",
@@ -1565,11 +1621,7 @@ mod tests {
 
     #[test]
     fn claims_skip_finished_and_held_bytes_and_respect_what_a_source_has() {
-        let mut plan = Plan {
-            size: 100,
-            done: RangeSet::default(),
-            busy: Vec::new(),
-        };
+        let mut plan = Plan::new(100, RangeSet::default());
         plan.done.insert(0, 10);
         assert_eq!(plan.claim(20, None, None), Some((10, 30)));
         assert_eq!(plan.claim(20, None, None), Some((30, 50)));
@@ -1587,11 +1639,7 @@ mod tests {
 
     #[test]
     fn a_whole_file_reply_restarts_only_when_nothing_else_is_in_flight() {
-        let mut plan = Plan {
-            size: 100,
-            done: RangeSet::default(),
-            busy: Vec::new(),
-        };
+        let mut plan = Plan::new(100, RangeSet::default());
         plan.done.insert(0, 40);
         let mine = plan.claim(20, None, None).unwrap();
         let other = plan.claim(20, None, None).unwrap();
@@ -1663,6 +1711,97 @@ mod tests {
             .map(|i| SourceAddr::n2r(format!("9.9.{}.{}", i / 250, i % 250 + 1), 6346, urn));
         admit(&mut full, false, many.collect());
         assert_eq!(full.len(), MAX_SOURCES);
+    }
+
+    #[test]
+    fn a_claim_is_sized_to_what_the_source_delivers() {
+        const MIB: u64 = 1 << 20;
+        let first = |rate, grain| {
+            let mut plan = Plan::new(64 * MIB, RangeSet::default());
+            plan.set_grain(grain);
+            plan.claim_paced(rate, 4 * MIB, None, None).unwrap().1
+        };
+        assert_eq!(first(None, 1), MIB / 2);
+        assert_eq!(first(Some(5_000), 1), MIB / 4);
+        assert_eq!(first(Some(100_000), 1), 1_500_000);
+        assert_eq!(first(Some(u64::MAX), 1), 4 * MIB);
+        assert_eq!(first(Some(5_000), MIB), MIB);
+        assert_eq!(first(Some(100_000), MIB), MIB);
+        assert_eq!(first(None, 8 * MIB), 4 * MIB);
+    }
+
+    #[test]
+    fn a_claim_ends_on_a_hash_block_where_it_can() {
+        let mut plan = Plan::new(100, RangeSet::default());
+        plan.done.insert(0, 5);
+        plan.set_grain(16);
+        assert_eq!(plan.claim(40, None, None), Some((5, 32)));
+        assert_eq!(plan.claim(40, None, None), Some((32, 64)));
+        assert_eq!(plan.claim(8, None, None), Some((64, 72)));
+        assert_eq!(plan.claim(40, None, None), Some((72, 100)));
+    }
+
+    #[tokio::test]
+    async fn a_source_starts_with_a_small_piece_and_keeps_its_pace_when_asked_again() {
+        const HALF: u64 = 512 * 1024;
+        let data = sample(6 * 1024 * 1024);
+        let servent = serve(
+            data.clone(),
+            Servent {
+                busy_at: Some(1),
+                ..Servent::default()
+            },
+        )
+        .await;
+        let urn = urn_of(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        download(
+            vec![source(&servent, &urn)],
+            &data,
+            &out,
+            SEGMENT_BYTES,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), *data);
+        assert_eq!(
+            servent.ranges(),
+            vec![(0, HALF), (HALF, 9 * HALF), (9 * HALF, 12 * HALF)]
+        );
+    }
+
+    #[test]
+    fn dead_sources_make_room_for_new_ones_up_to_a_limit() {
+        let urn = "urn:sha1:PLSTQHKO5F2F5OJG6DNCKEXNV6YLQ47A";
+        let named = |from: usize, count: usize| {
+            (from..from + count)
+                .map(|i| SourceAddr::n2r(format!("9.9.{}.{}", i / 250, i % 250 + 1), 6346, urn))
+                .collect::<Vec<_>>()
+        };
+        let mut sources = Vec::new();
+        admit(&mut sources, false, named(0, MAX_SOURCES));
+        sources.iter_mut().take(2).for_each(|s| s.dead = true);
+        admit(&mut sources, false, named(0, MAX_SOURCES + 10));
+        assert_eq!(sources.len(), MAX_SOURCES + 2);
+        for round in 1..8 {
+            sources.iter_mut().for_each(|s| s.dead = true);
+            admit(&mut sources, false, named(round * 100, MAX_SOURCES));
+        }
+        assert_eq!(sources.len(), MAX_SEEN_SOURCES);
+    }
+
+    #[tokio::test]
+    async fn a_shorter_partial_of_another_file_is_not_taken_as_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f.bin.part");
+        std::fs::write(&part, [9u8; 8]).unwrap();
+        assert_eq!(prepare(&part, 16, "urn:mine").await.unwrap().total(), 8);
+
+        std::fs::write(&part, [9u8; 8]).unwrap();
+        write_map(&part, 8, "urn:theirs", &RangeSet::default()).await;
+        assert!(prepare(&part, 16, "urn:mine").await.unwrap().is_empty());
     }
 
     #[tokio::test]

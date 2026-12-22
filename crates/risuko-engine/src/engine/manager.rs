@@ -19,7 +19,7 @@ use super::events::{EngineEvent, EventBroadcaster};
 use super::http;
 use super::media;
 use super::options::{json_bool, parse_seed_ratio, parse_seed_time, EngineOptions, SeedGoal};
-use super::part_claim::RESERVED_PARTS_OPTION;
+use super::part_claim::{claim_part, PartClaim, RESERVED_PARTS_OPTION};
 use super::routing::{resolve_routing, strip_part_suffix, TaskRoutingRule};
 use super::session::SessionManager;
 use super::speed_limiter::{parse_speed_limit, SpeedLimiter};
@@ -105,6 +105,15 @@ fn resource_key(uri: &str) -> &str {
 }
 
 async fn reserved_part_paths(tasks: &Arc<RevLock>, gid: &str, uri: Option<&str>) -> Vec<Value> {
+    reserved_part_paths_where(tasks, gid, uri, |_| true).await
+}
+
+async fn reserved_part_paths_where(
+    tasks: &Arc<RevLock>,
+    gid: &str,
+    uri: Option<&str>,
+    counts: impl Fn(&DownloadTask) -> bool,
+) -> Vec<Value> {
     let own = uri.map(resource_key);
     tasks
         .read()
@@ -114,6 +123,7 @@ async fn reserved_part_paths(tasks: &Arc<RevLock>, gid: &str, uri: Option<&str>)
             task.gid != gid
                 && task.uris.first().map(|other| resource_key(other)) != own
                 && !matches!(task.status, TaskStatus::Complete | TaskStatus::Removed)
+                && counts(task)
         })
         .filter_map(|task| {
             let uri = task.uris.first()?;
@@ -150,10 +160,70 @@ fn legacy_partial_path(uri: &str, dir: &str) -> Option<PathBuf> {
     }
 }
 
+fn recorded_ranges(map: &[u8], uri: &str) -> Option<super::gnutella::swarm::RangeSet> {
+    let (size, urn) = if super::adc::is_adc_uri(uri) {
+        super::adc::download::content_for_uri(uri)?
+    } else {
+        super::gnutella::download::content_for_uri(uri)?
+    };
+    super::gnutella::swarm::read_map(map, size, &urn)
+}
+
 async fn foreign_partial(tasks: &Arc<RevLock>, gid: &str, uri: &str, dir: &str) -> Option<PathBuf> {
     let path = legacy_partial_path(uri, dir)?;
-    let reserved = reserved_part_paths(tasks, gid, None).await;
-    (is_reserved(&reserved, &path) && path.exists()).then_some(path)
+    if !path.exists() {
+        return None;
+    }
+    let map = tokio::fs::read(super::gnutella::swarm::map_path_for(&path))
+        .await
+        .ok();
+    let map = map.as_deref();
+    let mine = map.is_some_and(|map| recorded_ranges(map, uri).is_some());
+    let holds_data = |task: &DownloadTask| match map {
+        Some(map) if matches!(task.kind, TaskKind::Adc | TaskKind::Gnutella | TaskKind::G2) => {
+            !mine
+                && task
+                    .uris
+                    .first()
+                    .and_then(|other| recorded_ranges(map, other))
+                    .is_some_and(|done| done.total() > 0)
+        }
+        // eD2K counts only verified parts, so zero does not mean its partial is unused
+        _ => {
+            !task.seeder
+                && (task.completed_length > 0
+                    || task.kind == TaskKind::Ed2k && (!mine || task.status == TaskStatus::Active))
+        }
+    };
+    let reserved = reserved_part_paths_where(tasks, gid, Some(uri), holds_data).await;
+    is_reserved(&reserved, &path).then_some(path)
+}
+
+async fn claim_legacy_part(
+    tasks: &Arc<RevLock>,
+    gid: &str,
+    uri: &str,
+    dir: &str,
+    cancel_token: &CancellationToken,
+) -> Result<Option<PartClaim>, String> {
+    let claim = match legacy_partial_path(uri, dir) {
+        Some(path) => Some(claim_part(&path, cancel_token).await.map_err(|error| {
+            if cancel_token.is_cancelled() {
+                "cancelled".to_string()
+            } else {
+                error
+            }
+        })?),
+        None => None,
+    };
+    // checked under the claim, so a download that just let go of the file is seen
+    match foreign_partial(tasks, gid, uri, dir).await {
+        Some(path) => Err(format!(
+            "{} belongs to another unfinished download",
+            path.display()
+        )),
+        None => Ok(claim),
+    }
 }
 
 async fn worker_startup_aborted(
@@ -3572,20 +3642,11 @@ impl TaskManager {
                 EngineOptions { global: merged }
             };
 
-            let foreign = match kind {
-                TaskKind::Gnutella | TaskKind::G2 => {
-                    foreign_partial(&tasks, &gid, &uri, &dir).await
-                }
-                _ => None,
-            };
+            let claim = claim_legacy_part(&tasks, &gid, &uri, &dir, &counters.cancel_token).await;
             let c = counters.clone();
-            let download_result = if let Some(path) = foreign {
-                Err(format!(
-                    "{} belongs to another unfinished download",
-                    path.display()
-                ))
-            } else {
-                match kind {
+            let download_result = match claim {
+                Err(error) => Err(error),
+                Ok(_claim) => match kind {
                     TaskKind::Adc => {
                         super::adc::run_adc_download(
                             &uri,
@@ -3625,7 +3686,7 @@ impl TaskManager {
                     .await
                     .map_err(|e| e.to_string()),
                     _ => Err("Unsupported protocol".to_string()),
-                }
+                },
             };
 
             finish_task(
@@ -11036,6 +11097,121 @@ mod tests {
         );
         mgr.tasks.write().await[0].status = TaskStatus::Complete;
         assert_eq!(foreign_partial(&mgr.tasks, "gn", uri, &dl).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_partial_belongs_to_the_file_its_map_names() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl = dir.path().to_string_lossy().into_owned();
+        let part = dir.path().join("a.bin.part");
+        let link = |hub: &str, letter: &str| {
+            let tth = letter.repeat(39);
+            format!("adc://{hub}:411/?TTH={tth}&xl=10&dn=a.bin")
+        };
+        let (mine, mirror, theirs) = (link("h", "A"), link("other", "A"), link("h", "B"));
+        let task =
+            |gid: &str, uri: &str| legacy_task(gid, TaskKind::Adc, uri, &dl, TaskStatus::Paused);
+        let mgr = make_test_manager(vec![task("mine", &mine), task("theirs", &theirs)]);
+        let refused = |gid: &'static str, uri: &str| {
+            let (tasks, uri, dl) = (mgr.tasks.clone(), uri.to_string(), dl.clone());
+            async move { foreign_partial(&tasks, gid, &uri, &dl).await.is_some() }
+        };
+        let map = |letter: &str, done: &str| {
+            let urn = format!("urn:tree:tiger:{}", letter.repeat(39));
+            let body = format!(r#"{{"size":10,"urn":"{urn}","done":{done}}}"#);
+            std::fs::write(dir.path().join("a.bin.part.map"), body).unwrap();
+        };
+        std::fs::write(&part, b"0123456789").unwrap();
+
+        assert!(!refused("mine", &mine).await);
+        mgr.tasks.write().await[1].completed_length = 5;
+        assert!(refused("mine", &mine).await);
+
+        map("A", "[[0,5]]");
+        assert!(!refused("mine", &mine).await);
+        assert!(refused("theirs", &theirs).await);
+        mgr.tasks.write().await[1] = task("mirror", &mirror);
+        assert!(!refused("mine", &mine).await);
+        assert!(!refused("mirror", &mirror).await);
+
+        mgr.tasks.write().await[1] = task("theirs", &theirs);
+        map("A", "[]");
+        assert!(!refused("theirs", &theirs).await);
+
+        let ed2k = |status: TaskStatus| {
+            let mut task = ed2k_task_in(dir.path(), "ed2k", status);
+            task.out = "a.bin".into();
+            task
+        };
+        mgr.tasks.write().await[1] = ed2k(TaskStatus::Paused);
+        assert!(!refused("mine", &mine).await);
+        assert!(refused("theirs", &theirs).await);
+        mgr.tasks.write().await[1] = ed2k(TaskStatus::Active);
+        assert!(refused("mine", &mine).await);
+        mgr.tasks.write().await[1].seeder = true;
+        assert!(!refused("theirs", &theirs).await);
+
+        let mut http = make_task("http", TaskStatus::Paused);
+        http.uris = vec!["http://example.com/a.bin".into()];
+        http.dir = dl.clone();
+        mgr.tasks.write().await[1] = http;
+        assert!(!refused("mine", &mine).await);
+        mgr.tasks.write().await[1].completed_length = 5;
+        assert!(refused("mine", &mine).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_legacy_download_waits_for_the_writer_of_its_partial_and_then_refuses() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl = dir.path().to_string_lossy().into_owned();
+        let part = dir.path().join("a.bin.part");
+        let tth = "A".repeat(39);
+        let uri = format!("adc://127.0.0.1:1/?TTH={tth}&xl=10&dn=a.bin");
+        let mgr = make_test_manager(vec![legacy_task(
+            "adc",
+            TaskKind::Adc,
+            &uri,
+            &dl,
+            TaskStatus::Waiting,
+        )]);
+        let _writer = PartClaim::acquire(&part).unwrap();
+
+        mgr.try_start_next().await;
+        for _ in 0..1000 {
+            if mgr.tasks.read().await[0].status == TaskStatus::Error {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let message = mgr.tasks.read().await[0].error_message.clone().unwrap();
+        assert!(message.contains("is already writing"), "{message}");
+        assert!(!part.exists());
+
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let claimed = claim_legacy_part(&mgr.tasks, "adc", &uri, &dl, &stopped).await;
+        assert_eq!(claimed.err().as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn a_legacy_download_checks_the_owner_of_the_partial_once_it_holds_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dl = dir.path().to_string_lossy().into_owned();
+        let link = |letter: &str| format!("adc://h:411/?TTH={}&xl=10&dn=a.bin", letter.repeat(39));
+        let mut owner = legacy_task("owner", TaskKind::Adc, &link("A"), &dl, TaskStatus::Paused);
+        owner.completed_length = 5;
+        let mgr = make_test_manager(vec![owner]);
+        std::fs::write(dir.path().join("a.bin.part"), b"theirs").unwrap();
+        let go = CancellationToken::new();
+
+        let error = claim_legacy_part(&mgr.tasks, "me", &link("B"), &dl, &go).await;
+        assert!(error
+            .err()
+            .unwrap()
+            .contains("belongs to another unfinished download"));
+        let claim = claim_legacy_part(&mgr.tasks, "owner", &link("A"), &dl, &go).await;
+        assert!(claim.unwrap().is_some());
     }
 
     #[test]

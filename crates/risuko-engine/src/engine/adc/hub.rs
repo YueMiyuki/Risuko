@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
@@ -22,12 +21,6 @@ pub(super) struct Identity {
 }
 
 impl Identity {
-    pub fn for_this_run() -> Self {
-        static PRIVATE_ID: OnceLock<[u8; HASH_LEN]> = OnceLock::new();
-        let pid = *PRIVATE_ID.get_or_init(rand::random);
-        Self::new(pid)
-    }
-
     pub fn new(pid: [u8; HASH_LEN]) -> Self {
         Self {
             pid,

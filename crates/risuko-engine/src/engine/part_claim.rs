@@ -125,7 +125,7 @@ fn part_reserved_elsewhere(options: &Map<String, Value>, part_path: &Path) -> bo
             })
 }
 
-async fn claim_part(
+pub(crate) async fn claim_part(
     part_path: &Path,
     cancel_token: &CancellationToken,
 ) -> Result<PartClaim, String> {
