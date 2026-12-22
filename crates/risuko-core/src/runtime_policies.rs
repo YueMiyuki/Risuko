@@ -26,6 +26,7 @@ const SHUTDOWN_COUNTDOWN_SECS: u32 = 60;
 const LOW_SPEED_RECOVER_COOLDOWN_MS: u64 = 30_000;
 const SESSION_SAVE_DEBOUNCE_MS: u64 = 250;
 const PAUSE_NOTICE_COALESCE_MS: u64 = 400;
+const LIST_CHANGE_COALESCE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -183,6 +184,7 @@ pub struct RuntimePolicies {
     saw_active_task: AtomicBool,
     last_active: AtomicBool,
     last_downloading: AtomicBool,
+    list_change_pending: AtomicBool,
 }
 
 impl RuntimePolicies {
@@ -221,6 +223,7 @@ impl RuntimePolicies {
             saw_active_task: AtomicBool::new(false),
             last_active: AtomicBool::new(false),
             last_downloading: AtomicBool::new(false),
+            list_change_pending: AtomicBool::new(false),
         })
     }
 
@@ -245,6 +248,19 @@ impl RuntimePolicies {
 
     pub fn emit(&self, event: CoreEvent) {
         let _ = self.tx.send(event);
+    }
+
+    fn notify_task_list_changed(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        if self.list_change_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(LIST_CHANGE_COALESCE).await;
+            // Cleared before the emit, so a change made during it gets its own event
+            this.list_change_pending.store(false, Ordering::SeqCst);
+            this.emit(CoreEvent::TaskListChanged);
+        });
     }
 
     pub fn mark_ui_pause(&self, gid: &str) {
@@ -505,7 +521,6 @@ impl RuntimePolicies {
                         "downloadSpeed".into(),
                         "uploadSpeed".into(),
                         "seeder".into(),
-                        "bittorrent".into(),
                         "usenetStage".into(),
                     ])
                     .await
@@ -615,6 +630,10 @@ impl RuntimePolicies {
         let mut accum = self.stats_accum.lock().unwrap_or_else(|e| e.into_inner());
         accum.current_minute = minute;
         accum.current_month = month;
+        let sampled: HashSet<&str> = tasks
+            .iter()
+            .filter_map(|task| task.get("gid").and_then(Value::as_str))
+            .collect();
 
         for task in tasks {
             let Some(gid) = task.get("gid").and_then(Value::as_str) else {
@@ -639,10 +658,12 @@ impl RuntimePolicies {
 
             if !hist_map.contains_key(gid) {
                 order.push_back(gid.to_string());
-                if order.len() > MAX_SPEED_HISTORY_GIDS {
-                    if let Some(evicted) = order.pop_front() {
-                        hist_map.remove(&evicted);
-                    }
+                while order.len() > MAX_SPEED_HISTORY_GIDS {
+                    let idle = order.iter().position(|g| !sampled.contains(g.as_str()));
+                    let Some(evicted) = idle.and_then(|at| order.remove(at)) else {
+                        break;
+                    };
+                    hist_map.remove(&evicted);
                 }
             }
             let hist = hist_map.entry(gid.to_string()).or_default();
@@ -882,7 +903,7 @@ impl RuntimePolicies {
                     }
                 }
                 self.ensure_active_sampler(rt);
-                self.emit(CoreEvent::TaskListChanged);
+                self.notify_task_list_changed(rt);
             }
             "engine:download-pause" => {
                 self.schedule_session_save(rt);
@@ -890,6 +911,7 @@ impl RuntimePolicies {
                 if user_initiated || gid.is_empty() {
                     let this = self.clone();
                     let gid_clone = gid.clone();
+                    let rt_handle = rt.clone();
                     rt.spawn(async move {
                         let name = fetch_task_name(&gid_clone)
                             .await
@@ -900,10 +922,10 @@ impl RuntimePolicies {
                             user_initiated: true,
                             count: 1,
                         });
-                        this.emit(CoreEvent::TaskListChanged);
+                        this.notify_task_list_changed(&rt_handle);
                     });
                 } else {
-                    self.emit(CoreEvent::TaskListChanged);
+                    self.notify_task_list_changed(rt);
                     if let Ok(mut list) = self.paused_elsewhere.lock() {
                         list.push(gid);
                     }
@@ -1000,7 +1022,7 @@ impl RuntimePolicies {
                         }
                     });
                 }
-                self.emit(CoreEvent::TaskListChanged);
+                self.notify_task_list_changed(rt);
             }
             "engine:download-complete" | "engine:bt-download-complete" => {
                 let seeded = payload
@@ -1019,13 +1041,13 @@ impl RuntimePolicies {
                             if let Some(mgr) = engine::get_manager().await {
                                 let _ = mgr.save_session().await;
                             }
-                            this.emit(CoreEvent::TaskListChanged);
+                            this.notify_task_list_changed(&rt_handle);
                             this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                             return;
                         }
                     } else {
                         if !seeded {
-                            this.emit(CoreEvent::TaskListChanged);
+                            this.notify_task_list_changed(&rt_handle);
                             return;
                         }
                         let newly_inserted = this
@@ -1034,7 +1056,7 @@ impl RuntimePolicies {
                             .map(|mut set| set.insert(gid.clone()))
                             .unwrap_or(true);
                         if !newly_inserted {
-                            this.emit(CoreEvent::TaskListChanged);
+                            this.notify_task_list_changed(&rt_handle);
                             return;
                         }
                     }
@@ -1055,7 +1077,7 @@ impl RuntimePolicies {
                         folder_path: folder,
                         seeded: is_bt_event && seeded,
                     });
-                    this.emit(CoreEvent::TaskListChanged);
+                    this.notify_task_list_changed(&rt_handle);
                     if !is_bt_event {
                         this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                     }
@@ -1093,7 +1115,7 @@ impl RuntimePolicies {
                                 task_name: name,
                                 retried,
                             });
-                            this.emit(CoreEvent::TaskListChanged);
+                            this.notify_task_list_changed(&rt_handle);
                             return;
                         }
                         this.emit(CoreEvent::DownloadError {
@@ -1104,7 +1126,7 @@ impl RuntimePolicies {
                             will_retry: false,
                             usenet_repair_failure,
                         });
-                        this.emit(CoreEvent::TaskListChanged);
+                        this.notify_task_list_changed(&rt_handle);
                         return;
                     }
                     let will_retry = this.maybe_schedule_auto_retry(
@@ -1121,14 +1143,14 @@ impl RuntimePolicies {
                         will_retry,
                         usenet_repair_failure,
                     });
-                    this.emit(CoreEvent::TaskListChanged);
+                    this.notify_task_list_changed(&rt_handle);
                     if !will_retry {
                         this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                     }
                 });
             }
             _ => {
-                self.emit(CoreEvent::TaskListChanged);
+                self.notify_task_list_changed(rt);
             }
         }
     }
@@ -1932,6 +1954,44 @@ mod tests {
         });
         let (en2, _, _, _) = resolve_completion_script_options(global, Some(&disabled_opts));
         assert!(!en2);
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_engine_events_changes_the_list_once_and_later_ones_still_arrive() {
+        let (_tmp, policies) = make_policies(json!({}));
+        let rt = tokio::runtime::Handle::current();
+        let mut events = policies.subscribe();
+
+        for _ in 0..2 {
+            for _ in 0..100 {
+                policies.handle_engine_event(&rt, "engine:task-list-changed", json!({}));
+            }
+            tokio::time::sleep(LIST_CHANGE_COALESCE * 4).await;
+            assert!(matches!(events.try_recv(), Ok(CoreEvent::TaskListChanged)));
+            assert!(events.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn speed_history_builds_up_for_more_tasks_than_the_cap() {
+        let (_tmp, policies) = make_policies(json!({}));
+        let tasks: Vec<Value> = (0..MAX_SPEED_HISTORY_GIDS + 50)
+            .map(|i| json!({ "gid": format!("g{i}"), "kind": "http", "downloadSpeed": "1" }))
+            .collect();
+
+        policies.record_active_samples(&tasks).await;
+        policies.record_active_samples(&tasks).await;
+        for i in 0..tasks.len() {
+            assert_eq!(policies.get_speed_history(&format!("g{i}")).0.len(), 2);
+        }
+
+        let newcomer = [json!({ "gid": "new", "kind": "http" })];
+        policies.record_active_samples(&newcomer).await;
+        assert_eq!(
+            policies.speed_history.lock().unwrap().len(),
+            MAX_SPEED_HISTORY_GIDS
+        );
+        assert_eq!(policies.get_speed_history("new").0.len(), 1);
     }
 
     #[tokio::test]

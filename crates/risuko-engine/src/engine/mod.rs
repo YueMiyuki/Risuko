@@ -49,7 +49,7 @@ pub(crate) mod gnutella;
 mod p2p_tests;
 
 pub use headless_policy::{is_permanent_error, task_path_from_status};
-pub use part_claim::is_part_claimed;
+pub use part_claim::{is_part_claimed, PathClaims};
 pub use session::SESSION_FILENAME;
 
 pub const USER_AGENT: &str = concat!("Risuko/", env!("CARGO_PKG_VERSION"));

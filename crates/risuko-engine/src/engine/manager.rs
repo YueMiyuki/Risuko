@@ -2976,54 +2976,31 @@ impl TaskManager {
         self.enqueue(task).await
     }
 
-    pub async fn is_path_claimed_by_other_task(&self, exclude_gid: &str, path: &Path) -> bool {
-        fn strip_part(s: &str) -> Option<&str> {
-            #[cfg(any(target_os = "macos", windows))]
-            {
-                let cut = s.len().checked_sub(5)?;
-                s.get(cut..)
-                    .filter(|tail| tail.eq_ignore_ascii_case(".part"))
-                    .map(|_| &s[..cut])
-            }
-            #[cfg(not(any(target_os = "macos", windows)))]
-            {
-                s.strip_suffix(".part")
-            }
-        }
-        let target_key = super::part_claim::normalized_path_key(path);
-        let target_str = path.to_string_lossy();
-        let target_stem_key = strip_part(&target_str)
-            .map(|stem| super::part_claim::normalized_path_key(Path::new(stem)));
+    pub async fn paths_of_other_unfinished_tasks(&self, exclude_gids: &[String]) -> Vec<String> {
+        let exclude: HashSet<&str> = exclude_gids.iter().map(String::as_str).collect();
         let tasks = self.tasks.read().await;
-        tasks.iter().any(|t| {
-            if t.gid == exclude_gid
-                || matches!(
-                    t.status,
-                    TaskStatus::Complete | TaskStatus::Error | TaskStatus::Removed
-                )
-            {
-                return false;
-            }
-            t.files.iter().any(|f| {
-                let fp = f.path.trim();
-                if fp.is_empty() {
-                    return false;
-                }
-                let cand_key = super::part_claim::normalized_path_key(Path::new(fp));
-                if cand_key == target_key {
-                    return true;
-                }
-                if target_stem_key
-                    .as_ref()
-                    .is_some_and(|stem| cand_key == *stem)
-                {
-                    return true;
-                }
-                strip_part(fp).is_some_and(|stem| {
-                    super::part_claim::normalized_path_key(Path::new(stem)) == target_key
-                })
+        tasks
+            .iter()
+            .filter(|t| {
+                !exclude.contains(t.gid.as_str())
+                    && !matches!(
+                        t.status,
+                        TaskStatus::Complete | TaskStatus::Error | TaskStatus::Removed
+                    )
             })
-        })
+            .flat_map(|t| t.files.iter())
+            .map(|f| f.path.trim())
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(test)]
+    async fn is_path_claimed_by_other_task(&self, exclude_gid: &str, path: &Path) -> bool {
+        let others = self
+            .paths_of_other_unfinished_tasks(&[exclude_gid.to_string()])
+            .await;
+        super::part_claim::PathClaims::new(others).claims(path)
     }
 
     pub fn try_acquire_usenet_profile_connection(
@@ -6249,6 +6226,19 @@ impl TaskManager {
 
     pub async fn tell_status(&self, gid: &str, keys: &[String]) -> Result<Value, String> {
         let mask = super::task::RpcKeyMask::from_keys(keys);
+        self.tell_status_masked(gid, mask).await
+    }
+
+    pub async fn tell_status_detail(&self, gid: &str) -> Result<Value, String> {
+        let mask = super::task::RpcKeyMask::without_usenet_articles();
+        self.tell_status_masked(gid, mask).await
+    }
+
+    async fn tell_status_masked(
+        &self,
+        gid: &str,
+        mask: super::task::RpcKeyMask,
+    ) -> Result<Value, String> {
         let tasks = self.tasks.read().await;
         self.tasks
             .find_task(&tasks, gid)
@@ -9770,6 +9760,19 @@ mod tests {
                 });
         task.status = status;
         task
+    }
+
+    #[tokio::test]
+    async fn task_detail_leaves_the_usenet_article_list_out() {
+        let task = usenet_task_with_segments("ugid", TaskStatus::Paused);
+        let mgr = make_test_manager(vec![task]);
+
+        let detail = mgr.tell_status_detail("ugid").await.unwrap();
+        let full = mgr.tell_status("ugid", &[]).await.unwrap();
+
+        assert!(detail.get("usenet").is_none());
+        assert_eq!(detail["kind"], "usenet");
+        assert!(full.get("usenet").is_some());
     }
 
     #[test]

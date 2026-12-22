@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const TEMP_DOWNLOAD_SUFFIX: &str = ".part";
+const TRASH_CHUNK: usize = 200;
 const MAX_TORRENT_PREVIEW_FILES: usize = 2_000;
 const MAX_TORRENT_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_TORRENT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -328,23 +329,22 @@ pub fn rename_part_file(from_path: &str) -> Result<Option<String>, String> {
     Ok(Some(to.to_string_lossy().into_owned()))
 }
 
-fn delete_or_trash_path(p: &Path) -> Result<bool, String> {
-    if !p.exists() {
-        return Ok(false);
-    }
+pub(crate) fn remove_paths(paths: &[PathBuf]) -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     {
-        trash::delete(p).map_err(|e| e.to_string())?;
+        trash::delete_all(paths).map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "android")]
     {
-        if p.is_dir() {
-            std::fs::remove_dir_all(p).map_err(|e| e.to_string())?;
-        } else {
-            std::fs::remove_file(p).map_err(|e| e.to_string())?;
+        for p in paths {
+            if p.is_dir() {
+                std::fs::remove_dir_all(p).map_err(|e| e.to_string())?;
+            } else {
+                std::fs::remove_file(p).map_err(|e| e.to_string())?;
+            }
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 pub fn remove_download_sidecars(path: &str) {
@@ -379,38 +379,87 @@ pub fn remove_download_sidecars(path: &str) {
     }
 }
 
-pub fn trash_item_sync(path: &str) -> Result<bool, String> {
-    trash_task_file(path, true, |_| false)
-}
-
-pub fn trash_task_file(
-    path: &str,
-    allow_clean_file: bool,
+pub(crate) fn trash_task_files(
+    targets: &[(&str, bool)],
     is_part_busy: impl Fn(&Path) -> bool,
-) -> Result<bool, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Ok(false);
-    }
-    let clean = strip_temp_download_suffix(trimmed).unwrap_or_else(|| trimmed.to_string());
-    let part = format!("{clean}{TEMP_DOWNLOAD_SUFFIX}");
-    let part_path = Path::new(&part);
-    let part_busy = is_part_busy(part_path);
+    mut remove: impl FnMut(&[PathBuf]) -> Result<(), String>,
+) -> Vec<Result<bool, String>> {
+    let paths: Vec<Option<(Option<PathBuf>, PathBuf)>> = targets
+        .iter()
+        .map(|&(path, allow_clean_file)| {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let clean = strip_temp_download_suffix(trimmed).unwrap_or_else(|| trimmed.to_string());
+            let part = PathBuf::from(format!("{clean}{TEMP_DOWNLOAD_SUFFIX}"));
+            Some((allow_clean_file.then(|| PathBuf::from(clean)), part))
+        })
+        .collect();
 
-    let mut existed = false;
-    if allow_clean_file
-        && !is_part_busy(Path::new(&clean))
-        && delete_or_trash_path(Path::new(&clean))?
-    {
-        existed = true;
+    let mut seen = HashSet::new();
+    let wanted: Vec<&PathBuf> = paths
+        .iter()
+        .flatten()
+        .flat_map(|(clean, part)| clean.iter().chain([part]))
+        .filter(|path| seen.insert(*path))
+        .collect();
+    let mut removed = HashSet::new();
+    let mut kept_busy = HashSet::new();
+    let mut failed = HashMap::new();
+    let mut wanted = wanted.into_iter();
+    loop {
+        let batch: Vec<PathBuf> = wanted
+            .by_ref()
+            .filter(|&path| {
+                if is_part_busy(path) {
+                    kept_busy.insert(path);
+                    return false;
+                }
+                path.exists()
+            })
+            .take(TRASH_CHUNK)
+            .cloned()
+            .collect();
+        if batch.is_empty() {
+            break;
+        }
+        if remove(&batch).is_ok() {
+            removed.extend(batch);
+            continue;
+        }
+        for path in batch {
+            if is_part_busy(&path) {
+                continue;
+            }
+            match path.exists().then(|| remove(std::slice::from_ref(&path))) {
+                Some(Err(e)) => {
+                    failed.insert(path, e);
+                }
+                _ => {
+                    removed.insert(path);
+                }
+            }
+        }
     }
-    if part != clean && !part_busy && delete_or_trash_path(part_path)? {
-        existed = true;
-    }
-    if !part_busy {
-        remove_download_sidecars(trimmed);
-    }
-    Ok(existed)
+
+    targets
+        .iter()
+        .zip(&paths)
+        .map(|(&(path, _), pair)| {
+            let Some((clean, part)) = pair else {
+                return Ok(false);
+            };
+            let mut own = clean.iter().chain([part]);
+            if let Some(e) = own.clone().find_map(|p| failed.get(p)) {
+                return Err(e.clone());
+            }
+            if !kept_busy.contains(part) && !is_part_busy(part) {
+                remove_download_sidecars(path.trim());
+            }
+            Ok(own.any(|p| removed.contains(p)))
+        })
+        .collect()
 }
 
 pub fn prune_empty_dirs(dirs: &[PathBuf]) {
@@ -430,7 +479,7 @@ fn extract_magnet_btih(uri: &str) -> Option<String> {
     token.parse::<risuko_bt::Id20>().ok().map(|id| id.to_hex())
 }
 
-pub fn cleanup_torrent_sidecars_for_task(task: &Value) -> u32 {
+pub(crate) fn torrent_sidecar_candidates(task: &Value) -> Vec<PathBuf> {
     let mut dirs = BTreeSet::new();
     if let Some(dir) = task.get("dir").and_then(Value::as_str) {
         let trimmed = dir.trim();
@@ -473,37 +522,37 @@ pub fn cleanup_torrent_sidecars_for_task(task: &Value) -> u32 {
             }
         }
     }
-    if dirs.is_empty() || hashes.is_empty() {
-        return 0;
+    let mut candidates = Vec::new();
+    for base in &dirs {
+        for hash in &hashes {
+            candidates.push(base.join(format!("{hash}.torrent")));
+            candidates.push(base.join(format!("[metadata]{hash}.torrent")));
+        }
     }
-    let mut removed = 0u32;
+    candidates
+}
+
+pub(crate) fn trash_torrent_sidecars(
+    candidates: &[PathBuf],
+    mut remove: impl FnMut(&[PathBuf]) -> Result<(), String>,
+) {
     for delay_ms in [0u64, 250, 500] {
         if delay_ms > 0 {
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
-        let mut any_failed = false;
-        for base in &dirs {
-            for hash in &hashes {
-                for candidate in [
-                    base.join(format!("{hash}.torrent")),
-                    base.join(format!("[metadata]{hash}.torrent")),
-                ] {
-                    if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file())
-                    {
-                        match trash_item_sync(&candidate.to_string_lossy()) {
-                            Ok(true) => removed += 1,
-                            Ok(false) => {}
-                            Err(_) => any_failed = true,
-                        }
-                    }
-                }
-            }
-        }
-        if !any_failed {
+        let present: Vec<String> = candidates
+            .iter()
+            .filter(|c| std::fs::symlink_metadata(c).is_ok_and(|m| m.file_type().is_file()))
+            .map(|c| c.to_string_lossy().into_owned())
+            .collect();
+        let targets: Vec<_> = present.iter().map(|p| (p.as_str(), true)).collect();
+        if trash_task_files(&targets, |_| false, &mut remove)
+            .iter()
+            .all(Result::is_ok)
+        {
             break;
         }
     }
-    removed
 }
 
 pub fn inspect_torrent_metadata(bytes: &[u8], fallback: &str) -> Result<(bool, String), String> {
@@ -903,8 +952,19 @@ mod tests {
         assert!(!chunks.exists());
     }
 
+    fn trash_one(path: &Path, allow_clean_file: bool, busy: impl Fn(&Path) -> bool) -> bool {
+        let remove = |paths: &[PathBuf]| {
+            for path in paths {
+                std::fs::remove_file(path).unwrap();
+            }
+            Ok(())
+        };
+        let path = path.to_string_lossy();
+        trash_task_files(&[(&path, allow_clean_file)], busy, remove).remove(0) == Ok(true)
+    }
+
     #[test]
-    fn trash_item_sync_removes_part_and_sidecars_from_clean_path() {
+    fn trash_removes_part_and_sidecars_from_clean_path() {
         let dir = tempfile::tempdir().unwrap();
         let clean = dir.path().join("video.mp4");
         let part = dir.path().join("video.mp4.part");
@@ -918,7 +978,7 @@ mod tests {
         std::fs::write(&chunks, b"chunks").unwrap();
         std::fs::write(&resume, b"resume").unwrap();
 
-        let removed = trash_item_sync(&clean.to_string_lossy()).unwrap();
+        let removed = trash_one(&clean, true, |_| false);
         assert!(removed);
         assert!(!part.exists());
         assert!(!chunks.exists());
@@ -926,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn trash_item_sync_removes_completed_file_and_sidecars_from_part_path() {
+    fn trash_removes_completed_file_and_sidecars_from_part_path() {
         let dir = tempfile::tempdir().unwrap();
         let clean = dir.path().join("archive.zip");
         let part = dir.path().join("archive.zip.part");
@@ -940,7 +1000,7 @@ mod tests {
         std::fs::write(&chunks, b"stale").unwrap();
         std::fs::write(&resume, b"stale").unwrap();
 
-        let removed = trash_item_sync(&part.to_string_lossy()).unwrap();
+        let removed = trash_one(&part, true, |_| false);
         assert!(removed);
         assert!(!clean.exists());
         assert!(!chunks.exists());
@@ -955,15 +1015,56 @@ mod tests {
         std::fs::write(&clean, b"existing completed file").unwrap();
         std::fs::write(&part, b"active download").unwrap();
 
-        let removed = trash_task_file(&clean.to_string_lossy(), false, |p| p == part).unwrap();
+        let removed = trash_one(&clean, false, |p| p == part);
         assert!(!removed);
         assert!(clean.exists());
         assert!(part.exists());
 
-        let removed = trash_task_file(&clean.to_string_lossy(), false, |_| false).unwrap();
+        let removed = trash_one(&clean, false, |_| false);
         assert!(removed);
         assert!(clean.exists());
         assert!(!part.exists());
+    }
+
+    #[test]
+    fn trash_hands_files_over_in_chunks_and_retries_a_failed_chunk_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<String> = (0..450)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.bin"));
+                std::fs::write(&path, b"data").unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        let sidecar = |i: usize| PathBuf::from(format!("{}{RESUME_META_SUFFIX}", files[i]));
+        std::fs::write(sidecar(7), b"resume").unwrap();
+        std::fs::write(sidecar(8), b"resume").unwrap();
+        let targets: Vec<_> = files.iter().map(|f| (f.as_str(), true)).collect();
+        let locked = PathBuf::from(&files[7]);
+
+        let mut calls = Vec::new();
+        let results = trash_task_files(
+            &targets,
+            |_| false,
+            |paths| {
+                calls.push(paths.len());
+                if paths.contains(&locked) {
+                    return Err("locked".to_string());
+                }
+                for path in paths {
+                    std::fs::remove_file(path).unwrap();
+                }
+                Ok(())
+            },
+        );
+
+        assert_eq!(calls.len(), 1 + 200 + 2);
+        assert_eq!(calls[0], 200);
+        assert_eq!(calls[201..], [200, 50]);
+        assert_eq!(results[7], Err("locked".to_string()));
+        assert_eq!(results.iter().filter(|r| **r == Ok(true)).count(), 449);
+        assert!(sidecar(7).exists());
+        assert!(!sidecar(8).exists());
     }
 
     #[test]

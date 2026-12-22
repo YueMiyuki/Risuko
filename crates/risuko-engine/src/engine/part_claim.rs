@@ -14,6 +14,52 @@ pub(crate) const RESERVED_PARTS_OPTION: &str = "risuko-reserved-parts";
 
 pub(crate) struct PartClaim(PathBuf);
 
+pub struct PathClaims {
+    files: HashSet<PathBuf>,
+    part_stems: HashSet<PathBuf>,
+}
+
+fn strip_part(s: &str) -> Option<&str> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let cut = s.len().checked_sub(PART_SUFFIX.len())?;
+        s.get(cut..)
+            .filter(|tail| tail.eq_ignore_ascii_case(PART_SUFFIX))
+            .map(|_| &s[..cut])
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        s.strip_suffix(PART_SUFFIX)
+    }
+}
+
+impl PathClaims {
+    pub fn new(paths: Vec<String>) -> Self {
+        let mut files = HashSet::new();
+        let mut part_stems = HashSet::new();
+        for path in &paths {
+            files.insert(normalized_path_key(Path::new(path)));
+            if let Some(stem) = strip_part(path) {
+                part_stems.insert(normalized_path_key(Path::new(stem)));
+            }
+        }
+        Self { files, part_stems }
+    }
+
+    pub fn claims(&self, path: &Path) -> bool {
+        let key = normalized_path_key(path);
+        self.files.contains(&key)
+            || self.part_stems.contains(&key)
+            || strip_part(&path.to_string_lossy())
+                .is_some_and(|stem| self.files.contains(&normalized_path_key(Path::new(stem))))
+    }
+
+    pub fn claims_within(&self, folder: &Path) -> bool {
+        let key = normalized_path_key(folder);
+        self.claims(folder) || self.files.iter().any(|file| file.starts_with(&key))
+    }
+}
+
 static ACTIVE_PARTS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
 pub fn is_part_claimed(path: &Path) -> bool {

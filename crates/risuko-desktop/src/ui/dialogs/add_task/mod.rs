@@ -1846,14 +1846,17 @@ async fn execute_submit_jobs(
     if !dir.is_empty() && !jobs.is_empty() {
         let _ = core.record_history_directory(&dir).await;
     }
-    let mut ok_ids = Vec::new();
-    for job in jobs {
-        match execute_single_job(&core, job, &shared_opts).await {
-            Ok(id) => ok_ids.push(id),
-            Err(fail) => failed.push(fail),
+    core.add_batch(async {
+        let mut ok_ids = Vec::new();
+        for job in jobs {
+            match execute_single_job(&core, job, &shared_opts).await {
+                Ok(id) => ok_ids.push(id),
+                Err(fail) => failed.push(fail),
+            }
         }
-    }
-    (ok_ids, failed)
+        (ok_ids, failed)
+    })
+    .await
 }
 
 impl AddTaskView {

@@ -168,6 +168,10 @@ impl RpcKeyMask {
         Self(bits)
     }
 
+    pub(crate) fn without_usenet_articles() -> Self {
+        Self(!Self::USENET)
+    }
+
     #[inline]
     fn has(self, bit: u64) -> bool {
         (self.0 & bit) != 0

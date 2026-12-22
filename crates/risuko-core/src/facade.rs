@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -292,6 +293,9 @@ impl RisukoCore {
 
         let vault = Arc::new(VaultManager::new());
         vault.warm_up();
+        std::thread::spawn(|| {
+            risuko_http::tls_roots();
+        });
 
         let (share, mut share_rx) = ShareService::new(paths.cache_dir.join("share"));
 
@@ -1166,12 +1170,7 @@ impl RisukoCore {
         .into_iter()
         .map(String::from)
         .collect();
-        let active = mgr
-            .tell_active(&summary_keys)
-            .await
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let active = into_array(mgr.tell_active(&summary_keys).await);
         let waiting = collect_paginated_tasks(|offset, num| {
             let mgr = &mgr;
             let keys = &summary_keys;
@@ -1192,46 +1191,19 @@ impl RisukoCore {
         .await;
         let stat = mgr.get_global_stat().await;
 
-        let mut completed = Vec::new();
-        let mut other_stopped = Vec::new();
-        for task in &stopped {
-            if task.get("status").and_then(Value::as_str) == Some("complete") {
-                completed.push(task.clone());
-            } else {
-                other_stopped.push(task.clone());
-            }
+        let mut total_bytes = 0u64;
+        let mut completed_bytes = 0u64;
+        for t in &active {
+            total_bytes = total_bytes.saturating_add(parse_u64(t.get("totalLength")));
+            completed_bytes = completed_bytes.saturating_add(parse_u64(t.get("completedLength")));
         }
-
-        let mut all =
-            Vec::with_capacity(active.len() + waiting.len() + scheduled.len() + stopped.len());
-        all.extend(active.iter().cloned());
-        all.extend(waiting.iter().cloned());
-        all.extend(scheduled.iter().cloned());
-        all.extend(stopped.iter().cloned());
-
-        let paused_count = waiting
-            .iter()
-            .filter(|t| t.get("status").and_then(Value::as_str) == Some("paused"))
-            .count();
-
-        let counts = TaskCounts {
-            all: all.len(),
-            active: active.len(),
-            waiting: waiting.len(),
-            paused: paused_count,
-            scheduled: scheduled.len(),
-            completed: completed.len(),
-            stopped: other_stopped.len(),
+        let overall_progress = if active.is_empty() || total_bytes == 0 {
+            -1.0
+        } else {
+            (completed_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
         };
 
-        let mut tasks = match view {
-            TaskViewFilter::All => all,
-            TaskViewFilter::Active => active.clone(),
-            TaskViewFilter::Waiting => waiting,
-            TaskViewFilter::Scheduled => scheduled,
-            TaskViewFilter::Completed => completed,
-            TaskViewFilter::Stopped => other_stopped,
-        };
+        let (counts, mut tasks) = arrange_task_view(view, active, waiting, scheduled, stopped);
 
         let mut tags = BTreeSet::new();
         let mut tab_total_bytes = 0u64;
@@ -1281,12 +1253,9 @@ impl RisukoCore {
         match sort_by {
             TaskSortBy::Default => {}
             TaskSortBy::Name => {
-                tasks.sort_by(|a, b| {
-                    let na = task_display_name(a, "");
-                    let nb = task_display_name(b, "");
-                    normalize_search_text(&na)
-                        .cmp(&normalize_search_text(&nb))
-                        .then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
+                tasks.sort_by_cached_key(|t| {
+                    let name = task_display_name(t, "");
+                    (normalize_search_text(&name), name.to_lowercase())
                 });
             }
             TaskSortBy::Size => {
@@ -1301,18 +1270,6 @@ impl RisukoCore {
         if sort_desc && sort_by != TaskSortBy::Default {
             tasks.reverse();
         }
-
-        let mut total_bytes = 0u64;
-        let mut completed_bytes = 0u64;
-        for t in &active {
-            total_bytes = total_bytes.saturating_add(parse_u64(t.get("totalLength")));
-            completed_bytes = completed_bytes.saturating_add(parse_u64(t.get("completedLength")));
-        }
-        let overall_progress = if active.is_empty() || total_bytes == 0 {
-            -1.0
-        } else {
-            (completed_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
-        };
 
         Ok(TaskListSnapshot {
             tasks,
@@ -1337,7 +1294,7 @@ impl RisukoCore {
         include_options: bool,
     ) -> Result<TaskDetailSnapshot, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        let task = mgr.tell_status(gid, &[]).await?;
+        let task = mgr.tell_status_detail(gid).await?;
         let peers = if include_peers {
             mgr.get_peers(gid)
                 .await
@@ -1385,6 +1342,14 @@ impl RisukoCore {
             upload_history,
             piece_grid,
         })
+    }
+
+    pub async fn add_batch<T>(&self, adds: impl Future<Output = T>) -> T {
+        let out = ADD_BATCH.scope((), adds).await;
+        if let Some(mgr) = engine::get_manager().await {
+            let _ = mgr.save_session().await;
+        }
+        out
     }
 
     pub async fn add_uri(
@@ -1507,7 +1472,7 @@ impl RisukoCore {
         if gids.is_empty() {
             return Err(first_err.unwrap_or_else(|| "Failed to add URI".to_string()));
         }
-        let _ = mgr.save_session().await;
+        save_after_add(&mgr).await;
         self.policies.ensure_active_sampler(&self.runtime_handle());
         Ok(gids)
     }
@@ -1562,7 +1527,7 @@ impl RisukoCore {
             }
         }
         let gid = mgr.add_http_task(cleaned_uris, opts).await?;
-        let _ = mgr.save_session().await;
+        save_after_add(&mgr).await;
         self.policies.ensure_active_sampler(&self.runtime_handle());
         Ok(gid)
     }
@@ -1630,7 +1595,7 @@ impl RisukoCore {
             }
         }
         if added_any {
-            let _ = mgr.save_session().await;
+            save_after_add(&mgr).await;
             self.policies.ensure_active_sampler(&self.runtime_handle());
         }
         Ok(results)
@@ -1679,7 +1644,7 @@ impl RisukoCore {
             }
         }
         if added_any {
-            let _ = mgr.save_session().await;
+            save_after_add(&mgr).await;
             self.policies.ensure_active_sampler(&self.runtime_handle());
         }
         Ok(results)
@@ -1728,7 +1693,7 @@ impl RisukoCore {
             }
         }
         if added_any {
-            let _ = mgr.save_session().await;
+            save_after_add(&mgr).await;
             self.policies.ensure_active_sampler(&self.runtime_handle());
         }
         Ok(results)
@@ -1862,21 +1827,22 @@ impl RisukoCore {
         gid: &str,
         delete_files: bool,
     ) -> Result<RemoveTaskOutcome, String> {
-        let outcome = self
-            .remove_task_internal(gid, delete_files, true, true)
-            .await?;
-        Ok(outcome)
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        let cleanup = self.remove_task_internal(gid, delete_files).await?;
+        let _ = mgr.save_session().await;
+        let file_cleanup_error =
+            delete_task_files(&mgr, &[gid.to_string()], cleanup.into_iter().collect()).await;
+        self.policies.emit(CoreEvent::TaskListChanged);
+        Ok(RemoveTaskOutcome { file_cleanup_error })
     }
 
     async fn remove_task_internal(
         &self,
         gid: &str,
         delete_files: bool,
-        save_session: bool,
-        emit_changed: bool,
-    ) -> Result<RemoveTaskOutcome, String> {
+    ) -> Result<Option<FileCleanup>, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        let task = mgr.tell_status(gid, &[]).await.ok();
+        let task = mgr.tell_status_detail(gid).await.ok();
         let status = task
             .as_ref()
             .and_then(|t| t.get("status").and_then(Value::as_str))
@@ -1890,127 +1856,7 @@ impl RisukoCore {
         self.policies.evict_speed_history(gid);
         self.policies.clear_cloudflare_retried(gid);
         self.policies.clear_seeding_notified(gid);
-        if save_session {
-            let _ = mgr.save_session().await;
-        }
-        let mut file_cleanup_error = None;
-        if delete_files {
-            if let Some(ref t) = task {
-                let is_torrent = t.get("bittorrent").is_some_and(|v| !v.is_null());
-                let is_seeder = t.get("seeder").and_then(json_bool) == Some(true);
-                let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
-                let no_part_protocol = matches!(
-                    kind,
-                    "torrent" | "media" | "m3u8" | "usenet" | "ed2k" | "adc" | "gnutella" | "g2"
-                );
-                let allow_clean =
-                    is_torrent || status == "complete" || is_seeder || no_part_protocol;
-                let dir = t
-                    .get("dir")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim();
-                let bt_info = t.get("bittorrent").and_then(|b| b.get("info"));
-                let bt_folder_name = bt_info
-                    .and_then(|i| {
-                        i.get("dirName")
-                            .or_else(|| i.get("name"))
-                            .and_then(Value::as_str)
-                    })
-                    .unwrap_or_default()
-                    .trim();
-                let all_file_paths: Vec<String> = t
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|f| f.get("path").and_then(Value::as_str))
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let bt_root_folder =
-                    if is_torrent && !bt_folder_name.is_empty() && all_file_paths.len() > 1 {
-                        torrent_trash_targets(dir, bt_folder_name, &all_file_paths).folder
-                    } else {
-                        None
-                    };
-                let targets = trash_targets_for_task(t);
-                let mut busy_paths = std::collections::HashSet::new();
-                for target in &targets {
-                    let clean = torrent_ops::strip_temp_download_suffix(target)
-                        .unwrap_or_else(|| target.clone());
-                    let part = format!("{clean}{TEMP_DOWNLOAD_SUFFIX}");
-                    if engine::is_part_claimed(Path::new(&part))
-                        || mgr
-                            .is_path_claimed_by_other_task(gid, Path::new(&part))
-                            .await
-                    {
-                        busy_paths.insert(PathBuf::from(&part));
-                    }
-                    if mgr
-                        .is_path_claimed_by_other_task(gid, Path::new(&clean))
-                        .await
-                    {
-                        busy_paths.insert(PathBuf::from(&clean));
-                    }
-                }
-                let root_folder_safe = if let Some(ref folder) = bt_root_folder {
-                    busy_paths.is_empty()
-                        && !mgr
-                            .is_path_claimed_by_other_task(gid, Path::new(folder))
-                            .await
-                } else {
-                    false
-                };
-                let empty_subdirs = if is_torrent || targets.len() > 1 {
-                    empty_subdirs_for_task(t)
-                } else {
-                    Vec::new()
-                };
-                let task_clone = t.clone();
-                let cleanup_res = tokio::task::spawn_blocking(move || {
-                    let mut first_err: Option<String> = None;
-                    let mut folder_trashed = false;
-                    if root_folder_safe {
-                        if let Some(ref folder) = bt_root_folder {
-                            match torrent_ops::trash_item_sync(folder) {
-                                Ok(true) => folder_trashed = true,
-                                Ok(false) => {}
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "trash torrent folder failed, falling back to files: {e}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if !folder_trashed {
-                        for target in &targets {
-                            if let Err(e) = torrent_ops::trash_task_file(target, allow_clean, |p| {
-                                busy_paths.contains(p) || engine::is_part_claimed(p)
-                            }) {
-                                first_err.get_or_insert(e);
-                            }
-                        }
-                        if !empty_subdirs.is_empty() {
-                            torrent_ops::prune_empty_dirs(&empty_subdirs);
-                        }
-                    }
-                    let _ = torrent_ops::cleanup_torrent_sidecars_for_task(&task_clone);
-                    first_err
-                })
-                .await;
-                file_cleanup_error = match cleanup_res {
-                    Ok(err) => err,
-                    Err(err) => Some(err.to_string()),
-                };
-            }
-        }
-        if emit_changed {
-            self.policies.emit(CoreEvent::TaskListChanged);
-        }
-        Ok(RemoveTaskOutcome { file_cleanup_error })
+        Ok(task.filter(|_| delete_files).map(plan_file_cleanup))
     }
 
     pub async fn batch_pause(&self, gids: &[String]) -> Result<(), String> {
@@ -2060,30 +1906,22 @@ impl RisukoCore {
     ) -> Result<RemoveTaskOutcome, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
         let mut first_task_err: Option<String> = None;
-        let mut first_file_err: Option<String> = None;
+        let mut cleanups = Vec::new();
         for gid in gids {
-            match self
-                .remove_task_internal(gid, delete_files, false, false)
-                .await
-            {
-                Ok(out) => {
-                    if let Some(fe) = out.file_cleanup_error {
-                        first_file_err.get_or_insert(fe);
-                    }
-                }
+            match self.remove_task_internal(gid, delete_files).await {
+                Ok(cleanup) => cleanups.extend(cleanup),
                 Err(e) => {
                     first_task_err.get_or_insert(e);
                 }
             }
         }
         let _ = mgr.save_session().await;
+        let file_cleanup_error = delete_task_files(&mgr, gids, cleanups).await;
         self.policies.emit(CoreEvent::TaskListChanged);
         if let Some(e) = first_task_err {
             return Err(e);
         }
-        Ok(RemoveTaskOutcome {
-            file_cleanup_error: first_file_err,
-        })
+        Ok(RemoveTaskOutcome { file_cleanup_error })
     }
 
     pub async fn pause_all(&self) -> Result<(), String> {
@@ -3288,6 +3126,211 @@ impl RisukoCore {
     }
 }
 
+tokio::task_local! {
+    static ADD_BATCH: ();
+}
+
+async fn save_after_add(mgr: &engine::manager::TaskManager) {
+    if ADD_BATCH.try_with(|()| ()).is_err() {
+        let _ = mgr.save_session().await;
+    }
+}
+
+struct FileCleanup {
+    sidecars: Vec<PathBuf>,
+    targets: Vec<String>,
+    allow_clean: bool,
+    root_folder: Option<String>,
+    empty_subdirs: Vec<PathBuf>,
+}
+
+fn plan_file_cleanup(t: Value) -> FileCleanup {
+    let is_torrent = t.get("bittorrent").is_some_and(|v| !v.is_null());
+    let is_seeder = t.get("seeder").and_then(json_bool) == Some(true);
+    let status = t.get("status").and_then(Value::as_str).unwrap_or("");
+    let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
+    let no_part_protocol = matches!(
+        kind,
+        "torrent" | "media" | "m3u8" | "usenet" | "ed2k" | "adc" | "gnutella" | "g2"
+    );
+    let allow_clean = is_torrent || status == "complete" || is_seeder || no_part_protocol;
+    let dir = t
+        .get("dir")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let bt_info = t.get("bittorrent").and_then(|b| b.get("info"));
+    let bt_folder_name = bt_info
+        .and_then(|i| {
+            i.get("dirName")
+                .or_else(|| i.get("name"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or_default()
+        .trim();
+    let all_file_paths: Vec<String> = t
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| f.get("path").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let root_folder = if is_torrent && !bt_folder_name.is_empty() && all_file_paths.len() > 1 {
+        torrent_trash_targets(dir, bt_folder_name, &all_file_paths).folder
+    } else {
+        None
+    };
+    let targets = trash_targets_for_task(&t);
+    let empty_subdirs = if is_torrent || targets.len() > 1 {
+        empty_subdirs_for_task(&t)
+    } else {
+        Vec::new()
+    };
+    FileCleanup {
+        sidecars: torrent_ops::torrent_sidecar_candidates(&t),
+        targets,
+        allow_clean,
+        root_folder,
+        empty_subdirs,
+    }
+}
+
+async fn delete_task_files(
+    mgr: &engine::manager::TaskManager,
+    gids: &[String],
+    cleanups: Vec<FileCleanup>,
+) -> Option<String> {
+    if cleanups.is_empty() {
+        return None;
+    }
+    let others = mgr.paths_of_other_unfinished_tasks(gids).await;
+    tokio::task::spawn_blocking(move || {
+        trash_deleted_files(others, &cleanups, torrent_ops::remove_paths)
+    })
+    .await
+    .unwrap_or_else(|err| Some(err.to_string()))
+}
+
+fn trash_deleted_files(
+    others: Vec<String>,
+    cleanups: &[FileCleanup],
+    mut remove: impl FnMut(&[PathBuf]) -> Result<(), String>,
+) -> Option<String> {
+    let claims = engine::PathClaims::new(others);
+    let mut busy_paths = HashSet::new();
+    let mut folders = Vec::new();
+    for (index, cleanup) in cleanups.iter().enumerate() {
+        let mut shared = false;
+        for target in &cleanup.targets {
+            let clean =
+                torrent_ops::strip_temp_download_suffix(target).unwrap_or_else(|| target.clone());
+            let part = format!("{clean}{TEMP_DOWNLOAD_SUFFIX}");
+            if engine::is_part_claimed(Path::new(&part)) || claims.claims(Path::new(&part)) {
+                busy_paths.insert(PathBuf::from(&part));
+                shared = true;
+            }
+            if claims.claims(Path::new(&clean)) {
+                busy_paths.insert(PathBuf::from(&clean));
+                shared = true;
+            }
+        }
+        if let Some(folder) = cleanup.root_folder.as_deref() {
+            if !shared && !claims.claims_within(Path::new(folder)) {
+                folders.push((index, folder));
+            }
+        }
+    }
+
+    let mut folder_trashed = vec![false; cleanups.len()];
+    let targets: Vec<_> = folders.iter().map(|&(_, folder)| (folder, true)).collect();
+    let results = torrent_ops::trash_task_files(&targets, |_| false, &mut remove);
+    for (&(index, _), result) in folders.iter().zip(results) {
+        match result {
+            Ok(trashed) => folder_trashed[index] = trashed,
+            Err(e) => {
+                tracing::warn!("trash torrent folder failed, falling back to files: {e}");
+            }
+        }
+    }
+
+    let by_file = || {
+        cleanups
+            .iter()
+            .zip(&folder_trashed)
+            .filter(|(_, trashed)| !**trashed)
+            .map(|(cleanup, _)| cleanup)
+    };
+    let targets: Vec<_> = by_file()
+        .flat_map(|c| c.targets.iter().map(|t| (t.as_str(), c.allow_clean)))
+        .collect();
+    let first_err = torrent_ops::trash_task_files(
+        &targets,
+        |p| busy_paths.contains(p) || engine::is_part_claimed(p),
+        &mut remove,
+    )
+    .into_iter()
+    .find_map(Result::err);
+    for cleanup in by_file() {
+        torrent_ops::prune_empty_dirs(&cleanup.empty_subdirs);
+    }
+    let sidecars: Vec<_> = cleanups.iter().flat_map(|c| c.sidecars.clone()).collect();
+    torrent_ops::trash_torrent_sidecars(&sidecars, remove);
+    first_err
+}
+
+fn into_array(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(items) => items,
+        _ => Vec::new(),
+    }
+}
+
+fn arrange_task_view(
+    view: TaskViewFilter,
+    active: Vec<Value>,
+    waiting: Vec<Value>,
+    scheduled: Vec<Value>,
+    stopped: Vec<Value>,
+) -> (TaskCounts, Vec<Value>) {
+    let has_status =
+        |task: &Value, status: &str| task.get("status").and_then(Value::as_str) == Some(status);
+    let completed = stopped.iter().filter(|t| has_status(t, "complete")).count();
+    let counts = TaskCounts {
+        all: active.len() + waiting.len() + scheduled.len() + stopped.len(),
+        active: active.len(),
+        waiting: waiting.len(),
+        paused: waiting.iter().filter(|t| has_status(t, "paused")).count(),
+        scheduled: scheduled.len(),
+        completed,
+        stopped: stopped.len() - completed,
+    };
+    let tasks = match view {
+        TaskViewFilter::All => {
+            let mut all = active;
+            all.reserve(counts.all - all.len());
+            all.extend(waiting);
+            all.extend(scheduled);
+            all.extend(stopped);
+            all
+        }
+        TaskViewFilter::Active => active,
+        TaskViewFilter::Waiting => waiting,
+        TaskViewFilter::Scheduled => scheduled,
+        TaskViewFilter::Completed => stopped
+            .into_iter()
+            .filter(|t| has_status(t, "complete"))
+            .collect(),
+        TaskViewFilter::Stopped => stopped
+            .into_iter()
+            .filter(|t| !has_status(t, "complete"))
+            .collect(),
+    };
+    (counts, tasks)
+}
+
 async fn collect_paginated_tasks<F, Fut>(mut fetch_page: F) -> Vec<Value>
 where
     F: FnMut(usize, usize) -> Fut,
@@ -3297,11 +3340,7 @@ where
     let mut offset = 0usize;
     while offset < MAX_TASK_SCAN {
         let limit = TASK_PAGE_SIZE.min(MAX_TASK_SCAN - offset);
-        let page = fetch_page(offset, limit)
-            .await
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let page = into_array(fetch_page(offset, limit).await);
         let len = page.len();
         out.extend(page);
         if len < limit {
@@ -3673,6 +3712,119 @@ fn mark_dirty_keys(
 mod tests {
     use super::*;
     use crate::ENGINE_TESTS;
+
+    #[test]
+    fn task_views_move_the_tasks_and_keep_their_order() {
+        let task = |gid: &str, status: &str| json!({ "gid": gid, "status": status });
+        let gids = |tasks: &[Value]| -> Vec<String> {
+            tasks
+                .iter()
+                .map(|t| t["gid"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let lists = || {
+            (
+                vec![task("a", "active")],
+                vec![task("w", "waiting"), task("p", "paused")],
+                vec![task("s", "scheduled")],
+                vec![task("c", "complete"), task("e", "error")],
+            )
+        };
+        for (view, expected) in [
+            (TaskViewFilter::All, vec!["a", "w", "p", "s", "c", "e"]),
+            (TaskViewFilter::Active, vec!["a"]),
+            (TaskViewFilter::Waiting, vec!["w", "p"]),
+            (TaskViewFilter::Scheduled, vec!["s"]),
+            (TaskViewFilter::Completed, vec!["c"]),
+            (TaskViewFilter::Stopped, vec!["e"]),
+        ] {
+            let (active, waiting, scheduled, stopped) = lists();
+            let before: Vec<*const u8> = [&active, &waiting, &scheduled, &stopped]
+                .into_iter()
+                .flatten()
+                .map(|t| t["gid"].as_str().unwrap().as_ptr())
+                .collect();
+            let (counts, tasks) = arrange_task_view(view, active, waiting, scheduled, stopped);
+            assert_eq!(gids(&tasks), expected);
+            assert!(tasks
+                .iter()
+                .all(|t| before.contains(&t["gid"].as_str().unwrap().as_ptr())));
+            assert_eq!(
+                [
+                    counts.all,
+                    counts.active,
+                    counts.waiting,
+                    counts.paused,
+                    counts.scheduled,
+                    counts.completed,
+                    counts.stopped
+                ],
+                [6, 1, 2, 1, 1, 1, 1]
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_keeps_a_torrent_folder_that_holds_another_tasks_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("Pack");
+        std::fs::create_dir(&pack).unwrap();
+        let file = |name: &str| {
+            let path = pack.join(name);
+            std::fs::write(&path, b"data").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (mine, more, theirs) = (file("a.bin"), file("c.bin"), file("b.bin"));
+        let task = json!({
+            "dir": dir.path().to_string_lossy(),
+            "kind": "torrent",
+            "status": "active",
+            "bittorrent": { "info": { "name": "Pack" } },
+            "files": [{ "path": mine }, { "path": more }],
+        });
+
+        let mut handed_over = Vec::new();
+        let error =
+            trash_deleted_files(vec![theirs.clone()], &[plan_file_cleanup(task)], |paths| {
+                handed_over.push(paths.to_vec());
+                for path in paths {
+                    std::fs::remove_file(path).unwrap();
+                }
+                Ok(())
+            });
+
+        assert_eq!(error, None);
+        assert_eq!(
+            handed_over,
+            vec![vec![PathBuf::from(&mine), PathBuf::from(&more)]]
+        );
+        assert!(Path::new(&theirs).exists());
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_adds_saves_the_session_once_at_the_end() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        core.start_engine().await.unwrap();
+        let session = core.paths.config_dir.join(engine::SESSION_FILENAME);
+        let saved = || std::fs::read_to_string(&session).unwrap_or_default();
+        let options = json!({ "pause": "true", "dir": tmp.path().to_string_lossy() });
+
+        core.add_batch(async {
+            for name in ["first.bin", "second.bin"] {
+                let uri = format!("http://127.0.0.1:1/{name}");
+                core.add_uri(vec![uri], None, Some(options.clone()))
+                    .await
+                    .unwrap();
+            }
+            assert!(!saved().contains("first.bin"));
+        })
+        .await;
+
+        assert!(saved().contains("first.bin") && saved().contains("second.bin"));
+        let _ = core.stop_engine().await;
+    }
 
     #[test]
     fn boots_with_temp_paths_and_reads_config_and_i18n() {

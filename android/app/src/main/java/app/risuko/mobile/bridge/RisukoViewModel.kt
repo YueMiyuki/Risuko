@@ -290,7 +290,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 samplerStopped = RisukoNotifications.samplerStops(ev)
                 _state.update { it.copy(downloadSpeed = dl, uploadSpeed = ul, overallProgress = rawProg) }
             }
-            "task-list-changed", "download-paused", "download-complete", "download-error" -> {
+            "task-list-changed" -> {
                 refreshTasks()
             }
             "share-updated" -> refreshShares()
