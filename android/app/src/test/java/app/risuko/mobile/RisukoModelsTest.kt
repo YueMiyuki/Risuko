@@ -1,7 +1,10 @@
 package app.risuko.mobile
 
 import app.risuko.mobile.bridge.RisukoBridge
+import app.risuko.mobile.bridge.RisukoNotifications
+import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
+import app.risuko.mobile.bridge.TaskCountsModel
 import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.bridge.optNullableString
 import app.risuko.mobile.ui.screens.selectAxisLabels
@@ -12,6 +15,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.util.Locale
 
 class RisukoModelsTest {
@@ -246,5 +250,49 @@ class RisukoModelsTest {
         assertEquals("abc-123", RisukoViewModel.extractShareIdFromLink("risuko://share/abc-123?foo=1"))
         assertEquals("XYZ999", RisukoViewModel.extractShareIdFromLink("RISUKO://SHARE/XYZ999"))
         assertNull(RisukoViewModel.extractShareIdFromLink("ABCDEF"))
+    }
+
+    @Test
+    fun pausedTasksAreNotPendingWork() {
+        val counts = RisukoViewModel.parseCounts(JSONObject().put("waiting", 3).put("paused", 2))
+        assertEquals(3, counts.waiting)
+        assertEquals(1, counts.pendingWaiting)
+        assertEquals(1, counts.heldWaiting)
+        assertEquals(0, TaskCountsModel(waiting = 2, paused = 2).heldWaiting)
+        assertEquals(1, TaskCountsModel(waiting = 2, paused = 2, scheduled = 1).heldWaiting)
+    }
+
+    @Test
+    fun globalStatCountsOnlyWorkThatCanRun() {
+        fun waiting(active: Int, waiting: Int, paused: Int, scheduled: Int) = RisukoNotifications.waitingCount(
+            JSONObject()
+                .put("num_active", active)
+                .put("num_waiting", waiting)
+                .put("num_paused", paused)
+                .put("num_scheduled", scheduled),
+        )
+
+        assertEquals(0, waiting(active = 0, waiting = 2, paused = 2, scheduled = 0))
+        assertEquals(1, waiting(active = 0, waiting = 3, paused = 2, scheduled = 0))
+        assertEquals(0, waiting(active = 1, waiting = 1, paused = 0, scheduled = 1))
+        assertEquals(1, waiting(active = 0, waiting = 3, paused = 2, scheduled = 1))
+    }
+
+    @Test
+    fun stagedCopiesLeaveUserFilesAlone() {
+        val staging = File("/cache/share-staging")
+        val copies = RisukoViewModel.stagedCopies(
+            listOf("/cache/share-staging/id-video.mp4", "/storage/emulated/0/Movies", "/cache/share-staging"),
+            staging,
+        )
+        assertEquals(listOf(File(staging, "id-video.mp4")), copies)
+    }
+
+    @Test
+    fun speedTicksDoNotChangeStateWithoutLiveTaskData() {
+        val idle = RisukoUiState()
+        val busy = idle.copy(downloadSpeed = 5L, uploadSpeed = 1L, overallProgress = 0.5, counts = TaskCountsModel(active = 1))
+        assertEquals(idle.withoutLiveTaskData(), busy.withoutLiveTaskData())
+        assertNotEquals(idle.withoutLiveTaskData(), busy.copy(locale = "zh-CN").withoutLiveTaskData())
     }
 }

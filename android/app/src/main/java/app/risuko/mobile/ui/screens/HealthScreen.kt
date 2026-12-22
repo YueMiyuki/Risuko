@@ -48,7 +48,6 @@ import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
-import kotlinx.coroutines.delay
 import org.json.JSONArray
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -66,9 +65,6 @@ fun HealthScreen(
 
     LaunchedEffect(section, selectedLogFile, logLevel, logSearch) {
         if (section == 1) {
-            if (logSearch.isNotBlank()) {
-                delay(200)
-            }
             viewModel.loadLogs(selectedLogFile, logLevel, logSearch.takeIf { it.isNotBlank() })
         }
     }

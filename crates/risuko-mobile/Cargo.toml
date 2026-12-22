@@ -7,7 +7,7 @@ edition.workspace = true
 
 [lib]
 name = "risuko_mobile"
-crate-type = ["lib", "cdylib"]
+crate-type = ["cdylib"]
 
 [dependencies]
 risuko-core = { workspace = true }

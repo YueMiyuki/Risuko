@@ -290,6 +290,14 @@ androidComponents {
         val abiList = flavorAbis[flavor] ?: listOf("arm64-v8a")
         val isRel = variant.buildType == "release"
         val capName = variant.name.replaceFirstChar { it.uppercaseChar() }
+        if (isRel) {
+            variant.packaging.resources.excludes.addAll(
+                "/DebugProbesKt.bin",
+                "/kotlin/**",
+                "/kotlin-tooling-metadata.json",
+                "/META-INF/*.version",
+            )
+        }
         val resolvedProfile = if (isRel) {
             releaseProfileOverride.map { it.ifBlank { "release" } }.orElse("release")
         } else {
@@ -363,7 +371,10 @@ dependencies {
     implementation("androidx.camera:camera-core:1.4.2")
     implementation("androidx.camera:camera-camera2:1.4.2")
     implementation("androidx.camera:camera-lifecycle:1.4.2")
-    implementation("androidx.camera:camera-view:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2") {
+        // It declares AppCompat without using it
+        exclude(group = "androidx.appcompat")
+    }
     implementation("com.google.zxing:core:3.5.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 

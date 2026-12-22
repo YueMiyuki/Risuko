@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -33,6 +34,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Modifier
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskItemModel
@@ -64,6 +66,8 @@ fun RisukoApp(
     onFinishApp: () -> Unit,
 ) {
     val state by viewModel.state.collectAsState()
+    // These screens read no task or speed data, so this keeps them out of the once-a-second updates
+    val chrome by remember { derivedStateOf(structuralEqualityPolicy()) { state.withoutLiveTaskData() } }
     var currentTab by rememberSaveable { mutableStateOf(MobileTab.Tasks) }
     var storagePrompted by rememberSaveable { mutableStateOf(false) }
     var showAddSheet by remember { mutableStateOf(false) }
@@ -162,8 +166,9 @@ fun RisukoApp(
                                     NavigationBarItem(
                                         selected = currentTab == MobileTab.Stats,
                                         onClick = {
+                                            // Switching in is loaded by StatsScreen itself
+                                            if (currentTab == MobileTab.Stats) viewModel.refreshStats()
                                             currentTab = MobileTab.Stats
-                                            viewModel.refreshStats()
                                         },
                                         icon = { Icon(RisukoIcons.BarChart, contentDescription = null) },
                                         label = { Text(state.t("app.nav-stats", "Stats")) },
@@ -200,7 +205,7 @@ fun RisukoApp(
                         ) {
                             if (showHealth) {
                                 HealthScreen(
-                                    state = state,
+                                    state = chrome,
                                     viewModel = viewModel,
                                     onBack = { showHealth = false },
                                 )
@@ -219,7 +224,7 @@ fun RisukoApp(
                                             onEditTask = { editTask = it },
                                         )
                                         MobileTab.Share -> ShareScreen(
-                                            state = state,
+                                            state = chrome,
                                             viewModel = viewModel,
                                             initialCode = scannedShareCode,
                                             onConsumeCode = { scannedShareCode = null },
@@ -229,9 +234,9 @@ fun RisukoApp(
                                             onOpenQrScanner = { showQrScanner = true },
                                             onOpenLogin = { showLogin = true },
                                         )
-                                        MobileTab.Stats -> StatsScreen(state = state, viewModel = viewModel)
+                                        MobileTab.Stats -> StatsScreen(state = chrome, viewModel = viewModel)
                                         MobileTab.Settings -> SettingsScreen(
-                                            state = state,
+                                            state = chrome,
                                             viewModel = viewModel,
                                             onPickDirectory = onPickDirectory,
                                             onOpenLogin = { showLogin = true },

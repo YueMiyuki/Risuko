@@ -60,6 +60,8 @@ class RisukoForegroundService : Service() {
     lastDetail = detail
 
     val notification = buildNotification(this, normalizedProgress, effectiveCount, detail)
+    // This intent can be older than the last post, so the next show must not be skipped
+    posted = null
     if (isRunningInForeground) {
       try {
         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
@@ -87,6 +89,7 @@ class RisukoForegroundService : Service() {
   }
 
   override fun onDestroy() {
+    posted = null
     isRunningInForeground = false
     pendingStart = false
     super.onDestroy()
@@ -95,6 +98,7 @@ class RisukoForegroundService : Service() {
   override fun onTimeout(startId: Int, fgsType: Int) {
     Log.w(TAG, "foreground service time limit reached")
     timedOut = true
+    posted = null
     isRunningInForeground = false
     pendingStart = false
     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -130,6 +134,12 @@ class RisukoForegroundService : Service() {
     @Volatile
     private var lastDetail = ""
 
+    @Volatile
+    private var posted: Triple<Int, Int, String>? = null
+
+    @Volatile
+    private var channelsReady = false
+
     fun resetTimeout() {
       timedOut = false
     }
@@ -150,10 +160,15 @@ class RisukoForegroundService : Service() {
         return
       }
       if (isRunningInForeground) {
+        val content = Triple(normalizedProgress, normalizedCount, detail)
+        if (content == posted) {
+          return
+        }
         val notification = buildNotification(appCtx, normalizedProgress, normalizedCount, detail)
         try {
           appCtx.getSystemService(NotificationManager::class.java)
             ?.notify(NOTIFICATION_ID, notification)
+          posted = content
         } catch (e: SecurityException) {
           Log.w(TAG, "notification update denied", e)
         }
@@ -186,6 +201,7 @@ class RisukoForegroundService : Service() {
       lastActiveCount = 0
       lastProgress = -1
       lastDetail = ""
+      posted = null
       isRunningInForeground = false
       appCtx.stopService(Intent(appCtx, RisukoForegroundService::class.java))
       appCtx.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
@@ -255,7 +271,7 @@ class RisukoForegroundService : Service() {
     }
 
     private fun ensureChannels(context: Context) {
-      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+      if (channelsReady || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
         return
       }
       val manager = context.getSystemService(NotificationManager::class.java) ?: return
@@ -277,6 +293,7 @@ class RisukoForegroundService : Service() {
         )
         manager.createNotificationChannel(eventsChannel)
       }
+      channelsReady = true
     }
 
     private fun buildNotification(

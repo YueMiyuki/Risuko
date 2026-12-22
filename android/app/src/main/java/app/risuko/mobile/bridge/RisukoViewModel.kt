@@ -7,13 +7,19 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.risuko.mobile.MainActivity
 import app.risuko.mobile.RisukoForegroundService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -23,10 +29,18 @@ data class TaskCountsModel(
     val all: Int = 0,
     val active: Int = 0,
     val waiting: Int = 0,
+    val paused: Int = 0,
     val scheduled: Int = 0,
     val completed: Int = 0,
     val stopped: Int = 0,
-)
+) {
+    val pendingWaiting: Int
+        get() = (waiting - paused).coerceAtLeast(0)
+
+    // A scheduled task beside paused ones has always kept the process alive for its start
+    val heldWaiting: Int
+        get() = if (paused > 0 && pendingWaiting == 0) scheduled else pendingWaiting
+}
 
 data class TaskItemModel(
     val gid: String,
@@ -98,6 +112,15 @@ data class RisukoUiState(
     val pendingShareCode: String? = null,
     val toastMessage: String? = null,
 ) {
+    fun withoutLiveTaskData(): RisukoUiState = copy(
+        tasks = emptyList(),
+        counts = TaskCountsModel(),
+        selectedGids = emptySet(),
+        downloadSpeed = 0L,
+        uploadSpeed = 0L,
+        overallProgress = 0.0,
+    )
+
     fun t(key: String, fallback: String = key): String =
         strings[key]?.takeIf { it.isNotBlank() } ?: fallback
 
@@ -121,12 +144,20 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     private val pendingFiles = mutableListOf<String>()
     private var isBooted = false
     private var loadLogsJob: Job? = null
+    private var statsJob: Job? = null
+    private var statsPreset = "30d"
+    private val visible = MutableStateFlow(false)
+    private var samplerStopped = true
+    private val refreshRequests = Channel<Unit>(Channel.CONFLATED)
+    private val shareRequests = Channel<Unit>(Channel.CONFLATED)
+    private var appliedShares = ""
 
     init {
         boot()
     }
 
     private fun boot() {
+        RisukoNotifications.start(getApplication())
         viewModelScope.launch {
             RisukoBridge.events.collect { ev -> handleCoreEvent(ev) }
         }
@@ -151,6 +182,15 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             refreshAuth()
             refreshTasksInternal()
             refreshShares()
+            launch {
+                for (request in refreshRequests) refreshTasksInternal()
+            }
+            launch {
+                for (request in shareRequests) {
+                    refreshSharesInternal()
+                    delay(250)
+                }
+            }
 
             val (queuedUris, queuedFiles) = synchronized(pendingUris) {
                 isBooted = true
@@ -185,28 +225,32 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                         if (gids.isNotEmpty()) {
                             _state.update { it.copy(missedScheduleGids = gids) }
                         }
-                        refreshTasksInternal()
+                        refreshTasks()
                         break
                     }
                     delay(300)
                 }
             }
             launch {
-                while (true) {
-                    delay(1500)
-                    val s = _state.value
-                    if (s.counts.active > 0 || s.counts.waiting > 0) {
-                        refreshTasks()
+                visible.collectLatest { shown ->
+                    while (shown) {
+                        delay(1500)
+                        val counts = _state.value.counts
+                        if (counts.active > 0 || counts.pendingWaiting > 0) {
+                            refreshTasks()
+                        }
                     }
                 }
             }
             launch {
-                while (true) {
-                    delay(500)
-                    val hasActiveShare = _state.value.shareTransfers.any { tr ->
+                // Events can be dropped, so a live transfer is still read now and then
+                _state.map { s ->
+                    s.shareTransfers.any { tr ->
                         tr.optCleanString("status") in setOf("preparing", "waiting", "connecting", "transferring")
                     }
-                    if (hasActiveShare) {
+                }.distinctUntilChanged().collectLatest { live ->
+                    while (live) {
+                        delay(2000)
                         refreshShares()
                     }
                 }
@@ -214,37 +258,15 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun syncForegroundNotification(
-        active: Int,
-        waiting: Int,
-        rawProgress: Double,
-        downloadSpeed: Long,
-        uploadSpeed: Long,
-    ) {
-        val app = getApplication<Application>()
-        val total = active + waiting
-        if (total > 0) {
-            val prog = if (rawProgress < 0.0 || active <= 0) {
-                -1
-            } else {
-                (rawProgress * 100.0).toInt().coerceIn(0, 100)
-            }
-            val detail = if (active > 0) {
-                "↓ ${formatBytes(downloadSpeed)}/s  ↑ ${formatBytes(uploadSpeed)}/s"
-            } else {
-                _state.value.t("task.waiting", "Waiting")
-            }
-            MainActivity.requestNotificationPermissionIfActive()
-            RisukoForegroundService.show(app, prog, total, detail)
-        } else {
-            RisukoForegroundService.hide(app)
-        }
+    fun setVisible(shown: Boolean) {
+        visible.value = shown
+        if (shown) refreshTasks()
     }
 
     private fun notifyForegroundActivityStarted() {
         val app = getApplication<Application>()
         val s = _state.value
-        val count = (s.counts.active + s.counts.waiting).coerceAtLeast(1)
+        val count = (s.counts.active + s.counts.pendingWaiting).coerceAtLeast(1)
         val prog = if (s.overallProgress < 0.0 || s.counts.active <= 0) {
             -1
         } else {
@@ -264,49 +286,11 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             "global-stat-updated" -> {
                 val dl = ev.optLong("download_speed", 0L)
                 val ul = ev.optLong("upload_speed", 0L)
-                val active = ev.optInt("num_active", 0)
-                val waiting = ev.optInt("num_waiting", 0)
                 val rawProg = ev.optDouble("progress", -1.0)
+                samplerStopped = RisukoNotifications.samplerStops(ev)
                 _state.update { it.copy(downloadSpeed = dl, uploadSpeed = ul, overallProgress = rawProg) }
-                syncForegroundNotification(active, waiting, rawProg, dl, ul)
             }
-            "download-complete" -> {
-                val s = _state.value
-                if (s.config.optBoolean("task-notification", true)) {
-                    val gid = ev.optCleanString("gid")
-                    val name = ev.optCleanString("name").ifBlank { gid }
-                    val seeded = ev.optBoolean("seeded", false)
-                    val title = if (seeded) {
-                        s.t("task.bt-download-complete-notify", "BT Download Completed, seeding...")
-                    } else {
-                        s.t("task.download-complete-notify", "Download Completed")
-                    }
-                    val body = if (seeded) {
-                        "$name\n${s.t("task.bt-download-complete-tips", "Tips: You can stop a task to end its seeding")}"
-                    } else {
-                        name
-                    }
-                    RisukoForegroundService.postTaskEventNotification(getApplication(), gid, title, body)
-                }
-                refreshTasks()
-            }
-            "download-error" -> {
-                val s = _state.value
-                if (s.config.optBoolean("task-notification", true) && !ev.optBoolean("will_retry", false)) {
-                    val gid = ev.optCleanString("gid")
-                    val name = ev.optCleanString("name").ifBlank { gid }
-                    val errorMessage = ev.optCleanString("error_message")
-                    val title = s.tArgs(
-                        "task.download-error-message",
-                        "Error occurred when downloading {{taskName}}",
-                        "taskName" to name,
-                    )
-                    val body = errorMessage.ifBlank { name }
-                    RisukoForegroundService.postTaskEventNotification(getApplication(), gid, title, body)
-                }
-                refreshTasks()
-            }
-            "task-list-changed", "download-paused" -> {
+            "task-list-changed", "download-paused", "download-complete", "download-error" -> {
                 refreshTasks()
             }
             "share-updated" -> refreshShares()
@@ -392,6 +376,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 availableLocales = locs,
             )
         }
+        RisukoNotifications.texts = RisukoUiState(config = cfg, strings = map)
     }
 
     fun acceptLegal() {
@@ -439,9 +424,8 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshTasks() {
-        viewModelScope.launch {
-            refreshTasksInternal()
-        }
+        // Once the sampler stops, only this refresh can hide the notification
+        if (visible.value || samplerStopped) refreshRequests.trySend(Unit)
     }
 
     private suspend fun refreshTasksInternal() {
@@ -450,18 +434,8 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             .put("view", s.filter)
             .put("filterText", s.searchQuery)
         val res = RisukoBridge.call("list_tasks", params).getOrNull() as? JSONObject ?: return
-        val parsedTasks = parseTaskList(res.optJSONArray("tasks"))
-        val countsObj = res.optJSONObject("counts")
-        val counts = if (countsObj != null) {
-            TaskCountsModel(
-                all = countsObj.optInt("all"),
-                active = countsObj.optInt("active"),
-                waiting = countsObj.optInt("waiting"),
-                scheduled = countsObj.optInt("scheduled"),
-                completed = countsObj.optInt("completed"),
-                stopped = countsObj.optInt("stopped"),
-            )
-        } else TaskCountsModel()
+        val parsedTasks = withContext(Dispatchers.Default) { parseTaskList(res.optJSONArray("tasks")) }
+        val counts = parseCounts(res.optJSONObject("counts"))
         val dl = res.optLong("downloadSpeed", s.downloadSpeed)
         val ul = res.optLong("uploadSpeed", s.uploadSpeed)
         val rawProg = res.optDouble("overallProgress", -1.0)
@@ -474,7 +448,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 overallProgress = rawProg,
             )
         }
-        syncForegroundNotification(counts.active, counts.waiting, rawProg, dl, ul)
+        RisukoNotifications.sync(getApplication(), counts.active, counts.heldWaiting, rawProg, dl, ul)
     }
 
     fun addUris(
@@ -683,23 +657,35 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshShares() {
-        viewModelScope.launch {
-            val arr = RisukoBridge.call("share_list").getOrNull() as? JSONArray ?: return@launch
-            val list = buildList {
-                for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let { add(it) }
-                }
+        shareRequests.trySend(Unit)
+    }
+
+    private suspend fun refreshSharesInternal() {
+        val arr = RisukoBridge.call("share_list").getOrNull() as? JSONArray ?: return
+        // JSONObject compares by identity, so unchanged data would still recompose
+        val json = arr.toString()
+        if (json == appliedShares) return
+        appliedShares = json
+        val list = buildList {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { add(it) }
             }
-            _state.update { it.copy(shareTransfers = list) }
         }
+        _state.update { it.copy(shareTransfers = list) }
     }
 
     fun startShareSend(paths: List<String>, onDone: (() -> Unit)? = null) {
         viewModelScope.launch {
             val res = RisukoBridge.call("share_start_send", JSONObject().put("paths", JSONArray(paths)))
             onDone?.invoke()
+            val stagingDir = File(getApplication<Application>().cacheDir, "share-staging")
+            val staged = stagedCopies(paths, stagingDir)
+            val id = (res.getOrNull() as? JSONObject)?.optNullableString("id")
             if (res.isFailure) {
+                staged.forEach { it.delete() }
                 showToast(res.exceptionOrNull()?.message ?: _state.value.t("share.status-error", "Failed"))
+            } else if (id != null) {
+                stagedByShare[id] = staged
             }
             refreshShares()
         }
@@ -708,6 +694,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     fun cancelShare(id: String) {
         viewModelScope.launch {
             RisukoBridge.call("share_cancel", JSONObject().put("id", id))
+            stagedByShare.remove(id)?.forEach { it.delete() }
             refreshShares()
         }
     }
@@ -715,12 +702,15 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     fun removeShare(id: String) {
         viewModelScope.launch {
             RisukoBridge.call("share_remove", JSONObject().put("id", id))
+            stagedByShare.remove(id)?.forEach { it.delete() }
             refreshShares()
         }
     }
 
-    fun refreshStats(preset: String = "30d") {
-        viewModelScope.launch {
+    fun refreshStats(preset: String = statsPreset) {
+        statsPreset = preset
+        statsJob?.cancel()
+        statsJob = viewModelScope.launch {
             val params = JSONObject().put("preset", preset)
             val data = RisukoBridge.call("get_stats_timeline", params).getOrNull() as? JSONObject
             _state.update { it.copy(statsView = data) }
@@ -789,8 +779,8 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stopEngine(onStopped: (() -> Unit)? = null) {
         viewModelScope.launch {
-            RisukoForegroundService.hide(getApplication())
             RisukoBridge.call("stop_engine")
+            RisukoForegroundService.hide(getApplication())
             onStopped?.invoke()
         }
     }
@@ -887,6 +877,24 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     companion object {
+        private val stagedByShare = HashMap<String, List<File>>()
+
+        internal fun stagedCopies(paths: List<String>, stagingDir: File): List<File> =
+            paths.map(::File).filter { it.parentFile == stagingDir }
+
+        fun parseCounts(obj: JSONObject?): TaskCountsModel {
+            if (obj == null) return TaskCountsModel()
+            return TaskCountsModel(
+                all = obj.optInt("all"),
+                active = obj.optInt("active"),
+                waiting = obj.optInt("waiting"),
+                paused = obj.optInt("paused"),
+                scheduled = obj.optInt("scheduled"),
+                completed = obj.optInt("completed"),
+                stopped = obj.optInt("stopped"),
+            )
+        }
+
         fun parseTaskList(arr: JSONArray?): List<TaskItemModel> {
             if (arr == null) return emptyList()
             val out = ArrayList<TaskItemModel>(arr.length())

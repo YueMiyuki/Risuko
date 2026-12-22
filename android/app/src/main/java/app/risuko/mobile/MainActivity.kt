@@ -150,6 +150,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setVisible(true)
+    }
+
+    override fun onStop() {
+        viewModel.setVisible(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         RisukoForegroundService.resetTimeout()

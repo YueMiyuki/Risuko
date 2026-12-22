@@ -244,7 +244,7 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeCall<'lo
             .runtime_handle()
             .block_on(async move { dispatch_call(&core, &method_str, effective_params).await });
         let out = match result {
-            Ok(val) => json!({ "ok": val }),
+            Ok(val) => Value::Object(serde_json::Map::from_iter([("ok".to_string(), val)])),
             Err(err) => json!({ "err": err }),
         };
         env.new_string(out.to_string()).map(|js| js.into_raw())

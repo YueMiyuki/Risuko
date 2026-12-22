@@ -3,6 +3,7 @@ package app.risuko.mobile.ui.screens
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -167,6 +169,16 @@ fun TaskDetailScreen(
                 }
             }
 
+            val noticeText: @Composable () -> Unit = {
+                notice?.let {
+                    Text(
+                        it,
+                        color = if (noticeIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+
             val snap = detail
             val task = snap?.optJSONObject("task") ?: item?.raw
             if (task == null || (snap == null && tabIndex != 0)) {
@@ -174,6 +186,59 @@ fun TaskDetailScreen(
                     Text(notice!!, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(Inset.Page))
                 } else {
                     Text(state.t("stats.loading", "Loading..."), modifier = Modifier.padding(Inset.Page))
+                }
+            } else if (tabIndex == 1) {
+                val files = snap?.optJSONObject("task")?.optJSONArray("files")
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(Inset.Page),
+                    verticalArrangement = Arrangement.spacedBy(Gap.Group),
+                ) {
+                    items(files?.length() ?: 0) { i ->
+                        val f = files?.optJSONObject(i) ?: return@items
+                        val idx = i + 1
+                        val path = f.optString("path")
+                        val len = f.optString("length", "0").toLongOrNull() ?: 0L
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = selectedFiles.contains(idx),
+                                onCheckedChange = { checked ->
+                                    selectedFiles = if (checked) selectedFiles + idx else selectedFiles - idx
+                                },
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(File(path).name.ifBlank { path }, style = MaterialTheme.typography.bodySmall)
+                                Text(RisukoViewModel.formatBytes(len), style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                    item {
+                        Button(onClick = {
+                            if (selectedFiles.isNotEmpty()) {
+                                scope.launch {
+                                    val spec = selectedFiles.sorted().joinToString(",")
+                                    val res = RisukoBridge.call(
+                                        "change_task_option",
+                                        JSONObject().put("gid", gid).put("options", JSONObject().put("select-file", spec)),
+                                    )
+                                    if (res.isFailure) {
+                                        notice = res.exceptionOrNull()?.message ?: "Failed to update selection"
+                                        noticeIsError = true
+                                    } else {
+                                        notice = state.t("task.edit-success", "Task updated")
+                                        noticeIsError = false
+                                        onChanged()
+                                    }
+                                }
+                            }
+                        }) { Text(state.t("app.save", "Save")) }
+                    }
+                    if (notice != null) {
+                        item { noticeText() }
+                    }
                 }
             } else {
                 Column(
@@ -251,51 +316,6 @@ fun TaskDetailScreen(
                                     }
                                 }
                             }
-                        }
-                        1 -> {
-                            val files = task.optJSONArray("files")
-                            if (files != null) {
-                                for (i in 0 until files.length()) {
-                                    val f = files.optJSONObject(i) ?: continue
-                                    val idx = i + 1
-                                    val path = f.optString("path")
-                                    val len = f.optString("length", "0").toLongOrNull() ?: 0L
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Checkbox(
-                                            checked = selectedFiles.contains(idx),
-                                            onCheckedChange = { checked ->
-                                                selectedFiles = if (checked) selectedFiles + idx else selectedFiles - idx
-                                            },
-                                        )
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(File(path).name.ifBlank { path }, style = MaterialTheme.typography.bodySmall)
-                                            Text(RisukoViewModel.formatBytes(len), style = MaterialTheme.typography.labelSmall)
-                                        }
-                                    }
-                                }
-                            }
-                            Button(onClick = {
-                                if (selectedFiles.isNotEmpty()) {
-                                    scope.launch {
-                                        val spec = selectedFiles.sorted().joinToString(",")
-                                        val res = RisukoBridge.call(
-                                            "change_task_option",
-                                            JSONObject().put("gid", gid).put("options", JSONObject().put("select-file", spec)),
-                                        )
-                                        if (res.isFailure) {
-                                            notice = res.exceptionOrNull()?.message ?: "Failed to update selection"
-                                            noticeIsError = true
-                                        } else {
-                                            notice = state.t("task.edit-success", "Task updated")
-                                            noticeIsError = false
-                                            onChanged()
-                                        }
-                                    }
-                                }
-                            }) { Text(state.t("app.save", "Save")) }
                         }
                         2 -> {
                             val peers = snap?.optJSONArray("peers")
@@ -404,13 +424,7 @@ fun TaskDetailScreen(
                             }) { Text(state.t("app.save", "Save")) }
                         }
                     }
-                    notice?.let {
-                        Text(
-                            it,
-                            color = if (noticeIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
+                    noticeText()
                 }
             }
         }
