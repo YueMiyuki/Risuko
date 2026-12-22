@@ -126,19 +126,32 @@ pub fn init_tray(cx: &mut App, bus: ShellBus, t: &I18n, show_speedometer: bool) 
 
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         #[cfg(not(target_os = "macos"))]
-        if let TrayIconEvent::Click { rect, .. }
-        | TrayIconEvent::DoubleClick { rect, .. }
-        | TrayIconEvent::Enter { rect, .. }
-        | TrayIconEvent::Move { rect, .. }
-        | TrayIconEvent::Leave { rect, .. } = &event
+        if let TrayIconEvent::Click { rect, position, .. }
+        | TrayIconEvent::DoubleClick { rect, position, .. }
+        | TrayIconEvent::Enter { rect, position, .. }
+        | TrayIconEvent::Move { rect, position, .. }
+        | TrayIconEvent::Leave { rect, position, .. } = &event
         {
-            if let Ok(mut slot) = anchor_for_ev.lock() {
-                *slot = Some(TrayAnchor {
+            let next_anchor = if rect.size.width > 0 || rect.size.height > 0 {
+                Some(TrayAnchor {
                     x: rect.position.x,
                     y: rect.position.y,
                     width: f64::from(rect.size.width),
                     height: f64::from(rect.size.height),
-                });
+                })
+            } else if position.x > 0.0 || position.y > 0.0 {
+                // ksni leaves rect empty and puts click coordinates in position
+                Some(TrayAnchor {
+                    x: position.x,
+                    y: position.y,
+                    width: 1.0,
+                    height: 1.0,
+                })
+            } else {
+                None
+            };
+            if let Ok(mut slot) = anchor_for_ev.lock() {
+                *slot = next_anchor;
             }
         }
         if let TrayIconEvent::Click {
