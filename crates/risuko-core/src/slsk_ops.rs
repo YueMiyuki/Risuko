@@ -199,11 +199,17 @@ pub fn clear_password(config_dir: &Path, vault: &VaultManager) -> Result<(), Str
     }
 }
 
-pub fn has_password(config_dir: &Path, vault: &VaultManager) -> bool {
+fn has_password_or(config_dir: &Path, keychain: impl FnOnce() -> bool) -> bool {
     if FileCredentialResolver::new(config_dir).password().is_some() {
         return true;
     }
-    vault.enabled() && matches!(vault.get(VAULT_KEY), Ok(Some(_)))
+    !is_forgotten(&fallback_path(config_dir)) && keychain()
+}
+
+pub fn has_password(config_dir: &Path, vault: &VaultManager) -> bool {
+    has_password_or(config_dir, || {
+        vault.enabled() && matches!(vault.get(VAULT_KEY), Ok(Some(_)))
+    })
 }
 
 #[cfg(test)]
@@ -245,12 +251,15 @@ mod tests {
         );
         let kept = || Some("kept".to_string());
         assert_eq!(resolver.password_or(kept).as_deref(), Some("kept"));
+        assert!(has_password_or(dir.path(), || true));
 
         assert!(clear_password(dir.path(), &disabled).is_err());
         assert_eq!(resolver.password_or(kept), None);
+        assert!(!has_password_or(dir.path(), || true));
 
         save_password(dir.path(), &disabled, "new").unwrap();
         assert_eq!(resolver.password_or(kept).as_deref(), Some("new"));
+        assert!(has_password_or(dir.path(), || false));
         assert!(!is_marked(&path, FORGOTTEN));
     }
 
