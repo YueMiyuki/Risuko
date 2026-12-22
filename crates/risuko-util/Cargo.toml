@@ -10,6 +10,7 @@ license = "MIT"
 name = "risuko_util"
 
 [dependencies]
+memchr = "2"
 tokio = { version = "1", features = ["sync", "time", "macros"] }
 
 [target.'cfg(unix)'.dependencies]

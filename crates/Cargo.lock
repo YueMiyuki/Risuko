@@ -8513,7 +8513,6 @@ dependencies = [
  "aes-gcm 0.11.1",
  "base64 0.23.1",
  "cbc 0.2.1",
- "cipher 0.5.2",
  "pbkdf2 0.13.0",
  "rusqlite",
  "security-framework",
@@ -8631,6 +8630,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cbc 0.2.1",
+ "crc32fast",
  "data-encoding",
  "dirs 6.0.0",
  "futures-util",
@@ -8643,6 +8643,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "md-5 0.11.0",
+ "memchr",
  "percent-encoding",
  "rand 0.10.4",
  "rcgen",
@@ -8685,7 +8686,6 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
- "serial_test",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
@@ -8747,6 +8747,7 @@ name = "risuko-util"
 version = "2.1.0"
 dependencies = [
  "libc",
+ "memchr",
  "tokio",
  "windows-sys 0.61.2",
 ]
@@ -9439,31 +9440,6 @@ checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
 dependencies = [
  "base16ct",
  "serde",
-]
-
-[[package]]
-name = "serial_test"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6df5ed973ad8d834e09f824f9e9f449af6b9a3745f78dec7cc752770bd3bf11"
-dependencies = [
- "futures-executor",
- "futures-util",
- "log",
- "once_cell",
- "parking_lot",
- "serial_test_derive",
-]
-
-[[package]]
-name = "serial_test_derive"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a22144e767da4ddd8416dbf383700542ffd8a5dc493dfecedfe1fe3ad03c98ae"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]

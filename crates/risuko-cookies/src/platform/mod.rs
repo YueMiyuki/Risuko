@@ -13,8 +13,8 @@ pub(crate) fn decrypt_v10_aes128_cbc(
     master_key: &[u8],
     iterations: u32,
 ) -> Result<Vec<u8>, String> {
+    use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
     use aes::Aes128;
-    use cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
     use pbkdf2::pbkdf2_hmac;
     use sha1::Sha1;
 

@@ -68,7 +68,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn global_resolver_uses_override() {
         let addr: SocketAddr = "203.0.113.7:0".parse().unwrap();
         set_global_resolver(Some(Arc::new(StaticResolver(addr))));

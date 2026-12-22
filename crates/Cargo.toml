@@ -67,6 +67,9 @@ opt-level = 3
 [profile.release.package.cbc]
 opt-level = 3
 
+[profile.release.package.crc32fast]
+opt-level = 3
+
 [profile.release.package.md-5]
 opt-level = 3
 

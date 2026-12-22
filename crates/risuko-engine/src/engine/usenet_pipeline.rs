@@ -2,6 +2,7 @@ use crate::engine::archive_safety::ArchiveLimits;
 use crate::engine::usenet::NzbSegment;
 use crate::traits::{cleanup_stale_atomic_write_files, write_file_atomically};
 use futures_util::{stream::FuturesUnordered, StreamExt};
+use risuko_util::yenc::{decode_yenc_line_inplace, find_line_end};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -367,17 +368,15 @@ pub fn decode_yenc_part(input: &[u8]) -> Result<DecodedYencPart, String> {
                 }
                 let header = parse_yenc_header(line, "=ypart")?;
                 if let Some(end_inclusive) = header_u64(&header, "end")? {
-                    decoded_cap = Some(match decoded_cap {
-                        Some(cap) => cap.min(end_inclusive),
-                        None => end_inclusive,
-                    });
-                    if let Some(begin) = header_u64(&header, "begin")? {
-                        if end_inclusive >= begin && !reserved {
-                            let expected =
-                                (end_inclusive - begin + 1).min(input.len() as u64) as usize;
-                            output.reserve(expected);
-                            reserved = true;
-                        }
+                    let part_len = header_u64(&header, "begin")?
+                        .filter(|&begin| begin > 0 && end_inclusive >= begin)
+                        .map(|begin| end_inclusive - begin + 1);
+                    let limit = part_len.unwrap_or(end_inclusive);
+                    let cap = decoded_cap.map_or(limit, |cap| cap.min(limit));
+                    decoded_cap = Some(cap);
+                    if part_len.is_some() && !reserved {
+                        output.reserve(cap.min(input.len() as u64) as usize);
+                        reserved = true;
                     }
                 }
                 part_header = Some(header);
@@ -545,204 +544,8 @@ fn validate_crc32(data: &[u8], encoded: &str, field: &str) -> Result<(), String>
     Ok(())
 }
 
-fn find_line_end(bytes: &[u8]) -> usize {
-    let mut i = 0usize;
-    let len = bytes.len();
-    while i + 16 <= len {
-        let mut hit = false;
-        for k in 0..16 {
-            let b = bytes[i + k];
-            hit |= b == b'\r' || b == b'\n';
-        }
-        if hit {
-            break;
-        }
-        i += 16;
-    }
-    while i < len {
-        let b = bytes[i];
-        if b == b'\r' || b == b'\n' {
-            break;
-        }
-        i += 1;
-    }
-    i
-}
-
-fn decode_yenc_line_inplace(
-    input: &[u8],
-    pos: usize,
-    output: &mut Vec<u8>,
-    decoded_cap: Option<u64>,
-) -> Result<usize, String> {
-    let max_out = decoded_cap.map_or(usize::MAX, |cap| cap.min(usize::MAX as u64) as usize);
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        use std::arch::aarch64::{
-            vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8, vst1q_u8, vsubq_u8,
-        };
-        let mut pos = pos;
-        let len = input.len();
-        let eq_v = unsafe { vdupq_n_u8(b'=') };
-        let cr_v = unsafe { vdupq_n_u8(b'\r') };
-        let lf_v = unsafe { vdupq_n_u8(b'\n') };
-        let sub42 = unsafe { vdupq_n_u8(42) };
-        while pos < len {
-            let avail_in = len - pos;
-            let avail_cap = max_out.saturating_sub(output.len());
-            let run_chunks = avail_in.min(avail_cap).min(4096) / 16;
-            if run_chunks > 0 {
-                output.reserve(run_chunks * 16);
-                let mut out_len = output.len();
-                let in_ptr = input.as_ptr();
-                let out_ptr = output.as_mut_ptr();
-                let mut c = 0;
-                while c < run_chunks {
-                    // SAFETY: pos + 16 <= len and out_len + 16 <= output.capacity()
-                    unsafe {
-                        let v = vld1q_u8(in_ptr.add(pos));
-                        let m = vorrq_u8(
-                            vceqq_u8(v, eq_v),
-                            vorrq_u8(vceqq_u8(v, cr_v), vceqq_u8(v, lf_v)),
-                        );
-                        if vmaxvq_u8(m) != 0 {
-                            break;
-                        }
-                        vst1q_u8(out_ptr.add(out_len), vsubq_u8(v, sub42));
-                    }
-                    pos += 16;
-                    out_len += 16;
-                    c += 1;
-                }
-                // SAFETY: we initialized every byte up to out_len within capacity
-                unsafe {
-                    output.set_len(out_len);
-                }
-            }
-            if pos >= len {
-                break;
-            }
-            let byte = input[pos];
-            if byte == b'\r' || byte == b'\n' {
-                break;
-            }
-            if byte == b'=' {
-                if pos + 1 >= len || input[pos + 1] == b'\r' || input[pos + 1] == b'\n' {
-                    return Err("truncated yEnc escape".to_string());
-                }
-                output.push(input[pos + 1].wrapping_sub(64).wrapping_sub(42));
-                pos += 2;
-            } else {
-                output.push(byte.wrapping_sub(42));
-                pos += 1;
-            }
-            if output.len() > max_out {
-                return Err("yEnc payload exceeds the declared file size".into());
-            }
-        }
-        Ok(pos)
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let line_end = find_line_end(&input[pos..]);
-        let mut line = &input[pos..pos + line_end];
-        output.reserve(line.len());
-        while !line.is_empty() {
-            if let Some(eq_pos) = line.iter().position(|&b| b == b'=') {
-                if eq_pos > 0 {
-                    output.extend(line[..eq_pos].iter().map(|&b| b.wrapping_sub(42)));
-                }
-                if eq_pos + 1 >= line.len() {
-                    return Err("truncated yEnc escape".to_string());
-                }
-                output.push(line[eq_pos + 1].wrapping_sub(64).wrapping_sub(42));
-                line = &line[eq_pos + 2..];
-            } else {
-                output.extend(line.iter().map(|&b| b.wrapping_sub(42)));
-                break;
-            }
-        }
-        if output.len() > max_out {
-            return Err("yEnc payload exceeds the declared file size".into());
-        }
-        Ok(pos + line_end)
-    }
-}
-
-const fn build_crc32_tables() -> [[u32; 256]; 8] {
-    let mut tables = [[0u32; 256]; 8];
-    let mut index = 0;
-    while index < 256 {
-        let mut crc = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-            bit += 1;
-        }
-        tables[0][index] = crc;
-        index += 1;
-    }
-    let mut index = 0;
-    while index < 256 {
-        let mut slice = 1;
-        while slice < 8 {
-            let previous = tables[slice - 1][index];
-            tables[slice][index] = (previous >> 8) ^ tables[0][(previous & 0xff) as usize];
-            slice += 1;
-        }
-        index += 1;
-    }
-    tables
-}
-
-static CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "crc")]
-unsafe fn crc32_aarch64(bytes: &[u8]) -> u32 {
-    use std::arch::aarch64::{__crc32b, __crc32d};
-    let mut crc = 0xffff_ffffu32;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        crc = __crc32d(crc, u64::from_le_bytes(*chunk));
-    }
-    for &byte in remainder {
-        crc = __crc32b(crc, byte);
-    }
-    !crc
-}
-
 pub(crate) fn crc32(bytes: &[u8]) -> u32 {
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("crc") {
-        // SAFETY: guarded by runtime feature check for ARMv8 CRC instructions
-        return unsafe { crc32_aarch64(bytes) };
-    }
-    let tables = &CRC32_TABLES;
-    let mut crc = 0xffff_ffffu32;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
-        let high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        crc = tables[7][(low & 0xff) as usize]
-            ^ tables[6][((low >> 8) & 0xff) as usize]
-            ^ tables[5][((low >> 16) & 0xff) as usize]
-            ^ tables[4][(low >> 24) as usize]
-            ^ tables[3][(high & 0xff) as usize]
-            ^ tables[2][((high >> 8) & 0xff) as usize]
-            ^ tables[1][((high >> 16) & 0xff) as usize]
-            ^ tables[0][(high >> 24) as usize];
-    }
-    for byte in remainder {
-        crc = (crc >> 8) ^ tables[0][((crc ^ *byte as u32) & 0xff) as usize];
-    }
-    !crc
+    crc32fast::hash(bytes)
 }
 
 async fn validate_existing_receipts(
@@ -1592,6 +1395,15 @@ mod tests {
         let payload = b"a\n=\r\0z";
         let encoded = encode_yenc_part(payload, 1, payload.len() as u64);
         assert_eq!(decode_yenc_part(&encoded).unwrap().data, payload);
+    }
+
+    #[test]
+    fn later_yenc_part_is_decoded_without_growing_the_buffer() {
+        let payload = (0..100_000u32).map(|i| i as u8).collect::<Vec<_>>();
+        let article = encode_yenc_part(&payload, 500_001, 600_000);
+        let decoded = decode_yenc_part(&article).unwrap();
+        assert_eq!(decoded.data, payload);
+        assert_eq!(decoded.data.capacity(), payload.len());
     }
 
     #[test]

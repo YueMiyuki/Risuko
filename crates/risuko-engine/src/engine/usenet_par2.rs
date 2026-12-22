@@ -1009,54 +1009,68 @@ fn invert_matrix_with_cancel(
         return Err(Par2Error::Repair("Decode matrix is not square".into()));
     }
     let size = matrix.rows;
-    let mut augmented = rust_par2::matrix::GfMatrix::zeros(size, size * 2);
-    for row in 0..size {
-        for column in 0..size {
-            augmented.set(row, column, matrix.get(row, column));
-        }
-        augmented.set(row, size + row, 1);
-    }
+    let row_bytes = (size * 4).next_multiple_of(32);
+    let mut augmented = (0..size)
+        .map(|row| {
+            let mut bytes = vec![0u8; row_bytes];
+            let (cells, _) = bytes.as_chunks_mut::<2>();
+            for (column, cell) in cells.iter_mut().take(size).enumerate() {
+                *cell = matrix.get(row, column).to_le_bytes();
+            }
+            cells[size + row] = 1u16.to_le_bytes();
+            bytes
+        })
+        .collect::<Vec<_>>();
+    let cell =
+        |row: &[u8], column: usize| u16::from_le_bytes([row[column * 2], row[column * 2 + 1]]);
     for column in 0..size {
         check_cancel(cancel)?;
         let pivot = (column..size)
-            .find(|&row| augmented.get(row, column) != 0)
+            .find(|&row| cell(&augmented[row], column) != 0)
             .ok_or_else(|| Par2Error::Repair("Decode matrix is singular".into()))?;
-        if pivot != column {
-            for index in 0..size * 2 {
-                let value = augmented.get(column, index);
-                augmented.set(column, index, augmented.get(pivot, index));
-                augmented.set(pivot, index, value);
-            }
+        augmented.swap(column, pivot);
+        let mut pivot_row = std::mem::take(&mut augmented[column]);
+        let inverse = rust_par2::gf::inv(cell(&pivot_row, column));
+        for value in pivot_row.as_chunks_mut::<2>().0 {
+            *value = rust_par2::gf::mul(u16::from_le_bytes(*value), inverse).to_le_bytes();
         }
-        let inverse = rust_par2::gf::inv(augmented.get(column, column));
-        for index in 0..size * 2 {
-            augmented.set(
-                column,
-                index,
-                rust_par2::gf::mul(augmented.get(column, index), inverse),
-            );
-        }
-        for row in 0..size {
+        for (row, values) in augmented.iter_mut().enumerate() {
             if row == column {
                 continue;
             }
-            let factor = augmented.get(row, column);
-            if factor == 0 {
-                continue;
-            }
-            for index in 0..size * 2 {
-                let value = rust_par2::gf::mul(factor, augmented.get(column, index));
-                augmented.set(row, index, augmented.get(row, index) ^ value);
+            let factor = cell(values, column);
+            if factor != 0 {
+                gf_mul_add(values, &pivot_row, factor);
             }
         }
+        augmented[column] = pivot_row;
     }
     let mut inverse = rust_par2::matrix::GfMatrix::zeros(size, size);
-    for row in 0..size {
+    for (row, values) in augmented.iter().enumerate() {
         for column in 0..size {
-            inverse.set(row, column, augmented.get(row, size + column));
+            inverse.set(row, column, cell(values, size + column));
         }
     }
     Ok(inverse)
+}
+
+fn gf_mul_add(dst: &mut [u8], src: &[u8], coeff: u16) {
+    #[cfg(target_arch = "x86_64")]
+    rust_par2::gf_simd_public::mul_add_buffer(dst, src, coeff);
+    #[cfg(not(target_arch = "x86_64"))]
+    match coeff {
+        0 => {}
+        1 => rust_par2::gf_simd_public::xor_buffers(dst, src),
+        _ => risuko_util::gf16::mul_add(dst, src, &gf_tables(coeff)),
+    }
+}
+
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn gf_tables(coeff: u16) -> [[u8; 16]; 8] {
+    let t = rust_par2::gf_simd::GfMulTables::new(coeff);
+    [
+        t.lo_lo, t.lo_hi, t.hi_lo, t.hi_hi, t.ulo_lo, t.ulo_hi, t.uhi_lo, t.uhi_hi,
+    ]
 }
 
 fn gf_mul_add_tiled_parallel(
@@ -1111,11 +1125,7 @@ fn gf_mul_add_tiled_parallel(
                             check_cancel(cancel)?;
                             work_since_check = 0;
                         }
-                        rust_par2::gf_simd_public::mul_add_buffer(
-                            dst_chunk,
-                            &src[offset..offset + len],
-                            coeff,
-                        );
+                        gf_mul_add(dst_chunk, &src[offset..offset + len], coeff);
                         work_since_check = work_since_check.saturating_add(len);
                     }
                 }
@@ -3460,6 +3470,51 @@ pub(crate) mod tests {
 
         assert_eq!(result.report.outcome, Par2Outcome::Verified);
         assert_eq!(fs::read(dir.path().join("data.bin")).unwrap(), complete);
+    }
+
+    #[test]
+    fn gf16_kernel_matches_rust_par2() {
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        for len in (0..200).chain([4095, 4096, 4097, 65_538]) {
+            let coeff = match len % 4 {
+                0 => 2,
+                1 => u16::MAX,
+                _ => rng.random::<u16>(),
+            };
+            let src = (0..len + 1).map(|_| rng.random::<u8>()).collect::<Vec<_>>();
+            let mut expected = (0..len + 1).map(|_| rng.random::<u8>()).collect::<Vec<_>>();
+            let mut actual = expected.clone();
+            rust_par2::gf_simd_public::mul_add_buffer(&mut expected[1..], &src[1..], coeff);
+            risuko_util::gf16::mul_add(&mut actual[1..], &src[1..], &gf_tables(coeff));
+            assert_eq!(actual, expected, "len {len} coeff {coeff}");
+        }
+    }
+
+    #[test]
+    fn inverted_matrix_multiplies_back_to_identity() {
+        use rand::{rngs::StdRng, RngExt, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(1);
+        for size in (1..=20).chain([64, 101]) {
+            let mut matrix = rust_par2::matrix::GfMatrix::zeros(size, size);
+            for value in &mut matrix.data {
+                *value = rng.random();
+            }
+            if size > 1 {
+                matrix.set(0, 0, 0);
+            }
+            let inverse = invert_matrix_with_cancel(&matrix, None).unwrap();
+            for row in 0..size {
+                for column in 0..size {
+                    let product = (0..size).fold(0, |sum, index| {
+                        sum ^ rust_par2::gf::mul(matrix.get(row, index), inverse.get(index, column))
+                    });
+                    assert_eq!(product, u16::from(row == column), "size {size}");
+                }
+            }
+        }
+        let singular = rust_par2::matrix::GfMatrix::zeros(3, 3);
+        assert!(invert_matrix_with_cancel(&singular, None).is_err());
     }
 
     #[test]

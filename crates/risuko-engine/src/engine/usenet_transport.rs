@@ -362,7 +362,7 @@ impl NntpConnection {
                     "NNTP server closed the connection",
                 )));
             }
-            let newline = available.iter().position(|byte| *byte == b'\n');
+            let newline = memchr::memchr(b'\n', available);
             let take = newline.map_or(available.len(), |index| index + 1);
             unpaid += take;
             received.record(take as u64);
@@ -481,7 +481,7 @@ impl NntpConnection {
                 }
                 return Ok(());
             }
-            let newline = available.iter().position(|byte| *byte == b'\n');
+            let newline = memchr::memchr(b'\n', available);
             let take = newline.map_or(available.len(), |index| index + 1);
             if line.len().saturating_add(take) > MAX_LINE {
                 return Err(NntpError::ResponseTooLong);
