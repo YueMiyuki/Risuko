@@ -1395,6 +1395,7 @@ impl Dht {
         let mut queried: HashSet<DhtTarget> = HashSet::new();
         let mut peers_seen: HashSet<SocketAddr> = HashSet::new();
         let mut announce_targets: AnnounceTargets = BTreeMap::new();
+        let mut failed: HashSet<DhtTarget> = HashSet::new();
 
         targets.truncate(MAX_ROUND_QUERIES);
         queried.extend(targets.iter().cloned());
@@ -1481,12 +1482,15 @@ impl Dht {
                     }
                     total_nodes += 1;
                     let d = nid.distance(&info_hash);
-                    if let std::collections::btree_map::Entry::Vacant(e) = shortlist.entry(d) {
-                        e.insert(LookupCandidate {
-                            target: DhtTarget::Addr(*naddr),
-                            verified: node_id_valid(nid, naddr.ip()),
-                        });
-                        progressed = true;
+                    let target = DhtTarget::Addr(*naddr);
+                    if !failed.contains(&target) {
+                        if let std::collections::btree_map::Entry::Vacant(e) = shortlist.entry(d) {
+                            e.insert(LookupCandidate {
+                                target,
+                                verified: node_id_valid(nid, naddr.ip()),
+                            });
+                            progressed = true;
+                        }
                     }
                     self.add_routing_questionable(*nid, *naddr);
                 }
@@ -1502,6 +1506,7 @@ impl Dht {
                 }
             } else if let Some(target) = failed_target {
                 shortlist.retain(|_, candidate| candidate.target != target);
+                failed.insert(target);
             }
 
             let to_dispatch = next_dispatch(&shortlist, &mut queried);
@@ -6125,6 +6130,109 @@ mod tests {
             let _ = control.read(&mut one).await;
         });
         (proxy_addr, handle)
+    }
+
+    #[tokio::test]
+    async fn a_node_that_failed_does_not_return_to_the_lookup_when_named_again() {
+        const DEAD: u8 = 16;
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let peer = SocketAddr::from(([93, 184, 216, 34], 6881));
+        let server = tokio::spawn(async move {
+            let (mut control, _) = listener.accept().await.unwrap();
+            crate::test_util::socks5_grant_udp_associate(&mut control, relay_port).await;
+            let node = |first: u8, last: u8, third: u8, host: u8| {
+                let mut entry = vec![0u8; 20];
+                entry[0] = first;
+                entry[19] = last;
+                entry.extend_from_slice(&[9, 9, third, host, 0x1a, 0xe1]);
+                entry
+            };
+            let dead: Vec<u8> = (1..=DEAD).flat_map(|i| node(0, i, 9, i)).collect();
+            let middle = [dead.clone(), node(1, 0, 8, 1)].concat();
+            let last = [dead, node(2, 0, 7, 1)].concat();
+            let reply = |from: [u8; 4], txn: &[u8], key: &[u8], value: Value| {
+                let mut packet = vec![0, 0, 0, 1];
+                packet.extend_from_slice(&from);
+                packet.extend_from_slice(&6881u16.to_be_bytes());
+                packet.extend_from_slice(&encode_to_vec(&Value::Dict(vec![
+                    (
+                        b"r".to_vec(),
+                        Value::Dict(vec![
+                            (b"id".to_vec(), Value::Bytes(vec![0xff; 20])),
+                            (key.to_vec(), value),
+                        ]),
+                    ),
+                    (b"t".to_vec(), Value::Bytes(txn.to_vec())),
+                    (b"y".to_vec(), Value::Bytes(b"r".to_vec())),
+                ])));
+                packet
+            };
+            let mut frame = [0u8; 1500];
+            let mut failed = 0;
+            let mut waiting = None;
+            loop {
+                let (n, source) = relay.recv_from(&mut frame).await.unwrap();
+                let (from, at) = match frame[3] {
+                    1 => ([frame[4], frame[5], frame[6], frame[7]], 10),
+                    _ => ([8, 8, 8, 8], 7 + usize::from(frame[4])),
+                };
+                let query = decode_all(&frame[at..n]).unwrap();
+                let txn = query.get(b"t").and_then(Value::as_bytes).unwrap().to_vec();
+                let get_peers = query.get(b"q").and_then(Value::as_bytes) == Some(b"get_peers");
+                match if get_peers { from[2] } else { 9 } {
+                    9 => {
+                        let mut packet = vec![0, 0, 0, 1];
+                        packet.extend_from_slice(&from);
+                        packet.extend_from_slice(&6881u16.to_be_bytes());
+                        packet.extend_from_slice(&krpc_error(&txn, 202, b"no", None));
+                        relay.send_to(&packet, source).await.unwrap();
+                        failed += u8::from(get_peers);
+                    }
+                    8 if from[0] == 9 => waiting = Some((txn, source)),
+                    8 => {
+                        let nodes = Value::Bytes(middle.clone());
+                        let packet = reply(from, &txn, b"nodes", nodes);
+                        relay.send_to(&packet, source).await.unwrap();
+                    }
+                    _ => {
+                        let std::net::IpAddr::V4(ip) = peer.ip() else {
+                            unreachable!()
+                        };
+                        let mut compact = ip.octets().to_vec();
+                        compact.extend_from_slice(&peer.port().to_be_bytes());
+                        let values = Value::List(vec![Value::Bytes(compact)]);
+                        let packet = reply(from, &txn, b"values", values);
+                        relay.send_to(&packet, source).await.unwrap();
+                    }
+                }
+                if failed >= DEAD {
+                    if let Some((txn, source)) = waiting.take() {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        let nodes = Value::Bytes(last.clone());
+                        let packet = reply([9, 9, 8, 1], &txn, b"nodes", nodes);
+                        relay.send_to(&packet, source).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let connector = risuko_http::ProxyConnector::from_proxy(
+            risuko_http::Proxy::all(format!("socks5h://{proxy_addr}")).unwrap(),
+        );
+        let dht = Dht::spawn_with_options(Some(connector), DhtOptions::default())
+            .await
+            .unwrap();
+        let (mut peers, _sent) =
+            dht.get_peers_announced(Id20([0u8; 20]), Duration::from_secs(8), None);
+        let found = tokio::time::timeout(Duration::from_secs(10), peers.recv())
+            .await
+            .expect("lookup did not finish");
+        assert_eq!(found, Some(peer));
+        dht.shutdown().await;
+        server.abort();
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -154,26 +155,67 @@ impl From<Id20> for KnownInfoHash {
     }
 }
 
+// Past the 1 s SYN retransmit, so one lost SYN does not move a peer to µTP
+const UTP_HEDGE_DELAY: Duration = Duration::from_millis(1500);
+// Peers reset a µTP connection left silent for 10 s
+const UTP_HEDGE_MAX_IDLE: Duration = Duration::from_secs(5);
+
 pub async fn connect(spawn: SpawnPeer) -> std::io::Result<(PeerHandle, mpsc::Receiver<PeerEvent>)> {
-    let stream = match &spawn.proxy {
-        Some(proxy) => timeout(
-            spawn.connect_timeout,
-            proxy.connect_tcp(&spawn.addr.ip().to_string(), spawn.addr.port()),
-        )
+    let stream = connect_transport(&spawn).await?;
+    drive_handshake(stream, spawn).await
+}
+
+async fn connect_transport(spawn: &SpawnPeer) -> std::io::Result<risuko_http::BoxedIo> {
+    timeout(spawn.connect_timeout, dial_tcp(spawn))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout"))?
-        .map_err(|e| std::io::Error::other(e.to_string()))?,
-        None => {
-            let stream = timeout(spawn.connect_timeout, TcpStream::connect(spawn.addr))
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")
-                })??;
-            let _ = stream.set_nodelay(true);
-            risuko_http::BoxedIo::new(stream)
+}
+
+async fn hedge<T, U>(
+    primary: impl Future<Output = std::io::Result<T>>,
+    backup: impl Future<Output = std::io::Result<U>>,
+    delay: Duration,
+) -> (std::io::Result<T>, Option<std::io::Result<U>>) {
+    tokio::pin!(primary);
+    if let Ok(result) = timeout(delay, &mut primary).await {
+        return (result, None);
+    }
+    tokio::pin!(backup);
+    let mut ready = None;
+    let result = loop {
+        tokio::select! {
+            biased;
+            result = &mut primary => break result,
+            done = &mut backup, if ready.is_none() => ready = Some(done),
         }
     };
-    drive_handshake(stream, spawn).await
+    if result.is_ok() {
+        return (result, None);
+    }
+    let backup = match ready {
+        Some(done) => done,
+        None => backup.await,
+    };
+    (result, Some(backup))
+}
+
+fn unless_stale<T>(
+    dialled: std::io::Result<(T, tokio::time::Instant)>,
+) -> Option<std::io::Result<T>> {
+    match dialled {
+        Ok((_, since)) if since.elapsed() > UTP_HEDGE_MAX_IDLE => None,
+        other => Some(other.map(|(stream, _)| stream)),
+    }
+}
+
+async fn dial_utp(
+    utp: &crate::utp::UtpSocket,
+    addr: SocketAddr,
+    connect_timeout: Duration,
+) -> std::io::Result<crate::utp::UtpStream> {
+    utp.connect_timeout(addr, connect_timeout)
+        .await
+        .inspect_err(|e| tracing::debug!("µTP dial to {addr} failed: {e}"))
 }
 
 pub async fn connect_utp_plaintext(
@@ -188,12 +230,18 @@ pub async fn connect_utp_plaintext(
 async fn connect_utp(
     utp: &crate::utp::UtpSocket,
     spawn: SpawnPeer,
+    mut dialled: Option<std::io::Result<crate::utp::UtpStream>>,
 ) -> std::io::Result<(PeerHandle, mpsc::Receiver<PeerEvent>)> {
     let addr = spawn.addr;
-    let dial = || async {
-        utp.connect_timeout(addr, spawn.connect_timeout)
-            .await
-            .inspect_err(|e| tracing::debug!("µTP dial to {addr} failed: {e}"))
+    let connect_timeout = spawn.connect_timeout;
+    let mut dial = || {
+        let dialled = dialled.take();
+        async move {
+            match dialled {
+                Some(result) => result,
+                None => dial_utp(utp, addr, connect_timeout).await,
+            }
+        }
     };
     let mse = |stream: crate::utp::UtpStream| async {
         timeout(
@@ -286,7 +334,7 @@ async fn dial_with_transport_order(
     let addr = spawn.addr;
 
     let try_utp = |spawn: SpawnPeer, utp: std::sync::Arc<crate::utp::UtpSocket>| async move {
-        connect_utp(&utp, spawn).await
+        connect_utp(&utp, spawn, None).await
     };
 
     if prefer_utp {
@@ -305,13 +353,31 @@ async fn dial_with_transport_order(
         }
     }
 
-    match connect(spawn.clone()).await {
+    // A proxy dial is often slower than the delay, so only direct dials are hedged
+    let delay = match spawn.proxy {
+        Some(_) => Duration::MAX,
+        None => UTP_HEDGE_DELAY,
+    };
+    let (transport, dialled) = hedge(
+        connect_transport(&spawn),
+        async {
+            let stream = dial_utp(&utp, addr, spawn.connect_timeout).await?;
+            Ok((stream, tokio::time::Instant::now()))
+        },
+        delay,
+    )
+    .await;
+    let tcp = match transport {
+        Ok(stream) => drive_handshake(stream, spawn.clone()).await,
+        Err(e) => Err(e),
+    };
+    match tcp {
         Ok(v) => Ok(v),
         Err(tcp_err) => {
             if alternate_dial_cannot_help(&tcp_err) {
                 return Err(tcp_err);
             }
-            match try_utp(spawn, utp).await {
+            match connect_utp(&utp, spawn, dialled.and_then(unless_stale)).await {
                 Ok(v) => {
                     tracing::debug!("tcp dial to {addr} failed ({tcp_err}); connected via µTP");
                     Ok(v)
@@ -2337,6 +2403,7 @@ mod tests {
                     proxy: None,
                     deferred: false,
                 },
+                None,
             )
             .await
             .unwrap();
@@ -2525,6 +2592,95 @@ mod tests {
             e => panic!("expected Handshook via µTP fallback, got {e:?}"),
         }
         server.await.unwrap();
+    }
+
+    async fn timed_hedge(
+        tcp_secs: u64,
+        tcp_ok: bool,
+    ) -> (bool, Option<std::io::Result<u8>>, bool, Duration) {
+        let started = tokio::time::Instant::now();
+        let mut backup_started = false;
+        let (primary, backup) = hedge(
+            async move {
+                tokio::time::sleep(Duration::from_secs(tcp_secs)).await;
+                if tcp_ok {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+                }
+            },
+            async {
+                backup_started = true;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(7u8)
+            },
+            UTP_HEDGE_DELAY,
+        )
+        .await;
+        (primary.is_ok(), backup, backup_started, started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_address_costs_one_timeout_plus_the_hedge_delay() {
+        let (ok, backup, started, took) = timed_hedge(5, false).await;
+        assert!(!ok && started);
+        assert_eq!(backup.map(Result::unwrap), Some(7));
+        assert_eq!(took, UTP_HEDGE_DELAY + Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hedge_never_replaces_a_tcp_connect_that_succeeds() {
+        let (ok, backup, started, took) = timed_hedge(1, true).await;
+        assert!(ok && backup.is_none() && !started);
+        assert_eq!(took, Duration::from_secs(1));
+
+        let (ok, backup, started, took) = timed_hedge(8, true).await;
+        assert!(ok && backup.is_none() && started);
+        assert_eq!(took, Duration::from_secs(8));
+
+        let (ok, backup, started, took) = timed_hedge(1, false).await;
+        assert!(!ok && backup.is_none() && !started);
+        assert_eq!(took, Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hedged_utp_stream_left_idle_too_long_is_dialled_again() {
+        let since = tokio::time::Instant::now();
+        let failed = || Err::<((), _), _>(std::io::Error::other("no answer"));
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(matches!(unless_stale(Ok(((), since))), Some(Ok(()))));
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(unless_stale(Ok(((), since))).is_none());
+        assert!(matches!(unless_stale(failed()), Some(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn a_hedged_utp_result_is_used_instead_of_a_second_dial() {
+        let utp = crate::utp::UtpSocket::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let spawn = SpawnPeer {
+            addr: silent.local_addr().unwrap(),
+            info_hash: Id20([7u8; 20]),
+            our_peer_id: Id20([1u8; 20]),
+            connect_timeout: Duration::from_secs(30),
+            read_timeout: Duration::from_secs(5),
+            encryption: EncryptionPolicy::Prefer,
+            advertise_v2: false,
+            advertise_dht: true,
+            ext_handshake_builder: None,
+            proxy: None,
+            deferred: false,
+        };
+        let dialled = Err(std::io::Error::other("already failed"));
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_utp(&utp, spawn, Some(dialled)),
+        )
+        .await
+        .expect("dialled again");
+        assert_eq!(result.err().unwrap().to_string(), "already failed");
     }
 
     #[tokio::test]

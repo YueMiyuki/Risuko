@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 use bytes::Bytes;
 use risuko_util::sync::{Mutex, RwLock as ParkingRwLock};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex as TokioMutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex as TokioMutex, RwLock};
 
 use super::api::TorrentIdOrHash;
 use super::blocklist::{BlockList, BlocklistApplyResult};
@@ -357,6 +357,7 @@ struct SessionInner {
     torrents: HashMap<usize, Arc<ManagedTorrent>>,
     by_hash: HashMap<Id20, usize>,
     next_id: usize,
+    removals: HashMap<Id20, watch::Receiver<()>>,
 }
 
 impl Session {
@@ -488,6 +489,7 @@ impl Session {
                 torrents: HashMap::new(),
                 by_hash: HashMap::new(),
                 next_id: 1,
+                removals: HashMap::new(),
             }),
             accept_handle: Mutex::new(None),
             accept6_handle: Mutex::new(None),
@@ -898,7 +900,9 @@ impl Session {
         } else {
             opts.p2p_proxy.clone().or(profile_proxy)
         };
+        let previous_removal = self.inner.lock().removals.get(&meta.info_hash).cloned();
         let init = TorrentInit {
+            previous_removal,
             meta: Arc::clone(&meta),
             lengths,
             root_dir,
@@ -1204,6 +1208,7 @@ impl Session {
     }
 
     pub async fn delete(&self, which: TorrentIdOrHash, with_files: bool) -> Result<(), String> {
+        let (removed_tx, removed_rx) = watch::channel(());
         let handle = {
             let mut inner = self.inner.lock();
             let id = match which {
@@ -1213,10 +1218,13 @@ impl Session {
                     .get(&hash)
                     .ok_or_else(|| NOT_FOUND.to_string())?,
             };
-            inner
+            let handle = inner
                 .torrents
                 .remove(&id)
-                .ok_or_else(|| NOT_FOUND.to_string())?
+                .ok_or_else(|| NOT_FOUND.to_string())?;
+            inner.removals.retain(|_, done| done.has_changed().is_ok());
+            inner.removals.insert(handle.info_hash, removed_rx);
+            handle
         };
         let hash_release = InfoHashReleaseGuard::new(&self.inner, handle.info_hash, handle.id);
         let is_private = handle
@@ -1286,7 +1294,11 @@ impl Session {
             None
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
-        if let Err(error) = handle.cmd_tx().send(TorrentCommand::Stop(tx)).await {
+        if let Err(error) = handle
+            .cmd_tx()
+            .send(TorrentCommand::Remove(tx, removed_tx))
+            .await
+        {
             return Err(error.to_string());
         }
         let _ = rx.await;
@@ -1322,18 +1334,27 @@ impl Session {
     }
 
     pub async fn shutdown(&self) {
-        let handles: Vec<Arc<ManagedTorrent>> =
-            self.inner.lock().torrents.values().cloned().collect();
+        let (handles, removals): (Vec<Arc<ManagedTorrent>>, Vec<watch::Receiver<()>>) = {
+            let inner = self.inner.lock();
+            (
+                inner.torrents.values().cloned().collect(),
+                inner.removals.values().cloned().collect(),
+            )
+        };
+        let removals = removals.into_iter().map(|mut done| async move {
+            let _ = done.changed().await;
+        });
         let stops = handles.iter().map(|handle| async move {
             let (tx, rx) = tokio::sync::oneshot::channel();
             if handle.cmd_tx().send(TorrentCommand::Stop(tx)).await.is_ok() {
                 let _ = rx.await;
             }
         });
-        if tokio::time::timeout(SHUTDOWN_TIMEOUT, futures_util::future::join_all(stops))
-            .await
-            .is_err()
-        {
+        let all = futures_util::future::join(
+            futures_util::future::join_all(stops),
+            futures_util::future::join_all(removals),
+        );
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, all).await.is_err() {
             tracing::warn!("torrent shutdown exceeded {SHUTDOWN_TIMEOUT:?}");
         }
         {
@@ -1956,6 +1977,7 @@ mod tests {
             torrents: HashMap::new(),
             by_hash: HashMap::from([(hash, id)]),
             next_id: id + 1,
+            removals: HashMap::new(),
         })
     }
 

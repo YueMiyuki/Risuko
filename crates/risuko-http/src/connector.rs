@@ -299,6 +299,7 @@ pub struct ProxyDatagram {
 
 const SOCKS5_UDP_MAX_ADDRESS_OVERHEAD: usize = 3 + 1 + 1 + 255 + 2;
 const SOCKS5_UDP_STACK_PAYLOAD_LIMIT: usize = 2048;
+const SOCKS5_UDP_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 struct RecvScratchGuard<'a> {
     pool: &'a std::sync::Mutex<Vec<u8>>,
@@ -560,6 +561,15 @@ impl ProxyDatagram {
     async fn socks5(connector: Connector, proxy: Proxy, no_proxy: NoProxy) -> HttpResult<Self> {
         let (control, relay, resolve_locally) = socks5_udp_associate(&connector, &proxy).await?;
         let (socket, secondary_socket) = bind_udp_socket_pair(relay.is_ipv6()).await?;
+        for udp in std::iter::once(&socket).chain(&secondary_socket) {
+            let sock = socket2::SockRef::from(&**udp);
+            if let Err(e) = sock.set_recv_buffer_size(SOCKS5_UDP_BUFFER_BYTES) {
+                tracing::debug!("SOCKS5 UDP: set SO_RCVBUF failed: {e}");
+            }
+            if let Err(e) = sock.set_send_buffer_size(SOCKS5_UDP_BUFFER_BYTES) {
+                tracing::debug!("SOCKS5 UDP: set SO_SNDBUF failed: {e}");
+            }
+        }
         Ok(Self {
             primary_is_ipv6: relay.is_ipv6(),
             socket,
@@ -2944,6 +2954,23 @@ mod tests {
             (relay, control)
         });
         (proxy_addr, task)
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_sockets_get_larger_buffers() {
+        let (proxy_addr, server) = mock_udp_proxy().await;
+        let connector =
+            ProxyConnector::from_proxy(Proxy::all(format!("socks5h://{proxy_addr}")).unwrap());
+        let datagram = connector.bind_udp().await.unwrap();
+        let plain = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let plain = socket2::SockRef::from(&plain);
+        for socket in std::iter::once(&datagram.socket).chain(&datagram.secondary_socket) {
+            let sock = socket2::SockRef::from(&**socket);
+            assert!(sock.recv_buffer_size().unwrap() > plain.recv_buffer_size().unwrap());
+            assert!(sock.send_buffer_size().unwrap() > plain.send_buffer_size().unwrap());
+        }
+        drop(datagram);
+        server.await.unwrap();
     }
 
     #[tokio::test]

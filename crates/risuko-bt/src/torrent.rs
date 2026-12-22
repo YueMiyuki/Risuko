@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use rand::RngExt;
@@ -70,6 +70,10 @@ const TRACKER_MAX_CONCURRENT_ANNOUNCES: usize = 8;
 const TRACKER_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const TRACKER_MAX_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 const TRACKER_TRANSPORT_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+const STARVED_TRACKER_RETRY_MAX: Duration = Duration::from_secs(2 * 60);
+const STARVED_FAILURE_LIMIT: u8 = 10;
+const SLEEP_GAP_FLOOR: Duration = Duration::from_secs(2);
+const SLEEP_CATCH_UP: Duration = Duration::from_secs(60);
 
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -99,6 +103,7 @@ const DHT_POLL_INTERVAL: Duration = Duration::from_secs(120);
 const DHT_LOOKUP_BUDGET: Duration = Duration::from_secs(60);
 const DHT_RELAXED_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const DHT_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const DHT_EMPTY_RETRIES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(30)];
 const PEX_INTERVAL: Duration = Duration::from_secs(60);
 const PEX_MIN_INBOUND_GAP: Duration = Duration::from_secs(20);
 const MAX_PEX_ADDED_PER_MSG: usize = 50;
@@ -157,6 +162,7 @@ pub struct TorrentInit {
     pub blocklist: Arc<RwLock<BlockList>>,
     pub conn_budget: Arc<super::conn_budget::ConnBudget>,
     pub finished_signal: Option<Arc<tokio::sync::Notify>>,
+    pub previous_removal: Option<watch::Receiver<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -300,6 +306,7 @@ pub enum TorrentCommand {
     },
     FileStamps(oneshot::Sender<Option<Vec<super::create::FileStamp>>>),
     Stop(oneshot::Sender<()>),
+    Remove(oneshot::Sender<()>, watch::Sender<()>),
 }
 
 pub struct MetadataSlot(Option<Arc<TorrentMeta>>);
@@ -1859,6 +1866,7 @@ async fn torrent_loop(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut slow_tick: Option<Duration> = None;
     let mut last_tick = Instant::now();
+    let mut sleep_watch = SleepWatch::new(SystemTime::now());
     let mut last_keepalive = Instant::now();
     let mut last_peer_snapshot = Instant::now()
         .checked_sub(PEER_SNAPSHOT_INTERVAL)
@@ -1913,8 +1921,15 @@ async fn torrent_loop(
     };
     let mut outbound_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let mut outbound_aborts: HashMap<u32, AbortHandle> = HashMap::new();
-    let dht_relaxed = Arc::new(AtomicBool::new(false));
-    let mut tracker_stop: Option<tokio::task::JoinHandle<()>> = None;
+    let dht_pace = watch::channel(DhtPace::default()).0;
+    let mut removal: Option<watch::Sender<()>> = None;
+    let mut tracker_stop: Option<tokio::task::JoinHandle<()>> =
+        init.previous_removal.map(|mut removed| {
+            tracker_state.lock().stopping = Some(removed.clone());
+            tokio::spawn(async move {
+                let _ = removed.changed().await;
+            })
+        });
     let mut dht_poll_handle: Option<tokio::task::JoinHandle<()>> = dht.clone().map(|initial_dht| {
         initial_dht.set_private(info_hash, private_torrent);
         initial_dht.add_bootstrap_nodes(init.meta.bootstrap_nodes.clone());
@@ -1926,7 +1941,7 @@ async fn torrent_loop(
             Route::of(p2p_proxy.as_ref()),
             peer_src_tx.clone(),
             generation.clone(),
-            Arc::clone(&dht_relaxed),
+            dht_pace.subscribe(),
         )
     });
     let torrent_ctx = TorrentCtx {
@@ -2300,7 +2315,7 @@ async fn torrent_loop(
                                 Route::of(p2p_proxy.as_ref()),
                                 peer_src_tx.clone(),
                                 generation.clone(),
-                                Arc::clone(&dht_relaxed),
+                                dht_pace.subscribe(),
                             ));
                         }
                     }
@@ -2352,7 +2367,7 @@ async fn torrent_loop(
                                 Route::of(p2p_proxy.as_ref()),
                                 peer_src_tx.clone(),
                                 generation.clone(),
-                                Arc::clone(&dht_relaxed),
+                                dht_pace.subscribe(),
                             ));
                         }
                     }
@@ -2462,6 +2477,12 @@ async fn torrent_loop(
                     let _ = ack.send(stamps);
                 }
                 TorrentCommand::Stop(ack) => {
+                    storage.invalidate_read_cache();
+                    generation.bump();
+                    break 'torrent Some(ack)
+                },
+                TorrentCommand::Remove(ack, done) => {
+                    removal = Some(done);
                     storage.invalidate_read_cache();
                     generation.bump();
                     break 'torrent Some(ack)
@@ -2771,8 +2792,15 @@ async fn torrent_loop(
                         }
                     }
                 }
-                let dt = now.duration_since(last_tick).as_secs_f32().max(0.001);
+                let awake = now.duration_since(last_tick);
+                let dt = awake.as_secs_f32().max(0.001);
                 last_tick = now;
+                if let Some(slept) = sleep_watch.observe(SystemTime::now(), awake) {
+                    let delay = Duration::from_secs(rand::rng().random_range(10..=40));
+                    tracker_state.lock().advance(slept, delay);
+                    let resume_at = tokio::time::Instant::now() + delay;
+                    dht_pace.send_modify(|pace| pace.resume_at = Some(resume_at));
+                }
                 if now.duration_since(last_keepalive) >= Duration::from_secs(90) {
                     last_keepalive = now;
                     for p in peers.values() {
@@ -2880,10 +2908,11 @@ async fn torrent_loop(
                                     failures = failures.max(2);
                                 }
                                 if known_useful || failures < MAX_DIAL_FAILURES {
+                                    let starved = peers.is_empty() && !stats.lock().finished;
                                     schedule_peer_retry(
                                         dial_addr,
                                         known_useful,
-                                        failures,
+                                        retry_failures(known_useful, starved, failures),
                                         &mut queues,
                                     );
                                 }
@@ -2926,10 +2955,10 @@ async fn torrent_loop(
                         }));
                     }
                 }
-                dht_relaxed.store(
-                    finished_now || peers.len() * 2 >= max_peers,
-                    Ordering::Relaxed,
-                );
+                let relaxed = finished_now || peers.len() * 2 >= max_peers;
+                dht_pace.send_if_modified(|pace| {
+                    std::mem::replace(&mut pace.relaxed, relaxed) != relaxed
+                });
                 for p in peers.values_mut() {
                     if !p.pending_haves.is_empty() {
                         flush_pending_haves(p);
@@ -3173,12 +3202,24 @@ async fn torrent_loop(
             }
         }
     };
-    let pending_stop = async {
-        if let Some(stopping) = tracker_stop.take() {
-            let _ = stopping.await;
-        }
+    let previous_stop = tracker_stop.take();
+    let stop_trackers = async move {
+        let pending_stop = async {
+            if let Some(stopping) = previous_stop {
+                let _ = stopping.await;
+            }
+        };
+        tokio::join!(tracker_tasks.shutdown(true), pending_stop);
     };
-    tokio::join!(tracker_tasks.shutdown(true), pending_stop, drain_writes);
+    if let Some(done) = removal {
+        tokio::spawn(async move {
+            let _done = done;
+            stop_trackers.await;
+        });
+        drain_writes.await;
+    } else {
+        tokio::join!(stop_trackers, drain_writes);
+    }
 
     if let Err(e) = storage.close_handles().await {
         tracing::warn!("failed to close storage handles on shutdown: {e}");
@@ -3338,6 +3379,74 @@ async fn dht_poll_round(
     Some(announced)
 }
 
+#[derive(Clone, Copy, Default)]
+struct DhtPace {
+    relaxed: bool,
+    resume_at: Option<tokio::time::Instant>,
+}
+
+async fn wait_for_dht_round(
+    pace: &mut watch::Receiver<DhtPace>,
+    resumed_at: &mut Option<tokio::time::Instant>,
+    early_retry: Option<Duration>,
+) -> Option<bool> {
+    let ended = tokio::time::Instant::now();
+    let jittered = |base: Duration, spread: u64| {
+        base + Duration::from_secs(rand::rng().random_range(0..=spread))
+    };
+    let normal = jittered(DHT_POLL_INTERVAL, 30);
+    let mut due = ended
+        + if pace.borrow().relaxed {
+            jittered(DHT_RELAXED_INTERVAL, 60)
+        } else {
+            early_retry.unwrap_or(normal)
+        };
+    let mut resumed = false;
+    loop {
+        let current = *pace.borrow_and_update();
+        if !current.relaxed && !resumed {
+            due = due.min(ended + normal);
+        }
+        if current.resume_at != *resumed_at {
+            *resumed_at = current.resume_at;
+            if let Some(at) = current.resume_at {
+                // A device dozing in short slices signals again before the delay is over
+                due = if resumed { due.min(at) } else { at };
+                resumed = true;
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(due) => return Some(resumed),
+            changed = pace.changed() => changed.ok()?,
+        }
+    }
+}
+
+struct SleepWatch {
+    wall: SystemTime,
+    slept: Duration,
+}
+
+impl SleepWatch {
+    fn new(wall: SystemTime) -> Self {
+        Self {
+            wall,
+            slept: Duration::ZERO,
+        }
+    }
+
+    // Instant stops during suspend on Unix, and Android suspends in many short slices
+    fn observe(&mut self, wall: SystemTime, awake: Duration) -> Option<Duration> {
+        let passed = wall.duration_since(self.wall).unwrap_or_default();
+        self.wall = wall;
+        let gap = passed.saturating_sub(awake);
+        if gap >= SLEEP_GAP_FLOOR {
+            self.slept = self.slept.saturating_add(gap);
+        }
+        (self.slept >= SLEEP_CATCH_UP).then(|| std::mem::take(&mut self.slept))
+    }
+}
+
 fn spawn_dht_poller(
     dht: Arc<super::dht::Dht>,
     info_hashes: Vec<Id20>,
@@ -3345,18 +3454,24 @@ fn spawn_dht_poller(
     route: Route,
     peer_tx: mpsc::Sender<PeerEnvelope>,
     generation: GenerationToken,
-    relaxed: Arc<AtomicBool>,
+    mut pace: watch::Receiver<DhtPace>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut last_announce: Vec<Option<Instant>> = vec![None; info_hashes.len()];
+        let mut resumed_at = pace.borrow().resume_at;
+        let mut empty_rounds = 0;
         loop {
             let targets =
                 dht_announce_targets(&info_hashes, &last_announce, listen_port, Instant::now());
+            let found = AtomicBool::new(false);
             let Some(announced) = dht_poll_round(
                 &targets,
                 &peer_tx,
                 &generation,
-                |burst| PeerRanker::observed(route, listen_port).order_batch(burst),
+                |burst| {
+                    found.store(true, Ordering::Relaxed);
+                    PeerRanker::observed(route, listen_port).order_batch(burst)
+                },
                 |info_hash, port| dht.get_peers_announced(info_hash, DHT_LOOKUP_BUDGET, port),
             )
             .await
@@ -3364,13 +3479,22 @@ fn spawn_dht_poller(
                 return;
             };
             record_dht_announces(&mut last_announce, &targets, &announced, Instant::now());
-            let (base, jitter) = if relaxed.load(Ordering::Relaxed) {
-                (DHT_RELAXED_INTERVAL, 60)
+            let early_retry = if found.into_inner() {
+                empty_rounds = 0;
+                None
             } else {
-                (DHT_POLL_INTERVAL, 30)
+                let retry = DHT_EMPTY_RETRIES.get(empty_rounds).copied();
+                empty_rounds += 1;
+                retry
             };
-            let jitter = rand::rng().random_range(0..=jitter);
-            tokio::time::sleep(base + Duration::from_secs(jitter)).await;
+            let Some(resumed) = wait_for_dht_round(&mut pace, &mut resumed_at, early_retry).await
+            else {
+                return;
+            };
+            if resumed {
+                last_announce.fill(None);
+                empty_rounds = 0;
+            }
         }
     })
 }
@@ -4966,7 +5090,9 @@ async fn process_peer_event(
                 }
                 let known_useful = useful_bytes > 0 || useful_peers.contains_key(&a);
                 if allowed && (known_useful || failures < MAX_DIAL_FAILURES) {
-                    schedule_peer_retry(a, known_useful, failures, queues);
+                    let starved = peers.is_empty() && !stats.lock().finished;
+                    let delay_failures = retry_failures(known_useful, starved, failures);
+                    schedule_peer_retry(a, known_useful, delay_failures, queues);
                     if known_useful {
                         tracing::debug!(
                             "scheduled useful peer {a} redial (delivered {useful_bytes} bytes, {failures} failed dials)"
@@ -5958,6 +6084,14 @@ fn remember_useful_peer(
         }
     }
     useful_peers.insert(addr, window);
+}
+
+fn retry_failures(useful: bool, starved: bool, failures: u8) -> u8 {
+    if useful && starved && failures < STARVED_FAILURE_LIMIT {
+        failures.min(1)
+    } else {
+        failures
+    }
 }
 
 fn schedule_peer_retry(addr: SocketAddr, useful: bool, failures: u8, queues: &mut PeerQueues) {
@@ -7741,6 +7875,11 @@ impl TrackerCtx {
         .await
     }
 
+    fn starved(&self) -> bool {
+        let stats = self.stats.lock();
+        !stats.finished && stats.peers.is_empty()
+    }
+
     async fn forward_peers(
         &self,
         shutdown: &mut watch::Receiver<Option<bool>>,
@@ -7823,7 +7962,12 @@ impl TrackerUrlState {
         self.leechers = resp.leechers;
     }
 
-    fn record_failure(&mut self, error: &TrackerError, now: Instant) -> Option<Duration> {
+    fn record_failure(
+        &mut self,
+        error: &TrackerError,
+        now: Instant,
+        starved: bool,
+    ) -> Option<Duration> {
         self.failures = self.failures.saturating_add(1);
         let backoff = tracker_retry_delay(self.failures);
         let delay = match error {
@@ -7843,7 +7987,16 @@ impl TrackerUrlState {
                 backoff.max(*wait)
             }
             TrackerError::Io(_) | TrackerError::Timeout | TrackerError::Http(_) => {
-                backoff.min(TRACKER_TRANSPORT_RETRY_MAX)
+                // A tracker that answers with a status may be throttling us
+                let answered =
+                    matches!(error, TrackerError::Http(e) if e.starts_with("HTTP status "));
+                let hurry =
+                    starved && !answered && self.failures <= u32::from(STARVED_FAILURE_LIMIT);
+                backoff.min(if hurry {
+                    STARVED_TRACKER_RETRY_MAX
+                } else {
+                    TRACKER_TRANSPORT_RETRY_MAX
+                })
             }
             _ => backoff,
         };
@@ -7856,6 +8009,7 @@ impl TrackerUrlState {
 struct TrackerRunState {
     tiers: Vec<Vec<TrackerUrlState>>,
     last_successful_tier: Option<usize>,
+    starved: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -7924,7 +8078,7 @@ impl TrackerRunState {
             .get_mut(tier)?
             .iter_mut()
             .find(|entry| entry.url == url)?
-            .record_failure(error, now)
+            .record_failure(error, now, self.starved)
     }
 }
 
@@ -7993,6 +8147,23 @@ impl TrackerLifecycle {
         self.wake.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    fn advance(&mut self, slept: Duration, delay: Duration) {
+        let now = Instant::now();
+        let sooner = |at: Instant| now + at.saturating_duration_since(now).saturating_sub(slept);
+        for state in self.by_info_hash.values_mut() {
+            for entry in state.tiers.iter_mut().flatten() {
+                if !entry.disabled {
+                    entry.min_next_at = sooner(entry.min_next_at);
+                    let due = sooner(entry.next_at)
+                        .max(now + delay)
+                        .max(entry.min_next_at);
+                    entry.next_at = entry.next_at.min(due);
+                }
+            }
+        }
+        self.wake.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
     fn swarm_counts(&self) -> (Option<u32>, Option<u32>) {
         self.by_info_hash
             .values()
@@ -8014,6 +8185,7 @@ impl TrackerLifecycle {
                     .map(|tier| tracker_url_states(tier, now))
                     .collect(),
                 last_successful_tier: None,
+                starved: false,
             }
         })
     }
@@ -8237,11 +8409,13 @@ async fn run_tracker_tier_poller(
                 }
             }
             Err(e) => {
-                let retry = ctx
-                    .lifecycle
-                    .lock()
-                    .run_state(info_hash, tiers)
-                    .settle_tier_failure(tier, &selected.url, &e, Instant::now());
+                let starved = ctx.starved();
+                let retry = {
+                    let mut lifecycle = ctx.lifecycle.lock();
+                    let state = lifecycle.run_state(info_hash, tiers);
+                    state.starved = starved;
+                    state.settle_tier_failure(tier, &selected.url, &e, Instant::now())
+                };
                 tracing::info!(target: "diag", "tracker ANNOUNCE fail url={shown} event={event:?} retry_s={} err={}", retry.map_or_else(|| "never".to_string(), |delay| delay.as_secs().to_string()), redacted_tracker_error(&e, &selected.url));
             }
         }
@@ -8278,38 +8452,42 @@ async fn run_tracker_swarm_poller(
             let now = Instant::now();
             let mut lifecycle = ctx.lifecycle.lock();
             let state = lifecycle.run_state(info_hash, tiers);
+            let mut due = Vec::new();
             for (ti, tier) in state.tiers.iter().enumerate() {
                 for (ui, entry) in tier.iter().enumerate() {
                     if entry.disabled || inflight.contains(&(ti, ui)) {
                         continue;
                     }
-                    if entry.next_at > now || inflight.len() >= TRACKER_MAX_CONCURRENT_ANNOUNCES {
-                        if entry.next_at > now {
-                            next_due =
-                                Some(next_due.map_or(entry.next_at, |d| d.min(entry.next_at)));
-                        }
-                        continue;
+                    if entry.next_at > now {
+                        next_due = Some(next_due.map_or(entry.next_at, |d| d.min(entry.next_at)));
+                    } else {
+                        due.push((entry.failures, ti, ui));
                     }
-                    let event = announce_event(entry, finished);
-                    let obfuscate = ti < ctx.obfuscated_tiers;
-                    let req =
-                        ctx.request(info_hash, event, 200, obfuscate, entry.tracker_id.clone());
-                    let url = entry.url.clone();
-                    let request_generation = ctx.generation.current();
-                    let ctx = ctx.clone();
-                    inflight.insert((ti, ui));
-                    announces.spawn(async move {
-                        let result = ctx.announce(&url, &req, TRACKER_ANNOUNCE_TIMEOUT).await;
-                        let shown = super::tracker::redacted_tracker_url(&url);
-                        match &result {
-                            Ok(resp) => log_announce_ok(&shown, event, resp),
-                            Err(e) => {
-                                tracing::info!(target: "diag", "tracker ANNOUNCE fail url={shown} event={event:?} err={}", redacted_tracker_error(e, &url));
-                            }
-                        }
-                        (ti, ui, url, event, result, request_generation, finished)
-                    });
                 }
+            }
+            // Retries must not take the slots ahead of trackers never tried
+            due.sort_unstable();
+            let free = TRACKER_MAX_CONCURRENT_ANNOUNCES.saturating_sub(inflight.len());
+            for (_, ti, ui) in due.into_iter().take(free) {
+                let entry = &state.tiers[ti][ui];
+                let event = announce_event(entry, finished);
+                let obfuscate = ti < ctx.obfuscated_tiers;
+                let req = ctx.request(info_hash, event, 200, obfuscate, entry.tracker_id.clone());
+                let url = entry.url.clone();
+                let request_generation = ctx.generation.current();
+                let ctx = ctx.clone();
+                inflight.insert((ti, ui));
+                announces.spawn(async move {
+                    let result = ctx.announce(&url, &req, TRACKER_ANNOUNCE_TIMEOUT).await;
+                    let shown = super::tracker::redacted_tracker_url(&url);
+                    match &result {
+                        Ok(resp) => log_announce_ok(&shown, event, resp),
+                        Err(e) => {
+                            tracing::info!(target: "diag", "tracker ANNOUNCE fail url={shown} event={event:?} err={}", redacted_tracker_error(e, &url));
+                        }
+                    }
+                    (ti, ui, url, event, result, request_generation, finished)
+                });
             }
         }
 
@@ -8353,10 +8531,11 @@ async fn run_tracker_swarm_poller(
                 }
             }
             Err(e) => {
+                let starved = ctx.starved();
                 let mut lifecycle = ctx.lifecycle.lock();
                 let state = lifecycle.run_state(info_hash, tiers);
                 if let Some(entry) = state.tiers.get_mut(ti).and_then(|t| t.get_mut(ui)) {
-                    entry.record_failure(&e, Instant::now());
+                    entry.record_failure(&e, Instant::now(), starved);
                 }
             }
         }
@@ -9120,6 +9299,115 @@ mod tests {
         .await
         .expect("round did not finish");
         assert_eq!(announced, None);
+    }
+
+    async fn dht_wait_secs(
+        pace: &watch::Sender<DhtPace>,
+        early_retry: Option<u64>,
+        change_after: u64,
+        change: impl FnOnce(&mut DhtPace),
+    ) -> (bool, u64) {
+        let mut rx = pace.subscribe();
+        let mut resumed_at = pace.borrow().resume_at;
+        let started = tokio::time::Instant::now();
+        let early_retry = early_retry.map(Duration::from_secs);
+        let wait = wait_for_dht_round(&mut rx, &mut resumed_at, early_retry);
+        tokio::pin!(wait);
+        let resumed = tokio::select! {
+            resumed = &mut wait => resumed,
+            _ = tokio::time::sleep(Duration::from_secs(change_after)) => {
+                pace.send_modify(change);
+                wait.await
+            }
+        };
+        (resumed.unwrap(), started.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relaxed_dht_poller_looks_again_once_its_swarm_collapses() {
+        let pace = watch::channel(DhtPace::default()).0;
+        pace.send_modify(|pace| pace.relaxed = true);
+        let (_, took) = dht_wait_secs(&pace, None, 60, |pace| pace.relaxed = false).await;
+        assert!((120..=150).contains(&took), "{took}");
+
+        pace.send_modify(|pace| pace.relaxed = true);
+        let (_, took) = dht_wait_secs(&pace, None, 400, |pace| pace.relaxed = false).await;
+        assert_eq!(took, 400);
+
+        pace.send_modify(|pace| pace.relaxed = true);
+        let (_, took) = dht_wait_secs(&pace, Some(10), 3600, |_| {}).await;
+        assert!((900..=960).contains(&took), "{took}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_dht_round_is_retried_early() {
+        let pace = watch::channel(DhtPace::default()).0;
+        let (_, took) = dht_wait_secs(&pace, Some(10), 3600, |_| {}).await;
+        assert_eq!(took, 10);
+        let (_, took) = dht_wait_secs(&pace, None, 3600, |_| {}).await;
+        assert!((120..=150).contains(&took), "{took}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waking_from_sleep_brings_the_next_dht_round_forward() {
+        let pace = watch::channel(DhtPace::default()).0;
+        pace.send_modify(|pace| pace.relaxed = true);
+        let resume_at = tokio::time::Instant::now() + Duration::from_secs(80);
+        let (resumed, took) = dht_wait_secs(&pace, None, 60, |pace| {
+            pace.resume_at = Some(resume_at);
+        })
+        .await;
+        assert!(resumed);
+        assert_eq!(took, 80);
+
+        let mut rx = pace.subscribe();
+        let mut resumed_at = None;
+        let resumed = wait_for_dht_round(&mut rx, &mut resumed_at, None).await;
+        assert_eq!(resumed, Some(true), "woke while the round was running");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_wake_does_not_put_off_the_dht_round() {
+        let pace = watch::channel(DhtPace::default()).0;
+        let mut rx = pace.subscribe();
+        let mut resumed_at = None;
+        let started = tokio::time::Instant::now();
+        let wait = wait_for_dht_round(&mut rx, &mut resumed_at, None);
+        let wakes = async {
+            loop {
+                let resume_at = tokio::time::Instant::now() + Duration::from_secs(30);
+                pace.send_modify(|pace| pace.resume_at = Some(resume_at));
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        };
+        tokio::select! {
+            resumed = wait => assert_eq!(resumed, Some(true)),
+            _ = wakes => {}
+            _ = tokio::time::sleep(Duration::from_secs(3600)) => panic!("the round was put off"),
+        }
+        assert_eq!(started.elapsed().as_secs(), 30);
+    }
+
+    #[test]
+    fn suspended_time_is_noticed_even_when_it_comes_in_short_slices() {
+        let secs = Duration::from_secs;
+        let tick = Duration::from_millis(500);
+        let mut wall = SystemTime::UNIX_EPOCH + secs(1_000_000);
+        let mut watch = SleepWatch::new(wall);
+        let mut pass = |by: Duration| {
+            wall += by;
+            watch.observe(wall, tick)
+        };
+        assert_eq!(pass(tick), None);
+        assert_eq!(pass(secs(3600) + tick), Some(secs(3600)));
+        assert_eq!(pass(secs(25) + tick), None);
+        assert_eq!(pass(secs(25) + tick), None);
+        assert_eq!(pass(secs(25) + tick), Some(secs(75)));
+        for _ in 0..100 {
+            assert_eq!(pass(secs(1) + tick), None, "clock jitter is not sleep");
+        }
+        let earlier = SystemTime::UNIX_EPOCH;
+        assert_eq!(watch.observe(earlier, tick), None, "the clock stepped back");
     }
 
     #[test]
@@ -14449,6 +14737,7 @@ mod tests {
                 })
                 .collect(),
             last_successful_tier: None,
+            starved: false,
         }
     }
 
@@ -14844,6 +15133,138 @@ mod tests {
             assert!(lines.try_recv().is_err());
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn a_tracker_never_tried_is_announced_before_retries_of_dead_ones() {
+        let (hung, hung_task) = hung_tracker().await;
+        let (good, mut lines, server) = recording_tracker().await;
+        let mut urls: Vec<String> = (0..TRACKER_MAX_CONCURRENT_ANNOUNCES)
+            .map(|n| format!("http://{hung}/announce?n={n}"))
+            .collect();
+        urls.push(format!("http://{good}/announce"));
+        let tiers = vec![urls];
+        let hash = Id20::new([1; 20]);
+        let lifecycle = Arc::new(Mutex::new(TrackerLifecycle::default()));
+        for entry in &mut lifecycle.lock().run_state(hash, &tiers).tiers[0]
+            [..TRACKER_MAX_CONCURRENT_ANNOUNCES]
+        {
+            entry.failures = 1;
+        }
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(0, 0, vec![])));
+        let mut pollers = spawn_tracker_tier_pollers(
+            tracker_ctx(mpsc::channel(8).0, stats, lifecycle, None),
+            tiers,
+            &[hash],
+        );
+        tokio::time::timeout(Duration::from_secs(5), lines.recv())
+            .await
+            .expect("retries held every announce slot")
+            .expect("line");
+        tokio::time::timeout(Duration::from_secs(10), pollers.shutdown(false))
+            .await
+            .unwrap();
+        hung_task.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn both_pollers_retry_sooner_for_a_download_with_no_peers() {
+        for private in [false, true] {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let url = format!("http://{closed}/announce");
+            let tiers = vec![vec![url]];
+            let hash = Id20::new([1; 20]);
+            let lifecycle = Arc::new(Mutex::new(TrackerLifecycle::default()));
+            lifecycle.lock().run_state(hash, &tiers).tiers[0][0].failures = 5;
+            let stats = Arc::new(Mutex::new(TorrentStats::initial(0, 0, vec![])));
+            let (tier_tx, _tier_rx) = mpsc::channel(1);
+            let mut pollers = spawn_tracker_tier_pollers(
+                tracker_ctx(
+                    mpsc::channel(8).0,
+                    stats,
+                    Arc::clone(&lifecycle),
+                    private.then_some(tier_tx),
+                ),
+                tiers.clone(),
+                &[hash],
+            );
+            let next_at = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    {
+                        let mut lifecycle = lifecycle.lock();
+                        let entry = &lifecycle.run_state(hash, &tiers).tiers[0][0];
+                        if entry.failures == 6 {
+                            break entry.next_at;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("announce never failed");
+            assert!(
+                next_at <= Instant::now() + STARVED_TRACKER_RETRY_MAX,
+                "private={private}"
+            );
+            tokio::time::timeout(Duration::from_secs(10), pollers.shutdown(false))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn only_unreachable_trackers_are_hurried_and_only_for_a_while() {
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        let mut state = run_state_of(&[&["net", "busy", "rej"]], t0);
+        state.starved = true;
+        let busy = TrackerError::Http("HTTP status 429 Too Many Requests".into());
+        for _ in 0..STARVED_FAILURE_LIMIT {
+            let delay = state.settle_tier_failure(0, "net", &failure(), t0).unwrap();
+            assert!(delay <= STARVED_TRACKER_RETRY_MAX, "{delay:?}");
+        }
+        assert_eq!(
+            state.settle_tier_failure(0, "net", &failure(), t0),
+            Some(secs(600))
+        );
+        for _ in 0..5 {
+            state.settle_tier_failure(0, "busy", &busy, t0);
+            state.settle_tier_failure(0, "rej", &TrackerError::rejected("no"), t0);
+        }
+        assert_eq!(state.tiers[0][1].next_at, t0 + secs(300));
+        assert_eq!(state.tiers[0][2].next_at, t0 + secs(300));
+    }
+
+    #[test]
+    fn trackers_fall_due_by_wall_clock_after_a_sleep() {
+        let t0 = Instant::now();
+        let mins = |m: u64| Duration::from_secs(m * 60);
+        let hash = Id20::new([1; 20]);
+        let mut state = run_state_of(&[&["soon", "later", "told", "off"]], t0);
+        state.tiers[0][0].next_at = t0 + mins(20);
+        state.tiers[0][1].next_at = t0 + mins(120);
+        state.tiers[0][2].next_at = t0 + mins(90);
+        state.tiers[0][2].min_next_at = t0 + mins(90);
+        state.tiers[0][3].next_at = t0 + mins(20);
+        state.tiers[0][3].disabled = true;
+        let mut lifecycle = TrackerLifecycle::default();
+        lifecycle.by_info_hash.insert(hash, state);
+        let wake = lifecycle.subscribe();
+        let delay = Duration::from_secs(20);
+
+        lifecycle.advance(mins(60), delay);
+
+        assert!(wake.has_changed().unwrap());
+        let entries = &lifecycle.by_info_hash[&hash].tiers[0];
+        assert!(entries[0].next_at >= t0 + delay && entries[0].next_at <= Instant::now() + delay);
+        assert_eq!(entries[1].next_at, t0 + mins(60));
+        assert_eq!(entries[2].next_at, t0 + mins(30));
+        assert_eq!(entries[2].min_next_at, t0 + mins(30));
+        assert_eq!(entries[3].next_at, t0 + mins(20));
     }
 
     #[tokio::test]
@@ -15310,6 +15731,20 @@ mod tests {
             queues.useful_redials.front().map(|(a, _)| *a),
             Some(addr(5))
         );
+    }
+
+    #[test]
+    fn a_download_with_no_peers_redials_its_useful_ones_sooner() {
+        for failures in 1..STARVED_FAILURE_LIMIT {
+            assert_eq!(retry_failures(true, true, failures), 1);
+        }
+        assert_eq!(retry_failures(true, true, 0), 0);
+        assert_eq!(
+            retry_failures(true, true, STARVED_FAILURE_LIMIT),
+            STARVED_FAILURE_LIMIT
+        );
+        assert_eq!(retry_failures(true, false, 3), 3);
+        assert_eq!(retry_failures(false, true, 3), 3);
     }
 
     #[test]
