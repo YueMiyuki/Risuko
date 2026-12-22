@@ -880,6 +880,8 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     companion object {
         private val stagedByShare = HashMap<String, List<File>>()
 
+        internal fun filesBeingShared(): Set<File> = stagedByShare.values.flatten().toSet()
+
         internal fun stagedCopies(paths: List<String>, stagingDir: File): List<File> =
             paths.map(::File).filter { it.parentFile == stagingDir }
 

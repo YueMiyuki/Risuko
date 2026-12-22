@@ -103,8 +103,9 @@ class MainActivity : ComponentActivity() {
         val initialDark =
             (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         setSystemBarsForTheme(initialDark)
+        val shared = RisukoViewModel.filesBeingShared()
         lifecycleScope.launch(Dispatchers.IO) {
-            pruneOldStagingFiles(cacheDir)
+            pruneOldStagingFiles(cacheDir, shared)
         }
         if (savedInstanceState == null) {
             handleIntent(intent)
@@ -344,12 +345,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        private fun pruneOldStagingFiles(cacheDir: File) {
+        internal fun pruneOldStagingFiles(cacheDir: File, keep: Set<File>) {
             val stagingDir = File(cacheDir, "share-staging")
             if (!stagingDir.isDirectory) return
             val cutoff = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(24)
             stagingDir.listFiles()?.forEach { child ->
-                if (child.isFile && child.lastModified() < cutoff) {
+                if (child.isFile && child !in keep && child.lastModified() < cutoff) {
                     runCatching { child.delete() }
                 }
             }

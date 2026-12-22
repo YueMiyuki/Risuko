@@ -16,6 +16,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.file.Files
 import java.util.Locale
 
 class RisukoModelsTest {
@@ -286,6 +287,24 @@ class RisukoModelsTest {
             staging,
         )
         assertEquals(listOf(File(staging, "id-video.mp4")), copies)
+    }
+
+    @Test
+    fun pruningKeepsStagedFilesOfALiveShare() {
+        val cache = Files.createTempDirectory("prune").toFile()
+        try {
+            val staging = File(cache, "share-staging").apply { mkdirs() }
+            val old = System.currentTimeMillis() - 48 * 3_600_000L
+            val (shared, stale, fresh) = listOf("shared", "stale", "fresh").map { name ->
+                File(staging, name).apply { writeText(name) }
+            }
+            shared.setLastModified(old)
+            stale.setLastModified(old)
+            MainActivity.pruneOldStagingFiles(cache, setOf(shared))
+            assertEquals(setOf(shared, fresh), staging.listFiles()?.toSet())
+        } finally {
+            cache.deleteRecursively()
+        }
     }
 
     @Test
