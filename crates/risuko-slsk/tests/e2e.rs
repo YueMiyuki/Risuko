@@ -1101,9 +1101,15 @@ async fn queued_behind_one_upload(
 ) {
     let (server, _) = fake_server().await;
     let (keep, shares) = many_files_library(files);
-    let alice = Session::connect(throttled(&server, 1, 8, shares.clone()))
-        .await
-        .unwrap();
+    let mut held = config(&server, "alice", true, shares.clone());
+    held.upload_slots = 1;
+    held.max_queued_per_user = 8;
+    // Slow enough that the first upload cannot finish while the test runs
+    held.upload_throttle = Some(Arc::new(risuko_util::limiter::Throttle::new(
+        Arc::new(risuko_util::limiter::RateLimiter::new(1_000)),
+        Arc::new(risuko_util::limiter::RateLimiter::unlimited()),
+    )));
+    let alice = Session::connect(held).await.unwrap();
     alice.set_max_queued_per_user(queue_limit);
     let bob = Session::connect(config(&server, "bob", true, SharedIndex::new()))
         .await
@@ -1121,27 +1127,26 @@ async fn queued_behind_one_upload(
             &format!("f{n}.bin"),
         );
         cancels.push(job.cancel.clone());
+        let phase = job.phase.clone();
         let session = bob.clone();
         tasks.push(tokio::spawn(async move { session.download(job).await }));
-        if n > queue_limit {
-            // A refused request leaves no trace to wait for
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            continue;
-        }
-        // One upload holds the slot and the next ones queue behind it
+        // One upload holds the slot, the next ones queue behind it and the rest are told to retry
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let uploads = alice.uploads();
-                if uploads.len() == n + 1
-                    && matches!(uploads.first(), Some(u) if u.state == UploadState::Active)
-                {
+                let settled = if n <= queue_limit {
+                    uploads.len() == n + 1
+                } else {
+                    *phase.lock().unwrap() == DownloadPhase::Retrying
+                };
+                if settled && matches!(uploads.first(), Some(u) if u.state == UploadState::Active) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("the upload was never queued");
+        .expect("the upload was never queued or refused");
     }
     (keep, out, shares, alice, tasks, cancels)
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use risuko_slsk::{
 use risuko_util::limiter::{RateLimiter, Throttle};
 use serde_json::{json, Map, Value};
 use sha1::{Digest, Sha1};
-use tokio::sync::{Mutex, RwLock as AsyncRwLock};
+use tokio::sync::{Mutex, Notify, RwLock as AsyncRwLock};
 use tokio_util::sync::CancellationToken;
 
 use super::options::{EngineOptions, TASK_P2P_PROXY_OVERRIDE_KEY};
@@ -22,6 +22,8 @@ pub use risuko_slsk::{
 
 pub const CREDENTIALS_FILE: &str = "slsk-credentials.json";
 const LOGIN_RETRY_DELAY: Duration = Duration::from_secs(30);
+const SHARE_RETRY: Duration = Duration::from_secs(30);
+const SHARE_RETRY_MAX: Duration = Duration::from_secs(600);
 const SEARCH_MAX_WAIT: Duration = Duration::from_secs(60);
 const SEARCH_MAX_FILES: usize = 2000;
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -169,6 +171,7 @@ struct Live {
     session: Option<Session>,
     fingerprint: String,
     failed: Option<(Instant, String, String)>,
+    rejected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +216,9 @@ pub struct SlskRuntime {
     upload_limiter: Arc<RateLimiter>,
     browse_cancels: StdMutex<HashMap<(String, u64), CancellationToken>>,
     closed: CancellationToken,
+    share_now: Notify,
+    keeping_share: AtomicBool,
+    share_retry: Duration,
 }
 
 fn fingerprint(options: &EngineOptions, password: &str) -> String {
@@ -249,6 +255,9 @@ impl SlskRuntime {
             browse_cancels: StdMutex::new(HashMap::new()),
             upload_limiter,
             closed: CancellationToken::new(),
+            share_now: Notify::new(),
+            keeping_share: AtomicBool::new(false),
+            share_retry: SHARE_RETRY,
         })
     }
 
@@ -313,29 +322,72 @@ impl SlskRuntime {
                 session.set_upload_slots(options.slsk_upload_slots());
                 session.set_max_queued_per_user(options.slsk_queue_per_user());
                 session.set_sharing(counts.files > 0);
-                return;
+            } else {
+                session.shutdown();
+                live.session = None;
             }
-            session.shutdown();
-            live.session = None;
         }
         drop(live);
         self.sign_in_to_share().await;
     }
 
-    // Shared files are only reachable while signed in, so this does not wait for a search
     pub async fn sign_in_to_share(self: &Arc<Self>) {
-        {
-            let options = self.options.read().await;
-            if !(options.slsk_enabled() && options.slsk_share_enabled()) {
-                return;
+        if !self.wants_sharing().await {
+            return;
+        }
+        if !self.keeping_share.swap(true, Ordering::SeqCst) {
+            tokio::spawn(self.clone().keep_sharing());
+        }
+        self.share_now.notify_one();
+    }
+
+    async fn wants_sharing(&self) -> bool {
+        let options = self.options.read().await;
+        options.slsk_enabled() && options.slsk_share_enabled()
+    }
+
+    // Shared files are only reachable while signed in, so this does not wait for a search
+    async fn keep_sharing(self: Arc<Self>) {
+        let mut delay = self.share_retry;
+        loop {
+            let asked = tokio::select! {
+                () = self.closed.cancelled() => return,
+                () = self.share_now.notified() => true,
+                () = tokio::time::sleep(delay) => false,
+            };
+            if !self.needs_session(asked).await {
+                delay = self.share_retry;
+                continue;
+            }
+            match self.session().await {
+                Ok(_) => delay = self.share_retry,
+                Err(error) => {
+                    tracing::warn!("[slsk] could not sign in to share files: {error}");
+                    delay = (delay * 2).min(SHARE_RETRY_MAX);
+                }
             }
         }
-        let this = self.clone();
-        tokio::spawn(async move {
-            if let Err(error) = this.session().await {
-                tracing::warn!("[slsk] could not sign in to share files: {error}");
+    }
+
+    async fn needs_session(&self, asked: bool) -> bool {
+        if !self.wants_sharing().await {
+            return false;
+        }
+        let live = self.live.lock().await;
+        if let Some(session) = &live.session {
+            // Signing in again would kick the other client, which would then kick this one
+            return !session.is_alive() && !session.signed_in_elsewhere();
+        }
+        match &live.failed {
+            // A rejected login is not repeated until something about it changes
+            Some((_, rejected, _)) if live.rejected && !asked => {
+                let options = self.options.read().await.clone();
+                Self::password()
+                    .await
+                    .is_none_or(|password| *rejected != fingerprint(&options, &password))
             }
-        });
+            _ => true,
+        }
     }
 
     // Ends the session for good, including a sign-in that is still in flight
@@ -414,12 +466,14 @@ impl SlskRuntime {
         match connected {
             Ok(session) => {
                 live.failed = None;
+                live.rejected = false;
                 live.fingerprint = print;
                 live.session = Some(session.clone());
                 Ok(session)
             }
             Err(error) => {
                 let message = format!("Soulseek: {error}");
+                live.rejected = matches!(error, SlskError::LoginRejected(_));
                 live.failed = Some((Instant::now(), print, message.clone()));
                 Err(message)
             }
@@ -1060,6 +1114,61 @@ mod tests {
             .await
             .expect("no sign-in was attempted")
             .unwrap();
+        runtime.close().await;
+    }
+
+    // Answers the login and sends the given messages; dropping the stream ends the connection
+    async fn accept_login(server: &tokio::net::TcpListener, then: &[u32]) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), server.accept())
+            .await
+            .expect("no sign-in was attempted")
+            .unwrap();
+        let mut length = [0u8; 4];
+        stream.read_exact(&mut length).await.unwrap();
+        let mut login = vec![0u8; u32::from_le_bytes(length) as usize];
+        stream.read_exact(&mut login).await.unwrap();
+        let mut reply = Vec::new();
+        for word in [13u32, 1] {
+            reply.extend_from_slice(&word.to_le_bytes());
+        }
+        reply.push(1);
+        reply.extend_from_slice(&[0; 8]);
+        for code in then {
+            reply.extend_from_slice(&4u32.to_le_bytes());
+            reply.extend_from_slice(&code.to_le_bytes());
+        }
+        stream.write_all(&reply).await.unwrap();
+        stream
+    }
+
+    async fn retrying_server(dir: &Path) -> (tokio::net::TcpListener, Arc<SlskRuntime>) {
+        let (server, mut runtime) = silent_server(dir).await;
+        Arc::get_mut(&mut runtime).unwrap().share_retry = Duration::from_millis(100);
+        (server, runtime)
+    }
+
+    #[tokio::test]
+    async fn sharing_comes_back_after_the_connection_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, runtime) = retrying_server(dir.path()).await;
+        runtime.sign_in_to_share().await;
+        drop(accept_login(&server, &[]).await);
+        let _second = accept_login(&server, &[]).await;
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn sharing_stays_off_after_signing_in_from_another_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, runtime) = retrying_server(dir.path()).await;
+        runtime.sign_in_to_share().await;
+        let _connection = accept_login(&server, &[41]).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(600), server.accept())
+                .await
+                .is_err()
+        );
         runtime.close().await;
     }
 

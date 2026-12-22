@@ -2175,6 +2175,30 @@ fn saved_torrent_path_in(config_dir: &Path, info_hash: &str) -> Option<PathBuf> 
     )
 }
 
+// Proxy and DNS settings decide where the saved Soulseek password is sent at the next sign-in
+fn moved_slsk_route(options: &EngineOptions, opts: &Map<String, Value>) -> Option<&'static str> {
+    const ROUTE: [&str; 6] = [
+        "p2p-proxy",
+        "p2p-no-proxy",
+        "doh-enable",
+        "doh-url",
+        "doh-bootstrap",
+        "doh-fallback",
+    ];
+    let text = |value: Option<&Value>| match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    if !options.slsk_enabled() && options.slsk_username().is_empty() {
+        return None;
+    }
+    ROUTE.into_iter().find(|key| {
+        opts.get(*key)
+            .is_some_and(|new| text(Some(new)) != text(options.global.get(*key)))
+    })
+}
+
 impl TaskManager {
     pub async fn new(
         config_dir: &Path,
@@ -7823,32 +7847,23 @@ impl TaskManager {
         }
     }
 
-    // Proxy and DNS settings decide where the saved Soulseek password is sent at the next sign-in
-    pub async fn moves_slsk_login(&self, opts: &Map<String, Value>) -> Option<&'static str> {
-        const ROUTE: [&str; 6] = [
-            "p2p-proxy",
-            "p2p-no-proxy",
-            "doh-enable",
-            "doh-url",
-            "doh-bootstrap",
-            "doh-fallback",
-        ];
-        let text = |value: Option<&Value>| match value {
-            Some(Value::String(text)) => text.clone(),
-            Some(other) => other.to_string(),
-            None => String::new(),
-        };
-        let options = self.options.read().await;
-        if !options.slsk_enabled() && options.slsk_username().is_empty() {
-            return None;
-        }
-        ROUTE.into_iter().find(|key| {
-            opts.get(*key)
-                .is_some_and(|new| text(Some(new)) != text(options.global.get(*key)))
-        })
+    pub async fn change_global_option(&self, opts: Map<String, Value>) {
+        // Only an RPC caller is ever refused
+        let _ = self.write_global_options(opts, false).await;
     }
 
-    pub async fn change_global_option(&self, opts: Map<String, Value>) {
+    pub async fn change_global_option_over_rpc(
+        &self,
+        opts: Map<String, Value>,
+    ) -> Result<(), &'static str> {
+        self.write_global_options(opts, true).await
+    }
+
+    async fn write_global_options(
+        &self,
+        opts: Map<String, Value>,
+        keep_slsk_route: bool,
+    ) -> Result<(), &'static str> {
         let touches_limits = [
             "max-overall-download-limit",
             "max-overall-upload-limit",
@@ -7867,6 +7882,13 @@ impl TaskManager {
         let mut max_connections = None;
         {
             let mut options = self.options.write().await;
+            // Checked under the lock that writes, so Soulseek cannot be set up in between
+            if let Some(key) = keep_slsk_route
+                .then(|| moved_slsk_route(&options, &opts))
+                .flatten()
+            {
+                return Err(key);
+            }
             for (k, v) in opts {
                 options.set(k, v);
             }
@@ -7895,6 +7917,7 @@ impl TaskManager {
                 engine.set_max_connections(Some(max));
             }
         }
+        Ok(())
     }
 
     pub async fn get_option(&self, gid: &str) -> Result<Value, String> {

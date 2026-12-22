@@ -95,20 +95,34 @@ pub fn save_password(
         return Err("The Soulseek password cannot be empty".into());
     }
     let path = fallback_path(config_dir);
-    if vault.enabled()
-        && vault
+    let had_copy = keychain_holds_a_copy(&path);
+    if vault.enabled() {
+        // Noted before the keychain write, so a copy never exists without a record of it
+        note_keychain_copy(&path)?;
+        if vault
             .put(VAULT_KEY, &json!({ "password": password }))
             .is_ok()
-    {
-        write_file(&path, &json!({ IN_KEYCHAIN: true }))?;
-        return Ok(PasswordStore::Keychain);
+        {
+            write_file(&path, &json!({ IN_KEYCHAIN: true }))?;
+            return Ok(PasswordStore::Keychain);
+        }
     }
     let mut contents = json!({ "password": password });
-    if keychain_holds_a_copy(&path) {
+    if had_copy {
         contents[IN_KEYCHAIN] = true.into();
     }
     write_file(&path, &contents)?;
     Ok(PasswordStore::File)
+}
+
+fn note_keychain_copy(path: &Path) -> Result<(), String> {
+    let mut contents = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    contents[IN_KEYCHAIN] = true.into();
+    write_file(path, &contents)
 }
 
 fn remove_fallback(path: &Path) -> Result<(), String> {
@@ -163,6 +177,16 @@ mod tests {
         assert!(has_password(dir.path(), &vault));
         clear_password(dir.path(), &vault).unwrap();
         assert!(!has_password(dir.path(), &vault));
+    }
+
+    #[test]
+    fn noting_a_keychain_copy_keeps_the_password_already_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fallback_path(dir.path());
+        std::fs::write(&path, r#"{"password":"old"}"#).unwrap();
+        note_keychain_copy(&path).unwrap();
+        assert!(keychain_holds_a_copy(&path));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("old"));
     }
 
     #[test]

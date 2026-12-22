@@ -1921,15 +1921,14 @@ fn dispatch_method<'a>(
                     }
                 }
                 refuse_saved_login(&opts)?;
-                if let Some(key) = state.manager.moves_slsk_login(&opts).await {
+                let allow_any_dir = caller_may_use_any_dir(state, &current_options(state).await);
+                rpc_paths::check_global_options(&opts, allow_any_dir).map_err(invalid_params)?;
+                validate_rpc_network_options(&opts, state.secret.is_empty(), allow_any_dir)?;
+                if let Err(key) = state.manager.change_global_option_over_rpc(opts).await {
                     return Err(invalid_params(format!(
                         "{key} can only be changed from the app while Soulseek is set up"
                     )));
                 }
-                let allow_any_dir = caller_may_use_any_dir(state, &current_options(state).await);
-                rpc_paths::check_global_options(&opts, allow_any_dir).map_err(invalid_params)?;
-                validate_rpc_network_options(&opts, state.secret.is_empty(), allow_any_dir)?;
-                state.manager.change_global_option(opts).await;
                 Ok(Value::String("OK".into()))
             }
 

@@ -26,6 +26,7 @@ const INDIRECT_TIMEOUT: Duration = Duration::from_secs(25);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(20);
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_EVERY: Duration = Duration::from_secs(120);
+const SIGNED_IN_ELSEWHERE: &str = "signed in from another location";
 const MAJOR_VERSION: u32 = 177;
 const MINOR_VERSION: u32 = 1;
 const MAX_QUERY: usize = 256;
@@ -624,7 +625,7 @@ impl Inner {
                 let query = reader.str()?;
                 self.on_search_request(user, token, query);
             }
-            41 => self.close_with("signed in from another location"),
+            41 => self.close_with(SIGNED_IN_ELSEWHERE),
             102 => self.on_possible_parents(payload)?,
             93 => {
                 if reader.u8()? == 3 {
@@ -980,6 +981,10 @@ impl Session {
 
     pub fn is_alive(&self) -> bool {
         !self.inner.closed.is_cancelled()
+    }
+
+    pub fn signed_in_elsewhere(&self) -> bool {
+        self.close_reason().as_deref() == Some(SIGNED_IN_ELSEWHERE)
     }
 
     pub fn close_reason(&self) -> Option<String> {
