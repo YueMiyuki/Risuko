@@ -3086,13 +3086,11 @@ impl WorkspaceView {
                 .or_else(|| panel.task())
                 .cloned()?
         };
-        let has_handle = self.can_reorder(cx) && task.status.reorder_group().is_some();
         let face = render_row_face(
             &RowFaceProps {
                 selected: self.selected_gids.contains(&task.gid),
                 files_collapsed: self.collapsed_files_gids.contains(&task.gid),
                 density: self.density,
-                has_handle,
                 title_width: anchor.title.map(|title| title.size.width),
                 task: &task,
             },
