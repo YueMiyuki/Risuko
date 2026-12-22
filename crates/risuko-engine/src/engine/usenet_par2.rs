@@ -7,7 +7,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 const PAR2_MAGIC: &[u8; 8] = b"PAR2\0PKT";
@@ -100,9 +100,21 @@ impl From<io::Error> for Par2Error {
     }
 }
 
+type VerifyKey = (PathBuf, [u8; 16], u64);
+type VerifyRecord = (u64, SystemTime, Option<Vec<u32>>);
+
+pub type VerifyMemo = Mutex<HashMap<VerifyKey, VerifyRecord>>;
+
+#[derive(Default)]
+struct VerifyInputs<'a> {
+    in_place: HashMap<String, PathBuf>,
+    incomplete: Option<&'a BTreeSet<String>>,
+    memo: Option<&'a VerifyMemo>,
+}
+
 #[cfg(test)]
 pub fn verify_or_repair(request: &Par2RepairRequest) -> Result<Par2RepairResult, Par2Error> {
-    verify_or_repair_with_cancel(request, None)
+    verify_or_repair_with_cancel(request, &VerifyMemo::default(), None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +131,7 @@ struct SetRequest<'a> {
 
 pub fn verify_or_repair_with_cancel(
     request: &Par2RepairRequest,
+    memo: &VerifyMemo,
     cancel: Option<&CancellationToken>,
 ) -> Result<Par2RepairResult, Par2Error> {
     check_cancel(cancel)?;
@@ -132,9 +145,16 @@ pub fn verify_or_repair_with_cancel(
     let parity = validate_parity_files(&request.parity_files)?;
     let sets = group_by_recovery_set(&parity.files);
     if sets.len() < 2 {
-        return verify_or_repair_one_set(request, &data_by_name, &parity, cancel, SetMode::Apply);
+        return verify_or_repair_one_set(
+            request,
+            &data_by_name,
+            &parity,
+            memo,
+            cancel,
+            SetMode::Apply,
+        );
     }
-    verify_or_repair_sets(request, &data_by_name, &parity, sets, cancel)
+    verify_or_repair_sets(request, &data_by_name, &parity, sets, memo, cancel)
 }
 
 fn group_by_recovery_set(files: &[ValidatedParityFile]) -> Vec<ValidatedParityFiles> {
@@ -187,6 +207,7 @@ fn verify_or_repair_sets<'a>(
     data_by_name: &HashMap<String, &'a Par2InputFile>,
     parity: &ValidatedParityFiles,
     sets: Vec<ValidatedParityFiles>,
+    memo: &VerifyMemo,
     cancel: Option<&CancellationToken>,
 ) -> Result<Par2RepairResult, Par2Error> {
     let mut owned = HashSet::new();
@@ -236,7 +257,14 @@ fn verify_or_repair_sets<'a>(
         });
     }
     if set_requests.is_empty() {
-        return verify_or_repair_one_set(request, data_by_name, parity, cancel, SetMode::Apply);
+        return verify_or_repair_one_set(
+            request,
+            data_by_name,
+            parity,
+            memo,
+            cancel,
+            SetMode::Apply,
+        );
     }
     validate_task_budget(
         request,
@@ -256,6 +284,7 @@ fn verify_or_repair_sets<'a>(
             &set.request,
             &set.data_by_name,
             &set.parity,
+            memo,
             cancel,
             SetMode::CheckOnly,
         ) {
@@ -308,6 +337,7 @@ fn verify_or_repair_sets<'a>(
             &set.request,
             &set.data_by_name,
             &set.parity,
+            memo,
             cancel,
             SetMode::Apply,
         )?;
@@ -330,6 +360,7 @@ fn verify_or_repair_one_set(
     request: &Par2RepairRequest,
     data_by_name: &HashMap<String, &Par2InputFile>,
     parity: &ValidatedParityFiles,
+    memo: &VerifyMemo,
     cancel: Option<&CancellationToken>,
     mode: SetMode,
 ) -> Result<Par2RepairResult, Par2Error> {
@@ -338,6 +369,7 @@ fn verify_or_repair_one_set(
         request,
         data_by_name,
         parity,
+        memo,
         cancel,
         mode,
         links_work,
@@ -349,6 +381,7 @@ fn verify_or_repair_one_set_with(
     request: &Par2RepairRequest,
     data_by_name: &HashMap<String, &Par2InputFile>,
     parity: &ValidatedParityFiles,
+    memo: &VerifyMemo,
     cancel: Option<&CancellationToken>,
     mode: SetMode,
     links_work: bool,
@@ -363,55 +396,60 @@ fn verify_or_repair_one_set_with(
     )?;
     validate_task_budget(request, source, parity.total)?;
     validate_verification_resources(&file_set)?;
+    let mut inputs = VerifyInputs {
+        in_place: HashMap::new(),
+        incomplete: Some(&request.required_incomplete_names),
+        memo: Some(memo),
+    };
+    let mut unpromoted = BTreeMap::new();
+    for file in file_set.files.values() {
+        let input = data_by_name
+            .get(&file.filename)
+            .ok_or_else(|| Par2Error::UnsafePath(file.filename.clone()))?;
+        ensure_regular_file(&input.source_path)?;
+        inputs
+            .in_place
+            .insert(file.filename.clone(), input.source_path.clone());
+        if input.source_path != input.output_path {
+            unpromoted.insert(file.filename.clone(), file.size);
+        }
+    }
+    let unpromoted_bytes = unpromoted
+        .values()
+        .fold(0u64, |total, size| total.saturating_add(*size));
     ensure_staging_space(
         request,
-        staging_write_bytes(links_work, source.bytes, 0)?,
+        staging_write_bytes(links_work, unpromoted_bytes, 0)?,
         parity.total.bytes,
         available_space,
     )?;
     let stage =
         StageTempDir::create_in(&request.destination, ".risuko-par2-").map_err(Par2Error::Io)?;
-    let probe = stage.path().join("probe");
-    fs::create_dir(&probe)?;
-    let sync_staging = mode != SetMode::CheckOnly;
-    stage_parity_files(&probe, &request.parity_files, cancel, sync_staging)?;
-    let all_names = file_set
-        .files
-        .values()
-        .map(|file| file.filename.as_str())
-        .collect::<HashSet<_>>();
-    stage_data_files(
-        &probe,
-        &file_set,
-        data_by_name,
-        Some(&all_names),
-        cancel,
-        sync_staging,
-    )?;
+    let work = stage.path().join("work");
+    fs::create_dir(&work)?;
+    stage_parity_files(&work, &request.parity_files, cancel, false)?;
 
     check_cancel(cancel)?;
     check_active_time(request)?;
-    let verification = verify_with_cancel(&file_set, &probe, cancel)?;
+    let verification = verify_with_cancel_inner(&file_set, &work, &inputs, cancel, None, None)?;
     check_cancel(cancel)?;
     check_active_time(request)?;
     if verification.all_correct() {
-        let names = file_set_names(&file_set)?;
-        let mut moved = BTreeSet::new();
-        let mut promoted_outputs = Vec::new();
-        for name in &names {
-            let input = data_by_name
-                .get(name)
-                .ok_or_else(|| Par2Error::UnsafePath(name.clone()))?;
-            if input.source_path == input.output_path {
-                promoted_outputs.push(input.output_path.clone());
-            } else {
-                moved.insert(name.clone());
-            }
-        }
         if mode == SetMode::CheckOnly {
             return Ok(checked_result(Par2Outcome::Verified));
         }
-        promoted_outputs.extend(promote_outputs(&probe, &moved, data_by_name, cancel)?);
+        let mut promoted_outputs = Vec::new();
+        for name in file_set_names(&file_set)? {
+            let input = data_by_name
+                .get(&name)
+                .ok_or_else(|| Par2Error::UnsafePath(name.clone()))?;
+            if input.source_path == input.output_path {
+                promoted_outputs.push(input.output_path.clone());
+            }
+        }
+        let moved = unpromoted.into_keys().collect();
+        stage_intact_files(&work, &file_set, data_by_name, &moved, cancel)?;
+        promoted_outputs.extend(promote_outputs(&work, &moved, data_by_name, cancel)?);
         return Ok(Par2RepairResult {
             report: Par2Report {
                 outcome: Par2Outcome::Verified,
@@ -431,56 +469,6 @@ fn verify_or_repair_one_set_with(
         return Ok(checked_result(Par2Outcome::Repaired));
     }
 
-    let intact: HashSet<&str> = verification
-        .intact
-        .iter()
-        .map(|file| file.filename.as_str())
-        .collect();
-    fs::remove_dir_all(&probe)?;
-    let changed_bytes = file_set
-        .files
-        .values()
-        .filter(|file| {
-            verification
-                .damaged
-                .iter()
-                .map(|damaged| &damaged.filename)
-                .chain(verification.missing.iter().map(|missing| &missing.filename))
-                .any(|name| name == &file.filename)
-        })
-        .fold(0u64, |total, file| total.saturating_add(file.size));
-    let intact_bytes = file_set
-        .files
-        .values()
-        .filter(|file| intact.contains(file.filename.as_str()))
-        .fold(0u64, |total, file| total.saturating_add(file.size));
-    ensure_staging_space(
-        request,
-        staging_write_bytes(links_work, intact_bytes, changed_bytes)?,
-        parity.total.bytes,
-        available_space,
-    )?;
-    let repair_dir = stage.path().join("repair");
-    fs::create_dir(&repair_dir)?;
-    stage_parity_files(&repair_dir, &request.parity_files, cancel, true)?;
-    stage_data_files(
-        &repair_dir,
-        &file_set,
-        data_by_name,
-        Some(&intact),
-        cancel,
-        true,
-    )?;
-    check_cancel(cancel)?;
-    check_active_time(request)?;
-    let repair = repair_from_verify_with_cancel(&file_set, &repair_dir, &verification, cancel)
-        .map_err(|error| match error {
-            Par2Error::Cancelled => Par2Error::Cancelled,
-            error => Par2Error::Repair(error.to_string()),
-        })?;
-    check_cancel(cancel)?;
-    check_active_time(request)?;
-
     let changed_names: BTreeSet<String> = verification
         .damaged
         .iter()
@@ -492,7 +480,46 @@ fn verify_or_repair_one_set_with(
                 .map(|file| file.filename.clone()),
         )
         .collect();
-    let promoted_outputs = promote_outputs(&repair_dir, &changed_names, data_by_name, cancel)?;
+    let changed_bytes = file_set
+        .files
+        .values()
+        .filter(|file| changed_names.contains(&file.filename))
+        .fold(0u64, |total, file| total.saturating_add(file.size));
+    unpromoted.retain(|name, _| !changed_names.contains(name));
+    let unpromoted_bytes = unpromoted
+        .values()
+        .fold(0u64, |total, size| total.saturating_add(*size));
+    ensure_staging_space(
+        request,
+        staging_write_bytes(links_work, unpromoted_bytes, changed_bytes)?,
+        0,
+        available_space,
+    )?;
+    let moved = unpromoted.into_keys().collect();
+    stage_intact_files(&work, &file_set, data_by_name, &moved, cancel)?;
+    for name in &changed_names {
+        check_cancel(cancel)?;
+        let input = data_by_name
+            .get(name)
+            .ok_or_else(|| Par2Error::UnsafePath(name.clone()))?;
+        sparse_copy(&input.source_path, &work.join(name), cancel, true)?;
+    }
+    inputs
+        .in_place
+        .retain(|name, _| !changed_names.contains(name));
+    check_cancel(cancel)?;
+    check_active_time(request)?;
+    let repair =
+        repair_from_verify_with_cancel(&file_set, &work, &inputs.in_place, &verification, cancel)
+            .map_err(|error| match error {
+            Par2Error::Cancelled => Par2Error::Cancelled,
+            error => Par2Error::Repair(error.to_string()),
+        })?;
+    check_cancel(cancel)?;
+    check_active_time(request)?;
+
+    let promoted_names = changed_names.into_iter().chain(moved).collect();
+    let promoted_outputs = promote_outputs(&work, &promoted_names, data_by_name, cancel)?;
     Ok(Par2RepairResult {
         report: Par2Report {
             outcome: Par2Outcome::Repaired,
@@ -520,12 +547,13 @@ fn check_cancel(cancel: Option<&CancellationToken>) -> Result<(), Par2Error> {
     }
 }
 
+#[cfg(test)]
 fn verify_with_cancel(
     file_set: &rust_par2::Par2FileSet,
     dir: &Path,
     cancel: Option<&CancellationToken>,
 ) -> Result<rust_par2::VerifyResult, Par2Error> {
-    verify_with_cancel_inner(file_set, dir, cancel, None, None)
+    verify_with_cancel_inner(file_set, dir, &VerifyInputs::default(), cancel, None, None)
 }
 
 #[cfg(test)]
@@ -535,12 +563,20 @@ fn verify_with_cancel_hook(
     cancel: Option<&CancellationToken>,
     hook: &mut dyn FnMut(),
 ) -> Result<rust_par2::VerifyResult, Par2Error> {
-    verify_with_cancel_inner(file_set, dir, cancel, None, Some(hook))
+    verify_with_cancel_inner(
+        file_set,
+        dir,
+        &VerifyInputs::default(),
+        cancel,
+        None,
+        Some(hook),
+    )
 }
 
 fn verify_with_cancel_inner(
     file_set: &rust_par2::Par2FileSet,
     dir: &Path,
+    inputs: &VerifyInputs,
     cancel: Option<&CancellationToken>,
     only: Option<&HashSet<String>>,
     mut hook: Option<&mut dyn FnMut()>,
@@ -579,7 +615,8 @@ fn verify_with_cancel_inner(
                                 break;
                             }
                             let outcome = verify_one_file(
-                                dir,
+                                &member_path(dir, &inputs.in_place, &files[idx].filename),
+                                inputs,
                                 file_set.slice_size,
                                 files[idx],
                                 cancel,
@@ -639,10 +676,12 @@ fn verify_with_cancel_inner(
         }
     } else {
         for file in files {
+            let path = member_path(dir, &inputs.in_place, &file.filename);
+            let slice_size = file_set.slice_size;
             let outcome = if let Some(hook) = hook.as_mut() {
-                verify_one_file(dir, file_set.slice_size, file, cancel, Some(&mut **hook))?
+                verify_one_file(&path, inputs, slice_size, file, cancel, Some(&mut **hook))?
             } else {
-                verify_one_file(dir, file_set.slice_size, file, cancel, None)?
+                verify_one_file(&path, inputs, slice_size, file, cancel, None)?
             };
             match outcome {
                 FileVerifyOutcome::Intact(item) => intact.push(item),
@@ -677,16 +716,23 @@ enum FileVerifyOutcome {
     Missing(rust_par2::MissingFile),
 }
 
+fn member_path(dir: &Path, in_place: &HashMap<String, PathBuf>, name: &str) -> PathBuf {
+    in_place
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| dir.join(name))
+}
+
 fn verify_one_file(
-    dir: &Path,
+    path: &Path,
+    inputs: &VerifyInputs,
     slice_size: u64,
     file: &rust_par2::Par2File,
     cancel: Option<&CancellationToken>,
     hook: Option<&mut dyn FnMut()>,
 ) -> Result<FileVerifyOutcome, Par2Error> {
     check_cancel(cancel)?;
-    let path = dir.join(&file.filename);
-    let metadata = match fs::metadata(&path) {
+    let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(_) => {
             return Ok(FileVerifyOutcome::Missing(rust_par2::MissingFile {
@@ -696,45 +742,79 @@ fn verify_one_file(
             }));
         }
     };
-    if metadata.len() != file.size {
-        let total = blocks_for_size(file.size, slice_size);
-        return Ok(FileVerifyOutcome::Damaged(rust_par2::DamagedFile {
-            filename: file.filename.clone(),
-            size: metadata.len(),
-            damaged_block_count: total,
-            total_block_count: total,
-            damaged_block_indices: (0..total).collect(),
-        }));
-    }
-
-    let hash = match md5_file_with_cancel(&path, cancel, hook) {
-        Ok(hash) => Some(hash),
-        Err(Par2Error::Cancelled) => return Err(Par2Error::Cancelled),
-        Err(_) => None,
-    };
-    if hash == Some(file.hash) {
-        return Ok(FileVerifyOutcome::Intact(rust_par2::VerifiedFile {
+    let total = blocks_for_size(file.size, slice_size);
+    let outcome = |bad: Option<Vec<u32>>| match bad {
+        None => FileVerifyOutcome::Intact(rust_par2::VerifiedFile {
             filename: file.filename.clone(),
             size: file.size,
-        }));
+        }),
+        Some(indices) => FileVerifyOutcome::Damaged(rust_par2::DamagedFile {
+            filename: file.filename.clone(),
+            size: metadata.len(),
+            damaged_block_count: indices.len() as u32,
+            total_block_count: total,
+            damaged_block_indices: indices,
+        }),
+    };
+    if metadata.len() != file.size {
+        return Ok(outcome(Some((0..total).collect())));
     }
-    let total = blocks_for_size(file.size, slice_size);
-    let bad_indices = if hash.is_none() {
-        (0..total).collect()
-    } else {
-        match damaged_blocks_with_cancel(&path, &file.slices, slice_size, cancel) {
-            Ok(indices) => indices,
-            Err(Par2Error::Cancelled) => return Err(Par2Error::Cancelled),
-            Err(_) => (0..file.slices.len() as u32).collect(),
+
+    let memo = inputs
+        .memo
+        .zip(metadata.modified().ok())
+        .map(|(memo, modified)| (memo, modified, (path.to_path_buf(), file.hash, slice_size)));
+    if let Some((memo, modified, key)) = &memo {
+        let records = memo.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((len, seen, bad)) = records.get(key) {
+            if *len == metadata.len() && seen == modified {
+                return Ok(outcome(bad.clone()));
+            }
+        }
+    }
+
+    let mut read_failed = false;
+    let mut slices_bad = || match damaged_blocks_with_cancel(path, &file.slices, slice_size, cancel)
+    {
+        Ok(indices) => Ok(indices),
+        Err(Par2Error::Cancelled) => Err(Par2Error::Cancelled),
+        Err(_) => {
+            read_failed = true;
+            Ok((0..file.slices.len() as u32).collect::<Vec<_>>())
         }
     };
-    Ok(FileVerifyOutcome::Damaged(rust_par2::DamagedFile {
-        filename: file.filename.clone(),
-        size: metadata.len(),
-        damaged_block_count: bad_indices.len() as u32,
-        total_block_count: total,
-        damaged_block_indices: bad_indices,
-    }))
+    let mut bad = if inputs
+        .incomplete
+        .is_some_and(|names| names.contains(&file.filename))
+    {
+        Some(slices_bad()?)
+    } else {
+        None
+    };
+    let mut hash_failed = false;
+    if bad.as_ref().is_none_or(Vec::is_empty) {
+        match md5_file_with_cancel(path, cancel, hook) {
+            Ok(hash) if hash == file.hash => bad = None,
+            Ok(_) => {
+                if bad.is_none() {
+                    bad = Some(slices_bad()?);
+                }
+            }
+            Err(Par2Error::Cancelled) => return Err(Par2Error::Cancelled),
+            Err(_) => {
+                hash_failed = true;
+                bad = Some((0..total).collect());
+            }
+        }
+    }
+    if let Some((memo, modified, key)) = memo {
+        if !read_failed && !hash_failed {
+            memo.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(key, (metadata.len(), modified, bad.clone()));
+        }
+    }
+    Ok(outcome(bad))
 }
 
 fn blocks_for_size(size: u64, slice_size: u64) -> u32 {
@@ -839,6 +919,7 @@ fn recovery_block_count_with_cancel(
 fn repair_from_verify_with_cancel(
     file_set: &rust_par2::Par2FileSet,
     dir: &Path,
+    in_place: &HashMap<String, PathBuf>,
     verification: &rust_par2::VerifyResult,
     cancel: Option<&CancellationToken>,
 ) -> Result<rust_par2::RepairResult, Par2Error> {
@@ -897,6 +978,7 @@ fn repair_from_verify_with_cancel(
         for (slot, &index) in batch.iter().enumerate() {
             read_source_block_into_with_cancel(
                 dir,
+                in_place,
                 &block_map,
                 index,
                 slice_size,
@@ -948,7 +1030,9 @@ fn repair_from_verify_with_cancel(
         let (open_name, mut file) = match current_write.take() {
             Some((open_name, file)) if open_name == filename => (open_name, file),
             previous => {
-                drop(previous);
+                if let Some((_, finished)) = previous {
+                    finished.sync_all()?;
+                }
                 let path = dir.join(&filename);
                 let file = fs::OpenOptions::new()
                     .create(true)
@@ -972,7 +1056,9 @@ fn repair_from_verify_with_cancel(
         files_touched.insert(filename);
         current_write = Some((open_name, file));
     }
-    drop(current_write);
+    if let Some((_, finished)) = current_write {
+        finished.sync_all()?;
+    }
 
     let mut recheck = files_touched.clone();
     recheck.extend(
@@ -987,7 +1073,14 @@ fn repair_from_verify_with_cancel(
                     .map(|file| file.filename.clone()),
             ),
     );
-    let post_repair = verify_with_cancel_inner(file_set, dir, cancel, Some(&recheck), None)?;
+    let post_repair = verify_with_cancel_inner(
+        file_set,
+        dir,
+        &VerifyInputs::default(),
+        cancel,
+        Some(&recheck),
+        None,
+    )?;
     if !post_repair.all_correct() {
         return Err(Par2Error::Repair(format!(
             "Verification after repair failed: {post_repair}"
@@ -1423,6 +1516,7 @@ fn cancellable_damaged_indices(
 
 fn read_source_block_into_with_cancel(
     dir: &Path,
+    in_place: &HashMap<String, PathBuf>,
     block_map: &CancellableBlockMap,
     global_index: usize,
     slice_size: usize,
@@ -1434,7 +1528,7 @@ fn read_source_block_into_with_cancel(
     let handle = match file_handles.entry(filename.clone()) {
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) => {
-            entry.insert(fs::File::open(dir.join(&filename))?)
+            entry.insert(fs::File::open(member_path(dir, in_place, &filename))?)
         }
     };
     handle.seek(SeekFrom::Start(offset as u64))?;
@@ -2235,25 +2329,33 @@ fn stage_parity_files(
     Ok(())
 }
 
-fn stage_data_files(
+fn stage_intact_files(
     stage: &Path,
     file_set: &rust_par2::Par2FileSet,
     data_by_name: &HashMap<String, &Par2InputFile>,
-    intact_names: Option<&HashSet<&str>>,
+    names: &BTreeSet<String>,
     cancel: Option<&CancellationToken>,
-    sync: bool,
 ) -> Result<(), Par2Error> {
-    for file in file_set.files.values() {
+    for name in names {
         check_cancel(cancel)?;
         let input = data_by_name
-            .get(&file.filename)
-            .ok_or_else(|| Par2Error::UnsafePath(file.filename.clone()))?;
-        let destination = stage.join(&file.filename);
-        if intact_names.is_some_and(|names| names.contains(file.filename.as_str())) {
-            link_or_copy_sync(&input.source_path, &destination, cancel, sync)?;
-        } else {
-            sparse_copy(&input.source_path, &destination, cancel, sync)?;
-        }
+            .get(name)
+            .ok_or_else(|| Par2Error::UnsafePath(name.clone()))?;
+        link_or_copy_sync(&input.source_path, &stage.join(name), cancel, true)?;
+    }
+    let only = names.iter().cloned().collect();
+    let staged = verify_with_cancel_inner(
+        file_set,
+        stage,
+        &VerifyInputs::default(),
+        cancel,
+        Some(&only),
+        None,
+    )?;
+    if !staged.all_correct() {
+        return Err(Par2Error::Repair(format!(
+            "Verification of the staged copy failed: {staged}"
+        )));
     }
     Ok(())
 }
@@ -3082,13 +3184,16 @@ pub(crate) mod tests {
         };
         let full = verify_with_cancel(&file_set, dir.path(), None).unwrap();
         assert_eq!(full.damaged.len(), 1);
+        let inputs = VerifyInputs::default();
         let none = HashSet::new();
         let subset =
-            verify_with_cancel_inner(&file_set, dir.path(), None, Some(&none), None).unwrap();
+            verify_with_cancel_inner(&file_set, dir.path(), &inputs, None, Some(&none), None)
+                .unwrap();
         assert!(subset.all_correct());
         let named = HashSet::from(["data.bin".to_string()]);
         let subset =
-            verify_with_cancel_inner(&file_set, dir.path(), None, Some(&named), None).unwrap();
+            verify_with_cancel_inner(&file_set, dir.path(), &inputs, None, Some(&named), None)
+                .unwrap();
         assert_eq!(subset.damaged.len(), 1);
     }
 
@@ -3439,6 +3544,7 @@ pub(crate) mod tests {
             &request,
             &data_by_name,
             &parity,
+            &VerifyMemo::default(),
             None,
             SetMode::Apply,
             false,
@@ -3461,6 +3567,7 @@ pub(crate) mod tests {
             &request,
             &data_by_name,
             &parity,
+            &VerifyMemo::default(),
             None,
             SetMode::Apply,
             true,
@@ -3609,6 +3716,195 @@ pub(crate) mod tests {
         assert_eq!(result.report.outcome, Par2Outcome::Repaired);
         assert_eq!(fs::read(dir.path().join("a.bin")).unwrap(), data_a);
         assert_eq!(fs::read(dir.path().join("b.bin")).unwrap(), data_b);
+    }
+
+    fn mixed_set_request(dir: &Path, parity: &Path) -> Par2RepairRequest {
+        let set_id = [0x9a; 16];
+        let data_a = b"ABCDEFGH";
+        let data_b = b"IJKLMNOP";
+        let index = index_packets(
+            set_id,
+            &[
+                ([0x11; 16], "a.bin", data_a.as_slice()),
+                ([0x22; 16], "b.bin", data_b.as_slice()),
+            ],
+        );
+        let index_path = parity.join("mixed.par2");
+        fs::write(&index_path, &index).unwrap();
+        let blocks: Vec<&[u8]> = data_a
+            .chunks(FIXTURE_SLICE_BYTES)
+            .chain(data_b.chunks(FIXTURE_SLICE_BYTES))
+            .collect();
+        let constants = rust_par2::matrix::par2_input_constants(blocks.len());
+        let mut volume = index;
+        for exponent in 0..2u32 {
+            let mut recovery = vec![0u8; FIXTURE_SLICE_BYTES];
+            for (block, constant) in blocks.iter().zip(constants.iter()) {
+                let coeff = rust_par2::gf::pow(*constant, exponent);
+                rust_par2::gf_simd_public::mul_add_buffer(&mut recovery, block, coeff);
+            }
+            let mut body = exponent.to_le_bytes().to_vec();
+            body.extend_from_slice(&recovery);
+            volume.extend_from_slice(&build_packet(set_id, TYPE_RECOVERY, &body));
+        }
+        let volume_path = parity.join("mixed.vol00+2.par2");
+        fs::write(&volume_path, volume).unwrap();
+
+        let mut request = repair_request(dir, vec![index_path, volume_path]);
+        request.data_files = ["a.bin", "b.bin"]
+            .into_iter()
+            .map(|name| Par2InputFile {
+                manifest_name: name.into(),
+                source_path: dir.join(format!("{name}.part")),
+                output_path: dir.join(name),
+                expected_size: Some(8),
+                listed_bytes: u64::MAX,
+            })
+            .collect();
+        request.required_incomplete_names =
+            BTreeSet::from(["a.bin".to_string(), "b.bin".to_string()]);
+        request
+    }
+
+    fn verify_without_links(
+        request: &Par2RepairRequest,
+        spare_bytes: u64,
+    ) -> Result<Par2RepairResult, Par2Error> {
+        let data_by_name = validate_input_files(&request.data_files, request.limits).unwrap();
+        let parity = validate_parity_files(&request.parity_files).unwrap();
+        let available = parity.total.bytes + spare_bytes;
+        verify_or_repair_one_set_with(
+            request,
+            &data_by_name,
+            &parity,
+            &VerifyMemo::default(),
+            None,
+            SetMode::Apply,
+            false,
+            &|_| Ok(available),
+        )
+    }
+
+    #[test]
+    fn complete_files_are_verified_without_staging_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let parity = tempfile::tempdir().unwrap();
+        let parity_files = write_fixture(parity.path(), "data.bin", b"ABCDEFGH", true);
+        let output = dir.path().join("data.bin");
+        fs::write(&output, b"ABCDEFGH").unwrap();
+        let mut request = repair_request(dir.path(), parity_files);
+        request.data_files[0].source_path = output.clone();
+        request.required_incomplete_names.clear();
+
+        let result = verify_without_links(&request, 0).unwrap();
+
+        assert_eq!(result.report.outcome, Par2Outcome::Verified);
+        assert_eq!(result.promoted_outputs, vec![output]);
+    }
+
+    #[test]
+    fn repair_needs_room_only_for_the_damaged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let parity = tempfile::tempdir().unwrap();
+        let mut request = mixed_set_request(dir.path(), parity.path());
+        request.data_files[0].source_path = dir.path().join("a.bin");
+        request.required_incomplete_names.remove("a.bin");
+        fs::write(dir.path().join("a.bin"), b"ABCDEFGH").unwrap();
+        fs::write(dir.path().join("b.bin.part"), b"IJKL\0\0\0\0").unwrap();
+
+        let result = verify_without_links(&request, 8).unwrap();
+
+        assert_eq!(result.report.outcome, Par2Outcome::Repaired);
+        assert_eq!(result.promoted_outputs, vec![dir.path().join("b.bin")]);
+        assert_eq!(fs::read(dir.path().join("b.bin")).unwrap(), b"IJKLMNOP");
+        assert_eq!(fs::read(dir.path().join("a.bin")).unwrap(), b"ABCDEFGH");
+    }
+
+    #[test]
+    fn a_repair_also_promotes_an_intact_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let parity = tempfile::tempdir().unwrap();
+        let request = mixed_set_request(dir.path(), parity.path());
+        fs::write(dir.path().join("a.bin.part"), b"ABCDEFGH").unwrap();
+        fs::write(dir.path().join("b.bin.part"), b"IJKL\0\0\0\0").unwrap();
+
+        let result = verify_or_repair(&request).unwrap();
+
+        assert_eq!(result.report.outcome, Par2Outcome::Repaired);
+        assert!(result.promoted_outputs.contains(&dir.path().join("a.bin")));
+        assert_eq!(fs::read(dir.path().join("a.bin")).unwrap(), b"ABCDEFGH");
+        assert_eq!(fs::read(dir.path().join("b.bin")).unwrap(), b"IJKLMNOP");
+    }
+
+    fn single_file(data: &[u8]) -> rust_par2::Par2File {
+        rust_par2::Par2File {
+            file_id: [1u8; 16],
+            hash: md5(data),
+            hash_16k: md5(data),
+            size: data.len() as u64,
+            filename: "data.bin".into(),
+            slices: data
+                .chunks(FIXTURE_SLICE_BYTES)
+                .map(|chunk| rust_par2::SliceChecksum {
+                    md5: md5(chunk),
+                    crc32: 0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn an_unchanged_file_is_not_hashed_twice_in_one_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        fs::write(&path, b"ABCDEFGH").unwrap();
+        let file = single_file(b"ABCDEFGH");
+        let memo = VerifyMemo::default();
+        let inputs = VerifyInputs {
+            memo: Some(&memo),
+            ..Default::default()
+        };
+        let intact = || {
+            matches!(
+                verify_one_file(&path, &inputs, 4, &file, None, None).unwrap(),
+                FileVerifyOutcome::Intact(_)
+            )
+        };
+        assert!(intact());
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+
+        (&writer).write_all(b"XXXX").unwrap();
+        writer.set_modified(modified).unwrap();
+        assert!(intact());
+
+        writer
+            .set_modified(modified + Duration::from_secs(10))
+            .unwrap();
+        assert!(!intact());
+    }
+
+    #[test]
+    fn an_incomplete_file_with_a_bad_slice_skips_the_whole_file_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        fs::write(&path, b"ABCD\0\0\0\0").unwrap();
+        let file = single_file(b"ABCDEFGH");
+        let names = BTreeSet::from(["data.bin".to_string()]);
+        let inputs = VerifyInputs {
+            incomplete: Some(&names),
+            ..Default::default()
+        };
+        let mut hashed_chunks = 0;
+        let mut hook = || hashed_chunks += 1;
+
+        let outcome = verify_one_file(&path, &inputs, 4, &file, None, Some(&mut hook)).unwrap();
+
+        assert!(matches!(
+            outcome,
+            FileVerifyOutcome::Damaged(damaged) if damaged.damaged_block_indices == [1]
+        ));
+        assert_eq!(hashed_chunks, 0);
     }
 
     #[test]
@@ -3842,11 +4138,11 @@ pub(crate) mod tests {
             mib(default_reserve),
         );
         println!(
-            "layout | verify_ms | free_space_drop_MiB | peak_staged_copies_MiB | parity_bytes_counted_by_check | data_bytes_counted_by_check | required_with_default_reserve_MiB | available_before_MiB | bytes_copied_in_total_without_links_MiB"
+            "layout | verify_ms | free_space_drop_MiB | peak_staged_copies_MiB | parity_bytes_counted_by_check | data_bytes_counted_by_check | required_with_default_reserve_MiB | available_before_MiB"
         );
-        for (label, passes, parity_files) in [
-            ("one set", 1u64, vec![one.clone()]),
-            ("two sets", 2, vec![first.clone(), second.clone()]),
+        for (label, parity_files) in [
+            ("one set", vec![one.clone()]),
+            ("two sets", vec![first.clone(), second.clone()]),
         ] {
             let request = Par2RepairRequest {
                 destination: dir.to_path_buf(),
@@ -3889,13 +4185,12 @@ pub(crate) mod tests {
                 .count();
             assert_eq!(leftovers, 0);
             println!(
-                "{label} | {:.0} | {:.1} | {:.1} | {parity_bytes} | 0 | {:.1} | {:.0} | {:.1}",
+                "{label} | {:.0} | {:.1} | {:.1} | {parity_bytes} | 0 | {:.1} | {:.0}",
                 elapsed.as_secs_f64() * 1000.0,
                 mib(available_before.saturating_sub(lowest)),
                 mib(peak_copies),
                 mib(parity_bytes + default_reserve),
                 mib(available_before),
-                mib(passes * (data_bytes + parity_bytes)),
             );
         }
 

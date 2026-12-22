@@ -6,6 +6,7 @@ use crate::engine::usenet::{
 };
 use crate::engine::usenet_par2::{
     platform_limits, verify_or_repair_with_cancel, Par2Error, Par2InputFile, Par2RepairRequest,
+    VerifyMemo,
 };
 use crate::engine::usenet_pipeline::{
     assemble_file_with_report_with_limits_at_offset, decode_yenc_part, mark_par2_repaired,
@@ -99,9 +100,25 @@ struct NntpArticleSource {
     throttle: Throttle,
     received: Arc<AtomicU64>,
     pipeline_depth: usize,
+    retry_backoff: &'static [Duration],
+    dials: CancellationToken,
+}
+
+impl Drop for NntpArticleSource {
+    fn drop(&mut self) {
+        self.dials.cancel();
+    }
 }
 
 pub(crate) const PIPELINE_DEPTH: usize = 3;
+const RETRY_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+const SPARE_DIAL_HOLDOFF: Duration = Duration::from_secs(10);
+
+type SpareDial = tokio::task::JoinHandle<Option<(NntpError, u64)>>;
 
 #[derive(Default)]
 struct ProfileSessionCache {
@@ -134,8 +151,28 @@ struct QueuedArticle {
 struct PipelineState {
     queue: VecDeque<QueuedArticle>,
     drivers: usize,
+    connected: usize,
+    spawned: u64,
     inflight: usize,
     next_seq: u64,
+    spare_after: Option<Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewDriver {
+    None,
+    Required,
+    Spare,
+}
+
+impl PipelineState {
+    fn held_off(&self) -> bool {
+        self.spare_after.is_some_and(|at| at > Instant::now())
+    }
+
+    fn refuses_more(&self) -> bool {
+        self.connected > 0 && self.held_off()
+    }
 }
 
 impl ProfileSession {
@@ -165,14 +202,21 @@ impl ProfileSession {
         message_id: &str,
         fresh_only: bool,
         depth: usize,
-    ) -> (u64, bool, oneshot::Receiver<ArticleReply>) {
+        max_connections: usize,
+    ) -> (u64, NewDriver, oneshot::Receiver<ArticleReply>) {
         let (reply, receiver) = oneshot::channel();
         let mut state = self.pipeline();
         let seq = state.next_seq;
         state.next_seq += 1;
         let has_room = state.drivers * depth > state.queue.len() + state.inflight;
-        let needs_driver = fresh_only || !has_room;
-        if needs_driver {
+        let driver = if fresh_only || !(has_room || state.refuses_more()) {
+            NewDriver::Required
+        } else if state.drivers < max_connections {
+            NewDriver::Spare
+        } else {
+            NewDriver::None
+        };
+        if driver != NewDriver::None {
             state.drivers += 1;
         }
         state.queue.push_back(QueuedArticle {
@@ -181,7 +225,39 @@ impl ProfileSession {
             fresh_only,
             reply,
         });
-        (seq, needs_driver, receiver)
+        (seq, driver, receiver)
+    }
+
+    fn release_refused(&self, error: &NntpError) -> Option<u64> {
+        let unconnected = {
+            let mut state = self.pipeline();
+            // A busy capacity gate is not the provider's failure
+            if matches!(error, NntpError::CapacityUnavailable) {
+                None
+            } else {
+                state.spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
+                (state.connected == 0).then_some(state.spawned)
+            }
+        };
+        self.release_driver(0);
+        unconnected
+    }
+
+    async fn reply_after_refusal(
+        &self,
+        receiver: oneshot::Receiver<ArticleReply>,
+        refused: Option<(NntpError, u64)>,
+    ) -> Result<Result<ArticleReply, oneshot::error::RecvError>, NntpError> {
+        let reply = receiver.await;
+        match refused {
+            Some((error, spawned))
+                if matches!(reply, Ok(ArticleReply::Requeue))
+                    && spawned == self.pipeline().spawned =>
+            {
+                Err(error)
+            }
+            _ => Ok(reply),
+        }
     }
 
     fn withdraw(&self, seq: u64) -> bool {
@@ -213,16 +289,18 @@ impl ProfileSession {
 
     fn take_batch(
         &self,
-        room: usize,
-        proven: bool,
-        window_empty: bool,
+        depth: usize,
+        skip_fresh: bool,
+        held: usize,
         leased: &mut Option<LeasedNntpConnection>,
     ) -> Option<Vec<QueuedArticle>> {
         let mut state = self.pipeline();
+        let share = (state.queue.len() + state.inflight).div_ceil(state.drivers.max(1));
+        let room = depth.min(share).saturating_sub(held);
         let mut batch = Vec::new();
         let mut index = 0;
         while batch.len() < room && index < state.queue.len() {
-            if proven && state.queue[index].fresh_only {
+            if skip_fresh && state.queue[index].fresh_only {
                 index += 1;
                 continue;
             }
@@ -231,10 +309,19 @@ impl ProfileSession {
             }
         }
         state.inflight += batch.len();
-        if batch.is_empty() && window_empty {
+        if batch.is_empty() && held == 0 {
             state.drivers = state.drivers.saturating_sub(1);
             if let Some(connection) = leased.take() {
-                self.put_idle(connection);
+                // A queued retry may be waiting for this connection's capacity
+                if state.queue.is_empty() {
+                    self.put_idle(connection);
+                }
+            }
+            // With no stream left, a retry this one skipped would never be served
+            if state.drivers == 0 {
+                for item in state.queue.drain(..) {
+                    let _ = item.reply.send(ArticleReply::Requeue);
+                }
             }
             return None;
         }
@@ -389,6 +476,36 @@ impl NntpArticleSource {
         message_id: &str,
         preferred_profile_id: Option<&str>,
     ) -> Result<(String, DecodedYencPart), NntpError> {
+        let mut backoff = self.retry_backoff.iter();
+        loop {
+            let result = self
+                .fetch_from_candidates(message_id, preferred_profile_id)
+                .await;
+            let Err(NntpError::Io(_) | NntpError::Timeout | NntpError::ServiceUnavailable { .. }) =
+                &result
+            else {
+                return result;
+            };
+            // A provider that never delivered is more likely down or misconfigured than briefly away
+            if self.received.load(Ordering::Relaxed) == 0 {
+                return result;
+            }
+            let Some(&delay) = backoff.next() else {
+                return result;
+            };
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(NntpError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
+    async fn fetch_from_candidates(
+        &self,
+        message_id: &str,
+        preferred_profile_id: Option<&str>,
+    ) -> Result<(String, DecodedYencPart), NntpError> {
         let candidates = self
             .pool
             .ordered_profiles_with_preference(preferred_profile_id);
@@ -501,37 +618,76 @@ impl NntpArticleSource {
             if self.cancel.is_cancelled() {
                 return Err(NntpError::Cancelled);
             }
-            let (seq, needs_driver, mut receiver) = session.enqueue(message_id, fresh_only, depth);
-            let reply = if needs_driver {
-                let checkout = self.checkout_connection(&session, &profile, admission, fresh_only);
-                let checked_out = match admission {
-                    ConnectionAdmission::Immediate => Ok(checkout.await),
-                    ConnectionAdmission::Wait => tokio::select! {
+            let (seq, driver, mut receiver) = session.enqueue(
+                message_id,
+                fresh_only,
+                depth,
+                profile.max_connections as usize,
+            );
+            let reply = match driver {
+                NewDriver::None => receiver.await,
+                NewDriver::Spare => match self.start_spare(&session, &profile, depth).await {
+                    None => receiver.await,
+                    Some(mut dial) => tokio::select! {
                         biased;
-                        reply = &mut receiver => Err(reply),
-                        connection = checkout => Ok(connection),
-                    },
-                };
-                match checked_out {
-                    Ok(Ok((leased, reused))) => {
-                        spawn_driver(session.clone(), leased, reused, self.cancel.clone(), depth);
-                        receiver.await
-                    }
-                    Ok(Err(error)) => {
-                        let withdrawn = session.withdraw(seq);
-                        session.release_driver(0);
-                        if withdrawn || matches!(error, NntpError::Cancelled) {
-                            return Err(error);
+                        failed = &mut dial => {
+                            let refused = failed.ok().flatten();
+                            session.reply_after_refusal(receiver, refused).await?
                         }
-                        receiver.await
-                    }
-                    Err(reply) => {
-                        session.release_driver(0);
-                        reply
+                        reply = &mut receiver => reply,
+                    },
+                },
+                NewDriver::Required => {
+                    let checkout =
+                        self.checkout_connection(&session, &profile, admission, fresh_only);
+                    let checked_out = match admission {
+                        ConnectionAdmission::Immediate => Ok(checkout.await),
+                        ConnectionAdmission::Wait => tokio::select! {
+                            biased;
+                            reply = &mut receiver => Err(reply),
+                            connection = checkout => Ok(connection),
+                        },
+                    };
+                    match checked_out {
+                        Ok(Ok((leased, reused))) => {
+                            // Lets the rest of the fetch window queue up before the first grab
+                            tokio::task::yield_now().await;
+                            spawn_driver(
+                                session.clone(),
+                                leased,
+                                reused,
+                                self.cancel.clone(),
+                                depth,
+                            );
+                            receiver.await
+                        }
+                        // A plan may allow fewer connections than configured
+                        Ok(Err(
+                            error @ (NntpError::ServiceUnavailable { .. }
+                            | NntpError::AuthenticationFailed { .. }
+                            | NntpError::Io(_)
+                            | NntpError::Tls(_)
+                            | NntpError::Timeout),
+                        )) => {
+                            let refused = session
+                                .release_refused(&error)
+                                .map(|spawned| (error, spawned));
+                            session.reply_after_refusal(receiver, refused).await?
+                        }
+                        Ok(Err(error)) => {
+                            let withdrawn = session.withdraw(seq);
+                            session.release_driver(0);
+                            if withdrawn || matches!(error, NntpError::Cancelled) {
+                                return Err(error);
+                            }
+                            receiver.await
+                        }
+                        Err(reply) => {
+                            session.release_driver(0);
+                            reply
+                        }
                     }
                 }
-            } else {
-                receiver.await
             };
             match reply {
                 Ok(ArticleReply::Article(article)) => return Ok(article),
@@ -546,6 +702,63 @@ impl NntpArticleSource {
                 Ok(ArticleReply::Requeue) | Err(_) => {}
             }
         }
+    }
+
+    async fn start_spare(
+        &self,
+        session: &Arc<ProfileSession>,
+        profile: &UsenetProviderProfile,
+        depth: usize,
+    ) -> Option<SpareDial> {
+        if let Some(leased) = session.take_idle() {
+            tokio::task::yield_now().await;
+            spawn_driver(session.clone(), leased, true, self.cancel.clone(), depth);
+            return None;
+        }
+        let held_off = session.pipeline().held_off();
+        if held_off {
+            session.release_driver(0);
+            return None;
+        }
+        let prepared = async {
+            let credentials = self.cached_credentials(session, &profile.id).await?;
+            let lease = self
+                .acquire_connection_capacity(profile, ConnectionAdmission::Immediate)
+                .await?;
+            Ok::<_, NntpError>((credentials, lease))
+        }
+        .await;
+        let session = session.clone();
+        let profile = profile.clone();
+        let proxy = self.proxy.clone();
+        let throttle = self.throttle.clone();
+        let received = self.received.clone();
+        let cancel = self.cancel.clone();
+        let dials = self.dials.clone();
+        // Detached, so an answered article never waits for this login and the login is not thrown away
+        Some(tokio::spawn(async move {
+            let dialed = match prepared {
+                Ok((credentials, lease)) => {
+                    let proxy = proxy.as_ref();
+                    connect_with_cancel(&profile, credentials, proxy, throttle, received, &dials)
+                        .await
+                        .map(|connection| LeasedNntpConnection {
+                            connection,
+                            _capacity_lease: lease,
+                        })
+                }
+                Err(error) => Err(error),
+            };
+            match dialed {
+                Ok(leased) => {
+                    spawn_driver(session, leased, false, cancel, depth);
+                    None
+                }
+                Err(error) => session
+                    .release_refused(&error)
+                    .map(|spawned| (error, spawned)),
+            }
+        }))
     }
 
     async fn checkout_connection(
@@ -594,7 +807,22 @@ impl NntpArticleSource {
                 }
             }
         };
-        let connection = self.connect_with_cancel(profile, credentials).await?;
+        // Articles that waited for capacity must not each try a login the provider just refused
+        if !fresh_only && session.pipeline().refuses_more() {
+            return Err(NntpError::ServiceUnavailable {
+                code: 502,
+                message: "the provider accepts no more connections".into(),
+            });
+        }
+        let connection = connect_with_cancel(
+            profile,
+            credentials,
+            self.proxy.as_ref(),
+            self.throttle.clone(),
+            self.received.clone(),
+            &self.cancel,
+        )
+        .await?;
         Ok((
             LeasedNntpConnection {
                 connection,
@@ -674,25 +902,24 @@ impl NntpArticleSource {
             .checked_sub(self.active_time.active_elapsed())
             .ok_or_else(active_time_limit_error)
     }
+}
 
-    async fn connect_with_cancel(
-        &self,
-        profile: &UsenetProviderProfile,
-        credentials: Option<UsenetCredentials>,
-    ) -> Result<NntpConnection, NntpError> {
-        let mut connection = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => return Err(NntpError::Cancelled),
-            connection = NntpConnection::connect_with_proxy(
-                profile,
-                credentials,
-                self.proxy.as_ref(),
-            ) => connection?,
-        };
-        connection.set_throttle(self.throttle.clone());
-        connection.set_received_counter(self.received.clone());
-        Ok(connection)
-    }
+async fn connect_with_cancel(
+    profile: &UsenetProviderProfile,
+    credentials: Option<UsenetCredentials>,
+    proxy: Option<&risuko_http::ProxyConnector>,
+    throttle: Throttle,
+    received: Arc<AtomicU64>,
+    cancel: &CancellationToken,
+) -> Result<NntpConnection, NntpError> {
+    let mut connection = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(NntpError::Cancelled),
+        connection = NntpConnection::connect_with_proxy(profile, credentials, proxy) => connection?,
+    };
+    connection.set_throttle(throttle);
+    connection.set_received_counter(received);
+    Ok(connection)
 }
 
 fn spawn_driver(
@@ -702,7 +929,15 @@ fn spawn_driver(
     cancel: CancellationToken,
     depth: usize,
 ) {
-    tokio::spawn(run_driver(session, leased, proven, cancel, depth));
+    {
+        let mut state = session.pipeline();
+        state.connected += 1;
+        state.spawned += 1;
+    }
+    tokio::spawn(async move {
+        run_driver(session.clone(), leased, proven, cancel, depth).await;
+        session.pipeline().connected -= 1;
+    });
 }
 
 async fn run_driver(
@@ -715,10 +950,10 @@ async fn run_driver(
     tokio::task::yield_now().await;
     let mut leased = Some(leased);
     let mut window: VecDeque<QueuedArticle> = VecDeque::new();
+    // A reused idle connection may be dead, so it leaves retries alone until it answers
+    let mut stale = proven;
     loop {
-        let Some(batch) =
-            session.take_batch(depth - window.len(), proven, window.is_empty(), &mut leased)
-        else {
+        let Some(batch) = session.take_batch(depth, stale, window.len(), &mut leased) else {
             return;
         };
         let mut fresh = Vec::with_capacity(batch.len());
@@ -756,10 +991,12 @@ async fn run_driver(
         match result {
             Ok(article) => {
                 proven = true;
+                stale = false;
                 finish_front(&session, &mut window, ArticleReply::Article(article));
             }
             Err(error @ NntpError::ArticleUnavailable { .. }) => {
                 proven = true;
+                stale = false;
                 finish_front(&session, &mut window, ArticleReply::Failed(error));
             }
             Err(error) => {
@@ -922,6 +1159,8 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
         throttle: throttle.clone(),
         received: received.clone(),
         pipeline_depth: PIPELINE_DEPTH,
+        retry_backoff: &RETRY_BACKOFF,
+        dials: cancel.child_token(),
     };
     let assembly_limits = YencAssemblyLimits::new(
         archive_limits.max_entry_bytes,
@@ -987,6 +1226,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     }
     drop(source);
     let active_time = ActiveTimeTracker::new();
+    let verify_memo = Arc::new(VerifyMemo::default());
 
     loop {
         let needs_repair = assembled
@@ -1068,8 +1308,9 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
         };
         let repair_cancel = cancel.child_token();
         let repair_cancel_for_worker = repair_cancel.clone();
+        let memo = verify_memo.clone();
         let mut repair_task = tokio::task::spawn_blocking(move || {
-            verify_or_repair_with_cancel(&request, Some(&repair_cancel_for_worker))
+            verify_or_repair_with_cancel(&request, &memo, Some(&repair_cancel_for_worker))
         });
         let remaining = Duration::from_secs(archive_limits.max_active_seconds)
             .checked_sub(active_time.active_elapsed())
@@ -1700,6 +1941,8 @@ mod tests {
             throttle: Throttle::unlimited(),
             received: Arc::new(AtomicU64::new(0)),
             pipeline_depth: PIPELINE_DEPTH,
+            retry_backoff: &[],
+            dials: CancellationToken::new(),
         }
     }
 
@@ -2651,6 +2894,421 @@ mod tests {
         assert_eq!(first.unwrap().data, b"A");
         assert_eq!(second.unwrap().data, b"A");
         server.await.unwrap();
+    }
+
+    fn source_with_connections(port: u16, max_connections: u32) -> NntpArticleSource {
+        let mut primary = profile("primary", port, 0);
+        primary.max_connections = max_connections;
+        let resolver = Arc::new(RecordingResolver {
+            credentials: HashMap::new(),
+            calls: Mutex::new(Vec::new()),
+        });
+        source_for_test(vec![primary], resolver)
+    }
+
+    async fn accept_greeted(listener: &TcpListener, greeting: &[u8]) -> BufReader<TcpStream> {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        reader.get_mut().write_all(greeting).await.unwrap();
+        reader
+    }
+
+    async fn serve_articles(mut reader: BufReader<TcpStream>) {
+        let mut line = String::new();
+        while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+            line.clear();
+            write_test_article(&mut reader).await;
+        }
+    }
+
+    async fn leased_connection(
+        source: &NntpArticleSource,
+        profile: &UsenetProviderProfile,
+    ) -> LeasedNntpConnection {
+        LeasedNntpConnection {
+            _capacity_lease: source
+                .connection_capacity
+                .try_acquire(profile)
+                .unwrap()
+                .unwrap(),
+            connection: NntpConnection::connect(profile, None).await.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reused_stream_takes_a_queued_retry_once_it_has_answered() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            serve_articles(accept_greeted(&listener, b"200 ready\r\n").await).await;
+        });
+        let source = source_with_connections(port, 1);
+        let session = Arc::new(ProfileSession::default());
+        let leased = leased_connection(&source, &profile("primary", port, 0)).await;
+        let receivers = [
+            ("a@x", false),
+            ("b@x", false),
+            ("c@x", false),
+            ("retry@x", true),
+        ]
+        .map(|(id, fresh_only)| session.enqueue(id, fresh_only, PIPELINE_DEPTH, 1).2);
+        session.pipeline().drivers = 1;
+        spawn_driver(
+            session.clone(),
+            leased,
+            true,
+            CancellationToken::new(),
+            PIPELINE_DEPTH,
+        );
+
+        timeout(Duration::from_secs(3), async {
+            for receiver in receivers {
+                assert!(matches!(receiver.await, Ok(ArticleReply::Article(_))));
+            }
+        })
+        .await
+        .expect("the retried article was left in the queue");
+    }
+
+    #[test]
+    fn the_last_stream_to_leave_hands_a_queued_retry_back() {
+        let session = ProfileSession::default();
+        let mut receiver = session.enqueue("retry@x", true, PIPELINE_DEPTH, 1).2;
+        session.pipeline().drivers = 2;
+        session.release_driver(0);
+
+        assert!(session
+            .take_batch(PIPELINE_DEPTH, true, 0, &mut None)
+            .is_none());
+
+        assert!(matches!(receiver.try_recv(), Ok(ArticleReply::Requeue)));
+    }
+
+    #[tokio::test]
+    async fn an_idle_stream_gives_up_its_capacity_while_a_retry_waits() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            serve_articles(accept_greeted(&listener, b"200 ready\r\n").await).await;
+        });
+        let source = source_with_connections(port, 1);
+        let primary = profile("primary", port, 0);
+        let session = ProfileSession::default();
+        let mut leased = Some(leased_connection(&source, &primary).await);
+        let _receiver = session.enqueue("retry@x", true, PIPELINE_DEPTH, 1).2;
+        session.pipeline().drivers = 2;
+
+        assert!(session
+            .take_batch(PIPELINE_DEPTH, true, 0, &mut leased)
+            .is_none());
+
+        assert!(session.take_idle().is_none());
+        assert!(source
+            .connection_capacity
+            .try_acquire(&primary)
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn articles_spread_over_free_connections_before_pipelining() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut readers = Vec::new();
+            for _ in 0..3 {
+                readers.push(accept_greeted(&listener, b"200 ready\r\n").await);
+            }
+            for reader in &mut readers {
+                assert!(read_command(reader).await.starts_with("ARTICLE <"));
+            }
+            for reader in &mut readers {
+                write_test_article(reader).await;
+            }
+        });
+        let source = source_with_connections(port, 3);
+
+        let (a, b, c) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                source.fetch("a@x"),
+                source.fetch("b@x"),
+                source.fetch("c@x")
+            )
+        })
+        .await
+        .expect("articles were packed onto one connection");
+
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_spare_connection_leaves_its_article_to_the_others() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_by_server = accepted.clone();
+        tokio::spawn(async move {
+            let first = accept_greeted(&listener, b"200 ready\r\n").await;
+            accepted_by_server.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(serve_articles(first));
+            loop {
+                accept_greeted(&listener, b"502 too many connections\r\n").await;
+                accepted_by_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let source = source_with_connections(port, 3);
+
+        timeout(Duration::from_secs(3), async {
+            let (a, b, c) = tokio::join!(
+                source.fetch("a@x"),
+                source.fetch("b@x"),
+                source.fetch("c@x")
+            );
+            assert!(a.is_ok() && b.is_ok() && c.is_ok(), "{a:?} {b:?} {c:?}");
+            let session = source.profile_sessions.session_for("primary");
+            while session.pipeline().drivers > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (d, e) = tokio::join!(source.fetch("d@x"), source.fetch("e@x"));
+            assert!(d.is_ok() && e.is_ok());
+        })
+        .await
+        .expect("fetches stalled");
+
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_refuses_every_connection_fails_over_in_one_round() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backup_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let backup_port = backup_listener.local_addr().unwrap().port();
+        let refused = Arc::new(AtomicUsize::new(0));
+        let refused_by_server = refused.clone();
+        tokio::spawn(async move {
+            loop {
+                accept_greeted(&listener, b"502 too many connections\r\n").await;
+                refused_by_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                let reader = accept_greeted(&backup_listener, b"200 ready\r\n").await;
+                tokio::spawn(serve_articles(reader));
+            }
+        });
+        let mut primary = profile("primary", port, 0);
+        primary.max_connections = 3;
+        let resolver = Arc::new(RecordingResolver {
+            credentials: HashMap::new(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let source = source_for_test(vec![primary, profile("backup", backup_port, 1)], resolver);
+
+        let (a, b, c) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                source.fetch("a@x"),
+                source.fetch("b@x"),
+                source.fetch("c@x")
+            )
+        })
+        .await
+        .expect("failover stalled");
+
+        assert!(a.is_ok() && b.is_ok() && c.is_ok(), "{a:?} {b:?} {c:?}");
+        assert_eq!(refused.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_hung_spare_connection_does_not_hold_back_an_answered_article() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let first = accept_greeted(&listener, b"200 ready\r\n").await;
+            tokio::spawn(serve_articles(first));
+            let _hung = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let source = source_with_connections(port, 2);
+        let capacity = source.connection_capacity.clone();
+        let primary = source.pool.profiles()[0].clone();
+
+        let (a, b) = timeout(Duration::from_secs(3), async {
+            tokio::join!(source.fetch("a@x"), source.fetch("b@x"))
+        })
+        .await
+        .expect("an answered article waited for the spare connection");
+
+        assert!(a.is_ok() && b.is_ok());
+        drop(source);
+        timeout(Duration::from_secs(3), async {
+            let first = capacity.acquire(&primary).await.unwrap();
+            let second = capacity.acquire(&primary).await.unwrap();
+            drop((first, second));
+        })
+        .await
+        .expect("the hung dial outlived its source");
+    }
+
+    #[tokio::test]
+    async fn a_slow_spare_connection_is_kept_for_later() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let first = accept_greeted(&listener, b"200 ready\r\n").await;
+            tokio::spawn(serve_articles(first));
+            let (second, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut second = BufReader::new(second);
+            second.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+            serve_articles(second).await;
+        });
+        let source = source_with_connections(port, 2);
+        let session = source.profile_sessions.session_for("primary");
+
+        timeout(Duration::from_secs(3), async {
+            let (a, b) = tokio::join!(source.fetch("a@x"), source.fetch("b@x"));
+            assert!(a.is_ok() && b.is_ok());
+            while session.idle.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the spare connection was thrown away");
+    }
+
+    #[tokio::test]
+    async fn a_stale_spare_refusal_does_not_fail_a_requeued_article() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            accept_greeted(&listener, b"502 too many connections\r\n").await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut first = BufReader::new(first);
+            first.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+            read_command(&mut first).await;
+            read_command(&mut first).await;
+            drop(first);
+            serve_articles(accept_greeted(&listener, b"200 ready\r\n").await).await;
+        });
+        let source = source_with_connections(port, 2);
+
+        let (a, b) = timeout(Duration::from_secs(3), async {
+            tokio::join!(source.fetch("a@x"), source.fetch("b@x"))
+        })
+        .await
+        .expect("fetches stalled");
+
+        assert!(a.is_err());
+        assert!(b.is_ok(), "{b:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_fresh_connection_is_retried_after_a_backoff() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut dropped = accept_greeted(&listener, b"200 ready\r\n").await;
+            read_command(&mut dropped).await;
+            drop(dropped);
+            serve_articles(accept_greeted(&listener, b"200 ready\r\n").await).await;
+        });
+        let mut source = source_with_connections(port, 1);
+        source.retry_backoff = &[Duration::ZERO];
+        source.received.store(1, Ordering::Relaxed);
+
+        let part = timeout(Duration::from_secs(3), source.fetch("a@x"))
+            .await
+            .expect("the retry stalled");
+
+        assert_eq!(part.unwrap().data, b"A");
+    }
+
+    async fn limited_plan(allowed: usize) -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let refused = Arc::new(AtomicUsize::new(0));
+        let refused_by_server = refused.clone();
+        tokio::spawn(async move {
+            for _ in 0..allowed {
+                let reader = accept_greeted(&listener, b"200 ready\r\n").await;
+                tokio::spawn(serve_articles(reader));
+            }
+            loop {
+                accept_greeted(&listener, b"502 too many connections\r\n").await;
+                refused_by_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (port, refused)
+    }
+
+    #[tokio::test]
+    async fn a_plan_limit_below_the_setting_does_not_fail_a_large_file() {
+        for allowed in [1, 2] {
+            let (port, refused) = limited_plan(allowed).await;
+            let source = source_with_connections(port, 5);
+            let names: Vec<String> = (0..60).map(|i| format!("{i}@x")).collect();
+
+            let parts = timeout(
+                Duration::from_secs(5),
+                futures_util::future::join_all(names.iter().map(|name| source.fetch(name))),
+            )
+            .await
+            .expect("fetches stalled");
+
+            let failed = parts.iter().filter(|part| part.is_err()).count();
+            assert_eq!(failed, 0, "with {allowed} allowed");
+            let refused = refused.load(Ordering::SeqCst);
+            assert!(refused <= 10, "{refused} refused logins");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_never_delivered_fails_without_a_backoff() {
+        const LONG: [Duration; 1] = [Duration::from_secs(60)];
+        let (port, _) = limited_plan(0).await;
+        let mut source = source_with_connections(port, 1);
+        source.retry_backoff = &LONG;
+
+        let result = timeout(Duration::from_secs(3), source.fetch("a@x"))
+            .await
+            .expect("the error came late");
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelling_ends_a_retry_backoff() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (refused_tx, refused_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            accept_greeted(&listener, b"502 too many connections\r\n").await;
+            let _ = refused_tx.send(());
+        });
+        const LONG: [Duration; 1] = [Duration::from_secs(60)];
+        let mut source = source_with_connections(port, 1);
+        source.retry_backoff = &LONG;
+        source.received.store(1, Ordering::Relaxed);
+        let cancel = source.cancel.clone();
+
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(source.fetch("a@x"), async {
+                refused_rx.await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                cancel.cancel();
+            })
+        })
+        .await
+        .expect("cancel did not end the backoff");
+
+        assert!(matches!(
+            result,
+            Err(ArticleFetchError::Failed(message)) if message.contains("Download cancelled")
+        ));
     }
 
     #[tokio::test]
