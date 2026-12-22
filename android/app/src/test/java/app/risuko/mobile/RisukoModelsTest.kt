@@ -261,26 +261,30 @@ class RisukoModelsTest {
         assertEquals(1, counts.heldWaiting)
         assertEquals(0, TaskCountsModel(waiting = 2, paused = 2).heldWaiting)
         assertEquals(1, TaskCountsModel(waiting = 2, paused = 2, scheduled = 1).heldWaiting)
+        val scheduledOnly = TaskCountsModel(scheduled = 2)
+        assertEquals(2, scheduledOnly.heldWaiting)
+        assertEquals(0, scheduledOnly.soonWaiting)
+        assertEquals(0, TaskCountsModel(active = 1, scheduled = 2).heldWaiting)
         assertEquals(1, RisukoViewModel.parseCounts(JSONObject().put("retrying", 1)).heldWaiting)
     }
 
     @Test
     fun globalStatCountsOnlyWorkThatCanRun() {
         fun waiting(active: Int, waiting: Int, paused: Int, scheduled: Int, retrying: Int = 0) =
-            RisukoNotifications.waitingCount(
+            RisukoNotifications.countsOf(
                 JSONObject()
                     .put("num_active", active)
                     .put("num_waiting", waiting)
                     .put("num_paused", paused)
                     .put("num_scheduled", scheduled)
                     .put("num_retrying", retrying),
-            )
+            ).heldWaiting
 
         assertEquals(0, waiting(active = 0, waiting = 2, paused = 2, scheduled = 0))
         assertEquals(1, waiting(active = 0, waiting = 3, paused = 2, scheduled = 0))
         assertEquals(0, waiting(active = 1, waiting = 1, paused = 0, scheduled = 1))
         assertEquals(1, waiting(active = 0, waiting = 3, paused = 2, scheduled = 1))
-        assertEquals(0, waiting(active = 0, waiting = 1, paused = 0, scheduled = 1))
+        assertEquals(1, waiting(active = 0, waiting = 1, paused = 0, scheduled = 1))
         assertEquals(1, waiting(active = 0, waiting = 2, paused = 2, scheduled = 0, retrying = 1))
     }
 

@@ -26,8 +26,7 @@ object RisukoNotifications {
         when (ev.optCleanString("kind")) {
             "global-stat-updated" -> sync(
                 app,
-                ev.optInt("num_active", 0),
-                waitingCount(ev),
+                countsOf(ev),
                 ev.optDouble("progress", -1.0),
                 ev.optLong("download_speed", 0L),
                 ev.optLong("upload_speed", 0L),
@@ -67,7 +66,7 @@ object RisukoNotifications {
         }
     }
 
-    internal fun waitingCount(ev: JSONObject): Int {
+    internal fun countsOf(ev: JSONObject): TaskCountsModel {
         val scheduled = ev.optInt("num_scheduled", 0)
         return TaskCountsModel(
             active = ev.optInt("num_active", 0),
@@ -75,23 +74,28 @@ object RisukoNotifications {
             paused = ev.optInt("num_paused", 0),
             scheduled = scheduled,
             retrying = ev.optInt("num_retrying", 0),
-        ).heldWaiting
+        )
     }
 
     fun sync(
         app: Context,
-        active: Int,
-        waiting: Int,
+        counts: TaskCountsModel,
         rawProgress: Double,
         downloadSpeed: Long,
         uploadSpeed: Long,
     ) {
-        val total = active + waiting
+        val active = counts.active
+        val total = active + counts.heldWaiting
         if (total > 0) {
             val prog = if (rawProgress < 0.0 || active <= 0) {
                 -1
             } else {
                 (rawProgress * 100.0).toInt().coerceIn(0, 100)
+            }
+            val idleTitle = if (active + counts.soonWaiting == 0) {
+                "${texts.t("task.scheduled", "Scheduled")} ($total)"
+            } else {
+                ""
             }
             val detail = if (active > 0) {
                 "↓ ${RisukoViewModel.formatBytes(downloadSpeed)}/s  ↑ ${RisukoViewModel.formatBytes(uploadSpeed)}/s"
@@ -99,7 +103,7 @@ object RisukoNotifications {
                 texts.t("task.waiting", "Waiting")
             }
             MainActivity.requestNotificationPermissionIfActive()
-            RisukoForegroundService.show(app, prog, total, detail)
+            RisukoForegroundService.show(app, prog, total, detail, idleTitle)
         } else {
             RisukoForegroundService.hide(app)
         }

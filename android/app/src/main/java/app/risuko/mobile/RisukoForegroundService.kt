@@ -36,6 +36,7 @@ class RisukoForegroundService : Service() {
     val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
     val activeCount = intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 0)?.coerceAtLeast(0) ?: 0
     val detail = intent?.getStringExtra(EXTRA_DETAIL).orEmpty()
+    val idleTitle = intent?.getStringExtra(EXTRA_IDLE_TITLE).orEmpty()
     deliveredStart = intent?.getIntExtra(EXTRA_START, deliveredStart) ?: deliveredStart
     val effectiveCount = if (lastActiveCount <= 0) 0 else activeCount
 
@@ -57,8 +58,9 @@ class RisukoForegroundService : Service() {
     lastProgress = normalizedProgress
     lastActiveCount = effectiveCount
     lastDetail = detail
+    lastIdleTitle = idleTitle
 
-    val notification = buildNotification(this, normalizedProgress, effectiveCount, detail)
+    val notification = buildNotification(this, normalizedProgress, effectiveCount, detail, idleTitle)
     // This intent can be older than the last post, so the next show must not be skipped
     posted = null
     if (isRunningInForeground) {
@@ -112,6 +114,7 @@ class RisukoForegroundService : Service() {
     private const val EXTRA_PROGRESS = "progress"
     private const val EXTRA_ACTIVE_COUNT = "activeCount"
     private const val EXTRA_DETAIL = "detail"
+    private const val EXTRA_IDLE_TITLE = "idleTitle"
     private const val EXTRA_START = "start"
 
     @Volatile
@@ -136,7 +139,10 @@ class RisukoForegroundService : Service() {
     private var lastDetail = ""
 
     @Volatile
-    private var posted: Triple<Int, Int, String>? = null
+    private var lastIdleTitle = ""
+
+    @Volatile
+    private var posted: List<Any>? = null
 
     @Volatile
     private var channelsReady = false
@@ -145,7 +151,13 @@ class RisukoForegroundService : Service() {
       timedOut = false
     }
 
-    fun show(context: Context, progress: Int, activeCount: Int, detail: String) {
+    fun show(
+      context: Context,
+      progress: Int,
+      activeCount: Int,
+      detail: String,
+      idleTitle: String = "",
+    ) {
       val appCtx = context.applicationContext
       ensureChannels(appCtx)
       val normalizedCount = activeCount.coerceAtLeast(0)
@@ -157,15 +169,17 @@ class RisukoForegroundService : Service() {
       lastProgress = normalizedProgress
       lastActiveCount = normalizedCount
       lastDetail = detail
+      lastIdleTitle = idleTitle
       if (timedOut) {
         return
       }
       if (isRunningInForeground) {
-        val content = Triple(normalizedProgress, normalizedCount, detail)
+        val content = listOf(normalizedProgress, normalizedCount, detail, idleTitle)
         if (content == posted) {
           return
         }
-        val notification = buildNotification(appCtx, normalizedProgress, normalizedCount, detail)
+        val notification =
+          buildNotification(appCtx, normalizedProgress, normalizedCount, detail, idleTitle)
         try {
           appCtx.getSystemService(NotificationManager::class.java)
             ?.notify(NOTIFICATION_ID, notification)
@@ -180,6 +194,7 @@ class RisukoForegroundService : Service() {
         putExtra(EXTRA_PROGRESS, normalizedProgress)
         putExtra(EXTRA_ACTIVE_COUNT, normalizedCount)
         putExtra(EXTRA_DETAIL, detail)
+        putExtra(EXTRA_IDLE_TITLE, idleTitle)
         putExtra(EXTRA_START, start)
       }
       try {
@@ -202,6 +217,7 @@ class RisukoForegroundService : Service() {
       lastActiveCount = 0
       lastProgress = -1
       lastDetail = ""
+      lastIdleTitle = ""
       posted = null
       // Stopping a service that has not come to the foreground yet kills the app, so it stops itself
       if (requestedStart != deliveredStart) return
@@ -216,7 +232,7 @@ class RisukoForegroundService : Service() {
       val appCtx = context.applicationContext
       ensureChannels(appCtx)
       if (isRunningInForeground) {
-        val notification = buildNotification(appCtx, lastProgress, count, lastDetail)
+        val notification = buildNotification(appCtx, lastProgress, count, lastDetail, lastIdleTitle)
         try {
           appCtx.getSystemService(NotificationManager::class.java)
             ?.notify(NOTIFICATION_ID, notification)
@@ -224,7 +240,7 @@ class RisukoForegroundService : Service() {
           Log.w(TAG, "notification refresh denied", e)
         }
       } else if (!timedOut) {
-        show(appCtx, lastProgress, count, lastDetail)
+        show(appCtx, lastProgress, count, lastDetail, lastIdleTitle)
       }
     }
 
@@ -304,15 +320,16 @@ class RisukoForegroundService : Service() {
       progress: Int,
       activeCount: Int,
       detail: String,
+      idleTitle: String = "",
     ): Notification {
       val indeterminate = progress < 0
       val clampedProgress = progress.coerceIn(0, 100)
-      val title = if (activeCount == 1) {
-        "1 active download"
-      } else {
-        "$activeCount active downloads"
+      val title = when {
+        idleTitle.isNotBlank() -> idleTitle
+        activeCount == 1 -> "1 active download"
+        else -> "$activeCount active downloads"
       }
-      val text = detail.ifBlank {
+      val text = if (idleTitle.isNotBlank()) null else detail.ifBlank {
         if (indeterminate) "Downloading…" else "$clampedProgress% complete"
       }
 
@@ -329,6 +346,9 @@ class RisukoForegroundService : Service() {
         .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
         .setPriority(NotificationCompat.PRIORITY_LOW)
 
+      if (idleTitle.isNotBlank()) {
+        return builder.build()
+      }
       if (indeterminate) {
         builder.setProgress(0, 0, true)
       } else {

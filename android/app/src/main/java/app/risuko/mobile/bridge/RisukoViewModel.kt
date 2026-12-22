@@ -40,12 +40,12 @@ data class TaskCountsModel(
     val pendingWaiting: Int
         get() = (waiting - paused).coerceAtLeast(0)
 
-    // A scheduled task beside paused ones has always kept the process alive for its start
+    val soonWaiting: Int
+        get() = pendingWaiting + retrying
+
+    // Nothing starts a scheduled task once the process is gone
     val heldWaiting: Int
-        get() {
-            val soon = pendingWaiting + retrying
-            return if (active + soon == 0 && paused > 0) scheduled else soon
-        }
+        get() = if (active + soonWaiting == 0) scheduled else soonWaiting
 }
 
 data class TaskItemModel(
@@ -245,7 +245,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                     while (shown) {
                         delay(1500)
                         val counts = _state.value.counts
-                        if (counts.active > 0 || counts.heldWaiting > 0) {
+                        if (counts.active > 0 || counts.soonWaiting > 0) {
                             refreshTasks()
                         }
                     }
@@ -455,7 +455,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 overallProgress = rawProg,
             )
         }
-        RisukoNotifications.sync(getApplication(), counts.active, counts.heldWaiting, rawProg, dl, ul)
+        RisukoNotifications.sync(getApplication(), counts, rawProg, dl, ul)
     }
 
     fun addUris(
