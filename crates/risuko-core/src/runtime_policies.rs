@@ -29,6 +29,7 @@ const SESSION_SAVE_DEBOUNCE_MS: u64 = 250;
 const TASK_END_SAVE_GAP: Duration = Duration::from_millis(200);
 const PAUSE_NOTICE_COALESCE_MS: u64 = 400;
 const LIST_CHANGE_COALESCE: Duration = Duration::from_millis(50);
+const UPLOAD_LULL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -519,6 +520,7 @@ impl RuntimePolicies {
         let this = self.clone();
         let rt_handle = rt.clone();
         rt.spawn(async move {
+            let mut last_upload = None;
             loop {
                 let Some(mgr) = engine::get_manager().await else {
                     this.last_active.store(false, Ordering::Relaxed);
@@ -574,8 +576,10 @@ impl RuntimePolicies {
                 if num_active > 0 {
                     this.saw_active_task.store(true, Ordering::Relaxed);
                 }
-                this.last_active.store(num_active > 0, Ordering::Relaxed);
-                let downloading = num_active > 0 && this.prevent_sleep_enabled();
+                let transferring = is_transferring(&active_tasks, &mut last_upload, Instant::now())
+                    || (num_active > 0 && this.has_pending_upload_jobs().await);
+                this.last_active.store(transferring, Ordering::Relaxed);
+                let downloading = transferring && this.prevent_sleep_enabled();
                 if this.last_downloading.swap(downloading, Ordering::Relaxed) != downloading {
                     this.emit(CoreEvent::DownloadActivityChanged { downloading });
                 }
@@ -1847,13 +1851,26 @@ fn retry_delay_ms(strategy: &str, interval_secs: u64, next_attempt: u32) -> u64 
     }
 }
 
+fn is_seeding(task: &Value) -> bool {
+    task.get("seeder").and_then(json_bool) == Some(true)
+}
+
+fn is_transferring(tasks: &[Value], last_upload: &mut Option<Instant>, now: Instant) -> bool {
+    if tasks
+        .iter()
+        .any(|task| is_seeding(task) && parse_u64(task.get("uploadSpeed")) > 0)
+    {
+        *last_upload = Some(now);
+    }
+    tasks.iter().any(|task| !is_seeding(task))
+        || last_upload.is_some_and(|at| now.duration_since(at) < UPLOAD_LULL)
+}
+
 fn is_low_speed_eligible(task: &Value) -> bool {
     if task.get("status").and_then(Value::as_str) != Some("active") {
         return false;
     }
-    if task.get("seeder").and_then(Value::as_str) == Some("true")
-        || task.get("seeder").and_then(Value::as_bool) == Some(true)
-    {
+    if is_seeding(task) {
         return false;
     }
     if parse_u64(task.get("totalLength")) == 0 {
@@ -1935,6 +1952,23 @@ mod tests {
         let approvals = Arc::new(ApprovalStore::open_in(&tmp.path().join("cfg")));
         let policies = RuntimePolicies::new(Arc::new(Mutex::new(cfg)), stats, approvals);
         (tmp, policies)
+    }
+
+    #[test]
+    fn a_seeding_task_keeps_the_computer_awake_only_while_it_uploads() {
+        let start = Instant::now();
+        let mut last_upload = None;
+        let mut check = |task: Value, secs| {
+            is_transferring(&[task], &mut last_upload, start + Duration::from_secs(secs))
+        };
+        let idle = json!({ "seeder": "true", "uploadSpeed": "0" });
+
+        assert!(check(json!({ "downloadSpeed": "0" }), 0));
+        assert!(check(json!({ "seeder": "false" }), 0));
+        assert!(!check(idle.clone(), 1));
+        assert!(check(json!({ "seeder": "true", "uploadSpeed": "9" }), 2));
+        assert!(check(idle.clone(), 61));
+        assert!(!check(idle, 62));
     }
 
     #[test]

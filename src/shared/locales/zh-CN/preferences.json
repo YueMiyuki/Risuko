@@ -183,7 +183,7 @@
 	"clipboard-watch-ext-placeholder": "zip  iso  mp4  pdf",
 	"clipboard-watch-notice": "Risuko 现在会监视剪贴板中的下载链接。可在「设置 → 基础设置」中关闭。",
 	"prevent-sleep-while-downloading": "下载时阻止系统休眠",
-	"prevent-sleep-while-downloading-tips": "存在活动任务时保持电脑唤醒",
+	"prevent-sleep-while-downloading-tips": "有任务正在下载或上传时保持电脑唤醒",
 	"shutdown-when-complete": "所有任务完成后关机",
 	"shutdown-when-complete-tips": "一次性：下载队列清空后自动关闭电脑",
 	"shutdown-countdown-title": "{{seconds}} 秒后关机…",
