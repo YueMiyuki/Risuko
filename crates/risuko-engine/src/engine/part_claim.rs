@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -60,14 +60,25 @@ impl PathClaims {
     }
 }
 
-static ACTIVE_PARTS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+static ACTIVE_PARTS: LazyLock<Mutex<HashMap<PathBuf, CancellationToken>>> =
+    LazyLock::new(Default::default);
 
 pub fn is_part_claimed(path: &Path) -> bool {
     let key = claim_key(path);
     ACTIVE_PARTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(&key)
+        .contains_key(&key)
+}
+
+// A cancelled holder is about to release the part, so it is worth waiting for
+fn held_by_running_download(path: &Path) -> bool {
+    let key = claim_key(path);
+    ACTIVE_PARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .is_some_and(|holder| !holder.is_cancelled())
 }
 
 fn fold_component(name: &std::ffi::OsStr) -> std::ffi::OsString {
@@ -128,17 +139,23 @@ fn claim_key(path: &Path) -> PathBuf {
 }
 
 impl PartClaim {
+    #[cfg(test)]
     pub(crate) fn acquire(path: &Path) -> Result<Self, String> {
+        Self::acquire_for(path, &CancellationToken::new())
+    }
+
+    fn acquire_for(path: &Path, holder: &CancellationToken) -> Result<Self, String> {
         let key = claim_key(path);
         let mut active = ACTIVE_PARTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !active.insert(key.clone()) {
+        if active.contains_key(&key) {
             return Err(format!(
                 "Another active download is already writing {}",
                 path.display()
             ));
         }
+        active.insert(key.clone(), holder.clone());
         Ok(Self(key))
     }
 }
@@ -177,7 +194,7 @@ pub(crate) async fn claim_part(
 ) -> Result<PartClaim, String> {
     let deadline = tokio::time::Instant::now() + PART_CLAIM_WAIT;
     loop {
-        match PartClaim::acquire(part_path) {
+        match PartClaim::acquire_for(part_path, cancel_token) {
             Ok(claim) => return Ok(claim),
             Err(e) => {
                 if tokio::time::Instant::now() >= deadline {
@@ -192,7 +209,11 @@ pub(crate) async fn claim_part(
     }
 }
 
-fn claim_numbered_part(dir_path: &Path, filename: &str) -> Option<(RenamedPart, PartClaim)> {
+fn claim_numbered_part(
+    dir_path: &Path,
+    filename: &str,
+    holder: &CancellationToken,
+) -> Option<(RenamedPart, PartClaim)> {
     let name = filename.strip_suffix(PART_SUFFIX).unwrap_or(filename);
     let (stem, ext) = match name.rfind('.') {
         Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
@@ -204,7 +225,7 @@ fn claim_numbered_part(dir_path: &Path, filename: &str) -> Option<(RenamedPart, 
         if part_path.exists() || dir_path.join(&numbered).exists() {
             return None;
         }
-        let claim = PartClaim::acquire(&part_path).ok()?;
+        let claim = PartClaim::acquire_for(&part_path, holder).ok()?;
         Some((
             RenamedPart {
                 filename: numbered,
@@ -228,6 +249,11 @@ pub(crate) async fn claim_or_rename(
             "{} belongs to another unfinished download",
             part_path.display()
         ))
+    } else if auto_rename && held_by_running_download(part_path) {
+        Err(format!(
+            "Another active download is already writing {}",
+            part_path.display()
+        ))
     } else {
         claim_part(part_path, cancel_token).await
     };
@@ -235,7 +261,8 @@ pub(crate) async fn claim_or_rename(
         Ok(claim) => Ok((claim, None)),
         Err(e) if !auto_rename || cancel_token.is_cancelled() => Err(e),
         Err(e) => {
-            let (renamed, claim) = claim_numbered_part(dir_path, filename).ok_or(e)?;
+            let (renamed, claim) =
+                claim_numbered_part(dir_path, filename, cancel_token).ok_or(e)?;
             tracing::info!(
                 "{filename:?} is being written by another download, saving as {:?}",
                 renamed.filename
@@ -303,6 +330,35 @@ mod tests {
         assert!(claim_part(&part, &cancel).await.is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn only_a_cancelled_holder_is_waited_for_when_renaming_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path();
+        let part = dir_path.join("file.bin.part");
+        let holder = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let none = Map::new();
+        let held = PartClaim::acquire_for(&part, &holder).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let (_claim, renamed) = claim_or_rename(dir_path, "file.bin", &part, &none, true, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(renamed.unwrap().filename, "file.1.bin");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        holder.cancel();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(PART_CLAIM_WAIT / 2).await;
+            drop(held);
+        });
+        let (_claim, renamed) = claim_or_rename(dir_path, "file.bin", &part, &none, true, &cancel)
+            .await
+            .unwrap();
+        assert!(renamed.is_none());
+        release.await.unwrap();
+    }
+
     #[test]
     fn a_part_is_reserved_only_while_it_exists_and_is_listed() {
         let dir = tempfile::tempdir().unwrap();
@@ -326,12 +382,13 @@ mod tests {
         std::fs::write(dir_path.join("file.2.bin.part"), b"paused").unwrap();
         let _active = PartClaim::acquire(&dir_path.join("file.3.bin.part")).unwrap();
 
-        let (renamed, _claim) = claim_numbered_part(dir_path, "file.bin").unwrap();
+        let cancel = CancellationToken::new();
+        let (renamed, _claim) = claim_numbered_part(dir_path, "file.bin", &cancel).unwrap();
         assert_eq!(renamed.filename, "file.4.bin");
         assert_eq!(renamed.part_path, dir_path.join("file.4.bin.part"));
         assert!(PartClaim::acquire(&renamed.part_path).is_err());
 
-        let (bare, _claim) = claim_numbered_part(dir_path, "download").unwrap();
+        let (bare, _claim) = claim_numbered_part(dir_path, "download", &cancel).unwrap();
         assert_eq!(bare.filename, "download.1");
     }
 

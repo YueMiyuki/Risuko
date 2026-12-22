@@ -19,7 +19,7 @@ use super::options::json_bool;
 use super::resume_meta::{self, ResumeMeta};
 use super::speed_limiter::{parse_speed_limit, SpeedEma, SpeedLimiter, MIN_EMA_SAMPLE_SECS};
 use super::task::{MirrorStat, MirrorState};
-use risuko_bt::limiter::Throttle;
+use risuko_bt::limiter::{tightest, Throttle};
 
 const PART_SUFFIX: &str = ".part";
 const DEFAULT_MIN_SPLIT_SIZE: u64 = 1024 * 1024;
@@ -35,6 +35,12 @@ const PARTIAL_ERROR_BACKOFF_MAX: std::time::Duration = std::time::Duration::from
 const RECLAIM_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 const RECLAIM_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 const RECLAIM_RECONNECT_SECS: f64 = 1.0;
+const RECLAIM_STALL: std::time::Duration = std::time::Duration::from_secs(5);
+const RECLAIM_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+const SMALL_PART_LEN: u64 = 64 * 1024;
+const PROBE_QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_SHARED_CLIENTS: usize = 8;
+const VERIFY_CANCELLED: &str = "Download cancelled";
 const STALE_PART_REMOVED: &str = "stale partial file removed";
 use super::CHUNK_META_SUFFIX;
 
@@ -425,6 +431,24 @@ fn truncate_oversized_part(file: &fs::File, content_length: u64) -> std::io::Res
     Ok(())
 }
 
+// The sidecar goes first: a full-length part without one looks complete to a single-connection resume
+fn preallocate_part(
+    file: &fs::File,
+    part_path: &Path,
+    meta: &ChunkMeta,
+    allocate: impl FnOnce(&fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    truncate_oversized_part(file, meta.content_length)?;
+    let before = file.metadata()?.len();
+    let had_sidecar = chunk_meta_path(part_path).exists();
+    write_piece_meta(part_path, meta);
+    allocate(file).inspect_err(|_| {
+        if !had_sidecar && file.set_len(before).is_ok() {
+            delete_chunk_meta(part_path);
+        }
+    })
+}
+
 const PIECE_FREE: u8 = 0;
 const PIECE_INFLIGHT: u8 = 1;
 const PIECE_DONE: u8 = 2;
@@ -570,6 +594,18 @@ impl PieceQueue {
     fn is_finished(&self) -> bool {
         self.done_count.load(Ordering::Acquire) == self.pieces.len()
     }
+
+    async fn wait_until_finished(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.is_finished() {
+                return;
+            }
+            changed.await;
+        }
+    }
 }
 
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 60;
@@ -641,15 +677,20 @@ fn parse_piece_checksums_option(
 async fn verify_whole_file(
     path: &Path,
     expected: &super::hasher::WholeChecksum,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     let path = path.to_path_buf();
     let expected = expected.clone();
+    let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         use std::io::Read;
         let mut f = std::fs::File::open(&path).map_err(|e| format!("open for verify: {e}"))?;
         let mut hasher = super::hasher::Hasher::new(expected.algo);
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
+            if cancel.is_cancelled() {
+                return Err(VERIFY_CANCELLED.to_string());
+            }
             let n = f
                 .read(&mut buf)
                 .map_err(|e| format!("read for verify: {e}"))?;
@@ -678,6 +719,7 @@ async fn verify_piece_checksums(
     path: &Path,
     content_length: u64,
     expected: &super::hasher::PieceChecksums,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     let expected_count = content_length.div_ceil(PIECE_SIZE) as usize;
     if expected.hexes.len() != expected_count {
@@ -689,12 +731,16 @@ async fn verify_piece_checksums(
     }
     let path = path.to_path_buf();
     let expected = expected.clone();
+    let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         use std::io::Read;
         let mut f = std::fs::File::open(&path).map_err(|e| format!("open for verify: {e}"))?;
         let piece_size = PIECE_SIZE as usize;
         let mut buf = vec![0u8; piece_size];
         for (i, want) in expected.hexes.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(VERIFY_CANCELLED.to_string());
+            }
             let offset = i as u64 * PIECE_SIZE;
             let remaining = content_length.saturating_sub(offset) as usize;
             let take = remaining.min(piece_size);
@@ -724,6 +770,7 @@ async fn verify_pieces_and_whole(
     content_length: u64,
     piece_expected: &super::hasher::PieceChecksums,
     whole_expected: &super::hasher::WholeChecksum,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     let expected_count = content_length.div_ceil(PIECE_SIZE) as usize;
     if piece_expected.hexes.len() != expected_count {
@@ -736,6 +783,7 @@ async fn verify_pieces_and_whole(
     let path = path.to_path_buf();
     let piece_expected = piece_expected.clone();
     let whole_expected = whole_expected.clone();
+    let cancel = cancel.clone();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         use std::io::Read;
         let mut f = std::fs::File::open(&path).map_err(|e| format!("open for verify: {e}"))?;
@@ -743,6 +791,9 @@ async fn verify_pieces_and_whole(
         let mut buf = vec![0u8; piece_size];
         let mut whole_hasher = super::hasher::Hasher::new(whole_expected.algo);
         for (i, want) in piece_expected.hexes.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(VERIFY_CANCELLED.to_string());
+            }
             let offset = i as u64 * PIECE_SIZE;
             let remaining = content_length.saturating_sub(offset) as usize;
             let take = remaining.min(piece_size);
@@ -763,6 +814,9 @@ async fn verify_pieces_and_whole(
             }
         }
         loop {
+            if cancel.is_cancelled() {
+                return Err(VERIFY_CANCELLED.to_string());
+            }
             let n = f
                 .read(&mut buf)
                 .map_err(|e| format!("read for verify: {e}"))?;
@@ -792,30 +846,35 @@ async fn verify_output(
     content_length: u64,
     piece_checksums: &Option<super::hasher::PieceChecksums>,
     whole_checksum: &Option<super::hasher::WholeChecksum>,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
-    if let (Some(piece_expected), Some(whole_expected)) = (piece_checksums, whole_checksum) {
-        if let Err(e) =
-            verify_pieces_and_whole(path, content_length, piece_expected, whole_expected).await
-        {
-            tracing::warn!("integrity check failed, deleting output: {e}");
+    let discard = |what: &str, e: String| {
+        if e != VERIFY_CANCELLED {
+            tracing::warn!("{what} failed, deleting output: {e}");
             let _ = fs::remove_file(path);
-            return Err(e);
         }
-        return Ok(());
+        e
+    };
+    if let (Some(piece_expected), Some(whole_expected)) = (piece_checksums, whole_checksum) {
+        return verify_pieces_and_whole(
+            path,
+            content_length,
+            piece_expected,
+            whole_expected,
+            cancel,
+        )
+        .await
+        .map_err(|e| discard("integrity check", e));
     }
     if let Some(expected) = piece_checksums {
-        if let Err(e) = verify_piece_checksums(path, content_length, expected).await {
-            tracing::warn!("piece checksum failed, deleting output: {e}");
-            let _ = fs::remove_file(path);
-            return Err(e);
-        }
+        verify_piece_checksums(path, content_length, expected, cancel)
+            .await
+            .map_err(|e| discard("piece checksum", e))?;
     }
     if let Some(expected) = whole_checksum {
-        if let Err(e) = verify_whole_file(path, expected).await {
-            tracing::warn!("integrity check failed, deleting output: {e}");
-            let _ = fs::remove_file(path);
-            return Err(e);
-        }
+        verify_whole_file(path, expected, cancel)
+            .await
+            .map_err(|e| discard("integrity check", e))?;
     }
     Ok(())
 }
@@ -825,7 +884,7 @@ pub(crate) async fn verify_checksum_option(
     options: &Map<String, Value>,
 ) -> Result<(), String> {
     let whole_checksum = parse_whole_checksum_option(options)?;
-    verify_output(path, 0, &None, &whole_checksum).await
+    verify_output(path, 0, &None, &whole_checksum, &CancellationToken::new()).await
 }
 
 pub async fn fetch_for_metalink_probe(
@@ -892,6 +951,37 @@ async fn fetch_capped(
     Ok(bytes)
 }
 
+#[derive(Default)]
+pub struct ClientCache(
+    risuko_util::sync::Mutex<std::collections::HashMap<[Option<String>; 4], Client>>,
+);
+
+impl ClientCache {
+    pub(crate) fn range_client(&self, options: &Map<String, Value>) -> Result<Client, String> {
+        let key = ["user-agent", "connect-timeout", "all-proxy", "no-proxy"]
+            .map(|name| options.get(name).map(Value::to_string));
+        let mut clients = self.0.lock();
+        if let Some(client) = clients.get(&key) {
+            return Ok(client.clone());
+        }
+        let client = build_client(options, false, true, None)?;
+        if clients.len() >= MAX_SHARED_CLIENTS {
+            clients.clear();
+        }
+        clients.insert(key, client.clone());
+        Ok(client)
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.lock().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().len()
+    }
+}
+
 fn build_client(
     options: &Map<String, Value>,
     decompress: bool,
@@ -913,7 +1003,14 @@ fn build_client(
         .tcp_nodelay(true)
         .http1_only(http1_only)
         .tcp_keepalive(std::time::Duration::from_secs(60))
-        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .pool_idle_timeout(std::time::Duration::from_secs(
+            // Shared between tasks, so a connection the network dropped must not linger
+            if http1_only && cookie_jar.is_none() {
+                15
+            } else {
+                90
+            },
+        ))
         .pool_max_idle_per_host(64);
 
     if decompress {
@@ -1219,6 +1316,7 @@ pub async fn run_http_download_multi(
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
 ) -> Result<PathBuf, String> {
     let tracker = MirrorTracker::default();
+    let clients = ClientCache::default();
     run_http_download_tracked(
         uris,
         dir,
@@ -1234,6 +1332,7 @@ pub async fn run_http_download_multi(
         chunk_completed,
         adopted_filename,
         &tracker,
+        &clients,
     )
     .await
 }
@@ -1254,6 +1353,7 @@ pub async fn run_http_download_tracked(
     chunk_completed: Vec<Arc<AtomicU64>>,
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
     tracker: &MirrorTracker,
+    clients: &ClientCache,
 ) -> Result<PathBuf, String> {
     if uris.is_empty() {
         return Err("no URIs provided".to_string());
@@ -1263,17 +1363,28 @@ pub async fn run_http_download_tracked(
     let mut stats = super::uri_selector::ServerStats::default();
     let mut tried: Vec<usize> = Vec::new();
     let mut last_err: Option<String> = None;
+    let mut left_early: Vec<usize> = Vec::new();
 
     loop {
-        let idx = match super::uri_selector::pick(strategy, uris, &stats, &tried) {
-            Some(i) => i,
+        let picked = super::uri_selector::pick(strategy, uris, &stats, &tried);
+        let second_pass = picked.is_none();
+        let idx = match picked {
+            Some(i) => {
+                tried.push(i);
+                i
+            }
+            None if !left_early.is_empty() => left_early.remove(0),
             None => {
                 return Err(last_err.unwrap_or_else(|| {
                     "all mirrors exhausted with no successful download".to_string()
                 }))
             }
         };
-        tried.push(idx);
+        let has_fallback =
+            !second_pass && super::uri_selector::pick(strategy, uris, &stats, &tried).is_some();
+        let gave_up_early = AtomicBool::new(false);
+        // Mirrors still waiting for their turn must not sit through this one's long back-off
+        let last_in_line = !has_fallback && left_early.is_empty();
         let uri = &uris[idx];
         if uris.len() > 1 {
             tracing::info!(
@@ -1301,6 +1412,9 @@ pub async fn run_http_download_tracked(
             adopted_filename.clone(),
             false,
             tracker,
+            clients,
+            has_fallback.then_some(&gave_up_early),
+            last_in_line,
         )
         .await;
 
@@ -1312,7 +1426,12 @@ pub async fn run_http_download_tracked(
                 }
                 stats.record_failure(&super::uri_selector::host_of(uri));
                 tracing::warn!("Mirror {} failed: {e}", super::uri_selector::host_of(uri));
-                last_err = Some(e);
+                if gave_up_early.load(Ordering::Relaxed) {
+                    left_early.push(idx);
+                }
+                if !second_pass {
+                    last_err = Some(e);
+                }
                 completed.store(0, Ordering::Relaxed);
                 total.store(0, Ordering::Relaxed);
                 speed.store(0, Ordering::Relaxed);
@@ -1341,6 +1460,9 @@ async fn run_single_uri_download(
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
     is_stale_retry: bool,
     tracker: &MirrorTracker,
+    clients: &ClientCache,
+    fallback: Option<&AtomicBool>,
+    last_in_line: bool,
 ) -> Result<PathBuf, String> {
     tracing::info!(
         "Starting download: uri={}, dir={dir}, out={out}",
@@ -1406,10 +1528,10 @@ async fn run_single_uri_download(
 
     let cookie_jar = load_cookie_jar(options);
     let client = build_client(options, false, false, cookie_jar.clone())?;
-    let range_client = if split > 1 {
-        build_client(options, false, true, cookie_jar)?
-    } else {
-        client.clone()
+    let range_client = match cookie_jar {
+        _ if split <= 1 => client.clone(),
+        Some(jar) => build_client(options, false, true, Some(jar))?,
+        None => clients.range_client(options)?,
     };
     let base_headers = build_headers(options);
     let headers = headers_for_uri(&base_headers, uri, primary_uri(all_uris, uri), options);
@@ -1453,9 +1575,11 @@ async fn run_single_uri_download(
 
     let has_sidecar = existing_size > 0 && chunk_meta_path(&part_path).exists();
     let mut probe_error: Option<String> = None;
+    let mut probe_response: Option<risuko_http::Response> = None;
     let probe_for_name: Option<ProbeResult> = if is_http && wants_range_probe && !has_cf_clearance {
         let mut attempt: u32 = 0;
         loop {
+            let sent = std::time::Instant::now();
             let probed = match with_idle_timeout(
                 idle_timeout,
                 &cancel_token,
@@ -1467,35 +1591,36 @@ async fn run_single_uri_download(
                 Err(IdleError::Cancelled) => return Err("Download cancelled".to_string()),
                 Err(IdleError::TimedOut) => Err("Range probe timed out".to_string()),
             };
-            match probed {
-                Ok(p) => break Some(p),
-                Err(e)
-                    if has_sidecar
-                        && !e.contains(CLOUDFLARE_MARKER)
-                        && attempt < max_worker_retries
-                        && !cancel_token.is_cancelled() =>
-                {
-                    attempt += 1;
-                    tracing::warn!(
-                        "Range probe attempt {attempt}/{max_worker_retries} failed: {e}"
-                    );
-                    if !cancellable_sleep(
-                        &cancel_token,
-                        std::time::Duration::from_secs(u64::from(attempt)),
-                    )
-                    .await
-                    {
-                        return Err("Download cancelled".to_string());
-                    }
+            let e = match probed {
+                Ok((p, response)) => {
+                    probe_response = response;
+                    break Some(p);
                 }
-                Err(e) => {
-                    tracing::warn!("Range probe failed, falling back to single: {e}");
-                    if has_sidecar {
-                        probe_error = Some(e);
-                    }
-                    break None;
+                Err(e) => e,
+            };
+            let retries = if has_sidecar {
+                max_worker_retries
+            } else {
+                u32::from(split > 1 && worth_one_more_probe(&e, sent.elapsed(), fallback.is_some()))
+            };
+            if !e.contains(CLOUDFLARE_MARKER) && attempt < retries && !cancel_token.is_cancelled() {
+                attempt += 1;
+                tracing::warn!("Range probe attempt {attempt}/{retries} failed: {e}");
+                let delay = if has_sidecar && last_in_line && is_probe_transport_error(&e) {
+                    reconnect_delay(attempt)
+                } else {
+                    std::time::Duration::from_secs(u64::from(attempt))
+                };
+                if !cancellable_sleep(&cancel_token, delay).await {
+                    return Err("Download cancelled".to_string());
                 }
+                continue;
             }
+            tracing::warn!("Range probe failed, falling back to single: {e}");
+            if has_sidecar || (fallback.is_some() && is_probe_transport_error(&e)) {
+                probe_error = Some(e);
+            }
+            break None;
         }
     } else {
         if is_http && wants_range_probe && has_cf_clearance {
@@ -1559,11 +1684,17 @@ async fn run_single_uri_download(
     }
 
     if let Some(e) = probe_error {
-        return Err(if e.contains(CLOUDFLARE_MARKER) {
-            e
-        } else {
-            format!("Range probe failed, partial progress kept: {e}")
-        });
+        if has_sidecar {
+            return Err(if e.contains(CLOUDFLARE_MARKER) {
+                e
+            } else {
+                format!("Range probe failed, partial progress kept: {e}")
+            });
+        }
+        if let Some(gave_up_early) = fallback.filter(|_| existing_size == 0) {
+            gave_up_early.store(true, Ordering::Relaxed);
+            return Err(e);
+        }
     }
 
     let resume_multi = existing_size > 0 && chunk_meta_path(&part_path).exists();
@@ -1675,6 +1806,7 @@ async fn run_single_uri_download(
     };
 
     let mut single_attempt: u32 = 0;
+    let mut high_water = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
     let result = if let Some(e) = stale_from_multi {
         Err(e)
     } else {
@@ -1697,28 +1829,42 @@ async fn run_single_uri_download(
                 auto_rename,
                 idle_timeout,
                 (&piece_checksums, &whole_checksum),
+                probe_response.take(),
             )
             .await;
 
             match attempt {
                 Err(ref e)
-                    if single_attempt < max_worker_retries
-                        && !cancel_token.is_cancelled()
+                    if !cancel_token.is_cancelled()
                         && is_transient_single_error(e, all_uris.len() <= 1) =>
                 {
-                    single_attempt += 1;
                     let resumed = completed.load(Ordering::Relaxed);
+                    let progressed = resumed > high_water;
+                    if progressed {
+                        high_water = resumed;
+                        single_attempt = 0;
+                    }
+                    if single_attempt >= max_worker_retries {
+                        break attempt;
+                    }
+                    if let Some(gave_up_early) = fallback.filter(|_| resumed == 0) {
+                        gave_up_early.store(true, Ordering::Relaxed);
+                        break attempt;
+                    }
+                    single_attempt += 1;
                     tracing::warn!(
                         "Single-connection attempt {single_attempt}/{max_worker_retries} failed \
                      ({e}); resuming from {resumed} bytes"
                     );
                     speed.store(0, Ordering::Relaxed);
-                    if !cancellable_sleep(
-                        &cancel_token,
-                        std::time::Duration::from_secs(single_attempt as u64),
-                    )
-                    .await
-                    {
+                    // A server that never answered is more likely down for good than briefly away
+                    let lost = resumed > 0 && e.starts_with("Download failed:");
+                    let delay = if !progressed && last_in_line && lost {
+                        reconnect_delay(single_attempt)
+                    } else {
+                        std::time::Duration::from_secs(u64::from(single_attempt))
+                    };
+                    if !cancellable_sleep(&cancel_token, delay).await {
                         break Err("Download cancelled".to_string());
                     }
                     continue;
@@ -1756,6 +1902,9 @@ async fn run_single_uri_download(
                 adopted_filename,
                 true,
                 tracker,
+                clients,
+                fallback,
+                last_in_line,
             ))
             .await;
         }
@@ -2047,11 +2196,30 @@ fn cross_origin_headers(headers: &HeaderMap) -> HeaderMap {
     out
 }
 
+fn reconnect_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((1u64 << attempt.min(5)).min(30))
+}
+
+fn is_probe_transport_error(error: &str) -> bool {
+    error.starts_with("Range probe request failed") || error == "Range probe timed out"
+}
+
+fn worth_one_more_probe(error: &str, took: std::time::Duration, has_fallback: bool) -> bool {
+    match error.strip_prefix("Range probe HTTP error: ") {
+        Some(status) => matches!(status, "429" | "500" | "502" | "503" | "504"),
+        None => {
+            !has_fallback
+                && took < PROBE_QUICK_FAILURE
+                && error.starts_with("Range probe request failed")
+        }
+    }
+}
+
 async fn probe_range_support(
     client: &Client,
     uri: &str,
     headers: &HeaderMap,
-) -> Result<ProbeResult, String> {
+) -> Result<(ProbeResult, Option<risuko_http::Response>), String> {
     let resp = client
         .get(uri)
         .headers(headers.clone())
@@ -2116,8 +2284,12 @@ async fn probe_range_support(
         tracing::info!(
             "Range probe: Content-Encoding={content_encoding}; falling back to single connection"
         );
-        return Ok(no_range);
+        return Ok((no_range, None));
     }
+    // A one byte or Content-Range 200 may be the probed range rather than the file
+    let whole_body = status == 200
+        && resp.content_length() != Some(1)
+        && resp.headers().get(CONTENT_RANGE).is_none();
     let transfer_encoding = resp
         .headers()
         .get(TRANSFER_ENCODING)
@@ -2128,7 +2300,7 @@ async fn probe_range_support(
         .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
     {
         tracing::info!("Range probe: Transfer-Encoding=chunked; falling back to single connection");
-        return Ok(no_range);
+        return Ok((no_range, whole_body.then_some(resp)));
     }
 
     if status == 206 {
@@ -2143,7 +2315,7 @@ async fn probe_range_support(
             if resp.content_length().is_some_and(|n| n <= 1024) {
                 let _ = resp.bytes_limited(1024).await;
             }
-            return Ok(ProbeResult {
+            let probe = ProbeResult {
                 content_length: total,
                 etag,
                 last_modified,
@@ -2151,12 +2323,37 @@ async fn probe_range_support(
                 content_type,
                 range_supported: true,
                 final_url,
-            });
+            };
+            return Ok((probe, None));
         }
-        return Ok(no_range);
+        return Ok((no_range, None));
     }
 
-    Ok(no_range)
+    Ok((no_range, whole_body.then_some(resp)))
+}
+
+async fn accepts_new_ranges(
+    client: &Client,
+    uri: &str,
+    headers: &HeaderMap,
+    offset: u64,
+) -> Option<bool> {
+    let probe = async {
+        let resp = client
+            .get(uri)
+            .headers(headers.clone())
+            .header(ACCEPT_ENCODING, "identity")
+            .header(RANGE, format!("bytes={offset}-{offset}"))
+            .send()
+            .await
+            .ok()?;
+        let accepted = resp.status().as_u16() == 206;
+        if resp.content_length().is_some_and(|n| n <= 1024) {
+            let _ = resp.bytes_limited(1024).await;
+        }
+        Some(accepted)
+    };
+    tokio::time::timeout(RECLAIM_STALL, probe).await.ok()?
 }
 
 fn is_http_scheme(uri: &str) -> bool {
@@ -2185,6 +2382,20 @@ struct PieceLease {
     length: u32,
     completed: Arc<AtomicU32>,
     stop: CancellationToken,
+    watch: Option<LeaseWatch>,
+}
+
+struct LaggingLease {
+    piece: usize,
+    mirror: usize,
+    started: std::time::Instant,
+}
+
+struct LeaseWatch {
+    seen: u32,
+    moved_at: std::time::Instant,
+    sample: Option<(std::time::Instant, u32)>,
+    rate: Option<f64>,
 }
 
 impl PieceLease {
@@ -2206,6 +2417,30 @@ impl PieceLease {
                 .saturating_sub(self.completed.load(Ordering::Relaxed)),
         )
     }
+
+    fn observe(&mut self, now: std::time::Instant) -> (std::time::Duration, Option<f64>) {
+        let done = self.completed.load(Ordering::Relaxed);
+        let watch = self.watch.get_or_insert(LeaseWatch {
+            seen: self.start_completed,
+            moved_at: self.started,
+            sample: None,
+            rate: None,
+        });
+        if done != watch.seen {
+            watch.seen = done;
+            watch.moved_at = now;
+        }
+        match watch.sample {
+            None if done > self.start_completed => watch.sample = Some((now, done)),
+            Some((at, bytes)) if now.saturating_duration_since(at) >= RECLAIM_RATE_WINDOW => {
+                let secs = now.saturating_duration_since(at).as_secs_f64();
+                watch.rate = Some(f64::from(done.saturating_sub(bytes)) / secs);
+                watch.sample = Some((now, done));
+            }
+            _ => {}
+        }
+        (now.saturating_duration_since(watch.moved_at), watch.rate)
+    }
 }
 
 struct MirrorPool {
@@ -2221,6 +2456,9 @@ struct MirrorPool {
     endgame: AtomicBool,
     leases: risuko_util::sync::Mutex<std::collections::HashMap<usize, PieceLease>>,
     settled: Vec<AtomicU64>,
+    idle: AtomicUsize,
+    reclaimed: risuko_util::sync::Mutex<std::collections::HashSet<usize>>,
+    throttle: Throttle,
 }
 
 impl MirrorPool {
@@ -2256,6 +2494,9 @@ impl MirrorPool {
             endgame: AtomicBool::new(false),
             leases: risuko_util::sync::Mutex::new(std::collections::HashMap::new()),
             settled,
+            idle: AtomicUsize::new(0),
+            reclaimed: risuko_util::sync::Mutex::new(std::collections::HashSet::new()),
+            throttle: Throttle::unlimited(),
         }
     }
 
@@ -2383,6 +2624,20 @@ impl MirrorPool {
     }
     fn record_failure(&self, key: &str) {
         self.stats.lock().record_failure(key);
+    }
+
+    // Back off longer only once every endpoint is failing, so no other mirror is kept waiting
+    fn retry_delay(&self, error: &str, retry_count: u32) -> std::time::Duration {
+        let stats = self.stats.lock();
+        let all_failing = self
+            .keys
+            .iter()
+            .all(|k| stats.get(k).is_some_and(|s| s.fail_count > 0));
+        if all_failing && error.starts_with("HTTP request failed") {
+            reconnect_delay(retry_count)
+        } else {
+            std::time::Duration::from_secs(u64::from(retry_count))
+        }
     }
 
     fn lease(&self, piece: usize, lease: PieceLease) {
@@ -2527,10 +2782,82 @@ impl MirrorPool {
         true
     }
 
+    fn lagging_leases(&self, now: std::time::Instant) -> Vec<LaggingLease> {
+        let stats = self.stats.lock();
+        let mut leases = self.leases.lock();
+        let mut once = self.reclaimed.lock();
+        let ema = self
+            .keys
+            .first()
+            .and_then(|k| stats.get(k))
+            .map_or(0.0, |s| s.ema_bps);
+        let limit = tightest(
+            self.throttle.global().limit_bps(),
+            self.throttle.task().limit_bps(),
+        );
+        // Under a limit every connection waits its turn, which must not look like a stall
+        let stall_after = match limit {
+            0 => RECLAIM_STALL,
+            limit => RECLAIM_STALL.max(std::time::Duration::from_secs_f64(
+                4.0 * leases.len() as f64 * self.throttle.quantum() as f64 / limit as f64,
+            )),
+        };
+        let idle = self.endgame.load(Ordering::Acquire) && self.idle.load(Ordering::Acquire) > 0;
+        let mut found = Vec::new();
+        for (&piece, lease) in leases.iter_mut() {
+            let (silent, recent) = lease.observe(now);
+            let remaining = lease.remaining();
+            if !idle || !lease.mature(now) || remaining <= 0.0 {
+                continue;
+            }
+            // The limiter sets the rates under a limit, so they say nothing about the connection
+            let lagging = limit == 0
+                && ema > 0.0
+                && recent.is_some_and(|rate| {
+                    let eta_fresh = remaining / ema + RECLAIM_RECONNECT_SECS;
+                    rate * 4.0 < ema && remaining / rate.max(1.0) > eta_fresh * 2.0
+                });
+            if (silent >= stall_after || lagging) && once.insert(piece) {
+                found.push(LaggingLease {
+                    piece,
+                    mirror: lease.mirror,
+                    started: lease.started,
+                });
+            }
+        }
+        found
+    }
+
+    fn stop_lease(&self, lagging: &LaggingLease) {
+        let leases = self.leases.lock();
+        if let Some(lease) = leases
+            .get(&lagging.piece)
+            .filter(|lease| lease.started == lagging.started)
+        {
+            tracing::info!(
+                "Reclaiming piece {} from a lagging connection",
+                lagging.piece
+            );
+            lease.stop.cancel();
+        }
+    }
+
+    fn recheck_lease(&self, lagging: &LaggingLease) {
+        let mut leases = self.leases.lock();
+        if let Some(watch) = leases
+            .get_mut(&lagging.piece)
+            .and_then(|lease| lease.watch.as_mut())
+        {
+            watch.moved_at = std::time::Instant::now();
+        }
+        self.reclaimed.lock().remove(&lagging.piece);
+    }
+
     fn reclaim_slowest(&self) -> bool {
         let stats = self.stats.lock();
-        let active = self.active.lock();
+        let mut booked = self.active.lock().clone();
         let leases = self.leases.lock();
+        let mut once = self.reclaimed.lock();
         let now = std::time::Instant::now();
         let rates = self.rates(&stats, &leases, now);
         let mut reclaimed = false;
@@ -2540,19 +2867,24 @@ impl MirrorPool {
                 continue;
             }
             let victim_key = &self.keys[lease.mirror];
-            let alt_rate = (0..self.uris.len())
+            let alt = (0..self.uris.len())
                 .filter(|&i| {
                     let k = &self.keys[i];
-                    k != victim_key && self.has_room(k, &stats, &active)
+                    k != victim_key && self.has_room(k, &stats, &booked)
                 })
-                .filter_map(|i| rates[i])
-                .fold(0.0, f64::max);
+                .filter_map(|i| rates[i].map(|rate| (i, rate)))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((alt, alt_rate)) = alt else {
+                continue;
+            };
             let eta_here = remaining / lease.rate(now).max(1.0);
             let eta_alt = remaining / alt_rate.max(f64::MIN_POSITIVE) + RECLAIM_RECONNECT_SECS;
-            if alt_rate > 0.0 && eta_here > eta_alt * 2.0 {
+            if alt_rate > 0.0 && eta_here > eta_alt * 2.0 && once.insert(*piece) {
                 tracing::info!("Reclaiming piece {piece} from slow mirror {victim_key}");
                 lease.stop.cancel();
                 reclaimed = true;
+                // A piece sent back to the slow mirror could not be reclaimed again
+                *booked.entry(self.keys[alt].clone()).or_insert(0) += 1;
             }
         }
         reclaimed
@@ -2755,16 +3087,6 @@ async fn run_multi_chunk(
             .truncate(false)
             .open(part_path)
             .map_err(|e| format!("Failed to create file: {e}"))?;
-        let f = tokio::task::spawn_blocking(move || {
-            truncate_oversized_part(&f, content_length)?;
-            super::falloc::allocate(&f, content_length, falloc_mode).map(|_| f)
-        })
-        .await
-        .map_err(|e| format!("pre-allocation task failed: {e}"))?
-        .map_err(|e| format!("Failed to pre-allocate file: {e}"))?;
-        Arc::new(f)
-    };
-    {
         let meta = snapshot_piece_meta(
             &queue,
             content_length,
@@ -2773,8 +3095,17 @@ async fn run_multi_chunk(
             &meta_origin,
         );
         let part = part_path.to_path_buf();
-        let _ = tokio::task::spawn_blocking(move || write_piece_meta(&part, &meta)).await;
-    }
+        let f = tokio::task::spawn_blocking(move || {
+            preallocate_part(&f, &part, &meta, |f| {
+                super::falloc::allocate(f, content_length, falloc_mode)
+            })
+            .map(|_| f)
+        })
+        .await
+        .map_err(|e| format!("pre-allocation task failed: {e}"))?
+        .map_err(|e| format!("Failed to pre-allocate file: {e}"))?;
+        Arc::new(f)
+    };
 
     let speed_cancel = cancel_token.clone();
     let speed_completed = completed.clone();
@@ -2840,12 +3171,9 @@ async fn run_multi_chunk(
     });
 
     let multi_mirror = uris.len() > 1;
-    let pool = Arc::new(MirrorPool::new(
-        uris.to_vec(),
-        strategy,
-        max_conn_per_server,
-        probed_url,
-    ));
+    let mut pool = MirrorPool::new(uris.to_vec(), strategy, max_conn_per_server, probed_url);
+    pool.throttle = throttle.clone();
+    let pool = Arc::new(pool);
     let worker_token = cancel_token.child_token();
     let _tracked = tracker.attach(Arc::clone(&pool));
     let mirror_headers = Arc::new(mirror_headers.to_vec());
@@ -2863,19 +3191,42 @@ async fn run_multi_chunk(
     let effective_workers = split
         .min(max_conn_per_server.saturating_mul(pool.distinct_endpoints()))
         .max(1);
-    let balancer = pool.rebalance.then(|| {
+    let single_endpoint = pool.distinct_endpoints() == 1 && effective_workers > 1;
+    let balancer = (pool.rebalance || single_endpoint).then(|| {
         let pool = Arc::clone(&pool);
         let stop = worker_token.clone();
+        let client = client.clone();
+        let mirror_headers = Arc::clone(&mirror_headers);
+        let queue = Arc::clone(&queue);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(RECLAIM_CHECK_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = stop.cancelled() => break,
-                    _ = tick.tick() => {
-                        pool.rebalance_tick();
+            let rebalance = async {
+                loop {
+                    tick.tick().await;
+                    pool.rebalance_tick();
+                    if !single_endpoint {
+                        continue;
+                    }
+                    for lagging in pool.lagging_leases(std::time::Instant::now()) {
+                        let headers = mirror_headers
+                            .get(lagging.mirror)
+                            .or_else(|| mirror_headers.first());
+                        let Some(headers) = headers else { continue };
+                        let (uri, headers, _) = pool.target(lagging.mirror, headers);
+                        let offset = queue.pieces[lagging.piece].offset;
+                        // An expired link refuses new requests but keeps serving the open ones
+                        match accepts_new_ranges(&client, &uri, &headers, offset).await {
+                            Some(true) => pool.stop_lease(&lagging),
+                            Some(false) => {}
+                            None => pool.recheck_lease(&lagging),
+                        }
                     }
                 }
+            };
+            tokio::select! {
+                _ = stop.cancelled() => {}
+                () = rebalance => {}
             }
         })
     });
@@ -2994,9 +3345,34 @@ async fn run_multi_chunk(
     if let Err(e) = sync_file(&file).await {
         return Err(format!("fsync before rename failed: {e}"));
     }
-    if let Err(e) = verify_output(part_path, content_length, integrity.0, integrity.1).await {
-        delete_chunk_meta(part_path);
+    // A pause from here on keeps the part, so the sidecar has to list every piece
+    if integrity.0.is_some() || integrity.1.is_some() || cancel_token.is_cancelled() {
+        let meta = snapshot_piece_meta(
+            &queue,
+            content_length,
+            &meta_etag,
+            &meta_last_modified,
+            &meta_origin,
+        );
+        let part = part_path.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || write_piece_meta(&part, &meta)).await;
+    }
+    if let Err(e) = verify_output(
+        part_path,
+        content_length,
+        integrity.0,
+        integrity.1,
+        &cancel_token,
+    )
+    .await
+    {
+        if e != VERIFY_CANCELLED {
+            delete_chunk_meta(part_path);
+        }
         return Err(e);
+    }
+    if cancel_token.is_cancelled() {
+        return Err(VERIFY_CANCELLED.to_string());
     }
     tracing::debug!("run_multi_chunk finalizing: part_path={part_path:?}, filename={filename:?}");
     let path = finalize_download(part_path, filename, dir_path, auto_rename)?;
@@ -3061,10 +3437,12 @@ async fn piece_worker(
             Some(i) => i,
             None if queue.has_inflight() => {
                 pool.endgame.store(true, Ordering::Release);
+                pool.idle.fetch_add(1, Ordering::AcqRel);
                 tokio::select! {
                     _ = cancel_token.cancelled() => return Err("Download cancelled".to_string()),
                     _ = queue.wait_for_change() => {}
                 }
+                pool.idle.fetch_sub(1, Ordering::AcqRel);
                 continue;
             }
             None => return Ok(()),
@@ -3128,6 +3506,7 @@ async fn piece_worker(
                 length: piece_length,
                 completed: Arc::clone(&piece_completed),
                 stop: transfer.clone(),
+                watch: None,
             },
         );
 
@@ -3255,13 +3634,15 @@ async fn piece_worker(
                     "Worker {worker_id} piece {idx} on {mirror_key} attempt \
                      {retry_count}/{max_retries}: {error}, will retry"
                 );
-                if !cancellable_sleep(
-                    &cancel_token,
-                    std::time::Duration::from_secs(retry_count as u64),
-                )
-                .await
-                {
-                    return Err("Download cancelled".to_string());
+                let delay = pool.retry_delay(&error, retry_count);
+                // A long back-off must not hold up a download the other workers finished
+                tokio::select! {
+                    _ = queue.wait_until_finished() => {}
+                    slept = cancellable_sleep(&cancel_token, delay) => {
+                        if !slept {
+                            return Err("Download cancelled".to_string());
+                        }
+                    }
                 }
             }
         }
@@ -3481,17 +3862,25 @@ async fn download_piece_stream(
                 if bytes.len() as u64 > room {
                     bytes.truncate(room as usize);
                 }
-                let len = bytes.len();
-                received += len as u64;
-                throttle.acquire(len).await;
-
-                if !writer.send(bytes).await {
-                    return match finish_piece_writer(writer).await {
-                        Ok(_) => Err(PieceDownloadError::Storage(
-                            "Writer task closed unexpectedly".to_string(),
-                        )),
-                        Err(error) => Err(error),
-                    };
+                received += bytes.len() as u64;
+                while !bytes.is_empty() {
+                    let part = bytes.split_to(bytes.len().min(throttle.quantum()));
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancelled => {
+                            let _ = writer.finish().await;
+                            return Err(PieceDownloadError::Cancelled);
+                        }
+                        _ = throttle.acquire(part.len()) => {}
+                    }
+                    if !writer.send(part).await {
+                        return match finish_piece_writer(writer).await {
+                            Ok(_) => Err(PieceDownloadError::Storage(
+                                "Writer task closed unexpectedly".to_string(),
+                            )),
+                            Err(error) => Err(error),
+                        };
+                    }
                 }
                 if received >= max_bytes {
                     finish_piece_writer(writer).await?;
@@ -3595,6 +3984,15 @@ async fn sync_file(file: &Arc<std::fs::File>) -> Result<(), String> {
 const CHUNK_WRITE_BUF_BYTES: usize = 256 * 1024;
 const CHUNK_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 const CHUNK_CHANNEL_CAPACITY: usize = 32;
+const CHUNK_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+// Small chunks cost a whole slot so the queue never holds more than CHUNK_CHANNEL_CAPACITY
+fn chunk_permits(len: usize) -> usize {
+    len.clamp(
+        CHUNK_QUEUE_BYTES / CHUNK_CHANNEL_CAPACITY,
+        CHUNK_QUEUE_BYTES,
+    )
+}
 
 struct ChunkQueue {
     items: std::collections::VecDeque<Bytes>,
@@ -3651,7 +4049,7 @@ impl ChunkWriter {
                 receiver_closed: false,
             }),
             not_empty: risuko_util::sync::Condvar::new(),
-            permits: tokio::sync::Semaphore::new(CHUNK_CHANNEL_CAPACITY),
+            permits: tokio::sync::Semaphore::new(CHUNK_QUEUE_BYTES),
         });
         let tx = ChunkSender {
             channel: Arc::clone(&channel),
@@ -3771,19 +4169,17 @@ impl ChunkWriter {
                     (q.sender_closed, timed_out)
                 };
 
-                let drained = batch.len();
-                if drained > 0 {
-                    for bytes in batch.drain(..) {
-                        push_chunk(
-                            bytes,
-                            &mut remaining,
-                            &mut buf,
-                            &mut offset,
-                            &mut written,
-                            &mut buf_since,
-                        )?;
-                    }
-                    channel.permits.add_permits(drained);
+                for bytes in batch.drain(..) {
+                    let held = chunk_permits(bytes.len());
+                    push_chunk(
+                        bytes,
+                        &mut remaining,
+                        &mut buf,
+                        &mut offset,
+                        &mut written,
+                        &mut buf_since,
+                    )?;
+                    channel.permits.add_permits(held);
                 }
 
                 if closed {
@@ -3802,7 +4198,8 @@ impl ChunkWriter {
     }
 
     async fn send(&self, bytes: Bytes) -> bool {
-        let Ok(permit) = self.tx.channel.permits.acquire().await else {
+        let held = chunk_permits(bytes.len()) as u32;
+        let Ok(permit) = self.tx.channel.permits.acquire_many(held).await else {
             return false;
         };
         let mut q = self.tx.channel.queue.lock();
@@ -3874,16 +4271,23 @@ async fn run_single_download(
         &Option<super::hasher::PieceChecksums>,
         &Option<super::hasher::WholeChecksum>,
     ),
+    probed: Option<risuko_http::Response>,
 ) -> Result<(PathBuf, Option<String>), String> {
-    let existing_size = if part_path.exists() {
+    let on_disk = if part_path.exists() {
         fs::metadata(part_path).map(|m| m.len()).unwrap_or(0)
     } else {
         0
     };
-    let saved = if existing_size > 0 {
+    let saved = if on_disk > 0 {
         resume_meta::load(part_path)
     } else {
         None
+    };
+    // Only a crash leaves a short part without a record, and it has no validator to resume with
+    let existing_size = if saved.is_none() && on_disk <= SMALL_PART_LEN {
+        0
+    } else {
+        on_disk
     };
 
     completed.store(existing_size, Ordering::Relaxed);
@@ -3912,19 +4316,22 @@ async fn run_single_download(
         "Single download request: uri={uri}, existing={existing_size}, force_range={force_range}"
     );
 
-    let resp = with_idle_timeout(idle_timeout, &cancel_token, req.send())
-        .await
-        .map_err(|e| match e {
-            IdleError::Cancelled => "Download cancelled".to_string(),
-            IdleError::TimedOut => "Download failed: read timeout".to_string(),
-        })?
-        .map_err(|e| {
-            if cancel_token.is_cancelled() {
-                "Download cancelled".to_string()
-            } else {
-                format!("Download failed: {e}")
-            }
-        })?;
+    let resp = match probed.filter(|_| existing_size == 0) {
+        Some(resp) => resp,
+        None => with_idle_timeout(idle_timeout, &cancel_token, req.send())
+            .await
+            .map_err(|e| match e {
+                IdleError::Cancelled => "Download cancelled".to_string(),
+                IdleError::TimedOut => "Download failed: read timeout".to_string(),
+            })?
+            .map_err(|e| {
+                if cancel_token.is_cancelled() {
+                    "Download cancelled".to_string()
+                } else {
+                    format!("Download failed: {e}")
+                }
+            })?,
+    };
 
     let status = resp.status().as_u16();
 
@@ -3975,7 +4382,10 @@ async fn run_single_download(
             .map(str::to_string);
         drain_response_body(resp).await;
         total.store(existing_size, Ordering::Relaxed);
-        verify_part(part_path, integrity).await?;
+        verify_part(part_path, integrity, &cancel_token).await?;
+        if cancel_token.is_cancelled() {
+            return Err(VERIFY_CANCELLED.to_string());
+        }
         let final_path = finalize_download(part_path, filename, dir_path, auto_rename)?;
         resume_meta::delete(part_path);
         return Ok((final_path, last_modified));
@@ -4088,13 +4498,20 @@ async fn run_single_download(
             .truncate(false)
             .open(part_path)
             .map_err(|e| format!("Failed to open file: {e}"))?;
-        if write_offset == 0 && existing_size > 0 {
+        if write_offset == 0 && on_disk > 0 {
             f.set_len(0)
                 .map_err(|e| format!("Failed to truncate stale .part: {e}"))?;
         }
         Arc::new(f)
     };
-    if write_offset == 0 {
+    // A short body is normally whole before a record could matter, so it is only saved on failure
+    let record_deferred = write_offset == 0
+        && resp
+            .content_length()
+            .is_some_and(|n| (1..=SMALL_PART_LEN).contains(&n));
+    if record_deferred {
+        resume_meta::delete(part_path);
+    } else if write_offset == 0 {
         let meta_path = part_path.to_path_buf();
         let meta = current.clone();
         let _ = tokio::task::spawn_blocking(move || resume_meta::save(&meta_path, &meta)).await;
@@ -4133,7 +4550,7 @@ async fn run_single_download(
     tokio::pin!(sleep);
     let cancelled = cancel_token.cancelled();
     tokio::pin!(cancelled);
-    let result: Result<(), String> = loop {
+    let result: Result<(), String> = 'body: loop {
         let next = loop {
             if let Some(limit) = idle_timeout {
                 tokio::select! {
@@ -4161,11 +4578,17 @@ async fn run_single_download(
             Err(err) => break Err(err),
         };
         match next {
-            Some(Ok(bytes)) => {
-                let len = bytes.len();
-                throttle.acquire(len).await;
-                if !writer.send(bytes).await {
-                    break Err("Writer task closed unexpectedly".to_string());
+            Some(Ok(mut bytes)) => {
+                while !bytes.is_empty() {
+                    let part = bytes.split_to(bytes.len().min(throttle.quantum()));
+                    tokio::select! {
+                        biased;
+                        _ = &mut cancelled => break 'body Err("Download cancelled".to_string()),
+                        _ = throttle.acquire(part.len()) => {}
+                    }
+                    if !writer.send(part).await {
+                        break 'body Err("Writer task closed unexpectedly".to_string());
+                    }
                 }
                 if idle_timeout.is_some() {
                     last_activity = tokio::time::Instant::now();
@@ -4191,22 +4614,43 @@ async fn run_single_download(
     speed_task.abort();
     speed.store(0, Ordering::Relaxed);
 
-    if stall.flag.load(Ordering::Acquire) {
-        return Err(format!(
-            "Download stalled: speed below {} B/s for {}s",
-            stall.lowest_speed,
-            stall.timeout.as_secs(),
-        ));
+    let finished = async {
+        if stall.flag.load(Ordering::Acquire) {
+            return Err(format!(
+                "Download stalled: speed below {} B/s for {}s",
+                stall.lowest_speed,
+                stall.timeout.as_secs(),
+            ));
+        }
+        result?;
+        verify_part(part_path, integrity, &cancel_token).await?;
+        if cancel_token.is_cancelled() {
+            return Err(VERIFY_CANCELLED.to_string());
+        }
+        tracing::debug!(
+            "run_single_download finalizing: part_path={part_path:?}, \
+             final_filename={final_filename:?}"
+        );
+        finalize_download(part_path, &final_filename, dir_path, auto_rename)
     }
+    .await;
 
-    result?;
-    verify_part(part_path, integrity).await?;
-    tracing::debug!(
-        "run_single_download finalizing: part_path={part_path:?}, final_filename={final_filename:?}"
-    );
-    let final_path = finalize_download(part_path, &final_filename, dir_path, auto_rename)?;
-    resume_meta::delete(part_path);
-    Ok((final_path, resp_last_modified))
+    match finished {
+        Ok(final_path) => {
+            resume_meta::delete(part_path);
+            Ok((final_path, resp_last_modified))
+        }
+        Err(e) => {
+            // The record also marks a part without validators as safe to resume
+            if write_offset == 0 && (record_deferred || current.is_empty()) && part_path.exists() {
+                let meta_path = part_path.to_path_buf();
+                let _ =
+                    tokio::task::spawn_blocking(move || resume_meta::write(&meta_path, &current))
+                        .await;
+            }
+            Err(e)
+        }
+    }
 }
 
 fn unsatisfied_range_total(headers: &HeaderMap) -> Option<u64> {
@@ -4221,6 +4665,7 @@ async fn verify_part(
         &Option<super::hasher::PieceChecksums>,
         &Option<super::hasher::WholeChecksum>,
     ),
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     if integrity.0.is_none() && integrity.1.is_none() {
         return Ok(());
@@ -4232,7 +4677,7 @@ async fn verify_part(
             return Err(format!("stat for verify: {e}"));
         }
     };
-    verify_output(part_path, len, integrity.0, integrity.1).await
+    verify_output(part_path, len, integrity.0, integrity.1, cancel).await
 }
 
 pub(super) fn spawn_speed_tracker(
@@ -5654,6 +6099,7 @@ mod tests {
                 length: PIECE_SIZE as u32,
                 completed: Arc::new(AtomicU32::new(done)),
                 stop: stop.clone(),
+                watch: None,
             },
         );
         stop
@@ -5787,6 +6233,325 @@ mod tests {
         assert!(!stop.is_cancelled());
     }
 
+    fn single_server_pool() -> MirrorPool {
+        let pool = MirrorPool::new(
+            vec!["http://a.test/f".to_string()],
+            super::super::uri_selector::Strategy::Feedback,
+            16,
+            None,
+        );
+        pool.record_success("a.test:80", 4 * 1024 * 1024, 1.0);
+        pool.endgame.store(true, Ordering::Relaxed);
+        pool.idle.store(1, Ordering::Relaxed);
+        pool
+    }
+
+    #[test]
+    fn a_silent_connection_on_the_only_server_is_reclaimed_once() {
+        let pool = single_server_pool();
+        let age = std::time::Duration::from_secs(6);
+        pool.idle.store(0, Ordering::Relaxed);
+        let stop = lease_at(&pool, 0, 0, age, 4096);
+        pool.leases.lock().get_mut(&0).unwrap().start_completed = 4096;
+        let now = std::time::Instant::now();
+        assert!(pool.lagging_leases(now).is_empty(), "nobody is free");
+
+        pool.idle.store(1, Ordering::Relaxed);
+        let found = pool.lagging_leases(now);
+        assert_eq!(found.len(), 1);
+        assert!(!stop.is_cancelled(), "the link is checked first");
+        assert!(pool.lagging_leases(now).is_empty(), "checked once");
+
+        pool.recheck_lease(&found[0]);
+        assert!(pool.lagging_leases(now).is_empty(), "asked again at once");
+        let found = pool.lagging_leases(now + RECLAIM_STALL * 2);
+        pool.stop_lease(&found[0]);
+        assert!(stop.is_cancelled());
+
+        let again = lease_at(&pool, 0, 0, age, 0);
+        pool.stop_lease(&found[0]);
+        assert!(!again.is_cancelled(), "a newer connection was stopped");
+        assert!(pool.lagging_leases(now + age).is_empty(), "reclaimed twice");
+    }
+
+    #[test]
+    fn a_crawling_connection_on_the_only_server_is_reclaimed() {
+        for limit in [0u64, 8 * 1024 * 1024] {
+            let pool = single_server_pool();
+            pool.throttle.task().set_limit(limit);
+            let age = std::time::Duration::from_secs(3);
+            lease_at(&pool, 0, 0, age, 4096);
+            lease_at(&pool, 1, 0, age, 4096);
+            let start = std::time::Instant::now();
+            assert!(pool.lagging_leases(start).is_empty());
+            for (piece, bytes) in [(0, 8 * 1024), (1, 900 * 1024)] {
+                pool.leases.lock()[&piece]
+                    .completed
+                    .store(bytes, Ordering::Relaxed);
+            }
+            let found = pool.lagging_leases(start + RECLAIM_RATE_WINDOW);
+            let pieces: Vec<usize> = found.iter().map(|lagging| lagging.piece).collect();
+            let expected: &[usize] = if limit == 0 { &[0] } else { &[] };
+            assert_eq!(pieces, expected, "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn waiting_for_a_low_speed_limit_is_not_a_stall() {
+        let pool = single_server_pool();
+        pool.throttle.task().set_limit(4096);
+        lease_at(&pool, 0, 0, std::time::Duration::from_secs(8), 0);
+        assert!(pool.lagging_leases(std::time::Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn a_piece_is_not_reclaimed_twice_between_mirrors() {
+        let pool = two_mirror_pool();
+        pool.endgame.store(true, Ordering::Relaxed);
+        pool.record_success("fast.test:80", 10 * 1024 * 1024, 1.0);
+        let age = std::time::Duration::from_secs(3);
+        let first = lease_at(&pool, 0, 1, age, 0);
+        assert!(pool.rebalance_tick());
+        assert!(first.is_cancelled());
+        let second = lease_at(&pool, 0, 1, age, 0);
+        assert!(!pool.rebalance_tick());
+        assert!(!second.is_cancelled());
+    }
+
+    #[test]
+    fn a_reclaim_that_finds_no_free_slot_is_left_for_later() {
+        let pool = MirrorPool::new(
+            vec![
+                "http://fast.test/f".to_string(),
+                "http://slow.test/f".to_string(),
+            ],
+            super::super::uri_selector::Strategy::Feedback,
+            2,
+            None,
+        );
+        pool.endgame.store(true, Ordering::Relaxed);
+        pool.record_success("fast.test:80", 10 * 1024 * 1024, 1.0);
+        pool.active.lock().insert("fast.test:80".to_string(), 1);
+        let age = std::time::Duration::from_secs(3);
+        let stops = [
+            lease_at(&pool, 0, 1, age, 4096),
+            lease_at(&pool, 1, 1, age, 4096),
+        ];
+
+        assert!(pool.rebalance_tick());
+        let cancelled = stops.iter().filter(|s| s.is_cancelled()).count();
+        assert_eq!(cancelled, 1, "only one fast slot is free");
+
+        let left = usize::from(stops[0].is_cancelled());
+        pool.end_lease(1 - left);
+        assert!(pool.rebalance_tick());
+        assert!(stops[left].is_cancelled());
+    }
+
+    #[test]
+    fn a_stalled_disk_holds_at_most_four_mebibytes_of_chunks() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (chunk, fits) in [
+                (400 * 1024, 10),
+                (16 * 1024, CHUNK_CHANNEL_CAPACITY),
+                (8 * 1024 * 1024, 1),
+            ] {
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || held.recv());
+                let dir = tempfile::tempdir().unwrap();
+                let file = Arc::new(fs::File::create(dir.path().join("f")).unwrap());
+                let writer =
+                    ChunkWriter::spawn(file, 0, None, Arc::new(AtomicU64::new(0)), None, None);
+                let bytes = Bytes::from(vec![0u8; chunk]);
+                let mut queued = 0;
+                while tokio::time::timeout(
+                    std::time::Duration::from_millis(20),
+                    writer.send(bytes.clone()),
+                )
+                .await
+                .is_ok()
+                {
+                    queued += 1;
+                    assert!(queued <= 64);
+                }
+                assert_eq!(queued, fits, "{chunk} byte chunks");
+                drop(release);
+                let _ = blocker.await;
+                assert_eq!(writer.finish().await.unwrap(), (chunk * fits) as u64);
+            }
+        });
+    }
+
+    #[test]
+    fn the_sidecar_exists_before_the_part_is_preallocated() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f.part");
+        fs::write(&part, b"partial").unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&part).unwrap();
+        let queue = PieceQueue::new(4 * PIECE_SIZE);
+        let meta = snapshot_piece_meta(&queue, 4 * PIECE_SIZE, &None, &None, &None);
+
+        let result = preallocate_part(&file, &part, &meta, |file| {
+            assert!(chunk_meta_path(&part).exists());
+            file.set_len(2 * PIECE_SIZE)?;
+            Err(std::io::Error::other("disk full"))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&part).unwrap(), b"partial");
+        assert!(!chunk_meta_path(&part).exists());
+
+        write_piece_meta(&part, &meta);
+        let _ = preallocate_part(&file, &part, &meta, |_| Err(std::io::Error::other("full")));
+        assert!(chunk_meta_path(&part).exists(), "an older sidecar stays");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_verification_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.part");
+        fs::write(&path, b"abc").unwrap();
+        let whole = Some(
+            super::super::hasher::WholeChecksum::parse(&format!("sha-256={}", "0".repeat(64)))
+                .unwrap(),
+        );
+        let pieces = Some(
+            super::super::hasher::PieceChecksums::parse(&format!("sha-256={}", "0".repeat(64)))
+                .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        for (pieces, whole) in [(&None, &whole), (&pieces, &None), (&pieces, &whole)] {
+            let result = verify_output(&path, 3, pieces, whole, &cancel).await;
+            assert_eq!(result, Err(VERIFY_CANCELLED.to_string()));
+            assert!(path.exists());
+        }
+    }
+
+    fn unreachable_worker(
+        max_retries: u32,
+    ) -> (
+        Arc<MirrorPool>,
+        Arc<PieceQueue>,
+        tokio::task::JoinHandle<Result<(), String>>,
+    ) {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let pool = Arc::new(MirrorPool::new(
+            vec![format!("http://127.0.0.1:{port}/f")],
+            super::super::uri_selector::Strategy::Feedback,
+            1,
+            None,
+        ));
+        let queue = Arc::new(PieceQueue::new(PIECE_SIZE));
+        let (worker_pool, worker_queue) = (Arc::clone(&pool), Arc::clone(&queue));
+        let worker = tokio::spawn(async move {
+            piece_worker(
+                0,
+                &Client::builder().build().unwrap(),
+                worker_pool,
+                &[HeaderMap::new()],
+                Arc::new(tempfile::tempfile().unwrap()),
+                worker_queue,
+                Arc::new(AtomicU64::new(0)),
+                CancellationToken::new(),
+                Throttle::unlimited(),
+                None,
+                None,
+                None,
+                None,
+                max_retries,
+                None,
+            )
+            .await
+        });
+        (pool, queue, worker)
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_piece_request_waits_longer_each_time() {
+        let started = std::time::Instant::now();
+        let (_, _, worker) = unreachable_worker(1);
+
+        let result = worker.await.unwrap();
+
+        assert!(result.unwrap_err().contains("HTTP request failed"));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(1900));
+    }
+
+    #[tokio::test]
+    async fn a_worker_backing_off_leaves_once_the_download_is_finished() {
+        let (pool, queue, worker) = unreachable_worker(5);
+        let failed = || {
+            let stats = pool.stats.lock();
+            stats.get(&pool.keys[0]).is_some_and(|s| s.fail_count > 0)
+        };
+        while !failed() {
+            assert!(!worker.is_finished());
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        queue.complete(0);
+
+        let left = tokio::time::timeout(std::time::Duration::from_secs(1), worker).await;
+        assert_eq!(left.expect("still backing off").unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn the_long_back_off_waits_until_every_mirror_is_failing() {
+        let pool = two_mirror_pool();
+        let delay = |error| pool.retry_delay(error, 3).as_secs();
+        pool.record_failure(&pool.keys[0]);
+        assert_eq!(delay("HTTP request failed: refused"), 3);
+        pool.record_failure(&pool.keys[1]);
+        assert_eq!(delay("HTTP request failed: refused"), 8);
+        assert_eq!(delay("HTTP error: 503"), 3);
+        pool.record_success(&pool.keys[1], 1, 1.0);
+        assert_eq!(delay("HTTP request failed: refused"), 3);
+    }
+
+    #[test]
+    fn only_quick_or_temporary_probe_failures_are_tried_again() {
+        let quick = std::time::Duration::from_millis(100);
+        let slow = PROBE_QUICK_FAILURE;
+        assert!(worth_one_more_probe(
+            "Range probe HTTP error: 503",
+            slow,
+            true
+        ));
+        assert!(!worth_one_more_probe(
+            "Range probe HTTP error: 404",
+            quick,
+            false
+        ));
+        assert!(worth_one_more_probe(
+            "Range probe request failed: reset",
+            quick,
+            false
+        ));
+        assert!(!worth_one_more_probe(
+            "Range probe request failed: reset",
+            slow,
+            false
+        ));
+        assert!(!worth_one_more_probe(
+            "Range probe request failed: reset",
+            quick,
+            true
+        ));
+        assert!(!worth_one_more_probe("Range probe timed out", quick, false));
+        let delays: Vec<u64> = (1..=6).map(|n| reconnect_delay(n).as_secs()).collect();
+        assert_eq!(delays, [2, 4, 8, 16, 30, 30]);
+    }
+
     #[test]
     fn mirror_usage_counts_live_and_finished_bytes() {
         let pool = two_mirror_pool();
@@ -5800,6 +6565,7 @@ mod tests {
                 length: PIECE_SIZE as u32,
                 completed: Arc::clone(&completed),
                 stop: CancellationToken::new(),
+                watch: None,
             },
         );
         completed.store(600, Ordering::Relaxed);
@@ -5832,6 +6598,7 @@ mod tests {
                     length: PIECE_SIZE as u32,
                     completed: Arc::clone(&completed),
                     stop: CancellationToken::new(),
+                    watch: None,
                 },
             );
             completed.store(4096, Ordering::Relaxed);

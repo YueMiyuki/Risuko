@@ -545,7 +545,7 @@ async fn attempt_segment_download(
         }
         let len = chunk.len();
         tokio::select! {
-            _ = ctx.throttle.acquire(len) => {}
+            _ = ctx.throttle.acquire_sliced(len) => {}
             _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
         }
 

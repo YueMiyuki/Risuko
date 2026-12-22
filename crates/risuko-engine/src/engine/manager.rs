@@ -2004,6 +2004,7 @@ pub struct TaskManager {
     global_upload_limiter: Arc<SpeedLimiter>,
     task_limiters: Arc<risuko_util::sync::Mutex<HashMap<String, Arc<SpeedLimiter>>>>,
     cookie_store: Arc<CookieStore>,
+    http_clients: Arc<http::ClientCache>,
     usenet_connection_capacity: Arc<ProviderConnectionCapacityRegistry>,
     kad_runtime: Arc<risuko_util::sync::RwLock<KadRuntime>>,
     ed2k_shares: Arc<ShareRegistry>,
@@ -2463,6 +2464,7 @@ impl TaskManager {
             global_upload_limiter,
             task_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
             cookie_store: Arc::new(CookieStore::new(config_dir)),
+            http_clients: Arc::default(),
             usenet_connection_capacity: Arc::new(ProviderConnectionCapacityRegistry::default()),
             config_dir: config_dir.to_path_buf(),
             p2p_reload_lock: tokio::sync::Mutex::new(()),
@@ -4180,6 +4182,7 @@ impl TaskManager {
         let tasks = self.tasks.clone();
         let active = self.active_downloads.clone();
         let cookie_store = self.cookie_store.clone();
+        let http_clients = self.http_clients.clone();
 
         let split: u32 = merged_options
             .get("split")
@@ -4252,6 +4255,7 @@ impl TaskManager {
                 chunk_completed.clone(),
                 adopted_filename,
                 &mirror_tracker,
+                &http_clients,
             )
             .await;
 
@@ -4382,6 +4386,7 @@ impl TaskManager {
 
         let merged_options = Arc::new(merged_options);
         let cookie_store = self.cookie_store.clone();
+        let http_clients = self.http_clients.clone();
         let agg = Counters::new(0, 0);
         let (worker_epoch, starting) = self.publish_starting_worker(&gid, parent.clone());
         tokio::spawn(async move {
@@ -4409,6 +4414,7 @@ impl TaskManager {
                 let tl = task_speed_limiter.clone();
                 let base_options = merged_options.clone();
                 let cookie_store = cookie_store.clone();
+                let http_clients = http_clients.clone();
                 async move {
                     let mut options = (*base_options).clone();
                     Self::apply_stored_cookies_from(&cookie_store, &spec.uris, &mut options);
@@ -4437,7 +4443,7 @@ impl TaskManager {
                             .await
                         }
                         None => {
-                            http::run_http_download_multi(
+                            http::run_http_download_tracked(
                                 &spec.uris,
                                 &spec.dir,
                                 &spec.out,
@@ -4451,6 +4457,8 @@ impl TaskManager {
                                 tl,
                                 spec.chunk,
                                 spec.adopted,
+                                &http::MirrorTracker::default(),
+                                &http_clients,
                             )
                             .await
                         }
@@ -7669,6 +7677,9 @@ impl TaskManager {
         .any(|key| opts.contains_key(*key));
 
         let touches_doh = opts.keys().any(|k| k.starts_with("doh-"));
+        let touches_proxy = ["all-proxy", "no-proxy"]
+            .iter()
+            .any(|key| opts.contains_key(*key));
 
         let touches_conns = opts.contains_key("bt-max-connections");
         let touches_ed2k_servers = opts.contains_key("ed2k-server");
@@ -7690,6 +7701,10 @@ impl TaskManager {
             }
             if touches_doh {
                 super::dns::apply_from_options(&options.global);
+            }
+            // Pooled connections were opened under the old resolver or proxy
+            if touches_doh || touches_proxy {
+                self.http_clients.clear();
             }
             if touches_limits {
                 self.apply_global_limits(&options);
@@ -9285,6 +9300,7 @@ mod tests {
             global_upload_limiter: Arc::new(SpeedLimiter::new(0)),
             task_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
             cookie_store,
+            http_clients: Arc::default(),
             usenet_connection_capacity: Arc::new(ProviderConnectionCapacityRegistry::default()),
             kad_runtime: Arc::new(risuko_util::sync::RwLock::new(KadRuntime::Disabled {
                 port: 4672,
@@ -9294,6 +9310,23 @@ mod tests {
             ed2k_upload: risuko_util::sync::RwLock::new(UploadRuntime::Disabled),
             ed2k_port_mapper: Arc::new(risuko_util::sync::Mutex::new(None)),
             task_upload_limiters: Arc::new(risuko_util::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_the_proxy_or_dns_drops_the_shared_http_clients() {
+        let mgr = make_test_manager(Vec::new());
+        for key in ["all-proxy", "no-proxy", "doh-enable"] {
+            mgr.http_clients.range_client(&Map::new()).unwrap();
+            let mut opts = Map::new();
+            opts.insert("max-download-limit".into(), Value::from("0"));
+            mgr.change_global_option(opts).await;
+            assert_eq!(mgr.http_clients.len(), 1);
+
+            let mut opts = Map::new();
+            opts.insert(key.into(), Value::from(""));
+            mgr.change_global_option(opts).await;
+            assert_eq!(mgr.http_clients.len(), 0, "{key}");
         }
     }
 

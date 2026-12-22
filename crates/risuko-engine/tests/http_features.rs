@@ -14,7 +14,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use risuko_engine::engine::http::{
-    run_http_download_multi, run_http_download_tracked, MirrorTracker, PIECE_SIZE,
+    run_http_download_multi, run_http_download_tracked, ClientCache, MirrorTracker, PIECE_SIZE,
 };
 use risuko_engine::engine::speed_limiter::SpeedLimiter;
 use risuko_engine::engine::task::MirrorState;
@@ -1838,13 +1838,13 @@ async fn single_connection_resume_restarts_when_a_server_ignores_if_range() {
 
 #[tokio::test]
 async fn single_connection_resume_without_a_record_still_appends() {
-    let payload = Arc::new(small_payload(4000));
+    let payload = Arc::new(small_payload(200_000));
     let addr = spawn_careless_server(payload.clone(), "\"v2\"").await;
     tokio::task::yield_now().await;
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_string_lossy().to_string();
-    std::fs::write(tmp.path().join("out.bin.part"), &payload[..1000]).unwrap();
+    std::fs::write(tmp.path().join("out.bin.part"), &payload[..100_000]).unwrap();
 
     let result = fetch_single(addr, &dir, vec![])
         .await
@@ -2241,6 +2241,7 @@ async fn each_mirror_reports_the_bytes_it_served() {
         cc,
         std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
         &tracker,
+        &ClientCache::default(),
     )
     .await
     .expect("download should succeed");
@@ -2378,4 +2379,563 @@ async fn a_resume_on_the_second_mirror_keeps_the_pieces_already_downloaded() {
         "the second mirror served {resent} of {} bytes again, so the earlier pieces were thrown away",
         payload.len()
     );
+}
+
+async fn raw_server<F, Fut>(handler: F) -> SocketAddr
+where
+    F: Fn(u32, String, tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = AtomicU32::new(0);
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut tmp).await {
+                        Ok(read) if read > 0 => head.extend_from_slice(&tmp[..read]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                handler(n, head, stream).await;
+            });
+        }
+    });
+    addr
+}
+
+fn requested_range(head: &str) -> Option<(usize, Option<usize>)> {
+    let rest = head.split("\r\nrange: bytes=").nth(1)?;
+    let (start, end) = rest.split("\r\n").next()?.split_once('-')?;
+    Some((start.parse().ok()?, end.parse().ok()))
+}
+
+async fn send_range(
+    stream: &mut tokio::net::TcpStream,
+    payload: &[u8],
+    head: &str,
+    etag: bool,
+    limit: usize,
+) {
+    let len = payload.len();
+    let validator = if etag { "ETag: \"v1\"\r\n" } else { "" };
+    let (status, start, end) = match requested_range(head) {
+        Some((start, end)) => {
+            let end = end.unwrap_or(len - 1).min(len - 1);
+            let status = format!("206 Partial Content\r\nContent-Range: bytes {start}-{end}/{len}");
+            (status, start, end + 1)
+        }
+        None => ("200 OK".to_string(), 0, len),
+    };
+    let reply = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\n{validator}Content-Length: {}\r\n\r\n",
+        end - start
+    );
+    let _ = stream.write_all(reply.as_bytes()).await;
+    let _ = stream
+        .write_all(&payload[start..end.min(start.saturating_add(limit))])
+        .await;
+    let _ = stream.flush().await;
+}
+
+async fn fetch_all(
+    uris: &[String],
+    dir: &str,
+    options: &Map<String, Value>,
+) -> Result<PathBuf, String> {
+    let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+    run_http_download_multi(
+        uris,
+        dir,
+        "out.bin",
+        options,
+        total,
+        completed,
+        speed,
+        conns,
+        ct,
+        gl,
+        tl,
+        cc,
+        Arc::new(risuko_util::sync::Mutex::new(None)),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pause_is_not_held_up_by_a_low_speed_limit() {
+    let payload = Arc::new(make_payload());
+    let addr = spawn_good_server(payload).await;
+    for split in ["1", "4"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_string_lossy().to_string();
+        let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+        tl.set_limit(1024);
+        let pause = ct.clone();
+        let worker = tokio::spawn(async move {
+            run_http_download_multi(
+                &[format!("http://{addr}/file.bin")],
+                &dir,
+                "out.bin",
+                &options_with(vec![("split", json!(split))]),
+                total,
+                completed,
+                speed,
+                conns,
+                ct,
+                gl,
+                tl,
+                cc,
+                Arc::new(risuko_util::sync::Mutex::new(None)),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        pause.cancel();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(3), worker).await;
+        assert!(ended.is_ok(), "split {split} ignored the pause");
+    }
+}
+
+#[tokio::test]
+async fn a_dead_first_mirror_is_left_at_once() {
+    let payload = Arc::new(make_payload());
+    let good = spawn_good_server(payload.clone()).await;
+    let dead = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    for split in ["1", "4"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let uris = [
+            format!("http://{dead}/file.bin"),
+            format!("http://{good}/file.bin"),
+        ];
+        let started = std::time::Instant::now();
+        let path = fetch_all(
+            &uris,
+            &tmp.path().to_string_lossy(),
+            &options_with(vec![("split", json!(split))]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), *payload);
+        assert!(started.elapsed() < std::time::Duration::from_secs(12));
+    }
+}
+
+#[tokio::test]
+async fn only_the_last_lost_mirror_gets_the_long_back_off() {
+    let payload = Arc::new(make_payload());
+    let mut uris = Vec::new();
+    let mut logs = Vec::new();
+    for _ in 0..2 {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = log.clone();
+        let payload = payload.clone();
+        let addr = raw_server(move |n, head, mut stream| {
+            seen.lock().unwrap().push(std::time::Instant::now());
+            let payload = payload.clone();
+            async move {
+                if n == 0 {
+                    send_range(&mut stream, &payload, &head, true, 1000).await;
+                }
+            }
+        })
+        .await;
+        uris.push(format!("http://{addr}/file.bin"));
+        logs.push(log);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let options = options_with(vec![
+        ("split", json!("1")),
+        ("max-worker-retries", json!("2")),
+    ]);
+
+    fetch_all(&uris, &tmp.path().to_string_lossy(), &options)
+        .await
+        .unwrap_err();
+
+    // Both wait 1 s after losing the server, then 2 s while another mirror is left and 4 s if not
+    let spent = logs.iter().map(|log| {
+        let log = log.lock().unwrap();
+        (log[log.len() - 1] - log[0]).as_secs_f64()
+    });
+    let spent: Vec<f64> = spent.collect();
+    assert!(spent[0] < 4.0 && spent[1] > 4.5, "{spent:?}");
+}
+
+#[tokio::test]
+async fn a_mirror_left_early_is_tried_again_after_the_others() {
+    let payload = Arc::new(small_payload(4000));
+    let served = payload.clone();
+    let flaky = raw_server(move |n, head, mut stream| {
+        let payload = served.clone();
+        async move {
+            if n > 0 {
+                send_range(&mut stream, &payload, &head, true, usize::MAX).await;
+            }
+        }
+    })
+    .await;
+    let missing = serve_with(|_| {
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let uris = [
+        format!("http://{flaky}/file.bin"),
+        format!("http://{missing}/file.bin"),
+    ];
+    let path = fetch_all(&uris, &tmp.path().to_string_lossy(), &options_with(vec![]))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), *payload);
+}
+
+async fn resumes_through_repeated_cuts(len: usize, cut: usize, etag: bool, retries: &str) {
+    let payload = Arc::new(small_payload(len));
+    let served = payload.clone();
+    let addr = raw_server(move |_, head, mut stream| {
+        let payload = served.clone();
+        async move { send_range(&mut stream, &payload, &head, etag, cut).await }
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fetch_single(
+        addr,
+        &tmp.path().to_string_lossy(),
+        vec![("max-worker-retries", json!(retries))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), *payload);
+}
+
+#[tokio::test]
+async fn single_connection_retries_start_over_after_progress() {
+    resumes_through_repeated_cuts(200_000, 80_000, true, "1").await;
+}
+
+#[tokio::test]
+async fn a_small_download_without_validators_still_resumes_after_a_cut() {
+    resumes_through_repeated_cuts(60_000, 25_000, false, "3").await;
+}
+
+#[tokio::test]
+async fn a_small_download_records_the_validator_only_when_interrupted() {
+    let payload = Arc::new(small_payload(4000));
+    let addr = raw_server(move |_, head, mut stream| {
+        let payload = payload.clone();
+        async move {
+            send_range(&mut stream, &payload, &head, true, 2000).await;
+            std::future::pending::<()>().await;
+        }
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let part = tmp.path().join("out.bin.part");
+    let record = tmp.path().join(format!("out.bin.part{RESUME_META_SUFFIX}"));
+    let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+    let (pause, done) = (ct.clone(), completed.clone());
+    let worker = tokio::spawn(async move {
+        run_http_download_multi(
+            &[format!("http://{addr}/stream")],
+            &dir,
+            "out.bin",
+            &options_with(vec![("split", json!("1"))]),
+            total,
+            completed,
+            speed,
+            conns,
+            ct,
+            gl,
+            tl,
+            cc,
+            Arc::new(risuko_util::sync::Mutex::new(None)),
+        )
+        .await
+    });
+    while done.load(Ordering::Relaxed) < 2000 {
+        assert!(!worker.is_finished());
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(part.exists() && !record.exists());
+    pause.cancel();
+    worker.await.unwrap().unwrap_err();
+    assert!(record.exists());
+}
+
+#[tokio::test]
+async fn a_short_partial_left_without_a_record_is_downloaded_again() {
+    let payload = Arc::new(small_payload(4000));
+    let addr = spawn_careless_server(payload.clone(), "\"v2\"").await;
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("out.bin.part"), vec![0xFFu8; 1000]).unwrap();
+
+    let path = fetch_single(addr, &tmp.path().to_string_lossy(), vec![])
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(path).unwrap(), *payload);
+}
+
+#[tokio::test]
+async fn one_busy_answer_to_the_probe_keeps_multiple_connections() {
+    let payload = Arc::new(make_payload());
+    let pieces = Arc::new(AtomicU32::new(0));
+    let requests = Arc::new(AtomicU32::new(0));
+    let (p, seen, hits) = (payload.clone(), pieces.clone(), requests.clone());
+    let addr = serve_with(move |req| {
+        if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+        }
+        let range = req.headers().get(hyper::header::RANGE);
+        if range.is_some_and(|r| r != "bytes=0-0" && !r.to_str().unwrap().ends_with('-')) {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+        validated_response(&p, &req, "\"v1\"", true)
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fetch_all(
+        &[format!("http://{addr}/file.bin")],
+        &tmp.path().to_string_lossy(),
+        &options_with(vec![]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), *payload);
+    assert!(pieces.load(Ordering::SeqCst) >= 4);
+}
+
+#[tokio::test]
+async fn a_server_without_ranges_is_asked_once() {
+    let payload = Arc::new(make_payload());
+    let requests = Arc::new(AtomicU32::new(0));
+    let (p, hits) = (payload.clone(), requests.clone());
+    let addr = serve_with(move |req| {
+        hits.fetch_add(1, Ordering::SeqCst);
+        validated_response(&p, &req, "\"v1\"", false)
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fetch_all(
+        &[format!("http://{addr}/file.bin")],
+        &tmp.path().to_string_lossy(),
+        &options_with(vec![]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), *payload);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn downloads_from_one_server_share_a_connection() {
+    let payload = Arc::new(small_payload(4000));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicU32::new(0));
+    let (p, accepted) = (payload.clone(), connections.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let payload = p.clone();
+            tokio::spawn(async move {
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req| handle_good(req, payload.clone())),
+                    )
+                    .await;
+            });
+        }
+    });
+    let clients = ClientCache::default();
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["a.bin", "b.bin"] {
+        let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+        let path = run_http_download_tracked(
+            &[format!("http://{addr}/{name}")],
+            &tmp.path().to_string_lossy(),
+            name,
+            &options_with(vec![]),
+            total,
+            completed,
+            speed,
+            conns,
+            ct,
+            gl,
+            tl,
+            cc,
+            Arc::new(risuko_util::sync::Mutex::new(None)),
+            &MirrorTracker::default(),
+            &clients,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), *payload);
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_silent_connection_does_not_hold_up_the_end_of_a_download() {
+    let payload = Arc::new(make_payload());
+    let served = payload.clone();
+    let stalled = Arc::new(AtomicU32::new(0));
+    let addr = raw_server(move |_, head, mut stream| {
+        let (payload, stalled) = (served.clone(), stalled.clone());
+        async move {
+            let first_piece = matches!(requested_range(&head), Some((0, Some(end))) if end > 0);
+            if first_piece && stalled.fetch_add(1, Ordering::SeqCst) == 0 {
+                send_range(&mut stream, &payload, &head, true, 1000).await;
+                std::future::pending::<()>().await;
+            }
+            send_range(&mut stream, &payload, &head, true, usize::MAX).await;
+        }
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let uris = [format!("http://{addr}/file.bin")];
+    let options = options_with(vec![]);
+    let path = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        fetch_all(&uris, &dir, &options),
+    )
+    .await
+    .expect("the stalled piece should move to a new connection")
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), *payload);
+}
+
+#[tokio::test]
+async fn a_slow_connection_is_kept_when_the_link_takes_no_new_requests() {
+    let payload = Arc::new(make_payload());
+    let served = payload.clone();
+    let slow_since = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let refused = Arc::new(AtomicU32::new(0));
+    let seen = refused.clone();
+    let addr = raw_server(move |_, head, mut stream| {
+        let (payload, slow_since, refused) = (served.clone(), slow_since.clone(), seen.clone());
+        async move {
+            let slow = *slow_since.lock().unwrap();
+            if slow.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(2)) {
+                refused.fetch_add(1, Ordering::SeqCst);
+                let reply = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                let _ = stream.write_all(reply.as_bytes()).await;
+                return;
+            }
+            let range = requested_range(&head);
+            if let (None, Some((0, Some(end)))) = (slow, range.filter(|r| r.1 != Some(0))) {
+                *slow_since.lock().unwrap() = Some(std::time::Instant::now());
+                send_range(&mut stream, &payload, &head, true, 1000).await;
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                let _ = stream.write_all(&payload[1000..=end]).await;
+                return;
+            }
+            send_range(&mut stream, &payload, &head, true, usize::MAX).await;
+        }
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = fetch_all(
+        &[format!("http://{addr}/file.bin")],
+        &tmp.path().to_string_lossy(),
+        &options_with(vec![("max-worker-retries", json!("1"))]),
+    )
+    .await
+    .expect("the open connection still delivers the rest");
+    assert_eq!(std::fs::read(path).unwrap(), *payload);
+    assert_eq!(refused.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_pause_during_verification_keeps_the_part() {
+    const PIECE: u64 = 16 * 1024 * 1024;
+    // Large and slow to hash, so the pause lands inside the verification
+    const LEN: u64 = 16 * PIECE;
+    let addr = serve_with(|_| {
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header("Content-Range", format!("bytes 0-0/{LEN}"))
+            .header("ETag", "\"v1\"")
+            .body(Full::new(Bytes::from_static(b"\0")))
+            .unwrap()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_string_lossy().to_string();
+    let part = tmp.path().join("out.bin.part");
+    std::fs::File::create(&part).unwrap().set_len(LEN).unwrap();
+    let pieces: Vec<Value> = (0..16).map(|i| json!({ "i": i, "c": PIECE })).collect();
+    let sidecar_path = tmp.path().join(format!("out.bin.part{CHUNK_META_SUFFIX}"));
+    let sidecar = json!({
+        "version": 2,
+        "content_length": LEN,
+        "piece_size": PIECE,
+        "etag": "\"v1\"",
+        "pieces": pieces,
+    });
+    std::fs::write(&sidecar_path, sidecar.to_string()).unwrap();
+    let options = options_with(vec![
+        ("checksum", json!(format!("md5={}", "0".repeat(32)))),
+        ("file-allocation", json!("none")),
+    ]);
+    let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+    let (pause, done) = (ct.clone(), completed.clone());
+    let worker = tokio::spawn(async move {
+        run_http_download_multi(
+            &[format!("http://{addr}/file.bin")],
+            &dir,
+            "out.bin",
+            &options,
+            total,
+            completed,
+            speed,
+            conns,
+            ct,
+            gl,
+            tl,
+            cc,
+            Arc::new(risuko_util::sync::Mutex::new(None)),
+        )
+        .await
+    });
+    while done.load(Ordering::Relaxed) < LEN {
+        assert!(!worker.is_finished());
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    pause.cancel();
+
+    let error = worker.await.unwrap().unwrap_err();
+
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(sidecar_path.exists());
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), LEN);
+    assert!(!tmp.path().join("out.bin").exists());
 }
