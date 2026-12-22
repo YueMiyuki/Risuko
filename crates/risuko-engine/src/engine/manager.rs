@@ -580,6 +580,9 @@ fn apply_task_patch(
             refresh_persisted_file_paths(task);
         }
     }
+    if path_changed || primary_uri_changed {
+        task.missing_parts = false;
+    }
 
     let mut tracker_urls_to_add = Vec::new();
     if !normalized_trackers.is_empty() {
@@ -4745,20 +4748,22 @@ impl TaskManager {
 
         let counters = Counters::new(0, 1);
 
-        let (dest_tx, mut dest_rx) = tokio::sync::watch::channel(String::new());
+        let (state_tx, mut state_rx) = tokio::sync::watch::channel(media::MediaState::default());
 
-        let tasks_name = tasks.clone();
-        let gid_name = gid.clone();
-        tokio::spawn(async move {
-            while dest_rx.changed().await.is_ok() {
-                let dest = dest_rx.borrow().clone();
-                if dest.is_empty() {
+        let tasks_state = tasks.clone();
+        let gid_state = gid.clone();
+        let state_writer = tokio::spawn(async move {
+            while state_rx.changed().await.is_ok() {
+                let state = state_rx.borrow().clone();
+                let mut guard = tasks_state.write().await;
+                let Some(task) = guard.iter_mut().find(|t| t.gid == gid_state) else {
                     continue;
-                }
-                let mut guard = tasks_name.write().await;
-                if let Some(t) = guard.iter_mut().find(|t| t.gid == gid_name) {
-                    if let Some(f) = t.files.get_mut(0) {
-                        f.path = dest;
+                };
+                // Kept across a pause: yt-dlp does not report the part again when it resumes
+                task.missing_parts |= state.missing_parts;
+                if !state.destination.is_empty() {
+                    if let Some(f) = task.files.get_mut(0) {
+                        f.path = state.destination;
                     }
                 }
             }
@@ -4803,9 +4808,10 @@ impl TaskManager {
                 c.speed,
                 c.connections,
                 c.cancel_token,
-                dest_tx,
+                state_tx,
             )
             .await;
+            let _ = state_writer.await;
 
             finish_task(
                 &tasks,
@@ -4818,12 +4824,10 @@ impl TaskManager {
                 download_result,
                 |_| {},
                 |task, path| {
-                    if let Ok(metadata) = std::fs::metadata(path) {
-                        let file_size = metadata.len();
-                        task.completed_length = file_size;
-                        if task.total_length == 0 {
-                            task.total_length = file_size;
-                        }
+                    // yt-dlp only estimates the size of a stream
+                    if let Some(file) = std::fs::metadata(path).ok().filter(|m| m.is_file()) {
+                        task.completed_length = file.len();
+                        task.total_length = file.len();
                     }
                     task.completed_length
                 },
@@ -16156,6 +16160,24 @@ mod tests {
         let other = vec!["https://c.test/f".into(), "https://d.test/f".into()];
         apply_task_patch(&mut task, Some(other), None, None, &[], None);
         assert!(task.mirror_progress.is_empty());
+    }
+
+    #[test]
+    fn missing_parts_are_forgotten_only_when_an_edit_starts_a_new_file() {
+        let mut task = make_task("v", TaskStatus::Paused);
+        task.uris = vec!["https://a.test/watch".into()];
+        task.missing_parts = true;
+        let limit = Map::from_iter([("max-download-limit".to_string(), Value::from("1M"))]);
+        apply_task_patch(&mut task, None, None, None, &[], Some(limit));
+        assert!(task.missing_parts);
+
+        apply_task_patch(&mut task, None, Some("/elsewhere".into()), None, &[], None);
+        assert!(!task.missing_parts);
+
+        task.missing_parts = true;
+        let other = vec!["https://a.test/other".into()];
+        apply_task_patch(&mut task, Some(other), None, None, &[], None);
+        assert!(!task.missing_parts);
     }
 
     #[tokio::test]

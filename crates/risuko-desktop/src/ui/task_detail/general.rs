@@ -414,12 +414,10 @@ fn append_optional_general_rows(
             cx,
         ));
     }
-    if let Some(warn) = &task.usenet_warning {
-        let key = format!("task.usenet-warning-{warn}");
-        let label = t.t(&key);
+    if let Some(warning) = &task.warning {
         info = info.child(kv_row(
             t.t("task.task-warning"),
-            if label == key { warn.clone() } else { label },
+            warning.details(t),
             false,
             None,
             palette,

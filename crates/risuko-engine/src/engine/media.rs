@@ -155,6 +155,32 @@ async fn ensure_yt_dlp() -> Result<&'static str, String> {
         .map(String::as_str)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaState {
+    pub destination: String,
+    pub missing_parts: bool,
+}
+
+fn no_quiet_args(version: &str) -> &'static [&'static str] {
+    // versions before this one exit on the unknown option
+    if version < "2023.06.21" {
+        return &[];
+    }
+    // --print would otherwise hide the lines that report a skipped part
+    &["--no-quiet"]
+}
+
+fn reports_skipped_part(line: &str) -> bool {
+    line.strip_prefix("[download] ")
+        .and_then(|rest| rest.strip_suffix(" ..."))
+        .and_then(|rest| rest.rsplit_once("Skipping fragment "))
+        .is_some_and(|(reason, index)| {
+            (reason.is_empty() || reason.ends_with("; "))
+                && !index.is_empty()
+                && index.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 fn retry_sleep_args(version: &str) -> &'static [&'static str] {
     // versions before this one exit on the unknown option
     if version < "2022.06.22" {
@@ -471,7 +497,7 @@ pub async fn run_media_download(
     speed: Arc<AtomicU64>,
     connections: Arc<AtomicU32>,
     cancel_token: CancellationToken,
-    dest_tx: watch::Sender<String>,
+    state: watch::Sender<MediaState>,
 ) -> Result<PathBuf, String> {
     if !is_http_media_url(url) {
         return Err("Media URL must use http or https".to_string());
@@ -481,6 +507,7 @@ pub async fn run_media_download(
     let ffmpeg = find_ffmpeg().await;
     let (mut cmd, _home) =
         media_download_command(url, dir, out, options, global_rate_limit, ffmpeg.as_deref())?;
+    cmd.args(no_quiet_args(version));
     cmd.args(retry_sleep_args(version));
     cmd.arg("--").arg(url);
     cmd.stdout(std::process::Stdio::piped());
@@ -540,7 +567,7 @@ pub async fn run_media_download(
                             let path_str = rest.trim().to_string();
                             if !path_str.is_empty() {
                                 last_path = Some(PathBuf::from(&path_str));
-                                let _ = dest_tx.send(path_str);
+                                state.send_modify(|state| state.destination = path_str);
                             }
                         } else if let Some(rest) = trimmed.strip_prefix("__YTPATH__") {
                             let path_str = rest.trim();
@@ -575,12 +602,9 @@ pub async fn run_media_download(
                                 }
                             }
                         }
-                        else if let Some(rest) = trimmed.strip_prefix("[download] Destination: ") {
-                            let path_str = rest.trim().to_string();
-                            if !path_str.is_empty() {
-                                last_path = Some(PathBuf::from(&path_str));
-                                let _ = dest_tx.send(path_str);
-                            }
+                        else if reports_skipped_part(trimmed) {
+                            tracing::warn!("yt-dlp left out a part: {trimmed}");
+                            state.send_modify(|state| state.missing_parts = true);
                         }
                     }
                     Ok(None) => break,
@@ -1178,6 +1202,33 @@ mod tests {
             );
         }
         assert!(retry_sleep_args("2022.04.08").is_empty());
+    }
+
+    #[test]
+    fn yt_dlp_reports_skipped_parts_where_it_can() {
+        assert_eq!(no_quiet_args("2023.06.21"), ["--no-quiet"]);
+        assert_eq!(no_quiet_args("2026.08.19.232811"), ["--no-quiet"]);
+        assert!(no_quiet_args("2023.03.04").is_empty());
+    }
+
+    #[test]
+    fn only_a_skipped_part_counts_as_missing() {
+        for line in [
+            "[download] Skipping fragment 5 ...",
+            "[download] fragment not found; Skipping fragment 12 ...",
+            "[download] [Errno 2] No such file or directory: 'a.mp4.part-Frag3'; Skipping fragment 3 ...",
+        ] {
+            assert!(reports_skipped_part(line), "{line}");
+        }
+        for line in [
+            "[download] Destination: /videos/Skipping fragment 5.mp4",
+            "[download] Destination: /videos/Skipping fragment 5 ...",
+            "[download] Got error: HTTP Error 404: Not Found. Retrying fragment 5 (1/10)...",
+            "Skipping fragment 5 ...",
+            "[download] Skipping fragment  ...",
+        ] {
+            assert!(!reports_skipped_part(line), "{line}");
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ const POLL_KEYS: &[&str] = &[
     "downloadSpeed",
     "uploadSpeed",
     "errorMessage",
+    "missingParts",
 ];
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -71,6 +72,9 @@ pub async fn watch_download(
                 if !json_output {
                     println!();
                     print_summary(&name, total, start.elapsed());
+                    if missing_parts(&status) {
+                        println!("  {MISSING_PARTS}");
+                    }
                 }
                 return Ok(());
             }
@@ -100,6 +104,12 @@ pub async fn watch_download(
 
 fn print_due(last: Option<(Instant, &str)>, now: Instant, status: &str) -> bool {
     last.is_none_or(|(at, printed)| printed != status || now.duration_since(at) >= POLL_INTERVAL)
+}
+
+pub const MISSING_PARTS: &str = "Some parts are missing: the server did not send them";
+
+pub fn missing_parts(status: &Value) -> bool {
+    status.get("missingParts").and_then(Value::as_bool) == Some(true)
 }
 
 pub fn parse_num(val: &Value, key: &str) -> u64 {

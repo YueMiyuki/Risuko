@@ -73,6 +73,8 @@ pub enum CoreEvent {
         name: String,
         folder_path: Option<String>,
         seeded: bool,
+        #[serde(default)]
+        missing_parts: bool,
     },
     DownloadPaused {
         gid: String,
@@ -1090,20 +1092,21 @@ impl RuntimePolicies {
                             return;
                         }
                     }
-                    let (name, folder, final_path, info_hash) = finalize_completed_task(&gid).await;
+                    let finished = finalize_completed_task(&gid).await;
                     this.save_after_task_end().await;
                     this.spawn_completion_script(
                         &rt_handle,
                         gid.clone(),
-                        final_path,
-                        info_hash,
+                        finished.path,
+                        finished.info_hash,
                         "complete",
                     );
                     this.emit(CoreEvent::DownloadComplete {
                         gid: gid.clone(),
-                        name,
-                        folder_path: folder,
+                        name: finished.name,
+                        folder_path: finished.folder,
                         seeded: is_bt_event && seeded,
+                        missing_parts: finished.missing_parts,
                     });
                     this.notify_task_list_changed(&rt_handle);
                     if !is_bt_event {
@@ -1670,9 +1673,22 @@ async fn fetch_task_name(gid: &str) -> Option<String> {
     Some(task_display_name(&task, gid))
 }
 
-async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, String) {
+#[derive(Default)]
+struct FinishedTask {
+    name: String,
+    folder: Option<String>,
+    path: String,
+    info_hash: String,
+    missing_parts: bool,
+}
+
+async fn finalize_completed_task(gid: &str) -> FinishedTask {
+    let unknown = || FinishedTask {
+        name: gid.to_string(),
+        ..Default::default()
+    };
     let Some(mgr) = engine::get_manager().await else {
-        return (gid.to_string(), None, String::new(), String::new());
+        return unknown();
     };
     let Ok(task) = mgr
         .tell_status(
@@ -1682,11 +1698,12 @@ async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, 
                 "files".into(),
                 "bittorrent".into(),
                 "infoHash".into(),
+                "missingParts".into(),
             ],
         )
         .await
     else {
-        return (gid.to_string(), None, String::new(), String::new());
+        return unknown();
     };
     let dir = task.get("dir").and_then(Value::as_str).map(str::to_string);
     let info_hash = task
@@ -1702,14 +1719,19 @@ async fn finalize_completed_task(gid: &str) -> (String, Option<String>, String, 
             }
         }
     }
-    let final_path = engine::task_path_from_status(&task, true);
-    let name = task_display_name(&task, gid);
-    let folder = if !final_path.is_empty() {
-        Some(final_path.clone())
-    } else {
+    let path = engine::task_path_from_status(&task, true);
+    let folder = if path.is_empty() {
         dir
+    } else {
+        Some(path.clone())
     };
-    (name, folder, final_path, info_hash)
+    FinishedTask {
+        name: task_display_name(&task, gid),
+        folder,
+        path,
+        info_hash,
+        missing_parts: task.get("missingParts").and_then(Value::as_bool) == Some(true),
+    }
 }
 
 async fn fetch_error_details(

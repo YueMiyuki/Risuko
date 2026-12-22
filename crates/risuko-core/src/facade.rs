@@ -1156,6 +1156,7 @@ impl RisukoCore {
             "mirrors",
             "errorCode",
             "errorMessage",
+            "missingParts",
             "createdAt",
             "completedAt",
             "startAt",

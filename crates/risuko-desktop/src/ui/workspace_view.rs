@@ -47,7 +47,7 @@ use super::dialogs::schedule::{MissedScheduleDialogView, ScheduleDialogView};
 use super::health_view::HealthView;
 use super::log_inspector::LogInspectorView;
 use super::model::{
-    parse_snapshot, AppMenuMode, BackgroundRefreshMode, DeleteConfirm, DesktopConfig,
+    parse_snapshot, AppMenuMode, BackgroundRefreshMode, Completion, DeleteConfirm, DesktopConfig,
     SidebarLayout, SpeedometerMode, TaskItem, TaskStatus, TaskToggleOp, TaskViewState,
 };
 use super::motion::{modal_presence, overlay_opacity, page_swap};
@@ -982,8 +982,14 @@ impl WorkspaceView {
             } => {
                 self.handle_external_pause(gid, window, cx);
             }
-            CoreEvent::DownloadComplete { name, seeded, .. } => {
-                self.notify_download_complete(&name, seeded, window, cx);
+            CoreEvent::DownloadComplete {
+                name,
+                seeded,
+                missing_parts,
+                ..
+            } => {
+                let completion = Completion::new(seeded, missing_parts);
+                self.notify_download_complete(&name, completion, window, cx);
             }
             CoreEvent::DownloadError {
                 gid,
@@ -994,16 +1000,13 @@ impl WorkspaceView {
                 ..
             } => {
                 if !will_retry {
-                    self.handle_download_error(
-                        DownloadErrorNotice {
-                            gid,
-                            name,
-                            error_code,
-                            error_message,
-                        },
-                        window,
-                        cx,
-                    );
+                    let notice = DownloadErrorNotice {
+                        gid,
+                        name,
+                        error_code,
+                        error_message,
+                    };
+                    self.handle_download_error(notice, window, cx);
                 }
                 self.refresh_tasks(window, cx);
             }
@@ -1021,17 +1024,14 @@ impl WorkspaceView {
                 task_name,
                 retried,
             } => {
-                self.open_cloudflare_dialog(
-                    CloudflareSpec {
-                        gid,
-                        host,
-                        url,
-                        task_name,
-                        retried,
-                    },
-                    window,
-                    cx,
-                );
+                let spec = CloudflareSpec {
+                    gid,
+                    host,
+                    url,
+                    task_name,
+                    retried,
+                };
+                self.open_cloudflare_dialog(spec, window, cx);
             }
             CoreEvent::ScriptApprovalRequired { command, args, .. } => {
                 self.open_modal(ActiveModal::ScriptApproval { command, args }, cx);
@@ -1076,22 +1076,28 @@ impl WorkspaceView {
     fn notify_download_complete(
         &mut self,
         name: &str,
-        seeded: bool,
+        completion: Completion,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let t = self.core.i18n();
-        let key = if seeded {
-            "task.bt-download-complete-message"
-        } else {
-            "task.download-complete-message"
-        };
-        let mut text = t.t_args(key, &[("taskName", name)]);
-        if seeded {
-            text.push('\n');
-            text.push_str(&t.t("task.bt-download-complete-tips"));
+        let message = |key| t.t_args(key, &[("taskName", name)]);
+        match completion {
+            Completion::Whole => {
+                toast::success(message("task.download-complete-message"), window, cx);
+            }
+            Completion::MissingParts => {
+                toast::warning(message("task.missing-parts-message"), window, cx);
+            }
+            Completion::Seeding => {
+                let text = format!(
+                    "{}\n{}",
+                    message("task.bt-download-complete-message"),
+                    t.t("task.bt-download-complete-tips")
+                );
+                toast::success(text, window, cx);
+            }
         }
-        toast::success(text, window, cx);
         self.refresh_tasks(window, cx);
     }
 

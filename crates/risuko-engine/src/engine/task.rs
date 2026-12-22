@@ -116,6 +116,7 @@ impl RpcKeyMask {
     const USENET_REPAIR_FAILURE: u64 = 1 << 35;
     const CHUNK_PROGRESS: u64 = 1 << 36;
     const MIRRORS: u64 = 1 << 37;
+    const MISSING_PARTS: u64 = 1 << 38;
 
     pub fn from_keys(keys: &[String]) -> Self {
         if keys.is_empty() {
@@ -162,6 +163,7 @@ impl RpcKeyMask {
                 "usenetRepairFailure" => Self::USENET_REPAIR_FAILURE,
                 "chunkProgress" => Self::CHUNK_PROGRESS,
                 "mirrors" => Self::MIRRORS,
+                "missingParts" => Self::MISSING_PARTS,
                 _ => 0,
             };
         }
@@ -404,6 +406,8 @@ pub struct DownloadTask {
     pub files: Vec<DownloadFile>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing_parts: bool,
     pub options: Map<String, Value>,
     #[serde(default)]
     pub tag: Option<String>,
@@ -904,6 +908,9 @@ impl DownloadTask {
                 m.insert("errorMessage".into(), Value::String(msg.clone()));
             }
         }
+        if mask.has(RpcKeyMask::MISSING_PARTS) && self.missing_parts {
+            m.insert("missingParts".into(), Value::Bool(true));
+        }
 
         if mask.has(RpcKeyMask::CREATED_AT) {
             m.insert(
@@ -1218,6 +1225,21 @@ mod tests {
                 "status": "active"
             }])
         );
+    }
+
+    #[test]
+    fn missing_parts_are_saved_and_listed_only_when_there_are_some() {
+        let mut task = DownloadTask::default();
+        assert!(task.to_rpc_status(&[]).get("missingParts").is_none());
+        assert!(!serde_json::to_string(&task)
+            .unwrap()
+            .contains("missing_parts"));
+
+        task.missing_parts = true;
+        let saved = serde_json::to_string(&task).unwrap();
+        let restored: DownloadTask = serde_json::from_str(&saved).unwrap();
+        let status = restored.to_rpc_status(&["missingParts".to_string()]);
+        assert_eq!(status, json!({ "missingParts": true }));
     }
 
     #[test]

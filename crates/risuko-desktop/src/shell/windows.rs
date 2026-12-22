@@ -20,7 +20,7 @@ use crate::shell::{
 };
 use crate::ui::clip_prompt_view::ClipPromptView;
 use crate::ui::flyout_view::FlyoutView;
-use crate::ui::model::{DesktopConfig, NotifyMode, ProgressBarMode, SpeedometerMode};
+use crate::ui::model::{Completion, DesktopConfig, NotifyMode, ProgressBarMode, SpeedometerMode};
 use crate::ui::toast;
 use crate::ui::workspace_view::WorkspaceView;
 use crate::ui::{run_on_core, spawn_on_core};
@@ -381,7 +381,7 @@ fn handle_download_complete_shell(
     core: &Arc<RisukoCore>,
     name: &str,
     folder_path: Option<&String>,
-    seeded: bool,
+    completion: Completion,
     cx: &mut App,
 ) {
     if let Some(path) = folder_path {
@@ -391,13 +391,16 @@ fn handle_download_complete_shell(
         return;
     }
     let t = core.i18n();
-    let (title, body) = if seeded {
-        (
+    let (title, body) = match completion {
+        Completion::Whole => (t.t("task.download-complete-notify"), name.to_string()),
+        Completion::MissingParts => (
+            t.t("task.download-complete-notify"),
+            format!("{name}\n{}", t.t("task.missing-parts")),
+        ),
+        Completion::Seeding => (
             t.t("task.bt-download-complete-notify"),
             format!("{name}\n{}", t.t("task.bt-download-complete-tips")),
-        )
-    } else {
-        (t.t("task.download-complete-notify"), name.to_string())
+        ),
     };
     os_services::show_os_notification(core, title, body, folder_path.cloned(), cx);
 }
@@ -457,9 +460,11 @@ fn handle_app_core_event(core: &Arc<RisukoCore>, ev: CoreEvent, cx: &mut App) {
             ref name,
             ref folder_path,
             seeded,
+            missing_parts,
             ..
         } => {
-            handle_download_complete_shell(core, name, folder_path.as_ref(), seeded, cx);
+            let completion = Completion::new(seeded, missing_parts);
+            handle_download_complete_shell(core, name, folder_path.as_ref(), completion, cx);
             with_main_workspace(core, false, cx, |ws, window, cx| {
                 ws.handle_ui_core_event(ev, window, cx);
             });

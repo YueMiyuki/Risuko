@@ -4,7 +4,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use risuko_engine::engine::media::run_media_download;
+use risuko_engine::engine::media::{run_media_download, MediaState};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const FAKE_YT_DLP: &str = r#"#!/bin/sh
@@ -15,6 +16,12 @@ case "$last" in
     case "$*" in *"--retry-sleep fragment:"*) ;; *) exit 1 ;; esac
     printf '__YTDEST__/videos/Caf\351.mp4\r\n'
     printf 'warning: \351\n' >&2 ;;
+  */gap)
+    case "$*" in *" --no-quiet "*) ;; *) exit 1 ;; esac
+    echo '__YTDEST__/videos/a.mp4'
+    echo '[download] Destination: /videos/a.f137.mp4'
+    echo '[download] fragment not found; Skipping fragment 3 ...'
+    echo '__YTPATH__/videos/a.mkv' ;;
   */orphan)
     set -m
     sleep 30 &
@@ -40,7 +47,7 @@ fn install_fake_yt_dlp() {
 async fn download(
     url: &str,
     token: CancellationToken,
-    destination: tokio::sync::watch::Sender<String>,
+    state: watch::Sender<MediaState>,
 ) -> Result<std::path::PathBuf, String> {
     run_media_download(
         url,
@@ -53,7 +60,7 @@ async fn download(
         Arc::default(),
         Arc::default(),
         token,
-        destination,
+        state,
     )
     .await
 }
@@ -61,21 +68,35 @@ async fn download(
 #[tokio::test]
 async fn output_that_is_not_utf8_does_not_end_the_download() {
     install_fake_yt_dlp();
-    let (destination, _) = tokio::sync::watch::channel(String::new());
-    let path = download(
-        "http://127.0.0.1:9/latin1",
-        CancellationToken::new(),
-        destination,
-    )
-    .await
-    .unwrap();
+    let (state, seen) = watch::channel(MediaState::default());
+    let path = download("http://127.0.0.1:9/latin1", CancellationToken::new(), state)
+        .await
+        .unwrap();
     assert_eq!(path, std::path::PathBuf::from("/videos/Caf\u{fffd}.mp4"));
+    assert!(!seen.borrow().missing_parts);
+}
+
+#[tokio::test]
+async fn a_part_yt_dlp_leaves_out_is_reported_and_the_file_is_kept() {
+    install_fake_yt_dlp();
+    let (state, seen) = watch::channel(MediaState::default());
+    let path = download("http://127.0.0.1:9/gap", CancellationToken::new(), state)
+        .await
+        .unwrap();
+    assert_eq!(path, std::path::PathBuf::from("/videos/a.mkv"));
+    assert_eq!(
+        *seen.borrow(),
+        MediaState {
+            destination: "/videos/a.mp4".into(),
+            missing_parts: true,
+        }
+    );
 }
 
 #[tokio::test]
 async fn pausing_returns_while_another_process_still_holds_the_pipes() {
     install_fake_yt_dlp();
-    let (destination, mut started) = tokio::sync::watch::channel(String::new());
+    let (state, mut started) = watch::channel(MediaState::default());
     let token = CancellationToken::new();
     let stop = token.clone();
     tokio::spawn(async move {
@@ -84,7 +105,7 @@ async fn pausing_returns_while_another_process_still_holds_the_pipes() {
     });
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        download("http://127.0.0.1:9/orphan", token, destination),
+        download("http://127.0.0.1:9/orphan", token, state),
     )
     .await
     .expect("a pause must not wait for a process that survived it");

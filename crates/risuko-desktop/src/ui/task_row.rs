@@ -24,7 +24,7 @@ use risuko_core::utils::format::{
 
 use super::action::{Dispatch, TaskMove, WorkspaceAction};
 use super::model::{
-    format_epoch_local, MirrorItem, RowDoubleClick, TaskItem, TaskStatus, TaskToggleOp,
+    format_epoch_local, MirrorItem, RowDoubleClick, TaskItem, TaskStatus, TaskToggleOp, TaskWarning,
 };
 use super::motion::{directional_icon, inline_presence, pulsing_dot, smooth_f32};
 use super::shared_element::RowGeometry;
@@ -463,6 +463,14 @@ fn render_meta_line(
     }
     if let Some(err) = task.display_error_message(t) {
         left = left.child(div().text_color(palette.danger).truncate().child(err));
+    }
+    if task.warning == Some(TaskWarning::MissingParts) {
+        left = left.child(
+            div()
+                .text_color(palette.warning)
+                .truncate()
+                .child(t.t("task.missing-parts")),
+        );
     }
 
     h_flex()
