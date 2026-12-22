@@ -5612,12 +5612,15 @@ impl TaskManager {
             let moved = tokio::task::spawn_blocking({
                 let (data, merged) = (data.clone(), merged.clone());
                 move || {
+                    let Ok(meta) = risuko_bt::parse_torrent(&data) else {
+                        return 0;
+                    };
                     let renamed = if seeds_in_place(&merged) {
                         0
                     } else {
-                        torrent::adopt_legacy_disk_names(&data, &merged)
+                        torrent::adopt_legacy_disk_names(&meta, &merged)
                     };
-                    renamed + torrent::adopt_stripped_v2_layout(&data, &merged)
+                    renamed + torrent::adopt_stripped_v2_layout(&meta, &merged)
                 }
             })
             .await

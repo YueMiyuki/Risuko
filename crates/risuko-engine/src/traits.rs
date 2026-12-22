@@ -200,7 +200,7 @@ pub fn write_file_atomically_with(
     })?;
     file.write_all(data)
         .map_err(|e| format!("Failed to write temporary file for {}: {e}", path.display()))?;
-    file.sync_all()
+    risuko_util::sync_all(&file)
         .map_err(|e| format!("Failed to sync temporary file for {}: {e}", path.display()))?;
     drop(file);
     prepare(&guard.path)?;
@@ -222,7 +222,7 @@ pub fn write_file_atomically_with(
     }
 
     if let Ok(directory) = std::fs::File::open(parent) {
-        let _ = directory.sync_all();
+        let _ = risuko_util::sync_all(&directory);
     }
     Ok(())
 }

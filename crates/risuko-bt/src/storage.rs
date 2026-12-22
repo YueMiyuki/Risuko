@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -47,6 +47,11 @@ const MAX_OPEN_HANDLES: usize = 64;
 const HANDLE_BUDGET_FLOOR: usize = 8;
 const EVICTION_MARGIN: usize = 16;
 const EVICTION_PASSES: usize = 2;
+const MAX_SPANS_PER_JOB: usize = 32;
+const SYNC_JOBS: usize = 32;
+const GROW_STEP: u64 = 64 * 1024 * 1024;
+const MAX_GROW_STEP: u64 = 4 * GROW_STEP;
+const SLOW_GROW_STEP: std::time::Duration = std::time::Duration::from_millis(500);
 
 static HANDLE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CACHED_HANDLES: AtomicUsize = AtomicUsize::new(0);
@@ -191,9 +196,8 @@ fn evict_globally_oldest(
                 .slots
                 .lock()
                 .iter()
-                .enumerate()
-                .filter(|(idx, _)| Some(*idx) != kept)
-                .filter_map(|(idx, slot)| slot.as_ref().map(|slot| (slot.used, c, idx))),
+                .filter(|(&idx, _)| Some(idx) != kept)
+                .map(|(&idx, slot)| (slot.used, c, idx)),
         );
     }
     if candidates.len() > count {
@@ -209,9 +213,8 @@ fn evict_globally_oldest(
             let taken: Vec<HandleSlot> = victims
                 .iter()
                 .filter_map(|&(used, _, idx)| {
-                    let slot = slots.get_mut(idx)?;
-                    if slot.as_ref()?.used == used {
-                        slot.take()
+                    if slots.get(&idx)?.used == used {
+                        slots.remove(&idx)
                     } else {
                         None
                     }
@@ -247,7 +250,9 @@ struct HandleSlot {
     _counted: Arc<CountedHandle>,
 }
 
-type HandleCache = Mutex<Vec<Option<HandleSlot>>>;
+type HandleCache = Mutex<HashMap<usize, HandleSlot>>;
+type Span = (usize, u64, usize, usize);
+type SpanJob = (Arc<std::fs::File>, u64, usize, usize);
 
 fn next_tick() -> u64 {
     HANDLE_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -258,6 +263,9 @@ static FAILED_FLUSH_PATHS: std::sync::LazyLock<Mutex<HashSet<PathBuf>>> =
 
 #[cfg(test)]
 pub(crate) static FAIL_SYNC_UNDER: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) static HOLD_PREPARE_UNDER: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 pub const PARTS_DIR: &str = ".risuko-parts";
 
@@ -272,11 +280,12 @@ pub struct FilesystemStorage {
     owned_files: Arc<Mutex<Vec<bool>>>,
     handles: Arc<HandleCache>,
     parts_dir: Option<PathBuf>,
-    shadowed: Mutex<Vec<bool>>,
+    shadowed: Arc<Mutex<Vec<bool>>>,
     shadow_handles: Arc<HandleCache>,
     unsynced: Arc<UnsyncedPaths>,
     quota: HandleQuota,
-    io_gate: tokio::sync::RwLock<()>,
+    io_gate: Arc<tokio::sync::RwLock<()>>,
+    prepare_epoch: Arc<AtomicUsize>,
     dirty: std::sync::atomic::AtomicBool,
     flush_failed: std::sync::atomic::AtomicBool,
     read_cache: super::read_cache::ReadCache,
@@ -299,8 +308,8 @@ impl FilesystemStorage {
     fn with_quota(info: &ValidatedTorrentMetaV1Info, root: &Path, quota: HandleQuota) -> Self {
         let layout = FileSet::from_meta(info, root);
         let files = layout.files().len();
-        let handles = Arc::new(Mutex::new(vec![None; files]));
-        let shadow_handles = Arc::new(Mutex::new(vec![None; files]));
+        let handles = Arc::new(HandleCache::default());
+        let shadow_handles = Arc::new(HandleCache::default());
         let unsynced = Arc::new(Mutex::new(HashSet::new()));
         quota.register([&handles, &shadow_handles], &unsynced);
         Self {
@@ -310,11 +319,12 @@ impl FilesystemStorage {
             owned_files: Arc::new(Mutex::new(vec![false; files])),
             handles,
             parts_dir: None,
-            shadowed: Mutex::new(vec![false; files]),
+            shadowed: Arc::new(Mutex::new(vec![false; files])),
             shadow_handles,
             unsynced,
             quota,
-            io_gate: tokio::sync::RwLock::new(()),
+            io_gate: Arc::default(),
+            prepare_epoch: Arc::default(),
             dirty: std::sync::atomic::AtomicBool::new(false),
             flush_failed: std::sync::atomic::AtomicBool::new(false),
             read_cache: super::read_cache::ReadCache::default(),
@@ -466,7 +476,7 @@ impl FilesystemStorage {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         copied.map_err(|e| io::Error::other(e.to_string()))??;
         self.shadowed.lock()[idx] = false;
-        self.shadow_handles.lock()[idx] = None;
+        self.shadow_handles.lock().remove(&idx);
         self.queue_evicted_targets(&target);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         let parts_dir = self.parts_dir.clone();
@@ -559,32 +569,32 @@ impl FilesystemStorage {
         if end > total {
             return Err(StorageError::OutOfRange { offset, total });
         }
-        let spans: Vec<_> = self.layout.spans_for(offset, buf.len() as u64).collect();
+        let (spans, _) = self.split_spans(offset, buf.len() as u64);
         if spans.is_empty() {
             return Ok(());
         }
         let _shared = self.io_gate.read().await;
-        let mut jobs = Vec::with_capacity(spans.len());
-        let mut targets = Vec::with_capacity(spans.len());
-        let mut cursor = 0usize;
-        for span in spans {
-            let len = span.len as usize;
-            if self.is_padding(span.file_index) {
-                cursor += len;
-                continue;
+        let mut result = Ok(());
+        for group in spans.chunks(MAX_SPANS_PER_JOB) {
+            result = self.write_spans(group, buf.clone()).await;
+            if result.is_err() {
+                break;
             }
-            let handle = self.span_handle(span.file_index, true).await?;
-            targets.push((span.file_index, Arc::clone(&handle)));
-            jobs.push((handle, span.file_offset, cursor, len));
-            cursor += len;
         }
-        if jobs.is_empty() {
-            return Ok(());
-        }
+        self.read_cache.invalidate_range(offset, buf.len() as u64);
+        result
+    }
+
+    async fn write_spans(&self, spans: &[Span], buf: bytes::Bytes) -> Result<(), StorageError> {
+        let jobs = self.open_spans(spans, true).await?;
+        let targets: Vec<_> = spans
+            .iter()
+            .zip(&jobs)
+            .map(|(span, job)| (span.0, Arc::clone(&job.0)))
+            .collect();
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         self.pause_at_write_hold().await;
-        let written = buf.len() as u64;
         let res = task::spawn_blocking(move || -> io::Result<()> {
             for (handle, file_offset, cursor, len) in jobs {
                 pwrite_all(&handle, file_offset, &buf[cursor..cursor + len])?;
@@ -594,9 +604,34 @@ impl FilesystemStorage {
         .await;
         self.queue_evicted_targets(&targets);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.read_cache.invalidate_range(offset, written);
         res.map_err(|e| io::Error::other(e.to_string()))??;
         Ok(())
+    }
+
+    fn split_spans(&self, offset: u64, len: u64) -> (Vec<Span>, Vec<(usize, usize)>) {
+        let mut data = Vec::new();
+        let mut pads = Vec::new();
+        let mut cursor = 0usize;
+        for span in self.layout.spans_for(offset, len) {
+            let n = span.len as usize;
+            if self.is_padding(span.file_index) {
+                pads.push((cursor, n));
+            } else {
+                data.push((span.file_index, span.file_offset, cursor, n));
+            }
+            cursor += n;
+        }
+        (data, pads)
+    }
+
+    // Callers take these a few at a time so a piece over tiny files cannot run out of descriptors
+    async fn open_spans(&self, spans: &[Span], write: bool) -> Result<Vec<SpanJob>, StorageError> {
+        let mut jobs = Vec::with_capacity(spans.len());
+        for &(idx, file_offset, cursor, len) in spans {
+            let handle = self.span_handle(idx, write).await?;
+            jobs.push((handle, file_offset, cursor, len));
+        }
+        Ok(jobs)
     }
 
     fn is_padding(&self, idx: usize) -> bool {
@@ -616,8 +651,7 @@ impl FilesystemStorage {
             };
             let cached = cache
                 .lock()
-                .get(*idx)
-                .and_then(Option::as_ref)
+                .get(idx)
                 .is_some_and(|slot| Arc::ptr_eq(&slot.file, handle));
             if !cached {
                 let path = shadow.unwrap_or_else(|| self.layout.files()[*idx].path.clone());
@@ -671,7 +705,7 @@ impl FilesystemStorage {
             .into_iter()
             .flat_map(|cache| {
                 let mut guard = cache.lock();
-                writable_handles(guard.iter_mut().filter_map(Option::take))
+                writable_handles(guard.drain().map(|(_, slot)| slot))
             })
             .collect();
         #[cfg(test)]
@@ -717,47 +751,49 @@ impl FilesystemStorage {
             self.remember_failed_flush();
             return Err(StorageError::Io(io::Error::other("injected sync failure")));
         }
-        let joins: Vec<_> = handles
+        let targets: Vec<Unsynced> = handles
             .into_iter()
-            .map(|handle| task::spawn_blocking(move || handle.sync_data()))
-            .chain(
-                evicted
-                    .into_iter()
-                    .map(|path| task::spawn_blocking(move || sync_path(&path))),
-            )
+            .map(Unsynced::Open)
+            .chain(evicted.into_iter().map(Unsynced::Evicted))
             .collect();
-        let mut first_error: Option<io::Error> = None;
-        for join in joins {
-            let res = join.await.map_err(|e| io::Error::other(e.to_string()));
-            if let Some(e) = res.and_then(|r| r).err() {
-                first_error.get_or_insert(e);
-            }
-        }
-        match first_error {
-            Some(e) => {
+        let synced = in_blocking_jobs(targets, SYNC_JOBS, |target| match target {
+            Unsynced::Open(file) => risuko_util::sync_data(&file),
+            Unsynced::Evicted(path) => sync_path(&path),
+        })
+        .await;
+        match synced {
+            Err(e) => {
                 self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
                 self.remember_failed_flush();
                 Err(StorageError::Io(e))
             }
-            None => Ok(()),
+            Ok(()) => Ok(()),
         }
     }
 
     #[cfg(test)]
     pub async fn preallocate(&self) -> Result<(), StorageError> {
-        self.preallocate_selected(None).await
+        self.preallocate_selected(None, false).await
+    }
+
+    // Aborting the task that prepares does not stop its blocking job, this does
+    pub async fn stop_preparing(&self) {
+        self.prepare_epoch.fetch_add(1, Ordering::SeqCst);
+        drop(self.io_gate.write().await);
     }
 
     pub async fn preallocate_selected(
         &self,
         selected: Option<&std::collections::HashSet<usize>>,
+        only_empty: bool,
     ) -> Result<(), StorageError> {
         let items: Vec<_> = self
             .layout
             .files()
             .iter()
             .enumerate()
-            .filter(|(idx, f)| !f.padding && selected.is_none_or(|set| set.contains(idx)))
+            .filter(|(_, f)| !f.padding && (!only_empty || f.length == 0))
+            .filter(|(idx, _)| selected.is_none_or(|set| set.contains(idx)))
             .map(|(idx, f)| {
                 #[cfg(unix)]
                 {
@@ -775,10 +811,35 @@ impl FilesystemStorage {
         let root = self.layout.root().to_path_buf();
         let allow_existing = self.allow_existing_files;
         let owned_files = Arc::clone(&self.owned_files);
+        let shadowed = Arc::clone(&self.shadowed);
+        let gate = Arc::clone(&self.io_gate);
+        let epoch = Arc::clone(&self.prepare_epoch);
+        let started = epoch.load(Ordering::SeqCst);
         task::spawn_blocking(move || -> io::Result<()> {
+            let stopped = || epoch.load(Ordering::SeqCst) != started;
             let mut created_dirs: std::collections::HashSet<std::path::PathBuf> =
                 std::collections::HashSet::new();
+            // Bounded so a failing test cannot leave this blocking thread spinning
+            #[cfg(test)]
+            for _ in 0..2000 {
+                let held = HOLD_PREPARE_UNDER
+                    .lock()
+                    .iter()
+                    .any(|dir| root.starts_with(dir));
+                if stopped() || !held {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             for (idx, path, target_len, _executable) in items {
+                // Shared with writes, so a selection change cannot land inside a step
+                let shared = gate.blocking_read();
+                if stopped() {
+                    break;
+                }
+                if shadowed.lock().get(idx) == Some(&true) {
+                    continue;
+                }
                 verify_no_symlink_components(&root, &path)?;
                 if let Some(parent) = path.parent() {
                     if !created_dirs.contains(parent) {
@@ -805,10 +866,8 @@ impl FilesystemStorage {
                     *slot = true;
                 }
                 mark_sparse(&file);
-                let current = file.metadata()?.len();
-                if current != target_len {
-                    file.set_len(target_len)?;
-                }
+                drop(shared);
+                resize_in_steps(&file, target_len, &gate, stopped)?;
                 #[cfg(unix)]
                 if _executable && target_len == 0 {
                     if let Err(e) = set_executable(&path) {
@@ -841,6 +900,7 @@ impl FilesystemStorage {
         offset: u64,
         len: usize,
         mut buf: Vec<u8>,
+        skip_holes: bool,
         verify: F,
     ) -> Result<(bool, Vec<u8>), StorageError>
     where
@@ -853,31 +913,40 @@ impl FilesystemStorage {
         if end > total {
             return Err(StorageError::OutOfRange { offset, total });
         }
-        let spans: Vec<_> = self.layout.spans_for(offset, len as u64).collect();
+        let (spans, pads) = self.split_spans(offset, len as u64);
+        // A piece over too many files for one job is always read
+        let skip_holes = skip_holes && (1..=MAX_SPANS_PER_JOB).contains(&spans.len());
         let _shared = self.io_gate.read().await;
-        let mut jobs = Vec::with_capacity(spans.len());
-        let mut pads = Vec::new();
-        let mut cursor = 0usize;
-        for span in spans {
-            let n = span.len as usize;
-            if self.is_padding(span.file_index) {
-                pads.push((cursor, n));
-            } else {
-                let handle = self.span_handle(span.file_index, false).await?;
-                jobs.push((handle, span.file_offset, cursor, n));
-            }
-            cursor += n;
+        let mut groups = spans.chunks(MAX_SPANS_PER_JOB);
+        let last = groups.next_back().unwrap_or_default();
+        for group in groups {
+            let jobs = self.open_spans(group, false).await?;
+            buf = task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+                if buf.len() < len {
+                    buf.resize(len, 0);
+                }
+                read_spans(&jobs, &mut buf)?;
+                Ok(buf)
+            })
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))??;
         }
+        let jobs = self.open_spans(last, false).await?;
         let out = task::spawn_blocking(move || -> io::Result<(bool, Vec<u8>)> {
+            if skip_holes
+                && jobs
+                    .iter()
+                    .all(|(file, offset, _, n)| is_hole(file, *offset, *n))
+            {
+                return Ok((false, buf));
+            }
             if buf.len() < len {
                 buf.resize(len, 0);
             }
             for (c, n) in pads {
                 buf[c..c + n].fill(0);
             }
-            for (handle, file_offset, cursor, n) in jobs {
-                pread_exact(&handle, file_offset, &mut buf[cursor..cursor + n])?;
-            }
+            read_spans(&jobs, &mut buf)?;
             let ok = verify(&buf[..len]);
             Ok((ok, buf))
         })
@@ -894,27 +963,25 @@ impl FilesystemStorage {
         if end > total {
             return Err(StorageError::OutOfRange { offset, total });
         }
-        let spans: Vec<_> = self.layout.spans_for(offset, len as u64).collect();
+        let (spans, _) = self.split_spans(offset, len as u64);
         let _shared = self.io_gate.read().await;
-        let mut jobs = Vec::with_capacity(spans.len());
-        let mut cursor = 0usize;
-        for span in spans {
-            let n = span.len as usize;
-            if !self.is_padding(span.file_index) {
-                let handle = self.span_handle(span.file_index, false).await?;
-                jobs.push((handle, span.file_offset, cursor, n));
-            }
-            cursor += n;
+        let mut out = Vec::new();
+        for group in spans.chunks(MAX_SPANS_PER_JOB) {
+            let jobs = self.open_spans(group, false).await?;
+            out = task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+                if out.is_empty() {
+                    out = vec![0u8; len];
+                }
+                read_spans(&jobs, &mut out)?;
+                Ok(out)
+            })
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))??;
         }
-        let out = task::spawn_blocking(move || -> io::Result<Vec<u8>> {
-            let mut out = vec![0u8; len];
-            for (handle, file_offset, cursor, n) in jobs {
-                pread_exact(&handle, file_offset, &mut out[cursor..cursor + n])?;
-            }
-            Ok(out)
-        })
-        .await
-        .map_err(|e| io::Error::other(e.to_string()))??;
+        // Nothing was read when the whole range is padding
+        if out.is_empty() {
+            out = vec![0u8; len];
+        }
         Ok(out)
     }
 
@@ -954,7 +1021,7 @@ impl FilesystemStorage {
         }
         let snapshot: Vec<_> = [&self.handles, &self.shadow_handles]
             .into_iter()
-            .flat_map(|cache| writable_handles(cache.lock().iter().flatten().cloned()))
+            .flat_map(|cache| writable_handles(cache.lock().values().cloned()))
             .collect();
         let evicted = self.take_unsynced();
         self.sync_all(snapshot, evicted).await
@@ -1015,7 +1082,7 @@ async fn open_cached(
     allow_existing: bool,
     owned_files: Option<&Arc<Mutex<Vec<bool>>>>,
 ) -> Result<Arc<std::fs::File>, StorageError> {
-    if let Some(Some(slot)) = cache.lock().get_mut(idx) {
+    if let Some(slot) = cache.lock().get_mut(&idx) {
         if slot.writable || !write {
             slot.used = next_tick();
             return Ok(slot.file.clone());
@@ -1065,21 +1132,22 @@ async fn open_cached(
     let arc = Arc::new(file);
     {
         let mut guard = cache.lock();
-        if let Some(Some(existing)) = guard.get_mut(idx) {
+        if let Some(existing) = guard.get_mut(&idx) {
             if existing.writable || !write {
                 existing.used = next_tick();
                 return Ok(existing.file.clone());
             }
         }
-        if let Some(slot) = guard.get_mut(idx) {
-            *slot = Some(HandleSlot {
+        guard.insert(
+            idx,
+            HandleSlot {
                 file: arc.clone(),
                 path: slot_path,
                 writable: write,
                 used: next_tick(),
                 _counted: quota.count(),
-            });
-        }
+            },
+        );
         unsynced
             .lock()
             .extend(evict_lru(&mut guard, idx, MAX_OPEN_HANDLES));
@@ -1105,34 +1173,160 @@ fn sync_path(path: &Path) -> io::Result<()> {
         opts.custom_flags(libc::O_NOFOLLOW);
     }
     match opts.open(path) {
-        Ok(file) => file.sync_data(),
+        Ok(file) => risuko_util::sync_data(&file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
 
-fn evict_lru(slots: &mut [Option<HandleSlot>], keep: usize, cap: usize) -> Vec<PathBuf> {
-    if slots.len() <= cap {
-        return Vec::new();
-    }
-    let open = slots.iter().flatten().count();
-    if open <= cap {
+fn evict_lru(slots: &mut HashMap<usize, HandleSlot>, keep: usize, cap: usize) -> Vec<PathBuf> {
+    let excess = slots.len().saturating_sub(cap);
+    if excess == 0 {
         return Vec::new();
     }
     let mut by_age: Vec<(u64, usize)> = slots
         .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != keep)
-        .filter_map(|(i, s)| s.as_ref().map(|s| (s.used, i)))
+        .filter(|(&i, _)| i != keep)
+        .map(|(&i, s)| (s.used, i))
         .collect();
     by_age.sort_unstable();
     by_age
         .into_iter()
-        .take(open - cap)
-        .filter_map(|(_, i)| slots[i].take())
+        .take(excess)
+        .filter_map(|(_, i)| slots.remove(&i))
         .filter(|slot| slot.writable)
         .map(|slot| slot.path)
         .collect()
+}
+
+enum Unsynced {
+    Open(Arc<std::fs::File>),
+    Evicted(PathBuf),
+}
+
+async fn in_blocking_jobs<T: Send + 'static>(
+    items: Vec<T>,
+    jobs: usize,
+    run: impl Fn(T) -> io::Result<()> + Send + Sync + 'static,
+) -> io::Result<()> {
+    let jobs = jobs.min(items.len());
+    let queue = Arc::new(Mutex::new(items.into_iter()));
+    let run = Arc::new(run);
+    let joins: Vec<_> = (0..jobs)
+        .map(|_| {
+            let queue = Arc::clone(&queue);
+            let run = Arc::clone(&run);
+            task::spawn_blocking(move || {
+                let mut first = Ok(());
+                loop {
+                    let next = queue.lock().next();
+                    let Some(item) = next else {
+                        return first;
+                    };
+                    first = first.and(run(item));
+                }
+            })
+        })
+        .collect();
+    let mut first = Ok(());
+    for join in joins {
+        let res = join.await.map_err(|e| io::Error::other(e.to_string()));
+        first = first.and(res.and_then(|r| r));
+    }
+    first
+}
+
+fn read_spans(jobs: &[SpanJob], buf: &mut [u8]) -> io::Result<()> {
+    for (handle, file_offset, cursor, n) in jobs {
+        pread_exact(handle, *file_offset, &mut buf[*cursor..cursor + n])?;
+    }
+    Ok(())
+}
+
+// Grows in steps so a filesystem that zero-fills can be stopped, quick steps grow for slow round trips
+fn resize_in_steps(
+    file: &std::fs::File,
+    target: u64,
+    gate: &tokio::sync::RwLock<()>,
+    stopped: impl Fn() -> bool,
+) -> io::Result<()> {
+    let mut step = GROW_STEP;
+    let mut reached = 0;
+    loop {
+        let _shared = gate.blocking_read();
+        // Never behind the last step, a filesystem with cached sizes would loop for ever
+        let current = file.metadata()?.len().max(reached);
+        if current == target || stopped() {
+            return Ok(());
+        }
+        let next = target.min(current.saturating_add(step));
+        let started = std::time::Instant::now();
+        file.set_len(next)?;
+        if next == target {
+            return Ok(());
+        }
+        reached = next;
+        step = if started.elapsed() < SLOW_GROW_STEP {
+            (step * 2).min(MAX_GROW_STEP)
+        } else {
+            GROW_STEP
+        };
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd"
+))]
+fn is_hole(file: &std::fs::File, offset: u64, len: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    // Plain lseek truncates offsets past 2 GiB on 32-bit Linux and Android
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    use libc::{lseek, off_t};
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use libc::{lseek64 as lseek, off64_t as off_t};
+
+    let Ok(start) = off_t::try_from(offset) else {
+        return false;
+    };
+    // SAFETY: the descriptor stays open while `file` is borrowed and all other I/O is positional
+    let data = unsafe { lseek(file.as_raw_fd(), start, libc::SEEK_DATA) };
+    let hole = match u64::try_from(data) {
+        Ok(data) => data >= offset + len as u64,
+        Err(_) => io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO),
+    };
+    hole && !hides_its_data(file)
+}
+
+// macOS reports a compressed or evicted file as a hole though reading it returns data
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn hides_its_data(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    const SF_DATALESS: u32 = 0x4000_0000;
+    // SAFETY: an all zero stat is a valid value to overwrite
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor stays open while `file` is borrowed
+    let read = unsafe { libc::fstat(file.as_raw_fd(), &mut stat) } == 0;
+    !read || stat.st_flags & (libc::UF_COMPRESSED | SF_DATALESS) != 0
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+fn hides_its_data(_file: &std::fs::File) -> bool {
+    false
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd"
+)))]
+fn is_hole(_file: &std::fs::File, _offset: u64, _len: usize) -> bool {
+    false
 }
 
 use risuko_util::{mark_sparse, pread_exact, pwrite_all};
@@ -1268,7 +1462,7 @@ mod tests {
         storage.sync_written().await.unwrap();
         storage.close_handles().await.unwrap();
         assert!(
-            storage.shadow_handles.lock().iter().all(Option::is_none),
+            storage.shadow_handles.lock().is_empty(),
             "close_handles must release part-file descriptors too"
         );
 
@@ -1421,23 +1615,24 @@ mod tests {
         let path = tmp.path().join("f");
         let file = Arc::new(std::fs::File::create(&path).unwrap());
         let quota = private_quota(usize::MAX);
-        let mut slots: Vec<Option<HandleSlot>> = (0..MAX_OPEN_HANDLES + 5)
+        let mut slots: HashMap<usize, HandleSlot> = (0..MAX_OPEN_HANDLES + 5)
             .map(|i| {
-                Some(HandleSlot {
+                let slot = HandleSlot {
                     file: file.clone(),
                     path: PathBuf::from(i.to_string()),
                     writable: i % 2 == 0,
                     used: i as u64,
                     _counted: quota.count(),
-                })
+                };
+                (i, slot)
             })
             .collect();
         let mut evicted = evict_lru(&mut slots, 0, MAX_OPEN_HANDLES);
         evicted.sort();
-        assert_eq!(slots.iter().flatten().count(), MAX_OPEN_HANDLES);
-        assert!(slots[0].is_some(), "kept index survives");
-        assert!(slots[1].is_none() && slots[5].is_none());
-        assert!(slots[6].is_some());
+        assert_eq!(slots.len(), MAX_OPEN_HANDLES);
+        assert!(slots.contains_key(&0), "kept index survives");
+        assert!(!slots.contains_key(&1) && !slots.contains_key(&5));
+        assert!(slots.contains_key(&6));
         assert_eq!(evicted, [PathBuf::from("2"), PathBuf::from("4")]);
     }
 
@@ -1468,10 +1663,7 @@ mod tests {
         for i in 0..files {
             storage.write_at(i as u64, &[7]).await.unwrap();
         }
-        assert_eq!(
-            storage.handles.lock().iter().flatten().count(),
-            MAX_OPEN_HANDLES
-        );
+        assert_eq!(storage.handles.lock().len(), MAX_OPEN_HANDLES);
         assert_eq!(storage.unsynced.lock().len(), files - MAX_OPEN_HANDLES);
         storage.close_handles().await.unwrap();
         assert!(storage.unsynced.lock().is_empty());
@@ -1512,7 +1704,7 @@ mod tests {
     }
 
     fn cached_in(storage: &FilesystemStorage) -> usize {
-        storage.handles.lock().iter().flatten().count()
+        storage.handles.lock().len()
     }
 
     #[test]
@@ -1547,7 +1739,7 @@ mod tests {
         }
         assert_eq!(quota.cached(), 5);
 
-        let clones: Vec<HandleSlot> = storage.handles.lock().iter().flatten().cloned().collect();
+        let clones: Vec<HandleSlot> = storage.handles.lock().values().cloned().collect();
         assert_eq!(quota.cached(), 5);
         storage.sync_written().await.unwrap();
         drop(clones);
@@ -1560,21 +1752,16 @@ mod tests {
         storage.read_at(0, &mut byte).await.unwrap();
         assert_eq!(quota.cached(), 1);
         storage.write_at(0, &[8]).await.unwrap();
-        assert!(storage.handles.lock()[0].as_ref().unwrap().writable);
+        assert!(storage.handles.lock()[&0].writable);
         assert_eq!(quota.cached(), 1);
         drop(storage);
         assert_eq!(quota.cached(), 0);
     }
 
     fn held_in(storage: &FilesystemStorage) -> Vec<usize> {
-        storage
-            .handles
-            .lock()
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| slot.is_some())
-            .map(|(idx, _)| idx)
-            .collect()
+        let mut held: Vec<usize> = storage.handles.lock().keys().copied().collect();
+        held.sort_unstable();
+        held
     }
 
     #[tokio::test]
@@ -1602,7 +1789,7 @@ mod tests {
         let mut byte = [0u8; 1];
         idle.read_at(0, &mut byte).await.unwrap();
         assert_eq!(byte, [0xa0]);
-        assert!(idle.handles.lock()[0].is_some());
+        assert!(idle.handles.lock().contains_key(&0));
         assert!(quota.cached() <= 8);
     }
 
@@ -1639,7 +1826,7 @@ mod tests {
 
         let present: Vec<bool> = order
             .iter()
-            .map(|&(s, f)| storages[s].handles.lock()[f].is_some())
+            .map(|&(s, f)| storages[s].handles.lock().contains_key(&f))
             .collect();
         let gone = present.iter().take_while(|p| !**p).count();
         assert!(gone >= 1, "nothing was evicted: {present:?}");
@@ -1662,7 +1849,7 @@ mod tests {
         for i in 0..10u64 {
             b.write_at(i, &[6]).await.unwrap();
         }
-        assert!(a.handles.lock()[0].is_none());
+        assert!(!a.handles.lock().contains_key(&0));
         assert!(a.unsynced.lock().contains(&root.join("f0")));
         assert!(a.dirty.load(Ordering::Relaxed));
 
@@ -1716,12 +1903,12 @@ mod tests {
             async move { storage.promote_file(0).await }
         });
         hold.reached.notified().await;
-        assert!(storage.handles.lock()[0].is_some());
+        assert!(storage.handles.lock().contains_key(&0));
         let other = one_byte_files(&tmp.path().join("other"), 10, quota);
         for i in 0..10u64 {
             other.write_at(i, &[1]).await.unwrap();
         }
-        assert!(storage.handles.lock()[0].is_none());
+        assert!(!storage.handles.lock().contains_key(&0));
         storage.sync_written().await.unwrap();
         assert!(storage.unsynced.lock().is_empty());
         assert!(!storage.dirty.load(Ordering::Relaxed));
@@ -2144,13 +2331,13 @@ mod tests {
         let payload: Vec<u8> = (0u8..30).collect();
         storage.write_at(0, &payload).await.unwrap();
         assert!(
-            storage.handles.lock().iter().any(|h| h.is_some()),
+            !storage.handles.lock().is_empty(),
             "expected at least one cached handle after a write"
         );
 
         storage.close_handles().await.unwrap();
         assert!(
-            storage.handles.lock().iter().all(|h| h.is_none()),
+            storage.handles.lock().is_empty(),
             "close_handles must clear all cached file handles"
         );
 
@@ -2185,7 +2372,14 @@ mod tests {
         storage.read_at(0, &mut head).await.unwrap();
         storage.write_at(10, &[7u8; 20]).await.unwrap();
 
-        let slots: Vec<HandleSlot> = storage.handles.lock().iter().flatten().cloned().collect();
+        let mut cached: Vec<(usize, HandleSlot)> = storage
+            .handles
+            .lock()
+            .iter()
+            .map(|(&idx, slot)| (idx, slot.clone()))
+            .collect();
+        cached.sort_by_key(|(idx, _)| *idx);
+        let slots: Vec<HandleSlot> = cached.into_iter().map(|(_, slot)| slot).collect();
         assert_eq!(
             slots.iter().map(|slot| slot.writable).collect::<Vec<_>>(),
             [false, true]
@@ -2196,7 +2390,7 @@ mod tests {
 
         drop(slots);
         storage.close_handles().await.unwrap();
-        assert!(storage.handles.lock().iter().all(Option::is_none));
+        assert!(storage.handles.lock().is_empty());
         assert!(!storage.dirty.load(std::sync::atomic::Ordering::Relaxed));
     }
 
@@ -2438,5 +2632,228 @@ mod tests {
         storage.files_completed(&[1, 99]).await;
         storage.settle_promoted_files(&[1, 99], &[10, 4]).await;
         assert!(!root.join("run.sh").exists());
+    }
+
+    fn flat_torrent(lengths: &[u64], piece_length: u32) -> ValidatedTorrentMetaV1Info {
+        use crate::core::metainfo::TorrentMetaInfo;
+        let total: u64 = lengths.iter().sum();
+        ValidatedTorrentMetaV1Info {
+            name: "root".into(),
+            piece_length,
+            pieces: vec![0; 20 * total.div_ceil(u64::from(piece_length)) as usize],
+            private: false,
+            files: lengths
+                .iter()
+                .enumerate()
+                .map(|(i, &length)| TorrentMetaInfo {
+                    path: vec![format!("f{i}")],
+                    length,
+                    padding: false,
+                    executable: false,
+                })
+                .collect(),
+            single_file_mode: false,
+        }
+    }
+
+    #[test]
+    fn an_unused_storage_holds_no_slot_per_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(&flat_torrent(&[1; 1000], 1000), tmp.path());
+        assert_eq!(storage.handles.lock().capacity(), 0);
+        assert_eq!(storage.shadow_handles.lock().capacity(), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_piece_that_is_all_hole_is_neither_read_nor_hashed() {
+        const PIECE: usize = 256 * 1024;
+        let tmp = tempfile::tempdir().unwrap();
+        let info = flat_torrent(&[4 * PIECE as u64], PIECE as u32);
+        let storage = FilesystemStorage::new(&info, tmp.path());
+        storage.preallocate().await.unwrap();
+        storage
+            .write_at(2 * PIECE as u64 + 100, b"data")
+            .await
+            .unwrap();
+
+        let check = |piece: usize, skip_holes: bool| {
+            let storage = &storage;
+            async move {
+                let hashed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let seen = Arc::clone(&hashed);
+                let offset = (piece * PIECE) as u64;
+                let (ok, _) = storage
+                    .read_and_verify(offset, PIECE, Vec::new(), skip_holes, move |_| {
+                        seen.store(true, Ordering::Relaxed);
+                        true
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(ok, hashed.load(Ordering::Relaxed));
+                hashed.load(Ordering::Relaxed)
+            }
+        };
+        assert!(!check(0, true).await);
+        assert!(check(0, false).await, "a piece of real zeros is still read");
+        assert!(check(2, true).await, "a piece with any data is read");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_compressed_file_is_not_taken_for_a_hole() {
+        use std::os::fd::AsRawFd;
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = [7u8; 1600];
+        let storage = FilesystemStorage::new(&flat_torrent(&[1600], 1600), tmp.path());
+        let file = std::fs::File::create(tmp.path().join("f0")).unwrap();
+        // A decmpfs type 3 attribute whose data starts with 0xff is stored as written
+        let mut attr = b"fpmc\x03\0\0\0".to_vec();
+        attr.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        attr.push(0xff);
+        attr.extend_from_slice(&payload);
+        // SAFETY: the descriptor is open, the name is terminated and the length is that of `attr`
+        let set = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                c"com.apple.decmpfs".as_ptr(),
+                attr.as_ptr().cast(),
+                attr.len(),
+                0,
+                libc::XATTR_SHOWCOMPRESSION,
+            )
+        };
+        assert_eq!(set, 0, "{}", io::Error::last_os_error());
+        // SAFETY: the descriptor is open
+        let flagged = unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_COMPRESSED) };
+        assert_eq!(flagged, 0, "{}", io::Error::last_os_error());
+        drop(file);
+
+        let (ok, _) = storage
+            .read_and_verify(0, payload.len(), Vec::new(), true, move |data| {
+                data == payload
+            })
+            .await
+            .unwrap();
+        assert!(ok);
+    }
+
+    #[cfg(unix)]
+    fn open_descriptors_on(files: &HashSet<(u64, u64)>) -> usize {
+        (0..4096)
+            .filter(|&fd| {
+                // SAFETY: an all zero stat is a valid value to overwrite
+                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: fstat only writes into `stat` and rejects a closed descriptor
+                let open = unsafe { libc::fstat(fd, &mut stat) } == 0;
+                open && files.contains(&(stat.st_dev as u64, stat.st_ino as u64))
+            })
+            .count()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_piece_over_many_files_does_not_hold_them_all_open() {
+        use std::os::unix::fs::MetadataExt;
+
+        const FILES: usize = 200;
+        let tmp = tempfile::tempdir().unwrap();
+        let info = flat_torrent(&[100; FILES], 100 * FILES as u32);
+        let storage = FilesystemStorage::new(&info, tmp.path());
+        let payload: Vec<u8> = (0..100 * FILES).map(|i| (i % 251) as u8).collect();
+
+        let hold = storage.hold_next_write();
+        let write = storage.write_at(0, &payload);
+        let inodes = || -> HashSet<(u64, u64)> {
+            (0..FILES)
+                .filter_map(|i| std::fs::metadata(tmp.path().join(format!("f{i}"))).ok())
+                .map(|m| (m.dev(), m.ino()))
+                .collect()
+        };
+        let watch = async {
+            hold.reached.notified().await;
+            let open = open_descriptors_on(&inodes());
+            hold.release.notify_one();
+            open
+        };
+        let (written, open_while_writing) = tokio::join!(write, watch);
+        written.unwrap();
+        assert!(
+            open_while_writing <= MAX_SPANS_PER_JOB,
+            "{open_while_writing} open"
+        );
+
+        let files = inodes();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let expected = payload.clone();
+        let counting = files.clone();
+        let (ok, _) = storage
+            .read_and_verify(0, payload.len(), Vec::new(), true, move |data| {
+                tx.send(open_descriptors_on(&counting)).unwrap();
+                data == expected
+            })
+            .await
+            .unwrap();
+        assert!(ok, "every group lands in its place");
+        let open = rx.recv().unwrap();
+        assert!(open <= MAX_OPEN_HANDLES, "{open} open");
+        assert_eq!(storage.read_owned(0, payload.len()).await.unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn a_flush_shares_a_few_jobs_and_keeps_the_first_error() {
+        let threads = Arc::new(Mutex::new(HashSet::new()));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (seen, count) = (Arc::clone(&threads), Arc::clone(&ran));
+        let result = in_blocking_jobs((0..200).collect(), SYNC_JOBS, move |item| {
+            seen.lock().insert(std::thread::current().id());
+            count.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            match item {
+                3 => Err(io::Error::other("flush refused")),
+                _ => Ok(()),
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "flush refused");
+        assert_eq!(ran.load(Ordering::Relaxed), 200);
+        assert!(threads.lock().len() <= SYNC_JOBS);
+    }
+
+    #[tokio::test]
+    async fn preparing_only_empty_files_leaves_the_others_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = FilesystemStorage::new(&flat_torrent(&[10, 0], 16), tmp.path());
+        storage.preallocate_selected(None, true).await.unwrap();
+        assert!(tmp.path().join("f1").exists());
+        assert!(!tmp.path().join("f0").exists());
+    }
+
+    #[tokio::test]
+    async fn preparing_reaches_the_exact_length_in_either_direction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = 3 * GROW_STEP + 5;
+        let storage = FilesystemStorage::new(&flat_torrent(&[big, 10], 1 << 24), tmp.path());
+        std::fs::write(tmp.path().join("f1"), [1u8; 30]).unwrap();
+        storage.preallocate().await.unwrap();
+        let len = |name: &str| std::fs::metadata(tmp.path().join(name)).unwrap().len();
+        assert_eq!((len("f0"), len("f1")), (big, 10));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_preparation_touches_nothing_after_stop_returns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&flat_torrent(&[10], 16), tmp.path()));
+        let busy = storage.io_gate.write().await;
+        let spawned = Arc::clone(&storage);
+        let preparing = tokio::spawn(async move { spawned.preallocate().await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let spawned = Arc::clone(&storage);
+        let stopping = tokio::spawn(async move { spawned.stop_preparing().await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(busy);
+        stopping.await.unwrap();
+        preparing.await.unwrap().unwrap();
+        assert!(!tmp.path().join("f0").exists());
     }
 }

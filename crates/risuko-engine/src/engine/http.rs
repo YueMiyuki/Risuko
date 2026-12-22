@@ -187,8 +187,7 @@ pub fn relocate_partial(
 fn sync_path(path: &Path) -> Result<(), String> {
     let file = fs::File::open(path)
         .map_err(|e| format!("Failed to open {} for sync: {e}", path.display()))?;
-    file.sync_data()
-        .map_err(|e| format!("Failed to sync {}: {e}", path.display()))
+    risuko_util::sync_data(&file).map_err(|e| format!("Failed to sync {}: {e}", path.display()))
 }
 
 fn sync_directory(path: &Path) -> Result<(), String> {
@@ -196,8 +195,7 @@ fn sync_directory(path: &Path) -> Result<(), String> {
     {
         let directory = fs::File::open(path)
             .map_err(|e| format!("Failed to open {} for sync: {e}", path.display()))?;
-        directory
-            .sync_all()
+        risuko_util::sync_all(&directory)
             .map_err(|e| format!("Failed to sync directory {}: {e}", path.display()))
     }
     #[cfg(not(unix))]
@@ -3159,7 +3157,7 @@ async fn run_multi_chunk(
                     let _ = tokio::task::spawn_blocking(move || {
                         let meta =
                             snapshot_piece_meta(&queue, content_length, &etag, &lm, &origin);
-                        if file.sync_data().is_err() {
+                        if risuko_util::sync_data(&file).is_err() {
                             return;
                         }
                         write_piece_meta(&part, &meta);
@@ -3975,7 +3973,7 @@ fn pwrite_all(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<
 
 async fn sync_file(file: &Arc<std::fs::File>) -> Result<(), String> {
     let file = Arc::clone(file);
-    tokio::task::spawn_blocking(move || file.sync_all())
+    tokio::task::spawn_blocking(move || risuko_util::sync_all(&file))
         .await
         .map_err(|e| format!("sync task join error: {e}"))?
         .map_err(|e| format!("Sync failed: {e}"))

@@ -2436,7 +2436,7 @@ fn copy_file_with_cancel_sync(
             check_cancel(cancel)?;
         }
         if sync {
-            writer.sync_all()?;
+            risuko_util::sync_all(&writer)?;
         }
         Ok(())
     })();
@@ -2502,7 +2502,7 @@ fn sparse_copy(
     }
     writer.set_len(source_length)?;
     if sync {
-        writer.sync_all()?;
+        risuko_util::sync_all(&writer)?;
     }
     Ok(())
 }

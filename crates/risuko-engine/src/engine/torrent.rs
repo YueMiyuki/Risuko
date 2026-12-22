@@ -523,11 +523,9 @@ impl TorrentEngine {
             .and_then(|v| v.as_str())
             .unwrap_or(self.output_dir.to_str().unwrap_or("."));
 
-        let parsed = bt::parse_torrent(data).ok();
-        let trackers = Self::extra_trackers(
-            options,
-            parsed.as_ref().is_some_and(|meta| meta.info.private),
-        );
+        let parsed = bt::parse_torrent(data);
+        let trackers =
+            Self::extra_trackers(options, parsed.as_ref().is_ok_and(|meta| meta.info.private));
         let task_p2p_proxy = p2p_proxy_from_options(options)?;
         let task_p2p_proxy_is_override = options
             .get(TASK_P2P_PROXY_OVERRIDE_KEY)
@@ -535,6 +533,7 @@ impl TorrentEngine {
             .unwrap_or(false);
         let selectable = parsed
             .as_ref()
+            .ok()
             .map(|meta| meta.info.selectable_file_indices());
         let (only_files, adopted_select_file) =
             initial_file_selection(options, magnet_select, selectable.as_deref());
@@ -577,11 +576,9 @@ impl TorrentEngine {
 
         tracing::info!("Adding torrent bytes ({} bytes) to dir={}", data.len(), dir);
 
+        let meta = parsed.map_err(|e| format!("Failed to add torrent: parse torrent: {e}"))?;
         let response = session
-            .add_torrent(
-                bt::AddTorrent::TorrentFileBytes(data.to_vec().into()),
-                Some(add_opts),
-            )
+            .add_from_meta(meta, add_opts)
             .await
             .map_err(|e| format!("Failed to add torrent: {}", e))?;
 
@@ -1097,11 +1094,8 @@ fn extract_handle(response: bt::AddTorrentResponse) -> Result<TorrentHandle, Str
     }
 }
 
-pub fn adopt_stripped_v2_layout(data: &[u8], options: &Map<String, Value>) -> usize {
+pub fn adopt_stripped_v2_layout(meta: &bt::TorrentMeta, options: &Map<String, Value>) -> usize {
     use bt::storage::file_info::FileSet;
-    let Ok(meta) = bt::parse_torrent(data) else {
-        return 0;
-    };
     let info = &meta.info;
     if meta.meta_version != bt::core::MetaVersion::V2 || info.single_file_mode {
         return 0;
@@ -1163,11 +1157,8 @@ pub fn adopt_stripped_v2_layout(data: &[u8], options: &Map<String, Value>) -> us
     moved
 }
 
-pub fn adopt_legacy_disk_names(data: &[u8], options: &Map<String, Value>) -> usize {
+pub fn adopt_legacy_disk_names(meta: &bt::TorrentMeta, options: &Map<String, Value>) -> usize {
     use bt::core::metainfo::{fs_component, legacy_fs_component};
-    let Ok(meta) = bt::parse_torrent(data) else {
-        return 0;
-    };
     let info = &meta.info;
     let Some(dir) = options.get("dir").and_then(Value::as_str).map(Path::new) else {
         return 0;
@@ -1740,7 +1731,7 @@ mod tests {
         write(&root.join("c.bin"), b"cc");
         let options = dir_options(&downloads);
 
-        assert_eq!(adopt_stripped_v2_layout(&torrent, &options), 2);
+        assert_eq!(adopt_stripped_v2_layout(&parsed(&torrent), &options), 2);
         assert_eq!(std::fs::read(root.join("Pack/a.bin")).unwrap(), b"aaaa");
         assert_eq!(
             std::fs::read(root.join("Pack/sub/b.bin")).unwrap(),
@@ -1749,7 +1740,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join("c.bin")).unwrap(), b"cc");
         assert!(!root.join("a.bin").exists());
         assert!(!root.join("sub").exists());
-        assert_eq!(adopt_stripped_v2_layout(&torrent, &options), 0);
+        assert_eq!(adopt_stripped_v2_layout(&parsed(&torrent), &options), 0);
     }
 
     #[test]
@@ -1766,7 +1757,7 @@ mod tests {
         write(&root.join("a.bin"), b"short");
         write(&root.join("b.bin"), b"top!");
         assert_eq!(
-            adopt_stripped_v2_layout(&torrent, &dir_options(&downloads)),
+            adopt_stripped_v2_layout(&parsed(&torrent), &dir_options(&downloads)),
             0
         );
         assert!(root.join("a.bin").exists());
@@ -1775,10 +1766,14 @@ mod tests {
         std::fs::write(root.join("a.bin"), b"aaaa").unwrap();
         write(&root.join("Pack/a.bin"), b"new!");
         assert_eq!(
-            adopt_stripped_v2_layout(&torrent, &dir_options(&downloads)),
+            adopt_stripped_v2_layout(&parsed(&torrent), &dir_options(&downloads)),
             0
         );
         assert_eq!(std::fs::read(root.join("Pack/a.bin")).unwrap(), b"new!");
+    }
+
+    fn parsed(data: &[u8]) -> bt::TorrentMeta {
+        bt::parse_torrent(data).unwrap()
     }
 
     fn v1_torrent(name: &str, files: &[(&[&str], &[u8])]) -> Vec<u8> {
@@ -1832,7 +1827,7 @@ mod tests {
         write(&old.join(".parts/kept"), b"p");
 
         assert_eq!(
-            adopt_legacy_disk_names(&torrent, &dir_options(&downloads)),
+            adopt_legacy_disk_names(&parsed(&torrent), &dir_options(&downloads)),
             3
         );
         let root = downloads.join("Pack_");
@@ -1843,7 +1838,7 @@ mod tests {
         assert_eq!(std::fs::read(root.join(".parts/kept")).unwrap(), b"p");
         assert!(!root.join("sub\u{FEFF}").exists());
         assert_eq!(
-            adopt_legacy_disk_names(&torrent, &dir_options(&downloads)),
+            adopt_legacy_disk_names(&parsed(&torrent), &dir_options(&downloads)),
             0
         );
     }
@@ -1862,7 +1857,7 @@ mod tests {
         write(&root.join("a_.bin"), b"new!");
         write(&root.join("b\u{200B}.bin"), b"longer than the torrent says");
         assert_eq!(
-            adopt_legacy_disk_names(&torrent, &dir_options(&downloads)),
+            adopt_legacy_disk_names(&parsed(&torrent), &dir_options(&downloads)),
             0
         );
         assert_eq!(std::fs::read(root.join("a_.bin")).unwrap(), b"new!");
@@ -1871,7 +1866,10 @@ mod tests {
 
         let plain = v1_torrent("Plain", &[(&["a.bin"], b"aaaa")]);
         write(&downloads.join("Plain/a.bin"), b"aaaa");
-        assert_eq!(adopt_legacy_disk_names(&plain, &dir_options(&downloads)), 0);
+        assert_eq!(
+            adopt_legacy_disk_names(&parsed(&plain), &dir_options(&downloads)),
+            0
+        );
     }
 
     #[test]
@@ -2399,6 +2397,29 @@ mod tests {
 
         engine.remove(handle.id, false).await.unwrap();
         assert!(engine.file_details_cache.lock().is_empty());
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bytes_that_are_not_a_torrent_are_refused_with_the_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let tuning = BtTuning {
+            enable_upnp: Some(false),
+            enable_lsd: Some(false),
+            ..Default::default()
+        };
+        let mut engine = TorrentEngine::new_with_tuning(dir.path(), tuning)
+            .await
+            .unwrap();
+        let error = engine
+            .add_torrent_bytes(b"not a torrent", &Map::new())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.starts_with("Failed to add torrent: parse torrent: "),
+            "{error}"
+        );
         engine.shutdown().await;
     }
 

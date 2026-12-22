@@ -99,6 +99,8 @@ const PIPELINE_RATE_WINDOW: Duration = Duration::from_secs(1);
 const PIPELINE_SLOW_START_MIN_GAIN: f32 = 1.25;
 const PIPELINE_ADDITIVE_GROWTH: usize = 8;
 
+const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
+
 const DHT_POLL_INTERVAL: Duration = Duration::from_secs(120);
 const DHT_LOOKUP_BUDGET: Duration = Duration::from_secs(60);
 const DHT_RELAXED_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -1784,20 +1786,38 @@ async fn torrent_loop(
     let mut scan_rx = Some(scan_rx);
     let mut scanning = true;
     let mut recheck_on_resume = false;
+    let (scan_hold, _) = watch::channel(false);
+    let selection = Arc::new(Mutex::new(selected_file_set(only_files.as_deref())));
     let mut scan_task = Some({
         let verifier = verifier.clone();
         let storage = Arc::clone(&storage);
         let meta = Arc::clone(&init.meta);
         let stamps = init.verified_files;
+        let selection = Arc::clone(&selection);
+        let hold = scan_hold.subscribe();
         tokio::spawn(async move {
-            if !storage.allows_existing_files() {
-                return;
+            // The torrent stays scanning until this closes, after the files are prepared
+            let open = scan_tx.clone();
+            let mut stamped = false;
+            if storage.allows_existing_files() {
+                if stamped_files_unchanged(&storage, &meta.info, stamps).await {
+                    stamped = true;
+                    mark_all_pieces_found(&lengths, scan_tx).await;
+                } else if storage.has_existing_payload_files().await {
+                    scan_existing_pieces(
+                        &SCAN_BUDGET,
+                        &verifier,
+                        &storage,
+                        &lengths,
+                        hold,
+                        scan_tx,
+                    )
+                    .await;
+                }
             }
-            if stamped_files_unchanged(&storage, &meta.info, stamps).await {
-                mark_all_pieces_found(&lengths, scan_tx).await;
-            } else if storage.has_existing_payload_files().await {
-                scan_existing_pieces(&verifier, &storage, &lengths, scan_tx).await;
-            }
+            let prepared = prepare_files(&storage, &selection, stamped).await;
+            drop(open);
+            prepared
         })
     });
     {
@@ -1999,10 +2019,12 @@ async fn torrent_loop(
 
     macro_rules! quiet_tick {
         () => {
-            if scanning || last_finished != stats.lock().finished {
+            if last_finished != stats.lock().finished {
                 None
             } else if paused {
                 Some(PAUSED_TICK)
+            } else if scanning {
+                None
             } else {
                 (piece_tracker.is_complete()
                     && peers.is_empty()
@@ -2132,6 +2154,7 @@ async fn torrent_loop(
                 TorrentCommand::Pause(ack) | TorrentCommand::PauseIfHalted(ack) => {
                     generation.bump();
                     paused = true;
+                    scan_hold.send_replace(true);
                     let mut stopping = std::mem::replace(&mut tracker_tasks, TrackerPollers::idle());
                     stopping.signal_shutdown(true);
                     let previous = tracker_stop.take();
@@ -2225,6 +2248,7 @@ async fn torrent_loop(
                 }
                 TorrentCommand::Unpause(ack) => {
                     paused = false;
+                    scan_hold.send_replace(false);
                     write_tasks.resume();
                     stats.lock().clear_error();
                     upload_read_failures.store(0, Ordering::Relaxed);
@@ -2248,6 +2272,7 @@ async fn torrent_loop(
                             write_tasks.halted.is_some(),
                         )
                         .await;
+                        *selection.lock() = selected_file_set(only_files.as_deref());
                         if let Err(e) = applied {
                             tracing::warn!("file selection for {info_hash}: {e}");
                             let error = format!("Could not prepare the selected files: {e}");
@@ -2278,6 +2303,8 @@ async fn torrent_loop(
                             &mut piece_assemblies,
                             &mut scan_task,
                             &mut scan_rx,
+                            scan_hold.subscribe(),
+                            &selection,
                         )
                         .await;
                         scanning = true;
@@ -2403,6 +2430,7 @@ async fn torrent_loop(
                         write_tasks.halted.is_some(),
                     )
                     .await;
+                    *selection.lock() = selected_file_set(only_files.as_deref());
                     if applied.is_ok() {
                         selection_error = None;
                     }
@@ -2569,23 +2597,39 @@ async fn torrent_loop(
                     }
                     None => {
                         scan_rx = None;
-                        if let Some(task) = scan_task.take() {
-                            let _ = task.await;
-                        }
-                        if let Err(e) = storage
-                            .preallocate_selected(selected_file_set(only_files.as_deref()).as_ref())
-                            .await
-                        {
-                            tracing::warn!("preallocate failed for {info_hash}: {e}");
-                            if let StorageError::Io(ref io_err) = e {
-                                if matches!(
-                                    io_err.kind(),
-                                    std::io::ErrorKind::AlreadyExists
-                                        | std::io::ErrorKind::InvalidInput
-                                ) {
-                                    let msg = format!("Could not prepare download files: {io_err}");
-                                    stats.lock().error = Some(msg.clone());
-                                    write_tasks.halt(msg);
+                        let prepared = match scan_task.take() {
+                            Some(task) => task.await.map_err(|e| {
+                                tracing::warn!("file check for {info_hash} failed: {e}");
+                            }).ok(),
+                            None => None,
+                        };
+                        if let Some((used, result)) = prepared {
+                            if used != selected_file_set(only_files.as_deref()) {
+                                // The selection changed while the files were being prepared
+                                let (tx, rx) = mpsc::channel(1);
+                                scan_rx = Some(rx);
+                                let storage = Arc::clone(&storage);
+                                let selection = Arc::clone(&selection);
+                                scan_task = Some(tokio::spawn(async move {
+                                    let prepared = prepare_files(&storage, &selection, false).await;
+                                    drop(tx);
+                                    prepared
+                                }));
+                                continue;
+                            }
+                            if let Err(e) = result {
+                                tracing::warn!("preallocate failed for {info_hash}: {e}");
+                                if let StorageError::Io(ref io_err) = e {
+                                    if matches!(
+                                        io_err.kind(),
+                                        std::io::ErrorKind::AlreadyExists
+                                            | std::io::ErrorKind::InvalidInput
+                                    ) {
+                                        let msg =
+                                            format!("Could not prepare download files: {io_err}");
+                                        stats.lock().error = Some(msg.clone());
+                                        write_tasks.halt(msg);
+                                    }
                                 }
                             }
                         }
@@ -3142,6 +3186,7 @@ async fn torrent_loop(
     if let Some(task) = scan_task.take() {
         task.abort();
         let _ = task.await;
+        storage.stop_preparing().await;
     }
 
     for (pid, peer) in peers.drain() {
@@ -3245,12 +3290,15 @@ async fn restart_verification(
     piece_tracker: &mut PieceTracker,
     chunk_tracker: &mut ChunkTracker,
     piece_assemblies: &mut HashMap<u32, PieceAssembly>,
-    scan_task: &mut Option<tokio::task::JoinHandle<()>>,
+    scan_task: &mut Option<tokio::task::JoinHandle<Prepared>>,
     scan_rx: &mut Option<mpsc::Receiver<Vec<u32>>>,
+    hold: watch::Receiver<bool>,
+    selection: &Arc<Mutex<Option<HashSet<usize>>>>,
 ) {
     if let Some(task) = scan_task.take() {
         task.abort();
         let _ = task.await;
+        storage.stop_preparing().await;
     }
     *piece_tracker = PieceTracker::new(lengths).with_order_salt(rand::rng().random::<u64>());
     piece_tracker.set_wanted(wanted_pieces(storage.layout(), &lengths, only_files));
@@ -3267,9 +3315,28 @@ async fn restart_verification(
     *scan_rx = Some(rx);
     let verifier = verifier.clone();
     let storage = Arc::clone(storage);
+    let selection = Arc::clone(selection);
     *scan_task = Some(tokio::spawn(async move {
-        scan_existing_pieces(&verifier, &storage, &lengths, tx).await;
+        let open = tx.clone();
+        scan_existing_pieces(&SCAN_BUDGET, &verifier, &storage, &lengths, hold, tx).await;
+        let prepared = prepare_files(&storage, &selection, false).await;
+        drop(open);
+        prepared
     }));
+}
+
+type Prepared = (Option<HashSet<usize>>, Result<(), StorageError>);
+
+async fn prepare_files(
+    storage: &FilesystemStorage,
+    selection: &Mutex<Option<HashSet<usize>>>,
+    only_empty: bool,
+) -> Prepared {
+    let selected = selection.lock().clone();
+    let result = storage
+        .preallocate_selected(selected.as_ref(), only_empty)
+        .await;
+    (selected, result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7184,65 +7251,157 @@ async fn recv_scan_batch(rx: &mut Option<mpsc::Receiver<Vec<u32>>>) -> Option<Ve
     }
 }
 
+static SCAN_BUDGET: Semaphore = Semaphore::const_new(MAX_SCAN_BYTES);
+static SCAN_POOL: Mutex<ScanPool> = Mutex::new(ScanPool {
+    running: 0,
+    bufs: Vec::new(),
+});
+
+struct ScanPool {
+    running: usize,
+    bufs: Vec<Vec<u8>>,
+}
+
+struct RunningScan;
+
+impl RunningScan {
+    fn start() -> Self {
+        SCAN_POOL.lock().running += 1;
+        Self
+    }
+}
+
+impl Drop for RunningScan {
+    fn drop(&mut self) {
+        let mut pool = SCAN_POOL.lock();
+        pool.running -= 1;
+        if pool.running == 0 {
+            pool.bufs = Vec::new();
+        }
+    }
+}
+
+fn take_scan_buf(len: usize) -> Vec<u8> {
+    let mut pool = SCAN_POOL.lock();
+    if let Some(i) = pool.bufs.iter().position(|buf| buf.len() == len) {
+        return pool.bufs.swap_remove(i);
+    }
+    // Idle buffers of other sizes stay only while they fit in the unused budget
+    let unused = SCAN_BUDGET.available_permits();
+    while pool.bufs.iter().map(Vec::len).sum::<usize>() > unused {
+        pool.bufs.pop();
+    }
+    drop(pool);
+    vec![0u8; len]
+}
+
+fn zero_sha1(len: usize) -> Id20 {
+    let zeros = [0u8; 16 * 1024];
+    let mut hash = Sha1::new();
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(zeros.len());
+        hash.update(&zeros[..n]);
+        left -= n;
+    }
+    Id20(hash.finalize().into())
+}
+
 async fn scan_existing_pieces(
+    budget: &'static Semaphore,
     verifier: &PieceVerifier,
     storage: &Arc<FilesystemStorage>,
     lengths: &Lengths,
+    mut hold: watch::Receiver<bool>,
     found: mpsc::Sender<Vec<u32>>,
 ) {
     use tokio::task::JoinSet;
-    const MAX_SCAN_BYTES: usize = 64 * 1024 * 1024;
     const MAX_BATCH: usize = 64;
     const BATCH_INTERVAL: Duration = Duration::from_millis(250);
+    const BUDGET_WAIT: Duration = Duration::from_secs(3);
     let total = lengths.total_pieces();
     if total == 0 {
         return;
     }
-    let plen_hint = lengths
-        .validate_piece(0)
-        .map(|vpi| lengths.piece_length_of(vpi) as usize)
-        .unwrap_or(0)
-        .max(1);
+    let length_of = |i: u32| {
+        lengths
+            .validate_piece(i)
+            .map(|vpi| lengths.piece_length_of(vpi) as usize)
+            .unwrap_or(0)
+    };
+    let plen_hint = length_of(0).max(1);
+    let last_len = length_of(total - 1);
+    let zero_hashes =
+        tokio::task::spawn_blocking(move || (zero_sha1(plen_hint), zero_sha1(last_len)))
+            .await
+            .ok();
     let concurrency = (MAX_SCAN_BYTES / plen_hint).clamp(1, 16);
-    let mut set: JoinSet<(Option<u32>, Vec<u8>)> = JoinSet::new();
-    let mut spare_bufs: Vec<Vec<u8>> = Vec::with_capacity(concurrency);
+    let mut set: JoinSet<Option<u32>> = JoinSet::new();
     let mut next: u32 = 0;
     let mut batch: Vec<u32> = Vec::new();
     let mut last_flush = Instant::now();
+    let mut running = RunningScan::start();
+    let mut starved = false;
     loop {
-        while next < total && set.len() < concurrency {
+        while next < total && set.len() < concurrency && !*hold.borrow() {
             let i = next;
-            next += 1;
             let Ok(vpi) = lengths.validate_piece(i) else {
+                next += 1;
                 continue;
             };
             let plen = lengths.piece_length_of(vpi) as usize;
             let offset = lengths.piece_offset(vpi);
+            // A piece over the whole budget takes all of it and runs alone
+            let share = budget.acquire_many(plen.min(MAX_SCAN_BYTES) as u32);
+            let wait = if starved { Duration::ZERO } else { BUDGET_WAIT };
+            let permit = tokio::time::timeout(wait, share).await.ok();
+            // Reads stuck on a hung share must not stop the checks of other torrents
+            starved = permit.is_none();
+            if *hold.borrow() || (starved && !set.is_empty()) {
+                break;
+            }
+            next += 1;
+            let skip_holes = zero_hashes.is_some_and(|(full, last)| {
+                let zeros = if plen == plen_hint { full } else { last };
+                verifier.rejects(i, &zeros)
+            });
             let storage = storage.clone();
             let verifier = verifier.clone();
-            let buf = spare_bufs.pop().unwrap_or_else(|| vec![0u8; plen]);
             set.spawn(async move {
-                match storage
-                    .read_and_verify(offset, plen, buf, move |slice| {
-                        verifier.verify(i, slice).is_ok()
-                    })
-                    .await
-                {
-                    Ok((ok, buf)) => (ok.then_some(i), buf),
-                    Err(_) => (None, Vec::new()),
+                let _permit = permit;
+                let checked = storage
+                    .read_and_verify(
+                        offset,
+                        plen,
+                        take_scan_buf(plen),
+                        skip_holes,
+                        move |slice| verifier.verify(i, slice).is_ok(),
+                    )
+                    .await;
+                let (ok, buf) = checked.ok()?;
+                let mut pool = SCAN_POOL.lock();
+                if pool.running > 0 {
+                    pool.bufs.push(buf);
                 }
+                ok.then_some(i)
             });
+        }
+        if set.is_empty() && next < total {
+            if !batch.is_empty() && found.send(std::mem::take(&mut batch)).await.is_err() {
+                return;
+            }
+            drop(running);
+            if hold.wait_for(|held| !*held).await.is_err() {
+                return;
+            }
+            running = RunningScan::start();
+            continue;
         }
         let Some(res) = set.join_next().await else {
             break;
         };
-        if let Ok((hit, buf)) = res {
-            if buf.capacity() >= plen_hint && spare_bufs.len() < concurrency {
-                spare_bufs.push(buf);
-            }
-            if let Some(i) = hit {
-                batch.push(i);
-            }
+        if let Ok(Some(i)) = res {
+            batch.push(i);
         }
         if !batch.is_empty() && (batch.len() >= MAX_BATCH || last_flush.elapsed() >= BATCH_INTERVAL)
         {
@@ -7252,6 +7411,7 @@ async fn scan_existing_pieces(
             last_flush = Instant::now();
         }
     }
+    drop(running);
     if !batch.is_empty() {
         let _ = found.send(batch).await;
     }
@@ -7283,10 +7443,24 @@ async fn stamped_files_unchanged(
     else {
         return false;
     };
+    let root = storage.layout().root().to_path_buf();
     tokio::task::spawn_blocking(move || {
+        let mut plain_dirs: HashSet<PathBuf> = HashSet::new();
         expected.iter().all(|(path, length, modified)| {
-            std::fs::metadata(path)
-                .is_ok_and(|m| m.len() == *length && m.modified().ok() == Some(*modified))
+            // A link fails the stamps, so the full check runs and file preparation refuses it
+            let no_linked_dir = path
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(&root))
+                .all(|dir| {
+                    plain_dirs.contains(dir)
+                        || (std::fs::symlink_metadata(dir).is_ok_and(|m| !m.is_symlink())
+                            && plain_dirs.insert(dir.to_path_buf()))
+                });
+            no_linked_dir
+                && std::fs::symlink_metadata(path).is_ok_and(|m| {
+                    m.is_file() && m.len() == *length && m.modified().ok() == Some(*modified)
+                })
         })
     })
     .await
@@ -16288,7 +16462,15 @@ mod tests {
         };
         let mut piece_tracker = PieceTracker::new(lengths);
         let (tx, mut rx) = mpsc::channel(16);
-        scan_existing_pieces(&verifier, &storage, &lengths, tx).await;
+        scan_existing_pieces(
+            &SCAN_BUDGET,
+            &verifier,
+            &storage,
+            &lengths,
+            watch::channel(false).1,
+            tx,
+        )
+        .await;
         while let Some(found) = rx.recv().await {
             for index in found {
                 piece_tracker.set_local(lengths.validate_piece(index).unwrap(), true);
@@ -17130,7 +17312,7 @@ mod tests {
         }
     }
 
-    async fn ticks_in(handle: &ManagedTorrent, time: Duration) -> u32 {
+    pub(super) async fn ticks_in(handle: &ManagedTorrent, time: Duration) -> u32 {
         handle.stats.lock().live_mut().download_speed.mbps = 1.0;
         tokio::time::sleep(time).await;
         let left = handle.stats.lock().live_mut().download_speed.mbps;
@@ -17528,6 +17710,7 @@ mod tests {
 #[cfg(test)]
 mod tracker_list_tests {
     use super::*;
+    use crate::test_util::eventually;
 
     #[test]
     fn split_tracker_lists_dedupes_in_first_seen_order() {
@@ -18048,5 +18231,288 @@ mod tracker_list_tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(failures.load(Ordering::Relaxed), MAX_READ_FAILURES - 1);
         assert_eq!(stats.lock().error, None);
+    }
+
+    async fn quiet_session(dir: &std::path::Path) -> Arc<crate::session::Session> {
+        crate::session::Session::new_with_opts(
+            dir.to_path_buf(),
+            crate::session::SessionOptions {
+                disable_dht: true,
+                disable_local_service_discovery: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    fn files_torrent(contents: &[&[u8]], piece_length: usize) -> TorrentMeta {
+        use crate::bencode::{encode_to_vec, Value};
+        let files = contents
+            .iter()
+            .enumerate()
+            .map(|(i, data)| {
+                let name = Value::Bytes(format!("f{i}").into_bytes());
+                Value::Dict(vec![
+                    (b"length".to_vec(), Value::Int(data.len() as i64)),
+                    (b"path".to_vec(), Value::List(vec![name])),
+                ])
+            })
+            .collect();
+        let pieces: Vec<u8> = contents
+            .concat()
+            .chunks(piece_length)
+            .flat_map(|piece| *crate::core::hash::sha1(piece).as_bytes())
+            .collect();
+        let info = Value::Dict(vec![
+            (b"files".to_vec(), Value::List(files)),
+            (b"name".to_vec(), Value::Bytes(b"t".to_vec())),
+            (b"piece length".to_vec(), Value::Int(piece_length as i64)),
+            (b"pieces".to_vec(), Value::Bytes(pieces)),
+        ]);
+        let top = Value::Dict(vec![(b"info".to_vec(), info)]);
+        crate::parse_torrent(&encode_to_vec(&top)).unwrap()
+    }
+
+    async fn add_flat(
+        session: &Arc<crate::session::Session>,
+        meta: TorrentMeta,
+        opts: crate::session::AddTorrentOptions,
+    ) -> (usize, Arc<ManagedTorrent>) {
+        let opts = crate::session::AddTorrentOptions {
+            create_subfolder: false,
+            ..opts
+        };
+        match session.add_from_meta(meta, opts).await.unwrap() {
+            crate::session::AddTorrentResponse::Added(id, handle) => (id, handle),
+            crate::session::AddTorrentResponse::AlreadyManaged(..) => panic!("expected Added"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pausing_stops_the_check_and_resuming_finishes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = [7u8; 4096];
+        std::fs::write(tmp.path().join("f0"), data).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let budget = SCAN_BUDGET
+            .acquire_many(MAX_SCAN_BYTES as u32)
+            .await
+            .unwrap();
+        let (_, handle) =
+            add_flat(&session, files_torrent(&[&data], 1024), Default::default()).await;
+        session.pause(&handle).await.unwrap();
+        drop(budget);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(super::tests::ticks_in(&handle, Duration::from_secs(2)).await <= 1);
+        assert_eq!(handle.stats().progress_bytes, 0);
+
+        session.unpause(&handle).await.unwrap();
+        eventually("the check to finish", || handle.stats().finished).await;
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torrent_answers_and_can_be_deleted_while_its_files_are_prepared() {
+        use crate::storage::HOLD_PREPARE_UNDER;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = quiet_session(tmp.path()).await;
+        HOLD_PREPARE_UNDER.lock().push(tmp.path().to_path_buf());
+        let meta = files_torrent(&[&[1u8; 100]], 1024);
+        let (id, handle) = add_flat(&session, meta, Default::default()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            session.pause(&handle).await.unwrap();
+            session
+                .delete(crate::TorrentIdOrHash::Id(id), true)
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("pause and delete must not wait for the files");
+        HOLD_PREPARE_UNDER.lock().retain(|dir| dir != tmp.path());
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!tmp.path().join("f0").exists());
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_selected_while_preparing_is_prepared_too() {
+        use crate::storage::HOLD_PREPARE_UNDER;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = quiet_session(tmp.path()).await;
+        HOLD_PREPARE_UNDER.lock().push(tmp.path().to_path_buf());
+        let meta = files_torrent(&[&[1u8; 100], &[2u8; 100]], 100);
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            ..Default::default()
+        };
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::timeout(Duration::from_secs(5), handle.set_only_files(None))
+            .await
+            .expect("selection must not wait for the files")
+            .unwrap();
+        HOLD_PREPARE_UNDER.lock().retain(|dir| dir != tmp.path());
+
+        let second = tmp.path().join("f1");
+        eventually("the second file", || {
+            std::fs::metadata(&second).is_ok_and(|m| m.len() == 100)
+        })
+        .await;
+        session.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stamped_torrent_only_prepares_its_empty_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f0");
+        std::fs::write(&path, [3u8; 100]).unwrap();
+        // Opening it for writing would fail and end the preparation before f1
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            verified_files: vec![crate::create::FileStamp {
+                path: vec!["f0".into()],
+                length: 100,
+                modified: std::fs::metadata(&path).unwrap().modified().unwrap(),
+            }],
+            ..Default::default()
+        };
+        let meta = files_torrent(&[&[3u8; 100], &[]], 1024);
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        eventually("the stamped torrent", || handle.stats().finished).await;
+        assert!(tmp.path().join("f1").exists());
+        session.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_file_or_folder_does_not_pass_its_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::write(&elsewhere, [1u8; 10]).unwrap();
+        let meta = files_torrent(&[&[1u8; 10]], 16);
+        let storage = FilesystemStorage::new(&meta.info, &root);
+        let stamp = |path: &std::path::Path| {
+            vec![super::super::create::FileStamp {
+                path: vec!["f0".into()],
+                length: 10,
+                modified: std::fs::metadata(path).unwrap().modified().unwrap(),
+            }]
+        };
+
+        std::fs::write(root.join("f0"), [1u8; 10]).unwrap();
+        assert!(stamped_files_unchanged(&storage, &meta.info, stamp(&root.join("f0"))).await);
+
+        std::fs::remove_file(root.join("f0")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("f0")).unwrap();
+        assert!(!stamped_files_unchanged(&storage, &meta.info, stamp(&elsewhere)).await);
+
+        std::fs::remove_file(root.join("f0")).unwrap();
+        std::fs::write(root.join("f0"), [1u8; 10]).unwrap();
+        let linked = tmp.path().join("linked");
+        std::os::unix::fs::symlink(&root, &linked).unwrap();
+        let storage = FilesystemStorage::new(&meta.info, &linked);
+        assert!(!stamped_files_unchanged(&storage, &meta.info, stamp(&linked.join("f0"))).await);
+    }
+
+    async fn scanned(
+        budget: &'static Semaphore,
+        storage: &Arc<FilesystemStorage>,
+        meta: &TorrentMeta,
+    ) -> Vec<u32> {
+        let lengths = Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap();
+        let verifier = PieceVerifier::from_meta(meta).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        scan_existing_pieces(
+            budget,
+            &verifier,
+            storage,
+            &lengths,
+            watch::channel(false).1,
+            tx,
+        )
+        .await;
+        let mut found = Vec::new();
+        while let Some(batch) = rx.recv().await {
+            found.extend(batch);
+        }
+        found.sort_unstable();
+        found
+    }
+
+    #[tokio::test]
+    async fn skipping_holes_finds_the_same_pieces_as_reading_them() {
+        use std::io::{Seek, SeekFrom, Write};
+        const PIECE: usize = 64 * 1024;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut payload = vec![0u8; 4 * PIECE];
+        payload[..PIECE].fill(5);
+        payload[2 * PIECE..3 * PIECE].fill(6);
+        let meta = files_torrent(&[&payload], PIECE);
+
+        // Piece 1 is real zeros left as a hole, 2 is missing as a hole, 3 is zeros written out
+        let mut file = std::fs::File::create(tmp.path().join("f0")).unwrap();
+        file.set_len(payload.len() as u64).unwrap();
+        file.write_all(&payload[..PIECE]).unwrap();
+        file.seek(SeekFrom::Start(3 * PIECE as u64)).unwrap();
+        file.write_all(&payload[3 * PIECE..]).unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+
+        assert_eq!(scanned(&SCAN_BUDGET, &storage, &meta).await, vec![0, 1, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_check_waits_for_the_shared_buffer_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f0"), [9u8; 2048]).unwrap();
+        let meta = files_torrent(&[&[9u8; 2048]], 1024);
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+        static BUSY: Semaphore = Semaphore::const_new(0);
+
+        let check = scanned(&BUSY, &storage, &meta);
+        tokio::pin!(check);
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut check)
+            .await
+            .is_err());
+        BUSY.add_permits(1024);
+        assert_eq!(check.await, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_check_goes_on_when_others_never_return_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("f0"), [9u8; 40 * 1024]).unwrap();
+        let meta = files_torrent(&[&[9u8; 40 * 1024]], 1024);
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+        static STUCK: Semaphore = Semaphore::const_new(0);
+
+        let check = scanned(&STUCK, &storage, &meta);
+        let found = tokio::time::timeout(Duration::from_secs(20), check).await;
+        assert_eq!(found.expect("the check must not hang").len(), 40);
+    }
+
+    #[tokio::test]
+    async fn a_piece_larger_than_the_whole_budget_is_still_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let length = MAX_SCAN_BYTES as u64 + 1;
+        let file = std::fs::File::create(tmp.path().join("f0")).unwrap();
+        file.set_len(length).unwrap();
+        let mut meta = files_torrent(&[b"x"], 1);
+        meta.info.files[0].length = length;
+        meta.info.piece_length = length as u32;
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+
+        let check = scanned(&SCAN_BUDGET, &storage, &meta);
+        let found = tokio::time::timeout(Duration::from_secs(60), check).await;
+        assert_eq!(found.expect("the check must not hang"), Vec::<u32>::new());
     }
 }

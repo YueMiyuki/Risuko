@@ -1,4 +1,4 @@
-use super::hash::{sha256, Id32};
+use super::hash::{sha256, Id20, Id32};
 
 pub const BLOCK_SIZE: u32 = 16 * 1024;
 
@@ -707,6 +707,17 @@ impl PieceVerifier {
                 .collect::<Option<Vec<_>>>()
                 .map(Arc::new),
             Self::V2Merkle { tables, .. } => Some(Arc::clone(tables)),
+        }
+    }
+
+    pub(crate) fn rejects(&self, piece_index: u32, sha1: &Id20) -> bool {
+        match self {
+            Self::V1Sha1 { pieces } | Self::Hybrid { pieces, .. } => pieces
+                .as_chunks::<20>()
+                .0
+                .get(piece_index as usize)
+                .is_some_and(|expected| expected != sha1.as_bytes()),
+            Self::V2Merkle { .. } => false,
         }
     }
 

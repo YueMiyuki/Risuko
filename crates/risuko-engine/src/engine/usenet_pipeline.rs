@@ -957,9 +957,9 @@ pub(crate) async fn assemble_file_with_report_with_limits_at_offset<S: ArticleSo
         let sync_file = Arc::clone(file);
         tokio::task::spawn_blocking(move || {
             if sync_all {
-                sync_file.sync_all()
+                risuko_util::sync_all(&sync_file)
             } else {
-                sync_file.sync_data()
+                risuko_util::sync_data(&sync_file)
             }
         })
         .await
