@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use risuko_engine::engine::slsk::{
     FileCredentialResolver, SlskCredentialResolver, CREDENTIALS_FILE,
@@ -50,7 +50,7 @@ impl VaultSlskResolver {
             return Some(password);
         }
         // A copy that could not be removed must not sign in again
-        if is_marked(&self.path, FORGOTTEN) {
+        if is_forgotten(&self.path) {
             return None;
         }
         keychain()
@@ -83,11 +83,32 @@ const IN_KEYCHAIN: &str = "keychain";
 // Set when that copy could not be removed, until a new password is saved
 const FORGOTTEN: &str = "forgotten";
 
+// Save and Forget span the keychain and the file, so they must not interleave
+static STORES: Mutex<()> = Mutex::new(());
+
+fn lock_stores() -> MutexGuard<'static, ()> {
+    STORES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn read_file(path: &Path) -> std::io::Result<Value> {
+    let data = std::fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&data)?)
+}
+
+fn has_mark(value: &Value, mark: &str) -> bool {
+    value.get(mark).and_then(Value::as_bool) == Some(true)
+}
+
 fn is_marked(path: &Path, mark: &str) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|data| serde_json::from_str::<Value>(&data).ok())
-        .is_some_and(|value| value.get(mark).and_then(Value::as_bool) == Some(true))
+    read_file(path).is_ok_and(|value| has_mark(&value, mark))
+}
+
+// A file that is there but cannot be understood may have held the mark
+fn is_forgotten(path: &Path) -> bool {
+    match read_file(path) {
+        Ok(value) => !value.is_object() || has_mark(&value, FORGOTTEN),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 fn keychain_holds_a_copy(path: &Path) -> bool {
@@ -112,6 +133,7 @@ pub fn save_password(
     if password.is_empty() {
         return Err("The Soulseek password cannot be empty".into());
     }
+    let _stores = lock_stores();
     let path = fallback_path(config_dir);
     let had_copy = keychain_holds_a_copy(&path);
     if vault.enabled() {
@@ -134,12 +156,15 @@ pub fn save_password(
 }
 
 fn note_keychain_copy(path: &Path) -> Result<(), String> {
-    let mut contents = std::fs::read_to_string(path)
+    let forgotten = is_forgotten(path);
+    let mut contents = read_file(path)
         .ok()
-        .and_then(|data| serde_json::from_str::<Value>(&data).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     contents[IN_KEYCHAIN] = true.into();
+    if forgotten {
+        contents[FORGOTTEN] = true.into();
+    }
     write_file(path, &contents)
 }
 
@@ -152,6 +177,7 @@ fn remove_fallback(path: &Path) -> Result<(), String> {
 }
 
 pub fn clear_password(config_dir: &Path, vault: &VaultManager) -> Result<(), String> {
+    let _stores = lock_stores();
     let path = fallback_path(config_dir);
     let keychain = if vault.enabled() {
         vault.remove(VAULT_KEY)
@@ -226,6 +252,52 @@ mod tests {
         save_password(dir.path(), &disabled, "new").unwrap();
         assert_eq!(resolver.password_or(kept).as_deref(), Some("new"));
         assert!(!is_marked(&path, FORGOTTEN));
+    }
+
+    #[test]
+    fn a_credentials_file_that_cannot_be_understood_keeps_the_keychain_unused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fallback_path(dir.path());
+        let vault = VaultManager::for_test(false);
+        let resolver = VaultSlskResolver::new(
+            Arc::new(VaultManager::for_test(false)),
+            dir.path().to_path_buf(),
+        );
+        let kept = || Some("kept".to_string());
+        assert_eq!(resolver.password_or(kept).as_deref(), Some("kept"));
+
+        for broken in ["", "{\"forgotten\":tr", "[]"] {
+            std::fs::write(&path, broken).unwrap();
+            assert_eq!(resolver.password_or(kept), None, "{broken:?}");
+        }
+        note_keychain_copy(&path).unwrap();
+        assert_eq!(resolver.password_or(kept), None, "until one is saved");
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(resolver.password_or(kept), None, "unreadable");
+        std::fs::remove_dir(&path).unwrap();
+
+        std::fs::write(&path, "[]").unwrap();
+        save_password(dir.path(), &vault, "new").unwrap();
+        assert_eq!(resolver.password_or(kept).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn saving_and_forgetting_wait_for_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_stores();
+        std::thread::scope(|scope| {
+            let save = scope.spawn(|| {
+                save_password(dir.path(), &VaultManager::for_test(false), "pw").map(|_| ())
+            });
+            let clear = scope.spawn(|| clear_password(dir.path(), &VaultManager::for_test(false)));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!save.is_finished() && !clear.is_finished());
+            drop(held);
+            save.join().unwrap().unwrap();
+            clear.join().unwrap().unwrap();
+        });
     }
 
     #[test]
