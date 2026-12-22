@@ -1804,11 +1804,7 @@ fn dispatch_method<'a>(
 
             "risuko.unpause" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
-                if state.from_website && state.manager.is_slsk_task(&gid).await {
-                    return Err("Websites cannot resume Soulseek downloads"
-                        .to_string()
-                        .into());
-                }
+                keep_websites_off_slsk(state, &gid).await?;
                 state.manager.unpause(&gid).await?;
                 Ok(Value::String(gid))
             }
@@ -1873,6 +1869,7 @@ fn dispatch_method<'a>(
 
             "risuko.changeOption" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
+                keep_websites_off_slsk(state, &gid).await?;
                 let mut opts = task_options(&params, 1);
                 check_save_options(state, &opts).await?;
                 stamp_rpc_untrusted(state, &mut opts).await;
@@ -1882,6 +1879,7 @@ fn dispatch_method<'a>(
 
             "risuko.updateTask" => {
                 let gid = resolve_gid(&params, &state.manager).await?;
+                keep_websites_off_slsk(state, &gid).await?;
                 let patch = params.get(1).cloned().unwrap_or(Value::Object(Map::new()));
                 let mut patch: crate::engine::task::TaskPatch = serde_json::from_value(patch)
                     .map_err(|e| RpcError::from(format!("Invalid task patch: {e}")))?;
@@ -2302,6 +2300,16 @@ fn get_gid(params: &[Value]) -> Result<String, RpcError> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| RpcError::from("GID required".to_string()))
+}
+
+// Resuming or retargeting one of these uses the saved Soulseek account
+async fn keep_websites_off_slsk(state: &RpcState, gid: &str) -> Result<(), RpcError> {
+    if state.from_website && state.manager.is_slsk_task(gid).await {
+        return Err("Websites cannot change or resume Soulseek downloads"
+            .to_string()
+            .into());
+    }
+    Ok(())
 }
 
 async fn resolve_gid(params: &[Value], manager: &TaskManager) -> Result<String, RpcError> {
@@ -3554,6 +3562,18 @@ mod tests {
             .unwrap();
             let status = state.manager.tell_status(&gid, &[]).await.unwrap();
             assert_eq!(status["status"], "paused", "{method}");
+        }
+        for (method, change) in [
+            ("risuko.updateTask", json!({"uris": ["slsk://eve/b.mp3"]})),
+            ("risuko.changeOption", json!({"out": "b.mp3"})),
+        ] {
+            let response = process_single_request(
+                &state,
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":[gid, change]}),
+            )
+            .await
+            .unwrap();
+            assert!(response.get("error").is_some(), "{method}: {response}");
         }
     }
 
