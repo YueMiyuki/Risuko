@@ -36,12 +36,11 @@ class RisukoForegroundService : Service() {
     val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
     val activeCount = intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 0)?.coerceAtLeast(0) ?: 0
     val detail = intent?.getStringExtra(EXTRA_DETAIL).orEmpty()
-    val wasPending = pendingStart
-    pendingStart = false
-    val effectiveCount = if (wasPending && lastActiveCount <= 0) 0 else activeCount
+    deliveredStart = intent?.getIntExtra(EXTRA_START, deliveredStart) ?: deliveredStart
+    val effectiveCount = if (lastActiveCount <= 0) 0 else activeCount
 
     if (intent == null || effectiveCount <= 0) {
-      if (!isRunningInForeground && (wasPending || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)) {
+      if (!isRunningInForeground && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         try {
           promoteToForeground(buildNotification(this, -1, 1, ""))
         } catch (_: IllegalStateException) {
@@ -50,7 +49,7 @@ class RisukoForegroundService : Service() {
       }
       isRunningInForeground = false
       stopForeground(STOP_FOREGROUND_REMOVE)
-      stopSelf()
+      stopSelf(startId)
       return START_NOT_STICKY
     }
 
@@ -91,7 +90,6 @@ class RisukoForegroundService : Service() {
   override fun onDestroy() {
     posted = null
     isRunningInForeground = false
-    pendingStart = false
     super.onDestroy()
   }
 
@@ -100,7 +98,6 @@ class RisukoForegroundService : Service() {
     timedOut = true
     posted = null
     isRunningInForeground = false
-    pendingStart = false
     stopForeground(STOP_FOREGROUND_REMOVE)
     stopSelf()
   }
@@ -115,12 +112,16 @@ class RisukoForegroundService : Service() {
     private const val EXTRA_PROGRESS = "progress"
     private const val EXTRA_ACTIVE_COUNT = "activeCount"
     private const val EXTRA_DETAIL = "detail"
+    private const val EXTRA_START = "start"
 
     @Volatile
     private var isRunningInForeground = false
 
     @Volatile
-    private var pendingStart = false
+    private var requestedStart = 0
+
+    @Volatile
+    private var deliveredStart = 0
 
     @Volatile
     private var timedOut = false
@@ -174,23 +175,23 @@ class RisukoForegroundService : Service() {
         }
         return
       }
+      val start = requestedStart + 1
       val intent = Intent(appCtx, RisukoForegroundService::class.java).apply {
         putExtra(EXTRA_PROGRESS, normalizedProgress)
         putExtra(EXTRA_ACTIVE_COUNT, normalizedCount)
         putExtra(EXTRA_DETAIL, detail)
+        putExtra(EXTRA_START, start)
       }
       try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-          pendingStart = true
           appCtx.startForegroundService(intent)
         } else {
           appCtx.startService(intent)
         }
+        requestedStart = start
       } catch (e: IllegalStateException) {
-        pendingStart = false
         Log.w(TAG, "foreground service could not start", e)
       } catch (e: SecurityException) {
-        pendingStart = false
         Log.w(TAG, "foreground service start denied", e)
       }
     }
@@ -202,6 +203,8 @@ class RisukoForegroundService : Service() {
       lastProgress = -1
       lastDetail = ""
       posted = null
+      // Stopping a service that has not come to the foreground yet kills the app, so it stops itself
+      if (requestedStart != deliveredStart) return
       isRunningInForeground = false
       appCtx.stopService(Intent(appCtx, RisukoForegroundService::class.java))
       appCtx.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)

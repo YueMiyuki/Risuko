@@ -165,7 +165,8 @@ fn retry_sleep_args(version: &str) -> &'static [&'static str] {
         "--retry-sleep",
         "http:linear=1:10",
         "--retry-sleep",
-        "fragment:linear=1:10",
+        // Also paid for every fragment the server no longer has
+        "fragment:linear=0.5:2",
     ]
 }
 
@@ -1172,7 +1173,7 @@ mod tests {
                     "--retry-sleep",
                     "http:linear=1:10",
                     "--retry-sleep",
-                    "fragment:linear=1:10"
+                    "fragment:linear=0.5:2"
                 ]
             );
         }

@@ -2073,6 +2073,7 @@ mod tests {
     use risuko_core::paths::AppPaths;
 
     use super::*;
+    use crate::ui::VIRTUAL_ROWS_ABOVE;
 
     fn preview_of(files: usize) -> FilePreview {
         let mut preview = FilePreview::default();
@@ -2105,14 +2106,18 @@ mod tests {
         });
     }
 
-    fn selector_state(view: &Entity<AddTaskView>, cx: &mut VisualTestContext) -> (usize, Pixels) {
-        view.update(cx, |v, _| {
-            let mut state = (0, gpui_kit::px(0.));
-            v.with_preview_mut(7, |p| {
-                let height = p.scroll.0.borrow().base_handle.bounds().size.height;
-                state = (p.selected.len(), height);
-            });
-            state
+    fn show_files(
+        view: &Entity<AddTaskView>,
+        files: usize,
+        cx: &mut VisualTestContext,
+    ) -> [Pixels; 2] {
+        queue_torrent(view, files, cx);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let row = |index| window.try_find(SharedString::from(format!("add-tfile-7-{index}")));
+            assert_eq!(row(files).is_some(), files <= VIRTUAL_ROWS_ABOVE);
+            [1, 2].map(|index| row(index).expect("visible row").bounds().top())
         })
     }
 
@@ -2130,33 +2135,15 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             AddTaskView::new(core, AddTaskTab::Links, None, window, cx, |_, _, _| {})
         });
-        let row = |index: usize| SharedString::from(format!("add-tfile-7-{index}"));
 
-        queue_torrent(&view, 5000, cx);
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            window.render_frame(cx);
-            let first = window.try_find(row(1)).expect("first row").bounds();
-            let second = window.try_find(row(2)).expect("second row").bounds();
-            assert!(second.top() > first.bottom(), "{first:?} {second:?}");
-            assert!(window.try_find(row(100)).is_none());
-            assert!(window.try_find(row(5000)).is_none());
+        let short = show_files(&view, VIRTUAL_ROWS_ABOVE, cx);
+        assert!(short[0] < short[1]);
+        assert_eq!(short, show_files(&view, VIRTUAL_ROWS_ABOVE + 1, cx));
 
-            window.click(row(1), cx);
+        show_files(&view, 5000, cx);
+        cx.update(|window, cx| window.click("add-tfile-7-1", cx));
+        view.update(cx, |v, _| {
+            v.with_preview_mut(7, |p| assert_eq!(p.selected.len(), 4999));
         });
-        let (selected, height) = selector_state(&view, cx);
-        assert_eq!(selected, 4999);
-        assert_eq!(height, gpui_kit::px(160.));
-
-        queue_torrent(&view, 2, cx);
-        cx.update(|window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find(row(2)).is_some());
-        });
-        let (_, height) = selector_state(&view, cx);
-        assert!(
-            height > gpui_kit::px(20.) && height < gpui_kit::px(80.),
-            "{height:?}"
-        );
     }
 }

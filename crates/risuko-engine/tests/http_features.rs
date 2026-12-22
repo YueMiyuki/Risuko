@@ -2832,8 +2832,7 @@ async fn a_silent_connection_does_not_hold_up_the_end_of_a_download() {
     assert_eq!(std::fs::read(path).unwrap(), *payload);
 }
 
-#[tokio::test]
-async fn a_slow_connection_is_kept_when_the_link_takes_no_new_requests() {
+async fn slow_connection_survives(refuse: fn(&str) -> Option<&'static str>) {
     let payload = Arc::new(make_payload());
     let served = payload.clone();
     let slow_since = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
@@ -2843,9 +2842,10 @@ async fn a_slow_connection_is_kept_when_the_link_takes_no_new_requests() {
         let (payload, slow_since, refused) = (served.clone(), slow_since.clone(), seen.clone());
         async move {
             let slow = *slow_since.lock().unwrap();
-            if slow.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(2)) {
+            let late = slow.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(2));
+            if let Some(status) = refuse(&head).filter(|_| late) {
                 refused.fetch_add(1, Ordering::SeqCst);
-                let reply = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
                 let _ = stream.write_all(reply.as_bytes()).await;
                 return;
             }
@@ -2871,6 +2871,20 @@ async fn a_slow_connection_is_kept_when_the_link_takes_no_new_requests() {
     .expect("the open connection still delivers the rest");
     assert_eq!(std::fs::read(path).unwrap(), *payload);
     assert_eq!(refused.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_slow_connection_is_kept_when_the_link_takes_no_new_requests() {
+    slow_connection_survives(|_| Some("403 Forbidden")).await;
+}
+
+#[tokio::test]
+async fn a_slow_connection_is_kept_when_the_file_on_the_server_was_replaced() {
+    slow_connection_survives(|head| {
+        let conditional = head.to_ascii_lowercase().contains("if-match:");
+        conditional.then_some("412 Precondition Failed")
+    })
+    .await;
 }
 
 #[tokio::test]

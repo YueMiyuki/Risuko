@@ -63,7 +63,7 @@ async fn download(
         &CancellationToken::new(),
         risuko_http::ProxyConnector::direct(),
         &Throttle::unlimited(),
-        &mut || {},
+        &mut (),
     )
     .await;
     (result, chunks)
@@ -830,7 +830,6 @@ async fn a_part_verified_after_sharing_is_still_published_to_kad() {
     ));
     tokio::time::sleep(Duration::from_millis(100)).await;
     parts.mark_verified(0);
-    // one tick to notice the part, one to publish
     for _ in 0..2 {
         advance(Duration::from_secs(31)).await;
         tokio::time::sleep(Duration::from_millis(100)).await;

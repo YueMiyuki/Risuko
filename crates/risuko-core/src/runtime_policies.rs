@@ -26,7 +26,7 @@ const UI_PAUSE_TTL: Duration = Duration::from_secs(5);
 const SHUTDOWN_COUNTDOWN_SECS: u32 = 60;
 const LOW_SPEED_RECOVER_COOLDOWN_MS: u64 = 30_000;
 const SESSION_SAVE_DEBOUNCE_MS: u64 = 250;
-const TASK_END_SAVE_GAP: Duration = Duration::from_secs(1);
+const TASK_END_SAVE_GAP: Duration = Duration::from_millis(200);
 const PAUSE_NOTICE_COALESCE_MS: u64 = 400;
 const LIST_CHANGE_COALESCE: Duration = Duration::from_millis(50);
 
@@ -55,6 +55,8 @@ pub enum CoreEvent {
         num_completed: u64,
         #[serde(default)]
         num_stopped_error: u64,
+        #[serde(default)]
+        num_retrying: u64,
         progress: f64,
     },
     DownloadStarted {
@@ -425,23 +427,23 @@ impl RuntimePolicies {
         }
     }
 
-    fn claim_task_end_save(&self, now: Instant) -> bool {
+    fn book_task_end_save(&self, now: Instant) -> Instant {
         let mut last = self
             .last_task_end_save
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let due = last.is_none_or(|at| now.saturating_duration_since(at) >= TASK_END_SAVE_GAP);
-        if due {
-            *last = Some(now);
-        }
-        due
+        let slot = match *last {
+            Some(at) if at >= now => at,
+            Some(at) => now.max(at + TASK_END_SAVE_GAP),
+            None => now,
+        };
+        *last = Some(slot);
+        slot
     }
 
-    // Skipped saves are covered by the engine auto-save, which runs 1 s after the same event
+    // Tasks that finish close together wait for one save, since each writes the whole list
     async fn save_after_task_end(&self) {
-        if !self.claim_task_end_save(Instant::now()) {
-            return;
-        }
+        tokio::time::sleep_until(self.book_task_end_save(Instant::now()).into()).await;
         if let Some(mgr) = engine::get_manager().await {
             let _ = mgr.save_session().await;
         }
@@ -592,6 +594,7 @@ impl RuntimePolicies {
                     num_scheduled,
                     num_completed,
                     num_stopped_error,
+                    num_retrying: this.pending_retries(),
                     progress,
                 });
 
@@ -1108,9 +1111,16 @@ impl RuntimePolicies {
                 let this = self.clone();
                 let rt_handle = rt.clone();
                 rt.spawn(async move {
-                    this.save_after_task_end().await;
                     let (name, error_code, error_message, uri, path, hash, usenet_repair_failure) =
                         fetch_error_details(&gid).await;
+                    // Before the save, or Android could stop its service with the retry not yet counted
+                    let will_retry = this.maybe_schedule_auto_retry(
+                        &gid,
+                        &error_code,
+                        &error_message,
+                        &rt_handle,
+                    );
+                    this.save_after_task_end().await;
                     this.spawn_completion_script(&rt_handle, gid.clone(), path, hash, "error");
                     if error_code == "315" {
                         this.clear_retry_state(&gid);
@@ -1148,12 +1158,6 @@ impl RuntimePolicies {
                         this.notify_task_list_changed(&rt_handle);
                         return;
                     }
-                    let will_retry = this.maybe_schedule_auto_retry(
-                        &gid,
-                        &error_code,
-                        &error_message,
-                        &rt_handle,
-                    );
                     this.emit(CoreEvent::DownloadError {
                         gid,
                         name,
@@ -1201,6 +1205,12 @@ impl RuntimePolicies {
         }
     }
 
+    pub fn pending_retries(&self) -> u64 {
+        self.retry_handles.lock().map_or(0, |handles| {
+            handles.values().filter(|h| !h.is_finished()).count() as u64
+        })
+    }
+
     fn clear_retry_timer(&self, gid: &str) {
         if let Ok(mut map) = self.retry_handles.lock() {
             if let Some(handle) = map.remove(gid) {
@@ -1209,7 +1219,18 @@ impl RuntimePolicies {
         }
     }
 
-    fn clear_retry_state(&self, gid: &str) {
+    pub(crate) fn clear_all_retries(&self) {
+        let gids: Vec<String> = self
+            .retry_handles
+            .lock()
+            .map(|handles| handles.keys().cloned().collect())
+            .unwrap_or_default();
+        for gid in gids {
+            self.clear_retry_state(&gid);
+        }
+    }
+
+    pub(crate) fn clear_retry_state(&self, gid: &str) {
         self.clear_retry_timer(gid);
         if let Ok(mut map) = self.retry_attempts.lock() {
             map.remove(gid);
@@ -1289,33 +1310,40 @@ impl RuntimePolicies {
         let gid_owned = gid.to_string();
         let handle = rt.spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            if !this.auto_retry_enabled() {
-                return;
-            }
-            if let Some(mgr) = engine::get_manager().await {
-                let is_errored = mgr
-                    .tell_status(&gid_owned, &["status".into()])
-                    .await
-                    .ok()
-                    .and_then(|t| t.get("status").and_then(Value::as_str).map(str::to_string))
-                    .as_deref()
-                    == Some("error");
-                if is_errored {
-                    if let Ok(mut started) = this.retry_started_gids.lock() {
-                        started.insert(gid_owned.clone());
-                    }
-                    if mgr.unpause(&gid_owned).await.is_err() {
-                        if let Ok(mut started) = this.retry_started_gids.lock() {
-                            started.remove(&gid_owned);
-                        }
-                    }
+            if !this.retry_now(&gid_owned).await {
+                if let Ok(mut handles) = this.retry_handles.lock() {
+                    handles.remove(&gid_owned);
                 }
+                this.emit(CoreEvent::TaskListChanged);
             }
         });
         if let Ok(mut handles) = self.retry_handles.lock() {
             handles.insert(gid.to_string(), handle);
         }
         true
+    }
+
+    async fn retry_now(&self, gid: &str) -> bool {
+        if !self.auto_retry_enabled() {
+            return false;
+        }
+        let Some(mgr) = engine::get_manager().await else {
+            return false;
+        };
+        let status = mgr.tell_status(gid, &["status".into()]).await;
+        if !status.is_ok_and(|task| task["status"] == "error") {
+            return false;
+        }
+        if let Ok(mut started) = self.retry_started_gids.lock() {
+            started.insert(gid.to_string());
+        }
+        let restarted = mgr.unpause(gid).await.is_ok();
+        if !restarted {
+            if let Ok(mut started) = self.retry_started_gids.lock() {
+                started.remove(gid);
+            }
+        }
+        restarted
     }
 
     fn spawn_completion_script(
@@ -1952,12 +1980,12 @@ mod tests {
     }
 
     #[test]
-    fn finished_tasks_force_a_session_write_at_most_once_a_second() {
+    fn tasks_that_finish_together_share_a_session_save() {
         let (_tmp, policies) = make_policies(json!({}));
         let start = Instant::now();
-        assert!(policies.claim_task_end_save(start));
-        assert!(!policies.claim_task_end_save(start + Duration::from_millis(999)));
-        assert!(policies.claim_task_end_save(start + TASK_END_SAVE_GAP));
+        let after = |ms| start + Duration::from_millis(ms);
+        let slots = [0, 1, 150, 200, 250, 5_000].map(|ms| policies.book_task_end_save(after(ms)));
+        assert_eq!(slots, [0, 200, 200, 200, 400, 5_000].map(after));
     }
 
     #[test]
@@ -2041,10 +2069,12 @@ mod tests {
         assert!(!policies.maybe_schedule_auto_retry("g1", "315", "", &rt));
         assert!(!policies.maybe_schedule_auto_retry("g1", "540", "", &rt));
         assert!(!policies.maybe_schedule_auto_retry("g1", "503", "yt-dlp is not available", &rt));
+        assert_eq!(policies.pending_retries(), 0);
 
         assert!(policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
         assert!(policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
         assert!(!policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
+        assert_eq!(policies.pending_retries(), 1);
 
         policies
             .retry_started_gids
@@ -2057,7 +2087,24 @@ mod tests {
         policies.handle_engine_event(&rt, "engine:download-start", json!({ "gid": "g1" }));
         assert!(policies.maybe_schedule_auto_retry("g1", "503", "", &rt));
         policies.clear_retry_state("g1");
+        assert_eq!(policies.pending_retries(), 0);
         let _ = Map::new();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_that_finds_no_task_stops_counting() {
+        let (_tmp, policies) = make_policies(json!({ "auto-retry": true }));
+        let mut events = policies.subscribe();
+        let rt = tokio::runtime::Handle::current();
+        assert!(policies.maybe_schedule_auto_retry("gone", "503", "", &rt));
+        assert_eq!(policies.pending_retries(), 1);
+        let event = tokio::time::timeout(Duration::from_secs(60), events.recv()).await;
+        assert!(matches!(event, Ok(Ok(CoreEvent::TaskListChanged))));
+        assert_eq!(policies.pending_retries(), 0);
+
+        assert!(policies.maybe_schedule_auto_retry("purged", "503", "", &rt));
+        policies.clear_all_retries();
+        assert_eq!(policies.pending_retries(), 0);
     }
 
     #[test]

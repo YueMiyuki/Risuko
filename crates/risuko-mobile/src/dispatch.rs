@@ -121,7 +121,9 @@ pub async fn dispatch_call(
                 .list_tasks(view, filter_text, filter_tag, sort_by, sort_desc)
                 .await?;
             snapshot.tasks.iter_mut().for_each(trim_list_task);
-            to_val(snapshot)
+            let mut list = to_val(snapshot)?;
+            list["counts"]["retrying"] = core.policies.pending_retries().into();
+            Ok(list)
         }
         "task_detail" => {
             let gid = req_str(&params, "gid")?;

@@ -36,6 +36,7 @@ const RECLAIM_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 const RECLAIM_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 const RECLAIM_RECONNECT_SECS: f64 = 1.0;
 const RECLAIM_STALL: std::time::Duration = std::time::Duration::from_secs(5);
+const RECLAIM_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
 const RECLAIM_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
 const SMALL_PART_LEN: u64 = 64 * 1024;
 const PROBE_QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -998,7 +999,7 @@ fn build_client(
         .pool_idle_timeout(std::time::Duration::from_secs(
             // Shared between tasks, so a connection the network dropped must not linger
             if http1_only && cookie_jar.is_none() {
-                15
+                5
             } else {
                 90
             },
@@ -2324,22 +2325,50 @@ async fn probe_range_support(
     Ok((no_range, whole_body.then_some(resp)))
 }
 
+fn with_validators(
+    req: risuko_http::RequestBuilder,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> risuko_http::RequestBuilder {
+    let (name, value) = match (strong_etag(etag), last_modified) {
+        (Some(etag), _) => (IF_MATCH, etag),
+        (None, Some(last_modified)) => (IF_UNMODIFIED_SINCE, last_modified),
+        (None, None) => return req,
+    };
+    match HeaderValue::from_str(value) {
+        Ok(value) => req.header(name, value),
+        Err(_) => req,
+    }
+}
+
+fn strong_etag(etag: Option<&str>) -> Option<&str> {
+    etag.filter(|etag| etags_strongly_equal(etag, etag))
+}
+
+fn etag_differs(resp: &risuko_http::Response, etag: Option<&str>) -> bool {
+    let actual = resp.headers().get(ETAG).and_then(|v| v.to_str().ok());
+    matches!((strong_etag(etag), actual), (Some(expected), Some(actual)) if !etags_strongly_equal(actual, expected))
+}
+
 async fn accepts_new_ranges(
     client: &Client,
     uri: &str,
     headers: &HeaderMap,
     offset: u64,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
 ) -> Option<bool> {
     let probe = async {
-        let resp = client
+        let req = client
             .get(uri)
             .headers(headers.clone())
             .header(ACCEPT_ENCODING, "identity")
-            .header(RANGE, format!("bytes={offset}-{offset}"))
+            .header(RANGE, format!("bytes={offset}-{offset}"));
+        let resp = with_validators(req, etag, last_modified)
             .send()
             .await
             .ok()?;
-        let accepted = resp.status().as_u16() == 206;
+        let accepted = resp.status().as_u16() == 206 && !etag_differs(&resp, etag);
         if resp.content_length().is_some_and(|n| n <= 1024) {
             let _ = resp.bytes_limited(1024).await;
         }
@@ -2449,7 +2478,9 @@ struct MirrorPool {
     leases: risuko_util::sync::Mutex<std::collections::HashMap<usize, PieceLease>>,
     settled: Vec<AtomicU64>,
     idle: AtomicUsize,
-    reclaimed: risuko_util::sync::Mutex<std::collections::HashSet<usize>>,
+    reclaimed: risuko_util::sync::Mutex<
+        std::collections::HashMap<(usize, usize), Option<std::time::Instant>>,
+    >,
     throttle: Throttle,
 }
 
@@ -2487,7 +2518,7 @@ impl MirrorPool {
             leases: risuko_util::sync::Mutex::new(std::collections::HashMap::new()),
             settled,
             idle: AtomicUsize::new(0),
-            reclaimed: risuko_util::sync::Mutex::new(std::collections::HashSet::new()),
+            reclaimed: risuko_util::sync::Mutex::new(std::collections::HashMap::new()),
             throttle: Throttle::unlimited(),
         }
     }
@@ -2809,7 +2840,12 @@ impl MirrorPool {
                     let eta_fresh = remaining / ema + RECLAIM_RECONNECT_SECS;
                     rate * 4.0 < ema && remaining / rate.max(1.0) > eta_fresh * 2.0
                 });
-            if (silent >= stall_after || lagging) && once.insert(piece) {
+            let key = (piece, lease.mirror);
+            let due = once
+                .get(&key)
+                .is_none_or(|again| again.is_some_and(|at| now >= at));
+            if (silent >= stall_after || lagging) && due {
+                once.insert(key, None);
                 found.push(LaggingLease {
                     piece,
                     mirror: lease.mirror,
@@ -2835,14 +2871,10 @@ impl MirrorPool {
     }
 
     fn recheck_lease(&self, lagging: &LaggingLease) {
-        let mut leases = self.leases.lock();
-        if let Some(watch) = leases
-            .get_mut(&lagging.piece)
-            .and_then(|lease| lease.watch.as_mut())
-        {
-            watch.moved_at = std::time::Instant::now();
-        }
-        self.reclaimed.lock().remove(&lagging.piece);
+        let later = std::time::Instant::now() + RECLAIM_RECHECK;
+        self.reclaimed
+            .lock()
+            .insert((lagging.piece, lagging.mirror), Some(later));
     }
 
     fn reclaim_slowest(&self) -> bool {
@@ -2871,7 +2903,9 @@ impl MirrorPool {
             };
             let eta_here = remaining / lease.rate(now).max(1.0);
             let eta_alt = remaining / alt_rate.max(f64::MIN_POSITIVE) + RECLAIM_RECONNECT_SECS;
-            if alt_rate > 0.0 && eta_here > eta_alt * 2.0 && once.insert(*piece) {
+            let key = (*piece, lease.mirror);
+            if alt_rate > 0.0 && eta_here > eta_alt * 2.0 && !once.contains_key(&key) {
+                once.insert(key, None);
                 tracing::info!("Reclaiming piece {piece} from slow mirror {victim_key}");
                 lease.stop.cancel();
                 reclaimed = true;
@@ -3190,6 +3224,8 @@ async fn run_multi_chunk(
         let client = client.clone();
         let mirror_headers = Arc::clone(&mirror_headers);
         let queue = Arc::clone(&queue);
+        let etag = piece_etag.clone();
+        let last_modified = piece_last_modified.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(RECLAIM_CHECK_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3208,7 +3244,15 @@ async fn run_multi_chunk(
                         let (uri, headers, _) = pool.target(lagging.mirror, headers);
                         let offset = queue.pieces[lagging.piece].offset;
                         // An expired link refuses new requests but keeps serving the open ones
-                        match accepts_new_ranges(&client, &uri, &headers, offset).await {
+                        let accepted = accepts_new_ranges(
+                            &client,
+                            &uri,
+                            &headers,
+                            offset,
+                            etag.as_deref(),
+                            last_modified.as_deref(),
+                        );
+                        match accepted.await {
                             Some(true) => pool.stop_lease(&lagging),
                             Some(false) => {}
                             None => pool.recheck_lease(&lagging),
@@ -3660,27 +3704,13 @@ async fn download_piece_stream(
     final_url: &mut Option<String>,
 ) -> Result<(), PieceDownloadError> {
     // Identity is forced after user headers so a coded body never lands at decoded offsets
-    let mut req = client
+    let req = client
         .get(uri)
         .headers(headers.clone())
         .header(ACCEPT_ENCODING, "identity")
         .header(RANGE, range.to_range_header_value());
-
-    let strong_expected_etag = expected_etag.filter(|etag| etags_strongly_equal(etag, etag));
-
-    if let Some(etag) = strong_expected_etag {
-        if let Ok(v) = HeaderValue::from_str(etag) {
-            req = req.header(IF_MATCH, v);
-        }
-    }
-
-    if strong_expected_etag.is_none() {
-        if let Some(lm) = expected_last_modified {
-            if let Ok(v) = HeaderValue::from_str(lm) {
-                req = req.header(IF_UNMODIFIED_SINCE, v);
-            }
-        }
-    }
+    let req = with_validators(req, expected_etag, expected_last_modified);
+    let strong_expected_etag = strong_etag(expected_etag);
 
     let resp = with_idle_timeout(idle_timeout, cancel_token, req.send())
         .await
@@ -3701,18 +3731,11 @@ async fn download_piece_stream(
         return Err(PieceDownloadError::Source(err));
     }
 
-    if let Some(expected) = strong_expected_etag.filter(|_| status == 200 || status == 206) {
-        let mismatch = resp
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|actual| !etags_strongly_equal(actual, expected));
-        if mismatch {
-            drop(resp);
-            return Err(PieceDownloadError::Changed(
-                "Server file changed (ETag mismatch), aborting download".to_string(),
-            ));
-        }
+    if (status == 200 || status == 206) && etag_differs(&resp, expected_etag) {
+        drop(resp);
+        return Err(PieceDownloadError::Changed(
+            "Server file changed (ETag mismatch), aborting download".to_string(),
+        ));
     }
 
     if status == 412 && (strong_expected_etag.is_some() || expected_last_modified.is_some()) {
@@ -6256,14 +6279,16 @@ mod tests {
 
         pool.recheck_lease(&found[0]);
         assert!(pool.lagging_leases(now).is_empty(), "asked again at once");
-        let found = pool.lagging_leases(now + RECLAIM_STALL * 2);
+        assert!(pool.lagging_leases(now + RECLAIM_STALL).is_empty());
+        let found = pool.lagging_leases(now + RECLAIM_RECHECK * 2);
         pool.stop_lease(&found[0]);
         assert!(stop.is_cancelled());
 
         let again = lease_at(&pool, 0, 0, age, 0);
         pool.stop_lease(&found[0]);
         assert!(!again.is_cancelled(), "a newer connection was stopped");
-        assert!(pool.lagging_leases(now + age).is_empty(), "reclaimed twice");
+        let later = now + RECLAIM_RECHECK * 4;
+        assert!(pool.lagging_leases(later).is_empty(), "reclaimed twice");
     }
 
     #[test]
@@ -6308,6 +6333,22 @@ mod tests {
         let second = lease_at(&pool, 0, 1, age, 0);
         assert!(!pool.rebalance_tick());
         assert!(!second.is_cancelled());
+    }
+
+    #[test]
+    fn a_piece_that_stalls_on_its_second_mirror_moves_on() {
+        let pool = two_mirror_pool();
+        pool.endgame.store(true, Ordering::Relaxed);
+        pool.record_success("fast.test:80", 10 * 1024 * 1024, 1.0);
+        pool.record_success("slow.test:80", 1024 * 1024, 1.0);
+        let age = std::time::Duration::from_secs(5);
+        for mirror in [1, 0] {
+            let stalled = lease_at(&pool, 0, mirror, age, 0);
+            assert!(pool.rebalance_tick());
+            assert!(stalled.is_cancelled());
+        }
+        lease_at(&pool, 0, 1, age, 0);
+        assert!(!pool.rebalance_tick(), "every mirror had its turn");
     }
 
     #[test]

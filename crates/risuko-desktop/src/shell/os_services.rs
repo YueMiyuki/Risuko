@@ -827,7 +827,7 @@ mod linux_notifications {
         // the listener only ends with its connection
         let alive = slot
             .take()
-            .filter(|n| !n.listener.as_ref().is_some_and(|l| l.is_finished()));
+            .filter(|n| n.listener.as_ref().is_some_and(|l| !l.is_finished()));
         let notifier = match alive {
             Some(notifier) => notifier,
             None => connect().await?,

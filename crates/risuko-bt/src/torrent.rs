@@ -2605,7 +2605,6 @@ async fn torrent_loop(
                         };
                         if let Some((used, result)) = prepared {
                             if used != selected_file_set(only_files.as_deref()) {
-                                // The selection changed while the files were being prepared
                                 let (tx, rx) = mpsc::channel(1);
                                 scan_rx = Some(rx);
                                 let storage = Arc::clone(&storage);
@@ -8453,7 +8452,8 @@ async fn announce_stopped(ctx: &TrackerCtx, tiers: &[Vec<String>], info_hash: Id
         stops.spawn(async move {
             let shown = super::tracker::redacted_tracker_url(&url);
             if let Some(completed) = completed {
-                let timeout = super::tracker::STOPPED_ANNOUNCE_TIMEOUT;
+                // STOPPED still needs time for a lost datagram in each phase
+                let timeout = Duration::from_millis(1500);
                 if let Err(e) = ctx.announce(&url, &completed, timeout).await {
                     tracing::debug!(
                         "tracker COMPLETED failed url={shown}: {}",

@@ -67,15 +67,16 @@ object RisukoNotifications {
         }
     }
 
-    private fun pendingCount(ev: JSONObject): Int =
-        ev.optInt("num_waiting", 0) - ev.optInt("num_paused", 0) - ev.optInt("num_scheduled", 0)
-
-    internal fun samplerStops(ev: JSONObject): Boolean =
-        ev.optInt("num_active", 0) + pendingCount(ev) <= 0
-
-    // Scheduled tasks count only when nothing else does
-    internal fun waitingCount(ev: JSONObject): Int =
-        if (samplerStops(ev)) ev.optInt("num_scheduled", 0) else pendingCount(ev)
+    internal fun waitingCount(ev: JSONObject): Int {
+        val scheduled = ev.optInt("num_scheduled", 0)
+        return TaskCountsModel(
+            active = ev.optInt("num_active", 0),
+            waiting = ev.optInt("num_waiting", 0) - scheduled,
+            paused = ev.optInt("num_paused", 0),
+            scheduled = scheduled,
+            retrying = ev.optInt("num_retrying", 0),
+        ).heldWaiting
+    }
 
     fun sync(
         app: Context,

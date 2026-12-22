@@ -3744,6 +3744,7 @@ pub(crate) mod tests {
                         num_scheduled: 0,
                         num_completed: 0,
                         num_stopped_error: 0,
+                        num_retrying: 0,
                         progress: 0.25,
                     },
                     window,

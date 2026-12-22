@@ -16,10 +16,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -33,13 +35,17 @@ data class TaskCountsModel(
     val scheduled: Int = 0,
     val completed: Int = 0,
     val stopped: Int = 0,
+    val retrying: Int = 0,
 ) {
     val pendingWaiting: Int
         get() = (waiting - paused).coerceAtLeast(0)
 
     // A scheduled task beside paused ones has always kept the process alive for its start
     val heldWaiting: Int
-        get() = if (paused > 0 && pendingWaiting == 0) scheduled else pendingWaiting
+        get() {
+            val soon = pendingWaiting + retrying
+            return if (active + soon == 0 && paused > 0) scheduled else soon
+        }
 }
 
 data class TaskItemModel(
@@ -147,7 +153,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     private var statsJob: Job? = null
     private var statsPreset = "30d"
     private val visible = MutableStateFlow(false)
-    private var samplerStopped = true
     private val refreshRequests = Channel<Unit>(Channel.CONFLATED)
     private val shareRequests = Channel<Unit>(Channel.CONFLATED)
     private var appliedShares = ""
@@ -183,7 +188,11 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             refreshTasksInternal()
             refreshShares()
             launch {
-                for (request in refreshRequests) refreshTasksInternal()
+                for (request in refreshRequests) {
+                    refreshTasksInternal()
+                    // A hidden list is only read to correct the notification when an event was dropped
+                    withTimeoutOrNull(5000) { visible.first { it } }
+                }
             }
             launch {
                 for (request in shareRequests) {
@@ -236,7 +245,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                     while (shown) {
                         delay(1500)
                         val counts = _state.value.counts
-                        if (counts.active > 0 || counts.pendingWaiting > 0) {
+                        if (counts.active > 0 || counts.heldWaiting > 0) {
                             refreshTasks()
                         }
                     }
@@ -287,7 +296,6 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 val dl = ev.optLong("download_speed", 0L)
                 val ul = ev.optLong("upload_speed", 0L)
                 val rawProg = ev.optDouble("progress", -1.0)
-                samplerStopped = RisukoNotifications.samplerStops(ev)
                 _state.update { it.copy(downloadSpeed = dl, uploadSpeed = ul, overallProgress = rawProg) }
             }
             "task-list-changed" -> {
@@ -424,8 +432,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshTasks() {
-        // Once the sampler stops, only this refresh can hide the notification
-        if (visible.value || samplerStopped) refreshRequests.trySend(Unit)
+        refreshRequests.trySend(Unit)
     }
 
     private suspend fun refreshTasksInternal() {
@@ -895,6 +902,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 scheduled = obj.optInt("scheduled"),
                 completed = obj.optInt("completed"),
                 stopped = obj.optInt("stopped"),
+                retrying = obj.optInt("retrying"),
             )
         }
 

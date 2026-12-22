@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -1841,7 +1842,7 @@ impl RisukoCore {
         let cleanup = self.remove_task_internal(gid, delete_files).await?;
         let _ = mgr.save_session().await;
         let file_cleanup_error =
-            delete_task_files(&mgr, &[gid.to_string()], cleanup.into_iter().collect()).await;
+            delete_task_files(mgr, &[gid.to_string()], cleanup.into_iter().collect()).await;
         self.policies.emit(CoreEvent::TaskListChanged);
         Ok(RemoveTaskOutcome { file_cleanup_error })
     }
@@ -1866,6 +1867,7 @@ impl RisukoCore {
         self.policies.evict_speed_history(gid);
         self.policies.clear_cloudflare_retried(gid);
         self.policies.clear_seeding_notified(gid);
+        self.policies.clear_retry_state(gid);
         Ok(task.filter(|_| delete_files).map(plan_file_cleanup))
     }
 
@@ -1926,7 +1928,7 @@ impl RisukoCore {
             }
         }
         let _ = mgr.save_session().await;
-        let file_cleanup_error = delete_task_files(&mgr, gids, cleanups).await;
+        let file_cleanup_error = delete_task_files(mgr, gids, cleanups).await;
         self.policies.emit(CoreEvent::TaskListChanged);
         if let Some(e) = first_task_err {
             return Err(e);
@@ -1960,6 +1962,7 @@ impl RisukoCore {
 
     pub async fn purge_download_result(&self) -> Result<(), String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        self.policies.clear_all_retries();
         mgr.purge_download_result().await;
         let _ = self.stats.clear().await;
         let _ = mgr.save_session().await;
@@ -3227,15 +3230,17 @@ fn plan_file_cleanup(t: Value) -> FileCleanup {
 }
 
 async fn delete_task_files(
-    mgr: &engine::manager::TaskManager,
+    mgr: Arc<engine::manager::TaskManager>,
     gids: &[String],
     cleanups: Vec<FileCleanup>,
 ) -> Option<String> {
     if cleanups.is_empty() {
         return None;
     }
-    let others = mgr.paths_of_other_unfinished_tasks(gids).await;
+    let gids = gids.to_vec();
+    let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
+        let others = || rt.block_on(mgr.paths_of_other_unfinished_tasks(&gids));
         trash_deleted_files(others, &cleanups, torrent_ops::remove_paths)
     })
     .await
@@ -3243,38 +3248,45 @@ async fn delete_task_files(
 }
 
 fn trash_deleted_files(
-    others: Vec<String>,
+    others: impl Fn() -> Vec<String>,
     cleanups: &[FileCleanup],
     mut remove: impl FnMut(&[PathBuf]) -> Result<(), String>,
 ) -> Option<String> {
-    let claims = engine::PathClaims::new(others);
-    let mut busy_paths = HashSet::new();
-    let mut folders = Vec::new();
-    for (index, cleanup) in cleanups.iter().enumerate() {
-        let mut shared = false;
-        for target in &cleanup.targets {
-            let clean =
-                torrent_ops::strip_temp_download_suffix(target).unwrap_or_else(|| target.clone());
-            let part = format!("{clean}{TEMP_DOWNLOAD_SUFFIX}");
-            if engine::is_part_claimed(Path::new(&part)) || claims.claims(Path::new(&part)) {
-                busy_paths.insert(PathBuf::from(&part));
-                shared = true;
-            }
-            if claims.claims(Path::new(&clean)) {
-                busy_paths.insert(PathBuf::from(&clean));
-                shared = true;
-            }
-        }
-        if let Some(folder) = cleanup.root_folder.as_deref() {
-            if !shared && !claims.claims_within(Path::new(folder)) {
-                folders.push((index, folder));
-            }
-        }
-    }
+    let latest = RefCell::new(None);
+    let claims = |check: fn(&engine::PathClaims, &Path) -> bool, path: &Path| {
+        let mut latest = latest.borrow_mut();
+        check(
+            latest.get_or_insert_with(|| engine::PathClaims::new(others())),
+            path,
+        )
+    };
+    let mut remove = |paths: &[PathBuf]| {
+        let removed = remove(paths);
+        // A task added in the meantime may use the paths that are next
+        latest.take();
+        removed
+    };
+    let in_use =
+        |path: &Path| engine::is_part_claimed(path) || claims(engine::PathClaims::claims, path);
+    let shared = |target: &String| {
+        let clean =
+            torrent_ops::strip_temp_download_suffix(target).unwrap_or_else(|| target.clone());
+        in_use(Path::new(&format!("{clean}{TEMP_DOWNLOAD_SUFFIX}"))) || in_use(Path::new(&clean))
+    };
+    let folders: Vec<(usize, &str)> = cleanups
+        .iter()
+        .enumerate()
+        .filter_map(|(index, cleanup)| Some((index, cleanup.root_folder.as_deref()?)))
+        .filter(|&(index, _)| !cleanups[index].targets.iter().any(shared))
+        .collect();
 
     let mut folder_trashed = vec![false; cleanups.len()];
     let targets: Vec<_> = folders.iter().map(|&(_, folder)| (folder, true)).collect();
-    let results = torrent_ops::trash_task_files(&targets, |_| false, &mut remove);
+    let results = torrent_ops::trash_task_files(
+        &targets,
+        |folder| claims(engine::PathClaims::claims_within, folder),
+        &mut remove,
+    );
     for (&(index, _), result) in folders.iter().zip(results) {
         match result {
             Ok(trashed) => folder_trashed[index] = trashed,
@@ -3294,13 +3306,9 @@ fn trash_deleted_files(
     let targets: Vec<_> = by_file()
         .flat_map(|c| c.targets.iter().map(|t| (t.as_str(), c.allow_clean)))
         .collect();
-    let first_err = torrent_ops::trash_task_files(
-        &targets,
-        |p| busy_paths.contains(p) || engine::is_part_claimed(p),
-        &mut remove,
-    )
-    .into_iter()
-    .find_map(Result::err);
+    let first_err = torrent_ops::trash_task_files(&targets, in_use, &mut remove)
+        .into_iter()
+        .find_map(Result::err);
     for cleanup in by_file() {
         torrent_ops::prune_empty_dirs(&cleanup.empty_subdirs);
     }
@@ -3825,14 +3833,14 @@ mod tests {
         });
 
         let mut handed_over = Vec::new();
-        let error =
-            trash_deleted_files(vec![theirs.clone()], &[plan_file_cleanup(task)], |paths| {
-                handed_over.push(paths.to_vec());
-                for path in paths {
-                    std::fs::remove_file(path).unwrap();
-                }
-                Ok(())
-            });
+        let others = || vec![theirs.clone()];
+        let error = trash_deleted_files(others, &[plan_file_cleanup(task)], |paths| {
+            handed_over.push(paths.to_vec());
+            for path in paths {
+                std::fs::remove_file(path).unwrap();
+            }
+            Ok(())
+        });
 
         assert_eq!(error, None);
         assert_eq!(
@@ -3842,8 +3850,61 @@ mod tests {
         assert!(Path::new(&theirs).exists());
     }
 
+    #[test]
+    fn deleting_many_tasks_keeps_the_files_of_one_added_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let files_of = |name: &str| -> [String; 2] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            ["a.bin", "b.bin"].map(|file| {
+                std::fs::write(folder.join(file), b"data").unwrap();
+                folder.join(file).to_string_lossy().into_owned()
+            })
+        };
+        let plan = |name: &str, files: &[String]| {
+            plan_file_cleanup(json!({
+                "dir": dir.path().to_string_lossy(),
+                "kind": "torrent",
+                "status": "active",
+                "bittorrent": { "info": { "name": name } },
+                "files": files.iter().map(|path| json!({ "path": path })).collect::<Vec<_>>(),
+            }))
+        };
+        let packs: Vec<(String, [String; 2])> = (0..=200)
+            .map(|i| format!("Pack{i}"))
+            .map(|name| (name.clone(), files_of(&name)))
+            .collect();
+        let [single, _] = files_of("Single");
+        let mut cleanups: Vec<_> = packs.iter().map(|(name, f)| plan(name, f)).collect();
+        cleanups.push(plan("Single", std::slice::from_ref(&single)));
+
+        let (_, last_pack) = packs.last().unwrap();
+        let added = RefCell::new(Vec::new());
+        let error = trash_deleted_files(
+            || added.borrow().clone(),
+            &cleanups,
+            |paths| {
+                added.replace(vec![last_pack[0].clone(), single.clone()]);
+                for path in paths {
+                    if path.is_dir() {
+                        std::fs::remove_dir_all(path).unwrap();
+                    } else {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        assert_eq!(error, None);
+        let left = |path: &String| Path::new(path).exists();
+        assert!(packs[..200].iter().all(|(_, files)| !left(&files[0])));
+        assert!(left(&last_pack[0]) && left(&single));
+        assert!(!left(&last_pack[1]));
+    }
+
     #[tokio::test]
-    async fn a_batch_of_adds_saves_the_session_once_at_the_end() {
+    async fn a_batch_of_adds_shares_session_saves() {
         let _turn = ENGINE_TESTS.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let (core, _) = core_open_to_websites(&tmp).await;
@@ -3852,14 +3913,18 @@ mod tests {
         let saved = || std::fs::read_to_string(&session).unwrap_or_default();
         let options = json!({ "pause": "true", "dir": tmp.path().to_string_lossy() });
 
+        let add = |name: &str| {
+            let uri = format!("http://127.0.0.1:1/{name}");
+            core.add_uri(vec![uri], None, Some(options.clone()))
+        };
         core.add_batch(async {
-            for name in ["first.bin", "second.bin"] {
-                let uri = format!("http://127.0.0.1:1/{name}");
-                core.add_uri(vec![uri], None, Some(options.clone()))
-                    .await
-                    .unwrap();
-            }
+            add("first.bin").await.unwrap();
             assert!(!saved().contains("first.bin"));
+            // A slow batch must not lose what it has added if the app is killed
+            while !saved().contains("first.bin") {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            add("second.bin").await.unwrap();
         })
         .await;
 

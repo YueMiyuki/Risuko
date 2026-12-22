@@ -565,7 +565,6 @@ mod platform {
         handles(scheme, &our_desktop_ids())
     }
 
-    // finding our desktop ids reads every desktop file, so once serves all the schemes
     pub fn default_check() -> impl Fn(&str) -> bool {
         let ours = our_desktop_ids();
         move |scheme| handles(scheme, &ours)

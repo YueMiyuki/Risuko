@@ -10,8 +10,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, uniform_list, Context, Div, InteractiveElement as _, ListSizingBehavior,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    div, px, uniform_list, Context, Div, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
     UniformListScrollHandle,
 };
 use risuko_core::i18n::I18n;
@@ -22,10 +22,12 @@ use crate::ui::motion::directional_icon;
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::widgets::{BtnSize, IconBtn, UiBtn};
+use crate::ui::VIRTUAL_ROWS_ABOVE;
 
 use super::AddTaskView;
 
 pub const PREVIEW_PAGE_SIZE: usize = 300;
+const FILE_LIST_HEIGHT: Pixels = px(160.);
 
 const VIDEO_AND_SUB_EXTS: &[&str] = &[
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".m3u8", ".ts", ".vob",
@@ -618,7 +620,7 @@ fn render_flat_file_row(
                     this.with_preview_mut(item_id, |p| p.toggle_flat(idx, !checked));
                     cx.notify();
                 }))
-                .child(f.name.clone()),
+                .child(f.name.replace(['\r', '\n'], " ")),
         )
         .child(
             div()
@@ -626,7 +628,7 @@ fn render_flat_file_row(
                 .flex_shrink_0()
                 .truncate()
                 .text_color(palette.text_3)
-                .child(f.extension.clone()),
+                .child(f.extension.replace(['\r', '\n'], " ")),
         )
         .child(
             div()
@@ -699,6 +701,40 @@ fn render_flat_filter_bar(
         )
 }
 
+fn render_virtual_file_rows(
+    item_id: u64,
+    prefix: &'static str,
+    preview: &FilePreview,
+    palette: RisukoPalette,
+    cx: &mut Context<AddTaskView>,
+) -> Div {
+    let mut list = uniform_list(
+        SharedString::from(format!("{prefix}-list-{item_id}")),
+        preview.files.len(),
+        cx.processor(move |this: &mut AddTaskView, range: Range<usize>, _, cx| {
+            let mut rows = Vec::with_capacity(range.len());
+            this.with_preview_mut(item_id, |p| {
+                rows.extend(p.files.get(range).unwrap_or_default().iter().map(|f| {
+                    let checked = p.selected.contains(&f.index);
+                    render_flat_file_row(item_id, prefix, f, checked, palette, cx)
+                }));
+            });
+            rows
+        }),
+    )
+    .track_scroll(&preview.scroll)
+    .h(FILE_LIST_HEIGHT);
+    list.style().restrict_scroll_to_axis = Some(true);
+    div()
+        .relative()
+        .child(ScrollBounce::new(
+            SharedString::from(format!("{prefix}-bounce-{item_id}")),
+            &preview.scroll,
+            list,
+        ))
+        .vertical_scrollbar(&preview.scroll)
+}
+
 pub fn render_flat_file_selector(
     item_id: u64,
     prefix: &'static str,
@@ -751,32 +787,20 @@ pub fn render_flat_file_selector(
                 .child(t.t("task.file-size")),
         );
 
-    let mut list = uniform_list(
-        SharedString::from(format!("{prefix}-list-{item_id}")),
-        preview.files.len(),
-        cx.processor(move |this: &mut AddTaskView, range: Range<usize>, _, cx| {
-            let mut rows = Vec::with_capacity(range.len());
-            this.with_preview_mut(item_id, |p| {
-                rows.extend(p.files.get(range).unwrap_or_default().iter().map(|f| {
-                    let checked = p.selected.contains(&f.index);
-                    render_flat_file_row(item_id, prefix, f, checked, palette, cx)
-                }));
-            });
-            rows
-        }),
-    )
-    .track_scroll(&preview.scroll)
-    .with_sizing_behavior(ListSizingBehavior::Infer)
-    .max_h(px(160.));
-    list.style().restrict_scroll_to_axis = Some(true);
-    let list = div()
-        .relative()
-        .child(ScrollBounce::new(
-            SharedString::from(format!("{prefix}-bounce-{item_id}")),
-            &preview.scroll,
-            list,
-        ))
-        .vertical_scrollbar(&preview.scroll);
+    let list = if preview.files.len() > VIRTUAL_ROWS_ABOVE {
+        render_virtual_file_rows(item_id, prefix, preview, palette, cx).into_any_element()
+    } else {
+        let mut list = v_flex()
+            .id(SharedString::from(format!("{prefix}-list-{item_id}")))
+            .max_h(FILE_LIST_HEIGHT);
+        for f in &preview.files {
+            let checked = preview.selected.contains(&f.index);
+            list = list.child(render_flat_file_row(
+                item_id, prefix, f, checked, palette, cx,
+            ));
+        }
+        list.overflow_y_scrollbar().into_any_element()
+    };
 
     v_flex()
         .gap(gap::BOUND)

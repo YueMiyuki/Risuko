@@ -137,6 +137,7 @@ const ONLINE_TIMEOUT: Duration = Duration::from_secs(6);
 const WARMUP_TIMEOUT: Duration = Duration::from_secs(30);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 const RECEIVE_WINDOW: u32 = 4 << 20;
+const FLUSH_JOBS: usize = 32;
 
 #[cfg(not(test))]
 fn endpoint_builder() -> iroh::endpoint::Builder {
@@ -3032,16 +3033,25 @@ async fn publish_staged_files(
     records_dir: Option<PathBuf>,
     cancel: Arc<CancelSignal>,
 ) -> Result<bool> {
+    let staged_paths: Vec<_> = staged_entries
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    let flushed = run_bounded_groups(
+        staged_paths,
+        FLUSH_JOBS,
+        Some(Arc::clone(&cancel)),
+        |path| async move {
+            tokio::task::spawn_blocking(move || risuko_util::sync_path(&path)).await??;
+            Ok(())
+        },
+    )
+    .await;
+    if cancel.is_cancelled() {
+        return Ok(false);
+    }
+    flushed.context("failed to flush received file")?;
     tokio::task::spawn_blocking(move || -> io::Result<bool> {
-        if cancel.is_cancelled() {
-            return Ok(false);
-        }
-        for (staged_path, _) in &staged_entries {
-            if cancel.is_cancelled() {
-                return Ok(false);
-            }
-            risuko_util::sync_path(staged_path)?;
-        }
         let mut created_dirs: HashSet<PathBuf> = HashSet::new();
         for (staged_path, target) in staged_entries {
             if cancel.is_cancelled() {

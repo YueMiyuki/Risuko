@@ -118,8 +118,6 @@ const RETRY_BACKOFF: [Duration; 3] = [
 ];
 const SPARE_DIAL_HOLDOFF: Duration = Duration::from_secs(10);
 
-type SpareDial = tokio::task::JoinHandle<Option<(NntpError, u64)>>;
-
 #[derive(Default)]
 struct ProfileSessionCache {
     sessions: Mutex<HashMap<String, Arc<ProfileSession>>>,
@@ -152,10 +150,10 @@ struct PipelineState {
     queue: VecDeque<QueuedArticle>,
     drivers: usize,
     connected: usize,
-    spawned: u64,
     inflight: usize,
     next_seq: u64,
     spare_after: Option<Instant>,
+    refused: Option<NntpError>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,8 +168,13 @@ impl PipelineState {
         self.spare_after.is_some_and(|at| at > Instant::now())
     }
 
-    fn refuses_more(&self) -> bool {
-        self.connected > 0 && self.held_off()
+    // After a refusal one login at a time finds out whether the provider takes more again
+    fn may_dial(&mut self) -> bool {
+        let free = !self.held_off();
+        if free && self.spare_after.is_some() {
+            self.spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
+        }
+        free
     }
 }
 
@@ -209,7 +212,8 @@ impl ProfileSession {
         let seq = state.next_seq;
         state.next_seq += 1;
         let has_room = state.drivers * depth > state.queue.len() + state.inflight;
-        let driver = if fresh_only || !(has_room || state.refuses_more()) {
+        let served = has_room || (state.connected > 0 && state.held_off());
+        let driver = if fresh_only || !served {
             NewDriver::Required
         } else if state.drivers < max_connections {
             NewDriver::Spare
@@ -228,36 +232,24 @@ impl ProfileSession {
         (seq, driver, receiver)
     }
 
-    fn release_refused(&self, error: &NntpError) -> Option<u64> {
-        let unconnected = {
-            let mut state = self.pipeline();
-            // A busy capacity gate is not the provider's failure
-            if matches!(error, NntpError::CapacityUnavailable) {
-                None
-            } else {
-                state.spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
-                (state.connected == 0).then_some(state.spawned)
-            }
-        };
-        self.release_driver(0);
-        unconnected
+    fn login_accepted(&self, hold: Option<Instant>) {
+        let mut state = self.pipeline();
+        // A refusal that came while this login was under way still counts
+        if state.spare_after == hold {
+            state.spare_after = None;
+        }
     }
 
-    async fn reply_after_refusal(
-        &self,
-        receiver: oneshot::Receiver<ArticleReply>,
-        refused: Option<(NntpError, u64)>,
-    ) -> Result<Result<ArticleReply, oneshot::error::RecvError>, NntpError> {
-        let reply = receiver.await;
-        match refused {
-            Some((error, spawned))
-                if matches!(reply, Ok(ArticleReply::Requeue))
-                    && spawned == self.pipeline().spawned =>
-            {
-                Err(error)
+    fn release_refused(&self, error: &NntpError) {
+        // A busy capacity gate is not the provider's failure
+        if !matches!(error, NntpError::CapacityUnavailable) {
+            let mut state = self.pipeline();
+            state.spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
+            if state.connected == 0 {
+                state.refused = error.as_refused_login();
             }
-            _ => Ok(reply),
         }
+        self.release_driver(0);
     }
 
     fn withdraw(&self, seq: u64) -> bool {
@@ -272,18 +264,20 @@ impl ProfileSession {
     }
 
     fn release_driver(&self, inflight: usize) {
-        let stranded = {
+        let (stranded, refused) = {
             let mut state = self.pipeline();
             state.drivers = state.drivers.saturating_sub(1);
             state.inflight = state.inflight.saturating_sub(inflight);
-            if state.drivers == 0 {
-                std::mem::take(&mut state.queue)
-            } else {
-                VecDeque::new()
+            if state.drivers > 0 {
+                return;
             }
+            (std::mem::take(&mut state.queue), state.refused.take())
         };
         for item in stranded {
-            let _ = item.reply.send(ArticleReply::Requeue);
+            // Each article asking the provider again would only collect the same refusal
+            let refused = refused.as_ref().and_then(NntpError::as_refused_login);
+            let reply = refused.map_or(ArticleReply::Requeue, ArticleReply::Failed);
+            let _ = item.reply.send(reply);
         }
     }
 
@@ -626,17 +620,10 @@ impl NntpArticleSource {
             );
             let reply = match driver {
                 NewDriver::None => receiver.await,
-                NewDriver::Spare => match self.start_spare(&session, &profile, depth).await {
-                    None => receiver.await,
-                    Some(mut dial) => tokio::select! {
-                        biased;
-                        failed = &mut dial => {
-                            let refused = failed.ok().flatten();
-                            session.reply_after_refusal(receiver, refused).await?
-                        }
-                        reply = &mut receiver => reply,
-                    },
-                },
+                NewDriver::Spare => {
+                    self.start_spare(&session, &profile, depth).await;
+                    receiver.await
+                }
                 NewDriver::Required => {
                     let checkout =
                         self.checkout_connection(&session, &profile, admission, fresh_only);
@@ -649,7 +636,11 @@ impl NntpArticleSource {
                         },
                     };
                     match checked_out {
-                        Ok(Ok((leased, reused))) => {
+                        Ok(Ok(None)) => {
+                            session.release_driver(0);
+                            receiver.await
+                        }
+                        Ok(Ok(Some((leased, reused)))) => {
                             // Lets the rest of the fetch window queue up before the first grab
                             tokio::task::yield_now().await;
                             spawn_driver(
@@ -669,10 +660,8 @@ impl NntpArticleSource {
                             | NntpError::Tls(_)
                             | NntpError::Timeout),
                         )) => {
-                            let refused = session
-                                .release_refused(&error)
-                                .map(|spawned| (error, spawned));
-                            session.reply_after_refusal(receiver, refused).await?
+                            session.release_refused(&error);
+                            receiver.await
                         }
                         Ok(Err(error)) => {
                             let withdrawn = session.withdraw(seq);
@@ -709,23 +698,27 @@ impl NntpArticleSource {
         session: &Arc<ProfileSession>,
         profile: &UsenetProviderProfile,
         depth: usize,
-    ) -> Option<SpareDial> {
+    ) {
         if let Some(leased) = session.take_idle() {
             tokio::task::yield_now().await;
             spawn_driver(session.clone(), leased, true, self.cancel.clone(), depth);
-            return None;
+            return;
         }
         let held_off = session.pipeline().held_off();
         if held_off {
             session.release_driver(0);
-            return None;
+            return;
         }
         let prepared = async {
             let credentials = self.cached_credentials(session, &profile.id).await?;
             let lease = self
                 .acquire_connection_capacity(profile, ConnectionAdmission::Immediate)
                 .await?;
-            Ok::<_, NntpError>((credentials, lease))
+            let mut state = session.pipeline();
+            if !state.may_dial() {
+                return Err(NntpError::CapacityUnavailable);
+            }
+            Ok((credentials, lease, state.spare_after))
         }
         .await;
         let session = session.clone();
@@ -736,29 +729,28 @@ impl NntpArticleSource {
         let cancel = self.cancel.clone();
         let dials = self.dials.clone();
         // Detached, so an answered article never waits for this login and the login is not thrown away
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             let dialed = match prepared {
-                Ok((credentials, lease)) => {
+                Ok((credentials, lease, hold)) => {
                     let proxy = proxy.as_ref();
                     connect_with_cancel(&profile, credentials, proxy, throttle, received, &dials)
                         .await
-                        .map(|connection| LeasedNntpConnection {
-                            connection,
-                            _capacity_lease: lease,
-                        })
+                        .map(|connection| (connection, lease, hold))
                 }
                 Err(error) => Err(error),
             };
             match dialed {
-                Ok(leased) => {
+                Ok((connection, _capacity_lease, hold)) => {
+                    session.login_accepted(hold);
+                    let leased = LeasedNntpConnection {
+                        connection,
+                        _capacity_lease,
+                    };
                     spawn_driver(session, leased, false, cancel, depth);
-                    None
                 }
-                Err(error) => session
-                    .release_refused(&error)
-                    .map(|spawned| (error, spawned)),
+                Err(error) => session.release_refused(&error),
             }
-        }))
+        });
     }
 
     async fn checkout_connection(
@@ -767,10 +759,10 @@ impl NntpArticleSource {
         profile: &UsenetProviderProfile,
         admission: ConnectionAdmission,
         fresh_only: bool,
-    ) -> Result<(LeasedNntpConnection, bool), NntpError> {
+    ) -> Result<Option<(LeasedNntpConnection, bool)>, NntpError> {
         if !fresh_only {
             if let Some(connection) = session.take_idle() {
-                return Ok((connection, true));
+                return Ok(Some((connection, true)));
             }
         }
         let credentials = self.cached_credentials(session, &profile.id).await?;
@@ -796,7 +788,7 @@ impl NntpArticleSource {
                         _ = self.cancel.cancelled() => return Err(NntpError::Cancelled),
                         _ = session.returned.notified(), if !fresh_only => {
                             if let Some(connection) = session.take_idle() {
-                                return Ok((connection, true));
+                                return Ok(Some((connection, true)));
                             }
                         }
                         lease = &mut acquire => break match lease {
@@ -807,13 +799,14 @@ impl NntpArticleSource {
                 }
             }
         };
-        // Articles that waited for capacity must not each try a login the provider just refused
-        if !fresh_only && session.pipeline().refuses_more() {
-            return Err(NntpError::ServiceUnavailable {
-                code: 502,
-                message: "the provider accepts no more connections".into(),
-            });
-        }
+        let hold = {
+            let mut state = session.pipeline();
+            // Articles that waited for capacity must not each try a login the provider just refused
+            if !state.may_dial() && (state.drivers > 1 || state.refused.is_some()) {
+                return Ok(None);
+            }
+            state.spare_after
+        };
         let connection = connect_with_cancel(
             profile,
             credentials,
@@ -823,13 +816,12 @@ impl NntpArticleSource {
             &self.cancel,
         )
         .await?;
-        Ok((
-            LeasedNntpConnection {
-                connection,
-                _capacity_lease: capacity_lease,
-            },
-            false,
-        ))
+        session.login_accepted(hold);
+        let leased = LeasedNntpConnection {
+            connection,
+            _capacity_lease: capacity_lease,
+        };
+        Ok(Some((leased, false)))
     }
 
     async fn cached_credentials(
@@ -932,7 +924,7 @@ fn spawn_driver(
     {
         let mut state = session.pipeline();
         state.connected += 1;
-        state.spawned += 1;
+        state.refused = None;
     }
     tokio::spawn(async move {
         run_driver(session.clone(), leased, proven, cancel, depth).await;
@@ -3264,6 +3256,76 @@ mod tests {
             let refused = refused.load(Ordering::SeqCst);
             assert!(refused <= 10, "{refused} refused logins");
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_drops_everyone_and_refuses_is_asked_once_per_wait() {
+        const WAITS: [Duration; 3] = [Duration::from_millis(50); 3];
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let refused = Arc::new(AtomicUsize::new(0));
+        let refused_by_server = refused.clone();
+        tokio::spawn(async move {
+            let mut streams = Vec::new();
+            for _ in 0..4 {
+                streams.push(accept_greeted(&listener, b"200 ready\r\n").await);
+            }
+            for stream in &mut streams {
+                read_command(stream).await;
+                write_test_article(stream).await;
+            }
+            drop(streams);
+            loop {
+                accept_greeted(&listener, b"502 too many connections\r\n").await;
+                refused_by_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut source = source_with_connections(port, 4);
+        source.retry_backoff = &WAITS;
+        let names: Vec<String> = (0..40).map(|i| format!("{i}@x")).collect();
+
+        let parts = timeout(
+            Duration::from_secs(5),
+            futures_util::future::join_all(names.iter().map(|name| source.fetch(name))),
+        )
+        .await
+        .expect("fetches stalled");
+
+        assert_eq!(parts.iter().filter(|part| part.is_ok()).count(), 4);
+        let refused = refused.load(Ordering::SeqCst);
+        assert!((1..=16).contains(&refused), "{refused} refused logins");
+    }
+
+    #[test]
+    fn one_login_at_a_time_finds_out_whether_a_full_plan_has_room() {
+        let session = ProfileSession::default();
+        assert!(session.pipeline().may_dial() && session.pipeline().may_dial());
+
+        session.pipeline().spare_after = Some(Instant::now());
+        assert!(session.pipeline().may_dial());
+        let hold = session.pipeline().spare_after;
+        assert!(!session.pipeline().may_dial());
+        session.login_accepted(hold);
+        assert!(session.pipeline().may_dial() && session.pipeline().may_dial());
+
+        session.pipeline().drivers = 2;
+        session.release_refused(&NntpError::Timeout);
+        session.login_accepted(None);
+        assert!(!session.pipeline().may_dial());
+    }
+
+    #[test]
+    fn after_a_refusal_articles_wait_only_for_a_live_connection() {
+        let session = ProfileSession::default();
+        let mut state = session.pipeline();
+        state.drivers = 1;
+        state.inflight = 1;
+        state.spare_after = Some(Instant::now() + SPARE_DIAL_HOLDOFF);
+        drop(state);
+        let (_, alone, _) = session.enqueue("a@x", false, 1, 8);
+        session.pipeline().connected = 1;
+        let (_, beside, _) = session.enqueue("b@x", false, 1, 8);
+        assert!(alone == NewDriver::Required && beside == NewDriver::Spare);
     }
 
     #[tokio::test]

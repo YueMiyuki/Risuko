@@ -9,7 +9,7 @@ use gpui_kit::component::input::{Enter as InputEnter, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
+use gpui_kit::component::{h_flex, v_flex, Icon, InteractiveElementExt as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, uniform_list, AnyElement, AppContext as _, Context, Div, Entity, FocusHandle,
@@ -35,9 +35,7 @@ use super::motion::{
 use super::theme::{apply_risuko_theme, sp, sync_window_rem_size, tabular_nums, RisukoPalette};
 use super::toast;
 use super::widgets::{progress_bar, BtnSize, IconBtn, UiBtn};
-use super::{control_input, icon_button, input_is_composing, search_input};
-
-const VIRTUAL_ROWS_ABOVE: usize = 60;
+use super::{control_input, icon_button, input_is_composing, search_input, VIRTUAL_ROWS_ABOVE};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QuickAddState {
@@ -228,7 +226,8 @@ impl FlyoutView {
         }
         let mut list = v_flex()
             .id("flyout-tasks")
-            .size_full()
+            .flex_none()
+            .min_h_full()
             .px(inset::WELL)
             .py(inset::CONTROL)
             .gap(gap::BOUND);
@@ -239,7 +238,21 @@ impl FlyoutView {
                 list = list.child(self.render_task_row(task, t, rtl, palette, cx));
             }
         }
-        list.overflow_y_scrollbar().into_any_element()
+        // Both kinds of list share one position, or passing the limit would jump to the top
+        let scroll = self.rows_scroll.0.borrow().base_handle.clone();
+        let area = v_flex()
+            .id("flyout-area")
+            .size_full()
+            .track_scroll(&scroll)
+            .overflow_y_scroll()
+            .lock_scroll_axis()
+            .child(list);
+        div()
+            .size_full()
+            .relative()
+            .child(ScrollBounce::new("flyout-bounce", &scroll, area))
+            .vertical_scrollbar(&scroll)
+            .into_any_element()
     }
 
     fn close_quick_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1433,8 +1446,8 @@ mod tests {
 
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        point, px, size, AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, ScrollDelta,
-        SharedString, TestAppContext, Window, WindowBounds, WindowOptions,
+        point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, Entity, Pixels,
+        ScrollDelta, SharedString, TestAppContext, Window, WindowBounds, WindowOptions,
     };
     use risuko_core::RisukoCore;
     use serde_json::json;
@@ -1474,6 +1487,21 @@ mod tests {
         opened
     }
 
+    fn show_rows(window: &mut Window, view: &Entity<FlyoutView>, count: usize, cx: &mut App) {
+        view.update(cx, |v, cx| {
+            v.tasks = (1..=count)
+                .map(|i| TaskItem::from_value(&json!({ "gid": i.to_string() })))
+                .collect();
+            cx.notify();
+        });
+        window.render_frame(cx);
+    }
+
+    fn row_top(window: &Window, i: usize) -> Option<Pixels> {
+        let row = window.try_find(SharedString::from(format!("fly-item-{i}")));
+        row.map(|row| row.bounds().top())
+    }
+
     fn row_tops(
         cx: &mut TestAppContext,
         handle: AnyWindowHandle,
@@ -1481,21 +1509,11 @@ mod tests {
         count: usize,
     ) -> (Pixels, Pixels, Pixels) {
         cx.update_window(handle, |_, window, cx| {
-            view.update(cx, |v, cx| {
-                v.tasks = (1..=count)
-                    .map(|i| TaskItem::from_value(&json!({ "gid": i.to_string() })))
-                    .collect();
-                cx.notify();
-            });
-            window.render_frame(cx);
-            let top = |window: &Window, i: usize| {
-                let row = window.try_find(SharedString::from(format!("fly-item-{i}")));
-                row.map(|row| row.bounds().top())
-            };
-            let first = top(window, 1).expect("first row");
-            let second = top(window, 2).expect("second row");
+            show_rows(window, view, count, cx);
+            let first = row_top(window, 1).expect("first row");
+            let second = row_top(window, 2).expect("second row");
             assert_eq!(
-                top(window, count).is_some(),
+                row_top(window, count).is_some(),
                 count <= VIRTUAL_ROWS_ABOVE,
                 "only a long list leaves rows out"
             );
@@ -1505,7 +1523,7 @@ mod tests {
                 cx,
             );
             window.render_frame(cx);
-            (first, second, top(window, count).expect("last row"))
+            (first, second, row_top(window, count).expect("last row"))
         })
         .expect("measure rows")
     }
@@ -1519,6 +1537,33 @@ mod tests {
         let (handle, view) = open_flyout(cx, &core);
         let long = row_tops(cx, handle, &view, VIRTUAL_ROWS_ABOVE + 1);
         assert_eq!(short, long);
+    }
+
+    #[gpui_kit::test]
+    fn a_list_that_passes_the_limit_keeps_its_place(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, core, _, _) = open_test_workspace(cx);
+        let (handle, view) = open_flyout(cx, &core);
+        cx.update_window(handle, |_, window, cx| {
+            show_rows(window, &view, VIRTUAL_ROWS_ABOVE + 1, cx);
+            window.scroll(
+                "fly-item-1",
+                ScrollDelta::Pixels(point(px(0.), px(-800.))),
+                cx,
+            );
+            window.render_frame(cx);
+            let shown: Vec<_> = (1..=VIRTUAL_ROWS_ABOVE)
+                .filter_map(|i| Some((i, row_top(window, i)?)))
+                .collect();
+            assert!(!shown.is_empty() && shown.iter().all(|&(i, _)| i > 1));
+            for count in [VIRTUAL_ROWS_ABOVE, VIRTUAL_ROWS_ABOVE + 1] {
+                show_rows(window, &view, count, cx);
+                for &(i, top) in &shown {
+                    assert_eq!(row_top(window, i), Some(top), "{count} rows, row {i}");
+                }
+            }
+        })
+        .expect("measure rows");
     }
 
     #[gpui_kit::test]

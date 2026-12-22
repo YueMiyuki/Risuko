@@ -532,7 +532,6 @@ mod tests {
 
     #[test]
     fn selection_events_report_only_new_text() {
-        // the first read is what was there at startup, the rest are one per event
         let a = Some("a");
         let b = Some("b");
         assert_eq!(prompted(&[a, a, b, b, None, b]), ["b", "b"]);

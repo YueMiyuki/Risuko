@@ -186,6 +186,7 @@ struct StatsState {
     live_day: Option<i64>,
     wipe_live: bool,
     unread_parts: BTreeSet<i64>,
+    unread_live: Option<bool>,
 }
 
 struct StatsWrites {
@@ -202,6 +203,7 @@ impl StatsState {
         self.live_day = None;
         self.wipe_live = true;
         self.unread_parts.clear();
+        self.unread_live = None;
     }
 
     fn take_writes(&mut self) -> Result<StatsWrites, String> {
@@ -293,45 +295,21 @@ impl DownloadStatsManager {
             }
         }
 
-        // An older build drops the flag, so a partition sharing a minute also counts
-        let mut live_day = None;
-        match self.load_buckets(SPEED_LIVE_KEY) {
-            Ok(Some(live)) => {
-                if index.speed_live || live.keys().any(|minute| data.speed.contains_key(minute)) {
-                    live_day = live.keys().next_back().map(|minute| speed_day(*minute));
-                    // The main record lags the live day's partition after an interrupted save
-                    if let Some(day) = live_day {
-                        let part = speed_partition(day_range(day).start);
-                        if !speed_parts.contains(&part) {
-                            self.load_partition(
-                                part,
-                                &mut data.speed,
-                                &mut speed_parts,
-                                &mut unread,
-                            );
-                        }
-                    }
-                    for (minute, bucket) in live {
-                        insert_bucket(&mut data.speed, minute, bucket);
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(e) => tracing::warn!("Skipping stats key {SPEED_LIVE_KEY}: {e}"),
-        }
+        let mut loaded = StatsState {
+            store: data,
+            speed_parts,
+            dirty_parts,
+            unread_parts: unread,
+            unread_live: Some(index.speed_live),
+            ..StatsState::default()
+        };
+        self.read_live(&mut loaded);
 
         let mut state = self
             .state
             .try_lock()
             .map_err(|_| "stats store busy during load".to_string())?;
-        *state = StatsState {
-            store: data,
-            speed_parts,
-            dirty_parts,
-            live_day,
-            wipe_live: false,
-            unread_parts: unread,
-        };
+        *state = loaded;
         if state.dirty_parts.is_empty() {
             return Ok(());
         }
@@ -353,6 +331,7 @@ impl DownloadStatsManager {
         let writes = {
             let mut guard = self.state.lock().await;
             let state = &mut *guard;
+            self.reread_live(state);
             let store = &mut state.store;
 
             for task in input.tasks {
@@ -444,6 +423,7 @@ impl DownloadStatsManager {
         let (writes, changed) = {
             let mut guard = self.state.lock().await;
             let state = &mut *guard;
+            self.reread_live(state);
             let newest = state
                 .store
                 .speed
@@ -530,6 +510,42 @@ impl DownloadStatsManager {
                 true
             }
         }
+    }
+
+    fn read_live(&self, state: &mut StatsState) {
+        let Some(flagged) = state.unread_live else {
+            return;
+        };
+        let live = match self.load_buckets(SPEED_LIVE_KEY) {
+            Ok(live) => live.unwrap_or_default(),
+            Err(e) => {
+                tracing::warn!("Skipping stats key {SPEED_LIVE_KEY}: {e}");
+                return;
+            }
+        };
+        state.unread_live = None;
+        let speed = &mut state.store.speed;
+        // An older build drops the flag, so a partition sharing a minute also counts
+        if !flagged && !live.keys().any(|minute| speed.contains_key(minute)) {
+            return;
+        }
+        state.live_day = live.keys().next_back().map(|minute| speed_day(*minute));
+        // The main record lags the live day's partition after an interrupted save
+        if let Some(day) = state.live_day {
+            let part = speed_partition(day_range(day).start);
+            if !state.speed_parts.contains(&part) {
+                self.load_partition(part, speed, &mut state.speed_parts, &mut state.unread_parts);
+            }
+        }
+        for (minute, bucket) in live {
+            insert_bucket(speed, minute, bucket);
+        }
+    }
+
+    // The next write replaces the live day, so this is the last chance to keep it
+    fn reread_live(&self, state: &mut StatsState) {
+        self.read_live(state);
+        state.unread_live = None;
     }
 
     // Writing a partition that could not be read at start would drop the days it holds
@@ -1087,15 +1103,26 @@ mod tests {
         assert_eq!(view["speed"].as_array().unwrap().len(), 3);
     }
 
-    struct BusyPartStorage {
+    struct BusyKeyStorage {
         inner: FileStorage,
+        key: String,
         busy: std::sync::atomic::AtomicBool,
     }
 
-    impl StorageBackend for BusyPartStorage {
+    impl BusyKeyStorage {
+        fn new(dir: &TempDir, key: String) -> Arc<Self> {
+            Arc::new(Self {
+                inner: FileStorage::new(dir.path().to_path_buf()),
+                key,
+                busy: true.into(),
+            })
+        }
+    }
+
+    impl StorageBackend for BusyKeyStorage {
         fn load(&self, key: &str) -> Result<Option<Value>, String> {
             let busy = &self.busy;
-            if key == part_key(656) && busy.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if key == self.key && busy.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 return Err("in use by another process".to_string());
             }
             self.inner.load(key)
@@ -1113,15 +1140,30 @@ mod tests {
         let writer = DownloadStatsManager::new(storage.clone());
         record_at(&writer, &[BASE, BASE + DAY, BASE + 2 * DAY]).await;
 
-        let mgr = DownloadStatsManager::new(Arc::new(BusyPartStorage {
-            inner: FileStorage::new(dir.path().to_path_buf()),
-            busy: true.into(),
-        }));
+        let mgr = DownloadStatsManager::new(BusyKeyStorage::new(&dir, part_key(656)));
         mgr.load_at(BASE + 2 * DAY).unwrap();
         record_at(&mgr, &[BASE + 30 * DAY]).await;
 
         let view = reloaded_view(storage).await;
         assert_eq!(view["speed"].as_array().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_live_day_that_was_busy_at_start_keeps_its_minutes() {
+        for next in [BASE + 120, BASE + DAY] {
+            let dir = TempDir::new().unwrap();
+            let storage = file_storage(&dir);
+            let writer = DownloadStatsManager::new(storage.clone());
+            record_at(&writer, &[BASE, BASE + 60]).await;
+
+            let busy = BusyKeyStorage::new(&dir, SPEED_LIVE_KEY.to_string());
+            let mgr = DownloadStatsManager::new(busy);
+            mgr.load_at(BASE + 60).unwrap();
+            record_at(&mgr, &[next]).await;
+
+            let view = reloaded_view(storage).await;
+            assert_eq!(view["speed"].as_array().unwrap().len(), 3);
+        }
     }
 
     #[tokio::test]

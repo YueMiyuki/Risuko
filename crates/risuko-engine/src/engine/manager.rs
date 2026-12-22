@@ -901,6 +901,7 @@ async fn finish_task_boxed(
             _ => (false, None),
         }
     };
+    let mut ended = false;
     let mut tasks_guard = tasks.write().await;
     if let Some(task) = tasks_guard
         .iter_mut()
@@ -971,6 +972,7 @@ async fn finish_task_boxed(
             }
         }
         pause_seed_clock(task, crate::engine::util::now_ms());
+        ended = matches!(task.status, TaskStatus::Complete | TaskStatus::Error);
     }
     drop(tasks_guard);
 
@@ -979,7 +981,10 @@ async fn finish_task_boxed(
         active_guard.remove(gid);
     }
     drop(active_guard);
-    tasks.signal_slot_freed();
+    // A task stopped for an edit or a restart wants its slot back
+    if ended {
+        tasks.signal_slot_freed();
+    }
 }
 
 fn single_file(task: &DownloadTask, path: &Path, completed: u64) -> Vec<DownloadFile> {
@@ -1207,6 +1212,7 @@ async fn metalink_finish(
 ) {
     // snapshot before taking tasks.write to keep the active -> tasks lock order
     let is_current = active.read().await.get(gid).map(|ad| ad.epoch) == Some(worker_epoch);
+    let mut ended = false;
     let mut tasks_guard = tasks.write().await;
     if let Some(task) = tasks_guard
         .iter_mut()
@@ -1239,6 +1245,7 @@ async fn metalink_finish(
                 .collect();
             task.download_speed = 0;
             let all_done = metalink_all_selected_done(task, &results);
+            ended = all_done || !failures.is_empty();
             if failures.is_empty() && all_done {
                 task.status = TaskStatus::Complete;
                 events.send(EngineEvent::DownloadComplete {
@@ -1272,7 +1279,9 @@ async fn metalink_finish(
         active_guard.remove(gid);
     }
     drop(active_guard);
-    tasks.signal_slot_freed();
+    if ended {
+        tasks.signal_slot_freed();
+    }
 }
 
 fn safe_metalink_subdir(base_dir: &Path, file_path: &Path) -> Option<PathBuf> {
@@ -4830,6 +4839,11 @@ impl TaskManager {
         let dir = task.dir.clone();
         let out = task.out.clone();
         let staging_migration = task.m3u8_staging_migration.clone();
+        let has_data = task.completed_length > 0;
+        let counters = Counters::new(task.total_length, 0);
+        counters
+            .completed
+            .store(task.completed_length, Ordering::Relaxed);
         let events = self.events.clone();
         let tasks = self.tasks.clone();
         let active = self.active_downloads.clone();
@@ -4841,7 +4855,6 @@ impl TaskManager {
         let task_speed_limiter = self.task_download_limiter(&gid, per_task_limit);
         let global_limiter = self.global_speed_limiter.clone();
 
-        let counters = Counters::new(0, 0);
         let (worker_epoch, starting) =
             self.publish_starting_worker(&gid, counters.cancel_token.clone());
         let resolved_dir: Arc<risuko_util::sync::Mutex<Option<super::m3u8::ResolvedM3u8TempDir>>> =
@@ -4895,10 +4908,12 @@ impl TaskManager {
                         can_adopt_source,
                         leases: Some(m3u8_leases),
                         resolved_dir: Some(resolved_dir.clone()),
+                        has_data,
                     })
                 }
                 None => Some(super::m3u8::M3u8StagingResume {
                     leases: Some(m3u8_leases),
+                    has_data,
                     ..Default::default()
                 }),
             };
@@ -10742,6 +10757,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stream_stopped_before_its_playlist_arrives_keeps_its_progress() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut stream = DownloadTask::new_simple_protocol(
+            "hls".into(),
+            TaskKind::M3u8,
+            "http://127.0.0.1:1/p.m3u8".into(),
+            "video.ts".into(),
+            40,
+            dir.path().to_string_lossy().into(),
+            None,
+            Map::new(),
+        );
+        stream.status = TaskStatus::Waiting;
+        stream.completed_length = 10;
+        let mgr = make_test_manager(vec![stream]);
+
+        mgr.try_start_next().await;
+        wait_for("the worker to start", async || {
+            !mgr.active_downloads.read().await.is_empty()
+        })
+        .await;
+        mgr.pause("hls").await.unwrap();
+        wait_for_workers_to_exit(&mgr).await;
+
+        let tasks = mgr.tasks.read().await;
+        assert_eq!((tasks[0].total_length, tasks[0].completed_length), (40, 10));
+    }
+
+    #[tokio::test]
     async fn a_waiting_task_the_queue_cannot_start_does_not_push_back_a_running_one() {
         let mut stuck = queued_task("stuck", TaskStatus::Waiting);
         stuck.uris.clear();
@@ -12056,14 +12100,11 @@ mod tests {
         assert!(!get("future").schedule_missed);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_finished_worker_hands_its_slot_on_before_the_next_tick() {
+    async fn next_task_starts_after_an_exit(status: TaskStatus) -> bool {
         let mut queued = make_task("queued", TaskStatus::Waiting);
         queued.uris = vec!["http://127.0.0.1:1/f".into()];
-        let mgr = Arc::new(make_test_manager(vec![
-            make_task("running", TaskStatus::Active),
-            queued,
-        ]));
+        let running = make_task("running", TaskStatus::Active);
+        let mgr = Arc::new(make_test_manager(vec![running, queued]));
         mgr.options
             .write()
             .await
@@ -12076,7 +12117,7 @@ mod tests {
         let (progress, save) = crate::engine::spawn_maintenance_loops(&mgr);
         tokio::time::sleep(Duration::from_millis(10)).await;
 
-        let start = tokio::time::Instant::now();
+        mgr.tasks.write().await[0].status = status;
         finish_task(
             &mgr.tasks,
             &mgr.active_downloads,
@@ -12091,12 +12132,21 @@ mod tests {
             |_, e| classify_error(e, "http"),
         )
         .await;
-        while mgr.tasks.read().await[1].status == TaskStatus::Waiting {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        assert!(start.elapsed() < Duration::from_millis(500));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = mgr.tasks.read().await[1].status != TaskStatus::Waiting;
         progress.abort();
         save.abort();
+        started
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_worker_hands_its_slot_on_before_the_next_tick() {
+        assert!(next_task_starts_after_an_exit(TaskStatus::Active).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_stopped_for_a_restart_does_not_hand_its_slot_on() {
+        assert!(!next_task_starts_after_an_exit(TaskStatus::Paused).await);
     }
 
     async fn completed_after_signals(

@@ -140,6 +140,7 @@ pub(crate) struct M3u8StagingResume {
     pub can_adopt_source: bool,
     pub leases: Option<Arc<M3u8StagingLeases>>,
     pub resolved_dir: Option<Arc<risuko_util::sync::Mutex<Option<ResolvedM3u8TempDir>>>>,
+    pub has_data: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +178,9 @@ pub(crate) async fn run_m3u8_download_with_resume(
     let concurrency = segment_concurrency(options);
     let client = build_client(options, concurrency > 1)?;
 
-    let playlist = parser::fetch_and_parse_playlist(uri, &client, &headers, &cancel_token).await?;
+    let has_data = staging_resume.as_ref().is_some_and(|r| r.has_data);
+    let playlist =
+        parser::fetch_and_parse_playlist(uri, &client, &headers, has_data, &cancel_token).await?;
 
     let mut bandwidth = 0;
     let (media_playlist_url, media_playlist) = match playlist {
@@ -197,9 +200,14 @@ pub(crate) async fn run_m3u8_download_with_resume(
                 crate::engine::util::redact_url(&variant.url)
             );
             bandwidth = variant.bandwidth;
-            let media =
-                parser::fetch_and_parse_playlist(&variant.url, &client, &headers, &cancel_token)
-                    .await?;
+            let media = parser::fetch_and_parse_playlist(
+                &variant.url,
+                &client,
+                &headers,
+                has_data,
+                &cancel_token,
+            )
+            .await?;
             (variant.url.clone(), media)
         }
         media @ ParsedPlaylist::Media { .. } => (uri.to_string(), media),
@@ -322,12 +330,18 @@ async fn finish_output(
     cancel_token: &CancellationToken,
 ) -> Result<PathBuf, String> {
     let final_path = if output_format == "mp4" {
-        match remux_to_mp4(&final_ts_path, cancel_token).await {
-            Ok(mp4_path) => {
-                if let Err(e) = crate::engine::util::flush_file(&mp4_path).await {
+        let remuxed = match remux_to_mp4(&final_ts_path, cancel_token).await {
+            Ok(mp4_path) => match crate::engine::util::flush_file(&mp4_path).await {
+                Ok(()) => Ok(mp4_path),
+                Err(e) => {
                     let _ = tokio::fs::remove_file(&mp4_path).await;
-                    return Err(format!("Failed to flush output: {e}"));
+                    Err(format!("the .mp4 could not be flushed: {e}"))
                 }
+            },
+            Err(e) => Err(e),
+        };
+        match remuxed {
+            Ok(mp4_path) => {
                 let _ = tokio::fs::remove_file(&final_ts_path).await;
                 mp4_path
             }
@@ -1880,6 +1894,7 @@ mod tests {
             can_adopt_source: true,
             leases: None,
             resolved_dir: None,
+            has_data: false,
         };
         for (old_name, resume) in [
             (temp_dir_name_for("g1", "v.ts", url, &segments, 0), None),
@@ -2561,6 +2576,7 @@ mod tests {
             can_adopt_source: true,
             leases: None,
             resolved_dir: None,
+            has_data: false,
         };
         let (path, resolved, _) = resolve_m3u8_temp_dir(
             root.path(),
@@ -2615,6 +2631,7 @@ mod tests {
             can_adopt_source: true,
             leases: Some(leases.clone()),
             resolved_dir: None,
+            has_data: false,
         };
 
         let (path_one, resolved_one, _g1) =
@@ -2677,6 +2694,7 @@ mod tests {
             can_adopt_source: true,
             leases: Some(leases.clone()),
             resolved_dir: None,
+            has_data: false,
         };
 
         let owner_lease = leases
@@ -2870,6 +2888,7 @@ mod tests {
             can_adopt_source: true,
             leases: Some(Arc::new(M3u8StagingLeases::default())),
             resolved_dir: None,
+            has_data: false,
         };
 
         let (adopted_path, adopted_meta, guard) = resolve_m3u8_temp_dir(
@@ -2925,6 +2944,7 @@ mod tests {
                 can_adopt_source: true,
                 leases: Some(Arc::new(M3u8StagingLeases::default())),
                 resolved_dir: None,
+                has_data: false,
             };
             let (chosen, meta, _guard3) = resolve_m3u8_temp_dir(
                 root.path(),
@@ -2961,6 +2981,7 @@ mod tests {
             can_adopt_source: true,
             leases: Some(Arc::new(M3u8StagingLeases::default())),
             resolved_dir: None,
+            has_data: false,
         };
         let (chosen, meta, _guard) =
             resolve_m3u8_temp_dir(root.path(), "fresh01", "a.ts", url, &one, 0, Some(&resume))

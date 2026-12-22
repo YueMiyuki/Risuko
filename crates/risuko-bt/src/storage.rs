@@ -867,7 +867,8 @@ impl FilesystemStorage {
                 }
                 mark_sparse(&file);
                 drop(shared);
-                resize_in_steps(&file, target_len, &gate, stopped)?;
+                let set_len = std::fs::File::set_len;
+                resize_in_steps(&file, target_len, &gate, stopped, set_len)?;
                 #[cfg(unix)]
                 if _executable && target_len == 0 {
                     if let Err(e) = set_executable(&path) {
@@ -978,7 +979,6 @@ impl FilesystemStorage {
             .await
             .map_err(|e| io::Error::other(e.to_string()))??;
         }
-        // Nothing was read when the whole range is padding
         if out.is_empty() {
             out = vec![0u8; len];
         }
@@ -1249,7 +1249,9 @@ fn resize_in_steps(
     target: u64,
     gate: &tokio::sync::RwLock<()>,
     stopped: impl Fn() -> bool,
+    set_len: impl Fn(&std::fs::File, u64) -> io::Result<()>,
 ) -> io::Result<()> {
+    let before = file.metadata()?.len();
     let mut step = GROW_STEP;
     let mut reached = 0;
     loop {
@@ -1261,7 +1263,11 @@ fn resize_in_steps(
         }
         let next = target.min(current.saturating_add(step));
         let started = std::time::Instant::now();
-        file.set_len(next)?;
+        if let Err(error) = set_len(file, next) {
+            // Without sparse files the finished steps would leave the drive full
+            let _ = set_len(file, before);
+            return Err(error);
+        }
         if next == target {
             return Ok(());
         }
@@ -1293,12 +1299,13 @@ fn is_hole(file: &std::fs::File, offset: u64, len: usize) -> bool {
         return false;
     };
     // SAFETY: the descriptor stays open while `file` is borrowed and all other I/O is positional
-    let data = unsafe { lseek(file.as_raw_fd(), start, libc::SEEK_DATA) };
-    let hole = match u64::try_from(data) {
+    let seek = |whence| unsafe { lseek(file.as_raw_fd(), start, whence) };
+    let hole = match u64::try_from(seek(libc::SEEK_DATA)) {
         Ok(data) => data >= offset + len as u64,
         Err(_) => io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO),
     };
-    hole && !hides_its_data(file)
+    // Inside a stretch of data, some macOS versions answer SEEK_DATA with the start of the next one
+    hole && seek(libc::SEEK_HOLE) == start && !hides_its_data(file)
 }
 
 // macOS reports a compressed or evicted file as a hole though reading it returns data
@@ -2669,11 +2676,15 @@ mod tests {
     async fn a_piece_that_is_all_hole_is_neither_read_nor_hashed() {
         const PIECE: usize = 256 * 1024;
         let tmp = tempfile::tempdir().unwrap();
-        let info = flat_torrent(&[4 * PIECE as u64], PIECE as u32);
+        let info = flat_torrent(&[8 * PIECE as u64], PIECE as u32);
         let storage = FilesystemStorage::new(&info, tmp.path());
         storage.preallocate().await.unwrap();
         storage
             .write_at(2 * PIECE as u64 + 100, b"data")
+            .await
+            .unwrap();
+        storage
+            .write_at(4 * PIECE as u64, &vec![1; 3 * PIECE])
             .await
             .unwrap();
 
@@ -2697,6 +2708,8 @@ mod tests {
         assert!(!check(0, true).await);
         assert!(check(0, false).await, "a piece of real zeros is still read");
         assert!(check(2, true).await, "a piece with any data is read");
+        assert!(check(5, true).await, "a piece amid data is read");
+        assert!(!check(7, true).await);
     }
 
     #[cfg(target_os = "macos")]
@@ -2838,6 +2851,23 @@ mod tests {
         storage.preallocate().await.unwrap();
         let len = |name: &str| std::fs::metadata(tmp.path().join(name)).unwrap().len();
         assert_eq!((len("f0"), len("f1")), (big, 10));
+    }
+
+    #[test]
+    fn a_file_that_does_not_fit_gives_its_space_back() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(5).unwrap();
+        let drive_with_room_for = |room: u64| {
+            move |file: &std::fs::File, len: u64| match len <= room {
+                true => file.set_len(len),
+                false => Err(io::ErrorKind::StorageFull.into()),
+            }
+        };
+        let gate = tokio::sync::RwLock::new(());
+        let set_len = drive_with_room_for(4 * GROW_STEP);
+        let result = resize_in_steps(&file, 9 * GROW_STEP, &gate, || false, set_len);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(file.metadata().unwrap().len(), 5);
     }
 
     #[tokio::test]

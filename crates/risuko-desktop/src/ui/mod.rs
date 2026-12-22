@@ -49,6 +49,8 @@ impl<T: Clone + PartialEq> gpui_kit::component::select::SelectItem for Choice<T>
     }
 }
 
+pub(crate) const VIRTUAL_ROWS_ABOVE: usize = 60;
+
 pub type BoxUiAction = Box<dyn Fn(&mut Window, &mut App)>;
 pub type BoxUiActionArg<T> = Box<dyn Fn(T, &mut Window, &mut App)>;
 

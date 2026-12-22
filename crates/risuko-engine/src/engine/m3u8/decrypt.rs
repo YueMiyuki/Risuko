@@ -1,6 +1,7 @@
 use risuko_util::aes128_cbc_decrypt_in_place;
 
 use super::download::RequestHeaders;
+use super::parser::waiting_can_help;
 
 const MAX_KEY_BYTES: usize = 1024;
 const DECRYPT_CHUNK_BYTES: usize = 64 * 1024;
@@ -16,7 +17,10 @@ pub(super) async fn fetch_decryption_key(
         .headers(headers.for_url(key_uri))
         .send()
         .await
-        .map_err(|e| format!("{KEY_UNREACHABLE}: {e}"))?;
+        .map_err(|e| match waiting_can_help(&e) {
+            true => format!("{KEY_UNREACHABLE}: {e}"),
+            false => format!("Could not request the decryption key: {e}"),
+        })?;
 
     if !resp.status().is_success() {
         return Err(format!("Key fetch failed with status {}", resp.status()));

@@ -78,11 +78,25 @@ enum FetchError {
     Other(String),
 }
 
-fn retry_after(error: &FetchError, attempt: u32) -> Option<std::time::Duration> {
+pub(super) fn waiting_can_help(error: &risuko_http::Error) -> bool {
+    use risuko_http::Error;
     match error {
-        FetchError::Network(_) => (attempt < PLAYLIST_OFFLINE_ATTEMPTS)
+        Error::Url(_)
+        | Error::Builder(_)
+        | Error::Redirect(_)
+        | Error::ProxyAuthentication(_)
+        | Error::Socks5Required => false,
+        Error::Tls(message) => !message.contains("certificate"),
+        _ => true,
+    }
+}
+
+// A new task fails quickly on a bad link, one that has data waits for a lost network
+fn retry_after(error: &FetchError, attempt: u32, has_data: bool) -> Option<std::time::Duration> {
+    match error {
+        FetchError::Network(_) if has_data => (attempt < PLAYLIST_OFFLINE_ATTEMPTS)
             .then(|| std::time::Duration::from_secs(1 << attempt)),
-        FetchError::Other(_) => (attempt < PLAYLIST_FETCH_ATTEMPTS)
+        FetchError::Network(_) | FetchError::Other(_) => (attempt < PLAYLIST_FETCH_ATTEMPTS)
             .then(|| std::time::Duration::from_millis(500 * u64::from(attempt))),
     }
 }
@@ -91,6 +105,7 @@ pub(super) async fn fetch_and_parse_playlist(
     url: &str,
     client: &risuko_http::Client,
     headers: &RequestHeaders,
+    has_data: bool,
     cancel_token: &CancellationToken,
 ) -> Result<ParsedPlaylist, String> {
     let mut attempt = 0;
@@ -104,7 +119,7 @@ pub(super) async fn fetch_and_parse_playlist(
             Ok(bytes) => return parse_playlist_bytes(&bytes, url),
             Err(error) => error,
         };
-        let Some(delay) = retry_after(&error, attempt) else {
+        let Some(delay) = retry_after(&error, attempt, has_data) else {
             let (FetchError::Network(message) | FetchError::Other(message)) = error;
             return Err(message);
         };
@@ -126,7 +141,13 @@ async fn fetch_playlist_bytes(
             .headers(headers.for_url(url))
             .send()
             .await
-            .map_err(|e| FetchError::Network(format!("Failed to fetch playlist: {e}")))?;
+            .map_err(|e| {
+                let message = format!("Failed to fetch playlist: {e}");
+                match waiting_can_help(&e) {
+                    true => FetchError::Network(message),
+                    false => FetchError::Other(message),
+                }
+            })?;
 
         if !resp.status().is_success() {
             return Err(FetchError::Other(format!(
@@ -449,12 +470,12 @@ mod tests {
         let client = risuko_http::Client::builder().build().unwrap();
 
         let token = CancellationToken::new();
-        let master = fetch_and_parse_playlist(&master_url, &client, &headers, &token)
+        let master = fetch_and_parse_playlist(&master_url, &client, &headers, false, &token)
             .await
             .unwrap();
         assert!(matches!(master, ParsedPlaylist::Master { .. }));
         let media_url = format!("http://127.0.0.1:{media_port}/low.m3u8");
-        let media = fetch_and_parse_playlist(&media_url, &client, &headers, &token)
+        let media = fetch_and_parse_playlist(&media_url, &client, &headers, false, &token)
             .await
             .unwrap();
         assert!(matches!(media, ParsedPlaylist::Media { .. }));
@@ -485,18 +506,30 @@ mod tests {
     }
 
     #[test]
-    fn playlist_waits_are_longer_without_a_network() {
-        let waits = |error: FetchError| -> Vec<u128> {
+    fn only_a_lost_network_is_waited_for_and_only_with_data_to_keep() {
+        use risuko_http::Error;
+        let waits = |error: FetchError, has_data: bool| -> Vec<u128> {
             (1..)
-                .map_while(|attempt| retry_after(&error, attempt))
+                .map_while(|attempt| retry_after(&error, attempt, has_data))
                 .map(|delay| delay.as_millis())
                 .collect()
         };
-        assert_eq!(
-            waits(FetchError::Network(String::new())),
-            [2000, 4000, 8000, 16000]
-        );
-        assert_eq!(waits(FetchError::Other(String::new())), [500, 1000]);
+        let lost = || FetchError::Network(String::new());
+        assert_eq!(waits(lost(), true), [2000, 4000, 8000, 16000]);
+        assert_eq!(waits(lost(), false), [500, 1000]);
+        assert_eq!(waits(FetchError::Other(String::new()), true), [500, 1000]);
+
+        assert!(waiting_can_help(&Error::Timeout));
+        assert!(waiting_can_help(&Error::Connect("no route".into())));
+        assert!(waiting_can_help(&Error::Tls("handshake timeout".into())));
+        for error in [
+            Error::Tls("invalid peer certificate: Expired".into()),
+            Error::Redirect("exceeded 10 redirects".into()),
+            Error::Url("missing host".into()),
+            Error::ProxyAuthentication("refused".into()),
+        ] {
+            assert!(!waiting_can_help(&error), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -522,7 +555,7 @@ mod tests {
         let client = risuko_http::Client::builder().build().unwrap();
         let headers = RequestHeaders::new(&serde_json::Map::new(), &url);
         let started = std::time::Instant::now();
-        fetch_and_parse_playlist(&url, &client, &headers, &CancellationToken::new())
+        fetch_and_parse_playlist(&url, &client, &headers, true, &CancellationToken::new())
             .await
             .unwrap();
         assert!(started.elapsed() >= std::time::Duration::from_millis(1900));
@@ -546,7 +579,7 @@ mod tests {
         });
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            fetch_and_parse_playlist(&url, &client, &headers, &token),
+            fetch_and_parse_playlist(&url, &client, &headers, true, &token),
         )
         .await
         .expect("a cancelled task must not sit out the retry wait");

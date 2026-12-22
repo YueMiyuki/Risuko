@@ -31,12 +31,11 @@ use super::shared_element::RowGeometry;
 use super::spacing::{gap, inset};
 use super::theme::{sp, tabular_nums, RisukoPalette};
 use super::widgets::{pill_badge, progress_bar, smooth_progress_bar, IconBtn};
-use super::{icon_button, TaskDensity};
+use super::{icon_button, TaskDensity, VIRTUAL_ROWS_ABOVE};
 
 const HANDLE_SIZE: Pixels = px(16.);
 const HEADER_HEIGHT: Pixels = px(20.);
 const BT_FILES_HEIGHT: Pixels = px(168.);
-const VIRTUAL_FILES_ABOVE: usize = 60;
 
 #[derive(Clone)]
 pub(super) struct DraggedTasks {
@@ -608,7 +607,7 @@ fn render_bt_files(
     if sample.should_render() {
         let loc = t.locale();
         let opacity = sample.progress.clamp(0.0, 1.0);
-        if selected_files.len() > VIRTUAL_FILES_ABOVE {
+        if selected_files.len() > VIRTUAL_ROWS_ABOVE {
             let list = render_virtual_bt_files(task, loc, palette, window, cx);
             return Some(wrap.child(list.opacity(opacity)));
         }
@@ -1385,7 +1384,7 @@ mod tests {
     use risuko_core::i18n::I18n;
     use serde_json::json;
 
-    use super::{render_bt_files, ReorderPage, VIRTUAL_FILES_ABOVE};
+    use super::{render_bt_files, ReorderPage, VIRTUAL_ROWS_ABOVE};
     use crate::ui::action::Dispatch;
     use crate::ui::model::TaskItem;
     use crate::ui::theme::RisukoPalette;
@@ -1438,7 +1437,7 @@ mod tests {
             let second = top(window, 2).expect("second file");
             assert_eq!(
                 top(window, count).is_some(),
-                count <= VIRTUAL_FILES_ABOVE,
+                count <= VIRTUAL_ROWS_ABOVE,
                 "only a long list leaves rows out"
             );
             window.scroll(
@@ -1458,8 +1457,8 @@ mod tests {
             cx.set_reduce_motion(true);
         });
         assert_eq!(
-            file_row_tops(cx, VIRTUAL_FILES_ABOVE),
-            file_row_tops(cx, VIRTUAL_FILES_ABOVE + 1)
+            file_row_tops(cx, VIRTUAL_ROWS_ABOVE),
+            file_row_tops(cx, VIRTUAL_ROWS_ABOVE + 1)
         );
     }
 

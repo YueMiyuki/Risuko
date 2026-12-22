@@ -26,6 +26,8 @@ const MAX_FAILURES: u32 = 3;
 const MAX_SEARCHES: u32 = 3;
 const MAX_HUB_RECONNECTS: u32 = 3;
 const STEADY_SESSION: Duration = Duration::from_secs(60);
+const KICK_WAIT: Duration = Duration::from_secs(120);
+const MAX_KICK_WAIT: Duration = Duration::from_secs(600);
 const MAX_NICK_TRIES: u32 = 4;
 
 #[derive(Clone, Copy)]
@@ -38,6 +40,7 @@ pub(super) struct Tuning {
     pub body_timeout: Duration,
     pub tick: Duration,
     pub steady_session: Duration,
+    pub kick_wait: Duration,
 }
 
 impl Default for Tuning {
@@ -51,6 +54,7 @@ impl Default for Tuning {
             body_timeout: Duration::from_secs(60),
             tick: Duration::from_millis(500),
             steady_session: STEADY_SESSION,
+            kick_wait: KICK_WAIT,
         }
     }
 }
@@ -389,6 +393,14 @@ async fn connect_hub(
     Err(HubError::NickTaken.to_string())
 }
 
+fn kick_wait(hold: Option<i64>, default: Duration) -> Option<Duration> {
+    let Some(secs) = hold else {
+        return Some(default);
+    };
+    let wait = Duration::from_secs(u64::try_from(secs).ok()?);
+    (wait <= MAX_KICK_WAIT).then_some(wait)
+}
+
 async fn next_event(hub: &mut Option<Hub>) -> Result<HubEvent, HubError> {
     match hub {
         Some(hub) => hub.next_event().await,
@@ -665,6 +677,14 @@ pub(super) async fn download(
                     hub = None;
                     last_error = Some(error.to_string());
                     reconnect_at = Instant::now();
+                    if let HubError::Rejected { hold, .. } = error {
+                        // Coming straight back after a kick gets a client banned
+                        joined = None;
+                        match kick_wait(hold, tuning.kick_wait) {
+                            Some(wait) => reconnect_at += wait,
+                            None => reconnects = MAX_HUB_RECONNECTS,
+                        }
+                    }
                 }
             },
             joined = running.join_next(), if !running.is_empty() => {
@@ -846,6 +866,7 @@ mod tests {
         silent: bool,
         drops: usize,
         stay: Duration,
+        farewell: &'static str,
     }
 
     struct MockHub {
@@ -971,6 +992,7 @@ mod tests {
                     let _ = sock.write_all(format!("{info}\n").as_bytes()).await;
                     if login < behaviour.drops {
                         tokio::time::sleep(behaviour.stay).await;
+                        let _ = sock.write_all(behaviour.farewell.as_bytes()).await;
                         return;
                     }
                     while let Some(line) = read_line(&mut sock).await {
@@ -1118,6 +1140,7 @@ mod tests {
             body_timeout: Duration::from_secs(2),
             tick: Duration::from_millis(20),
             steady_session: Duration::from_secs(60),
+            kick_wait: Duration::from_millis(10),
         }
     }
 
@@ -1715,6 +1738,45 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("hub"), "{err}");
         assert_eq!(hub.logins.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn a_kicked_session_waits_before_it_comes_back_and_stays_away_when_told() {
+        for (farewell, logins) in [
+            ("IQUI AAAB MSspam\n", 4),
+            ("IQUI AAAB TL0 MSspam\n", 4),
+            ("IQUI AAAB TL-1 MSspam\n", 1),
+            ("ISTA 231 banned TL86400\n", 1),
+        ] {
+            let data = sample(40);
+            let behaviour = HubBehaviour {
+                drops: usize::MAX,
+                stay: Duration::from_millis(80),
+                farewell,
+                ..HubBehaviour::default()
+            };
+            let hub = hub(Vec::new(), tth_of(&data), 40, behaviour).await;
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("f.bin");
+            let tuning = Tuning {
+                steady_session: Duration::from_millis(40),
+                result_wait: Duration::from_secs(5),
+                ..fast()
+            };
+            let err = timeout(Duration::from_secs(5), run(&hub, &data, &out, tuning))
+                .await
+                .expect("kicks use up the reconnects")
+                .unwrap_err();
+            assert!(err.contains("spam") || err.contains("banned"), "{err}");
+            assert_eq!(hub.logins.load(Ordering::Relaxed), logins, "{farewell}");
+        }
+
+        let two_minutes = Some(Duration::from_secs(120));
+        assert_eq!(kick_wait(None, KICK_WAIT), two_minutes);
+        assert_eq!(
+            kick_wait(Some(30), KICK_WAIT),
+            Some(Duration::from_secs(30))
+        );
     }
 
     #[tokio::test]

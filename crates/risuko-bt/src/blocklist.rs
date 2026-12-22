@@ -137,7 +137,6 @@ impl PreparedRules {
                 None => {}
             }
         }
-        // Prefixes count as written, single addresses count once
         hosts.sort_unstable();
         hosts.dedup();
         rules.range_rules = (hosts.len() + v4.len() + v6.len()) as u32;

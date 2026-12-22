@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::decrypt::{fetch_decryption_key, iv_from_sequence, SegmentDecryptor, KEY_UNREACHABLE};
 use super::download::RequestHeaders;
-use super::parser::Segment;
+use super::parser::{waiting_can_help, Segment};
 use crate::engine::speed_limiter::SpeedLimiter;
 
 const SEGMENT_MAX_RETRIES: u32 = 5;
@@ -478,7 +478,13 @@ async fn attempt_segment_download(
     let resp = tokio::select! {
         res = tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, request.send()) => {
             res.map_err(|_| AttemptError::Network("Segment request timed out".into()))?
-                .map_err(|e| AttemptError::Network(format!("Segment request failed: {e}")))?
+                .map_err(|e| {
+                    let message = format!("Segment request failed: {e}");
+                    match waiting_can_help(&e) {
+                        true => AttemptError::Network(message),
+                        false => AttemptError::Retryable(message),
+                    }
+                })?
         }
         _ = cancel_token.cancelled() => return Err(AttemptError::Cancelled),
     };
@@ -1028,7 +1034,6 @@ mod tests {
         .await;
         let dir = tempfile::tempdir().unwrap();
         let download = fetch_one(segment_at(&base, true), dir.path().to_path_buf());
-        // stops during the wait that follows the first attempt
         let early = tokio::time::timeout(std::time::Duration::from_millis(400), download).await;
         assert!(early.is_err(), "the first attempt is retried");
         assert!(!dir.path().join("seg_000000.ts").exists());

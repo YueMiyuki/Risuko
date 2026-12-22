@@ -30,6 +30,8 @@ const MAX_PARTS: u64 = 10_000;
 
 const MULTIPART_CONCURRENCY: usize = 4;
 
+const ANSWER_CUT_OFF: &str = "S3 CompleteMultipart answer was cut off";
+
 pub struct S3Sink {
     cfg: S3Config,
     client: Client,
@@ -437,6 +439,7 @@ impl S3Sink {
     ) -> Result<(), UploadError> {
         let mut attempt = 1;
         let mut earlier: Option<UploadError> = None;
+        let mut accepted = false;
         loop {
             let error = match self.complete_multipart_once(url, upload_id, parts).await {
                 Ok(()) => return Ok(()),
@@ -444,8 +447,12 @@ impl S3Sink {
             };
             // the upload is gone when an earlier request got through and only its answer was lost
             if error.message.contains("<Code>NoSuchUpload</Code>") {
-                return Err(earlier.unwrap_or(error));
+                return match accepted {
+                    true => Ok(()),
+                    false => Err(earlier.unwrap_or(error)),
+                };
             }
+            accepted |= error.message.starts_with(ANSWER_CUT_OFF);
             let Some(backoff) = retry_delay(attempt).filter(|_| error.retryable) else {
                 return Err(error);
             };
@@ -491,10 +498,14 @@ impl S3Sink {
             .await
             .map_err(|e| UploadError::transient(format!("S3 CompleteMultipart: {e}")))?;
         let status = resp.status();
-        let resp_body = resp
-            .text_limited(RESPONSE_BODY_LIMIT)
-            .await
-            .unwrap_or_default();
+        let resp_body = match resp.text_limited(RESPONSE_BODY_LIMIT).await {
+            Ok(body) => body,
+            // S3 can still report a failure after a 200, so half an answer is not a success
+            Err(e) if status.is_success() => {
+                return Err(UploadError::transient(format!("{ANSWER_CUT_OFF}: {e}")))
+            }
+            Err(_) => String::new(),
+        };
         if !status.is_success() {
             return Err(UploadError {
                 message: format!("S3 CompleteMultipart returned {status}: {resp_body}"),
@@ -1328,6 +1339,25 @@ mod tests {
         let (result, requests) = upload_with_complete_answers(&[
             ("503 Service Unavailable", ""),
             ("200 OK", "<CompleteMultipartUploadResult/>"),
+        ])
+        .await;
+        result.unwrap();
+        assert_eq!(requests, ["POST", "PUT", "POST", "POST"]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_cut_off_does_not_count_as_a_finished_upload() {
+        let (result, requests) = upload_with_complete_answers(&[
+            ("200 OK\r\nTransfer-Encoding: chunked", "20\r\n<Err"),
+            ("200 OK", "<CompleteMultipartUploadResult/>"),
+        ])
+        .await;
+        result.unwrap();
+        assert_eq!(requests, ["POST", "PUT", "POST", "POST"]);
+
+        let (result, requests) = upload_with_complete_answers(&[
+            ("200 OK\r\nTransfer-Encoding: chunked", "20\r\n<Com"),
+            ("404 Not Found", "<Error><Code>NoSuchUpload</Code></Error>"),
         ])
         .await;
         result.unwrap();

@@ -84,6 +84,23 @@ impl NntpError {
             | Self::ArticleTooLarge => FailoverClass::Permanent,
         }
     }
+
+    pub(crate) fn as_refused_login(&self) -> Option<Self> {
+        Some(match self {
+            Self::Timeout => Self::Timeout,
+            Self::Io(error) => Self::Io(io::Error::new(error.kind(), error.to_string())),
+            Self::Tls(message) => Self::Tls(message.clone()),
+            Self::ServiceUnavailable { code, message } => Self::ServiceUnavailable {
+                code: *code,
+                message: message.clone(),
+            },
+            Self::AuthenticationFailed { code, message } => Self::AuthenticationFailed {
+                code: *code,
+                message: message.clone(),
+            },
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

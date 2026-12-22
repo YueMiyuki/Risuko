@@ -77,8 +77,25 @@ pub(super) enum HubEvent {
 pub(super) enum HubError {
     NickTaken,
     PasswordRequired,
-    Rejected(String),
+    // `hold` is how many seconds the hub wants us to stay away, negative for good
+    Rejected { reason: String, hold: Option<i64> },
     Io(String),
+}
+
+impl HubError {
+    fn closed(message: &Message) -> Self {
+        Self::Rejected {
+            reason: message
+                .named_after(1, "MS")
+                .unwrap_or("the hub closed the session")
+                .to_string(),
+            hold: hold_time(message, 1),
+        }
+    }
+}
+
+fn hold_time(message: &Message, positional: usize) -> Option<i64> {
+    message.named_after(positional, "TL")?.parse().ok()
 }
 
 impl std::fmt::Display for HubError {
@@ -88,7 +105,7 @@ impl std::fmt::Display for HubError {
             Self::PasswordRequired => {
                 f.write_str("the hub only admits registered users (it asked for a password)")
             }
-            Self::Rejected(reason) => write!(f, "the hub refused the connection: {reason}"),
+            Self::Rejected { reason, .. } => write!(f, "the hub refused the connection: {reason}"),
             Self::Io(reason) => write!(f, "hub connection: {reason}"),
         }
     }
@@ -139,9 +156,10 @@ impl Hub {
             match (message.kind, message.command.as_str()) {
                 ('I', "SUP") => {
                     if !message.params.iter().any(|feature| feature == "ADTIGR") {
-                        return Err(HubError::Rejected(
-                            "the hub does not use Tiger tree hashes".into(),
-                        ));
+                        return Err(HubError::Rejected {
+                            reason: "the hub does not use Tiger tree hashes".into(),
+                            hold: None,
+                        });
                     }
                 }
                 ('I', "SID") => {
@@ -169,14 +187,7 @@ impl Hub {
                 }
                 ('I', "GPA") => return Err(HubError::PasswordRequired),
                 ('I', "STA") => Self::check_status(&message)?,
-                ('I', "QUI") => {
-                    return Err(HubError::Rejected(
-                        message
-                            .named_after(1, "MS")
-                            .unwrap_or("the hub closed the session")
-                            .to_string(),
-                    ))
-                }
+                ('I', "QUI") => return Err(HubError::closed(&message)),
                 ('B', "INF") => {
                     let own = message.from.as_deref() == Some(self.sid.as_str());
                     self.apply_info(&message);
@@ -202,7 +213,10 @@ impl Hub {
         Err(match code % 100 {
             22 => HubError::NickTaken,
             23 => HubError::PasswordRequired,
-            _ => HubError::Rejected(format!("{text} (code {code})")),
+            _ => HubError::Rejected {
+                reason: format!("{text} (code {code})"),
+                hold: hold_time(message, 2),
+            },
         })
     }
 
@@ -273,12 +287,7 @@ impl Hub {
                 ('I', "QUI") => {
                     let sid = message.params.first().cloned().unwrap_or_default();
                     if sid == self.sid {
-                        return Err(HubError::Rejected(
-                            message
-                                .named_after(1, "MS")
-                                .unwrap_or("the hub closed the session")
-                                .to_string(),
-                        ));
+                        return Err(HubError::closed(&message));
                     }
                     self.users.remove(&sid);
                     return Ok(HubEvent::Left { sid });
