@@ -7102,12 +7102,17 @@ impl TaskManager {
             }
         }
         if path_changed && kind != TaskKind::Torrent {
-            let relocate_old_out = if old_out.is_empty() {
+            // A Soulseek partial is named after the remote file, so only a folder change moves it
+            let relocate_old_out = if kind == TaskKind::Slsk {
+                super::slsk::partial_stem(&old_primary_uri)
+            } else if old_out.is_empty() {
                 http::sanitize_filename(&http::infer_filename_from_uri(&old_primary_uri))
             } else {
                 old_out.clone()
             };
-            let relocate_new_out = if new_out.is_empty() {
+            let relocate_new_out = if kind == TaskKind::Slsk {
+                super::slsk::partial_stem(&primary_uri)
+            } else if new_out.is_empty() {
                 http::sanitize_filename(&http::infer_filename_from_uri(&primary_uri))
             } else {
                 new_out.clone()
@@ -11456,6 +11461,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(slsk_dirs(&mgr).await, [format!("{base}/chosen")]);
+    }
+
+    #[tokio::test]
+    async fn editing_a_paused_soulseek_task_keeps_its_partial_file() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let old = dir.path().join("old").to_string_lossy().into_owned();
+        let new = dir.path().join("new").to_string_lossy().into_owned();
+        let uri = "slsk://bob/Music/x.mp3";
+        let mut options = paused();
+        options.insert("dir".into(), old.clone().into());
+        let gid = mgr
+            .add_legacy_p2p_task(TaskKind::Slsk, uri, options)
+            .await
+            .unwrap();
+        let part = |dir: &str| crate::engine::slsk::partial_path_for_uri(uri, dir).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(part(&old), b"half").unwrap();
+
+        let renamed = TaskPatch {
+            out: Some("mine.mp3".into()),
+            ..Default::default()
+        };
+        assert!(
+            mgr.update_task(&gid, renamed)
+                .await
+                .unwrap()
+                .progress_preserved
+        );
+        assert!(part(&old).exists());
+
+        let moved = TaskPatch {
+            dir: Some(new.clone()),
+            ..Default::default()
+        };
+        assert!(
+            mgr.update_task(&gid, moved)
+                .await
+                .unwrap()
+                .progress_preserved
+        );
+        let target = mgr.tasks.read().await[0].dir.clone();
+        assert_eq!(std::fs::read(part(&target)).unwrap(), b"half");
     }
 
     #[tokio::test]

@@ -113,6 +113,12 @@ pub fn partial_path_for_uri(uri: &str, dir: &str) -> Option<PathBuf> {
     Some(part_path(dir, &target))
 }
 
+pub(crate) fn partial_stem(uri: &str) -> String {
+    partial_path_for_uri(uri, "")
+        .and_then(|part| Some(part.file_stem()?.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
 pub fn file_name_for_uri(uri: &str) -> Option<String> {
     parse_slsk_uri(uri)
         .ok()
@@ -142,7 +148,8 @@ fn part_path(dir: &str, target: &SlskTarget) -> PathBuf {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     let name = sanitize_component(target.file_name());
-    Path::new(dir).join(format!("{name}.{id}.part"))
+    // Also sanitised the way relocation does it, so a folder change finds the same file
+    Path::new(dir).join(super::http::sanitize_filename(&format!("{name}.{id}.part")))
 }
 
 // The one shared session cannot take a different proxy for a single download
@@ -1135,6 +1142,15 @@ mod tests {
         assert_eq!(relative.components().count(), 3);
         let again = local_dir_within(base, &path, Some(&folder), false, 240);
         assert_eq!(dir, again);
+    }
+
+    #[test]
+    fn the_partial_name_survives_the_relocation_sanitiser() {
+        let name = format!("a\u{202e}b{}.flac", "é".repeat(150));
+        let part = part_path("/d", &target_of("bob", &name));
+        let stem = part.file_stem().unwrap().to_string_lossy().into_owned();
+        let again = super::super::http::sanitize_filename(&stem);
+        assert_eq!(Path::new("/d").join(format!("{again}.part")), part);
     }
 
     #[test]
