@@ -663,7 +663,6 @@ fn render_drag_handle(
             .cursor_grab()
             .focus_visible(move |s| s.opacity(1.).text_color(palette.primary))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
             .on_drag(drag, move |_, _, _, cx| {
                 cx.new(|_| gpui_kit::component::tooltip::Tooltip::new(label.clone()))
             })
