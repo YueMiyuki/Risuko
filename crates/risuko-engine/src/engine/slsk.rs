@@ -155,15 +155,13 @@ fn part_path(dir: &str, target: &SlskTarget) -> PathBuf {
 // The one shared session cannot take a different proxy for a single download
 fn wants_other_proxy(task: &EngineOptions, global: &EngineOptions) -> bool {
     let route = |options: &EngineOptions| {
-        options
-            .get_str("p2p-proxy")
-            .unwrap_or("")
-            .trim()
-            .to_string()
+        ["p2p-proxy", "p2p-no-proxy"]
+            .map(|key| options.get_str(key).unwrap_or("").trim().to_string())
     };
+    let [proxy, bypass] = route(task);
     task.get_bool(TASK_P2P_PROXY_OVERRIDE_KEY).unwrap_or(false)
-        && !route(task).is_empty()
-        && route(task) != route(global)
+        && !proxy.is_empty()
+        && [proxy, bypass] != route(global)
 }
 
 #[derive(Default)]
@@ -214,6 +212,7 @@ pub struct SlskRuntime {
     phases: StdMutex<HashMap<String, Arc<StdMutex<DownloadPhase>>>>,
     upload_limiter: Arc<RateLimiter>,
     browse_cancels: StdMutex<HashMap<(String, u64), CancellationToken>>,
+    closed: CancellationToken,
 }
 
 fn fingerprint(options: &EngineOptions, password: &str) -> String {
@@ -249,6 +248,7 @@ impl SlskRuntime {
             phases: StdMutex::new(HashMap::new()),
             browse_cancels: StdMutex::new(HashMap::new()),
             upload_limiter,
+            closed: CancellationToken::new(),
         })
     }
 
@@ -303,31 +303,45 @@ impl SlskRuntime {
 
     pub async fn apply(self: &Arc<Self>) {
         let counts = self.rescan().await;
-        let password = Self::password().await;
         let mut live = self.live.lock().await;
         let options = self.options.read().await.clone();
-        let Some(session) = live.session.clone() else {
-            return;
-        };
-        let unchanged =
-            password.is_some_and(|password| live.fingerprint == fingerprint(&options, &password));
-        if options.slsk_enabled() && unchanged {
-            session.set_upload_slots(options.slsk_upload_slots());
-            session.set_max_queued_per_user(options.slsk_queue_per_user());
-            session.set_sharing(counts.files > 0);
-            return;
+        if let Some(session) = live.session.clone() {
+            let unchanged = Self::password()
+                .await
+                .is_some_and(|password| live.fingerprint == fingerprint(&options, &password));
+            if options.slsk_enabled() && unchanged {
+                session.set_upload_slots(options.slsk_upload_slots());
+                session.set_max_queued_per_user(options.slsk_queue_per_user());
+                session.set_sharing(counts.files > 0);
+                return;
+            }
+            session.shutdown();
+            live.session = None;
         }
-        session.shutdown();
-        live.session = None;
         drop(live);
-        if options.slsk_enabled() && options.slsk_share_enabled() {
-            let this = self.clone();
-            tokio::spawn(async move {
-                if let Err(error) = this.session().await {
-                    tracing::warn!("[slsk] could not sign in with the new settings: {error}");
-                }
-            });
+        self.sign_in_to_share().await;
+    }
+
+    // Shared files are only reachable while signed in, so this does not wait for a search
+    pub async fn sign_in_to_share(self: &Arc<Self>) {
+        {
+            let options = self.options.read().await;
+            if !(options.slsk_enabled() && options.slsk_share_enabled()) {
+                return;
+            }
         }
+        let this = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = this.session().await {
+                tracing::warn!("[slsk] could not sign in to share files: {error}");
+            }
+        });
+    }
+
+    // Ends the session for good, including a sign-in that is still in flight
+    pub async fn close(&self) {
+        self.closed.cancel();
+        self.shutdown().await;
     }
 
     pub async fn shutdown(&self) {
@@ -344,9 +358,13 @@ impl SlskRuntime {
     }
 
     pub async fn session(&self) -> Result<Session, String> {
-        let password = Self::password().await;
+        const STOPPING: &str = "Soulseek: the engine is stopping";
         let mut live = self.live.lock().await;
-        // Read under the lock: a session must never be built from settings that were replaced
+        if self.closed.is_cancelled() {
+            return Err(STOPPING.into());
+        }
+        // Read under the lock: a session must never be built from settings or a password
+        // that were replaced or forgotten while this call was waiting
         let options = self.options.read().await.clone();
         if !options.slsk_enabled() {
             return Err("Soulseek is turned off; enable it in Preferences > Soulseek".into());
@@ -355,8 +373,9 @@ impl SlskRuntime {
         if username.is_empty() {
             return Err("Enter your Soulseek username and password in Preferences".into());
         }
-        let password =
-            password.ok_or_else(|| "Enter your Soulseek password in Preferences".to_string())?;
+        let password = Self::password()
+            .await
+            .ok_or_else(|| "Enter your Soulseek password in Preferences".to_string())?;
         let print = fingerprint(&options, &password);
         if let Some(session) = &live.session {
             if session.is_alive() && live.fingerprint == print {
@@ -387,7 +406,12 @@ impl SlskRuntime {
                 Arc::new(RateLimiter::unlimited()),
             ))),
         };
-        match Session::connect(config).await {
+        let connected = tokio::select! {
+            biased;
+            () = self.closed.cancelled() => return Err(STOPPING.into()),
+            connected = Session::connect(config) => connected,
+        };
+        match connected {
             Ok(session) => {
                 live.failed = None;
                 live.fingerprint = print;
@@ -521,8 +545,6 @@ impl SlskRuntime {
     }
 
     pub async fn browse_dirs(&self, user: &str, request: u64) -> Result<Vec<RemoteDir>, String> {
-        lock_std(&self.browse_cancels)
-            .retain(|(owner, older), _| owner != user || *older >= request);
         let cancel = self.browse_token(user, request);
         let browse = async {
             let session = self.session().await?;
@@ -995,6 +1017,68 @@ mod tests {
         assert!(!wants_other_proxy(&task("socks5://a:1", true), &global));
         assert!(!wants_other_proxy(&task("", true), &global));
         assert!(!wants_other_proxy(&task("socks5://b:2", false), &global));
+        let bypassing = options_with(&[
+            ("p2p-proxy", json!("socks5://a:1")),
+            ("p2p-no-proxy", json!("peer.example")),
+        ]);
+        assert!(wants_other_proxy(&task("socks5://a:1", true), &bypassing));
+    }
+
+    struct FixedPassword;
+
+    impl SlskCredentialResolver for FixedPassword {
+        fn password(&self) -> Option<String> {
+            Some("pw".into())
+        }
+    }
+
+    // A server that accepts and never answers, so a sign-in stays in flight
+    async fn silent_server(dir: &Path) -> (tokio::net::TcpListener, Arc<SlskRuntime>) {
+        set_credential_resolver(Some(Arc::new(FixedPassword)));
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap().to_string();
+        let options = options_with(&[
+            ("slsk-enable", json!(true)),
+            ("slsk-share-enable", json!(true)),
+            ("slsk-username", json!("someone")),
+            ("slsk-server", json!(address)),
+        ]);
+        let runtime = SlskRuntime::new(
+            dir.to_path_buf(),
+            Arc::new(RateLimiter::unlimited()),
+            Arc::new(AsyncRwLock::new(options)),
+        );
+        (server, runtime)
+    }
+
+    #[tokio::test]
+    async fn sharing_signs_in_again_when_no_session_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, runtime) = silent_server(dir.path()).await;
+        runtime.apply().await;
+        tokio::time::timeout(Duration::from_secs(5), server.accept())
+            .await
+            .expect("no sign-in was attempted")
+            .unwrap();
+        runtime.close().await;
+    }
+
+    #[tokio::test]
+    async fn closing_abandons_a_sign_in_that_is_still_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, runtime) = silent_server(dir.path()).await;
+        let signing_in = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.session().await.map(drop) }
+        });
+        let _connection = server.accept().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), runtime.close())
+            .await
+            .expect("closing waited for the sign-in");
+        let error = signing_in.await.unwrap().unwrap_err();
+        assert!(error.contains("stopping"), "{error}");
+        assert!(runtime.session().await.is_err());
+        assert!(runtime.live.lock().await.session.is_none());
     }
 
     #[tokio::test]
@@ -1026,6 +1110,18 @@ mod tests {
             "cancelled"
         );
         assert!(lock_std(&runtime.browse_cancels).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_delayed_older_browse_stays_cancelled_after_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime(dir.path());
+        runtime.cancel_browse("bob", 1);
+        let _ = runtime.browse_dirs("bob", 2).await;
+        assert_eq!(
+            runtime.browse_dirs("bob", 1).await.unwrap_err(),
+            "cancelled"
+        );
     }
 
     fn runtime(dir: &Path) -> Arc<SlskRuntime> {

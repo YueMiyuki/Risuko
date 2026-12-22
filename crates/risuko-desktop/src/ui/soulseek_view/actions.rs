@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{Context, Task, Window};
@@ -13,6 +14,8 @@ const POLL_EVERY: Duration = Duration::from_millis(500);
 const STATUS_EVERY: Duration = Duration::from_secs(2);
 const BROWSE_PROGRESS_EVERY: Duration = Duration::from_millis(300);
 const AUTO_OPEN_USERS: usize = 25;
+// Outlives the view, so a cancellation left over from a closed window never matches a new browse
+static BROWSE_REQUESTS: AtomicU64 = AtomicU64::new(1);
 
 impl SoulseekView {
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -471,8 +474,7 @@ impl SoulseekView {
         self.library_open.clear();
         self.library_selected.clear();
         self.library_rev += 1;
-        self.library_requests += 1;
-        let request = self.library_requests;
+        let request = BROWSE_REQUESTS.fetch_add(1, Ordering::Relaxed);
         let connecting = self
             .core
             .i18n()

@@ -2939,11 +2939,20 @@ impl TaskManager {
         let tasks = self.tasks.read().await;
         tasks.iter().any(|t| {
             if t.gid == exclude_gid
-                || matches!(
-                    t.status,
-                    TaskStatus::Complete | TaskStatus::Error | TaskStatus::Removed
-                )
+                || matches!(t.status, TaskStatus::Complete | TaskStatus::Removed)
             {
+                return false;
+            }
+            // The same remote file shares one partial, which a failed task can still resume
+            if t.kind == TaskKind::Slsk
+                && t.uris
+                    .first()
+                    .and_then(|uri| super::slsk::partial_path_for_uri(uri, &t.dir))
+                    .is_some_and(|part| super::part_claim::normalized_path_key(&part) == target_key)
+            {
+                return true;
+            }
+            if t.status == TaskStatus::Error {
                 return false;
             }
             t.files.iter().any(|f| {
@@ -3551,6 +3560,10 @@ impl TaskManager {
 
     pub async fn slsk_disconnect(&self) {
         self.slsk.shutdown().await;
+    }
+
+    pub async fn slsk_sign_in_to_share(&self) {
+        self.slsk.sign_in_to_share().await;
     }
 
     pub async fn slsk_search_start(&self, query: &str) -> Result<u64, String> {
@@ -7124,7 +7137,11 @@ impl TaskManager {
                     old_dir
                 );
                 progress_preserved = false;
-            } else if relocate_old_out.is_empty() || relocate_new_out.is_empty() {
+            } else if relocate_old_out.is_empty()
+                || relocate_new_out.is_empty()
+                // Another remote file must not resume from this one's bytes
+                || (kind == TaskKind::Slsk && relocate_old_out != relocate_new_out)
+            {
                 progress_preserved = false;
             } else {
                 let (from_dir, to_dir) = (old_dir.clone(), new_dir.clone());
@@ -7280,6 +7297,15 @@ impl TaskManager {
 
     pub async fn reload_p2p_profile(&self, new_options: EngineOptions) -> Result<(), String> {
         let _reload_guard = self.p2p_reload_lock.lock().await;
+        let result = self.swap_p2p_profile(new_options).await;
+        // A failed swap has already closed the session, which sharing needs back
+        if result.is_err() {
+            self.slsk.apply().await;
+        }
+        result
+    }
+
+    async fn swap_p2p_profile(&self, new_options: EngineOptions) -> Result<(), String> {
         let (old_proxy, old_bypass, old_udp_proxy, old_udp_bypass, old_route, old_route_available) = {
             let options = self.options.read().await.clone();
             let (old_route, old_route_available) = match options.p2p_proxy_connector() {
@@ -7795,6 +7821,31 @@ impl TaskManager {
                 error: error.to_string(),
             },
         }
+    }
+
+    // Proxy and DNS settings decide where the saved Soulseek password is sent at the next sign-in
+    pub async fn moves_slsk_login(&self, opts: &Map<String, Value>) -> Option<&'static str> {
+        const ROUTE: [&str; 6] = [
+            "p2p-proxy",
+            "p2p-no-proxy",
+            "doh-enable",
+            "doh-url",
+            "doh-bootstrap",
+            "doh-fallback",
+        ];
+        let text = |value: Option<&Value>| match value {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        let options = self.options.read().await;
+        if !options.slsk_enabled() && options.slsk_username().is_empty() {
+            return None;
+        }
+        ROUTE.into_iter().find(|key| {
+            opts.get(*key)
+                .is_some_and(|new| text(Some(new)) != text(options.global.get(*key)))
+        })
     }
 
     pub async fn change_global_option(&self, opts: Map<String, Value>) {
@@ -8658,7 +8709,7 @@ impl TaskManager {
 
         drop(self.stop_uploader().await);
         // Uploads run without any task, so the workers above say nothing about them
-        if tokio::time::timeout(SHUTDOWN_WORKER_WAIT, self.slsk.shutdown())
+        if tokio::time::timeout(SHUTDOWN_WORKER_WAIT, self.slsk.close())
             .await
             .is_err()
         {
@@ -11503,6 +11554,65 @@ mod tests {
         );
         let target = mgr.tasks.read().await[0].dir.clone();
         assert_eq!(std::fs::read(part(&target)).unwrap(), b"half");
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_partial_never_follows_a_task_to_another_remote_file() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let old = dir.path().join("old").to_string_lossy().into_owned();
+        let new = dir.path().join("new").to_string_lossy().into_owned();
+        let uri = "slsk://bob/Music/x.mp3";
+        let other = "slsk://bob/Music/y.mp3";
+        let mut options = paused();
+        options.insert("dir".into(), old.clone().into());
+        let gid = mgr
+            .add_legacy_p2p_task(TaskKind::Slsk, uri, options)
+            .await
+            .unwrap();
+        let part =
+            |uri: &str, dir: &str| crate::engine::slsk::partial_path_for_uri(uri, dir).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(part(uri, &old), b"half").unwrap();
+
+        let patch = TaskPatch {
+            uris: Some(vec![other.into()]),
+            dir: Some(new),
+            ..Default::default()
+        };
+        assert!(
+            !mgr.update_task(&gid, patch)
+                .await
+                .unwrap()
+                .progress_preserved
+        );
+        let target = mgr.tasks.read().await[0].dir.clone();
+        assert!(!part(other, &target).exists());
+        assert_eq!(std::fs::read(part(uri, &old)).unwrap(), b"half");
+    }
+
+    #[tokio::test]
+    async fn a_soulseek_partial_is_claimed_by_every_task_for_that_file() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let folder = dir.path().to_string_lossy().into_owned();
+        let uri = "slsk://bob/Music/x.mp3";
+        let mut gids = Vec::new();
+        for _ in 0..2 {
+            let mut options = paused();
+            options.insert("dir".into(), folder.clone().into());
+            gids.push(
+                mgr.add_legacy_p2p_task(TaskKind::Slsk, uri, options)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let task_dir = mgr.tasks.read().await[0].dir.clone();
+        let part = crate::engine::slsk::partial_path_for_uri(uri, &task_dir).unwrap();
+        for status in [TaskStatus::Paused, TaskStatus::Error] {
+            mgr.tasks.write().await[0].status = status;
+            assert!(mgr.is_path_claimed_by_other_task(&gids[1], &part).await);
+        }
+        mgr.tasks.write().await[0].status = TaskStatus::Complete;
+        assert!(!mgr.is_path_claimed_by_other_task(&gids[1], &part).await);
     }
 
     #[tokio::test]

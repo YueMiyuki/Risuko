@@ -399,6 +399,8 @@ pub async fn remove(host: &EngineHost, args: RemoveArgs) -> CliResult<()> {
 
 pub async fn serve(host: &EngineHost, args: ServeArgs) -> CliResult<()> {
     let engine = start_headless_engine(host, args.rpc_port).await?;
+    // Only the server does this: a one-off command must not take over the Soulseek account
+    engine.manager.slsk_sign_in_to_share().await;
     tracing::info!("Risuko engine running, press Ctrl+C to stop");
 
     let signal = engine.shutdown_signal();

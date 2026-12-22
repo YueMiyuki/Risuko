@@ -1921,6 +1921,11 @@ fn dispatch_method<'a>(
                     }
                 }
                 refuse_saved_login(&opts)?;
+                if let Some(key) = state.manager.moves_slsk_login(&opts).await {
+                    return Err(invalid_params(format!(
+                        "{key} can only be changed from the app while Soulseek is set up"
+                    )));
+                }
                 let allow_any_dir = caller_may_use_any_dir(state, &current_options(state).await);
                 rpc_paths::check_global_options(&opts, allow_any_dir).map_err(invalid_params)?;
                 validate_rpc_network_options(&opts, state.secret.is_empty(), allow_any_dir)?;
@@ -3510,6 +3515,33 @@ mod tests {
             .await;
             assert!(response.get("error").is_some(), "{options}: {response}");
         }
+    }
+
+    #[tokio::test]
+    async fn rpc_cannot_move_a_configured_soulseek_login_to_another_route() {
+        let (state, _dir) = make_rpc_state("secret").await;
+        let route = json!({"p2p-proxy": "socks5://attacker.example:1080"});
+        let allowed = call(&state, "risuko.changeGlobalOption", vec![route.clone()]).await;
+        assert!(allowed.get("error").is_none(), "{allowed}");
+
+        state
+            .manager
+            .change_global_option(Map::from_iter([
+                ("slsk-username".into(), json!("someone")),
+                ("p2p-proxy".into(), json!("")),
+            ]))
+            .await;
+        for options in [
+            route,
+            json!({"p2p-no-proxy": "server.slsknet.org"}),
+            json!({"doh-url": "https://attacker.example/dns-query"}),
+        ] {
+            let response = call(&state, "risuko.changeGlobalOption", vec![options.clone()]).await;
+            assert!(response.get("error").is_some(), "{options}: {response}");
+        }
+        let unchanged = json!({"p2p-proxy": ""});
+        let response = call(&state, "risuko.changeGlobalOption", vec![unchanged]).await;
+        assert!(response.get("error").is_none(), "{response}");
     }
 
     #[tokio::test]

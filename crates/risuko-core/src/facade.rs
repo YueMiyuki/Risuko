@@ -664,16 +664,14 @@ impl RisukoCore {
         for sink in self.upload_sinks.list_sinks().await {
             let _ = upload_ops::remove_sink(&self.upload_sinks, &self.vault, &sink.id).await;
         }
-        {
+        let slsk_password = {
             let config_dir = self.paths.config_dir.clone();
             let vault = self.vault.clone();
-            let cleared =
-                tokio::task::spawn_blocking(move || slsk_ops::clear_password(&config_dir, &vault))
-                    .await;
-            if let Ok(Err(error)) = cleared {
-                tracing::warn!("[slsk] factory reset: {error}");
-            }
-        }
+            tokio::task::spawn_blocking(move || slsk_ops::clear_password(&config_dir, &vault))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|cleared| cleared)
+        };
         self.approvals.clear();
         let _ = self.stats.clear().await;
         self.auth.set_server_url(None);
@@ -682,7 +680,12 @@ impl RisukoCore {
         if let Ok(mut i18n) = self.i18n.lock() {
             *i18n = I18n::new("auto");
         }
-        self.start_engine_locked().await
+        self.start_engine_locked().await?;
+        slsk_password.map_err(|error| {
+            format!(
+                "Settings were reset, but not the saved Soulseek password: {error}. Restart Risuko"
+            )
+        })
     }
 
     pub fn get_config(&self) -> Result<Value, String> {

@@ -342,10 +342,14 @@ impl Inner {
     }
 
     pub fn on_shared_list(self: &Arc<Self>, user: &str, frame: Vec<u8>) {
-        let Some(generation) = self.browse_generation(user) else {
+        // One lock, so a browse registered in between cannot take on the Reading stage
+        let Some(generation) = lock(&self.state).browses.get_mut(user).map(|browse| {
+            browse.stage = BrowseStage::Reading;
+            browse.receiving_on = None;
+            browse.generation
+        }) else {
             return;
         };
-        self.set_stage(user, BrowseStage::Reading);
         let inner = self.clone();
         let user = user.to_string();
         tokio::task::spawn_blocking(move || {

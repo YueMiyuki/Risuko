@@ -379,6 +379,7 @@ pub async fn start_engine(
     };
 
     let (progress_task, auto_save_task) = spawn_maintenance_loops(&manager);
+    manager.slsk_sign_in_to_share().await;
     let task_list_task = spawn_task_list_notifier(&manager, event_sink.clone());
 
     let sink = event_sink.clone();

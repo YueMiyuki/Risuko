@@ -8,7 +8,7 @@ use std::time::Duration;
 use risuko_http::ProxyConnector;
 use risuko_slsk::{
     BrowseStage, DownloadJob, DownloadPhase, Session, SessionConfig, SharedIndex, SlskError,
-    SlskTarget,
+    SlskTarget, UploadState,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1123,7 +1123,25 @@ async fn queued_behind_one_upload(
         cancels.push(job.cancel.clone());
         let session = bob.clone();
         tasks.push(tokio::spawn(async move { session.download(job).await }));
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        if n > queue_limit {
+            // A refused request leaves no trace to wait for
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+        // One upload holds the slot and the next ones queue behind it
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let uploads = alice.uploads();
+                if uploads.len() == n + 1
+                    && matches!(uploads.first(), Some(u) if u.state == UploadState::Active)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the upload was never queued");
     }
     (keep, out, shares, alice, tasks, cancels)
 }

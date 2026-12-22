@@ -182,12 +182,20 @@ pub fn parse_search_response(payload: &[u8]) -> Result<SearchResponse, SlskError
 
 pub fn parse_shared_list(payload: &[u8]) -> Result<Vec<RemoteDir>, SlskError> {
     let data = decompress_max(payload, MAX_INFLATED_SHARES)?;
-    let mut reader = Reader::new(&data);
-    let mut budget = MAX_DECODED_SHARES;
+    read_shared_list(&data, MAX_DECODED_SHARES)
+}
+
+fn read_shared_list(data: &[u8], mut budget: usize) -> Result<Vec<RemoteDir>, SlskError> {
+    let mut reader = Reader::new(data);
     let mut dirs = read_dirs(&mut reader, &mut budget)?;
     if reader.remaining() >= 8 {
         reader.u32()?;
-        dirs.extend(read_dirs(&mut reader, &mut budget).unwrap_or_default());
+        match read_dirs(&mut reader, &mut budget) {
+            Ok(more) => dirs.extend(more),
+            Err(error @ SlskError::Malformed(LIST_TOO_LARGE)) => return Err(error),
+            // Some clients end with a second list that does not parse, which the first survives
+            Err(_) => {}
+        }
     }
     Ok(dirs)
 }
@@ -195,12 +203,13 @@ pub fn parse_shared_list(payload: &[u8]) -> Result<Vec<RemoteDir>, SlskError> {
 // Folder names are repeated in every file path, so the inflated size does not bound the result
 const MAX_DECODED_SHARES: usize = 256 << 20;
 const MAX_DECODED_FOLDER: usize = 32 << 20;
+const LIST_TOO_LARGE: &str = "the file list is too large";
 
 fn read_dirs(reader: &mut Reader<'_>, budget: &mut usize) -> Result<Vec<RemoteDir>, SlskError> {
     let mut spend = |bytes: usize| {
         *budget = budget
             .checked_sub(bytes)
-            .ok_or(SlskError::Malformed("the file list is too large"))?;
+            .ok_or(SlskError::Malformed(LIST_TOO_LARGE))?;
         Ok::<_, SlskError>(())
     };
     let count = reader.count(8)?;
@@ -371,6 +380,24 @@ mod tests {
         let mut enough = 1 << 20;
         let dirs = read_dirs(&mut Reader::new(&data), &mut enough).unwrap();
         assert_eq!(dirs[0].files.len(), 8);
+    }
+
+    #[test]
+    fn an_oversized_second_folder_list_is_an_error_not_a_short_listing() {
+        let mut body = Writer::new()
+            .u32(0)
+            .u32(0)
+            .u32(1)
+            .str(&"d".repeat(60_000))
+            .u32(8);
+        for _ in 0..8 {
+            body = write_file_entry(body, "f", 1, &[]);
+        }
+        let data = body.finish();
+        assert!(read_shared_list(&data, 200_000).is_err());
+        assert_eq!(read_shared_list(&data, 1 << 20).unwrap().len(), 1);
+        let cut = &data[..data.len() - 4];
+        assert!(read_shared_list(cut, 1 << 20).unwrap().is_empty());
     }
 
     #[test]

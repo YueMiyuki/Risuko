@@ -121,16 +121,24 @@ fn remove_fallback(path: &Path) -> Result<(), String> {
 
 pub fn clear_password(config_dir: &Path, vault: &VaultManager) -> Result<(), String> {
     let path = fallback_path(config_dir);
-    if vault.enabled() {
-        vault.remove(VAULT_KEY)?;
+    let keychain = if vault.enabled() {
+        vault.remove(VAULT_KEY)
     } else if keychain_holds_a_copy(&path) {
-        write_file(&path, &json!({ IN_KEYCHAIN: true }))?;
-        return Err(
+        Err(
             "The system keychain is unavailable, so the password saved there was not removed"
                 .into(),
-        );
+        )
+    } else {
+        Ok(())
+    };
+    match keychain {
+        Ok(()) => remove_fallback(&path),
+        Err(error) => {
+            // Drops any password kept in the file, and remembers the copy still to be removed
+            write_file(&path, &json!({ IN_KEYCHAIN: true }))?;
+            Err(error)
+        }
     }
-    remove_fallback(&path)
 }
 
 pub fn has_password(config_dir: &Path, vault: &VaultManager) -> bool {
@@ -165,6 +173,7 @@ mod tests {
         let vault = VaultManager::for_test(false);
         assert!(clear_password(dir.path(), &vault).is_err());
         assert!(!has_password(dir.path(), &vault));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("pw"));
         assert!(clear_password(dir.path(), &vault).is_err(), "still there");
     }
 }
