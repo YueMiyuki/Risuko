@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -7,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use risuko_util::sync::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{broadcast, watch, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use risuko_util::limiter::RateLimiter;
@@ -337,6 +338,10 @@ impl SharedFile {
         Ok(file)
     }
 
+    pub(crate) fn release_handle(&self) {
+        self.handle.lock().take();
+    }
+
     fn withdraw(&self) {
         if !self.withdrawn.swap(true, Ordering::Relaxed) {
             if let Some(registry) = self.registry.upgrade() {
@@ -369,6 +374,7 @@ fn ed2k_part_count(file_size: u64) -> u16 {
 pub struct ShareRegistry {
     files: RwLock<HashMap<[u8; 16], Vec<Arc<SharedFile>>>>,
     changed: watch::Sender<u64>,
+    grants: broadcast::Sender<SocketAddrV4>,
 }
 
 fn preferred(shares: &[Arc<SharedFile>]) -> Option<&Arc<SharedFile>> {
@@ -382,6 +388,7 @@ impl ShareRegistry {
         Arc::new(Self {
             files: RwLock::new(HashMap::new()),
             changed: watch::channel(0).0,
+            grants: broadcast::channel(64).0,
         })
     }
 
@@ -437,6 +444,14 @@ impl ShareRegistry {
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    pub(crate) fn offer_slot(&self, from: SocketAddrV4) {
+        let _ = self.grants.send(from);
+    }
+
+    pub(crate) fn subscribe_grants(&self) -> broadcast::Receiver<SocketAddrV4> {
+        self.grants.subscribe()
     }
 
     fn remove(&self, file: &Arc<SharedFile>) {

@@ -420,24 +420,32 @@ impl ChunkManager {
         self.part_bytes[part] > 0 || self.part_req_count.get(&part).copied().unwrap_or(0) > 0
     }
 
+    pub fn awaits_data(&self, peer: u64) -> bool {
+        self.peer_blocks
+            .get(&peer)
+            .is_some_and(|held| held.iter().any(|&i| !self.block_done(i)))
+    }
+
     pub fn assign_blocks(&mut self, peer: u64, peer_parts: &[bool], max: usize) -> Vec<(u64, u64)> {
-        if let Some(mine) = self.peer_blocks.remove(&peer) {
-            let mut remaining = Vec::with_capacity(mine.len());
-            for i in mine {
-                let b = self.block_at(i);
-                if covers(&self.covered[b.part], b.start, b.end) {
+        let mut held = self.peer_blocks.remove(&peer).unwrap_or_default();
+        if !held.is_empty() {
+            let before = held.len();
+            held.retain(|&i| {
+                let done = self.block_done(i);
+                if done {
                     self.dec_req(i);
-                } else {
-                    remaining.push(i);
                 }
-            }
-            if !remaining.is_empty() {
-                self.peer_blocks.insert(peer, remaining);
+                !done
+            });
+            // no scan per packet: refill only once a block has finished
+            if held.len() == before || held.len() >= max {
+                self.peer_blocks.insert(peer, held);
                 return Vec::new();
             }
         }
 
-        let mut picked: Vec<usize> = Vec::with_capacity(max);
+        let want = max - held.len();
+        let mut picked: Vec<usize> = Vec::with_capacity(want);
         let parts = self.chunk_count as usize;
         'fresh: for pass in 0..2 {
             for part in 0..parts {
@@ -452,14 +460,15 @@ impl ChunkManager {
                     if self.req_count_of(i) == 0 && !self.block_done(i) {
                         picked.push(i);
                         self.claim_retest(part, peer);
-                        if picked.len() >= max {
+                        if picked.len() >= want {
                             break 'fresh;
                         }
                     }
                 }
             }
         }
-        if picked.is_empty() {
+        // duplicates taken early by a slow peer keep faster peers off those blocks
+        if picked.is_empty() && held.is_empty() {
             'endgame: for part in 0..parts {
                 if self.chunk_status[part] != ChunkStatus::Missing
                     || !Self::peer_has(peer_parts, part)
@@ -471,15 +480,12 @@ impl ChunkManager {
                     let count = self.req_count_of(i);
                     if count > 0 && count < MAX_DUPLICATE_REQUESTERS && !self.block_done(i) {
                         picked.push(i);
-                        if picked.len() >= max {
+                        if picked.len() >= want {
                             break 'endgame;
                         }
                     }
                 }
             }
-        }
-        if picked.is_empty() {
-            return Vec::new();
         }
         let mut ranges = Vec::with_capacity(picked.len());
         for &i in &picked {
@@ -487,7 +493,10 @@ impl ChunkManager {
             let b = self.block_at(i);
             ranges.push((b.start, b.end));
         }
-        self.peer_blocks.insert(peer, picked);
+        held.append(&mut picked);
+        if !held.is_empty() {
+            self.peer_blocks.insert(peer, held);
+        }
         ranges
     }
 
@@ -938,6 +947,49 @@ mod tests {
         cm.release_peer(1);
         let c = cm.assign_blocks(3, &[], 3);
         assert_eq!(c, a);
+    }
+
+    #[tokio::test]
+    async fn a_finished_block_is_replaced_while_the_others_are_still_coming() {
+        let block = ED2K_BLOCK_SIZE as usize;
+        let data = vec![6u8; block * 5];
+        let (mut cm, _dir) = manager(data.len() as u64, md4(&data));
+        cm.init_file().await.unwrap();
+        assert_eq!(cm.assign_blocks(1, &[], 3).len(), 3);
+        assert!(put(&mut cm, 1, 0, &data[..block]));
+        let fourth = (3 * ED2K_BLOCK_SIZE, 4 * ED2K_BLOCK_SIZE);
+        assert_eq!(cm.assign_blocks(1, &[], 3), vec![fourth]);
+        assert!(cm.assign_blocks(1, &[], 3).is_empty());
+        assert!(put(&mut cm, 1, ED2K_BLOCK_SIZE, &data[block..2 * block]));
+        assert_eq!(cm.assign_blocks(1, &[], 3).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicates_wait_until_a_peer_has_delivered_its_own_blocks() {
+        let block = ED2K_BLOCK_SIZE as usize;
+        let data = vec![6u8; block * 6];
+        let (mut cm, _dir) = manager(data.len() as u64, md4(&data));
+        cm.init_file().await.unwrap();
+        assert_eq!(cm.assign_blocks(1, &[], 3).len(), 3);
+        let others = cm.assign_blocks(2, &[], 3);
+        assert_eq!(others.len(), 3);
+        for i in 0..2 {
+            let offset = i * block;
+            assert!(put(
+                &mut cm,
+                1,
+                offset as u64,
+                &data[offset..offset + block]
+            ));
+            assert!(cm.assign_blocks(1, &[], 3).is_empty());
+        }
+        assert!(put(
+            &mut cm,
+            1,
+            2 * ED2K_BLOCK_SIZE,
+            &data[2 * block..3 * block]
+        ));
+        assert_eq!(cm.assign_blocks(1, &[], 3), others);
     }
 
     #[test]

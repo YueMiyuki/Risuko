@@ -7,6 +7,7 @@ use super::protocol::*;
 use super::types::*;
 
 const SERVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const SERVER_LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub enum ServerEvent {
     Connected {

@@ -63,6 +63,7 @@ async fn download(
         &CancellationToken::new(),
         risuko_http::ProxyConnector::direct(),
         &Throttle::unlimited(),
+        &mut || {},
     )
     .await;
     (result, chunks)
@@ -742,6 +743,153 @@ async fn dial_back_grants_the_slot_only_to_the_queued_user() {
         .unwrap()
         .is_none_or(|p| p.opcode != OP_SLOT_GIVEN));
     wait_for_free_slots(&up, "slot released after a hash mismatch").await;
+    up.shutdown().await;
+}
+
+async fn announcing_uploader(server: &tokio::net::TcpListener) -> Arc<Ed2kUploader> {
+    let mut config = UploadConfig::new(new_user_hash(), 0);
+    config.bind_addr = Ipv4Addr::LOCALHOST;
+    config.servers = crate::server_list::server_list(&[local_addr(server).to_string()]);
+    Ed2kUploader::bind(config).await.unwrap()
+}
+
+async fn next_connection(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("connection in time")
+        .unwrap()
+        .0
+}
+
+async fn advance(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn a_part_verified_after_sharing_is_still_offered_to_the_server() {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = announcing_uploader(&server).await;
+    let size = ED2K_CHUNK_SIZE * 2;
+    let parts = PartMap::new(size);
+    let _handle = up.share(SharedFile::partial(
+        [7; 16],
+        "partial.bin",
+        size,
+        "partial.bin".into(),
+        parts.clone(),
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    parts.mark_verified(0);
+    advance(Duration::from_secs(61)).await;
+
+    let mut stream = next_connection(&server).await;
+    let mut buf = bytes::BytesMut::new();
+    let id_change = Ed2kPacket::new(PROTO_EDONKEY, OP_ID_CHANGE, 1234u32.to_le_bytes().to_vec());
+    stream.write_all(&id_change.encode()).await.unwrap();
+    let offer = loop {
+        let packet = expect_op(&mut stream, &mut buf, OP_OFFER_FILES).await;
+        if packet.payload[..4] != [0; 4] {
+            break packet;
+        }
+    };
+    assert_eq!(&offer.payload[4..20], &[7; 16]);
+    up.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_part_verified_after_sharing_is_still_published_to_kad() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let std::net::SocketAddr::V4(seed_addr) = seed.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let up = uploader(4).await;
+    up.shared.set_identity(Identity {
+        client_id: 0x0100_0000,
+        server: None,
+    });
+    let free_port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let kad = crate::kad::KadService::bind_with_seed_for_test(dir.path(), free_port, seed_addr)
+        .await
+        .unwrap();
+    let publisher = tokio::spawn(announce::run_kad_publisher(up.shared.clone(), kad.clone()));
+    let size = ED2K_CHUNK_SIZE * 2;
+    let parts = PartMap::new(size);
+    let _handle = up.share(SharedFile::partial(
+        [7; 16],
+        "partial.bin",
+        size,
+        "partial.bin".into(),
+        parts.clone(),
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    parts.mark_verified(0);
+    // one tick to notice the part, one to publish
+    for _ in 0..2 {
+        advance(Duration::from_secs(31)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let mut datagram = [0u8; 1500];
+    tokio::time::timeout(Duration::from_secs(5), seed.recv_from(&mut datagram))
+        .await
+        .expect("publishing starts with a Kad bootstrap")
+        .unwrap();
+    up.shutdown().await;
+    kad.shutdown().await;
+    publisher.abort();
+}
+
+#[tokio::test]
+async fn a_server_that_never_logs_us_in_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = announcing_uploader(&server).await;
+    let (_handle, _) = share_complete(&up, dir.path(), &fixture(5000));
+    let _silent = next_connection(&server).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    advance(Duration::from_secs(31)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    advance(Duration::from_secs(31)).await;
+    next_connection(&server).await;
+    up.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_file_deleted_while_seeding_is_withdrawn_when_next_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = uploader(4).await;
+    let data = fixture(5000);
+    let (handle, hash) = share_complete(&up, dir.path(), &data);
+    let (result, _) = download(
+        &up,
+        dir.path(),
+        "a.bin",
+        hash,
+        5000,
+        1,
+        PeerTimeouts::default(),
+    )
+    .await;
+    assert_eq!(result, Ok(PeerOutcome::Finished));
+    wait_for_free_slots(&up, "slot released after the client left").await;
+
+    std::fs::remove_file(dir.path().join("shared.bin")).unwrap();
+    // a revoked slot asked for again after the withdrawal gets no answer
+    let timeouts = PeerTimeouts {
+        queue: Duration::from_secs(5),
+        transfer: Duration::from_millis(500),
+        ..PeerTimeouts::default()
+    };
+    let (_, chunks) = download(&up, dir.path(), "b.bin", hash, 5000, 2, timeouts).await;
+    assert!(!chunks.lock().await.is_complete());
+    assert!(handle.file().is_withdrawn());
     up.shutdown().await;
 }
 

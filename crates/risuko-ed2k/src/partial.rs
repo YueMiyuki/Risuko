@@ -242,6 +242,11 @@ pub fn remove_partial_files(final_path: &Path) {
 pub fn finalize(claim: PathClaim, auto_rename: bool) -> Result<PathClaim, String> {
     let original = claim.path().to_path_buf();
     let part = part_path(&original);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&part)
+        .and_then(|file| file.sync_data())
+        .map_err(|e| format!("Failed to flush completed file: {e}"))?;
     let target = if auto_rename {
         let target = place_final(claim)?;
         std::fs::rename(&part, target.path()).map_err(|e| {
@@ -379,6 +384,18 @@ mod tests {
             std::os::unix::fs::symlink(&real, &link).unwrap();
             assert!(PathClaim::acquire(&link.join("f.bin")).is_err());
         }
+    }
+
+    #[test]
+    fn finalize_flushes_the_data_before_it_is_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fin = dir.path().join("f.bin");
+        // a directory cannot be opened for flushing, though renaming it would work
+        std::fs::create_dir(part_path(&fin)).unwrap();
+        std::fs::write(met_path(&fin), b"x").unwrap();
+        assert!(finalize(PathClaim::acquire(&fin).unwrap(), false).is_err());
+        assert!(!fin.exists());
+        assert!(part_path(&fin).exists() && met_path(&fin).exists());
     }
 
     #[test]

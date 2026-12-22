@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use std::sync::{Arc, LazyLock};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{interval, Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -14,14 +14,17 @@ use super::kad::{routing::is_public_ipv4, KadLookupStatus, KadService, KadState}
 use super::partial;
 use super::peer::{PeerConnection, PeerEvent};
 use super::protocol::{new_user_hash, PeerCaps};
-use super::server::{ServerConnection, ServerEvent};
+use super::server::{ServerConnection, ServerEvent, SERVER_LOGIN_TIMEOUT};
 use super::server_list::server_list;
-use super::share::{PartMap, ShareContext, SharedFile};
+use super::share::{PartMap, ShareContext, ShareRegistry, SharedFile};
 use super::types::*;
 
 const MAX_ACTIVE_PEER_DIALS: usize = 64;
 const MAX_PENDING_PEER_SOURCES: usize = 300;
+const MAX_PARKED_PEERS: usize = 200;
 const SERVER_REASK_INTERVAL: Duration = Duration::from_secs(800);
+const SERVER_DWELL: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 300_000 });
+const SERVER_PASS_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 300_000 });
 const SERVER_FALLBACK_WAIT: Duration = Duration::from_secs(30);
 const KAD_FALLBACK_WAIT: Duration = Duration::from_secs(45);
 const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -69,6 +72,9 @@ impl Default for PeerTimeouts {
 }
 
 static NEXT_PEER_ID: AtomicU64 = AtomicU64::new(1);
+
+static PARKED_PEERS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_PARKED_PEERS)));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SourceOrigin {
@@ -157,10 +163,17 @@ impl QueuedSources {
         source.due = Instant::now() + delay;
         self.sources.lock().insert(source.candidate.addr, source);
     }
+
+    fn hasten(&self, addr: SocketAddrV4) {
+        match self.sources.lock().get_mut(&addr) {
+            Some(source) => source.due = Instant::now(),
+            None => return,
+        }
+        self.changed.notify_one();
+    }
 }
 
 const VERIFY_RECHECK_DELAY: Duration = Duration::from_secs(30);
-const SERVER_LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn reask_delay() -> Duration {
     use rand::RngExt;
@@ -402,6 +415,7 @@ impl SourceScheduler {
             MAX_TRACKED_SOURCES,
         )));
         let peer_sources = sources.clone();
+        let parked = PARKED_PEERS.clone();
         let dispatcher: CandidateDispatcher = Arc::new(move |candidate, permit| {
             spawn_peer_task_with_permit(
                 candidate,
@@ -419,6 +433,7 @@ impl SourceScheduler {
                 peer_cancel.clone(),
                 peer_count.clone(),
                 permit,
+                parked.clone(),
                 peer_proxy.clone(),
                 throttle.clone(),
                 peer_wake.clone(),
@@ -580,6 +595,27 @@ impl SourceScheduler {
 
     fn is_idle(&self) -> bool {
         self.queued.is_empty() && self.pending.load(Ordering::Relaxed) == 0
+    }
+
+    fn found_source(&self) -> bool {
+        !self.sources.lock().states.is_empty()
+    }
+
+    fn watch_grants(&self, registry: &ShareRegistry) {
+        let mut grants = registry.subscribe_grants();
+        let (queued, cancel) = (self.queued.clone(), self.cancel_token.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    grant = grants.recv() => match grant {
+                        Ok(addr) => queued.hasten(addr),
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -763,6 +799,9 @@ async fn run_download(
         throttle,
         allow_loopback_link,
     );
+    if let Some(share) = &share {
+        scheduler.watch_grants(&share.registry);
+    }
 
     let servers = server_list(&ed2k_servers);
 
@@ -832,8 +871,29 @@ async fn run_download(
     let mut prev_completed: u64 = restored;
 
     let mut last_error = String::from("No servers available");
+    let mut logged_in = false;
 
-    for entry in &servers {
+    for entry in servers.iter().map(Some).chain([None]).cycle() {
+        let Some(entry) = entry else {
+            if !logged_in {
+                break;
+            }
+            tracing::info!("[ed2k] All servers tried, starting over later");
+            serve_while(
+                tokio::time::sleep(SERVER_PASS_PAUSE),
+                &cancel_token,
+                &scheduler,
+                &chunks,
+                &completed,
+                &speed,
+                &connections,
+                &peer_count,
+                &mut progress_tick,
+                &mut prev_completed,
+            )
+            .await;
+            continue;
+        };
         if cancel_token.is_cancelled() {
             finish_kad_lookup(&kad_cancel, &mut kad_task).await;
             return Err("cancelled".to_string());
@@ -860,12 +920,25 @@ async fn run_download(
             kad_udp_port,
             proxy.clone(),
         );
-        let connected = tokio::select! {
-            _ = cancel_token.cancelled() => {
-                finish_kad_lookup(&kad_cancel, &mut kad_task).await;
+        let Some(connected) = serve_while(
+            conn.connect(),
+            &cancel_token,
+            &scheduler,
+            &chunks,
+            &completed,
+            &speed,
+            &connections,
+            &peer_count,
+            &mut progress_tick,
+            &mut prev_completed,
+        )
+        .await
+        else {
+            finish_kad_lookup(&kad_cancel, &mut kad_task).await;
+            if cancel_token.is_cancelled() {
                 return Err("cancelled".to_string());
             }
-            result = conn.connect() => result,
+            return Ok(file_path);
         };
         let (event_rx, _packet_tx) = match connected {
             Ok(pair) => pair,
@@ -898,6 +971,8 @@ async fn run_download(
             &scheduler,
             &mut progress_tick,
             &mut prev_completed,
+            servers.len() > 1,
+            &mut logged_in,
         )
         .await
         {
@@ -985,6 +1060,8 @@ async fn run_server_session(
     scheduler: &Arc<SourceScheduler>,
     progress_tick: &mut tokio::time::Interval,
     prev_completed: &mut u64,
+    may_leave: bool,
+    logged_in: &mut bool,
 ) -> Result<PathBuf, String> {
     let mut got_id = false;
     let mut sources_requested = false;
@@ -993,6 +1070,8 @@ async fn run_server_session(
     source_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let login_deadline = tokio::time::sleep(SERVER_LOGIN_TIMEOUT);
     tokio::pin!(login_deadline);
+    let dwell = tokio::time::sleep(SERVER_DWELL);
+    tokio::pin!(dwell);
 
     loop {
         if cancel_token.is_cancelled() {
@@ -1018,6 +1097,7 @@ async fn run_server_session(
                             if is_high_id(cid) { "High" } else { "Low" }
                         );
                         got_id = true;
+                        *logged_in = true;
                         client_id = cid;
                         server.request_sources(&file_hash).await?;
                         sources_requested = true;
@@ -1064,11 +1144,41 @@ async fn run_server_session(
             _ = &mut login_deadline, if !got_id => {
                 return Err("Server login timed out".to_string());
             }
+            _ = &mut dwell, if may_leave && !scheduler.found_source() => {
+                return Err("No sources found".to_string());
+            }
+            _ = scheduler.wake.notified() => {}
             _ = progress_tick.tick() => {
                 publish_progress(chunks, completed, speed, connections, peer_count, 1, prev_completed).await;
             }
         }
     }
+}
+
+async fn serve_while<T>(
+    work: impl std::future::Future<Output = T>,
+    cancel_token: &CancellationToken,
+    scheduler: &SourceScheduler,
+    chunks: &Arc<Mutex<ChunkManager>>,
+    completed: &AtomicU64,
+    speed: &AtomicU64,
+    connections: &AtomicU32,
+    peer_count: &AtomicU32,
+    progress_tick: &mut tokio::time::Interval,
+    prev_completed: &mut u64,
+) -> Option<T> {
+    tokio::pin!(work);
+    while !chunks.lock().await.is_complete() {
+        tokio::select! {
+            _ = cancel_token.cancelled() => return None,
+            done = &mut work => return Some(done),
+            _ = scheduler.wake.notified() => {}
+            _ = progress_tick.tick() => {
+                publish_progress(chunks, completed, speed, connections, peer_count, 0, prev_completed).await;
+            }
+        }
+    }
+    None
 }
 
 async fn publish_progress(
@@ -1271,13 +1381,19 @@ fn spawn_peer_task_with_permit(
     cancel_token: CancellationToken,
     peer_count: Arc<AtomicU32>,
     permit: OwnedSemaphorePermit,
+    parked: Arc<Semaphore>,
     proxy: risuko_http::ProxyConnector,
     throttle: Throttle,
     wake: Arc<Notify>,
 ) {
     peer_count.fetch_add(1, Ordering::Relaxed);
     tokio::spawn(async move {
-        let _permit = permit;
+        let mut permit = permit;
+        let mut park = || {
+            if let Ok(slot) = parked.clone().try_acquire_owned() {
+                permit = slot;
+            }
+        };
         let result = run_peer_download(
             addr,
             client_hash,
@@ -1291,6 +1407,7 @@ fn spawn_peer_task_with_permit(
             &cancel_token,
             proxy,
             &throttle,
+            &mut park,
         )
         .await;
         let requeued = match result {
@@ -1347,6 +1464,7 @@ async fn run_peer_download(
     cancel_token: &CancellationToken,
     proxy: risuko_http::ProxyConnector,
     throttle: &Throttle,
+    on_queued: &mut (dyn FnMut() + Send),
 ) -> Result<PeerOutcome, String> {
     let peer_id = NEXT_PEER_ID.fetch_add(1, Ordering::Relaxed);
     let result = peer_session(
@@ -1364,6 +1482,7 @@ async fn run_peer_download(
         cancel_token,
         proxy,
         throttle,
+        on_queued,
     )
     .await;
     chunks.lock().await.release_peer(peer_id);
@@ -1384,6 +1503,25 @@ fn can_serve(file_size: u64, caps: &PeerCaps) -> bool {
     !is_large_file(file_size) || caps.large_files()
 }
 
+fn refill(
+    chunks: &mut ChunkManager,
+    peer_id: u64,
+    peer_parts: &[bool],
+) -> Result<Vec<(u64, u64)>, PeerOutcome> {
+    if chunks.is_complete() {
+        return Err(PeerOutcome::Finished);
+    }
+    let ranges = chunks.assign_blocks(peer_id, peer_parts, 3);
+    if ranges.is_empty() && !chunks.awaits_data(peer_id) && !chunks.needs_any(peer_parts) {
+        return Err(if chunks.awaits_verification(peer_parts) {
+            PeerOutcome::Recheck
+        } else {
+            PeerOutcome::NothingNeeded
+        });
+    }
+    Ok(ranges)
+}
+
 pub(crate) async fn peer_session(
     timeouts: PeerTimeouts,
     peer_id: u64,
@@ -1399,6 +1537,7 @@ pub(crate) async fn peer_session(
     cancel_token: &CancellationToken,
     proxy: risuko_http::ProxyConnector,
     throttle: &Throttle,
+    on_queued: &mut (dyn FnMut() + Send),
 ) -> Result<PeerOutcome, String> {
     let mut peer = PeerConnection::new_with_proxy(
         addr,
@@ -1438,14 +1577,16 @@ pub(crate) async fn peer_session(
             event = tokio::time::timeout(idle, event_rx.recv()) => match event {
                 Ok(event) => event,
                 Err(_) => {
-                    let (done, ranges) = if got_slot {
+                    let mut ranges = Vec::new();
+                    if got_slot {
                         let mut cm = chunks.lock().await;
-                        (cm.is_complete(), cm.assign_blocks(peer_id, &peer_parts, 3))
-                    } else {
-                        (false, Vec::new())
-                    };
-                    if done {
-                        return Ok(PeerOutcome::Finished);
+                        // a peer that still owes blocks has stalled
+                        if !cm.awaits_data(peer_id) {
+                            match refill(&mut cm, peer_id, &peer_parts) {
+                                Ok(next) => ranges = next,
+                                Err(outcome) => return Ok(outcome),
+                            }
+                        }
                     }
                     if let (false, Some(rank)) = (got_slot, queue_rank) {
                         return Ok(PeerOutcome::Queued(rank));
@@ -1503,9 +1644,13 @@ pub(crate) async fn peer_session(
                     }
                     verify_ready_parts(chunks, completed).await?;
                     if got_slot {
-                        let ranges = chunks.lock().await.assign_blocks(peer_id, &peer_parts, 3);
-                        if !ranges.is_empty() {
-                            peer.request_parts(file_hash, &ranges, large_file).await?;
+                        let next = refill(&mut *chunks.lock().await, peer_id, &peer_parts);
+                        match next {
+                            Ok(ranges) if ranges.is_empty() => {}
+                            Ok(ranges) => {
+                                peer.request_parts(file_hash, &ranges, large_file).await?
+                            }
+                            Err(outcome) => return Ok(outcome),
                         }
                     }
                 }
@@ -1513,9 +1658,11 @@ pub(crate) async fn peer_session(
             Some(PeerEvent::SlotGiven) => {
                 got_slot = true;
                 queue_rank = None;
-                let ranges = chunks.lock().await.assign_blocks(peer_id, &peer_parts, 3);
-                if !ranges.is_empty() {
-                    peer.request_parts(file_hash, &ranges, large_file).await?;
+                let next = refill(&mut *chunks.lock().await, peer_id, &peer_parts);
+                match next {
+                    Ok(ranges) if ranges.is_empty() => {}
+                    Ok(ranges) => peer.request_parts(file_hash, &ranges, large_file).await?,
+                    Err(outcome) => return Ok(outcome),
                 }
             }
             Some(PeerEvent::DataReceived {
@@ -1545,26 +1692,25 @@ pub(crate) async fn peer_session(
                 }
                 verify_ready_parts(chunks, completed).await?;
 
-                let (is_complete, ranges) = {
+                let next = {
                     let mut cm = chunks.lock().await;
                     completed.store(cm.completed_length(), Ordering::Relaxed);
                     if cm.is_banned(peer_id) {
                         return Err(CORRUPT_DATA_ERROR.into());
                     }
-                    if cm.is_complete() {
-                        (true, vec![])
-                    } else if got_slot {
-                        (false, cm.assign_blocks(peer_id, &peer_parts, 3))
+                    if got_slot {
+                        refill(&mut cm, peer_id, &peer_parts)
+                    } else if cm.is_complete() {
+                        Err(PeerOutcome::Finished)
                     } else {
-                        (false, vec![])
+                        Ok(Vec::new())
                     }
                 };
 
-                if is_complete {
-                    return Ok(PeerOutcome::Finished);
-                }
-                if !ranges.is_empty() {
-                    peer.request_parts(file_hash, &ranges, large_file).await?;
+                match next {
+                    Ok(ranges) if ranges.is_empty() => {}
+                    Ok(ranges) => peer.request_parts(file_hash, &ranges, large_file).await?,
+                    Err(outcome) => return Ok(outcome),
                 }
             }
             Some(PeerEvent::SlotTaken) => {
@@ -1583,6 +1729,7 @@ pub(crate) async fn peer_session(
                 tracing::debug!("[ed2k] Peer {} queue rank: {}", addr, rank);
                 if !got_slot {
                     queue_rank = Some(rank);
+                    on_queued();
                 }
             }
             Some(PeerEvent::Disconnected(reason)) => {
@@ -1877,7 +2024,7 @@ mod tests {
         assert!(!chunks.lock().await.has_active_verify());
     }
 
-    use super::super::protocol::Ed2kPacket;
+    use super::super::protocol::{new_user_hash, Ed2kPacket};
     use super::*;
     use std::collections::HashSet;
     use std::net::Ipv4Addr;
@@ -2911,7 +3058,11 @@ mod tests {
         addr
     }
 
-    async fn fake_peer_offering(file_hash: [u8; 16], parts: u8) -> SocketAddrV4 {
+    async fn fake_peer_offering(
+        file_hash: [u8; 16],
+        parts: u8,
+        then: Vec<Ed2kPacket>,
+    ) -> SocketAddrV4 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2933,7 +3084,7 @@ mod tests {
                 Ed2kPacket::new(PROTO_EDONKEY, OP_HELLO_ANSWER, vec![0; 26]),
                 Ed2kPacket::new(PROTO_EDONKEY, OP_FILE_STATUS, status),
             ];
-            for packet in packets {
+            for packet in packets.into_iter().chain(then) {
                 if stream.write_all(&packet.encode()).await.is_err() {
                     return;
                 }
@@ -2982,6 +3133,7 @@ mod tests {
             &CancellationToken::new(),
             risuko_http::ProxyConnector::direct(),
             throttle,
+            &mut || {},
         )
         .await
     }
@@ -3059,7 +3211,7 @@ mod tests {
     #[tokio::test]
     async fn a_peer_with_no_needed_part_is_asked_again_later() {
         let (data, _hashes, file_hash) = two_part_fixture();
-        let addr = fake_peer_offering(file_hash, 0b01).await;
+        let addr = fake_peer_offering(file_hash, 0b01, Vec::new()).await;
         let dir = tempfile::tempdir().expect("tempdir");
         let chunks = fixture_chunks(dir.path(), data.len() as u64, file_hash).await;
         chunks.lock().await.restore_verified(0);
@@ -3076,6 +3228,376 @@ mod tests {
         .await
         .expect("the session ends once the peer's parts are known");
         assert_eq!(outcome, Ok(PeerOutcome::NothingNeeded));
+    }
+
+    #[tokio::test]
+    async fn a_slot_with_nothing_left_to_ask_for_is_given_up_at_once() {
+        let (data, hashes, file_hash) = two_part_fixture();
+        let start = ED2K_CHUNK_SIZE as u32;
+        let mut part = file_hash.to_vec();
+        part.extend_from_slice(&start.to_le_bytes());
+        part.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        part.extend_from_slice(&data[start as usize..]);
+        let addr = fake_peer_offering(
+            file_hash,
+            0b10,
+            vec![
+                Ed2kPacket::new(PROTO_EDONKEY, OP_SLOT_GIVEN, Vec::new()),
+                Ed2kPacket::new(PROTO_EDONKEY, OP_SENDING_PART, part),
+            ],
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chunks = fixture_chunks(dir.path(), data.len() as u64, file_hash).await;
+        assert!(chunks.lock().await.set_chunk_hashes(hashes));
+        let timeouts = PeerTimeouts {
+            transfer: Duration::from_millis(500),
+            ..PeerTimeouts::default()
+        };
+        let outcome = timeout(
+            Duration::from_secs(5),
+            session_with(addr, &chunks, file_hash, timeouts, &Throttle::unlimited()),
+        )
+        .await
+        .expect("the session ends once the peer has nothing more");
+        assert_eq!(outcome, Ok(PeerOutcome::NothingNeeded));
+    }
+
+    #[tokio::test]
+    async fn a_queued_source_gives_its_dial_permit_to_the_next_one() {
+        for (parked_limit, free) in [(1, 1), (0, 0)] {
+            let (data, _hashes, file_hash) = two_part_fixture();
+            let addr = fake_queueing_peer(7, FakePeerEnd::Hold, file_hash).await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let chunks = fixture_chunks(dir.path(), data.len() as u64, file_hash).await;
+            let dials = Arc::new(TestGate::new(1));
+            let cancel = CancellationToken::new();
+            let wake = Arc::new(Notify::new());
+            let peers = Arc::new(AtomicU32::new(0));
+            spawn_peer_task_with_permit(
+                source_candidate(addr, 0, 0),
+                QueuedSources::new(1, wake.clone()),
+                Arc::new(risuko_util::sync::Mutex::new(SourceBook::new(1))),
+                addr,
+                [1; 16],
+                0,
+                4662,
+                0,
+                0,
+                file_hash,
+                chunks,
+                Arc::new(AtomicU64::new(0)),
+                cancel.clone(),
+                peers.clone(),
+                dials.clone().try_acquire_owned().expect("a free permit"),
+                Arc::new(TestGate::new(parked_limit)),
+                risuko_http::ProxyConnector::direct(),
+                Throttle::unlimited(),
+                wake,
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(peers.load(Ordering::Relaxed), 1, "the session stays open");
+            assert_eq!(dials.available_permits(), free);
+            cancel.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slot_offered_to_our_listener_is_taken_up_at_once() {
+        use crate::upload::{Ed2kUploader, UploadConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        async fn ask(to: SocketAddrV4, user: [u8; 16], port: u16, hash: [u8; 16]) -> TcpStream {
+            let mut stream = TcpStream::connect(to).await.expect("connect");
+            for packet in [
+                super::super::protocol::build_hello(false, &user, 0x0100_0007, port, 0, 0),
+                super::super::protocol::build_slot_request(&hash),
+            ] {
+                stream.write_all(&packet.encode()).await.expect("send");
+            }
+            let mut buf = bytes::BytesMut::new();
+            let mut seen = 0;
+            while seen < 2 {
+                assert!(stream.read_buf(&mut buf).await.expect("read") > 0);
+                while Ed2kPacket::decode(&mut buf).expect("decode").is_some() {
+                    seen += 1;
+                }
+            }
+            stream
+        }
+
+        async fn uploader(user_hash: [u8; 16]) -> (Arc<Ed2kUploader>, Arc<ShareRegistry>) {
+            let mut config = UploadConfig::new(user_hash, 0);
+            config.bind_addr = Ipv4Addr::LOCALHOST;
+            config.max_slots = 1;
+            let registry = config.registry.clone();
+            let up = Ed2kUploader::bind(config).await.expect("bind uploader");
+            (up, registry)
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = vec![9u8; 5000];
+        let hash = super::super::md4::md4(&data);
+        let shared = dir.path().join("shared.bin");
+        std::fs::write(&shared, &data).expect("write");
+        let (seeder, _) = uploader(new_user_hash()).await;
+        let _share = seeder.share(SharedFile::complete(
+            hash,
+            "shared.bin",
+            data.len() as u64,
+            shared,
+            Vec::new(),
+        ));
+        let user = new_user_hash();
+        let (listener, registry) = uploader(user).await;
+        let seeder_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, seeder.port());
+
+        let holder = ask(seeder_addr, new_user_hash(), 1, hash).await;
+        drop(ask(seeder_addr, user, listener.port(), hash).await);
+
+        let chunks = fixture_chunks(dir.path(), data.len() as u64, hash).await;
+        let cancel = CancellationToken::new();
+        let scheduler = SourceScheduler::new(
+            user,
+            listener.port(),
+            hash,
+            chunks.clone(),
+            Arc::new(AtomicU64::new(0)),
+            cancel.clone(),
+            Arc::new(AtomicU32::new(0)),
+            risuko_http::ProxyConnector::direct(),
+            Throttle::unlimited(),
+            false,
+        );
+        scheduler.watch_grants(&registry);
+        assert!(scheduler
+            .queued
+            .add(source_candidate(seeder_addr, 0, 0), 1, FILE_REASK_INTERVAL));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(holder);
+
+        timeout(Duration::from_secs(10), async {
+            while !chunks.lock().await.is_complete() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the offered slot delivers the file long before the next re-ask");
+        cancel.cancel();
+        seeder.shutdown().await;
+        listener.shutdown().await;
+    }
+
+    async fn fake_server(stay: bool) -> (String, tokio::sync::mpsc::UnboundedReceiver<Instant>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let (logins, seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = logins.send(Instant::now());
+                let mut scratch = [0u8; 512];
+                let _ = stream.read(&mut scratch).await;
+                let id = Ed2kPacket::new(PROTO_EDONKEY, OP_ID_CHANGE, vec![1, 0, 0, 0]);
+                let _ = stream.write_all(&id.encode()).await;
+                if !stay {
+                    let _ = stream.shutdown().await;
+                }
+                // closing with unread data resets the connection and can lose the login answer
+                tokio::spawn(async move {
+                    while stream.read(&mut scratch).await.is_ok_and(|n| n > 0) {}
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    struct RunningDownload {
+        task: tokio::task::JoinHandle<Result<Ed2kCompleted, String>>,
+        cancel: CancellationToken,
+        connections: Arc<AtomicU32>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn start_download(
+        servers: Vec<String>,
+        sources: &str,
+        proxy: risuko_http::ProxyConnector,
+    ) -> RunningDownload {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let link = super::super::parse_ed2k_link(&format!(
+            "ed2k://|file|test.bin|1|0123456789abcdef0123456789abcdef|/{sources}"
+        ))
+        .expect("link");
+        let target = partial::PathClaim::acquire(&dir.path().join("test.bin")).expect("claim");
+        let cancel = CancellationToken::new();
+        let connections = Arc::new(AtomicU32::new(7));
+        let (token, shown) = (cancel.clone(), connections.clone());
+        let task = tokio::spawn(async move {
+            run_ed2k_download_with_proxy(
+                &link,
+                target,
+                true,
+                servers,
+                4662,
+                None,
+                None,
+                Arc::new(risuko_util::sync::Mutex::new(None)),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+                shown,
+                token,
+                proxy,
+                Throttle::unlimited(),
+                None,
+            )
+            .await
+        });
+        RunningDownload {
+            task,
+            cancel,
+            connections,
+            _dir: dir,
+        }
+    }
+
+    async fn next_login(logins: &mut tokio::sync::mpsc::UnboundedReceiver<Instant>) -> Instant {
+        timeout(Duration::from_secs(5), logins.recv())
+            .await
+            .expect("a login in time")
+            .expect("the fake server is running")
+    }
+
+    #[tokio::test]
+    async fn a_server_without_sources_is_left_and_the_list_starts_over() {
+        let (first, mut first_logins) = fake_server(true).await;
+        let (second, mut second_logins) = fake_server(true).await;
+        let download = start_download(
+            vec![first, second],
+            "",
+            risuko_http::ProxyConnector::direct(),
+        );
+        let began = next_login(&mut first_logins).await;
+        next_login(&mut second_logins).await;
+        let again = next_login(&mut first_logins).await;
+        assert!(again - began >= SERVER_DWELL + SERVER_PASS_PAUSE);
+        download.cancel.cancel();
+        assert_eq!(download.task.await.unwrap().unwrap_err(), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn a_server_is_kept_once_any_source_was_found() {
+        let (first, mut first_logins) = fake_server(true).await;
+        let (second, mut second_logins) = fake_server(true).await;
+        let download = start_download(
+            vec![first, second],
+            "|sources,127.0.0.1:9|/",
+            risuko_http::ProxyConnector::direct(),
+        );
+        next_login(&mut first_logins).await;
+        tokio::time::sleep(SERVER_DWELL * 3).await;
+        assert!(second_logins.try_recv().is_err());
+        download.cancel.cancel();
+        assert_eq!(download.task.await.unwrap().unwrap_err(), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn the_only_server_is_reconnected_after_a_pause_and_not_left_while_up() {
+        let (dropping, mut logins) = fake_server(false).await;
+        let download = start_download(vec![dropping], "", risuko_http::ProxyConnector::direct());
+        let first = next_login(&mut logins).await;
+        let second = next_login(&mut logins).await;
+        assert!(second - first >= SERVER_PASS_PAUSE);
+        download.cancel.cancel();
+        assert_eq!(download.task.await.unwrap().unwrap_err(), "cancelled");
+
+        let (staying, mut logins) = fake_server(true).await;
+        let download = start_download(vec![staying], "", risuko_http::ProxyConnector::direct());
+        next_login(&mut logins).await;
+        tokio::time::sleep(SERVER_DWELL + SERVER_PASS_PAUSE * 2).await;
+        assert!(logins.try_recv().is_err());
+        download.cancel.cancel();
+        assert_eq!(download.task.await.unwrap().unwrap_err(), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn progress_is_published_while_a_server_connect_hangs() {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("socks5://{}", proxy.local_addr().expect("addr"));
+        let proxy_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = proxy.accept().await {
+                held.push(stream);
+            }
+        });
+        let connector =
+            risuko_http::ProxyConnector::from_proxy(risuko_http::Proxy::all(url).expect("proxy"));
+        let download = start_download(vec!["127.0.0.1:1".into()], "", connector);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(download.connections.load(Ordering::Relaxed), 0);
+        download.cancel.cancel();
+        assert_eq!(download.task.await.unwrap().unwrap_err(), "cancelled");
+        proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn completion_ends_a_server_session_without_waiting_for_the_next_tick() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chunks = fixture_chunks(dir.path(), 1000, [1; 16]).await;
+        let cancel = CancellationToken::new();
+        let (dispatcher, _started) = recording_dispatcher();
+        let scheduler = SourceScheduler::with_dispatcher(cancel.clone(), 1, 1, dispatcher);
+        let server = ServerConnection::new_with_proxy(
+            public_addr(1),
+            [0; 16],
+            4662,
+            None,
+            risuko_http::ProxyConnector::direct(),
+        );
+        let (_events, event_rx) = mpsc::channel(1);
+        let mut tick = interval(Duration::from_secs(3600));
+        tick.tick().await;
+        let (finisher, wake) = (chunks.clone(), scheduler.wake.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            finisher.lock().await.restore_verified(0);
+            wake.notify_one();
+        });
+
+        let (completed, speed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (peers, connections) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (mut previous, mut logged_in) = (0, false);
+        let session = run_server_session(
+            &server,
+            event_rx,
+            0,
+            0,
+            4662,
+            [1; 16],
+            dir.path(),
+            &chunks,
+            &completed,
+            &speed,
+            &cancel,
+            &peers,
+            &connections,
+            &scheduler,
+            &mut tick,
+            &mut previous,
+            false,
+            &mut logged_in,
+        );
+        assert!(timeout(Duration::from_secs(2), session)
+            .await
+            .expect("completion is noticed at once")
+            .is_ok());
+        cancel.cancel();
     }
 
     #[tokio::test]
