@@ -151,8 +151,19 @@ pub struct RowFaceProps<'a> {
     pub selected: bool,
     pub files_collapsed: bool,
     pub density: TaskDensity,
-    pub has_handle: bool,
     pub title_width: Option<Pixels>,
+}
+
+#[derive(Clone)]
+struct RowInteraction {
+    actions_focus: FocusHandle,
+    handle_focus: FocusHandle,
+    hovered: bool,
+}
+
+struct HandleState {
+    focus: FocusHandle,
+    opacity: f32,
 }
 
 fn row_action_btn(
@@ -615,13 +626,13 @@ fn render_bt_files(
 
 fn render_drag_handle(
     props: &TaskRowProps<'_>,
-    page: ReorderPage,
-    index: usize,
-    group: &SharedString,
+    reorder: (ReorderPage, usize),
+    handle: &HandleState,
     t: &I18n,
     palette: RisukoPalette,
     dispatch: &Dispatch,
 ) -> Option<AnyElement> {
+    let (page, index) = reorder;
     let task = props.task;
     let drag = page.drag(index, props.selected)?;
     let (pos, total) = page.group_position(index);
@@ -634,15 +645,14 @@ fn render_drag_handle(
     Some(
         h_flex()
             .id(SharedString::from(format!("drag-{}", task.gid)))
-            .size(HANDLE_SIZE)
-            .flex_shrink_0()
+            .absolute()
+            .inset_0()
             .items_center()
             .justify_center()
             .text_color(palette.text_3)
-            .opacity(if props.selected { 0.55 } else { 0.0 })
-            .group_hover(group.clone(), |s| s.opacity(0.65))
+            .opacity((handle.opacity * 0.65).clamp(0.0, 1.0))
             .hover(|s| s.opacity(1.0))
-            .focusable()
+            .track_focus(&handle.focus)
             .tab_stop(true)
             .role(Role::Slider)
             .aria_label(t.t("task.reorder-handle"))
@@ -675,6 +685,33 @@ fn render_drag_handle(
             .child(Icon::new(IconName::GripVertical).size(px(14.)))
             .into_any_element(),
     )
+}
+
+fn render_row_leading(dot: AnyElement, handle: Option<(AnyElement, f32)>) -> AnyElement {
+    let Some((handle_el, opacity)) = handle else {
+        return h_flex()
+            .size(HANDLE_SIZE)
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .child(dot)
+            .into_any_element();
+    };
+    div()
+        .relative()
+        .size(HANDLE_SIZE)
+        .flex_shrink_0()
+        .child(
+            h_flex()
+                .absolute()
+                .inset_0()
+                .items_center()
+                .justify_center()
+                .opacity((1.0 - opacity).clamp(0.0, 1.0))
+                .child(dot),
+        )
+        .child(handle_el)
+        .into_any_element()
 }
 
 fn task_display_name(task: &TaskItem, t: &I18n) -> SharedString {
@@ -711,8 +748,7 @@ fn row_title(name: SharedString, palette: RisukoPalette) -> Div {
 
 fn render_row_identity(
     task: &TaskItem,
-    leading: Option<AnyElement>,
-    dot: AnyElement,
+    leading: AnyElement,
     title: AnyElement,
     palette: RisukoPalette,
     cx: &App,
@@ -723,8 +759,7 @@ fn render_row_identity(
         .gap(gap::PEER)
         .flex_1()
         .min_w_0()
-        .when_some(leading, |el, leading| el.child(leading))
-        .child(dot)
+        .child(leading)
         .child(title)
         .child(pill_badge(
             task.protocol.label(),
@@ -749,7 +784,7 @@ fn render_mirror_count(task: &TaskItem, t: &I18n, palette: RisukoPalette) -> Opt
 
 fn render_row_header(
     props: &TaskRowProps<'_>,
-    group: &SharedString,
+    handle: &HandleState,
     actions: Stateful<Div>,
     t: &I18n,
     palette: RisukoPalette,
@@ -763,9 +798,11 @@ fn render_row_header(
     let display_name = task_display_name(task, t);
     let name_tip = display_name.clone();
     let (geometry, gid) = (props.geometry.clone(), task.gid.clone());
-    let handle = props.reorder.clone().and_then(|(page, index)| {
-        render_drag_handle(props, page, index, group, t, palette, dispatch)
+    let drag_handle = props.reorder.clone().and_then(|reorder| {
+        render_drag_handle(props, reorder, handle, t, palette, dispatch)
+            .map(|el| (el, handle.opacity))
     });
+    let leading = render_row_leading(render_row_dot(task, should_pulse, palette, cx), drag_handle);
     let title = row_title(display_name, palette)
         .id(SharedString::from(format!("task-name-{}", task.gid)))
         .tooltip(move |w, cx| Tooltip::new(name_tip.clone()).build(w, cx))
@@ -777,14 +814,7 @@ fn render_row_header(
         .items_center()
         .justify_between()
         .gap(gap::PEER)
-        .child(render_row_identity(
-            task,
-            handle,
-            render_row_dot(task, should_pulse, palette, cx),
-            title,
-            palette,
-            cx,
-        ))
+        .child(render_row_identity(task, leading, title, palette, cx))
         .child(actions)
         .when_some(render_mirror_count(task, t, palette), |el, count| {
             el.child(count)
@@ -1124,12 +1154,7 @@ fn render_row_body(
         cx,
     );
     let mirror_list = render_selected_mirrors(task, props.selected, t, palette, window, cx);
-    let dot_column = px(8.) + gap::PEER;
-    let indent = if props.has_handle {
-        HANDLE_SIZE + gap::PEER + dot_column
-    } else {
-        dot_column
-    };
+    let indent = HANDLE_SIZE + gap::PEER;
     let win_w = window.viewport_size().width;
     v_flex()
         .gap(gap::PEER)
@@ -1168,23 +1193,14 @@ pub fn render_row_face(
         .opacity(0.)
         .when_some(props.title_width, |el, w| el.w(w).flex_shrink_0())
         .into_any_element();
-    let leading = props
-        .has_handle
-        .then(|| div().size(HANDLE_SIZE).flex_shrink_0().into_any_element());
+    let leading = render_row_leading(render_row_dot(task, false, palette, cx), None);
     let header = h_flex()
         .flex_row_dir(cx)
         .items_center()
         .justify_between()
         .gap(gap::PEER)
         .min_h(HEADER_HEIGHT)
-        .child(render_row_identity(
-            task,
-            leading,
-            render_row_dot(task, false, palette, cx),
-            title,
-            palette,
-            cx,
-        ))
+        .child(render_row_identity(task, leading, title, palette, cx))
         .when_some(render_mirror_count(task, t, palette), |el, count| {
             el.child(count)
         });
@@ -1211,13 +1227,20 @@ pub fn render_task_row(
     cx: &mut App,
 ) -> impl IntoElement + Styled + 'static {
     let task = props.task;
-    let group = SharedString::from(format!("row-{}", task.gid));
     let interaction = window.use_keyed_state(
         SharedString::from(format!("row-interaction-{}", task.gid)),
         cx,
-        |_, cx| (cx.focus_handle(), false),
+        |_, cx| RowInteraction {
+            actions_focus: cx.focus_handle(),
+            handle_focus: cx.focus_handle(),
+            hovered: false,
+        },
     );
-    let (actions_focus, hovered) = interaction.read(cx).clone();
+    let RowInteraction {
+        actions_focus,
+        handle_focus,
+        hovered,
+    } = interaction.read(cx).clone();
     let show_actions = hovered || actions_focus.contains_focused(window, cx);
     let actions_opacity = smooth_f32(
         SharedString::from(format!("actions-opacity-{}", task.gid)),
@@ -1226,6 +1249,18 @@ pub fn render_task_row(
         window,
         cx,
     );
+    let show_handle = hovered || handle_focus.is_focused(window);
+    let handle_opacity = smooth_f32(
+        SharedString::from(format!("handle-opacity-{}", task.gid)),
+        if show_handle { 1. } else { 0. },
+        120,
+        window,
+        cx,
+    );
+    let handle = HandleState {
+        focus: handle_focus,
+        opacity: handle_opacity,
+    };
     let actions = render_row_actions(
         task,
         &actions_focus,
@@ -1236,14 +1271,13 @@ pub fn render_task_row(
         cx,
     );
 
-    let header = render_row_header(&props, &group, actions, t, palette, dispatch, cx);
+    let header = render_row_header(&props, &handle, actions, t, palette, dispatch, cx);
     let body = render_row_body(
         &RowFaceProps {
             task,
             selected: props.selected,
             files_collapsed: props.files_collapsed,
             density: props.density,
-            has_handle: props.reorder.is_some() && task.status.reorder_group().is_some(),
             title_width: None,
         },
         header,
@@ -1261,11 +1295,10 @@ pub fn render_task_row(
         .focus_visible(move |s| s.border_color(palette.primary))
         .on_hover(move |hovered, _, cx| {
             interaction.update(cx, |s, cx| {
-                s.1 = *hovered;
+                s.hovered = *hovered;
                 cx.notify();
             });
         })
-        .group(group)
         .w_full()
         .flex_shrink_0()
         .cursor_pointer();
