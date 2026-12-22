@@ -44,7 +44,7 @@ fn decrypt_v20(data: &[u8], _master_key: &[u8]) -> Result<Vec<u8>, String> {
 fn decrypt_dpapi(data: &[u8]) -> Result<Vec<u8>, String> {
     // SAFETY: CRYPT_INTEGER_BLOB points into data for the duration of CryptUnprotectData and blob_out is freed via LocalFree
     unsafe {
-        let mut blob_in = CRYPT_INTEGER_BLOB {
+        let blob_in = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
@@ -55,7 +55,7 @@ fn decrypt_dpapi(data: &[u8]) -> Result<Vec<u8>, String> {
         };
 
         let result = CryptUnprotectData(
-            &mut blob_in,
+            &blob_in,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),

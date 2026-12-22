@@ -986,7 +986,11 @@ impl RisukoCore {
             return Ok(());
         }
         let mut hist = self.string_list_user_pref("history-directories");
+        let before = hist.clone();
         record_history_directory(&mut hist, trimmed);
+        if hist == before {
+            return Ok(());
+        }
         self.save_preference(json!({ "history-directories": hist }), false)
             .await?;
         Ok(())
@@ -2419,16 +2423,20 @@ impl RisukoCore {
                 return;
             }
             let mut failed_retry = Vec::new();
+            let mut sent = false;
             let active_token = this.auth.token();
             for cat_id in categories {
                 if this.sync_generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                if let Err(err) = this.push_single_category(&cat_id, generation).await {
-                    tracing::warn!("[sync] auto push {cat_id} failed: {err}");
-                    this.reconcile_auth_expiry(active_token.as_deref());
-                    if this.auth.token().is_some() {
-                        failed_retry.push(cat_id);
+                match this.push_single_category(&cat_id, generation).await {
+                    Ok(done) => sent |= done,
+                    Err(err) => {
+                        tracing::warn!("[sync] auto push {cat_id} failed: {err}");
+                        this.reconcile_auth_expiry(active_token.as_deref());
+                        if this.auth.token().is_some() {
+                            failed_retry.push(cat_id);
+                        }
                     }
                 }
             }
@@ -2446,6 +2454,9 @@ impl RisukoCore {
                 return;
             }
             this.auto_sync_attempt.store(0, Ordering::Relaxed);
+            if !sent {
+                return;
+            }
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -2467,23 +2478,26 @@ impl RisukoCore {
         self: &Arc<Self>,
         cat_id: &str,
         generation: u64,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if self.sync_generation.load(Ordering::SeqCst) != generation {
             return Err("Sync was reset".to_string());
         }
         if cat_id == STATS_CATEGORY {
-            self.policies.flush_stats().await;
+            // Flushing here would record stats and queue this push again
             let (local_rev, synced_dirty) = self.read_category_sync_meta(STATS_CATEGORY)?;
             let base_rev = local_rev.unwrap_or(0);
-            let (ts, rev) = self
+            let Some((ts, rev)) = self
                 .sync_http
                 .push_stats(&self.auth, &self.stats, base_rev)
-                .await?;
+                .await?
+            else {
+                return Ok(false);
+            };
             if self.sync_generation.load(Ordering::SeqCst) != generation {
                 return Err("Sync was reset".to_string());
             }
             self.persist_category_sync_meta(STATS_CATEGORY, Some(ts), Some(rev), &synced_dirty)?;
-            return Ok(());
+            return Ok(true);
         }
         let (local_rev, dirty_vec, local_data) = {
             let cfg = self.config.lock().map_err(|e| e.to_string())?;
@@ -2502,7 +2516,7 @@ impl RisukoCore {
             (rv, dk, pick_declared_keys(cat_id, &merged_cfg))
         };
         if local_data.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let dirty_slice = dirty_vec.as_deref();
         let synced_dirty = dirty_slice.unwrap_or(&[]);
@@ -2524,7 +2538,7 @@ impl RisukoCore {
                 .await?;
         }
         self.persist_category_sync_meta(cat_id, Some(ts), Some(rev), synced_dirty)?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn sync_on_startup(self: &Arc<Self>) -> Result<(), String> {
@@ -2572,18 +2586,12 @@ impl RisukoCore {
         let mut pulled = Vec::new();
         let mut merged = Vec::new();
         let mut to_scrub: Vec<(String, u64)> = Vec::new();
+        let mut stats_error = None;
 
         for cat_id in selected {
             assert_gen()?;
             if cat_id == STATS_CATEGORY {
                 self.policies.flush_stats().await;
-                let local_before = self
-                    .stats
-                    .export()
-                    .await
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
                 let remote_raw = remote
                     .settings
                     .get(STATS_CATEGORY)
@@ -2596,10 +2604,10 @@ impl RisukoCore {
                 if force_restore {
                     if remote_has_data {
                         assert_gen()?;
-                        self.stats
-                            .merge(Value::Object(remote_raw))
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        if let Err(e) = self.stats.merge(Value::Object(remote_raw)).await {
+                            stats_error = Some(e);
+                            continue;
+                        }
                         assert_gen()?;
                         self.persist_category_sync_meta(
                             STATS_CATEGORY,
@@ -2612,12 +2620,16 @@ impl RisukoCore {
                     continue;
                 }
 
+                let mut changed = false;
                 if remote_has_data {
                     assert_gen()?;
-                    self.stats
-                        .merge(Value::Object(remote_raw.clone()))
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    match self.stats.merge(Value::Object(remote_raw.clone())).await {
+                        Ok(merged_changes) => changed = merged_changes,
+                        Err(e) => {
+                            stats_error = Some(e);
+                            continue;
+                        }
+                    }
                 }
                 let local_after = self
                     .stats
@@ -2630,6 +2642,7 @@ impl RisukoCore {
                 let differs_from_remote =
                     local_has_data && (!remote_has_data || local_after != remote_raw);
 
+                let mut sent = None;
                 if differs_from_remote {
                     assert_gen()?;
                     let base_rev = remote
@@ -2638,17 +2651,24 @@ impl RisukoCore {
                         .copied()
                         .or(local_rev)
                         .unwrap_or(0);
-                    let (ts, rev) = match self
+                    match self
                         .sync_http
                         .push_stats(&self.auth, &self.stats, base_rev)
                         .await
                     {
-                        Ok(res) => res,
+                        Ok(Some(res)) => sent = Some(res),
+                        Ok(None) => stats_error = Some("Payload too large".to_string()),
                         Err(e) => {
                             self.reconcile_auth_expiry(active_token.as_deref());
-                            return Err(e);
+                            if self.auth.token().is_none() {
+                                return Err(e);
+                            }
+                            stats_error = Some(e);
                         }
-                    };
+                    }
+                }
+
+                if let Some((ts, rev)) = sent {
                     assert_gen()?;
                     self.persist_category_sync_meta(
                         STATS_CATEGORY,
@@ -2662,8 +2682,7 @@ impl RisukoCore {
                         pushed.push(cat_id);
                     }
                 } else if remote_has_data
-                    && (local_after != local_before
-                        || remote.revs.get(STATS_CATEGORY).copied() != local_rev)
+                    && (changed || remote.revs.get(STATS_CATEGORY).copied() != local_rev)
                 {
                     assert_gen()?;
                     self.persist_category_sync_meta(
@@ -2880,6 +2899,9 @@ impl RisukoCore {
         }
 
         assert_gen()?;
+        if let Some(e) = stats_error {
+            return Err(e);
+        }
         let last_sync_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -4356,6 +4378,189 @@ mod tests {
         assert_eq!(
             cfg["cloud-sync-category-timestamps"]["stats"],
             json!(1_700_000_200u64)
+        );
+    }
+
+    async fn sync_server(
+        stats_status: u16,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, value)| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        if body.len() >= length || n == 0 {
+                            break body.to_string();
+                        }
+                    }
+                };
+                let category = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|body| body["category"].as_str().map(str::to_string));
+                let status = match category.as_deref() {
+                    Some(STATS_CATEGORY) => stats_status,
+                    _ => 200,
+                };
+                log.lock().unwrap().push(match &category {
+                    Some(category) => format!("PUT {category}"),
+                    None => "GET".to_string(),
+                });
+                let reply = if category.is_some() {
+                    json!({ "rev": 3, "updatedAt": 1_700_000_200u64 })
+                } else {
+                    json!({ "settings": {}, "timestamps": {}, "revs": {} })
+                }
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+        (addr, seen)
+    }
+
+    async fn core_syncing(
+        tmp: &tempfile::TempDir,
+        addr: std::net::SocketAddr,
+        categories: Value,
+    ) -> Arc<RisukoCore> {
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
+                .unwrap();
+        core.save_preference(
+            json!({
+                "cloud-sync-server-url": format!("http://{addr}"),
+                "cloud-sync-categories": categories,
+                "cloud-sync-auto": true
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        core.save_preference(json!({ "cloud-sync-token": "tok-stats" }), true)
+            .await
+            .unwrap();
+        core
+    }
+
+    #[tokio::test]
+    async fn one_stats_flush_pushes_once() {
+        let (addr, seen) = sync_server(200).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats"])).await;
+        let task = [json!({ "gid": "a", "downloadSpeed": "5", "completedLength": "10" })];
+
+        core.policies.record_active_samples(&task).await;
+        core.policies.flush_stats().await;
+        // Samples gathered before the push runs, as the one second sampler leaves them
+        core.policies.record_active_samples(&task).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+
+        assert_eq!(*seen.lock().unwrap(), ["PUT stats"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_stats_push_does_not_stop_the_other_categories() {
+        let (addr, seen) = sync_server(500).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats", "appearance"])).await;
+        core.stats
+            .merge(json!({
+                "version": 2,
+                "baselines": {},
+                "monthly": { "2026-12": { "http": 1 } },
+                "speed": {}
+            }))
+            .await
+            .unwrap();
+
+        assert!(core.sync_now(false).await.is_err());
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["GET", "PUT stats", "PUT appearance"]
+        );
+        let cfg = core.get_config().unwrap();
+        assert_eq!(cfg["cloud-sync-category-revs"]["appearance"], json!(3));
+    }
+
+    #[tokio::test]
+    async fn stats_over_the_server_limit_are_not_uploaded() {
+        let (addr, seen) = sync_server(200).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats", "appearance"])).await;
+        let bucket = json!({
+            "month": "2026-12",
+            "protocols": {
+                "http": { "downloadSum": 1, "uploadSum": 1, "samples": 1, "receivedBytes": 1 }
+            }
+        });
+        let speed: Map<String, Value> = (0..20_000u64)
+            .map(|i| ((1_700_000_040 + i * 60).to_string(), bucket.clone()))
+            .collect();
+        core.stats
+            .merge(json!({ "version": 2, "baselines": {}, "monthly": {}, "speed": speed }))
+            .await
+            .unwrap();
+
+        let err = core.sync_now(false).await.unwrap_err();
+
+        assert_eq!(err, "Payload too large");
+        assert_eq!(*seen.lock().unwrap(), ["GET", "PUT appearance"]);
+
+        core.mark_stats_changed_for_sync();
+        tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(core.get_config().unwrap()["cloud-sync-last-at"]
+            .as_u64()
+            .is_none_or(|at| at == 0));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_directory_history_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_root(tmp.path().to_path_buf());
+        let user = paths.config_dir.join("user.json");
+        let core = RisukoCore::boot_with_paths(paths, false).unwrap();
+        core.record_history_directory("/srv/a").await.unwrap();
+
+        let mut marked = std::fs::read(&user).unwrap();
+        marked.push(b'\n');
+        std::fs::write(&user, &marked).unwrap();
+        core.record_history_directory("/srv/a").await.unwrap();
+        assert_eq!(std::fs::read(&user).unwrap(), marked);
+
+        core.record_history_directory("/srv/b").await.unwrap();
+        assert_eq!(
+            core.string_list_user_pref("history-directories")[..2],
+            ["/srv/b", "/srv/a"]
         );
     }
 

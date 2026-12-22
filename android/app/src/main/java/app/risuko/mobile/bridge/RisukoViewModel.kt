@@ -768,10 +768,11 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val res = RisukoBridge.call("sync_now", JSONObject().put("forceRestore", false))
             onDone?.invoke()
+            // Other categories may have synced before one failed
+            loadConfigAndI18nInternal()
             if (res.isFailure) {
                 showToast(res.exceptionOrNull()?.message ?: _state.value.t("sync.cloud-sync-fail", "Sync failed"))
             } else {
-                loadConfigAndI18nInternal()
                 showToast(_state.value.t("sync.cloud-sync-success", "Settings synced successfully"))
             }
         }

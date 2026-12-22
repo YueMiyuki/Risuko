@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use risuko_engine::engine::stats::DownloadStatsManager;
+use risuko_engine::engine::stats::{DownloadStatsManager, DownloadStatsStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -13,6 +14,7 @@ pub const STATS_CATEGORY: &str = "stats";
 pub const USENET_PROFILES_KEY: &str = "usenet-profiles";
 const PROFILE_KEY_PREFIX: &str = "usenet-profiles#";
 const MAX_PUSH_ATTEMPTS: usize = 3;
+const MAX_SETTINGS_BODY_BYTES: usize = 1_900_000;
 pub const PUSH_DELAY_MS: u64 = 500;
 const PUSH_RETRY_BASE_MS: u64 = 30_000;
 const PUSH_RETRY_MAX_MS: u64 = 10 * 60_000;
@@ -506,6 +508,42 @@ pub fn pick_declared_keys(category_id: &str, data: &Map<String, Value>) -> Map<S
     out
 }
 
+fn stats_push_body(data: &DownloadStatsStore, base_rev: u64) -> Result<Option<Vec<u8>>, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Body<'a> {
+        category: &'a str,
+        data: &'a DownloadStatsStore,
+        base_rev: u64,
+    }
+    struct Capped(Vec<u8>);
+    impl std::io::Write for Capped {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0.len() + bytes.len() > MAX_SETTINGS_BODY_BYTES {
+                return Err(std::io::Error::other("body over the limit"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut out = Capped(Vec::new());
+    let body = Body {
+        category: STATS_CATEGORY,
+        data,
+        base_rev,
+    };
+    match serde_json::to_writer(&mut out, &body) {
+        Ok(()) => Ok(Some(out.0)),
+        Err(e) if e.is_io() => Ok(None),
+        Err(e) => Err(format!("Serialize stats failed: {e}")),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct RemoteSettingsPayload {
     #[serde(default)]
@@ -518,6 +556,7 @@ pub struct RemoteSettingsPayload {
 
 pub struct CloudSyncHttp {
     http: risuko_http::Client,
+    stats_over_limit_logged: AtomicBool,
 }
 
 impl Default for CloudSyncHttp {
@@ -532,7 +571,10 @@ impl CloudSyncHttp {
             .timeout(Duration::from_secs(15))
             .build()
             .expect("http client");
-        Self { http }
+        Self {
+            http,
+            stats_over_limit_logged: AtomicBool::new(false),
+        }
     }
 
     pub async fn fetch_remote(
@@ -674,28 +716,30 @@ impl CloudSyncHttp {
         auth: &CloudAuthClient,
         stats: &DownloadStatsManager,
         mut base_rev: u64,
-    ) -> Result<(u64, u64), String> {
+    ) -> Result<Option<(u64, u64)>, String> {
         let Some(token) = auth.token() else {
             return Err("Not signed in".to_string());
         };
         let headers = CloudAuthClient::headers_for_token(&token);
         for _ in 0..MAX_PUSH_ATTEMPTS {
-            let payload_data = stats
-                .export()
-                .await
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
+            let Some(payload) = stats
+                .with_store(|store| stats_push_body(store, base_rev))
+                .await?
+            else {
+                if !self.stats_over_limit_logged.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "[sync] stats are over the {MAX_SETTINGS_BODY_BYTES} byte upload limit and were not uploaded"
+                    );
+                }
+                return Ok(None);
+            };
             let mut req = self.http.put(format!("{}/settings", auth.server_url()));
             for (k, v) in &headers {
                 req = req.header(*k, v);
             }
             let resp = req
-                .json(&json!({
-                    "category": STATS_CATEGORY,
-                    "data": payload_data,
-                    "baseRev": base_rev,
-                }))
+                .header("content-type", "application/json")
+                .body(payload)
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -734,7 +778,7 @@ impl CloudSyncHttp {
                 .get("rev")
                 .and_then(Value::as_u64)
                 .unwrap_or(base_rev + 1);
-            return Ok((ts, rev));
+            return Ok(Some((ts, rev)));
         }
         Err("Sync conflict persisted after retries".to_string())
     }
@@ -1021,7 +1065,7 @@ mod tests {
 
         let auth = CloudAuthClient::new(format!("http://{addr}"), Some("tok".into()));
         let sync = CloudSyncHttp::new();
-        let (ts, rev) = sync.push_stats(&auth, &stats, 1).await.unwrap();
+        let (ts, rev) = sync.push_stats(&auth, &stats, 1).await.unwrap().unwrap();
         let req2 = server.await.unwrap();
 
         assert_eq!(ts, 1_700_000_500);

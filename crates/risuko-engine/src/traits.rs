@@ -246,6 +246,11 @@ impl EventSink for NoopEventSink {
 pub trait StorageBackend: Send + Sync {
     fn load(&self, key: &str) -> Result<Option<Value>, String>;
     fn save(&self, key: &str, value: &Value) -> Result<(), String>;
+
+    fn save_json(&self, key: &str, json: &[u8]) -> Result<(), String> {
+        let value = serde_json::from_slice(json).map_err(|e| format!("Failed to parse: {e}"))?;
+        self.save(key, &value)
+    }
 }
 
 pub fn keep_unreadable_copy(storage: &dyn StorageBackend, key: &str, value: &Value) {

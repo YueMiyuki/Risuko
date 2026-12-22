@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
@@ -10,9 +11,11 @@ use crate::traits::StorageBackend;
 
 const STATS_STORE_KEY: &str = "download_history_stats";
 const SPEED_PART_KEY_PREFIX: &str = "download_history_speed_";
+const SPEED_LIVE_KEY: &str = "download_history_speed_live";
 const STATS_VERSION: u32 = 2;
 pub const SPEED_RETENTION_SECS: i64 = 365 * 24 * 60 * 60;
 const SPEED_PARTITION_SECS: i64 = 30 * 24 * 60 * 60;
+const SPEED_DAY_SECS: i64 = 24 * 60 * 60;
 const BASELINE_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -24,7 +27,7 @@ pub struct TaskBaseline {
     pub seen_minute: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeedAggregate {
     pub download_sum: u64,
@@ -37,7 +40,31 @@ pub struct SpeedAggregate {
 #[serde(rename_all = "camelCase")]
 pub struct SpeedMinuteBucket {
     pub month: String,
-    pub protocols: BTreeMap<String, SpeedAggregate>,
+    // Sorted by name, a BTreeMap node per minute costs hundreds of bytes
+    #[serde(with = "protocol_map")]
+    pub protocols: Vec<(Box<str>, SpeedAggregate)>,
+}
+
+mod protocol_map {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::SpeedAggregate;
+
+    pub fn serialize<S: Serializer>(
+        list: &[(Box<str>, SpeedAggregate)],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(list.iter().map(|(name, agg)| (name, agg)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<(Box<str>, SpeedAggregate)>, D::Error> {
+        let map = BTreeMap::<Box<str>, SpeedAggregate>::deserialize(deserializer)?;
+        Ok(map.into_iter().collect())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,6 +165,8 @@ struct StoredMain<'a> {
     monthly: &'a BTreeMap<String, BTreeMap<String, u64>>,
     speed: BTreeMap<i64, SpeedMinuteBucket>,
     speed_parts: &'a BTreeSet<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    speed_live: bool,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +174,8 @@ struct StoredMain<'a> {
 struct StoredIndex {
     #[serde(default)]
     speed_parts: Vec<i64>,
+    #[serde(default)]
+    speed_live: bool,
 }
 
 #[derive(Default)]
@@ -152,11 +183,15 @@ struct StatsState {
     store: DownloadStatsStore,
     speed_parts: BTreeSet<i64>,
     dirty_parts: BTreeSet<i64>,
+    live_day: Option<i64>,
+    wipe_live: bool,
+    unread_parts: BTreeSet<i64>,
 }
 
 struct StatsWrites {
-    parts: Vec<(i64, Value)>,
-    main: Value,
+    parts: Vec<(i64, Vec<u8>)>,
+    live: Option<Vec<u8>>,
+    main: Vec<u8>,
 }
 
 impl StatsState {
@@ -164,6 +199,9 @@ impl StatsState {
         self.store = DownloadStatsStore::default();
         self.dirty_parts.extend(self.speed_parts.iter().copied());
         self.dirty_parts.extend(stored_parts);
+        self.live_day = None;
+        self.wipe_live = true;
+        self.unread_parts.clear();
     }
 
     fn take_writes(&mut self) -> Result<StatsWrites, String> {
@@ -176,18 +214,29 @@ impl StatsState {
             } else {
                 speed_parts.insert(part);
             }
-            parts.push((part, stored_value(&buckets)?));
+            parts.push((part, stored_bytes(&buckets)?));
         }
-        let main = stored_value(&StoredMain {
+        let live = if self.live_day.is_some() || self.wipe_live {
+            let buckets: BTreeMap<_, _> = self
+                .live_day
+                .into_iter()
+                .flat_map(|day| self.store.speed.range(day_range(day)))
+                .collect();
+            Some(stored_bytes(&buckets)?)
+        } else {
+            None
+        };
+        let main = stored_bytes(&StoredMain {
             version: STATS_VERSION,
             baselines: &self.store.baselines,
             monthly: &self.store.monthly,
             speed: BTreeMap::new(),
             speed_parts: &speed_parts,
+            speed_live: self.live_day.is_some(),
         })?;
         self.speed_parts = speed_parts;
         self.dirty_parts.clear();
-        Ok(StatsWrites { parts, main })
+        Ok(StatsWrites { parts, live, main })
     }
 }
 
@@ -230,17 +279,45 @@ impl DownloadStatsManager {
 
         let mut speed_parts = BTreeSet::new();
         let mut dirty_parts = BTreeSet::new();
+        let mut unread = BTreeSet::new();
         if data.speed.is_empty() {
             for part in index.speed_parts {
-                if !self.load_partition(part, &mut data.speed, &mut speed_parts) {
+                if !self.load_partition(part, &mut data.speed, &mut speed_parts, &mut unread) {
                     tracing::warn!("Stats partition {} is missing", partition_key(part));
                 }
             }
         } else {
             dirty_parts.extend(data.speed.keys().map(|minute| speed_partition(*minute)));
             for part in recent_partitions(now) {
-                self.load_partition(part, &mut data.speed, &mut speed_parts);
+                self.load_partition(part, &mut data.speed, &mut speed_parts, &mut unread);
             }
+        }
+
+        // An older build drops the flag, so a partition sharing a minute also counts
+        let mut live_day = None;
+        match self.load_buckets(SPEED_LIVE_KEY) {
+            Ok(Some(live)) => {
+                if index.speed_live || live.keys().any(|minute| data.speed.contains_key(minute)) {
+                    live_day = live.keys().next_back().map(|minute| speed_day(*minute));
+                    // The main record lags the live day's partition after an interrupted save
+                    if let Some(day) = live_day {
+                        let part = speed_partition(day_range(day).start);
+                        if !speed_parts.contains(&part) {
+                            self.load_partition(
+                                part,
+                                &mut data.speed,
+                                &mut speed_parts,
+                                &mut unread,
+                            );
+                        }
+                    }
+                    for (minute, bucket) in live {
+                        insert_bucket(&mut data.speed, minute, bucket);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("Skipping stats key {SPEED_LIVE_KEY}: {e}"),
         }
 
         let mut state = self
@@ -251,6 +328,9 @@ impl DownloadStatsManager {
             store: data,
             speed_parts,
             dirty_parts,
+            live_day,
+            wipe_live: false,
+            unread_parts: unread,
         };
         if state.dirty_parts.is_empty() {
             return Ok(());
@@ -268,6 +348,7 @@ impl DownloadStatsManager {
 
         let minute = input.minute - input.minute.rem_euclid(60);
         let month = normalize_month(&input.month);
+        let day = speed_day(minute);
         let persist = Arc::clone(&self.persist_lock).lock_owned().await;
         let writes = {
             let mut guard = self.state.lock().await;
@@ -314,18 +395,27 @@ impl DownloadStatsManager {
                     .entry(minute)
                     .or_insert_with(|| SpeedMinuteBucket {
                         month: month.clone(),
-                        protocols: BTreeMap::new(),
+                        protocols: Vec::new(),
                     });
-                let speed = bucket.protocols.entry(kind).or_default();
+                let speed = aggregate_mut(&mut bucket.protocols, &kind);
                 speed.download_sum = speed.download_sum.saturating_add(task.download_speed_sum);
                 speed.upload_sum = speed.upload_sum.saturating_add(task.upload_speed_sum);
                 speed.samples = speed.samples.saturating_add(samples);
                 speed.received_bytes = speed.received_bytes.saturating_add(received);
-                state.dirty_parts.insert(speed_partition(minute));
             }
 
             prune_baselines(&mut store.baselines, minute);
-            prune_speed(state, minute);
+            if state.live_day != Some(day) {
+                let previous = state.live_day.replace(day);
+                state.dirty_parts.extend(
+                    previous
+                        .into_iter()
+                        .chain([day])
+                        .map(|day| speed_partition(day_range(day).start)),
+                );
+                self.reread_parts(state);
+                prune_speed(state, minute);
+            }
             state.take_writes()?
         };
         self.persist_writes(persist, writes).await
@@ -342,24 +432,40 @@ impl DownloadStatsManager {
         serde_json::to_value(&state.store).unwrap_or(Value::Null)
     }
 
-    pub async fn merge(&self, value: Value) -> Result<(), String> {
+    pub async fn with_store<R>(&self, read: impl FnOnce(&DownloadStatsStore) -> R) -> R {
+        read(&self.state.lock().await.store)
+    }
+
+    pub async fn merge(&self, value: Value) -> Result<bool, String> {
         let data_val = value.get("data").cloned().unwrap_or(value);
-        let incoming: DownloadStatsStore = serde_json::from_value(data_val)
+        let mut incoming: DownloadStatsStore = serde_json::from_value(data_val)
             .map_err(|e| format!("Failed to parse stats data: {e}"))?;
         let persist = Arc::clone(&self.persist_lock).lock_owned().await;
-        let writes = {
+        let (writes, changed) = {
             let mut guard = self.state.lock().await;
             let state = &mut *guard;
-            state
-                .dirty_parts
-                .extend(incoming.speed.keys().map(|minute| speed_partition(*minute)));
-            merge_store(&mut state.store, incoming);
-            if let Some(last_minute) = state.store.speed.keys().next_back().copied() {
-                prune_speed(state, last_minute);
+            let newest = state
+                .store
+                .speed
+                .keys()
+                .next_back()
+                .max(incoming.speed.keys().next_back())
+                .copied();
+            if let Some(newest) = newest {
+                // Expired minutes would be inserted and pruned again on every merge
+                incoming.speed = incoming
+                    .speed
+                    .split_off(&newest.saturating_sub(SPEED_RETENTION_SECS));
             }
-            state.take_writes()?
+            let changed = merge_store(&mut state.store, incoming, &mut state.dirty_parts);
+            self.reread_parts(state);
+            if let Some(newest) = newest {
+                prune_speed(state, newest);
+            }
+            (state.take_writes()?, changed)
         };
-        self.persist_writes(persist, writes).await
+        self.persist_writes(persist, writes).await?;
+        Ok(changed)
     }
 
     pub async fn clear(&self) -> Result<(), String> {
@@ -403,24 +509,16 @@ impl DownloadStatsManager {
         part: i64,
         speed: &mut BTreeMap<i64, SpeedMinuteBucket>,
         speed_parts: &mut BTreeSet<i64>,
+        unread: &mut BTreeSet<i64>,
     ) -> bool {
         let key = partition_key(part);
-        match self.storage.load(&key) {
-            Ok(Some(val)) => {
-                let part_val = val.get("data").unwrap_or(&val);
-                match BTreeMap::<i64, SpeedMinuteBucket>::deserialize(part_val) {
-                    Ok(buckets) => {
-                        if !buckets.is_empty() {
-                            speed_parts.insert(part);
-                        }
-                        for (minute, bucket) in buckets {
-                            speed.entry(minute).or_insert(bucket);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("Skipping unreadable stats partition {key}: {e}");
-                        crate::traits::keep_unreadable_copy(self.storage.as_ref(), &key, &val);
-                    }
+        match self.load_buckets(&key) {
+            Ok(Some(buckets)) => {
+                if !buckets.is_empty() {
+                    speed_parts.insert(part);
+                }
+                for (minute, bucket) in buckets {
+                    speed.entry(minute).or_insert(bucket);
                 }
                 true
             }
@@ -428,9 +526,38 @@ impl DownloadStatsManager {
             Err(e) => {
                 tracing::warn!("Skipping stats partition {key}: {e}");
                 speed_parts.insert(part);
+                unread.insert(part);
                 true
             }
         }
+    }
+
+    // Writing a partition that could not be read at start would drop the days it holds
+    fn reread_parts(&self, state: &mut StatsState) {
+        let parts = &state.dirty_parts & &state.unread_parts;
+        for part in parts {
+            state.unread_parts.remove(&part);
+            match self.load_buckets(&partition_key(part)) {
+                Ok(buckets) => {
+                    for (minute, bucket) in buckets.unwrap_or_default() {
+                        insert_bucket(&mut state.store.speed, minute, bucket);
+                    }
+                }
+                Err(e) => tracing::warn!("Replacing unreadable stats partition {part}: {e}"),
+            }
+        }
+    }
+
+    fn load_buckets(&self, key: &str) -> Result<Option<BTreeMap<i64, SpeedMinuteBucket>>, String> {
+        let Some(val) = self.storage.load(key)? else {
+            return Ok(None);
+        };
+        let data = val.get("data").unwrap_or(&val);
+        Ok(Some(BTreeMap::deserialize(data).unwrap_or_else(|e| {
+            tracing::warn!("Skipping unreadable stats partition {key}: {e}");
+            crate::traits::keep_unreadable_copy(self.storage.as_ref(), key, &val);
+            BTreeMap::new()
+        })))
     }
 
     async fn persist_writes(
@@ -494,16 +621,21 @@ fn write_stats(
     writes: StatsWrites,
 ) -> Result<(), (Vec<i64>, String)> {
     let mut parts = writes.parts.into_iter();
-    while let Some((part, value)) = parts.next() {
-        if let Err(e) = storage.save(&partition_key(part), &value) {
+    while let Some((part, bytes)) = parts.next() {
+        if let Err(e) = storage.save_json(&partition_key(part), &bytes) {
             let unsaved = std::iter::once(part)
                 .chain(parts.map(|(part, _)| part))
                 .collect();
             return Err((unsaved, e));
         }
     }
+    if let Some(live) = writes.live {
+        storage
+            .save_json(SPEED_LIVE_KEY, &live)
+            .map_err(|e| (Vec::new(), e))?;
+    }
     storage
-        .save(STATS_STORE_KEY, &writes.main)
+        .save_json(STATS_STORE_KEY, &writes.main)
         .map_err(|e| (Vec::new(), e))
 }
 
@@ -517,9 +649,9 @@ fn build_view(store: &DownloadStatsStore, query: DownloadStatsQuery) -> Download
     for (minute, bucket) in store.speed.range(start..=end) {
         let mut point_protocols = Vec::new();
         for (protocol, agg) in &bucket.protocols {
-            speed_protocols.entry(protocol.clone()).or_default();
+            speed_protocols.entry(protocol.to_string()).or_default();
             point_protocols.push(ProtocolSpeedPoint {
-                protocol: protocol.clone(),
+                protocol: protocol.to_string(),
                 download_speed: avg(agg.download_sum, agg.samples),
                 upload_speed: avg(agg.upload_sum, agg.samples),
                 received_bytes: agg.received_bytes,
@@ -569,12 +701,20 @@ fn build_view(store: &DownloadStatsStore, query: DownloadStatsQuery) -> Download
     }
 }
 
-fn merge_store(store: &mut DownloadStatsStore, incoming: DownloadStatsStore) {
+fn merge_store(
+    store: &mut DownloadStatsStore,
+    incoming: DownloadStatsStore,
+    dirty_parts: &mut BTreeSet<i64>,
+) -> bool {
+    let mut changed = false;
     for (gid, baseline) in incoming.baselines {
+        changed |= !store.baselines.contains_key(&gid);
         store
             .baselines
             .entry(gid)
             .and_modify(|current| {
+                changed |= baseline.completed_length > current.completed_length
+                    || baseline.seen_minute > current.seen_minute;
                 let seen_minute = current.seen_minute.max(baseline.seen_minute);
                 if baseline.completed_length > current.completed_length {
                     *current = baseline.clone();
@@ -585,32 +725,67 @@ fn merge_store(store: &mut DownloadStatsStore, incoming: DownloadStatsStore) {
     }
 
     for (month, protocols) in incoming.monthly {
+        changed |= !store.monthly.contains_key(&month);
         let target = store.monthly.entry(month).or_default();
         for (protocol, bytes) in protocols {
+            changed |= target.get(&protocol).is_none_or(|current| bytes > *current);
             let target_bytes = target.entry(protocol).or_default();
             *target_bytes = (*target_bytes).max(bytes);
         }
     }
 
     for (minute, bucket) in incoming.speed {
-        let target = store
-            .speed
-            .entry(minute)
-            .or_insert_with(|| SpeedMinuteBucket {
-                month: bucket.month.clone(),
-                protocols: BTreeMap::new(),
-            });
-        if target.month.is_empty() {
-            target.month = bucket.month;
-        }
-        for (protocol, agg) in bucket.protocols {
-            let target_agg = target.protocols.entry(protocol).or_default();
-            target_agg.download_sum = target_agg.download_sum.max(agg.download_sum);
-            target_agg.upload_sum = target_agg.upload_sum.max(agg.upload_sum);
-            target_agg.samples = target_agg.samples.max(agg.samples);
-            target_agg.received_bytes = target_agg.received_bytes.max(agg.received_bytes);
+        if insert_bucket(&mut store.speed, minute, bucket) {
+            dirty_parts.insert(speed_partition(minute));
+            changed = true;
         }
     }
+    changed
+}
+
+fn insert_bucket(
+    speed: &mut BTreeMap<i64, SpeedMinuteBucket>,
+    minute: i64,
+    bucket: SpeedMinuteBucket,
+) -> bool {
+    let target = match speed.entry(minute) {
+        Entry::Vacant(entry) => {
+            entry.insert(bucket);
+            return true;
+        }
+        Entry::Occupied(entry) => entry.into_mut(),
+    };
+    let mut changed = false;
+    if target.month.is_empty() && !bucket.month.is_empty() {
+        target.month = bucket.month;
+        changed = true;
+    }
+    for (protocol, agg) in bucket.protocols {
+        let len = target.protocols.len();
+        let target_agg = aggregate_mut(&mut target.protocols, &protocol);
+        let before = target_agg.clone();
+        target_agg.download_sum = target_agg.download_sum.max(agg.download_sum);
+        target_agg.upload_sum = target_agg.upload_sum.max(agg.upload_sum);
+        target_agg.samples = target_agg.samples.max(agg.samples);
+        target_agg.received_bytes = target_agg.received_bytes.max(agg.received_bytes);
+        changed |= *target_agg != before;
+        changed |= target.protocols.len() != len;
+    }
+    changed
+}
+
+fn aggregate_mut<'a>(
+    protocols: &'a mut Vec<(Box<str>, SpeedAggregate)>,
+    name: &str,
+) -> &'a mut SpeedAggregate {
+    let at = protocols
+        .binary_search_by(|(other, _)| (**other).cmp(name))
+        .unwrap_or_else(|at| {
+            protocols.reserve_exact(1);
+            protocols.insert(at, (name.into(), SpeedAggregate::default()));
+            at
+        });
+    &mut protocols[at].1
 }
 
 fn protocol_totals(protocols: BTreeMap<String, u64>) -> Vec<ProtocolTotal> {
@@ -675,9 +850,21 @@ fn partition_key(part: i64) -> String {
     format!("{SPEED_PART_KEY_PREFIX}{part}")
 }
 
-fn stored_value<T: Serialize>(data: &T) -> Result<Value, String> {
-    let data = serde_json::to_value(data).map_err(|e| format!("Serialize stats failed: {e}"))?;
-    Ok(serde_json::json!({ "data": data }))
+fn speed_day(minute: i64) -> i64 {
+    minute.div_euclid(SPEED_DAY_SECS)
+}
+
+fn day_range(day: i64) -> Range<i64> {
+    let start = day.saturating_mul(SPEED_DAY_SECS);
+    start..start.saturating_add(SPEED_DAY_SECS)
+}
+
+fn stored_bytes<T: Serialize>(data: &T) -> Result<Vec<u8>, String> {
+    #[derive(Serialize)]
+    struct Stored<'a, T> {
+        data: &'a T,
+    }
+    serde_json::to_vec(&Stored { data }).map_err(|e| format!("Serialize stats failed: {e}"))
 }
 
 fn avg(sum: u64, samples: u64) -> u64 {
@@ -788,6 +975,282 @@ mod tests {
                 }
             }
         })
+    }
+
+    const LIVE: &str = "download_history_speed_live";
+
+    fn keys(storage: &dyn StorageBackend, key: &str) -> Vec<String> {
+        stored(storage, key)
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn minutes(list: &[i64]) -> Vec<String> {
+        list.iter().map(i64::to_string).collect()
+    }
+
+    async fn record_at(mgr: &DownloadStatsManager, list: &[i64]) {
+        for (step, &minute) in list.iter().enumerate() {
+            let completed = 100 + 50 * step as u64;
+            mgr.record_minute(at(minute, vec![task("a", completed, 10)]))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn reloaded_view(storage: Arc<dyn StorageBackend>) -> Value {
+        let mgr = DownloadStatsManager::new(storage);
+        mgr.load_at(BASE + 2 * DAY).unwrap();
+        whole_view(&mgr).await
+    }
+
+    struct CrashingStorage {
+        inner: FileStorage,
+        saves_left: std::sync::Mutex<usize>,
+    }
+
+    impl StorageBackend for CrashingStorage {
+        fn load(&self, key: &str) -> Result<Option<Value>, String> {
+            self.inner.load(key)
+        }
+
+        fn save(&self, key: &str, value: &Value) -> Result<(), String> {
+            let mut left = self.saves_left.lock().unwrap();
+            *left = left.checked_sub(1).ok_or("crashed")?;
+            self.inner.save(key, value)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_between_the_day_change_writes_loses_and_doubles_nothing() {
+        let next = BASE + DAY;
+        for writes_before_crash in 0..=3 {
+            let dir = TempDir::new().unwrap();
+            let crashing = Arc::new(CrashingStorage {
+                inner: FileStorage::new(dir.path().to_path_buf()),
+                saves_left: usize::MAX.into(),
+            });
+            let mgr = DownloadStatsManager::new(crashing.clone());
+            record_at(&mgr, &[BASE, BASE + 60]).await;
+            let before = whole_view(&mgr).await;
+
+            *crashing.saves_left.lock().unwrap() = writes_before_crash;
+            let saved = mgr.record_minute(at(next, vec![task("a", 250, 10)])).await;
+            assert_eq!(saved.is_ok(), writes_before_crash == 3);
+
+            let view = reloaded_view(file_storage(&dir)).await;
+            let points = view["speed"].as_array().unwrap();
+            assert_eq!(points[..2], before["speed"].as_array().unwrap()[..]);
+            assert_eq!(points.len(), if writes_before_crash == 0 { 2 } else { 3 });
+
+            *crashing.saves_left.lock().unwrap() = usize::MAX;
+            mgr.record_minute(at(next + 60, vec![task("a", 300, 10)]))
+                .await
+                .unwrap();
+            assert_eq!(
+                reloaded_view(file_storage(&dir)).await,
+                whole_view(&mgr).await
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_picks_up_a_partition_the_main_record_missed() {
+        let dir = TempDir::new().unwrap();
+        let crashing = Arc::new(CrashingStorage {
+            inner: FileStorage::new(dir.path().to_path_buf()),
+            saves_left: usize::MAX.into(),
+        });
+        let mgr = DownloadStatsManager::new(crashing.clone());
+        record_at(&mgr, &[BASE]).await;
+
+        // Both interrupted before the main record, the first on a new partition
+        *crashing.saves_left.lock().unwrap() = 3;
+        assert!(mgr
+            .record_minute(at(BASE + 30 * DAY, vec![task("a", 200, 10)]))
+            .await
+            .is_err());
+
+        *crashing.saves_left.lock().unwrap() = usize::MAX;
+        let mgr = DownloadStatsManager::new(crashing.clone());
+        mgr.load_at(BASE + 30 * DAY).unwrap();
+        *crashing.saves_left.lock().unwrap() = 2;
+        assert!(mgr
+            .record_minute(at(BASE + 31 * DAY, vec![task("a", 250, 10)]))
+            .await
+            .is_err());
+
+        let view = reloaded_view(file_storage(&dir)).await;
+        assert_eq!(view["speed"].as_array().unwrap().len(), 3);
+    }
+
+    struct BusyPartStorage {
+        inner: FileStorage,
+        busy: std::sync::atomic::AtomicBool,
+    }
+
+    impl StorageBackend for BusyPartStorage {
+        fn load(&self, key: &str) -> Result<Option<Value>, String> {
+            let busy = &self.busy;
+            if key == part_key(656) && busy.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err("in use by another process".to_string());
+            }
+            self.inner.load(key)
+        }
+
+        fn save(&self, key: &str, value: &Value) -> Result<(), String> {
+            self.inner.save(key, value)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partition_that_was_busy_at_start_keeps_its_days() {
+        let dir = TempDir::new().unwrap();
+        let storage = file_storage(&dir);
+        let writer = DownloadStatsManager::new(storage.clone());
+        record_at(&writer, &[BASE, BASE + DAY, BASE + 2 * DAY]).await;
+
+        let mgr = DownloadStatsManager::new(Arc::new(BusyPartStorage {
+            inner: FileStorage::new(dir.path().to_path_buf()),
+            busy: true.into(),
+        }));
+        mgr.load_at(BASE + 2 * DAY).unwrap();
+        record_at(&mgr, &[BASE + 30 * DAY]).await;
+
+        let view = reloaded_view(storage).await;
+        assert_eq!(view["speed"].as_array().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_older_build_recording_keeps_the_live_day_and_clearing_drops_it() {
+        let dir = TempDir::new().unwrap();
+        let storage = file_storage(&dir);
+        let writer = DownloadStatsManager::new(storage.clone());
+        record_at(&writer, &[BASE, BASE + 60]).await;
+        let before = whole_view(&writer).await;
+
+        let mut main = stored(&*storage, STATS_STORE_KEY);
+        assert_eq!(main["speedLive"], json!(true));
+        main.as_object_mut().unwrap().remove("speedLive");
+        storage
+            .save(STATS_STORE_KEY, &json!({ "data": main }))
+            .unwrap();
+        assert_eq!(reloaded_view(storage.clone()).await, before);
+
+        storage
+            .save(&part_key(656), &json!({ "data": {} }))
+            .unwrap();
+        storage
+            .save(
+                STATS_STORE_KEY,
+                &json!({"data": {"version": 2, "baselines": {}, "monthly": {}, "speed": {}, "speedParts": []}}),
+            )
+            .unwrap();
+        assert_eq!(reloaded_view(storage).await["speed"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn clear_empties_the_live_key() {
+        let dir = TempDir::new().unwrap();
+        let storage = file_storage(&dir);
+        let mgr = DownloadStatsManager::new(storage.clone());
+
+        record_at(&mgr, &[BASE, BASE + 60]).await;
+        mgr.clear().await.unwrap();
+        assert_eq!(stored(&*storage, LIVE), json!({}));
+        assert!(stored(&*storage, STATS_STORE_KEY)
+            .get("speedLive")
+            .is_none());
+        assert_eq!(reloaded_view(storage.clone()).await["speed"], json!([]));
+
+        record_at(&mgr, &[BASE + 120]).await;
+        assert_eq!(keys(&*storage, LIVE), minutes(&[BASE + 120]));
+        assert_eq!(keys(&*storage, &part_key(656)), minutes(&[BASE + 120]));
+
+        let fresh = DownloadStatsManager::new(storage.clone());
+        fresh.load_at(BASE + DAY).unwrap();
+        fresh.clear_sync_at(BASE + DAY).unwrap();
+        assert_eq!(stored(&*storage, LIVE), json!({}));
+    }
+
+    #[tokio::test]
+    async fn a_second_flush_of_the_first_minute_survives_a_reload() {
+        let dir = TempDir::new().unwrap();
+        let storage = file_storage(&dir);
+        let mgr = DownloadStatsManager::new(storage.clone());
+        record_at(&mgr, &[BASE, BASE]).await;
+        assert_eq!(reloaded_view(storage).await, whole_view(&mgr).await);
+    }
+
+    #[tokio::test]
+    async fn a_merge_without_changes_rewrites_no_partition() {
+        let dir = TempDir::new().unwrap();
+        let writer = DownloadStatsManager::new(file_storage(&dir));
+        record_at(&writer, &[BASE, BASE + 40 * DAY]).await;
+
+        let counting = Arc::new(CountingStorage {
+            inner: FileStorage::new(dir.path().to_path_buf()),
+            saves: Default::default(),
+        });
+        let mgr = DownloadStatsManager::new(counting.clone());
+        mgr.load_at(BASE + 41 * DAY).unwrap();
+
+        let mut remote = mgr.export().await;
+        assert!(!mgr.merge(remote.clone()).await.unwrap());
+        let saves = counting.saves.lock().unwrap().clone();
+        assert!(!saves.contains_key(&part_key(656)));
+        assert!(!saves.contains_key(&part_key(657)));
+
+        let expired = (BASE - 366 * DAY).to_string();
+        let mut stale = remote.clone();
+        stale["speed"][expired] = bucket_json(1, 1);
+        assert!(!mgr.merge(stale).await.unwrap());
+
+        remote["monthly"]["1999-01"] = json!({ "http": 1 });
+        assert!(mgr.merge(remote.clone()).await.unwrap());
+        remote["baselines"]["a"]["completedLength"] = json!(1_000);
+        assert!(mgr.merge(remote.clone()).await.unwrap());
+
+        remote["speed"][BASE.to_string()]["protocols"]["http"]["uploadSum"] = json!(5);
+        assert!(mgr.merge(remote).await.unwrap());
+        let saves = counting.saves.lock().unwrap().clone();
+        assert_eq!(saves.get(&part_key(656)), Some(&1));
+        assert!(!saves.contains_key(&part_key(657)));
+    }
+
+    #[tokio::test]
+    async fn protocols_hold_no_spare_room_and_stay_sorted() {
+        fn check(mgr_speed: &BTreeMap<i64, SpeedMinuteBucket>) {
+            for bucket in mgr_speed.values() {
+                assert_eq!(bucket.protocols.capacity(), bucket.protocols.len());
+                assert!(bucket
+                    .protocols
+                    .windows(2)
+                    .all(|pair| pair[0].0 < pair[1].0));
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let storage = file_storage(&dir);
+        let mgr = DownloadStatsManager::new(storage.clone());
+        let kinds = ["torrent", "http", "ed2k"];
+        let tasks = kinds.map(|kind| DownloadStatsTaskInput {
+            kind: kind.to_string(),
+            ..task(kind, 100, 10)
+        });
+        record_at(&mgr, &[BASE]).await;
+        mgr.record_minute(at(BASE + 60, tasks.into()))
+            .await
+            .unwrap();
+        mgr.with_store(|store| check(&store.speed)).await;
+
+        let loaded = DownloadStatsManager::new(storage);
+        loaded.load_at(BASE + DAY).unwrap();
+        loaded.with_store(|store| check(&store.speed)).await;
+        assert_eq!(whole_view(&loaded).await, whole_view(&mgr).await);
     }
 
     struct CountingStorage {
@@ -974,13 +1437,13 @@ mod tests {
             1_700_000_000,
             SpeedMinuteBucket {
                 month: "2023-11".to_string(),
-                protocols: BTreeMap::from([(
-                    "http".to_string(),
+                protocols: vec![(
+                    "http".into(),
                     SpeedAggregate {
                         received_bytes: 10,
                         ..SpeedAggregate::default()
                     },
-                )]),
+                )],
             },
         );
 
@@ -1017,9 +1480,8 @@ mod tests {
         let main = stored(&*storage, STATS_STORE_KEY);
         assert_eq!(main["speed"], json!({}));
         assert_eq!(main["speedParts"], json!([656]));
-        let first = stored(&*storage, &part_key(656));
-        let minutes: Vec<_> = first.as_object().unwrap().keys().cloned().collect();
-        assert_eq!(minutes, vec![BASE.to_string(), (BASE + 60).to_string()]);
+        assert_eq!(keys(&*storage, &part_key(656)), minutes(&[BASE]));
+        assert_eq!(keys(&*storage, LIVE), minutes(&[BASE, BASE + 60]));
 
         mgr.record_minute(at(BASE + 40 * DAY, vec![task("a", 200, 30)]))
             .await
@@ -1027,11 +1489,12 @@ mod tests {
 
         let main = stored(&*storage, STATS_STORE_KEY);
         assert_eq!(main["speedParts"], json!([656, 657]));
-        assert_eq!(stored(&*storage, &part_key(656)), first);
+        assert_eq!(keys(&*storage, &part_key(656)), minutes(&[BASE, BASE + 60]));
+        assert_eq!(keys(&*storage, LIVE), minutes(&[BASE + 40 * DAY]));
     }
 
     #[tokio::test]
-    async fn only_the_changed_partition_is_rewritten() {
+    async fn only_the_live_day_is_rewritten() {
         let dir = TempDir::new().unwrap();
         let writer = DownloadStatsManager::new(file_storage(&dir));
         for minute in [BASE, BASE + 30 * DAY, BASE + 60 * DAY] {
@@ -1056,7 +1519,7 @@ mod tests {
         let saves = counting.saves.lock().unwrap().clone();
         assert_eq!(
             saves,
-            BTreeMap::from([(STATS_STORE_KEY.to_string(), 1), (part_key(658), 1)])
+            BTreeMap::from([(STATS_STORE_KEY.to_string(), 1), (LIVE.to_string(), 1)])
         );
     }
 

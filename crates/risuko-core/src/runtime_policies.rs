@@ -625,7 +625,7 @@ impl RuntimePolicies {
         });
     }
 
-    async fn record_active_samples(&self, tasks: &[Value]) {
+    pub(crate) async fn record_active_samples(&self, tasks: &[Value]) {
         if tasks.is_empty() {
             return;
         }

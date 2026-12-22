@@ -631,16 +631,20 @@ impl PreferencesView {
             move |v, res, w, cx| {
                 v.sync_busy = false;
                 let t = v.core.i18n();
+                let pulled = v.core.get_config().ok().filter(|cfg| *cfg != v.config);
+                // Other categories may have synced before one failed
+                if res.is_ok() || pulled.is_some() {
+                    if let Some(cfg) = pulled {
+                        v.config = cfg;
+                    }
+                    v.resync_draft_and_inputs(w, cx);
+                    let appearance = w.appearance();
+                    apply_risuko_theme(&v.config, appearance, cx);
+                    v.sync_locale_ui(w, cx);
+                    (v.on_config_changed)(w, cx);
+                }
                 match res {
                     Ok(_) => {
-                        if let Ok(cfg) = v.core.get_config() {
-                            v.config = cfg;
-                        }
-                        v.resync_draft_and_inputs(w, cx);
-                        let appearance = w.appearance();
-                        apply_risuko_theme(&v.config, appearance, cx);
-                        v.sync_locale_ui(w, cx);
-                        (v.on_config_changed)(w, cx);
                         let key = if force_restore {
                             "sync.cloud-sync-restore-success"
                         } else {
