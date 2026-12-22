@@ -7,6 +7,19 @@ import { canonicalizeCargoTargetDir } from "./android-jni-libs.mjs";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
+const SQLITE_TRIM_FLAGS = [
+	"-USQLITE_ENABLE_FTS3",
+	"-USQLITE_ENABLE_FTS3_PARENTHESIS",
+	"-USQLITE_ENABLE_FTS5",
+	"-USQLITE_ENABLE_RTREE",
+	"-USQLITE_ENABLE_DBSTAT_VTAB",
+	"-USQLITE_ENABLE_STAT4",
+	"-USQLITE_SOUNDEX",
+	"-USQLITE_ENABLE_COLUMN_METADATA",
+	"-USQLITE_ENABLE_LOAD_EXTENSION",
+	"-DSQLITE_OMIT_LOAD_EXTENSION",
+].join(" ");
+
 export function targetTripleToEnvKey(triple) {
 	return String(triple ?? "")
 		.trim()
@@ -202,7 +215,10 @@ export function detectRustcInfo({
 	const host = hostMatch?.[1] ?? "";
 	const isNightly = /nightly/i.test(verbose);
 	const sysroot = readCommand("rustc", ["--print", "sysroot"]);
-	return { host, isNightly, sysroot };
+	// Older cargo rejects the trim-paths profile setting instead of ignoring it
+	const minor = verbose.match(/^release:\s*1\.(\d+)\./m)?.[1];
+	const canTrimPaths = Number(minor) >= 101;
+	return { host, isNightly, sysroot, canTrimPaths };
 }
 
 export function detectFastLinker({
@@ -311,6 +327,7 @@ export function buildCargoEnv({
 	sysroot = "",
 	sccachePath = "",
 	linkerResolver = detectFastLinker,
+	canTrimPaths = false,
 } = {}) {
 	const env = canonicalizeCargoTargetDir(baseEnv, cwd);
 
@@ -333,6 +350,14 @@ export function buildCargoEnv({
 		env.RUSTFLAGS?.trim() || env.CARGO_ENCODED_RUSTFLAGS?.trim(),
 	);
 	const releaseBuild = isReleaseCargoArgs(argv);
+
+	// Trimmed paths tie sccache entries to one target dir, so release-fast keeps them
+	if (canTrimPaths && isStrictReleaseCargoArgs(argv)) {
+		env.CARGO_PROFILE_RELEASE_TRIM_PATHS ||= "all";
+	}
+	if (releaseBuild && env.RISUKO_NO_SIZE_FLAGS !== "1") {
+		env.LIBSQLITE3_FLAGS ||= SQLITE_TRIM_FLAGS;
+	}
 
 	for (const target of effectiveTargets) {
 		const envKey = targetTripleToEnvKey(target);
@@ -426,7 +451,7 @@ function resolveTargetDirFromArgs(argv, env) {
 
 function main() {
 	const args = process.argv.slice(2);
-	const { host, isNightly, sysroot } = detectRustcInfo();
+	const { host, isNightly, sysroot, canTrimPaths } = detectRustcInfo();
 	const hasRustSrc = Boolean(
 		sysroot &&
 			existsSync(
@@ -448,6 +473,7 @@ function main() {
 		isNightly,
 		sysroot,
 		sccachePath,
+		canTrimPaths,
 	});
 
 	if (args.length === 0) {

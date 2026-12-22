@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use serde_json::Value;
+
+const MISSING_VALUE: &str = "\u{1}";
 
 fn flatten_value(area: &str, prefix: &str, value: &Value, out: &mut BTreeMap<String, String>) {
     match value {
@@ -75,17 +77,52 @@ fn main() {
     } else {
         Compression::best()
     };
-    writeln!(out, "pub const LOCALE_BLOBS: &[(&str, &[u8])] = &[").unwrap();
-    for (idx, tag) in tags.iter().enumerate() {
-        let dir = locales_root.join(tag);
-        println!("cargo:rerun-if-changed={}", dir.display());
-        let map = read_locale_dir(&dir);
-        let raw_json = serde_json::to_vec(&map).expect("serialize locale json");
+    let compress = |parts: &[&str], name: &str| {
+        assert!(
+            parts.iter().all(|part| !part.contains('\0')),
+            "NUL in {name}"
+        );
         let mut encoder = ZlibEncoder::new(Vec::new(), compression);
-        encoder.write_all(&raw_json).expect("compress locale");
+        encoder
+            .write_all(parts.join("\0").as_bytes())
+            .expect("compress locale");
         let compressed = encoder.finish().expect("finish locale compression");
+        fs::write(out_dir.join(name), compressed).expect("write compressed locale");
+    };
+    let maps: Vec<BTreeMap<String, String>> = tags
+        .iter()
+        .map(|tag| {
+            let dir = locales_root.join(tag);
+            println!("cargo:rerun-if-changed={}", dir.display());
+            read_locale_dir(&dir)
+        })
+        .collect();
+    let keys: BTreeSet<&str> = maps
+        .iter()
+        .flat_map(|map| map.keys().map(String::as_str))
+        .collect();
+    let keys: Vec<&str> = keys.into_iter().collect();
+    compress(&keys, "locale_keys.bin");
+    writeln!(out, "const MISSING_VALUE: &str = {MISSING_VALUE:?};").unwrap();
+    writeln!(
+        out,
+        "const LOCALE_KEYS: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/locale_keys.bin\"));"
+    )
+    .unwrap();
+    writeln!(out, "pub const LOCALE_BLOBS: &[(&str, &[u8])] = &[").unwrap();
+    for (idx, (tag, map)) in tags.iter().zip(&maps).enumerate() {
+        let values: Vec<&str> = keys
+            .iter()
+            .map(|&key| match map.get(key) {
+                Some(value) => {
+                    assert!(value != MISSING_VALUE, "reserved value at {tag} {key}");
+                    value.as_str()
+                }
+                None => MISSING_VALUE,
+            })
+            .collect();
         let bin_name = format!("locale_{idx}.bin");
-        fs::write(out_dir.join(&bin_name), compressed).expect("write compressed locale");
+        compress(&values, &bin_name);
         writeln!(
             out,
             "    ({tag:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{bin_name}\"))),"

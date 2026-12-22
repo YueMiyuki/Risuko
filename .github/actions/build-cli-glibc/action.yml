@@ -42,6 +42,7 @@ runs:
         PACKAGE: ${{ inputs.package }}
         ARTIFACT: ${{ inputs.artifact }}
         PROFILE: ${{ inputs.profile }}
+        CARGO_PROFILE_RELEASE_TRIM_PATHS: all
       run: |
         set -euo pipefail
         case "$MATRIX_TARGET" in
