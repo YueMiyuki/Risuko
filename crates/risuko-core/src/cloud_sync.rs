@@ -1,9 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use risuko_engine::engine::stats::{DownloadStatsManager, DownloadStatsStore};
-use serde::{Deserialize, Serialize};
+use risuko_engine::engine::stats::{
+    DownloadStatsManager, DownloadStatsStore, SpeedMinuteBucket, TaskBaseline,
+};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 
 use crate::cloud_auth::CloudAuthClient;
@@ -15,6 +18,8 @@ pub const USENET_PROFILES_KEY: &str = "usenet-profiles";
 const PROFILE_KEY_PREFIX: &str = "usenet-profiles#";
 const MAX_PUSH_ATTEMPTS: usize = 3;
 const MAX_SETTINGS_BODY_BYTES: usize = 1_900_000;
+const STATS_BODY_FRAME_BYTES: usize = 100;
+const STATS_PUSH_BYTES_PER_SEC: u64 = 2048;
 pub const PUSH_DELAY_MS: u64 = 500;
 const PUSH_RETRY_BASE_MS: u64 = 30_000;
 const PUSH_RETRY_MAX_MS: u64 = 10 * 60_000;
@@ -508,21 +513,28 @@ pub fn pick_declared_keys(category_id: &str, data: &Map<String, Value>) -> Map<S
     out
 }
 
-fn stats_push_body(data: &DownloadStatsStore, base_rev: u64) -> Result<Option<Vec<u8>>, String> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Body<'a> {
-        category: &'a str,
-        data: &'a DownloadStatsStore,
-        base_rev: u64,
-    }
-    struct Capped(Vec<u8>);
-    impl std::io::Write for Capped {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedStats<'a> {
+    version: u32,
+    baselines: &'a HashMap<String, TaskBaseline>,
+    monthly: &'a BTreeMap<String, BTreeMap<String, u64>>,
+    #[serde(serialize_with = "minutes_since")]
+    speed: (&'a BTreeMap<i64, SpeedMinuteBucket>, i64),
+}
+
+fn minutes_since<S: Serializer>(
+    (speed, since): &(&BTreeMap<i64, SpeedMinuteBucket>, i64),
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(speed.range(since..))
+}
+
+fn json_len<T: Serialize>(value: &T) -> Result<usize, String> {
+    struct Count(usize);
+    impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0.len() + bytes.len() > MAX_SETTINGS_BODY_BYTES {
-                return Err(std::io::Error::other("body over the limit"));
-            }
-            self.0.extend_from_slice(bytes);
+            self.0 += bytes.len();
             Ok(bytes.len())
         }
 
@@ -531,17 +543,54 @@ fn stats_push_body(data: &DownloadStatsStore, base_rev: u64) -> Result<Option<Ve
         }
     }
 
-    let mut out = Capped(Vec::new());
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_err(|e| format!("Serialize stats failed: {e}"))?;
+    Ok(count.0)
+}
+
+// The newest minutes that fit, every device keeps its own older ones
+pub fn shared_stats(store: &DownloadStatsStore) -> Result<Option<SharedStats<'_>>, String> {
+    let mut shared = SharedStats {
+        version: store.version,
+        baselines: &store.baselines,
+        monthly: &store.monthly,
+        speed: (&store.speed, i64::MAX),
+    };
+    let mut len = json_len(&shared)? + STATS_BODY_FRAME_BYTES;
+    if len > MAX_SETTINGS_BODY_BYTES {
+        return Ok(None);
+    }
+    for (minute, bucket) in store.speed.iter().rev() {
+        let quotes_colon_comma = 4;
+        len += json_len(minute)? + json_len(bucket)? + quotes_colon_comma;
+        if len > MAX_SETTINGS_BODY_BYTES {
+            break;
+        }
+        shared.speed.1 = *minute;
+    }
+    Ok(Some(shared))
+}
+
+fn stats_push_body(store: &DownloadStatsStore, base_rev: u64) -> Result<Option<Vec<u8>>, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Body<'a> {
+        category: &'a str,
+        data: SharedStats<'a>,
+        base_rev: u64,
+    }
+
+    let Some(data) = shared_stats(store)? else {
+        return Ok(None);
+    };
     let body = Body {
         category: STATS_CATEGORY,
         data,
         base_rev,
     };
-    match serde_json::to_writer(&mut out, &body) {
-        Ok(()) => Ok(Some(out.0)),
-        Err(e) if e.is_io() => Ok(None),
-        Err(e) => Err(format!("Serialize stats failed: {e}")),
-    }
+    serde_json::to_vec(&body)
+        .map(Some)
+        .map_err(|e| format!("Serialize stats failed: {e}"))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -557,6 +606,7 @@ pub struct RemoteSettingsPayload {
 pub struct CloudSyncHttp {
     http: risuko_http::Client,
     stats_over_limit_logged: AtomicBool,
+    next_stats_push: Mutex<Option<Instant>>,
 }
 
 impl Default for CloudSyncHttp {
@@ -574,6 +624,7 @@ impl CloudSyncHttp {
         Self {
             http,
             stats_over_limit_logged: AtomicBool::new(false),
+            next_stats_push: Mutex::new(None),
         }
     }
 
@@ -711,6 +762,17 @@ impl CloudSyncHttp {
         }
     }
 
+    // Every recorded minute asks for a push of the whole history
+    pub fn stats_push_wait(&self) -> Duration {
+        self.next_stats_push
+            .lock()
+            .ok()
+            .and_then(|next| *next)
+            .map_or(Duration::ZERO, |next| {
+                next.saturating_duration_since(Instant::now())
+            })
+    }
+
     pub async fn push_stats(
         &self,
         auth: &CloudAuthClient,
@@ -733,6 +795,7 @@ impl CloudSyncHttp {
                 }
                 return Ok(None);
             };
+            let pause = Duration::from_secs(payload.len() as u64 / STATS_PUSH_BYTES_PER_SEC);
             let mut req = self.http.put(format!("{}/settings", auth.server_url()));
             for (k, v) in &headers {
                 req = req.header(*k, v);
@@ -768,6 +831,9 @@ impl CloudSyncHttp {
                     .and_then(Value::as_str)
                     .unwrap_or("Sync upload failed")
                     .to_string());
+            }
+            if let Ok(mut next) = self.next_stats_push.lock() {
+                *next = Some(Instant::now() + pause);
             }
             let ts = body
                 .get("updatedAt")
@@ -1003,6 +1069,40 @@ mod tests {
 
         assert_eq!(rev, 2);
         assert!(ts >= before && ts <= after, "ts={ts} not in seconds range");
+    }
+
+    #[test]
+    fn stats_that_do_not_fit_keep_their_newest_minutes() {
+        let bucket: SpeedMinuteBucket = serde_json::from_value(json!({
+            "month": "2026-12",
+            "protocols": { "http": { "downloadSum": 1, "uploadSum": 1, "samples": 1, "receivedBytes": 1 } }
+        }))
+        .unwrap();
+        let minute = |i: i64| 1_700_000_040 + i * 60;
+        let mut store = DownloadStatsStore::default();
+        store
+            .monthly
+            .insert("2026-12".into(), BTreeMap::from([("http".into(), 7)]));
+        let upload = |store: &DownloadStatsStore| -> (usize, DownloadStatsStore) {
+            let body = stats_push_body(store, u64::MAX).unwrap().unwrap();
+            let sent: Value = serde_json::from_slice(&body).unwrap();
+            let data = serde_json::from_value(sent["data"].clone()).unwrap();
+            (body.len(), data)
+        };
+
+        store.speed.insert(minute(0), bucket.clone());
+        assert_eq!(upload(&store).1.speed.len(), 1);
+
+        store.speed = (0..20_000).map(|i| (minute(i), bucket.clone())).collect();
+        let (len, sent) = upload(&store);
+        assert!(
+            len <= MAX_SETTINGS_BODY_BYTES && len > MAX_SETTINGS_BODY_BYTES - 300,
+            "{len}"
+        );
+        assert_eq!(sent.monthly, store.monthly);
+        let first = 20_000 - sent.speed.len() as i64;
+        assert!(first > 0);
+        assert!(sent.speed.into_keys().eq((first..20_000).map(minute)));
     }
 
     #[tokio::test]

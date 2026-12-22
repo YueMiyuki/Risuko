@@ -28,8 +28,8 @@ use crate::cloud_auth::{
 use crate::cloud_sync::{
     keep_local_sync_secrets, merge_usenet_category_for_apply, pick_declared_keys,
     plan_category_sync, profile_dirty_key, push_retry_delay_ms, remote_needs_scrub,
-    sanitize_incoming_category, without_sync_secrets, CloudSyncHttp, SyncReport, SyncSide,
-    SyncStep, PUSH_DELAY_MS, STATS_CATEGORY, USENET_PROFILES_KEY,
+    sanitize_incoming_category, shared_stats, without_sync_secrets, CloudSyncHttp, SyncReport,
+    SyncSide, SyncStep, PUSH_DELAY_MS, STATS_CATEGORY, USENET_PROFILES_KEY,
 };
 use crate::completion_script::{run_script, ApprovalStore, ScriptPair, ScriptRunResult};
 use crate::config_keys::{
@@ -2396,10 +2396,14 @@ impl RisukoCore {
     }
 
     fn queue_auto_sync_category(self: &Arc<Self>, category_id: String) {
+        let mut delay_ms = PUSH_DELAY_MS;
         if let Ok(mut pending) = self.auto_sync_pending.lock() {
             pending.insert(category_id);
+            if pending.iter().all(|id| id == STATS_CATEGORY) {
+                delay_ms = delay_ms.max(self.sync_http.stats_push_wait().as_millis() as u64);
+            }
         }
-        self.schedule_auto_sync_push(PUSH_DELAY_MS);
+        self.schedule_auto_sync_push(delay_ms);
     }
 
     fn schedule_auto_sync_push(self: &Arc<Self>, delay_ms: u64) {
@@ -2634,16 +2638,16 @@ impl RisukoCore {
                         }
                     }
                 }
-                let local_after = self
+                let shared = self
                     .stats
-                    .export()
-                    .await
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-                let local_has_data = stats_has_data(&local_after);
-                let differs_from_remote =
-                    local_has_data && (!remote_has_data || local_after != remote_raw);
+                    .with_store(|store| serde_json::to_value(shared_stats(store).ok()??).ok())
+                    .await;
+                let differs_from_remote = match &shared {
+                    Some(Value::Object(shared)) => {
+                        stats_has_data(shared) && (!remote_has_data || *shared != remote_raw)
+                    }
+                    _ => true,
+                };
 
                 let mut sent = None;
                 if differs_from_remote {
@@ -4456,10 +4460,11 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
         tokio::spawn(async move {
+            let mut stored = Map::new();
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
-                let mut chunk = [0u8; 4096];
+                let mut chunk = vec![0u8; 256 * 1024];
                 let body = loop {
                     let n = stream.read(&mut chunk).await.unwrap();
                     request.extend_from_slice(&chunk[..n]);
@@ -4476,9 +4481,11 @@ mod tests {
                         }
                     }
                 };
-                let category = serde_json::from_str::<Value>(&body)
-                    .ok()
-                    .and_then(|body| body["category"].as_str().map(str::to_string));
+                let mut body = serde_json::from_str::<Value>(&body).unwrap_or_default();
+                let category = body["category"].as_str().map(str::to_string);
+                if category.as_deref() == Some(STATS_CATEGORY) {
+                    stored.insert(STATS_CATEGORY.into(), body["data"].take());
+                }
                 let status = match category.as_deref() {
                     Some(STATS_CATEGORY) => stats_status,
                     _ => 200,
@@ -4490,7 +4497,7 @@ mod tests {
                 let reply = if category.is_some() {
                     json!({ "rev": 3, "updatedAt": 1_700_000_200u64 })
                 } else {
-                    json!({ "settings": {}, "timestamps": {}, "revs": {} })
+                    json!({ "settings": stored, "timestamps": {}, "revs": {} })
                 }
                 .to_string();
                 let response = format!(
@@ -4577,10 +4584,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stats_over_the_server_limit_are_not_uploaded() {
+    async fn stats_over_the_server_limit_upload_their_newest_part_once() {
         let (addr, seen) = sync_server(200).await;
         let tmp = tempfile::tempdir().unwrap();
-        let core = core_syncing(&tmp, addr, json!(["stats", "appearance"])).await;
+        let core = core_syncing(&tmp, addr, json!(["stats"])).await;
         let bucket = json!({
             "month": "2026-12",
             "protocols": {
@@ -4592,6 +4599,35 @@ mod tests {
             .collect();
         core.stats
             .merge(json!({ "version": 2, "baselines": {}, "monthly": {}, "speed": speed }))
+            .await
+            .unwrap();
+
+        core.sync_now(false).await.unwrap();
+        core.sync_now(false).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["GET", "PUT stats", "GET"]);
+        core.stats
+            .with_store(|store| assert_eq!(store.speed.len(), 20_000))
+            .await;
+
+        // A large history waits before the next automatic upload
+        core.mark_stats_changed_for_sync();
+        tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+        assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn stats_that_cannot_be_shortened_enough_are_not_uploaded() {
+        let (addr, seen) = sync_server(200).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats", "appearance"])).await;
+        let baselines: Map<String, Value> = (0..40_000u64)
+            .map(|i| {
+                let baseline = json!({ "completedLength": i, "kind": "http", "seenMinute": 1 });
+                (format!("{i:016x}"), baseline)
+            })
+            .collect();
+        core.stats
+            .merge(json!({ "version": 2, "baselines": baselines, "monthly": {}, "speed": {} }))
             .await
             .unwrap();
 
