@@ -37,7 +37,8 @@ pub struct ShareTransfer {
     pub id: String,
     pub direction: ShareDirection,
     pub status: ShareStatus,
-    pub files: Vec<FileMeta>,
+    pub file_count: usize,
+    pub first_file: Option<String>,
     pub device_code: Option<String>,
     pub url: Option<String>,
     pub share_id: Option<String>,
@@ -272,7 +273,8 @@ impl ShareService {
             id: id.clone(),
             direction: ShareDirection::Send,
             status: ShareStatus::Preparing,
-            files: Vec::new(),
+            file_count: 0,
+            first_file: None,
             device_code: None,
             url: None,
             share_id: None,
@@ -352,7 +354,8 @@ impl ShareService {
                 if t.status == ShareStatus::Cancelled {
                     Err("Share cancelled".to_string())
                 } else {
-                    t.files = info.files;
+                    t.file_count = info.files.len();
+                    t.first_file = info.files.first().map(|f| f.name.clone());
                     t.total = total;
                     t.share_id = share_id.clone();
                     t.device_code = data
@@ -500,7 +503,8 @@ impl ShareService {
             id: id.clone(),
             direction: ShareDirection::Receive,
             status: ShareStatus::Connecting,
-            files: files.clone(),
+            file_count: files.len(),
+            first_file: files.first().map(|f| f.name.clone()),
             device_code: Some(session.device_code),
             url: None,
             share_id: Some(session.share_id),
@@ -626,7 +630,8 @@ mod tests {
             id: id.into(),
             direction: ShareDirection::Send,
             status,
-            files: Vec::new(),
+            file_count: 0,
+            first_file: None,
             device_code: None,
             url: None,
             share_id: None,
@@ -729,6 +734,33 @@ mod tests {
         assert_eq!(t.path, "unknown");
         assert_eq!(t.transferred, 0);
         assert_eq!(t.error, None);
+    }
+
+    #[tokio::test]
+    async fn listed_transfers_summarize_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rx) = ShareService::new(dir.path().join("cache"));
+        let auth = CloudAuthClient::new("http://127.0.0.1:1".into(), None);
+        let session = ResolvedShareSession {
+            share_id: "sid".into(),
+            device_code: "ABC123".into(),
+            ticket: Some("not a ticket".into()),
+            files: ["a.jpg", "b.jpg", "c.jpg"]
+                .map(|name| FileMeta {
+                    name: name.into(),
+                    size: 1,
+                })
+                .to_vec(),
+            expires_at: 0,
+        };
+        svc.start_receive(&auth, session, dir.path().join("dest"))
+            .await
+            .unwrap();
+
+        let listed = serde_json::to_value(svc.list_transfers()).unwrap();
+        assert_eq!(listed[0]["fileCount"], 3);
+        assert_eq!(listed[0]["firstFile"], "a.jpg");
+        assert!(listed[0].get("files").is_none(), "{listed}");
     }
 
     #[tokio::test]

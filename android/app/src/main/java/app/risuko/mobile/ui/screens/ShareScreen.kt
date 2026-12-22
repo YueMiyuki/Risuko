@@ -562,9 +562,8 @@ private fun ShareTransferCard(
     val total = transfer.optLong("total", 0L)
     val speed = transfer.optDouble("speedBps", 0.0).toLong()
     val error = transfer.optNullableString("error")
-    val files = transfer.optJSONArray("files")
-    val fileCount = files?.length() ?: 0
-    val firstName = files?.optJSONObject(0)?.optNullableString("name")
+    val fileCount = transfer.optInt("fileCount", 0)
+    val firstName = transfer.optNullableString("firstFile")
         ?: if (direction == "send") state.t("share.send-title", "Send files") else state.t("share.receive-title", "Receive files")
     val rawProgress = if (total > 0L) (transferred.toDouble() / total.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
     val animatedProgress by animateFloatAsState(targetValue = rawProgress, label = "share-progress")

@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result};
 use iroh::{
     address_lookup::MemoryLookup,
-    endpoint::{presets, TransportAddrUsage},
+    endpoint::{presets, QuicTransportConfig, TransportAddrUsage, VarInt},
     protocol::Router,
     Endpoint, EndpointId, RelayMode,
 };
@@ -50,11 +50,13 @@ impl SendProgressTracker {
 
 fn watch_send_request(
     mut rx: irpc::channel::mpsc::Receiver<RequestUpdate>,
+    metadata_blobs: u64,
     id: String,
     events: UnboundedSender<ShareEnvelope>,
     stop: Arc<AtomicBool>,
     tracker: Arc<Mutex<SendProgressTracker>>,
 ) {
+    let (mut metadata_bytes, mut sent, mut blob_size) = (0, 0, 0);
     tokio::spawn(async move {
         while let Ok(Some(update)) = rx.recv().await {
             if stop.load(Ordering::Relaxed) {
@@ -64,14 +66,21 @@ fn watch_send_request(
                 let mut state = tracker.lock().unwrap();
                 let mut force = false;
                 match update {
-                    RequestUpdate::Started { .. } => {
-                        state.current_end = 0;
+                    RequestUpdate::Started(blob) => {
+                        sent += std::mem::take(&mut blob_size);
+                        if blob.index < metadata_blobs {
+                            metadata_bytes += blob.size;
+                        } else {
+                            blob_size = blob.size;
+                        }
+                        state.current_end = sent;
                     }
                     RequestUpdate::Progress(progress) => {
-                        state.current_end = progress.end_offset;
+                        state.current_end = sent + progress.end_offset.min(blob_size);
                     }
                     RequestUpdate::Completed(done) => {
-                        state.finished += done.stats.payload_bytes_sent;
+                        state.finished +=
+                            done.stats.payload_bytes_sent.saturating_sub(metadata_bytes);
                         state.current_end = 0;
                         force = true;
                     }
@@ -127,6 +136,7 @@ const PATH_POLL_INTERVAL: Duration = Duration::from_millis(700);
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(6);
 const WARMUP_TIMEOUT: Duration = Duration::from_secs(30);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+const RECEIVE_WINDOW: u32 = 4 << 20;
 
 #[cfg(not(test))]
 fn endpoint_builder() -> iroh::endpoint::Builder {
@@ -148,6 +158,13 @@ async fn bind_endpoint() -> Result<Endpoint> {
         .bind()
         .await
         .context("failed to bind endpoint")
+}
+
+fn receive_endpoint_builder() -> iroh::endpoint::Builder {
+    let transport = QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+        .build();
+    endpoint_builder().transport_config(transport)
 }
 
 fn spawn_online_warmup(endpoint: Endpoint) -> tokio::task::JoinHandle<()> {
@@ -194,6 +211,8 @@ pub struct SendInfo {
     pub ticket: String,
     pub files: Vec<FileMeta>,
 }
+
+const SEND_CANCELLED: &str = "Share cancelled";
 
 static SEND_STORE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -332,11 +351,86 @@ impl Drop for AbortOnDrop {
     }
 }
 
+async fn import_selection(
+    store: &Store,
+    paths: Vec<PathBuf>,
+) -> Result<(Vec<FileMeta>, Hash, BlobFormat)> {
+    let (entries, has_dir) = tokio::task::spawn_blocking(move || {
+        let mut entries: Vec<(String, PathBuf, u64)> = Vec::new();
+        let mut has_dir = false;
+        for path in &paths {
+            let abs = std::path::absolute(path)?;
+            let meta = std::fs::metadata(&abs).context("failed to stat selection")?;
+            if meta.is_dir() {
+                has_dir = true;
+                collect_dir(&abs, &file_name(&abs), &mut entries)?;
+            } else {
+                entries.push((file_name(&abs), abs, meta.len()));
+            }
+        }
+        anyhow::Ok((entries, has_dir))
+    })
+    .await??;
+    anyhow::ensure!(!entries.is_empty(), "no files to send");
+
+    let files: Vec<FileMeta> = entries
+        .iter()
+        .map(|(name, _, size)| FileMeta {
+            name: name.clone(),
+            size: *size,
+        })
+        .collect();
+
+    let import_opts = |path: PathBuf| AddPathOptions {
+        path,
+        mode: ImportMode::TryReference,
+        format: BlobFormat::Raw,
+    };
+
+    let (ticket_hash, ticket_format) = if entries.len() == 1 && !has_dir {
+        let tag = store
+            .blobs()
+            .add_path_with_opts(import_opts(entries[0].1.clone()))
+            .await?;
+        (tag.hash, tag.format)
+    } else {
+        let limit = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
+        let mut imports = tokio::task::JoinSet::new();
+        for (idx, (_, abs, _)) in entries.iter().enumerate() {
+            let store = store.clone();
+            let semaphore = semaphore.clone();
+            let opts = import_opts(abs.clone());
+            imports.spawn(async move {
+                let _permit = semaphore.acquire_owned().await?;
+                let tag = store.blobs().add_path_with_opts(opts).await?;
+                anyhow::Ok((idx, tag.hash))
+            });
+        }
+        let mut hashes: Vec<Option<Hash>> = vec![None; entries.len()];
+        while let Some(joined) = imports.join_next().await {
+            let (idx, hash) = joined??;
+            hashes[idx] = Some(hash);
+        }
+        let mut items: Vec<(String, Hash)> = Vec::with_capacity(entries.len());
+        for ((name, _, _), hash) in entries.iter().zip(hashes) {
+            items.push((name.clone(), hash.context("file import did not finish")?));
+        }
+        let collection = Collection::from_iter(items);
+        let tt = collection.store(store).await?;
+        store.tags().create(tt.hash_and_format()).await?;
+        (tt.hash(), BlobFormat::HashSeq)
+    };
+
+    Ok((files, ticket_hash, ticket_format))
+}
+
 pub struct ShareManager {
     data_dir: PathBuf,
     events: UnboundedSender<ShareEnvelope>,
     active: Arc<Mutex<HashMap<String, ActiveTransfer>>>,
     receives: Arc<Mutex<HashMap<String, ReceiveHandle>>>,
+    preparing: Mutex<HashMap<String, Arc<CancelSignal>>>,
 }
 
 impl ShareManager {
@@ -358,6 +452,7 @@ impl ShareManager {
             events,
             active: Arc::new(Mutex::new(HashMap::new())),
             receives: Arc::new(Mutex::new(HashMap::new())),
+            preparing: Mutex::new(HashMap::new()),
         }
     }
 
@@ -365,9 +460,15 @@ impl ShareManager {
         anyhow::ensure!(is_valid_transfer_id(&id), "invalid transfer id");
         anyhow::ensure!(!paths.is_empty(), "no files selected");
         let (generation, blobs_dir) = unique_send_blobs_dir(&self.data_dir, &id);
+        let cancel = Arc::new(CancelSignal::new());
+        self.preparing
+            .lock()
+            .unwrap()
+            .insert(id.clone(), cancel.clone());
         let result = self
-            .start_send_inner(id, paths, generation, blobs_dir.clone())
+            .start_send_inner(id.clone(), paths, generation, blobs_dir.clone(), cancel)
             .await;
+        self.preparing.lock().unwrap().remove(&id);
         if result.is_err() {
             remove_dir_all_retrying(&blobs_dir).await;
         }
@@ -380,10 +481,15 @@ impl ShareManager {
         paths: Vec<PathBuf>,
         generation: u64,
         blobs_dir: PathBuf,
+        cancel: Arc<CancelSignal>,
     ) -> Result<SendInfo> {
-        let endpoint_task = tokio::spawn(async {
+        let endpoint_cancel = cancel.clone();
+        let endpoint_task = tokio::spawn(async move {
             let endpoint = bind_endpoint().await?;
-            let _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await;
+            tokio::select! {
+                _ = endpoint_cancel.cancelled() => {}
+                _ = tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()) => {}
+            }
             anyhow::Ok(endpoint)
         });
 
@@ -402,71 +508,21 @@ impl ShareManager {
             .context("failed to open blob store")?
             .into();
 
-        let (entries, has_dir) = tokio::task::spawn_blocking(move || {
-            let mut entries: Vec<(String, PathBuf, u64)> = Vec::new();
-            let mut has_dir = false;
-            for path in &paths {
-                let abs = std::path::absolute(path)?;
-                let meta = std::fs::metadata(&abs).context("failed to stat selection")?;
-                if meta.is_dir() {
-                    has_dir = true;
-                    collect_dir(&abs, &file_name(&abs), &mut entries)?;
-                } else {
-                    entries.push((file_name(&abs), abs, meta.len()));
-                }
-            }
-            anyhow::Ok((entries, has_dir))
-        })
-        .await??;
-        anyhow::ensure!(!entries.is_empty(), "no files to send");
-
-        let files: Vec<FileMeta> = entries
-            .iter()
-            .map(|(name, _, size)| FileMeta {
-                name: name.clone(),
-                size: *size,
-            })
-            .collect();
-
-        let import_opts = |path: PathBuf| AddPathOptions {
-            path,
-            mode: ImportMode::TryReference,
-            format: BlobFormat::Raw,
+        let imported = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow::anyhow!(SEND_CANCELLED)),
+            res = import_selection(&store, paths) => res,
         };
-
-        let (ticket_hash, ticket_format) = if entries.len() == 1 && !has_dir {
-            let tag = store
-                .blobs()
-                .add_path_with_opts(import_opts(entries[0].1.clone()))
-                .await?;
-            (tag.hash, tag.format)
-        } else {
-            let limit = std::thread::available_parallelism().map_or(4, |n| n.get());
-            let semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
-            let mut imports = tokio::task::JoinSet::new();
-            for (idx, (_, abs, _)) in entries.iter().enumerate() {
-                let store = store.clone();
-                let semaphore = semaphore.clone();
-                let opts = import_opts(abs.clone());
-                imports.spawn(async move {
-                    let _permit = semaphore.acquire_owned().await?;
-                    let tag = store.blobs().add_path_with_opts(opts).await?;
-                    anyhow::Ok((idx, tag.hash))
-                });
+        let (files, ticket_hash, ticket_format) = match imported {
+            Ok(imported) => imported,
+            Err(err) => {
+                cancel.cancel();
+                if let Ok(Ok(endpoint)) = endpoint_task.await {
+                    endpoint.close().await;
+                }
+                shutdown_store(store).await;
+                return Err(err);
             }
-            let mut hashes: Vec<Option<Hash>> = vec![None; entries.len()];
-            while let Some(joined) = imports.join_next().await {
-                let (idx, hash) = joined??;
-                hashes[idx] = Some(hash);
-            }
-            let mut items: Vec<(String, Hash)> = Vec::with_capacity(entries.len());
-            for ((name, _, _), hash) in entries.iter().zip(hashes) {
-                items.push((name.clone(), hash.context("file import did not finish")?));
-            }
-            let collection = Collection::from_iter(items);
-            let tt = collection.store(&store).await?;
-            store.tags().create(tt.hash_and_format()).await?;
-            (tt.hash(), BlobFormat::HashSeq)
         };
 
         let endpoint = endpoint_task.await??;
@@ -493,6 +549,11 @@ impl ShareManager {
             current_end: 0,
             last_emit: Instant::now(),
         }));
+        // a collection is sent as its hash list and name list, then the files
+        let metadata_blobs = match ticket_format {
+            BlobFormat::HashSeq => 2,
+            BlobFormat::Raw => 0,
+        };
         let event_task = tokio::spawn(async move {
             let mut peer: Option<EndpointId> = None;
             let mut transferring = false;
@@ -523,6 +584,7 @@ impl ShareManager {
                         );
                         watch_send_request(
                             m.rx,
+                            metadata_blobs,
                             id_for_events.clone(),
                             events.clone(),
                             stop_for_events.clone(),
@@ -541,6 +603,7 @@ impl ShareManager {
                         );
                         watch_send_request(
                             m.rx,
+                            0,
                             id_for_events.clone(),
                             events.clone(),
                             stop_for_events.clone(),
@@ -610,7 +673,22 @@ impl ShareManager {
             stop,
             tasks: vec![event_task],
         };
-        let prev = self.active.lock().unwrap().insert(id, transfer);
+        let prev = {
+            let mut active = self.active.lock().unwrap();
+            // cancel() signals before it takes this lock, so one of the two sees the transfer
+            if cancel.is_cancelled() {
+                Err(transfer)
+            } else {
+                Ok(active.insert(id, transfer))
+            }
+        };
+        let prev = match prev {
+            Ok(prev) => prev,
+            Err(transfer) => {
+                transfer.shutdown().await;
+                anyhow::bail!(SEND_CANCELLED);
+            }
+        };
         if let Some(prev) = prev {
             tokio::spawn(prev.shutdown());
         }
@@ -694,6 +772,9 @@ impl ShareManager {
     }
 
     pub async fn cancel(&self, id: &str) {
+        if let Some(signal) = self.preparing.lock().unwrap().get(id) {
+            signal.cancel();
+        }
         let transfer = self.active.lock().unwrap().remove(id);
         if let Some(transfer) = transfer {
             transfer.shutdown().await;
@@ -764,7 +845,7 @@ async fn run_receive(
             shutdown_store(store).await;
             anyhow::bail!("cancelled");
         }
-        res = endpoint_builder().address_lookup(lookup).bind() => match res {
+        res = receive_endpoint_builder().address_lookup(lookup).bind() => match res {
             Ok(endpoint) => endpoint,
             Err(err) => {
                 shutdown_store(store).await;
@@ -2757,6 +2838,14 @@ fn try_rename_noreplace(src: &Path, dst: &Path) -> io::Result<RenameNoReplace> {
     }
 }
 
+fn flush_to_disk(file: &std::fs::File) -> io::Result<()> {
+    match file.sync_all() {
+        // some network shares cannot flush and must still be able to receive
+        Err(err) if err.kind() != io::ErrorKind::Unsupported => Err(err),
+        _ => Ok(()),
+    }
+}
+
 fn copy_reader_with_cancel(
     src: &mut std::fs::File,
     dst: &mut std::fs::File,
@@ -2829,6 +2918,7 @@ fn stage_payload_on_target_fs(
         .create_new(true)
         .open(&local_payload)?;
     copy_file_with_cancel(staged_path, &mut dst, cancel)?;
+    flush_to_disk(&dst)?;
     drop(dst);
     Ok((local_stage, local_payload))
 }
@@ -2954,6 +3044,13 @@ async fn publish_staged_files(
         if cancel.is_cancelled() {
             return Ok(false);
         }
+        for (staged_path, _) in &staged_entries {
+            if cancel.is_cancelled() {
+                return Ok(false);
+            }
+            // Windows only flushes a handle opened for writing
+            flush_to_disk(&std::fs::OpenOptions::new().write(true).open(staged_path)?)?;
+        }
         let mut created_dirs: HashSet<PathBuf> = HashSet::new();
         for (staged_path, target) in staged_entries {
             if cancel.is_cancelled() {
@@ -3002,11 +3099,7 @@ async fn export_hash_group(
         if cancel.as_deref().is_some_and(CancelSignal::is_cancelled) {
             anyhow::bail!("cancelled");
         }
-        let export = blobs.export_with_opts(ExportOptions {
-            hash,
-            mode: ExportMode::TryReference,
-            target: staged_path,
-        });
+        let export = export_staged_file(blobs, hash, staged_path);
         if let Some(cancel) = cancel.as_deref() {
             tokio::select! {
                 biased;
@@ -3018,6 +3111,21 @@ async fn export_hash_group(
         } else {
             export.await?;
         }
+    }
+    Ok(())
+}
+
+async fn export_staged_file(blobs: &Blobs, hash: Hash, target: PathBuf) -> Result<()> {
+    let export = |mode| {
+        blobs.export_with_opts(ExportOptions {
+            hash,
+            mode,
+            target: target.clone(),
+        })
+    };
+    // iroh-blobs 0.104 only copies on error 18, Windows reports another drive as 17
+    if export(ExportMode::TryReference).await.is_err() {
+        export(ExportMode::Copy).await?;
     }
     Ok(())
 }
@@ -3546,6 +3654,195 @@ mod tests {
         wait_until_gone(&data.join("recv-t2")).await;
         assert_eq!(files_under(receiving.path()), Vec::<PathBuf>::new());
         sender.cancel("t2").await;
+    }
+
+    #[tokio::test]
+    async fn sender_progress_counts_every_file_of_a_request() {
+        use iroh_blobs::provider::{
+            events::{TransferCompleted, TransferProgress, TransferStarted},
+            TransferStats,
+        };
+
+        let (updates, rx) = irpc::channel::mpsc::channel::<RequestUpdate>(1);
+        let (events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let tracker = Arc::new(Mutex::new(SendProgressTracker {
+            total: 200,
+            finished: 0,
+            current_end: 0,
+            last_emit: Instant::now(),
+        }));
+        watch_send_request(
+            rx,
+            2,
+            "t".to_string(),
+            events,
+            Arc::new(AtomicBool::new(false)),
+            tracker,
+        );
+
+        let started = |index, size| -> RequestUpdate {
+            let hash = Hash::EMPTY;
+            TransferStarted { index, hash, size }.into()
+        };
+        let sent = |end_offset| -> RequestUpdate { TransferProgress { end_offset }.into() };
+        let completed: RequestUpdate = TransferCompleted {
+            stats: Box::new(TransferStats {
+                payload_bytes_sent: 96 + 50 + 200,
+                other_bytes_sent: 0,
+                other_bytes_read: 0,
+                duration: Duration::ZERO,
+            }),
+        }
+        .into();
+        let steps = [
+            (started(0, 96), 0),
+            (sent(96), 0),
+            (started(1, 50), 0),
+            (sent(50), 0),
+            (started(2, 100), 0),
+            (sent(100), 100),
+            (started(3, 100), 100),
+            (sent(60), 160),
+            (completed, 200),
+        ];
+        for (step, (update, expected)) in steps.into_iter().enumerate() {
+            tokio::time::sleep(PROGRESS_EMIT_INTERVAL).await;
+            updates.send(update).await.unwrap();
+            let envelope = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+                .await
+                .expect("no progress event")
+                .unwrap();
+            let ShareEvent::Progress { transferred, .. } = envelope.event else {
+                panic!("{envelope:?}");
+            };
+            assert_eq!(transferred, expected, "step {step}");
+        }
+    }
+
+    // a stalled client sends no ACKs or new credit, so only the initial windows carry data
+    #[tokio::test]
+    async fn the_receive_window_holds_a_fast_long_path() {
+        const ALPN: &[u8] = b"risuko-share-window-test";
+        const PAYLOAD: usize = 3 << 20;
+        let server = bind_endpoint().await.unwrap();
+        server.set_alpns(vec![ALPN.to_vec()]);
+        let addr = direct_addr(&server).await;
+
+        let (asked_tx, asked_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let endpoint = receive_endpoint_builder().bind().await.unwrap();
+                let conn = endpoint.connect(addr, ALPN).await.unwrap();
+                let (mut send, _recv) = conn.open_bi().await.unwrap();
+                send.write_all(b"?").await.unwrap();
+                asked_rx.await.unwrap();
+                let _ = release_rx.recv();
+            });
+        });
+
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        recv.read_exact(&mut [0u8; 1]).await.unwrap();
+        asked_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let written =
+            tokio::time::timeout(Duration::from_secs(10), send.write_all(&vec![0u8; PAYLOAD]))
+                .await;
+        release_tx.send(()).unwrap();
+        client.join().unwrap();
+        written.expect("the window is too small").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_copies_when_the_store_file_cannot_be_renamed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let blobs_dir = dir.path().join("store");
+        let store: Store = FsStore::load(&blobs_dir).await.unwrap().into();
+        let payload = vec![0xCDu8; 32 * 1024];
+        let src = dir.path().join("src.bin");
+        std::fs::write(&src, &payload).unwrap();
+        let added = store
+            .blobs()
+            .add_path_with_opts(AddPathOptions {
+                path: src,
+                mode: ImportMode::Copy,
+                format: BlobFormat::Raw,
+            })
+            .await
+            .unwrap();
+        store.wait_idle().await.unwrap();
+
+        let owned = blobs_dir.join("data");
+        let locked = std::fs::Permissions::from_mode(0o500);
+        std::fs::set_permissions(&owned, locked).unwrap();
+        let target = dir.path().join("out.bin");
+        let result =
+            export_staged_groups(&store, vec![(added.hash, target.clone())], 1, None).await;
+        std::fs::set_permissions(&owned, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = store.shutdown().await;
+
+        result.unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_published_when_a_staged_file_cannot_be_flushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        std::fs::write(&staged, b"payload").unwrap();
+        let first = dir.path().join("first.bin");
+        let entries = vec![
+            (staged, first.clone()),
+            (dir.path().join("missing"), dir.path().join("second.bin")),
+        ];
+
+        let cancel = Arc::new(CancelSignal::new());
+        let result = publish_staged_files(entries, "flush".to_string(), None, cancel).await;
+
+        assert!(result.is_err());
+        assert!(!first.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_preparing_send_stops_the_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let big = dir.path().join("big.bin");
+        // sparse, and far too large to hash within the time limit
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(64 << 30)
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let manager = Arc::new(ShareManager::new(data.clone(), tx));
+        let send = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.start_send("prep".to_string(), vec![big]).await }
+        });
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!send.is_finished());
+        manager.cancel("prep").await;
+
+        let err = tokio::time::timeout(Duration::from_secs(4), send)
+            .await
+            .expect("send kept preparing")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Share cancelled");
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        assert!(manager.active.lock().unwrap().is_empty());
+        assert!(manager.preparing.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -1455,10 +1455,10 @@ fn transfer_progress_text(tr: &ShareTransfer) -> String {
 }
 
 fn transfer_title(tr: &ShareTransfer, t: &I18n) -> String {
-    match tr.files.as_slice() {
-        [] => t.t("share.untitled"),
-        [only] => only.name.clone(),
-        many => t.t_args("share.n-files", &[("count", &many.len().to_string())]),
+    match (&tr.first_file, tr.file_count) {
+        (None, _) => t.t("share.untitled"),
+        (Some(only), 1) => only.clone(),
+        (Some(_), count) => t.t_args("share.n-files", &[("count", &count.to_string())]),
     }
 }
 
