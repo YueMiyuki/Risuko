@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::Hsla;
@@ -7,7 +8,7 @@ use risuko_core::engine::task::UsenetRepairFailure;
 use risuko_core::runtime_policies::parse_u64;
 use risuko_core::utils::format::{build_magnet_link, format_local_datetime};
 use risuko_core::utils::speed_limit::EngineMode;
-use risuko_core::{RisukoCore, TaskDetailSnapshot, TaskSortBy, TaskViewFilter};
+use risuko_core::{RisukoCore, TaskDetailSnapshot, TaskListSnapshot, TaskSortBy, TaskViewFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -265,9 +266,14 @@ pub struct TaskItem {
     pub ed2k_kad: Option<Ed2kKadInfo>,
     pub split_progress: Vec<(String, u8)>,
     pub has_multi_chunk: bool,
-    pub files: Vec<TaskFile>,
+    pub files: Arc<[TaskFile]>,
     pub mirrors: Vec<MirrorItem>,
     pub trackers: Vec<String>,
+}
+
+pub fn parse_snapshot(mut snap: TaskListSnapshot) -> (TaskListSnapshot, Vec<TaskItem>) {
+    let tasks = std::mem::take(&mut snap.tasks);
+    (snap, tasks.iter().map(TaskItem::from_value).collect())
 }
 
 impl TaskItem {
@@ -332,7 +338,7 @@ impl TaskItem {
             ed2k_kad: parse_ed2k_kad(v),
             split_progress,
             has_multi_chunk,
-            files,
+            files: files.into(),
             mirrors: parse_mirrors(v),
             trackers: parse_trackers(bt),
         }

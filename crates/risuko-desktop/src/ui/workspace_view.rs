@@ -47,8 +47,8 @@ use super::dialogs::schedule::{MissedScheduleDialogView, ScheduleDialogView};
 use super::health_view::HealthView;
 use super::log_inspector::LogInspectorView;
 use super::model::{
-    AppMenuMode, BackgroundRefreshMode, DeleteConfirm, DesktopConfig, SidebarLayout,
-    SpeedometerMode, TaskItem, TaskStatus, TaskToggleOp, TaskViewState,
+    parse_snapshot, AppMenuMode, BackgroundRefreshMode, DeleteConfirm, DesktopConfig,
+    SidebarLayout, SpeedometerMode, TaskItem, TaskStatus, TaskToggleOp, TaskViewState,
 };
 use super::motion::{modal_presence, overlay_opacity, page_swap};
 use super::preferences_view::{PreferencesCallbacks, PreferencesView};
@@ -210,6 +210,8 @@ pub struct WorkspaceView {
     filter: TaskViewFilter,
     tasks_criteria: TaskListCriteria,
     refresh_seq: u64,
+    refresh_running: Option<u64>,
+    reordered_at: u64,
     last_top_pill_y: f32,
     last_bottom_pill_y: f32,
     selected_tag: Option<String>,
@@ -477,6 +479,8 @@ impl WorkspaceView {
             sort_dir: init.criteria.sort_dir,
             tasks_criteria: init.criteria,
             refresh_seq: 0,
+            refresh_running: None,
+            reordered_at: 0,
             last_top_pill_y: 0.0,
             last_bottom_pill_y: 0.0,
             page: init.page,
@@ -812,7 +816,7 @@ impl WorkspaceView {
                 .read_with(cx, |ws, _| {
                     let ms = 1500u64
                         .saturating_sub(80u64.saturating_mul(ws.counts.active as u64))
-                        .clamp(800, 6000);
+                        .clamp(1000, 6000);
                     Duration::from_millis(ms)
                 })
                 .unwrap_or(Duration::from_secs(2));
@@ -840,7 +844,13 @@ impl WorkspaceView {
 
     pub fn refresh_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
-        let seq = self.refresh_seq;
+        if self.refresh_running.is_none() {
+            self.query_tasks(window, cx);
+        }
+    }
+
+    fn query_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_running = Some(self.refresh_seq);
         let criteria = self.current_criteria(cx);
         let filter = criteria.filter;
         let query = criteria.query.clone();
@@ -853,15 +863,21 @@ impl WorkspaceView {
             move |core| async move {
                 core.list_tasks(filter, &query, &tag, sort_by, sort_desc)
                     .await
+                    .map(parse_snapshot)
             },
             window,
             cx,
             move |ws, res, w, cx| {
-                if ws.refresh_seq != seq {
+                let Some(seq) = ws.refresh_running.take() else {
                     return;
+                };
+                // Shown even if newer requests wait, or steady events would starve the list
+                let current = ws.current_criteria(cx) == criteria;
+                if !current || ws.refresh_seq != seq {
+                    ws.query_tasks(w, cx);
                 }
-                if let Ok(snap) = res {
-                    ws.tasks = snap.tasks.iter().map(TaskItem::from_value).collect();
+                if let Some((snap, tasks)) = res.ok().filter(|_| current && seq > ws.reordered_at) {
+                    ws.tasks = tasks;
                     ws.tab_bytes = TabByteTotals {
                         total: snap.tab_total_bytes,
                         completed: snap.tab_completed_bytes,
@@ -2119,6 +2135,8 @@ impl WorkspaceView {
             rest.extend(moved);
         }
         self.tasks = rest;
+        // A list read before this move would put the row back for a moment
+        self.reordered_at = self.refresh_seq;
         cx.notify();
         spawn_core_result(
             &self.core,
@@ -3638,7 +3656,7 @@ fn push_error_toast(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -3656,7 +3674,7 @@ mod tests {
 
     use super::WorkspaceView;
 
-    fn open_test_workspace(
+    pub(crate) fn open_test_workspace(
         cx: &mut TestAppContext,
     ) -> (
         tempfile::TempDir,
@@ -3731,8 +3749,137 @@ mod tests {
         .expect("emit active stat");
     }
 
+    static ENGINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn lock_engine() -> std::sync::MutexGuard<'static, ()> {
+        ENGINE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn settle_tasks(cx: &mut TestAppContext, view: &Entity<WorkspaceView>) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if cx.update(|cx| view.read(cx).refresh_running.is_none()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the task list refresh never finished");
+    }
+
+    fn request_refresh(
+        cx: &mut TestAppContext,
+        handle: AnyWindowHandle,
+        view: &Entity<WorkspaceView>,
+    ) -> (Option<u64>, u64) {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |ws, cx| {
+                ws.refresh_tasks(window, cx);
+                (ws.refresh_running, ws.refresh_seq)
+            })
+        })
+        .expect("refresh tasks")
+    }
+
+    #[gpui_kit::test]
+    fn refreshes_share_one_query_and_always_run_a_trailing_one(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, _core, handle, view) = open_test_workspace(cx);
+        settle_tasks(cx, &view);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = seen.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe(&view, move |view, cx| {
+                log.borrow_mut().push(view.read(cx).refresh_running);
+            })
+        });
+
+        let (running, first) = request_refresh(cx, handle, &view);
+        assert_eq!(running, Some(first));
+        let (running, second) = request_refresh(cx, handle, &view);
+        assert_eq!(running, Some(first), "a second query started");
+
+        settle_tasks(cx, &view);
+        assert!(seen.borrow().contains(&Some(second)), "no trailing query");
+    }
+
+    #[gpui_kit::test]
+    fn a_list_read_before_a_row_move_is_not_shown_after_it(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (dir, core, handle, view) = open_test_workspace(cx);
+        let options = json!({ "pause": "true", "dir": dir.path() });
+        let c = core.clone();
+        core.runtime_handle()
+            .block_on(async move {
+                let uris = ["first", "second"].map(|n| format!("http://127.0.0.1:9/{n}.bin"));
+                c.add_uri(uris.into(), None, Some(options)).await
+            })
+            .expect("add paused tasks");
+        request_refresh(cx, handle, &view);
+        settle_tasks(cx, &view);
+        let gids: Vec<String> = cx.update(|cx| {
+            let tasks = &view.read(cx).tasks;
+            tasks.iter().map(|t| t.gid.clone()).collect()
+        });
+        assert_eq!(gids.len(), 2);
+
+        request_refresh(cx, handle, &view);
+        // Lets that query read the old order
+        std::thread::sleep(Duration::from_millis(300));
+        let heads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = heads.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe(&view, move |view, cx| {
+                let head = view.read(cx).tasks.first().map(|t| t.gid.clone());
+                log.borrow_mut().push(head);
+            })
+        });
+        let mv = crate::ui::action::TaskMove {
+            gids: vec![gids[0].clone()],
+            target: gids[1].clone(),
+            after: true,
+        };
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |ws, cx| ws.run_move_task(mv, window, cx));
+        })
+        .expect("move task");
+        std::thread::sleep(Duration::from_millis(300));
+        settle_tasks(cx, &view);
+        let heads = heads.borrow();
+        assert!(!heads.is_empty());
+        assert!(
+            heads.iter().all(|head| head.as_ref() == Some(&gids[1])),
+            "{heads:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn many_active_tasks_are_polled_once_a_second(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, _core, handle, view) = open_test_workspace(cx);
+        settle_tasks(cx, &view);
+        let mut vcx = VisualTestContext::from_window(handle, cx);
+        vcx.update(|window, _| window.activate_window());
+        settle_tasks(&mut vcx, &view);
+        vcx.update(|window, cx| {
+            view.update(cx, |ws, cx| {
+                ws.apply_global_stat(0, 0, [20, 0, 0, 0, 0, 0], window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let seq = vcx.update(|_, cx| view.read(cx).refresh_seq);
+        vcx.executor().advance_clock(Duration::from_millis(900));
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| view.read(cx).refresh_seq), seq);
+        vcx.executor().advance_clock(Duration::from_millis(200));
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| view.read(cx).refresh_seq), seq + 1);
+    }
+
     #[gpui_kit::test]
     fn active_poll_respects_background_refresh_mode_and_window_visibility(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
         let (_dir, core, handle, view) = open_test_workspace(cx);
         let mut vcx = VisualTestContext::from_window(handle, cx);
 

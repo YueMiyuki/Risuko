@@ -6,10 +6,10 @@ use gpui_kit::base::motion::{transition, Presence, PresenceSample, Transition, T
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, radians, relative, size, Animation, AnimationExt as _, AnyElement, App,
-    AvailableSpace, Bounds, ContentMask, Display, Div, Element, ElementId, FlexDirection,
+    div, px, radians, relative, size, svg, Animation, AnimationExt as _, AnyElement, App,
+    AvailableSpace, Bounds, ContentMask, Display, Div, Easing, Element, ElementId, FlexDirection,
     GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, ParentElement as _, Pixels,
-    Style, Styled, Transformation, Window,
+    Style, Styled, TimedTransformation, Transformation, Window,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,26 +240,32 @@ pub fn modal_presence(
     inline_presence(id, open, 180, 140, window, cx)
 }
 
-pub fn pulsing_dot(
-    dot: Div,
-    id: impl Into<ElementId>,
-    active_transfer: bool,
-    cx: &App,
-) -> gpui_kit::AnyElement {
+const DOT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><circle cx="4" cy="4" r="4"/></svg>"#;
+
+pub fn pulsing_dot(color: Hsla, active_transfer: bool, cx: &App) -> gpui_kit::AnyElement {
     if !active_transfer || cx.reduce_motion() {
-        return dot.into_any_element();
+        return div()
+            .size(px(8.))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(color)
+            .into_any_element();
     }
-    dot.with_animation(
-        id,
-        Animation::new(Duration::from_secs(2))
-            .repeat_synced()
-            .with_easing({
-                let ease = cubic_bezier(0.42, 0., 0.58, 1.);
-                move |p| 1. - 0.5 * ease(1. - (2. * p - 1.).abs())
-            }),
-        |el, delta| el.opacity(delta),
-    )
-    .into_any_element()
+    // A timed SVG moves in the built scene, so the pulse never re-renders the window
+    svg()
+        .data(DOT_SVG)
+        .size(px(8.))
+        .flex_shrink_0()
+        .text_color(color)
+        .with_timed_transformation(
+            TimedTransformation::new(Duration::from_secs(2))
+                .from(Transformation::alpha(1.0))
+                .to(Transformation::alpha(0.5))
+                .alternate()
+                .with_alpha_easing(Easing::EaseInOut)
+                .with_max_fps(20.),
+        )
+        .into_any_element()
 }
 
 pub fn spinning_icon(
@@ -273,9 +279,12 @@ pub fn spinning_icon(
     if cx.reduce_motion() {
         return base.into_any_element();
     }
+    // 22 steps per turn stays under 30 frames a second, and the shared clock lines up every spinner
     base.with_animation(
         id,
-        Animation::new(Duration::from_millis(750)).repeat(),
+        Animation::new(Duration::from_millis(750))
+            .repeat_synced()
+            .with_steps(22),
         |ic, delta| ic.rotate(radians(delta * std::f32::consts::TAU)),
     )
     .into_any_element()
@@ -431,5 +440,67 @@ impl Element for SmoothHeight {
         } else {
             self.child.paint(window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::{Context, Render, TestAppContext};
+
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Moving {
+        Dot,
+        Spinners,
+    }
+
+    struct Probe {
+        moving: Moving,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let spinner =
+                |id| spinning_icon(IconName::LoaderCircle, px(12.), gpui_kit::red(), id, cx);
+            match self.moving {
+                Moving::Dot => div().child(pulsing_dot(gpui_kit::red(), true, cx)),
+                Moving::Spinners => div().child(spinner("first")).child(spinner("second")),
+            }
+        }
+    }
+
+    fn renders_in_one_second_at_120hz(cx: &mut TestAppContext, moving: Moving) -> usize {
+        cx.update(gpui_kit::init);
+        let renders = Rc::new(Cell::new(0));
+        let counter = renders.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Probe {
+            moving,
+            renders: counter,
+        });
+        cx.run_until_parked();
+        let mounted = renders.get();
+        for _ in 0..120 {
+            cx.executor().advance_clock(Duration::from_micros(8_333));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        renders.get() - mounted
+    }
+
+    #[gpui_kit::test]
+    fn the_pulsing_dot_never_renders_its_view_again(cx: &mut TestAppContext) {
+        assert_eq!(renders_in_one_second_at_120hz(cx, Moving::Dot), 0);
+    }
+
+    #[gpui_kit::test]
+    fn spinners_share_at_most_thirty_frames_a_second(cx: &mut TestAppContext) {
+        let renders = renders_in_one_second_at_120hz(cx, Moving::Spinners);
+        assert!((20..=30).contains(&renders), "{renders} renders");
     }
 }

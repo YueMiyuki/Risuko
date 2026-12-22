@@ -5,16 +5,17 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::MotionReveal;
+use gpui_kit::base::ScrollBounce;
 use gpui_kit::base::{ElementExt as _, LogicalStyledExt as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, point, px, AnyElement, App, AppContext as _, BoxShadow, Div, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, Orientation, ParentElement as _, Pixels,
-    Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled, TestSupportExt as _,
-    Window,
+    div, hsla, point, px, uniform_list, AnyElement, App, AppContext as _, BoxShadow, Div,
+    FocusHandle, Hsla, InteractiveElement as _, IntoElement, MouseButton, Orientation,
+    ParentElement as _, Pixels, Role, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled, TestSupportExt as _, UniformListScrollHandle, Window,
 };
 use risuko_core::i18n::{ltr_value, I18n};
 use risuko_core::utils::format::{
@@ -34,6 +35,8 @@ use super::{icon_button, TaskDensity};
 
 const HANDLE_SIZE: Pixels = px(16.);
 const HEADER_HEIGHT: Pixels = px(20.);
+const BT_FILES_HEIGHT: Pixels = px(168.);
+const VIRTUAL_FILES_ABOVE: usize = 60;
 
 #[derive(Clone)]
 pub(super) struct DraggedTasks {
@@ -513,6 +516,7 @@ fn render_bt_file_row(
                 .child(
                     div()
                         .id(SharedString::from(format!("bt-file-lbl-{gid}-{}", f.index)))
+                        .test_support()
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -520,7 +524,7 @@ fn render_bt_file_row(
                         .when(done, |el| el.opacity(0.7))
                         .tooltip(move |w, cx| Tooltip::new(path_tip.clone()).build(w, cx))
                         .tooltip_show_delay(Duration::from_millis(300))
-                        .child(f.name.clone()),
+                        .child(f.name.replace(['\r', '\n'], " ")),
                 )
                 .child(
                     div()
@@ -603,12 +607,17 @@ fn render_bt_files(
     );
     if sample.should_render() {
         let loc = t.locale();
+        let opacity = sample.progress.clamp(0.0, 1.0);
+        if selected_files.len() > VIRTUAL_FILES_ABOVE {
+            let list = render_virtual_bt_files(task, loc, palette, window, cx);
+            return Some(wrap.child(list.opacity(opacity)));
+        }
         let mut list = v_flex()
             .id(SharedString::from(format!("bt-files-list-{}", task.gid)))
             .ps(inset::CARD, cx)
-            .max_h(px(168.))
+            .max_h(BT_FILES_HEIGHT)
             .gap(gap::PEER)
-            .opacity(sample.progress.clamp(0.0, 1.0));
+            .opacity(opacity);
         for f in selected_files {
             list = list.child(render_bt_file_row(
                 &task.gid,
@@ -622,6 +631,66 @@ fn render_bt_files(
         wrap = wrap.child(list.overflow_y_scrollbar());
     }
     Some(wrap)
+}
+
+fn render_virtual_bt_files(
+    task: &TaskItem,
+    loc: &str,
+    palette: RisukoPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let scroll = window
+        .use_keyed_state(
+            SharedString::from(format!("bt-files-scroll-{}", task.gid)),
+            cx,
+            |_, _| UniformListScrollHandle::new(),
+        )
+        .read(cx)
+        .clone();
+    let selected: Vec<usize> = (0..task.files.len())
+        .filter(|&i| task.files.get(i).is_some_and(|f| f.selected))
+        .collect();
+    let (gid, files, status) = (task.gid.clone(), task.files.clone(), task.status.clone());
+    let loc = loc.to_owned();
+    let list = uniform_list(
+        SharedString::from(format!("bt-files-list-{}", task.gid)),
+        selected.len(),
+        move |range, _, cx| {
+            selected
+                .get(range)
+                .into_iter()
+                .flatten()
+                .filter_map(|&i| files.get(i))
+                .map(|f| {
+                    // Every row must be as tall as the first, so no line may wrap
+                    div()
+                        .w_full()
+                        .pb(gap::PEER)
+                        .whitespace_nowrap()
+                        .child(render_bt_file_row(&gid, f, &status, &loc, palette, cx))
+                })
+                .collect()
+        },
+    );
+    // The list ends one gap lower than the box, which hides the gap after the last file
+    div()
+        .h(BT_FILES_HEIGHT)
+        .relative()
+        .overflow_hidden()
+        .child(ScrollBounce::new(
+            // Also keeps the wheel from scrolling the task list underneath
+            SharedString::from(format!("bt-files-bounce-{}", task.gid)),
+            &scroll,
+            list.track_scroll(&scroll)
+                .absolute()
+                .top_0()
+                .bottom(-gap::PEER)
+                .left_0()
+                .right_0()
+                .ps(inset::CARD, cx),
+        ))
+        .vertical_scrollbar(&scroll)
 }
 
 fn render_drag_handle(
@@ -722,16 +791,7 @@ fn task_display_name(task: &TaskItem, t: &I18n) -> SharedString {
 }
 
 fn render_row_dot(task: &TaskItem, pulse: bool, palette: RisukoPalette, cx: &App) -> AnyElement {
-    pulsing_dot(
-        div()
-            .size(px(8.))
-            .rounded_full()
-            .flex_shrink_0()
-            .bg(task.status.dot_color(&palette)),
-        SharedString::from(format!("dot-{}", task.gid)),
-        pulse,
-        cx,
-    )
+    pulsing_dot(task.status.dot_color(&palette), pulse, cx)
 }
 
 fn row_title(name: SharedString, palette: RisukoPalette) -> Div {
@@ -1314,11 +1374,21 @@ pub fn render_task_row(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::rc::Rc;
 
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        div, point, px, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+        Render, ScrollDelta, SharedString, StatefulInteractiveElement as _, Styled as _,
+        TestAppContext, Window,
+    };
+    use risuko_core::i18n::I18n;
     use serde_json::json;
 
-    use super::ReorderPage;
+    use super::{render_bt_files, ReorderPage, VIRTUAL_FILES_ABOVE};
+    use crate::ui::action::Dispatch;
     use crate::ui::model::TaskItem;
+    use crate::ui::theme::RisukoPalette;
 
     fn task(gid: &str, status: &str) -> TaskItem {
         TaskItem::from_value(&json!({
@@ -1326,6 +1396,71 @@ mod tests {
             "status": status,
             "files": [{ "path": format!("/dl/{gid}.bin"), "length": "10", "completedLength": "5" }]
         }))
+    }
+
+    struct Files(TaskItem);
+
+    impl Render for Files {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = RisukoPalette::current(cx);
+            let dispatch: Dispatch = Rc::new(|_, _, _| {});
+            let t = I18n::new("en-US");
+            let files = render_bt_files(&self.0, false, &t, palette, &dispatch, window, cx);
+            // The task list scrolls around the file list and must stay still
+            div()
+                .id("outer")
+                .w(px(600.))
+                .h(px(400.))
+                .overflow_y_scroll()
+                .children(files)
+                .child(div().h(px(1000.)))
+        }
+    }
+
+    fn file_row_tops(cx: &mut TestAppContext, count: usize) -> (Pixels, Pixels, Pixels) {
+        let files: Vec<_> = (1..=count)
+            .map(|i| json!({ "index": i, "path": format!("/dl/{i}.bin"), "length": "10" }))
+            .collect();
+        let task = TaskItem::from_value(&json!({
+            "gid": "g",
+            "status": "active",
+            "bittorrent": {},
+            "files": files
+        }));
+        let (_, cx) = cx.add_window_view(|_, _| Files(task));
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let top = |window: &Window, i: usize| {
+                let label = window.try_find(SharedString::from(format!("bt-file-lbl-g-{i}")));
+                label.map(|label| label.bounds().top())
+            };
+            let first = top(window, 1).expect("first file");
+            let second = top(window, 2).expect("second file");
+            assert_eq!(
+                top(window, count).is_some(),
+                count <= VIRTUAL_FILES_ABOVE,
+                "only a long list leaves rows out"
+            );
+            window.scroll(
+                "bt-file-lbl-g-1",
+                ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+                cx,
+            );
+            window.render_frame(cx);
+            (first, second, top(window, count).expect("last file"))
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_long_file_list_looks_like_a_short_one_and_builds_only_what_shows(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        assert_eq!(
+            file_row_tops(cx, VIRTUAL_FILES_ABOVE),
+            file_row_tops(cx, VIRTUAL_FILES_ABOVE + 1)
+        );
     }
 
     #[test]

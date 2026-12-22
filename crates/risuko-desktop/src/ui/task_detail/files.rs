@@ -161,10 +161,11 @@ fn render_files_toolbar(
     palette: RisukoPalette,
     cx: &mut Context<TaskDetailPanel>,
 ) -> Div {
+    let all = selected_files.len() == task.files.len();
     let sel_total: u64 = task
         .files
         .iter()
-        .filter(|f| selected_files.contains(&f.index))
+        .filter(|f| all || selected_files.contains(&f.index))
         .map(|f| f.length)
         .sum();
     let summary = t.t_args(
@@ -239,9 +240,7 @@ pub(super) fn render_files(
     palette: RisukoPalette,
     cx: &mut Context<TaskDetailPanel>,
 ) -> Div {
-    let all_selected =
-        !task.files.is_empty() && task.files.iter().all(|f| selected_files.contains(&f.index));
-    let all_indices: Vec<usize> = task.files.iter().map(|f| f.index).collect();
+    let all_selected = !task.files.is_empty() && selected_files.len() == task.files.len();
 
     let header = h_flex()
         .flex_row_dir(cx)
@@ -259,7 +258,10 @@ pub(super) fn render_files(
                 .checked(all_selected)
                 .on_click(cx.listener(move |this, val: &bool, _, cx| {
                     if *val {
-                        this.selected_files = all_indices.iter().copied().collect();
+                        if let Some(model) = &this.model {
+                            this.selected_files =
+                                model.task.files.iter().map(|f| f.index).collect();
+                        }
                     } else {
                         this.selected_files.clear();
                     }
@@ -323,7 +325,7 @@ pub(super) fn render_files(
             .into_any_element()
     } else {
         let mut list = v_flex().gap(gap::BOUND);
-        for f in &task.files {
+        for f in task.files.iter() {
             list = list.child(render_file_row(
                 f,
                 selected_files.contains(&f.index),

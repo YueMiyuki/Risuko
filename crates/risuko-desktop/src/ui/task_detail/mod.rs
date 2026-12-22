@@ -237,23 +237,34 @@ impl TaskDetailPanel {
             return;
         }
         self.refresh_seq = self.refresh_seq.wrapping_add(1);
-        let seq = self.refresh_seq;
-        self.pending_refresh = Some(seq);
+        if self.pending_refresh.is_none() {
+            self.query_detail(window, cx);
+        }
+    }
+
+    fn query_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_refresh = Some(self.refresh_seq);
         let gid = self.gid.clone();
         let include_peers = self.tab == DetailTab::Peers;
         spawn_core_outcome(
             &self.core,
-            move |c| async move { c.task_detail_with_scopes(&gid, include_peers, false).await },
+            move |c| async move {
+                c.task_detail_with_scopes(&gid, include_peers, false)
+                    .await
+                    .map(TaskDetailModel::from)
+            },
             window,
             cx,
             move |p, res, w, cx| {
-                if p.refresh_seq != seq || p.closed {
+                let superseded = p.pending_refresh.take() != Some(p.refresh_seq);
+                if p.closed {
                     return;
                 }
-                p.pending_refresh = None;
+                if superseded {
+                    p.query_detail(w, cx);
+                }
                 match res {
-                    CoreOutcome::Ok(snap) => {
-                        let model = TaskDetailModel::from(snap);
+                    CoreOutcome::Ok(model) => {
                         let dirty = p.selected_files != p.initial_files;
                         let count_changed = model.task.files.len() != p.last_file_count;
                         if p.model.is_none() || (!dirty && count_changed) {
@@ -271,14 +282,14 @@ impl TaskDetailPanel {
                         p.ensure_active_poll(w, cx);
                         cx.notify();
                     }
-                    CoreOutcome::Cancelled => cx.notify(),
-                    CoreOutcome::Err(e) => {
+                    CoreOutcome::Err(e) if !superseded => {
                         toast::error(e, w, cx);
                         p.model = None;
                         p.stop_polling();
                         (p.on_close)(w, cx);
                         cx.notify();
                     }
+                    CoreOutcome::Err(_) | CoreOutcome::Cancelled => cx.notify(),
                 }
             },
         );
@@ -832,5 +843,86 @@ impl Render for TaskDetailPanel {
                     .border_color(palette.border)
                     .child(self.render_footer(&t, palette, cx)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use serde_json::json;
+
+    use super::TaskDetailPanel;
+    use crate::ui::workspace_view::tests::{lock_engine, open_test_workspace};
+
+    #[gpui_kit::test]
+    fn refreshes_share_one_query_and_always_run_a_trailing_one(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (dir, core, handle, _) = open_test_workspace(cx);
+        let options = json!({ "pause": "true", "dir": dir.path() });
+        let c = core.clone();
+        let gids = core
+            .runtime_handle()
+            .block_on(async move {
+                let uris = vec!["http://127.0.0.1:9/file.bin".into()];
+                c.add_uri(uris, None, Some(options)).await
+            })
+            .expect("add paused task");
+        let panel = cx
+            .update_window(handle, |_, window, cx| {
+                cx.new(|cx| {
+                    let dispatch = Rc::new(|_, _: &mut _, _: &mut _| {});
+                    let (core, gid) = (core.clone(), gids[0].clone());
+                    TaskDetailPanel::new(
+                        core,
+                        gid,
+                        None,
+                        dispatch,
+                        window,
+                        cx,
+                        |_, _| {},
+                        |_, _| {},
+                    )
+                })
+            })
+            .expect("open panel");
+        let settle = |cx: &mut TestAppContext| {
+            for _ in 0..500 {
+                cx.run_until_parked();
+                if cx.update(|cx| panel.read(cx).pending_refresh.is_none()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the detail refresh never finished");
+        };
+        settle(cx);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        let _watch = cx.update(|cx| {
+            cx.observe(&panel, move |panel, cx| {
+                log.borrow_mut().push(panel.read(cx).pending_refresh);
+            })
+        });
+        let refresh = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                panel.update(cx, |p, cx| {
+                    p.refresh(window, cx);
+                    (p.pending_refresh, p.refresh_seq)
+                })
+            })
+            .expect("refresh panel")
+        };
+
+        let (pending, first) = refresh(cx);
+        assert_eq!(pending, Some(first));
+        let (pending, second) = refresh(cx);
+        assert_eq!(pending, Some(first), "a second query started");
+
+        settle(cx);
+        assert!(seen.borrow().contains(&Some(second)), "no trailing query");
     }
 }
