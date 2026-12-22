@@ -2062,3 +2062,98 @@ impl Render for AddTaskView {
             .test_support()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Entity, Pixels, TestAppContext, VisualTestContext};
+    use risuko_core::paths::AppPaths;
+
+    use super::*;
+
+    fn preview_of(files: usize) -> FilePreview {
+        let mut preview = FilePreview::default();
+        for index in 1..=files {
+            let name = format!("file-{index}.bin");
+            preview
+                .files
+                .push(FlatFileRow::from_parts(index, name.clone(), name, 1));
+            preview.selected.insert(index);
+        }
+        preview
+    }
+
+    fn queue_torrent(view: &Entity<AddTaskView>, files: usize, cx: &mut VisualTestContext) {
+        view.update(cx, |v, cx| {
+            v.items.clear();
+            v.items.push(QueuedItem {
+                id: 7,
+                label: "files.torrent".to_string(),
+                expanded: true,
+                status: ItemStatus::Pending,
+                error: None,
+                kind: QueuedKind::File {
+                    path: "files.torrent".to_string(),
+                    file_kind: FileBatchKind::Torrent,
+                    preview: preview_of(files),
+                },
+            });
+            cx.notify();
+        });
+    }
+
+    fn selector_state(view: &Entity<AddTaskView>, cx: &mut VisualTestContext) -> (usize, Pixels) {
+        view.update(cx, |v, _| {
+            let mut state = (0, gpui_kit::px(0.));
+            v.with_preview_mut(7, |p| {
+                let height = p.scroll.0.borrow().base_handle.bounds().size.height;
+                state = (p.selected.len(), height);
+            });
+            state
+        })
+    }
+
+    #[gpui_kit::test]
+    fn flat_file_selector_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(dir.path().to_path_buf()), false)
+                .expect("boot core");
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            AddTaskView::new(core, AddTaskTab::Links, None, window, cx, |_, _, _| {})
+        });
+        let row = |index: usize| SharedString::from(format!("add-tfile-7-{index}"));
+
+        queue_torrent(&view, 5000, cx);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let first = window.try_find(row(1)).expect("first row").bounds();
+            let second = window.try_find(row(2)).expect("second row").bounds();
+            assert!(second.top() > first.bottom(), "{first:?} {second:?}");
+            assert!(window.try_find(row(100)).is_none());
+            assert!(window.try_find(row(5000)).is_none());
+
+            window.click(row(1), cx);
+        });
+        let (selected, height) = selector_state(&view, cx);
+        assert_eq!(selected, 4999);
+        assert_eq!(height, gpui_kit::px(160.));
+
+        queue_torrent(&view, 2, cx);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(row(2)).is_some());
+        });
+        let (_, height) = selector_state(&view, cx);
+        assert!(
+            height > gpui_kit::px(20.) && height < gpui_kit::px(80.),
+            "{height:?}"
+        );
+    }
+}

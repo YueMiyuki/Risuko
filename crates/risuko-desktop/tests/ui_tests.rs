@@ -18,13 +18,14 @@ use risuko_core::theme::{
     LightColorScheme,
 };
 use risuko_core::RisukoCore;
-use risuko_desktop::shell::windows::WindowRegistry;
+use risuko_desktop::shell::windows::{WindowRegistry, WorkspaceSavedState};
 use risuko_desktop::shell::ShellBus;
 use risuko_desktop::ui::clip_prompt_view::ClipPromptView;
 use risuko_desktop::ui::flyout_view::FlyoutView;
 use risuko_desktop::ui::theme::{apply_risuko_theme, RisukoPalette};
 use risuko_desktop::ui::toast::{LastToast, ToastKind};
 use risuko_desktop::ui::workspace_view::WorkspaceView;
+use risuko_desktop::ui::NavSection;
 use serde_json::json;
 
 static GLOBAL_ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1652,6 +1653,58 @@ fn stats_page_fits_the_default_window_with_equal_bottom_cards(cx: &mut TestAppCo
         );
     })
     .expect("check stats layout");
+}
+
+#[gpui_kit::test]
+fn a_restored_stats_page_loads_its_data(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        / 60
+        * 60;
+    let mut speed = serde_json::Map::new();
+    speed.insert(
+        (now - 120).to_string(),
+        json!({ "month": "2026-12", "protocols": { "http": {
+            "downloadSum": 8_000_000, "uploadSum": 0, "samples": 1, "receivedBytes": 1,
+        } } }),
+    );
+    let stats = json!({
+        "data": { "version": 2, "baselines": {}, "monthly": {}, "speed": speed }
+    });
+    let (_tmp, core) = temp_core_with_stats(true, Some(stats)).expect("temp core");
+    cx.update(|cx| {
+        cx.set_global(WindowRegistry {
+            workspace_saved: Some(WorkspaceSavedState {
+                section: NavSection::Stats,
+                ..WorkspaceSavedState::default()
+            }),
+            ..WindowRegistry::default()
+        });
+    });
+    let handle = open_workspace(cx, &core, ShellBus::new(), default_size_window_opts())
+        .expect("open window");
+
+    let mut loaded = false;
+    for _ in 0..200 {
+        cx.run_until_parked();
+        loaded = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("stats-speed-stage").is_some()
+            })
+            .expect("render stats");
+        if loaded {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        loaded,
+        "a restored stats page must load without a navigation click"
+    );
 }
 
 #[gpui_kit::test]

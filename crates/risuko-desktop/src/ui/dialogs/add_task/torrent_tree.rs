@@ -1,16 +1,18 @@
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::LogicalStyledExt as _;
+use gpui_kit::base::{LogicalStyledExt as _, ScrollBounce};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, Context, Div, InteractiveElement as _, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _,
+    div, px, uniform_list, Context, Div, InteractiveElement as _, ListSizingBehavior,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    UniformListScrollHandle,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::torrent_ops::{ResolvedTorrentItem, ResolvedTorrentPayload};
@@ -111,6 +113,7 @@ pub struct FilePreview {
     pub expanded_folders: BTreeSet<String>,
     pub loading_folders: BTreeSet<String>,
     pub excluded_ranges: Vec<(usize, usize)>,
+    pub scroll: UniformListScrollHandle,
 }
 
 impl Default for FilePreview {
@@ -128,6 +131,7 @@ impl Default for FilePreview {
             expanded_folders: BTreeSet::new(),
             loading_folders: BTreeSet::new(),
             excluded_ranges: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
         }
     }
 }
@@ -583,6 +587,7 @@ fn render_flat_file_row(
     });
     h_flex()
         .flex_row_dir(cx)
+        .w_full()
         .px(inset::CONTROL)
         .py(inset::CHIP)
         .rounded(px(4.))
@@ -625,8 +630,9 @@ fn render_flat_file_row(
         )
         .child(
             div()
-                .w(px(60.))
+                .min_w(px(60.))
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_end(cx)
                 .text_color(palette.text_3)
                 .child(bytes_to_size(f.length)),
@@ -745,15 +751,32 @@ pub fn render_flat_file_selector(
                 .child(t.t("task.file-size")),
         );
 
-    let mut list = v_flex()
-        .id(SharedString::from(format!("{prefix}-list-{item_id}")))
-        .max_h(px(160.));
-    for f in &preview.files {
-        let checked = preview.selected.contains(&f.index);
-        list = list.child(render_flat_file_row(
-            item_id, prefix, f, checked, palette, cx,
-        ));
-    }
+    let mut list = uniform_list(
+        SharedString::from(format!("{prefix}-list-{item_id}")),
+        preview.files.len(),
+        cx.processor(move |this: &mut AddTaskView, range: Range<usize>, _, cx| {
+            let mut rows = Vec::with_capacity(range.len());
+            this.with_preview_mut(item_id, |p| {
+                rows.extend(p.files.get(range).unwrap_or_default().iter().map(|f| {
+                    let checked = p.selected.contains(&f.index);
+                    render_flat_file_row(item_id, prefix, f, checked, palette, cx)
+                }));
+            });
+            rows
+        }),
+    )
+    .track_scroll(&preview.scroll)
+    .with_sizing_behavior(ListSizingBehavior::Infer)
+    .max_h(px(160.));
+    list.style().restrict_scroll_to_axis = Some(true);
+    let list = div()
+        .relative()
+        .child(ScrollBounce::new(
+            SharedString::from(format!("{prefix}-bounce-{item_id}")),
+            &preview.scroll,
+            list,
+        ))
+        .vertical_scrollbar(&preview.scroll);
 
     v_flex()
         .gap(gap::BOUND)
@@ -762,7 +785,7 @@ pub fn render_flat_file_selector(
         .border_color(palette.border)
         .bg(palette.bg)
         .child(header)
-        .child(list.overflow_y_scrollbar())
+        .child(list)
         .child(render_flat_filter_bar(
             item_id,
             prefix,

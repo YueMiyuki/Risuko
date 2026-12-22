@@ -49,16 +49,31 @@ impl PreferencesView {
             },
             window,
             cx,
-            |v, res, _, cx| {
-                if let Ok((sinks, default_id, rules, jobs)) = res {
-                    v.sinks = sinks;
-                    v.default_sink_id = default_id;
-                    v.upload_rules = rules;
-                    v.upload_jobs = Self::parse_upload_jobs_value(&jobs);
-                    cx.notify();
+            |v, res, window, cx| {
+                if let Ok(data) = res {
+                    v.apply_cloud_sinks_data(data, window, cx);
                 }
             },
         );
+    }
+
+    pub(super) fn apply_cloud_sinks_data(
+        &mut self,
+        (sinks, default_id, rules, jobs): (
+            Vec<UploadSinkRecord>,
+            Option<String>,
+            Vec<UploadRule>,
+            serde_json::Value,
+        ),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sinks = sinks;
+        self.default_sink_id = default_id;
+        self.upload_rules = rules;
+        self.upload_jobs = Self::parse_upload_jobs_value(&jobs);
+        self.ensure_upload_jobs_poll(window, cx);
+        cx.notify();
     }
 
     pub(super) fn render_cloud_sinks_tab(

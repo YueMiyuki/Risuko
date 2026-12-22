@@ -150,6 +150,7 @@ pub struct PreferencesView {
     custom_schemes: appearance::CustomSchemePickers,
     pending_scheme_patch: serde_json::Map<String, Value>,
     pending_scheme_save: Option<gpui_kit::Task<()>>,
+    upload_poll: Option<gpui_kit::Task<()>>,
     pub(super) on_config_changed: BoxUiAction,
     pub(super) on_open_login: BoxUiAction,
     pub(super) on_leave_section: BoxUiActionArg<NavSection>,
@@ -245,6 +246,7 @@ impl PreferencesView {
             custom_schemes,
             pending_scheme_patch: serde_json::Map::new(),
             pending_scheme_save: None,
+            upload_poll: None,
             on_config_changed: callbacks.on_config_changed,
             on_open_login: callbacks.on_open_login,
             on_leave_section: callbacks.on_leave_section,
@@ -252,10 +254,7 @@ impl PreferencesView {
         };
         view.capture_original_snapshot(cx);
         view.sync_os_autostart_flag(window, cx);
-        view.load_cookie_entries(window, cx);
         view.refresh_cloud_sinks_data(window, cx);
-        view.refresh_usenet_cred_statuses(window, cx);
-        view.start_upload_jobs_poller(window, cx);
         view
     }
 
@@ -655,7 +654,12 @@ impl PreferencesView {
     }
 
     pub fn on_upload_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_cloud_sinks_data(window, cx);
+        if matches!(
+            self.tab,
+            PreferenceTab::CloudSinks | PreferenceTab::Advanced
+        ) {
+            self.refresh_cloud_sinks_data(window, cx);
+        }
     }
 
     pub(super) fn resync_draft_and_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -844,22 +848,27 @@ impl PreferencesView {
         }
     }
 
-    fn start_upload_jobs_poller(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let alive = this
-                .update_in(cx, |v, w, cx| {
+    fn ensure_upload_jobs_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.upload_poll.is_some() || !self.has_active_upload_jobs() {
+            return;
+        }
+        self.upload_poll = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let active = this.update_in(cx, |v, w, cx| {
+                    let active = v.has_active_upload_jobs();
                     let mode = BackgroundRefreshMode::from_value(&v.config);
-                    if v.has_active_upload_jobs() && mode.should_refresh_window(w) {
+                    if active && mode.should_refresh_window(w) {
                         v.refresh_cloud_sinks_data(w, cx);
                     }
-                })
-                .is_ok();
-            if !alive {
-                break;
+                    active
+                });
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
             }
-        })
-        .detach();
+            let _ = this.update(cx, |v, _| v.upload_poll = None);
+        }));
     }
 
     pub(super) fn request_tab_switch(
@@ -1649,7 +1658,143 @@ impl Render for PreferencesView {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use risuko_core::paths::AppPaths;
+
+    use super::state::UploadJobRow;
     use super::*;
+
+    fn open_preferences(
+        cx: &mut TestAppContext,
+        seed: impl FnOnce(&mut PreferencesView),
+    ) -> (
+        tempfile::TempDir,
+        Entity<PreferencesView>,
+        &mut VisualTestContext,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(dir.path().to_path_buf()), false)
+                .expect("boot core");
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            let callbacks = PreferencesCallbacks {
+                on_config_changed: Box::new(|_, _| {}),
+                on_open_login: Box::new(|_, _| {}),
+                on_leave_section: Box::new(|_, _, _| {}),
+            };
+            let mut view = PreferencesView::new(core, window, cx, callbacks);
+            seed(&mut view);
+            view.upload_jobs = vec![job("sentinel")];
+            view
+        });
+        vcx.update(|window, _| window.activate_window());
+        assert!(wait_for_no_jobs(&view, vcx), "startup sinks load");
+        (dir, view, vcx)
+    }
+
+    fn wait_for_no_jobs(view: &Entity<PreferencesView>, cx: &mut VisualTestContext) -> bool {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if view.read_with(cx, |v, _| v.upload_jobs.is_empty()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.run_until_parked();
+    }
+
+    fn job(status: &str) -> UploadJobRow {
+        UploadJobRow {
+            id: "job".to_string(),
+            status: status.to_string(),
+            name: "file".to_string(),
+            uploaded: 0,
+            size: 1,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn hidden_tabs_are_not_loaded_with_the_view(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = open_preferences(cx, |v| {
+            v.cookie_entries = vec![CookieEntryView {
+                host: "kept".to_string(),
+                browser_id: String::new(),
+                user_agent: String::new(),
+                cookie_count: 0,
+                imported_at: 0,
+                last_validated_at: 0,
+            }];
+            v.usenet_cred_status.insert("kept".to_string(), None);
+        });
+        settle(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.cookie_entries.len(), 1);
+            assert!(v.usenet_cred_status.contains_key("kept"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn upload_events_are_ignored_while_the_sinks_tab_is_closed(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = open_preferences(cx, |_| {});
+        let event = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.upload_jobs = vec![job("complete")];
+                    v.on_upload_changed(window, cx);
+                });
+            });
+        };
+        event(cx);
+        settle(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.upload_jobs.len()), 1);
+        view.update(cx, |v, _| v.tab = PreferenceTab::CloudSinks);
+        event(cx);
+        assert!(wait_for_no_jobs(&view, cx));
+    }
+
+    #[gpui_kit::test]
+    fn upload_jobs_poll_runs_only_while_the_tab_shows_active_jobs(cx: &mut TestAppContext) {
+        let (_dir, view, cx) = open_preferences(cx, |_| {});
+        let apply = |status: &str, cx: &mut VisualTestContext| {
+            let jobs = json!([{ "id": "job", "status": status }]);
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    let data = (Vec::new(), None, Vec::new(), jobs);
+                    v.apply_cloud_sinks_data(data, window, cx);
+                    v.upload_poll.is_some()
+                })
+            })
+        };
+        let tick = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| v.upload_poll.is_some())
+        };
+
+        assert!(view.read_with(cx, |v, _| v.upload_poll.is_none()));
+        assert!(!apply("active", cx), "another tab is open");
+        view.update(cx, |v, _| v.tab = PreferenceTab::CloudSinks);
+        assert!(!apply("complete", cx));
+        assert!(apply("queued", cx));
+
+        assert!(tick(cx), "the first tick refreshes the list");
+        assert!(wait_for_no_jobs(&view, cx));
+        assert!(!tick(cx), "nothing is active any more");
+
+        assert!(apply("active", cx));
+        view.update(cx, |v, _| v.tab = PreferenceTab::Basic);
+        assert!(!tick(cx));
+    }
 
     #[test]
     fn classify_live_vs_engine_vs_app_restart() {

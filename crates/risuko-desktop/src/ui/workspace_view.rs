@@ -553,6 +553,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.section == NavSection::Stats {
+            self.stats_view.update(cx, |v, cx| v.refresh(window, cx));
+        }
         if self.legal_accepted {
             self.focus_handle.focus(window, cx);
             if self.clipboard_notice_pending {
@@ -1631,7 +1634,7 @@ impl WorkspaceView {
         self.set_section(sec, window, cx);
         self.open_toolbar_menu = None;
         if sec == NavSection::Stats {
-            self.stats_view.update(cx, |v, cx| v.reload(window, cx));
+            self.stats_view.update(cx, |v, cx| v.refresh(window, cx));
         } else if sec == NavSection::Share {
             self.share_view.update(cx, |v, cx| v.refresh_transfers(cx));
         }
@@ -2951,7 +2954,7 @@ fn build_child_views(
             let _ = w_share.update(cx, |ws, cx| ws.open_login(w, cx));
         })
     });
-    let stats_view = cx.new(|cx| StatsView::new(core.clone(), window, cx));
+    let stats_view = cx.new(|cx| StatsView::new(core.clone(), cx));
     let w_health = weak.clone();
     let w_logs = weak.clone();
     let health_view = cx.new(|_| {
