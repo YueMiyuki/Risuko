@@ -184,12 +184,6 @@ pub fn relocate_partial(
     Ok(true)
 }
 
-fn sync_path(path: &Path) -> Result<(), String> {
-    let file = fs::File::open(path)
-        .map_err(|e| format!("Failed to open {} for sync: {e}", path.display()))?;
-    risuko_util::sync_data(&file).map_err(|e| format!("Failed to sync {}: {e}", path.display()))
-}
-
 fn sync_directory(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -213,7 +207,7 @@ fn copy_file_durable(src: &Path, dst: &Path, what: &str) -> Result<(), String> {
             dst.display()
         )
     })?;
-    sync_path(dst)
+    risuko_util::sync_path(dst).map_err(|e| format!("Failed to sync {}: {e}", dst.display()))
 }
 
 pub(super) fn relocate_file_pair(

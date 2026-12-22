@@ -4,6 +4,13 @@ pub(crate) const ERROR_SNIPPET_BYTES: usize = 512;
 
 pub(crate) const RESPONSE_BODY_LIMIT: usize = 64 * 1024;
 
+pub(crate) async fn flush_file(path: &std::path::Path) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || risuko_util::sync_path(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 pub(crate) fn atomic_saturating_sub(counter: &std::sync::atomic::AtomicU64, amount: u64) {
     use std::sync::atomic::Ordering;
     let mut current = counter.load(Ordering::Relaxed);

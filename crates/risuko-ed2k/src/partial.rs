@@ -242,11 +242,7 @@ pub fn remove_partial_files(final_path: &Path) {
 pub fn finalize(claim: PathClaim, auto_rename: bool) -> Result<PathClaim, String> {
     let original = claim.path().to_path_buf();
     let part = part_path(&original);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&part)
-        .and_then(|file| file.sync_data())
-        .map_err(|e| format!("Failed to flush completed file: {e}"))?;
+    risuko_util::sync_path(&part).map_err(|e| format!("Failed to flush completed file: {e}"))?;
     let target = if auto_rename {
         let target = place_final(claim)?;
         std::fs::rename(&part, target.path()).map_err(|e| {

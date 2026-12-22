@@ -2838,14 +2838,6 @@ fn try_rename_noreplace(src: &Path, dst: &Path) -> io::Result<RenameNoReplace> {
     }
 }
 
-fn flush_to_disk(file: &std::fs::File) -> io::Result<()> {
-    match file.sync_all() {
-        // some network shares cannot flush and must still be able to receive
-        Err(err) if err.kind() != io::ErrorKind::Unsupported => Err(err),
-        _ => Ok(()),
-    }
-}
-
 fn copy_reader_with_cancel(
     src: &mut std::fs::File,
     dst: &mut std::fs::File,
@@ -2918,7 +2910,7 @@ fn stage_payload_on_target_fs(
         .create_new(true)
         .open(&local_payload)?;
     copy_file_with_cancel(staged_path, &mut dst, cancel)?;
-    flush_to_disk(&dst)?;
+    risuko_util::sync_all(&dst)?;
     drop(dst);
     Ok((local_stage, local_payload))
 }
@@ -3048,8 +3040,7 @@ async fn publish_staged_files(
             if cancel.is_cancelled() {
                 return Ok(false);
             }
-            // Windows only flushes a handle opened for writing
-            flush_to_disk(&std::fs::OpenOptions::new().write(true).open(staged_path)?)?;
+            risuko_util::sync_path(staged_path)?;
         }
         let mut created_dirs: HashSet<PathBuf> = HashSet::new();
         for (staged_path, target) in staged_entries {

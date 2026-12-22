@@ -343,6 +343,9 @@ pub async fn run_sftp_download(
     .await?;
 
     crate::engine::http::verify_checksum_option(&output.part_path, options).await?;
+    crate::engine::util::flush_file(&output.part_path)
+        .await
+        .map_err(|e| format!("Failed to flush output: {e}"))?;
     if cancel_token.is_cancelled() {
         return Err("Download cancelled".to_string());
     }

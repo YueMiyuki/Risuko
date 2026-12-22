@@ -18,7 +18,11 @@ pub(crate) async fn finalize_part(
         ),
         _ => (out_path.to_path_buf(), false),
     };
-    if let Err(e) = tokio::fs::rename(part_path, &final_path).await {
+    let published = match crate::engine::util::flush_file(part_path).await {
+        Ok(()) => tokio::fs::rename(part_path, &final_path).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = published {
         if reserved {
             let _ = tokio::fs::remove_file(&final_path).await;
         }

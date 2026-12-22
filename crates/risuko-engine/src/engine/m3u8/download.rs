@@ -324,9 +324,9 @@ async fn finish_output(
     let final_path = if output_format == "mp4" {
         match remux_to_mp4(&final_ts_path, cancel_token).await {
             Ok(mp4_path) => {
-                if let Err(e) = sync_file(mp4_path.clone()).await {
+                if let Err(e) = crate::engine::util::flush_file(&mp4_path).await {
                     let _ = tokio::fs::remove_file(&mp4_path).await;
-                    return Err(e);
+                    return Err(format!("Failed to flush output: {e}"));
                 }
                 let _ = tokio::fs::remove_file(&final_ts_path).await;
                 mp4_path
@@ -349,18 +349,6 @@ async fn finish_output(
         return Err(e);
     }
     Ok(final_path)
-}
-
-async fn sync_file(path: PathBuf) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)?
-            .sync_all()
-    })
-    .await
-    .map_err(|e| format!("Output flush task failed: {e}"))?
-    .map_err(|e| format!("Failed to flush output: {e}"))
 }
 
 fn check_cancelled(cancel_token: &CancellationToken) -> Result<(), String> {
@@ -1563,9 +1551,7 @@ async fn concatenate_segments(
                 }
             }
         }
-        output
-            .sync_all()
-            .map_err(|e| format!("Failed to flush output: {e}"))
+        risuko_util::sync_all(&output).map_err(|e| format!("Failed to flush output: {e}"))
     })
     .await
     .map_err(|e| format!("Segment merge task failed: {e}"))?

@@ -1031,7 +1031,7 @@ fn repair_from_verify_with_cancel(
             Some((open_name, file)) if open_name == filename => (open_name, file),
             previous => {
                 if let Some((_, finished)) = previous {
-                    finished.sync_all()?;
+                    risuko_util::sync_all(&finished)?;
                 }
                 let path = dir.join(&filename);
                 let file = fs::OpenOptions::new()
@@ -1057,7 +1057,7 @@ fn repair_from_verify_with_cancel(
         current_write = Some((open_name, file));
     }
     if let Some((_, finished)) = current_write {
-        finished.sync_all()?;
+        risuko_util::sync_all(&finished)?;
     }
 
     let mut recheck = files_touched.clone();
