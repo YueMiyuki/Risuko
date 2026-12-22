@@ -785,6 +785,10 @@ async fn wait_until_a_piece_from_fails_its_hash(
             .map_or(0, |peer| peer.downloaded);
         if delivered > stats.total_bytes {
             assert!(!stats.finished, "finished from the corrupt seed alone");
+            assert!(
+                delivered <= stats.total_bytes + 3 * PIECE_LEN as u64,
+                "the corrupt piece was fetched without a pause: {delivered} bytes"
+            );
             assert_eq!(
                 stats.progress_bytes,
                 stats.total_bytes - PIECE_LEN as u64,

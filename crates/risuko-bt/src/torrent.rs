@@ -1341,10 +1341,13 @@ fn differing_sources(failed: &[ChunkDigest], good: &[ChunkDigest]) -> Vec<IpAddr
     out
 }
 
+const QUICK_REFETCHES: usize = 3;
+
 struct CorruptionTracker {
     ban_after: Option<u8>,
     strikes: HashMap<IpAddr, u8>,
     copies: SharedFailedCopies,
+    failures: HashMap<u32, usize>,
 }
 
 impl CorruptionTracker {
@@ -1353,7 +1356,22 @@ impl CorruptionTracker {
             ban_after: ban_after.map(|n| n.max(1)),
             strikes: HashMap::new(),
             copies: Arc::new(Mutex::new(FailedCopies::default())),
+            failures: HashMap::new(),
         }
+    }
+
+    // Without a rest, a piece that no peer has right is fetched for ever at full speed
+    fn peers_to_rest(&mut self, vr: &VerifyResult) -> Vec<IpAddr> {
+        let failures = self.failures.entry(vr.piece_index).or_insert(0);
+        *failures += 1;
+        let peers = &vr.contributors;
+        if *failures < QUICK_REFETCHES {
+            return Vec::new();
+        }
+        let half = peers.len().div_ceil(2);
+        (0..half)
+            .map(|i| peers[(*failures * half + i) % peers.len()])
+            .collect()
     }
 
     fn copies_handle(&self) -> Option<SharedFailedCopies> {
@@ -1361,6 +1379,9 @@ impl CorruptionTracker {
     }
 
     fn record_result(&mut self, vr: &VerifyResult) -> Vec<IpAddr> {
+        if vr.verify_ok {
+            self.failures.remove(&vr.piece_index);
+        }
         if self.ban_after.is_none() || vr.hash_conflict {
             return Vec::new();
         }
@@ -5270,6 +5291,12 @@ async fn process_verify_result(
         cancel_piece_outstanding(peers, vr.piece_index);
         chunk_tracker.reset_piece(vpi);
         reinterest_holders(peers, vr.piece_index);
+        let resting = corruption.peers_to_rest(&vr);
+        for peer in peers.values_mut() {
+            if resting.contains(&peer.addr.ip()) {
+                peer.back_off_piece(vr.piece_index);
+            }
+        }
         None
     }
 }
@@ -7203,8 +7230,12 @@ fn apply_request_reject(
     pipeline: (usize, usize),
 ) -> Option<bool> {
     let (index, begin, length) = key;
+    // Peers answer in order, so this is the canceled request even if it was sent again since
+    if peer.canceled_requests.remove(&key) {
+        return Some(false);
+    }
     if !peer.outstanding.remove_exact(index, begin, length) {
-        return peer.canceled_requests.remove(&key).then_some(false);
+        return None;
     }
     if let Ok(vpi) = lengths.validate_piece(index) {
         chunk_tracker.reject_chunk(vpi, begin / super::core::CHUNK_SIZE, pid);
@@ -12451,6 +12482,23 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_that_keeps_failing_rests_its_peers_in_turn() {
+        let mut corruption = CorruptionTracker::new(None);
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "192.0.2.2".parse().unwrap();
+        let failed = |peers: &[IpAddr]| piece_result(false, peers, None, Vec::new());
+        let rested: Vec<Vec<IpAddr>> = (0..4)
+            .map(|_| corruption.peers_to_rest(&failed(&[a, b])))
+            .collect();
+        assert_eq!(rested, [vec![], vec![], vec![b], vec![a]]);
+        assert_eq!(corruption.peers_to_rest(&failed(&[a])), [a]);
+        assert!(corruption.peers_to_rest(&failed(&[])).is_empty());
+
+        corruption.record_result(&piece_result(true, &[a], None, Vec::new()));
+        assert!(corruption.peers_to_rest(&failed(&[a])).is_empty());
+    }
+
+    #[test]
     fn ban_from_another_torrent_changes_the_revision_peers_are_swept_on() {
         let shared = RwLock::new(BlockList::default());
         let seen = shared.read().ban_revision();
@@ -13814,6 +13862,21 @@ mod tests {
             apply_request_reject(1, peer, &mut pt, &mut ct, &lengths, (0, 0, 16384), (4, 8)),
             Some(false)
         );
+    }
+
+    #[test]
+    fn the_reject_of_a_canceled_request_leaves_the_new_one_alone() {
+        let (mut peers, mut pt, mut ct, _rx) = driven_peer(1);
+        let lengths = *pt.lengths();
+        remember_canceled_request(peers.get_mut(&1).unwrap(), (0, 0, 16384));
+        drive_peer(1, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        let peer = peers.get_mut(&1).unwrap();
+        for (outcome, left) in [(Some(false), 1), (Some(true), 0)] {
+            let kick =
+                apply_request_reject(1, peer, &mut pt, &mut ct, &lengths, (0, 0, 16384), (4, 8));
+            assert_eq!((kick, peer.outstanding.len()), (outcome, left));
+            assert_eq!(peer.reject_backoff.len(), 1 - left);
+        }
     }
 
     #[tokio::test]
