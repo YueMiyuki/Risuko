@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg};
+use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PrivateKeyWithHashAlg};
 use russh::{cipher, client, Preferred};
 
 const RSA_HASH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,14 +31,38 @@ fn has_aes_instructions() -> bool {
     }
 }
 
+// ssh-rsa signs with SHA-1, which OpenSSH refuses since 8.8
+const HOST_KEYS: &[Algorithm] = &[
+    Algorithm::Ed25519,
+    Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP256,
+    },
+    Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP384,
+    },
+    Algorithm::Ecdsa {
+        curve: EcdsaCurve::NistP521,
+    },
+    Algorithm::Rsa {
+        hash: Some(HashAlg::Sha512),
+    },
+    Algorithm::Rsa {
+        hash: Some(HashAlg::Sha256),
+    },
+];
+
 pub(crate) fn preferred_algorithms() -> Preferred {
+    let preferred = Preferred {
+        key: Cow::Borrowed(HOST_KEYS),
+        ..Preferred::DEFAULT
+    };
     if has_aes_instructions() {
         Preferred {
             cipher: Cow::Borrowed(AES_FIRST),
-            ..Preferred::DEFAULT
+            ..preferred
         }
     } else {
-        Preferred::DEFAULT
+        preferred
     }
 }
 
@@ -49,7 +73,7 @@ pub(crate) async fn authenticate<H: client::Handler>(
     password: Option<&str>,
 ) -> Result<bool, String> {
     if let Some(key) = key {
-        // RSA keys need rsa-sha2-* since OpenSSH 8.8 rejects ssh-rsa (SHA-1)
+        // Without a hash russh signs with SHA-1, and some servers take SHA-256 without saying so
         let hash_alg = if key.algorithm().is_rsa() {
             tokio::time::timeout(RSA_HASH_TIMEOUT, session.best_supported_rsa_hash())
                 .await
@@ -57,6 +81,7 @@ pub(crate) async fn authenticate<H: client::Handler>(
                 .and_then(|r| r.ok())
                 .flatten()
                 .flatten()
+                .or(Some(HashAlg::Sha256))
         } else {
             None
         };
@@ -86,7 +111,7 @@ pub(crate) async fn authenticate<H: client::Handler>(
 
 #[cfg(test)]
 mod tests {
-    use russh::keys::{decode_secret_key, Algorithm, PublicKey, PublicKeyOrCertificate};
+    use russh::keys::{decode_secret_key, PublicKey, PublicKeyOrCertificate};
     use russh::server::{self, Auth, VerifiedPublicKey};
 
     use super::*;
@@ -180,6 +205,38 @@ MGjD/OemBugGqGikbZeJr1QbyLeNXU5QcmKwtoZMvA==";
             authenticate(&mut session, "me", Some(user), None).await,
             Ok(true)
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_only_signs_with_sha1_is_refused() {
+        let host = test_key("OPENSSH PRIVATE KEY", RSA_OPENSSH);
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let nobody = OnlyKey(host.public_key().clone());
+        let config = Arc::new(server::Config {
+            keys: vec![host],
+            preferred: Preferred {
+                key: Cow::Owned(vec![Algorithm::Rsa { hash: None }]),
+                ..Preferred::DEFAULT
+            },
+            ..Default::default()
+        });
+        tokio::spawn(async move { server::run_stream(config, far, nobody).await?.await });
+        let config = Arc::new(client::Config {
+            preferred: preferred_algorithms(),
+            ..Default::default()
+        });
+        assert!(client::connect_stream(config, near, RsaHost).await.is_err());
+    }
+
+    #[test]
+    fn only_sha1_signatures_are_left_out() {
+        let all = Preferred::DEFAULT.key;
+        let (sha1, rest): (Vec<_>, Vec<_>) = all
+            .iter()
+            .cloned()
+            .partition(|alg| *alg == Algorithm::Rsa { hash: None });
+        assert_eq!(sha1.len(), 1);
+        assert_eq!(preferred_algorithms().key.as_ref(), rest);
     }
 
     #[test]
