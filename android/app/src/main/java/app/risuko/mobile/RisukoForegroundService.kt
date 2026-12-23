@@ -15,6 +15,8 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import app.risuko.mobile.bridge.RisukoNotifications
+import app.risuko.mobile.bridge.RisukoUiState
 
 class RisukoForegroundService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
@@ -107,9 +109,7 @@ class RisukoForegroundService : Service() {
   companion object {
     private const val TAG = "RisukoService"
     private const val CHANNEL_ID = "risuko_downloads"
-    private const val CHANNEL_NAME = "Downloads"
     private const val EVENTS_CHANNEL_ID = "risuko_task_events"
-    private const val EVENTS_CHANNEL_NAME = "Task alerts"
     private const val NOTIFICATION_ID = 4737
     private const val EXTRA_PROGRESS = "progress"
     private const val EXTRA_ACTIVE_COUNT = "activeCount"
@@ -145,7 +145,7 @@ class RisukoForegroundService : Service() {
     private var posted: List<Any>? = null
 
     @Volatile
-    private var channelsReady = false
+    private var namedChannels: Pair<String, String>? = null
 
     fun resetTimeout() {
       timedOut = false
@@ -174,7 +174,10 @@ class RisukoForegroundService : Service() {
         return
       }
       if (isRunningInForeground) {
-        val content = listOf(normalizedProgress, normalizedCount, detail, idleTitle)
+        val content = listOf(
+          normalizedProgress,
+          ongoingText(RisukoNotifications.texts, normalizedProgress, normalizedCount, detail, idleTitle),
+        )
         if (content == posted) {
           return
         }
@@ -289,30 +292,56 @@ class RisukoForegroundService : Service() {
       )
     }
 
+    internal fun channelNames(texts: RisukoUiState): Pair<String, String> =
+      texts.t("task.active", "Downloading") to
+        texts.t("sync.category-notifications", "Notifications")
+
+    internal fun ongoingText(
+      texts: RisukoUiState,
+      progress: Int,
+      activeCount: Int,
+      detail: String,
+      idleTitle: String,
+    ): Pair<String, String?> {
+      if (idleTitle.isNotBlank()) return idleTitle to null
+      val downloading = texts.t("task.active", "Downloading")
+      val text = detail.ifBlank { if (progress < 0) downloading else "$progress%" }
+      return "$downloading ($activeCount)" to text
+    }
+
     private fun ensureChannels(context: Context) {
-      if (channelsReady || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+        return
+      }
+      val texts = RisukoNotifications.texts
+      val names = channelNames(texts)
+      if (names == namedChannels) {
         return
       }
       val manager = context.getSystemService(NotificationManager::class.java) ?: return
-      if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+      // Creating a channel again renames it, so one that exists waits for the translations
+      val translated = texts.strings.isNotEmpty()
+      if (translated || manager.getNotificationChannel(CHANNEL_ID) == null) {
         val channel = NotificationChannel(
           CHANNEL_ID,
-          CHANNEL_NAME,
+          names.first,
           NotificationManager.IMPORTANCE_LOW,
         ).apply {
           setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
       }
-      if (manager.getNotificationChannel(EVENTS_CHANNEL_ID) == null) {
+      if (translated || manager.getNotificationChannel(EVENTS_CHANNEL_ID) == null) {
         val eventsChannel = NotificationChannel(
           EVENTS_CHANNEL_ID,
-          EVENTS_CHANNEL_NAME,
+          names.second,
           NotificationManager.IMPORTANCE_DEFAULT,
         )
         manager.createNotificationChannel(eventsChannel)
       }
-      channelsReady = true
+      if (translated) {
+        namedChannels = names
+      }
     }
 
     private fun buildNotification(
@@ -324,14 +353,8 @@ class RisukoForegroundService : Service() {
     ): Notification {
       val indeterminate = progress < 0
       val clampedProgress = progress.coerceIn(0, 100)
-      val title = when {
-        idleTitle.isNotBlank() -> idleTitle
-        activeCount == 1 -> "1 active download"
-        else -> "$activeCount active downloads"
-      }
-      val text = if (idleTitle.isNotBlank()) null else detail.ifBlank {
-        if (indeterminate) "Downloading…" else "$clampedProgress% complete"
-      }
+      val (title, text) =
+        ongoingText(RisukoNotifications.texts, progress, activeCount, detail, idleTitle)
 
       val builder = NotificationCompat.Builder(context, CHANNEL_ID)
         .setSmallIcon(R.drawable.ic_notification)

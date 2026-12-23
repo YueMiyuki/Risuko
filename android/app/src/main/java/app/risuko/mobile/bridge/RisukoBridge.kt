@@ -12,7 +12,8 @@ object RisukoBridge {
     @Volatile
     private var loaded = false
 
-    private val _events = MutableSharedFlow<JSONObject>(extraBufferCapacity = 128)
+    // A bounded buffer drops alerts whenever the main thread falls behind
+    private val _events = MutableSharedFlow<JSONObject>(extraBufferCapacity = Int.MAX_VALUE)
     val events: SharedFlow<JSONObject> = _events.asSharedFlow()
 
     fun ensureLoaded() {

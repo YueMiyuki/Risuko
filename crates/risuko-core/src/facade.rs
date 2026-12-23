@@ -19,7 +19,7 @@ use risuko_engine::traits::StorageBackend;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::cloud_auth::{
     normalize_sync_server_url, AuthStateSnapshot, CloudAuthClient, LinkLoginOutcome,
@@ -409,6 +409,10 @@ impl RisukoCore {
 
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.policies.subscribe()
+    }
+
+    pub fn subscribe_lossless(&self) -> mpsc::UnboundedReceiver<CoreEvent> {
+        self.policies.subscribe_lossless()
     }
 
     pub fn i18n(&self) -> I18n {

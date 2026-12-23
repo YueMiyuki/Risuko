@@ -8,7 +8,6 @@ use jni::sys::{jint, jstring, JNI_VERSION_1_6};
 use jni::{jni_sig, jni_str, Env, EnvUnowned, JValue, JavaVM};
 use risuko_core::RisukoCore;
 use serde_json::{json, Value};
-use tokio::sync::broadcast::error::RecvError;
 
 use crate::dispatch::dispatch_call;
 
@@ -174,20 +173,11 @@ pub extern "system" fn Java_app_risuko_mobile_bridge_RisukoBridge_nativeInit<'lo
             }
         };
 
-        let mut rx = core.subscribe();
+        let mut events = core.subscribe_lossless();
         core.runtime_handle().spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if let Ok(text) = serde_json::to_string(&ev) {
-                            emit_core_event_to_kotlin(&text);
-                        }
-                    }
-                    Err(RecvError::Lagged(n)) => {
-                        tracing::warn!("Android core event channel lagged by {n} events");
-                        emit_core_event_to_kotlin(r#"{"kind":"task-list-changed"}"#);
-                    }
-                    Err(RecvError::Closed) => break,
+            while let Some(event) = events.recv().await {
+                if let Ok(text) = serde_json::to_string(&event) {
+                    emit_core_event_to_kotlin(&text);
                 }
             }
         });

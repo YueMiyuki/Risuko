@@ -204,6 +204,29 @@ class RisukoModelsTest {
     }
 
     @Test
+    fun ongoingNotificationUsesTheAppLanguage() {
+        val texts = RisukoUiState(strings = mapOf("task.active" to "下载中"))
+        fun text(progress: Int, count: Int, detail: String, idleTitle: String) =
+            RisukoForegroundService.ongoingText(texts, progress, count, detail, idleTitle)
+        assertEquals("下载中 (2)" to "40%", text(40, 2, "", ""))
+        assertEquals("下载中 (1)" to "下载中", text(-1, 1, "", ""))
+        assertEquals("下载中 (1)" to "↓ 1 B/s", text(40, 1, "↓ 1 B/s", ""))
+        assertEquals("已排程 (3)" to null, text(-1, 3, "", "已排程 (3)"))
+    }
+
+    @Test
+    fun notificationChannelNamesUseTheAppLanguage() {
+        val texts = RisukoUiState(
+            strings = mapOf("task.active" to "下载中", "sync.category-notifications" to "通知"),
+        )
+        assertEquals("下载中" to "通知", RisukoForegroundService.channelNames(texts))
+        assertEquals(
+            "Downloading" to "Notifications",
+            RisukoForegroundService.channelNames(RisukoUiState()),
+        )
+    }
+
+    @Test
     fun buildExternalStorageDocIdSupportsPrimaryAndRemovableVolumes() {
         assertEquals(
             "primary:",

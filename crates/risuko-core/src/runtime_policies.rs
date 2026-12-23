@@ -13,7 +13,7 @@ use risuko_engine::engine::stats::{
 use risuko_engine::traits::EventSink;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::completion_script::{run_script, ApprovalStore, ScriptPair};
 use crate::facade::into_array;
@@ -166,6 +166,7 @@ struct PendingScriptRun {
 
 pub struct RuntimePolicies {
     tx: broadcast::Sender<CoreEvent>,
+    lossless: Mutex<Vec<mpsc::UnboundedSender<CoreEvent>>>,
     config: Arc<Mutex<ConfigManager>>,
     stats: Arc<DownloadStatsManager>,
     approvals: Arc<ApprovalStore>,
@@ -206,6 +207,7 @@ impl RuntimePolicies {
         let (tx, _) = broadcast::channel(256);
         Arc::new(Self {
             tx,
+            lossless: Mutex::new(Vec::new()),
             config,
             stats,
             approvals,
@@ -257,7 +259,20 @@ impl RuntimePolicies {
         self.tx.subscribe()
     }
 
+    pub fn subscribe_lossless(&self) -> mpsc::UnboundedReceiver<CoreEvent> {
+        let (feed, events) = mpsc::unbounded_channel();
+        self.lossless
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(feed);
+        events
+    }
+
     pub fn emit(&self, event: CoreEvent) {
+        self.lossless
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|feed| feed.send(event.clone()).is_ok());
         let _ = self.tx.send(event);
     }
 
@@ -2092,6 +2107,37 @@ mod tests {
             assert!(matches!(events.try_recv(), Ok(CoreEvent::TaskListChanged)));
             assert!(events.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn a_lossless_feed_keeps_every_event_of_a_burst() {
+        let (_tmp, policies) = make_policies(json!({}));
+        let mut feed = policies.subscribe_lossless();
+        let mut events = policies.subscribe();
+        let paused = |count| CoreEvent::DownloadPaused {
+            gid: "g".to_string(),
+            name: "name".to_string(),
+            user_initiated: true,
+            count,
+        };
+
+        for count in 0..1000 {
+            policies.emit(paused(count));
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        for expected in 0..1000 {
+            let Ok(CoreEvent::DownloadPaused { count, .. }) = feed.try_recv() else {
+                panic!("event {expected} is missing");
+            };
+            assert_eq!(count, expected);
+        }
+
+        drop(feed);
+        policies.emit(paused(0));
+        assert!(policies.lossless.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
