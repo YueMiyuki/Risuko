@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -756,7 +756,7 @@ struct ActiveDownload {
     connections: Arc<AtomicU32>,
     chunk_completed: Vec<Arc<AtomicU64>>,
     adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>>,
-    metalink_files: Vec<(usize, Counters)>,
+    metalink_files: Vec<MetalinkWorkerFile>,
     kad_status: Arc<risuko_util::sync::Mutex<Option<KadLookupStatus>>>,
     ed2k_upload: Option<Arc<UploadStats>>,
     mirrors: Option<Arc<http::MirrorTracker>>,
@@ -780,6 +780,12 @@ impl Counters {
             speed: Arc::new(AtomicU64::new(0)),
             connections: Arc::new(AtomicU32::new(connections)),
         }
+    }
+
+    fn resuming(total: u64, completed: u64, connections: u32) -> Self {
+        let counters = Self::new(total, connections);
+        counters.completed.store(completed, Ordering::Relaxed);
+        counters
     }
 
     fn to_active_plain(&self, epoch: u64) -> ActiveDownload {
@@ -1213,6 +1219,51 @@ fn metalink_mirror_label(uris: &[String]) -> &'static str {
     }
 }
 
+#[derive(Clone)]
+struct MetalinkWorkerFile {
+    index: usize,
+    counters: Counters,
+    adopted: Arc<risuko_util::sync::Mutex<Option<String>>>,
+    finished: Arc<OnceLock<PathBuf>>,
+}
+
+impl MetalinkWorkerFile {
+    fn new(index: usize, counters: Counters) -> Self {
+        Self {
+            index,
+            counters,
+            adopted: Arc::default(),
+            finished: Arc::default(),
+        }
+    }
+
+    fn write_progress(&self, files: &mut [DownloadFile]) {
+        let Some(file) = files.get_mut(self.index) else {
+            return;
+        };
+        let total = self.counters.total.load(Ordering::Relaxed);
+        let completed = self.counters.completed.load(Ordering::Relaxed);
+        if let Some(path) = self.finished.get() {
+            file.path = path.to_string_lossy().into_owned();
+            if let Some(length) = [total, completed].into_iter().find(|&bytes| bytes > 0) {
+                file.length = length.to_string();
+            }
+            file.completed_length = file.length.clone();
+            return;
+        }
+        if let Some(name) = self.adopted.lock().as_ref() {
+            let path = Path::new(&file.path).with_file_name(name);
+            file.path = path.to_string_lossy().into_owned();
+        }
+        if total > 0 {
+            file.length = total.to_string();
+        }
+        // With all its bytes it would count as finished, but it may still fail its checksum or its rename
+        let last = file.length.parse::<u64>().unwrap_or(0).checked_sub(1);
+        file.completed_length = completed.min(last.unwrap_or(completed)).to_string();
+    }
+}
+
 fn metalink_all_selected_done(task: &DownloadTask, results: &[MetalinkFileResult]) -> bool {
     let finished: HashSet<usize> = results
         .iter()
@@ -1227,9 +1278,7 @@ fn metalink_all_selected_done(task: &DownloadTask, results: &[MetalinkFileResult
     let mut any = false;
     let all = selected.all(|(i, f)| {
         any = true;
-        let len: u64 = f.length.parse().unwrap_or(0);
-        let done: u64 = f.completed_length.parse().unwrap_or(0);
-        finished.contains(&i) || (len > 0 && done >= len)
+        finished.contains(&i) || f.has_all_bytes()
     });
     any && all
 }
@@ -1240,7 +1289,7 @@ async fn metalink_finish(
     events: &EventBroadcaster,
     gid: &str,
     worker_epoch: u64,
-    file_counters: Vec<(usize, Counters)>,
+    files: &[MetalinkWorkerFile],
     results: Vec<MetalinkFileResult>,
 ) {
     // snapshot before taking tasks.write to keep the active -> tasks lock order
@@ -1252,19 +1301,8 @@ async fn metalink_finish(
         .find(|t| t.gid == gid)
         .filter(|_| is_current)
     {
-        for (idx, c) in &file_counters {
-            if let Some(f) = task.files.get_mut(*idx) {
-                f.completed_length = c.completed.load(Ordering::Relaxed).to_string();
-                let t = c.total.load(Ordering::Relaxed);
-                if t > 0 {
-                    f.length = t.to_string();
-                }
-            }
-        }
-        for (idx, _, r, _) in &results {
-            if let (Ok(path), Some(f)) = (r, task.files.get_mut(*idx)) {
-                f.path = path.to_string_lossy().to_string();
-            }
+        for file in files {
+            file.write_progress(&mut task.files);
         }
         metalink_rollup_totals(task);
 
@@ -4235,7 +4273,7 @@ impl TaskManager {
         let task_speed_limiter = self.task_download_limiter(&gid, per_task_limit);
         let global_limiter = self.global_speed_limiter.clone();
 
-        let counters = Counters::new(0, split);
+        let counters = Counters::resuming(task.total_length, task.completed_length, split);
         let chunk_completed: Vec<Arc<AtomicU64>> =
             (0..split).map(|_| Arc::new(AtomicU64::new(0))).collect();
         let adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>> =
@@ -4372,27 +4410,21 @@ impl TaskManager {
         let parent = CancellationToken::new();
 
         struct Spec {
-            idx: usize,
             dir: String,
             out: String,
             uris: Vec<String>,
             checksum: Option<String>,
-            counters: Counters,
+            file: MetalinkWorkerFile,
             chunk: Vec<Arc<AtomicU64>>,
-            adopted: Arc<risuko_util::sync::Mutex<Option<String>>>,
         }
         let mut specs: Vec<Spec> = Vec::new();
-        let mut file_counters: Vec<(usize, Counters)> = Vec::new();
         let base_dir_path = Path::new(&dir);
         for (i, f) in task.files.iter().enumerate() {
-            if f.selected == "false" {
+            if f.selected == "false" || f.has_all_bytes() {
                 continue;
             }
             let len: u64 = f.length.parse().unwrap_or(0);
             let done: u64 = f.completed_length.parse().unwrap_or(0);
-            if len > 0 && done >= len {
-                continue;
-            }
             let file_uris: Vec<String> = f.uris.iter().map(|u| u.uri.clone()).collect();
             let fpath = Path::new(&f.path);
             let out = fpath
@@ -4402,22 +4434,20 @@ impl TaskManager {
             let spec_dir = safe_metalink_subdir(base_dir_path, fpath)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| dir.clone());
-            let mut counters = Counters::new(0, split);
+            let mut counters = Counters::resuming(len, done, split);
             counters.cancel_token = parent.child_token();
             let chunk: Vec<Arc<AtomicU64>> =
                 (0..split).map(|_| Arc::new(AtomicU64::new(0))).collect();
-            file_counters.push((i, counters.clone()));
             specs.push(Spec {
-                idx: i,
                 dir: spec_dir,
                 uris: file_uris,
                 out,
                 checksum: checksums.get(i).filter(|cs| !cs.is_empty()).cloned(),
-                counters,
+                file: MetalinkWorkerFile::new(i, counters),
                 chunk,
-                adopted: Arc::new(risuko_util::sync::Mutex::new(None)),
             });
         }
+        let files: Vec<MetalinkWorkerFile> = specs.iter().map(|spec| spec.file.clone()).collect();
 
         let merged_options = Arc::new(merged_options);
         let cookie_store = self.cookie_store.clone();
@@ -4427,7 +4457,7 @@ impl TaskManager {
         tokio::spawn(async move {
             let mut ad = agg.to_active_plain(worker_epoch);
             ad.cancel_token = parent.clone();
-            ad.metalink_files = file_counters.clone();
+            ad.metalink_files = files.clone();
             register_active_download(&active, &starting, gid.clone(), ad).await;
 
             if worker_startup_aborted(&tasks, &gid, &parent).await {
@@ -4437,7 +4467,7 @@ impl TaskManager {
                     &events,
                     &gid,
                     worker_epoch,
-                    file_counters,
+                    &files,
                     Vec::new(),
                 )
                 .await;
@@ -4457,7 +4487,12 @@ impl TaskManager {
                     if let Some(cs) = spec.checksum {
                         options.insert("checksum".to_string(), Value::String(cs));
                     }
-                    let c = spec.counters;
+                    let MetalinkWorkerFile {
+                        index,
+                        counters: c,
+                        adopted,
+                        finished,
+                    } = spec.file;
                     let label = metalink_mirror_label(&spec.uris);
                     let r = match file_transfer_mirror(&spec.uris) {
                         Some(uri) => {
@@ -4473,7 +4508,7 @@ impl TaskManager {
                                 c.cancel_token,
                                 gl,
                                 tl,
-                                spec.adopted,
+                                adopted,
                             )
                             .await
                         }
@@ -4491,14 +4526,17 @@ impl TaskManager {
                                 gl,
                                 tl,
                                 spec.chunk,
-                                spec.adopted,
+                                adopted,
                                 &http::MirrorTracker::default(),
                                 &http_clients,
                             )
                             .await
                         }
                     };
-                    (spec.idx, spec.out, r, label)
+                    if let Ok(path) = &r {
+                        let _ = finished.set(path.clone());
+                    }
+                    (index, spec.out, r, label)
                 }
             });
             use futures_util::StreamExt;
@@ -4513,7 +4551,7 @@ impl TaskManager {
                 &events,
                 &gid,
                 worker_epoch,
-                file_counters,
+                &files,
                 results,
             )
             .await;
@@ -4769,7 +4807,7 @@ impl TaskManager {
         let active = self.active_downloads.clone();
         let global_limiter = self.global_speed_limiter.clone();
 
-        let counters = Counters::new(0, 1);
+        let counters = Counters::resuming(task.total_length, task.completed_length, 1);
 
         let (state_tx, mut state_rx) = tokio::sync::watch::channel(media::MediaState::default());
 
@@ -4867,10 +4905,7 @@ impl TaskManager {
         let out = task.out.clone();
         let staging_migration = task.m3u8_staging_migration.clone();
         let has_data = task.completed_length > 0;
-        let counters = Counters::new(task.total_length, 0);
-        counters
-            .completed
-            .store(task.completed_length, Ordering::Relaxed);
+        let counters = Counters::resuming(task.total_length, task.completed_length, 0);
         let events = self.events.clone();
         let tasks = self.tasks.clone();
         let active = self.active_downloads.clone();
@@ -5027,7 +5062,7 @@ impl TaskManager {
         let task_speed_limiter = self.task_download_limiter(&gid, per_task_limit);
         let global_limiter = self.global_speed_limiter.clone();
 
-        let counters = Counters::new(0, 1);
+        let counters = Counters::resuming(task.total_length, task.completed_length, 1);
         let (worker_epoch, starting) =
             self.publish_starting_worker(&gid, counters.cancel_token.clone());
         let adopted_filename: Arc<risuko_util::sync::Mutex<Option<String>>> =
@@ -5138,25 +5173,18 @@ impl TaskManager {
                     }
                     if let Some(ad) = active.get(&task.gid) {
                         if task.kind == TaskKind::Metalink {
-                            for (idx, c) in &ad.metalink_files {
-                                if let Some(f) = task.files.get_mut(*idx) {
-                                    f.completed_length =
-                                        c.completed.load(Ordering::Relaxed).to_string();
-                                    let t = c.total.load(Ordering::Relaxed);
-                                    if t > 0 {
-                                        f.length = t.to_string();
-                                    }
-                                }
+                            for file in &ad.metalink_files {
+                                file.write_progress(&mut task.files);
                             }
                             task.download_speed = ad
                                 .metalink_files
                                 .iter()
-                                .map(|(_, c)| c.speed.load(Ordering::Relaxed))
+                                .map(|file| file.counters.speed.load(Ordering::Relaxed))
                                 .sum();
                             task.connections = ad
                                 .metalink_files
                                 .iter()
-                                .map(|(_, c)| c.connections.load(Ordering::Relaxed))
+                                .map(|file| file.counters.connections.load(Ordering::Relaxed))
                                 .sum();
                             metalink_rollup_totals(task);
                             continue;
@@ -11190,6 +11218,52 @@ mod tests {
         task
     }
 
+    #[tokio::test]
+    async fn a_download_whose_server_is_gone_keeps_its_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f.bin.part");
+        std::fs::write(&part, vec![7; 100_000]).unwrap();
+        for (gid, uri) in [
+            ("http", "http://127.0.0.1:1/f.bin"),
+            ("ftp", "ftp://127.0.0.1:1/f.bin"),
+        ] {
+            let mut task = make_task(gid, TaskStatus::Active);
+            if gid == "ftp" {
+                task.kind = TaskKind::Ftp;
+            }
+            task.uris = vec![uri.into()];
+            task.dir = dir.path().to_string_lossy().into_owned();
+            (task.total_length, task.completed_length) = (400_000, 100_000);
+            let mut options = Map::new();
+            for (key, value) in [("max-worker-retries", "1"), ("max-tries", "1")] {
+                options.insert(key.into(), value.into());
+            }
+            let mgr = make_test_manager(vec![task.clone()]);
+            if gid == "ftp" {
+                mgr.spawn_ftp_download(&task, options);
+            } else {
+                mgr.spawn_http_download(&task, options);
+            }
+            let failed = async {
+                while mgr.tasks.read().await[0].status != TaskStatus::Error {
+                    mgr.update_progress().await;
+                    let task = &mgr.tasks.read().await[0];
+                    assert_eq!(
+                        (task.total_length, task.completed_length),
+                        (400_000, 100_000),
+                        "{gid}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), failed)
+                .await
+                .unwrap();
+            let reserved = reserved_part_paths(&mgr.tasks, "other", Some("http://x/f.bin")).await;
+            assert_eq!(reserved, [Value::from(part.to_string_lossy())], "{gid}");
+        }
+    }
+
     fn part_in_dl(name: &str) -> Value {
         Value::String(Path::new("/dl").join(name).to_string_lossy().into_owned())
     }
@@ -13111,12 +13185,18 @@ mod tests {
 
     async fn run_metalink_finish(mgr: &TaskManager, gid: &str, results: Vec<MetalinkFileResult>) {
         let epoch = next_worker_epoch();
-        let fc: Vec<(usize, Counters)> = results
+        let files: Vec<_> = results
             .iter()
-            .map(|(i, _, _, _)| (*i, Counters::new(0, 1)))
+            .map(|(i, _, result, _)| {
+                let file = MetalinkWorkerFile::new(*i, Counters::new(0, 1));
+                if let Ok(path) = result {
+                    file.finished.set(path.clone()).unwrap();
+                }
+                file
+            })
             .collect();
         let mut ad = Counters::new(0, 0).to_active_plain(epoch);
-        ad.metalink_files = fc.clone();
+        ad.metalink_files = files.clone();
         mgr.active_downloads
             .write()
             .await
@@ -13127,10 +13207,181 @@ mod tests {
             &mgr.events,
             gid,
             epoch,
-            fc,
+            &files,
             results,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_metalink_file_that_failed_at_the_end_is_not_finished() {
+        let mut task = DownloadTask::new_metalink(
+            "gm".into(),
+            "/dl".into(),
+            None,
+            Map::new(),
+            vec![mk_metalink_file("1", 100, 0), mk_metalink_file("2", 100, 0)],
+        );
+        task.status = TaskStatus::Active;
+        let mgr = make_test_manager(vec![task]);
+        let epoch = next_worker_epoch();
+        let files: Vec<_> = [100, 40]
+            .into_iter()
+            .map(|done| Counters::resuming(100, done, 1))
+            .enumerate()
+            .map(|(i, counters)| MetalinkWorkerFile::new(i, counters))
+            .collect();
+        let mut active = Counters::new(0, 0).to_active_plain(epoch);
+        active.metalink_files = files.clone();
+        mgr.active_downloads
+            .write()
+            .await
+            .insert("gm".into(), active);
+
+        metalink_finish(
+            &mgr.tasks,
+            &mgr.active_downloads,
+            &mgr.events,
+            "gm",
+            epoch,
+            &files,
+            vec![
+                (0, "a".into(), Err("rename failed".into()), "http"),
+                (1, "b".into(), Err("all mirrors failed".into()), "http"),
+            ],
+        )
+        .await;
+
+        let task = &mgr.tasks.read().await[0];
+        let done: Vec<&str> = task.files.iter().map(|f| &*f.completed_length).collect();
+        assert_eq!(done, ["99", "40"]);
+        assert_eq!(task.status, TaskStatus::Paused);
+    }
+
+    #[test]
+    fn a_metalink_file_counts_as_finished_only_after_its_last_step() {
+        let mut files = vec![mk_metalink_file("1", 100, 0)];
+        let worker = MetalinkWorkerFile::new(0, Counters::resuming(100, 100, 1));
+        worker.write_progress(&mut files);
+        assert!(!files[0].has_all_bytes());
+        assert_eq!(files[0].path, "/dl/1.bin");
+
+        *worker.adopted.lock() = Some("1.1.bin".into());
+        worker.write_progress(&mut files);
+        assert!(!files[0].has_all_bytes());
+        assert_eq!(files[0].path, "/dl/1.1.bin");
+
+        worker.finished.set("/dl/1.2.bin".into()).unwrap();
+        worker.write_progress(&mut files);
+        assert!(files[0].has_all_bytes());
+        assert_eq!(files[0].path, "/dl/1.2.bin");
+    }
+
+    struct HaltingServer {
+        port: u16,
+        halts: Arc<std::sync::atomic::AtomicBool>,
+        starts: Arc<risuko_util::sync::Mutex<Vec<usize>>>,
+    }
+
+    // Stops in the middle of the file for as long as it halts
+    async fn halting_server(data: Arc<Vec<u8>>) -> HaltingServer {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = HaltingServer {
+            port: listener.local_addr().unwrap().port(),
+            halts: Arc::new(true.into()),
+            starts: Arc::default(),
+        };
+        let (halts, starts) = (server.halts.clone(), server.starts.clone());
+        let answer = move |mut stream: tokio::net::TcpStream| {
+            let (data, halts, starts) = (data.clone(), halts.clone(), starts.clone());
+            async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await?);
+                }
+                let head = String::from_utf8_lossy(&head).to_lowercase();
+                let range = head.split("range: bytes=").nth(1).unwrap_or("0-");
+                let (start, end) = range.split_once('-').unwrap();
+                let start: usize = start.parse().unwrap();
+                let end = end.split_whitespace().next().and_then(|n| n.parse().ok());
+                let end = end.map_or(data.len(), |last: usize| (last + 1).min(data.len()));
+                starts.lock().push(start);
+                let answer = format!(
+                    "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\n\
+                     Content-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\n\
+                     Connection: close\r\n\r\n",
+                    end - start,
+                    end - 1,
+                    data.len(),
+                );
+                stream.write_all(answer.as_bytes()).await?;
+                if head.starts_with("head") {
+                    return Ok(());
+                }
+                let middle = (data.len() / 2).clamp(start, end);
+                stream.write_all(&data[start..middle]).await?;
+                while halts.load(Ordering::Relaxed) && middle < end {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                stream.write_all(&data[middle..end]).await
+            }
+        };
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(answer(stream));
+            }
+        });
+        server
+    }
+
+    async fn task_of(mgr: &TaskManager, gid: &str) -> DownloadTask {
+        let tasks = mgr.tasks.read().await;
+        tasks.iter().find(|t| t.gid == gid).unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_metalink_file_that_took_another_name_goes_on_after_a_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let data: Arc<Vec<u8>> = Arc::new((0..400_000u32).map(|i| (i % 251) as u8).collect());
+        let server = halting_server(data.clone()).await;
+        let wanted = dir.path().join("film.bin");
+        let taken = dir.path().join("film.1.bin");
+        let mut file = mk_metalink_file("1", data.len() as u64, 0);
+        file.path = wanted.to_string_lossy().into_owned();
+        file.uris[0].uri = format!("http://127.0.0.1:{}/film.bin", server.port);
+        let save_dir = dir.path().to_string_lossy().into_owned();
+        let task = DownloadTask::new_metalink("gm".into(), save_dir, None, Map::new(), vec![file]);
+        let mgr = make_test_manager(vec![task]);
+        let other = PartClaim::acquire(&dir.path().join("film.bin.part")).unwrap();
+
+        mgr.try_start_next().await;
+        wait_for("half of the file", async || {
+            mgr.update_progress().await;
+            task_of(&mgr, "gm").await.completed_length >= 200_000
+        })
+        .await;
+        mgr.pause("gm").await.unwrap();
+        wait_for_workers_to_exit(&mgr).await;
+        let paused = task_of(&mgr, "gm").await;
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(Path::new(&paused.files[0].path), taken);
+
+        drop(other);
+        server.halts.store(false, Ordering::Relaxed);
+        server.starts.lock().clear();
+        mgr.unpause("gm").await.unwrap();
+        mgr.try_start_next().await;
+        wait_for("the whole file", async || {
+            task_of(&mgr, "gm").await.status == TaskStatus::Complete
+        })
+        .await;
+        let done = &task_of(&mgr, "gm").await.files[0];
+        assert!(done.has_all_bytes() && Path::new(&done.path) == taken);
+        assert_eq!(std::fs::read(&taken).unwrap(), *data);
+        assert!(!wanted.exists());
+        let starts = server.starts.lock().clone();
+        assert!(starts.iter().any(|start| *start > 0), "{starts:?}");
     }
 
     #[tokio::test]

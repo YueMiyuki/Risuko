@@ -43,6 +43,7 @@ const PROBE_QUICK_FAILURE: std::time::Duration = std::time::Duration::from_secs(
 const MAX_SHARED_CLIENTS: usize = 8;
 const VERIFY_CANCELLED: &str = "Download cancelled";
 const STALE_PART_REMOVED: &str = "stale partial file removed";
+const NO_PIECE_RECORD: &str = "cannot save which pieces are done";
 use super::CHUNK_META_SUFFIX;
 
 #[derive(Clone, Copy)]
@@ -307,7 +308,7 @@ fn save_piece_meta(
     origin: &Option<String>,
 ) {
     let meta = snapshot_piece_meta(queue, content_length, etag, last_modified, origin);
-    write_piece_meta(part_path, &meta);
+    write_piece_meta(part_path, &meta).unwrap();
 }
 
 fn snapshot_piece_meta(
@@ -345,14 +346,13 @@ fn snapshot_piece_meta(
     }
 }
 
-fn write_piece_meta(part_path: &Path, meta: &ChunkMeta) {
+fn write_piece_meta(part_path: &Path, meta: &ChunkMeta) -> std::io::Result<()> {
     let path = chunk_meta_path(part_path);
     if !has_resume_validator(&meta.etag, &meta.last_modified) && path.exists() {
-        return;
+        return Ok(());
     }
-    if let Ok(json) = serde_json::to_string(meta) {
-        let _ = crate::traits::write_file_atomically(&path, json.as_bytes());
-    }
+    let json = serde_json::to_string(meta).map_err(std::io::Error::other)?;
+    crate::traits::write_file_atomically(&path, json.as_bytes()).map_err(std::io::Error::other)
 }
 
 fn load_piece_meta(
@@ -429,12 +429,21 @@ fn preallocate_part(
     file: &fs::File,
     part_path: &Path,
     meta: &ChunkMeta,
+    pieced: bool,
     allocate: impl FnOnce(&fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     truncate_oversized_part(file, meta.content_length)?;
     let before = file.metadata()?.len();
     let had_sidecar = chunk_meta_path(part_path).exists();
-    write_piece_meta(part_path, meta);
+    if let Err(e) = write_piece_meta(part_path, meta) {
+        if !had_sidecar {
+            // Only a single-connection part may stay, any other could have holes
+            if pieced || before >= meta.content_length {
+                let _ = file.set_len(0);
+            }
+            return Err(std::io::Error::other(format!("{NO_PIECE_RECORD}: {e}")));
+        }
+    }
     allocate(file).inspect_err(|_| {
         if !had_sidecar && file.set_len(before).is_ok() {
             delete_chunk_meta(part_path);
@@ -1425,12 +1434,8 @@ pub async fn run_http_download_tracked(
                 if !second_pass {
                     last_err = Some(e);
                 }
-                completed.store(0, Ordering::Relaxed);
-                total.store(0, Ordering::Relaxed);
+                // The progress stays: without it the partial file counts as unused and is overwritten
                 speed.store(0, Ordering::Relaxed);
-                for cc in &chunk_completed {
-                    cc.store(0, Ordering::Relaxed);
-                }
             }
         }
     }
@@ -1696,6 +1701,12 @@ async fn run_single_uri_download(
     } else {
         None
     };
+    let settle = |result: Result<PathBuf, String>| {
+        if result.is_err() && !part_path.exists() {
+            completed.store(0, Ordering::Relaxed);
+        }
+        result
+    };
     let mut stale_from_multi: Option<String> = None;
     if is_http && (split > 1 || sidecar_probe.is_some()) {
         match probe_for_name.as_ref().or(sidecar_probe.as_ref()) {
@@ -1712,7 +1723,6 @@ async fn run_single_uri_download(
                 tracing::debug!(
                     "run_single_uri_download calling run_multi_chunk: part_path={part_path:?}, filename={filename:?}"
                 );
-                resume_meta::delete(&part_path);
                 let mirror_headers = build_mirror_headers(all_uris, &base_headers, options);
                 let result = run_multi_chunk(
                     &range_client,
@@ -1751,13 +1761,16 @@ async fn run_single_uri_download(
                     Err(ref e) if e.contains(STALE_PART_REMOVED) && !is_stale_retry => {
                         stale_from_multi = result.err();
                     }
+                    Err(ref e) if e.contains(NO_PIECE_RECORD) => {
+                        tracing::warn!("Falling back to a single connection: {e}");
+                    }
                     other => {
                         if let Ok(ref path) = other {
                             if let Some(ref lm) = last_modified_header {
                                 apply_remote_file_time(path, lm);
                             }
                         }
-                        return other;
+                        return settle(other);
                     }
                 }
             }
@@ -1912,7 +1925,7 @@ async fn run_single_uri_download(
             }
             Ok(path)
         }
-        Err(e) => Err(e),
+        Err(e) => settle(Err(e)),
     }
 }
 
@@ -3058,6 +3071,7 @@ async fn run_multi_chunk(
 ) -> Result<PathBuf, String> {
     total.store(content_length, Ordering::Relaxed);
 
+    let pieced = chunk_meta_path(part_path).exists();
     let resumed_meta = load_piece_meta(
         part_path,
         content_length,
@@ -3090,8 +3104,8 @@ async fn run_multi_chunk(
         content_length
     );
 
+    let mut total_resumed: u64 = 0;
     if let Some(meta) = resumed_meta {
-        let mut total_resumed: u64 = 0;
         for pp in &meta.pieces {
             if let Some(p) = queue.pieces.get(pp.i as usize) {
                 let c = std::cmp::min(pp.c, p.length);
@@ -3102,8 +3116,11 @@ async fn run_multi_chunk(
                 }
             }
         }
-        completed.store(total_resumed, Ordering::Relaxed);
         tracing::info!("Resuming multi-piece download: {total_resumed}/{content_length} bytes");
+    }
+    completed.store(total_resumed, Ordering::Relaxed);
+    for cc in chunk_completed {
+        cc.store(0, Ordering::Relaxed);
     }
 
     let file = {
@@ -3122,7 +3139,7 @@ async fn run_multi_chunk(
         );
         let part = part_path.to_path_buf();
         let f = tokio::task::spawn_blocking(move || {
-            preallocate_part(&f, &part, &meta, |f| {
+            preallocate_part(&f, &part, &meta, pieced, |f| {
                 super::falloc::allocate(f, content_length, falloc_mode)
             })
             .map(|_| f)
@@ -3130,6 +3147,7 @@ async fn run_multi_chunk(
         .await
         .map_err(|e| format!("pre-allocation task failed: {e}"))?
         .map_err(|e| format!("Failed to pre-allocate file: {e}"))?;
+        resume_meta::delete(part_path);
         Arc::new(f)
     };
 
@@ -3188,7 +3206,7 @@ async fn run_multi_chunk(
                         if risuko_util::sync_data(&file).is_err() {
                             return;
                         }
-                        write_piece_meta(&part, &meta);
+                        let _ = write_piece_meta(&part, &meta);
                     })
                     .await;
                 }
@@ -4500,11 +4518,11 @@ async fn run_single_download(
         filename.to_string()
     };
 
-    if let Some(cl) = resp.content_length() {
-        if cl > 0 {
-            total.store(write_offset + cl, Ordering::Relaxed);
-        }
-    }
+    let size = match resp.content_length() {
+        Some(left) if left > 0 => write_offset + left,
+        _ => 0,
+    };
+    total.store(size, Ordering::Relaxed);
 
     let file = {
         let f = fs::OpenOptions::new()
@@ -5920,7 +5938,7 @@ mod tests {
         q.pieces[0]
             .completed
             .store(PIECE_SIZE as u32, Ordering::Relaxed);
-        write_piece_meta(&part, &meta);
+        write_piece_meta(&part, &meta).unwrap();
 
         let loaded = load_piece_meta(&part, PIECE_SIZE * 2, &etag, &None, &None).expect("meta");
         assert_eq!(loaded.pieces.len(), 1);
@@ -6429,7 +6447,7 @@ mod tests {
         let queue = PieceQueue::new(4 * PIECE_SIZE);
         let meta = snapshot_piece_meta(&queue, 4 * PIECE_SIZE, &None, &None, &None);
 
-        let result = preallocate_part(&file, &part, &meta, |file| {
+        let result = preallocate_part(&file, &part, &meta, false, |file| {
             assert!(chunk_meta_path(&part).exists());
             file.set_len(2 * PIECE_SIZE)?;
             Err(std::io::Error::other("disk full"))
@@ -6439,9 +6457,48 @@ mod tests {
         assert_eq!(fs::read(&part).unwrap(), b"partial");
         assert!(!chunk_meta_path(&part).exists());
 
-        write_piece_meta(&part, &meta);
-        let _ = preallocate_part(&file, &part, &meta, |_| Err(std::io::Error::other("full")));
+        write_piece_meta(&part, &meta).unwrap();
+        let full = |_: &fs::File| Err(std::io::Error::other("full"));
+        let _ = preallocate_part(&file, &part, &meta, true, full);
         assert!(chunk_meta_path(&part).exists(), "an older sidecar stays");
+    }
+
+    #[test]
+    fn a_part_is_not_allocated_without_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        // Leaves no room for the longer name of the record
+        let part = dir.path().join("a".repeat(250));
+        let queue = PieceQueue::new(4 * PIECE_SIZE);
+        let meta = snapshot_piece_meta(&queue, 4 * PIECE_SIZE, &None, &None, &None);
+        for (on_disk, pieced, kept) in [
+            (7, false, 7),
+            (7, true, 0),
+            (4 * PIECE_SIZE, false, 0),
+            (0, false, 0),
+        ] {
+            let file = fs::File::create(&part).unwrap();
+            file.set_len(on_disk).unwrap();
+            let result = preallocate_part(&file, &part, &meta, pieced, |file| {
+                file.set_len(4 * PIECE_SIZE)
+            });
+            assert!(result.is_err());
+            assert_eq!(file.metadata().unwrap().len(), kept, "{on_disk} {pieced}");
+        }
+    }
+
+    #[test]
+    fn an_older_record_makes_up_for_one_that_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f.part");
+        let file = fs::File::create(&part).unwrap();
+        fs::create_dir(chunk_meta_path(&part)).unwrap();
+        let queue = PieceQueue::new(4 * PIECE_SIZE);
+        let etag = Some("\"a\"".to_string());
+        let meta = snapshot_piece_meta(&queue, 4 * PIECE_SIZE, &etag, &None, &None);
+        assert!(write_piece_meta(&part, &meta).is_err());
+        let allocate = |file: &fs::File| file.set_len(4 * PIECE_SIZE);
+        preallocate_part(&file, &part, &meta, true, allocate).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 4 * PIECE_SIZE);
     }
 
     #[tokio::test]

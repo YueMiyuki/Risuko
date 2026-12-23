@@ -1760,6 +1760,101 @@ async fn fetch_single(
     .await
 }
 
+// The partial file still fits into the longest path there is, the record next to it does not
+#[cfg(unix)]
+#[tokio::test]
+async fn one_connection_is_used_when_the_piece_record_cannot_be_saved() {
+    let payload = Arc::new(make_payload());
+    let served = payload.clone();
+    let [running, most] = [(); 2].map(|()| Arc::new(AtomicU32::new(0)));
+    let peak = most.clone();
+    let addr = raw_server(move |_, head, mut stream| {
+        let (payload, running, most) = (served.clone(), running.clone(), most.clone());
+        async move {
+            most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            send_range(&mut stream, &payload, &head, true, usize::MAX).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+        }
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dir = tmp.path().canonicalize().unwrap();
+    let longest = libc::PATH_MAX as usize - 1 - "/out.bin.part".len();
+    while dir.as_os_str().len() + 1 < longest {
+        let left = longest - dir.as_os_str().len() - 1;
+        dir.push("d".repeat(if left > 200 { 100 } else { left }));
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let saved = fetch_all(
+        &[format!("http://{addr}/stream")],
+        dir.to_str().unwrap(),
+        &options_with(vec![]),
+    )
+    .await
+    .expect("the download needs no record with one connection");
+
+    assert_eq!(std::fs::read(&saved).unwrap(), *payload);
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_failed_download_still_says_how_far_it_got() {
+    let payload = Arc::new(make_payload());
+    for (split, sum_is_wrong) in [("1", false), ("4", false), ("1", true), ("4", true)] {
+        let (served, asked) = (payload.clone(), Arc::new(AtomicU32::new(0)));
+        let addr = raw_server(move |_, head, mut stream| {
+            let (payload, asked) = (served.clone(), asked.clone());
+            async move {
+                if sum_is_wrong || head.contains("range: bytes=0-0\r\n") {
+                    send_range(&mut stream, &payload, &head, true, usize::MAX).await;
+                } else if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                    send_range(&mut stream, &payload, &head, true, 1000).await;
+                }
+            }
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut options = vec![
+            ("split", json!(split)),
+            ("max-worker-retries", json!("1")),
+            ("uri-selector", json!("inorder")),
+        ];
+        if sum_is_wrong {
+            let sum = "0".repeat(64);
+            options.push(("checksum", json!(format!("sha-256={sum}"))));
+        }
+        let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+        run_http_download_multi(
+            &[
+                format!("http://{addr}/stream"),
+                "http://127.0.0.1:1/stream".to_string(),
+            ],
+            &tmp.path().to_string_lossy(),
+            "out.bin",
+            &options_with(options),
+            total.clone(),
+            completed.clone(),
+            speed,
+            conns,
+            ct,
+            gl,
+            tl,
+            cc,
+            Arc::new(risuko_util::sync::Mutex::new(None)),
+        )
+        .await
+        .unwrap_err();
+
+        let kept = tmp.path().join("out.bin.part").exists();
+        let reached = completed.load(Ordering::Relaxed);
+        assert_eq!(kept, !sum_is_wrong, "{split}");
+        assert_eq!(reached >= 1000, kept, "{split}: {reached}");
+        assert_eq!(total.load(Ordering::Relaxed), payload.len() as u64);
+    }
+}
+
 #[tokio::test]
 async fn single_connection_resume_keeps_a_matching_partial() {
     let payload = Arc::new(small_payload(4000));

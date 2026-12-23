@@ -373,10 +373,7 @@ pub async fn run_ftp_ftps_download(
     })
     .await?;
 
-    let bytes_done = completed.load(Ordering::Relaxed);
-    if total.load(Ordering::Relaxed) == 0 {
-        total.store(bytes_done, Ordering::Relaxed);
-    }
+    total.store(completed.load(Ordering::Relaxed), Ordering::Relaxed);
     speed.store(0, Ordering::Relaxed);
     connections.store(0, Ordering::Relaxed);
 

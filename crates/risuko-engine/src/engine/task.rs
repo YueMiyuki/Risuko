@@ -318,6 +318,14 @@ pub struct DownloadFile {
     pub uris: Vec<FileUri>,
 }
 
+impl DownloadFile {
+    pub(crate) fn has_all_bytes(&self) -> bool {
+        let bytes = |count: &str| count.parse::<u64>().unwrap_or(0);
+        let length = bytes(&self.length);
+        length > 0 && bytes(&self.completed_length) >= length
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileUri {
