@@ -7,9 +7,11 @@ use tokio::time::timeout;
 use super::net::{self, Security, Stream};
 use super::proto::{self, Message, HASH_LEN};
 use super::types::HubInfo;
+use crate::engine::error_code::HUB_STAY_AWAY;
 
 const MAX_LINE: usize = 64 * 1024;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const MAX_HOLD_SECS: i64 = 600;
 pub(super) const PLAIN: &str = "ADC/1.0";
 pub(super) const SECURE: &str = "ADCS/0.10";
 
@@ -80,6 +82,7 @@ pub(super) enum HubError {
     // `hold` is how many seconds the hub wants us to stay away, negative for good
     Rejected { reason: String, hold: Option<i64> },
     Io(String),
+    Cancelled,
 }
 
 impl HubError {
@@ -90,6 +93,13 @@ impl HubError {
                 .unwrap_or("the hub closed the session")
                 .to_string(),
             hold: hold_time(message, 1),
+        }
+    }
+
+    pub fn hold(&self) -> Option<i64> {
+        match self {
+            Self::Rejected { hold, .. } => *hold,
+            _ => None,
         }
     }
 }
@@ -105,8 +115,18 @@ impl std::fmt::Display for HubError {
             Self::PasswordRequired => {
                 f.write_str("the hub only admits registered users (it asked for a password)")
             }
-            Self::Rejected { reason, .. } => write!(f, "the hub refused the connection: {reason}"),
+            Self::Rejected { reason, hold } => {
+                write!(f, "the hub refused the connection: {reason}")?;
+                match hold {
+                    Some(..0) => write!(f, "; {HUB_STAY_AWAY} for good"),
+                    Some(secs) if *secs > MAX_HOLD_SECS => {
+                        write!(f, "; {HUB_STAY_AWAY} for {secs} seconds")
+                    }
+                    _ => Ok(()),
+                }
+            }
             Self::Io(reason) => write!(f, "hub connection: {reason}"),
+            Self::Cancelled => f.write_str("cancelled"),
         }
     }
 }
@@ -187,7 +207,13 @@ impl Hub {
                 }
                 ('I', "GPA") => return Err(HubError::PasswordRequired),
                 ('I', "STA") => Self::check_status(&message)?,
-                ('I', "QUI") => return Err(HubError::closed(&message)),
+                ('I', "QUI") => {
+                    let sid = message.params.first().cloned().unwrap_or_default();
+                    if self.sid.is_empty() || sid == self.sid {
+                        return Err(HubError::closed(&message));
+                    }
+                    self.users.remove(&sid);
+                }
                 ('B', "INF") => {
                     let own = message.from.as_deref() == Some(self.sid.as_str());
                     self.apply_info(&message);
@@ -215,7 +241,8 @@ impl Hub {
             23 => HubError::PasswordRequired,
             _ => HubError::Rejected {
                 reason: format!("{text} (code {code})"),
-                hold: hold_time(message, 2),
+                // Code 31 is a permanent ban and may come without a time
+                hold: hold_time(message, 2).or((code % 100 == 31).then_some(-1)),
             },
         })
     }

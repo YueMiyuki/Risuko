@@ -51,6 +51,7 @@ impl ErrorCode {
     pub const USENET_ARCHIVE_UNSAFE: Self = Self(552);
     pub const USENET_ARCHIVE_LIMIT: Self = Self(553);
     pub const USENET_REPAIR_FAILED: Self = Self(554);
+    pub const P2P_HUB_STAY_AWAY: Self = Self(560);
 
     pub const ENGINE_NOT_RUNNING: Self = Self(900);
 }
@@ -60,6 +61,8 @@ impl fmt::Display for ErrorCode {
         write!(f, "{}", self.0)
     }
 }
+
+pub(crate) const HUB_STAY_AWAY: &str = "the hub asks to stay away";
 
 const COUNTER_WORDS: [&str; 11] = [
     "piece", "pieces", "segment", "segments", "block", "blocks", "chunk", "chunks", "part",
@@ -116,6 +119,11 @@ fn has_word(haystack: &str, word: &str) -> bool {
 
 pub fn classify_error(msg: &str, protocol: &str) -> ErrorCode {
     let lower = keyword_text(msg);
+
+    // The hub's own words come first in the message and may hold any of those below
+    if protocol == "adc" && lower.contains(HUB_STAY_AWAY) {
+        return ErrorCode::P2P_HUB_STAY_AWAY;
+    }
 
     if has_word(&lower, "dns")
         || lower.contains("name resolution")

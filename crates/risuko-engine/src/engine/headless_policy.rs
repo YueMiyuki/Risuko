@@ -32,7 +32,7 @@ const MAX_OUTPUT_BYTES: usize = 8 * 1024;
 const TEMP_DOWNLOAD_SUFFIX: &str = ".part";
 const PERMANENT_ERROR_CODES: &[&str] = &[
     "300", "301", "302", "400", "401", "502", "530", "531", "533", "534", "540", "541", "542",
-    "550", "551", "552", "553", "554", "315",
+    "550", "551", "552", "553", "554", "560", "315",
 ];
 const STATUS_KEYS: &[&str] = &[
     "status",
@@ -732,7 +732,7 @@ mod tests {
     fn permanent_errors_are_never_retried() {
         for code in [
             "300", "301", "302", "400", "401", "502", "530", "531", "533", "534", "540", "541",
-            "542", "550", "551", "552", "553", "554", "315", " 401 ",
+            "542", "550", "551", "552", "553", "554", "560", "315", " 401 ",
         ] {
             assert!(is_permanent_error(Some(code)), "{code}");
         }
