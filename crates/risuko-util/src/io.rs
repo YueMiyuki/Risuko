@@ -26,8 +26,17 @@ pub fn mark_sparse(file: &File) {
 pub fn mark_sparse(_file: &File) {}
 
 pub fn sync_path(path: &Path) -> io::Result<()> {
-    // Windows only flushes a handle opened for writing
-    sync_data(&File::options().write(true).open(path)?)
+    // Windows only flushes a handle opened for writing, which a read-only file refuses
+    match File::options().write(true).open(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let file = File::open(path)?;
+            if cfg!(windows) {
+                return Ok(());
+            }
+            sync_data(&file)
+        }
+        file => sync_data(&file?),
+    }
 }
 
 pub fn sync_data(file: &File) -> io::Result<()> {
@@ -135,6 +144,12 @@ mod tests {
         let mut file = File::create(&path).unwrap();
         file.write_all(b"data").unwrap();
         sync_path(&path).unwrap();
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        sync_path(&path).unwrap();
+        std::fs::set_permissions(&path, writable).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(sync_path(&path).is_err());
 

@@ -1,3 +1,4 @@
+use crate::engine::http::{copy_file_durable, sync_directory, MAX_FILENAME_BYTES, PART_SUFFIX};
 use crate::engine::util::is_cross_device_error;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -739,6 +740,40 @@ async fn free_destination(path: PathBuf) -> PathBuf {
     ))
 }
 
+// A copy that a quit cuts short must not look like the finished file
+async fn copy_to_other_drive(path: &Path, dst: PathBuf) -> Result<(), String> {
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let name = risuko_util::truncate_filename(&name, MAX_FILENAME_BYTES);
+    let part = free_destination(dst.with_file_name(name + PART_SUFFIX)).await;
+    let copy = {
+        let (path, part) = (path.to_path_buf(), part.clone());
+        move || copy_file_durable(&path, &part, "file")
+    };
+    let mut moved = tokio::task::spawn_blocking(copy)
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    if moved.is_ok() {
+        let dst = free_destination(dst).await;
+        let part = part.clone();
+        let rename = move || {
+            std::fs::rename(&part, &dst)
+                .map_err(|e| format!("rename {} -> {}: {e}", part.display(), dst.display()))?;
+            // The original goes next, so the new name has to survive a power cut
+            if let Some(Err(e)) = dst.parent().map(sync_directory) {
+                tracing::debug!("[upload] {e}");
+            }
+            Ok(())
+        };
+        moved = tokio::task::spawn_blocking(rename)
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+    }
+    if moved.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+    }
+    moved
+}
+
 fn upload_retry_delay(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_secs(2u64.saturating_mul(u64::from(attempt)).min(30))
 }
@@ -778,9 +813,7 @@ async fn run_post_action(
                         dst.display()
                     ));
                 }
-                tokio::fs::copy(path, &dst)
-                    .await
-                    .map_err(|e| format!("copy {} -> {}: {e}", path.display(), dst.display()))?;
+                copy_to_other_drive(path, dst).await?;
                 tokio::fs::remove_file(path)
                     .await
                     .map_err(|e| format!("cleanup {}: {e}", path.display()))?;
@@ -1563,6 +1596,60 @@ mod tests {
             std::fs::read_to_string(target.join("CD1/readme (1).txt")).unwrap(),
             "B"
         );
+    }
+
+    #[tokio::test]
+    async fn a_copy_to_another_drive_gets_its_name_when_it_is_complete() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("out");
+        std::fs::create_dir(&target).unwrap();
+        for (name, text) in [
+            ("a.txt", "new"),
+            ("out/a.txt", "old"),
+            ("out/a.txt.part", "p"),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&target)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let missing = dir.path().join("missing.txt");
+        copy_to_other_drive(&missing, target.join("b.txt"))
+            .await
+            .unwrap_err();
+        assert_eq!(names(), ["a.txt", "a.txt.part"]);
+
+        copy_to_other_drive(&dir.path().join("a.txt"), target.join("a.txt"))
+            .await
+            .unwrap();
+        assert_eq!(names(), ["a (1).txt", "a.txt", "a.txt.part"]);
+        let text = |name: &str| std::fs::read_to_string(target.join(name)).unwrap();
+        assert_eq!(text("a (1).txt"), "new");
+        assert_eq!(
+            (text("a.txt"), text("a.txt.part")),
+            ("old".into(), "p".into())
+        );
+
+        let long = format!("{}.txt", "n".repeat(251));
+        let source = dir.path().join(&long);
+        std::fs::write(&source, "long").unwrap();
+        let writable = std::fs::metadata(&source).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&source, read_only).unwrap();
+        copy_to_other_drive(&source, target.join(&long))
+            .await
+            .unwrap();
+        assert_eq!(text(&long), "long");
+        for file in [source, target.join(&long)] {
+            std::fs::set_permissions(file, writable.clone()).unwrap();
+        }
     }
 
     enum Reply {

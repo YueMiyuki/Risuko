@@ -21,14 +21,14 @@ use super::speed_limiter::{parse_speed_limit, SpeedEma, SpeedLimiter, MIN_EMA_SA
 use super::task::{MirrorStat, MirrorState};
 use risuko_bt::limiter::{tightest, Throttle};
 
-const PART_SUFFIX: &str = ".part";
+pub(super) const PART_SUFFIX: &str = ".part";
 const DEFAULT_MIN_SPLIT_SIZE: u64 = 1024 * 1024;
 const CHUNK_MAX_RETRIES: u32 = 5;
 pub const PIECE_SIZE: u64 = 1024 * 1024;
 const META_VERSION: u32 = 2;
 const MAX_PIECE_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_MULTI_CHUNK_LENGTH: u64 = MAX_PIECE_SIZE << 20;
-const MAX_FILENAME_BYTES: usize = 255 - PART_SUFFIX.len() - CHUNK_META_SUFFIX.len() - 8;
+pub(super) const MAX_FILENAME_BYTES: usize = 255 - PART_SUFFIX.len() - CHUNK_META_SUFFIX.len() - 8;
 const META_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 const PARTIAL_ERROR_BACKOFF_STEP: std::time::Duration = std::time::Duration::from_millis(50);
 const PARTIAL_ERROR_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(250);
@@ -185,7 +185,7 @@ pub fn relocate_partial(
     Ok(true)
 }
 
-fn sync_directory(path: &Path) -> Result<(), String> {
+pub(super) fn sync_directory(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         let directory = fs::File::open(path)
@@ -200,7 +200,7 @@ fn sync_directory(path: &Path) -> Result<(), String> {
     }
 }
 
-fn copy_file_durable(src: &Path, dst: &Path, what: &str) -> Result<(), String> {
+pub(super) fn copy_file_durable(src: &Path, dst: &Path, what: &str) -> Result<(), String> {
     fs::copy(src, dst).map_err(|e| {
         format!(
             "Failed to copy {what} {} -> {}: {e}",
