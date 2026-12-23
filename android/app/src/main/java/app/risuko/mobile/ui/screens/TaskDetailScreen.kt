@@ -2,6 +2,7 @@ package app.risuko.mobile.ui.screens
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,6 +17,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,7 +38,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -48,7 +53,9 @@ import app.risuko.mobile.bridge.RisukoBridge
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskItemModel
+import app.risuko.mobile.bridge.hasFilesToCheck
 import app.risuko.mobile.bridge.optCleanString
+import app.risuko.mobile.bridge.verifiedLength
 import app.risuko.mobile.ui.RisukoIcons
 import app.risuko.mobile.ui.TaskFlight
 import app.risuko.mobile.ui.TaskFlightEnd
@@ -56,6 +63,7 @@ import app.risuko.mobile.ui.taskSurface
 import app.risuko.mobile.ui.taskTitle
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -71,11 +79,15 @@ fun TaskDetailScreen(
     snackbarHostState: SnackbarHostState,
     onBack: () -> Unit,
     onChanged: () -> Unit,
+    onCheckFiles: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var detail by remember { mutableStateOf<JSONObject?>(null) }
     var tabIndex by remember { mutableIntStateOf(0) }
     var selectedFiles by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var filesRead by remember { mutableIntStateOf(0) }
+    var optionsRead by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
     var trackerInput by remember { mutableStateOf("") }
     var dlLimit by remember { mutableStateOf("") }
     var ulLimit by remember { mutableStateOf("") }
@@ -83,37 +95,42 @@ fun TaskDetailScreen(
     var notice by remember { mutableStateOf<String?>(null) }
     var noticeIsError by remember { mutableStateOf(false) }
 
-    fun load() {
-        scope.launch {
-            val callRes = RisukoBridge.call("task_detail", JSONObject().put("gid", gid))
-            if (callRes.isFailure) {
+    suspend fun load() {
+        val callRes = RisukoBridge.call("task_detail", JSONObject().put("gid", gid))
+        if (callRes.isFailure) {
+            if (detail == null) {
                 notice = callRes.exceptionOrNull()?.message ?: "Failed to load task details"
                 noticeIsError = true
-                return@launch
             }
-            val res = callRes.getOrNull() as? JSONObject
-            if (res != null) {
-                detail = res
-                val files = res.optJSONObject("task")?.optJSONArray("files")
-                if (files != null && selectedFiles.isEmpty()) {
-                    val sel = mutableSetOf<Int>()
-                    for (i in 0 until files.length()) {
-                        val f = files.optJSONObject(i) ?: continue
-                        if (f.optCleanString("selected", "true") == "true") sel.add(i + 1)
-                    }
-                    selectedFiles = sel
-                }
-                val opts = res.optJSONObject("options")
-                if (opts != null && dlLimit.isEmpty() && ulLimit.isEmpty() && split.isEmpty()) {
-                    dlLimit = opts.optCleanString("max-download-limit")
-                    ulLimit = opts.optCleanString("max-upload-limit")
-                    split = opts.optCleanString("split")
+            return
+        }
+        val res = callRes.getOrNull() as? JSONObject ?: return
+        if (detail == null) notice = null
+        detail = res
+        val files = res.optJSONObject("task")?.optJSONArray("files")
+        // A magnet lists one placeholder until its files are known
+        if (files != null && files.length() != filesRead) {
+            filesRead = files.length()
+            selectedFiles = buildSet {
+                for (i in 0 until files.length()) {
+                    val f = files.optJSONObject(i) ?: continue
+                    if (f.optCleanString("selected", "true") == "true") add(i + 1)
                 }
             }
         }
+        val opts = res.optJSONObject("options")
+        if (opts != null && !optionsRead) {
+            optionsRead = true
+            dlLimit = opts.optCleanString("max-download-limit")
+            ulLimit = opts.optCleanString("max-upload-limit")
+            split = opts.optCleanString("split")
+        }
     }
 
-    LaunchedEffect(gid) { load() }
+    val listReads by rememberUpdatedState(state.listReads)
+    LaunchedEffect(gid) {
+        snapshotFlow { listReads }.conflate().collect { load() }
+    }
 
     var name by remember { mutableStateOf(item?.name.orEmpty()) }
     if (item != null && item.name != name) name = item.name
@@ -146,6 +163,29 @@ fun TaskDetailScreen(
                             RisukoIcons.ArrowBack,
                             contentDescription = state.t("sync.login-back", "Back"),
                         )
+                    }
+                },
+                actions = {
+                    val live = detail?.optJSONObject("task")
+                    if (live != null && live.hasFilesToCheck()) {
+                        Box {
+                            IconButton(onClick = { menuOpen = true }) {
+                                Icon(
+                                    RisukoIcons.MoreVert,
+                                    contentDescription = state.t("task.more-actions", "More actions"),
+                                )
+                            }
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(state.t("task.check-files", "Check files again")) },
+                                    enabled = live.verifiedLength == null,
+                                    onClick = {
+                                        menuOpen = false
+                                        onCheckFiles(name)
+                                    },
+                                )
+                            }
+                        }
                     }
                 },
             )
@@ -254,10 +294,16 @@ fun TaskDetailScreen(
                             val done = task.optString("completedLength", "0").toLongOrNull() ?: 0L
                             val dl = task.optString("downloadSpeed", "0").toLongOrNull() ?: 0L
                             val ul = task.optString("uploadSpeed", "0").toLongOrNull() ?: 0L
+                            val checked = task.verifiedLength
+                            val activity = if (checked == null) {
+                                "↓ ${RisukoViewModel.formatBytes(dl)}/s ↑ ${RisukoViewModel.formatBytes(ul)}/s"
+                            } else {
+                                state.t("task.checking-files", "Checking files")
+                            }
                             Text("${state.t("task.task-gid", "GID")}: $gid", style = MaterialTheme.typography.bodySmall)
                             Text("${state.t("task.task-dir", "Save to")}: ${task.optString("dir")}", style = MaterialTheme.typography.bodySmall)
                             Text(
-                                "${RisukoViewModel.formatBytes(done)} / ${RisukoViewModel.formatBytes(total)} • ↓ ${RisukoViewModel.formatBytes(dl)}/s ↑ ${RisukoViewModel.formatBytes(ul)}/s",
+                                "${RisukoViewModel.formatBytes(checked ?: done)} / ${RisukoViewModel.formatBytes(total)} • $activity",
                                 style = MaterialTheme.typography.bodySmall,
                             )
 

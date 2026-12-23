@@ -284,10 +284,18 @@ fun TasksScreen(
                             Spacer(Modifier.height(Gap.Peer))
                             val percent = "%.1f%%".format(Locale.US, task.progress * 100f)
                             val total = if (task.totalLength > 0) RisukoViewModel.formatBytes(task.totalLength) else "—"
-                            if (task.startAt != null) {
-                                val time = startTime(LocalContext.current, state.locale, task.startAt)
+                            val checking = task.verifiedLength != null
+                            val special = when {
+                                checking -> "${state.t("task.checking-files", "Checking files")}  •  $percent"
+                                task.startAt != null -> {
+                                    val time = startTime(LocalContext.current, state.locale, task.startAt)
+                                    "${state.t("task.scheduled", "Scheduled")}  •  $time"
+                                }
+                                else -> null
+                            }
+                            if (special != null) {
                                 Text(
-                                    "${state.t("task.scheduled", "Scheduled")}  •  $time",
+                                    special,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary,
                                     maxLines = 2,
@@ -301,7 +309,11 @@ fun TasksScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        "${RisukoViewModel.formatBytes(task.completedLength)} / $total  •  $percent",
+                                        if (checking) {
+                                            total
+                                        } else {
+                                            "${RisukoViewModel.formatBytes(task.completedLength)} / $total  •  $percent"
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,

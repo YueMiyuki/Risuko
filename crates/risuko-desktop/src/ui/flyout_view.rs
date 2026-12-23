@@ -617,6 +617,7 @@ impl FlyoutView {
 
         match task.status {
             TaskStatus::Active { .. }
+            | TaskStatus::Checking { .. }
             | TaskStatus::Waiting
             | TaskStatus::Paused
             | TaskStatus::Scheduled { .. } => {
@@ -692,7 +693,7 @@ impl FlyoutView {
         let show_dl = matches!(task.status, TaskStatus::Active { .. }) && task.download_speed > 0;
         let show_ul = (task.is_bt || task.protocol == TaskProtocol::Ed2k) && task.upload_speed > 0;
         let name_tip = SharedString::from(task.name.clone());
-        let pct = format_progress_percent(task.total_length, task.completed_length);
+        let pct = format_progress_percent(task.total_length, task.shown_length());
 
         h_flex()
             .flex_row_dir(cx)
@@ -1134,14 +1135,15 @@ fn render_row_meta(
         t.locale(),
         &format!("{}/s", bytes_to_size(task.upload_speed)),
     );
-    let size_txt = if task.total_length > 0 {
-        format!(
-            "{} / {}",
-            bytes_to_size(task.completed_length),
-            bytes_to_size(task.total_length)
-        )
+    let checking = matches!(task.status, TaskStatus::Checking { .. });
+    let size_txt = if checking {
+        t.t("task.checking-files")
+    } else if task.total_length > 0 {
+        let (done, total) = (task.completed_length, task.total_length);
+        let sizes = format!("{} / {}", bytes_to_size(done), bytes_to_size(total));
+        ltr_value(t.locale(), &sizes)
     } else {
-        bytes_to_size(task.completed_length)
+        ltr_value(t.locale(), &bytes_to_size(task.completed_length))
     };
     h_flex()
         .flex_row_dir(cx)
@@ -1176,7 +1178,11 @@ fn render_row_meta(
                     )
                 }),
         )
-        .child(ltr_value(t.locale(), &size_txt))
+        .child(
+            div()
+                .when(checking, |el| el.text_color(palette.text_2))
+                .child(size_txt),
+        )
 }
 
 fn starts_with_uri_scheme(s: &str) -> bool {

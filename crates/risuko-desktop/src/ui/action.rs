@@ -69,6 +69,10 @@ pub enum WorkspaceAction {
     CopyLink(String),
     EditTask(String),
     ScheduleTask(String),
+    CheckFiles {
+        gid: String,
+        name: String,
+    },
     ToggleFiles(String),
     MoveTask(TaskMove),
 

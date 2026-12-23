@@ -43,7 +43,7 @@ use super::wire::extended::{
 use super::wire::{Message, MessageEncoder};
 
 pub use stats::{
-    AggregatedLiveStats, LiveStats, PeerSnapshot, Snapshot, SpeedSample, TorrentStats,
+    AggregatedLiveStats, FileScan, LiveStats, PeerSnapshot, Snapshot, SpeedSample, TorrentStats,
 };
 
 const DEFAULT_MAX_OUTSTANDING_PER_PEER: usize = 6;
@@ -1909,6 +1909,7 @@ async fn torrent_loop(
         let meta = Arc::clone(&init.meta);
         let known_files = init.known_files;
         let selection = Arc::clone(&selection);
+        let stats = Arc::clone(&stats);
         let hold = scan_hold.subscribe();
         tokio::spawn(async move {
             // The torrent stays scanning until this closes, after the files are prepared
@@ -1926,6 +1927,7 @@ async fn torrent_loop(
                         &lengths,
                         &known,
                         hold.clone(),
+                        &stats,
                         scan_tx,
                     )
                     .await;
@@ -2407,7 +2409,7 @@ async fn torrent_loop(
                         }
                     }
                     if std::mem::take(&mut recheck_on_resume) {
-                        tracing::info!("re-verifying {info_hash} after a failed flush");
+                        tracing::info!("re-verifying the files of {info_hash}");
                         restart_verification(
                             &verifier,
                             &storage,
@@ -2765,6 +2767,8 @@ async fn torrent_loop(
                             write_tasks.halt(error);
                             recheck_on_resume = true;
                         }
+                        // After the finished flag, or a poll in between would miss it
+                        stats.lock().file_scan = FileScan::Done;
                         piece_tracker.refresh_order();
                         for peer in peers.values_mut() {
                             refresh_peer_needs(peer, &piece_tracker, &lengths);
@@ -3433,7 +3437,7 @@ async fn restart_verification(
     storage: &Arc<FilesystemStorage>,
     lengths: Lengths,
     only_files: Option<&[usize]>,
-    stats: &Mutex<TorrentStats>,
+    stats: &Arc<Mutex<TorrentStats>>,
     piece_tracker: &mut PieceTracker,
     chunk_tracker: &mut ChunkTracker,
     piece_assemblies: &mut HashMap<u32, PieceAssembly>,
@@ -3456,6 +3460,7 @@ async fn restart_verification(
         s.file_progress = Arc::new(vec![0; storage.layout().files().len()]);
         s.progress_bytes = 0;
         s.left_bytes = piece_tracker.bytes_left();
+        s.file_scan = FileScan::Pending;
         s.finished = false;
     }
     storage.watch_files();
@@ -3464,6 +3469,7 @@ async fn restart_verification(
     let verifier = verifier.clone();
     let storage = Arc::clone(storage);
     let selection = Arc::clone(selection);
+    let stats = Arc::clone(stats);
     *scan_task = Some(tokio::spawn(async move {
         let open = tx.clone();
         let scan_hold = hold.clone();
@@ -3474,6 +3480,7 @@ async fn restart_verification(
             &lengths,
             &[],
             scan_hold,
+            &stats,
             tx,
         )
         .await;
@@ -7561,6 +7568,7 @@ fn zero_sha1(len: usize) -> Id20 {
     Id20(hash.finalize().into())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn scan_existing_pieces(
     budget: &'static Semaphore,
     verifier: &PieceVerifier,
@@ -7568,6 +7576,7 @@ async fn scan_existing_pieces(
     lengths: &Lengths,
     known: &[u32],
     mut hold: watch::Receiver<bool>,
+    stats: &Mutex<TorrentStats>,
     found: mpsc::Sender<Vec<u32>>,
 ) {
     use tokio::task::JoinSet;
@@ -7591,7 +7600,9 @@ async fn scan_existing_pieces(
             .await
             .ok();
     let concurrency = (MAX_SCAN_BYTES / plen_hint).clamp(1, 16);
-    let mut set: JoinSet<Option<u32>> = JoinSet::new();
+    let mut read: u64 = known.iter().map(|&i| length_of(i) as u64).sum();
+    stats.lock().file_scan = FileScan::Reading(read);
+    let mut set: JoinSet<(u32, bool)> = JoinSet::new();
     let mut next: u32 = 0;
     let mut batch: Vec<u32> = Vec::new();
     let mut last_flush = Instant::now();
@@ -7634,12 +7645,14 @@ async fn scan_existing_pieces(
                         move |slice| verifier.verify(i, slice).is_ok(),
                     )
                     .await;
-                let (ok, buf) = checked.ok()?;
+                let Ok((ok, buf)) = checked else {
+                    return (i, false);
+                };
                 let mut pool = SCAN_POOL.lock();
                 if pool.running > 0 {
                     pool.bufs.push(buf);
                 }
-                ok.then_some(i)
+                (i, ok)
             });
         }
         if set.is_empty() && next < total {
@@ -7656,8 +7669,12 @@ async fn scan_existing_pieces(
         let Some(res) = set.join_next().await else {
             break;
         };
-        if let Ok(Some(i)) = res {
-            batch.push(i);
+        if let Ok((i, ok)) = res {
+            read += length_of(i) as u64;
+            stats.lock().file_scan = FileScan::Reading(read);
+            if ok {
+                batch.push(i);
+            }
         }
         if !batch.is_empty() && (batch.len() >= MAX_BATCH || last_flush.elapsed() >= BATCH_INTERVAL)
         {
@@ -7671,6 +7688,7 @@ async fn scan_existing_pieces(
     if !batch.is_empty() {
         let _ = found.send(batch).await;
     }
+    stats.lock().file_scan = FileScan::Pending;
 }
 
 async fn stamped_files_unchanged(
@@ -16904,6 +16922,7 @@ mod tests {
             &lengths,
             &[],
             watch::channel(false).1,
+            &Mutex::new(TorrentStats::initial(30, 30, vec![15, 15])),
             tx,
         )
         .await;
@@ -19196,6 +19215,7 @@ mod tracker_list_tests {
     ) -> Vec<u32> {
         let lengths = Lengths::new(meta.info.total_length(), meta.info.piece_length).unwrap();
         let verifier = PieceVerifier::from_meta(meta).unwrap();
+        let stats = Mutex::new(TorrentStats::initial(lengths.total_length(), 0, vec![]));
         let (tx, mut rx) = mpsc::channel(16);
         scan_existing_pieces(
             budget,
@@ -19204,6 +19224,7 @@ mod tracker_list_tests {
             &lengths,
             known,
             watch::channel(false).1,
+            &stats,
             tx,
         )
         .await;
@@ -19241,6 +19262,47 @@ mod tracker_list_tests {
         assert_eq!(the_rest, vec![1, 3]);
     }
 
+    #[tokio::test]
+    async fn a_check_tells_how_much_it_has_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let payload = [9u8; 2500];
+        let meta = files_torrent(&[&payload], 1024);
+        std::fs::write(tmp.path().join("f0"), payload).unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&meta.info, tmp.path()));
+        let lengths = Lengths::new(2500, 1024).unwrap();
+        let verifier = PieceVerifier::from_meta(&meta).unwrap();
+        let stats = Mutex::new(TorrentStats::initial(2500, 2500, vec![2500]));
+        static BUSY: Semaphore = Semaphore::const_new(0);
+        // Full, so the last piece waits to be reported
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Vec::new()).unwrap();
+
+        let check = scan_existing_pieces(
+            &BUSY,
+            &verifier,
+            &storage,
+            &lengths,
+            &[0, 2],
+            watch::channel(false).1,
+            &stats,
+            tx,
+        );
+        tokio::pin!(check);
+        for (read, budget) in [(1476, 2500), (2500, 0)] {
+            tokio::select! {
+                () = &mut check => panic!("the check ended early"),
+                () = eventually("the pieces to be read", || {
+                    stats.lock().file_scan == FileScan::Reading(read)
+                }) => {}
+            }
+            BUSY.add_permits(budget);
+        }
+        assert_eq!(rx.recv().await, Some(Vec::new()));
+        check.await;
+        assert_eq!(rx.recv().await, Some(vec![1]));
+        assert_eq!(stats.lock().file_scan, FileScan::Pending);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn changed_files_that_must_be_kept_are_reported_and_left_alone() {
         let tmp = tempfile::tempdir().unwrap();
@@ -19254,8 +19316,8 @@ mod tracker_list_tests {
         };
         let meta = files_torrent(&[&data, &[1u8; 10]], 1024);
         let (_, handle) = add_flat(&session, meta, opts).await;
-        let has_error = || handle.stats().error.is_some();
-        eventually("the change to be noticed", has_error).await;
+        let checked = || handle.stats().file_scan == FileScan::Done;
+        eventually("the files to be checked", checked).await;
         let stats = handle.stats();
         assert_eq!(stats.error.as_deref(), Some(KEPT_FILES_CHANGED));
         assert!(stats.storage_error && !stats.finished);
@@ -19266,7 +19328,8 @@ mod tracker_list_tests {
         std::fs::write(&second, [1u8; 10]).unwrap();
         session.pause_if_halted(&handle).await.unwrap();
         session.unpause(&handle).await.unwrap();
-        eventually("the files to verify", || handle.stats().finished).await;
+        eventually("the files to be checked again", checked).await;
+        assert!(handle.stats().finished);
         assert_eq!(handle.stats().error, None);
         session.shutdown().await;
     }

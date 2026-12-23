@@ -10,7 +10,9 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _,
 };
 use risuko_core::i18n::I18n;
-use risuko_core::utils::format::{bytes_to_size, format_duration_localized, format_eta_localized};
+use risuko_core::utils::format::{
+    bytes_to_size, format_duration_localized, format_eta_localized, format_progress_percent,
+};
 
 use super::TaskDetailPanel;
 use crate::ui::model::{format_epoch_local, TaskItem, TaskStatus};
@@ -128,6 +130,15 @@ fn kv_row_trunc(
         )
 }
 
+fn size_text(task: &TaskItem) -> String {
+    let total = bytes_to_size(task.total_length);
+    if matches!(task.status, TaskStatus::Checking { .. }) {
+        total
+    } else {
+        format!("{} / {total}", bytes_to_size(task.completed_length))
+    }
+}
+
 fn render_stats_grid(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx: &App) -> Div {
     let is_seeder = matches!(task.status, TaskStatus::Active { seeding: true });
     let is_active = matches!(task.status, TaskStatus::Active { .. });
@@ -150,31 +161,31 @@ fn render_stats_grid(task: &TaskItem, t: &I18n, palette: RisukoPalette, cx: &App
         "—".to_string()
     };
     let mut tiles = Vec::new();
-    if !is_seeder {
+    if matches!(task.status, TaskStatus::Checking { .. }) {
         tiles.push((
-            t.t("task.task-download-speed"),
-            format!("{}/s", bytes_to_size(task.download_speed)),
+            t.t("task.checking-files"),
+            format_progress_percent(task.total_length, task.shown_length()),
         ));
+    } else {
+        if !is_seeder {
+            tiles.push((
+                t.t("task.task-download-speed"),
+                format!("{}/s", bytes_to_size(task.download_speed)),
+            ));
+        }
+        if task.uploads {
+            tiles.push((
+                t.t("task.task-upload-speed"),
+                format!("{}/s", bytes_to_size(task.upload_speed)),
+            ));
+        }
+        tiles.push((t.t("task.remaining-prefix"), remaining));
     }
-    if task.uploads {
-        tiles.push((
-            t.t("task.task-upload-speed"),
-            format!("{}/s", bytes_to_size(task.upload_speed)),
-        ));
-    }
-    tiles.push((t.t("task.remaining-prefix"), remaining));
     tiles.push((t.t("task.task-connections"), task.connections.to_string()));
     if task.is_bt {
         tiles.push((t.t("task.task-num-seeders"), task.num_seeders.to_string()));
     }
-    tiles.push((
-        t.t("task.task-file-size"),
-        format!(
-            "{} / {}",
-            bytes_to_size(task.completed_length),
-            bytes_to_size(task.total_length)
-        ),
-    ));
+    tiles.push((t.t("task.task-file-size"), size_text(task)));
     let mut rows = v_flex().gap(gap::PEER);
     for pair in tiles.chunks(2) {
         let mut row = h_flex().flex_row_dir(cx).gap(gap::PEER);
@@ -517,4 +528,24 @@ pub(super) fn render_general(
         col = col.child(render_bt_card(task, t, palette, cx));
     }
     col
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_check_does_not_make_a_download_look_smaller() {
+        let mut task = json!({
+            "gid": "g",
+            "status": "active",
+            "totalLength": "200",
+            "completedLength": "50"
+        });
+        assert_eq!(size_text(&TaskItem::from_value(&task)), "50 B / 200 B");
+        task["verifiedLength"] = json!("10");
+        assert_eq!(size_text(&TaskItem::from_value(&task)), "200 B");
+    }
 }

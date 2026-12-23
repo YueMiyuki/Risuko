@@ -144,6 +144,7 @@ fun RisukoApp(
                     snackbarHostState = snackbarHostState,
                     onBack = { detailGid = null },
                     onChanged = { viewModel.refreshTasks() },
+                    onCheckFiles = { name -> viewModel.checkTaskFiles(openGid, name) },
                 )
             } else {
                 home.SaveableStateProvider("home") {

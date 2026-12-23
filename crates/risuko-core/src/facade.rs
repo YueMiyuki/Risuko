@@ -47,7 +47,8 @@ use crate::preferences::{
     P2P_RUNTIME_OPTION_KEYS,
 };
 use crate::runtime_policies::{
-    parse_u64, task_display_name, CoreEvent, CoreEventSink, MissedScheduleItem, RuntimePolicies,
+    is_checking_files, parse_u64, task_display_name, CoreEvent, CoreEventSink, MissedScheduleItem,
+    RuntimePolicies,
 };
 use crate::search_index::{normalize_search_text, search_preferences, PreferenceSearchEntry};
 use crate::share_service::{ResolvedShareSession, ShareService, ShareTransfer};
@@ -115,6 +116,8 @@ pub struct TaskCounts {
     pub missed: usize,
     pub completed: usize,
     pub stopped: usize,
+    #[serde(default)]
+    pub checking: usize,
 }
 
 impl TaskCounts {
@@ -1212,6 +1215,7 @@ impl RisukoCore {
             "usenetStage",
             "usenetWarning",
             "usenetRepairFailure",
+            "verifiedLength",
         ]
         .into_iter()
         .map(String::from)
@@ -1858,6 +1862,20 @@ impl RisukoCore {
         let _ = mgr.save_session().await;
         self.policies.ensure_active_sampler(&self.runtime_handle());
         Ok(gid.to_string())
+    }
+
+    pub async fn check_task_files(&self, gid: &str) -> Result<(), String> {
+        let mgr = engine::get_manager().await.ok_or("Engine not running")?;
+        mgr.check_files_again(gid).await?;
+        self.policies.cancel_shutdown_countdown();
+        self.policies.clear_retry_state(gid);
+        self.policies
+            .count_anew_after_check(vec![gid.to_string()])
+            .await;
+        let _ = mgr.save_session().await;
+        self.policies.ensure_active_sampler(&self.runtime_handle());
+        self.policies.emit(CoreEvent::TaskListChanged);
+        Ok(())
     }
 
     pub async fn remove_task(&self, gid: &str, delete_files: bool) -> Result<(), String> {
@@ -3485,6 +3503,7 @@ fn arrange_task_view(
             .count(),
         completed,
         stopped: stopped.len() - completed,
+        checking: active.iter().filter(|t| is_checking_files(t)).count(),
     };
     let tasks = match view {
         TaskViewFilter::All => {
@@ -3915,6 +3934,7 @@ fn mark_dirty_keys(
 mod tests {
     use super::*;
     use crate::ENGINE_TESTS;
+    use risuko_engine::engine::stats::DownloadStatsStore;
 
     #[test]
     fn task_views_move_the_tasks_and_keep_their_order() {
@@ -4731,6 +4751,7 @@ mod tests {
                     download_speed_sum: 900,
                     upload_speed_sum: 0,
                     samples: 1,
+                    starts_over: false,
                 }],
             })
             .await
@@ -5074,6 +5095,59 @@ mod tests {
         core.hold_resume();
         core.release_resume().await.unwrap();
         assert_eq!(paused().await, 0);
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn a_check_of_the_files_reports_what_it_found() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let movie = tmp.path().join("movie.bin");
+        let content = vec![7u8; 300_000];
+        std::fs::write(&movie, &content).unwrap();
+        let request = json!({
+            "path": movie,
+            "outputDir": tmp.path(),
+            "version": "v1",
+            "pieceLength": 16_384,
+        });
+        let request = serde_json::from_value(request).unwrap();
+        let torrent = core.create_torrent("made".into(), request, |_| {});
+        let torrent = torrent.await.unwrap().output;
+        let options = json!({ "pause": "true", "dir": tmp.path(), "keep-seeding": "false" });
+        let added = core.add_torrent_files(vec![torrent], Some(options)).await;
+        let gid = added.unwrap().remove(0).gid.unwrap();
+        let mut events = core.subscribe();
+        let mut result = async || {
+            core.check_task_files(&gid).await.unwrap();
+            let result = async {
+                loop {
+                    match events.recv().await.unwrap() {
+                        CoreEvent::FilesChecked(found) => {
+                            break (found.name, found.missing, found.paused)
+                        }
+                        CoreEvent::DownloadComplete { .. } => break ("done".into(), 0, false),
+                        _ => {}
+                    }
+                }
+            };
+            let result = tokio::time::timeout(Duration::from_secs(20), result).await;
+            result.expect("the check said nothing")
+        };
+        let mut damaged = content.clone();
+        damaged[40_000] = 0;
+        let name = || "movie.bin".to_string();
+
+        std::fs::write(&movie, &damaged).unwrap();
+        assert_eq!(result().await, (name(), 16_384, true));
+        let found = |store: &DownloadStatsStore| store.baselines[&gid].completed_length;
+        assert_eq!(core.stats.with_store(found).await, 300_000 - 16_384);
+        std::fs::write(&movie, &content).unwrap();
+        assert_eq!(result().await, ("done".into(), 0, false));
+        assert_eq!(result().await, (name(), 0, false));
+        std::fs::write(&movie, &damaged).unwrap();
+        assert_eq!(result().await, (name(), 16_384, false));
         let _ = core.stop_engine().await;
     }
 

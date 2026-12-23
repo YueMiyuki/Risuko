@@ -41,4 +41,4 @@ pub use session::{
     split_initial_peer_sources, torrent_root, AddTorrent, AddTorrentOptions, AddTorrentResponse,
     ListenerOptions, Session, SessionOptions,
 };
-pub use torrent::{ManagedTorrent, PeerSnapshot, TorrentStats};
+pub use torrent::{FileScan, ManagedTorrent, PeerSnapshot, TorrentStats};

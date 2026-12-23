@@ -65,6 +65,14 @@ impl LiveStats {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileScan {
+    #[default]
+    Pending,
+    Reading(u64),
+    Done,
+}
+
 #[derive(Clone)]
 pub struct TorrentStats {
     pub total_bytes: u64,
@@ -74,6 +82,7 @@ pub struct TorrentStats {
     pub(crate) session_downloaded: u64,
     pub finished: bool,
     pub file_progress: Arc<Vec<u64>>,
+    pub file_scan: FileScan,
     pub error: Option<String>,
     pub storage_error: bool,
     pub flush_failed: bool,
@@ -96,6 +105,7 @@ impl TorrentStats {
             session_downloaded: 0,
             finished: false,
             file_progress,
+            file_scan: FileScan::default(),
             error: None,
             storage_error: false,
             flush_failed: false,

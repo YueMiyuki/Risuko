@@ -253,6 +253,13 @@ enum IconBtnTone {
     Danger,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IconBtnState {
+    Ready,
+    Disabled,
+    Busy,
+}
+
 pub struct IconBtn {
     id: ElementId,
     icon: IconName,
@@ -260,7 +267,7 @@ pub struct IconBtn {
     icon_px: f32,
     chrome: IconBtnChrome,
     tone: IconBtnTone,
-    disabled: bool,
+    state: IconBtnState,
     tooltip: Option<SharedString>,
     test_support: bool,
     on_click: Option<ClickCb>,
@@ -275,7 +282,7 @@ impl IconBtn {
             icon_px: 13.0,
             chrome: IconBtnChrome::Ghost,
             tone: IconBtnTone::Normal,
-            disabled: false,
+            state: IconBtnState::Ready,
             tooltip: None,
             test_support: false,
             on_click: None,
@@ -301,7 +308,16 @@ impl IconBtn {
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
+        if disabled {
+            self.state = IconBtnState::Disabled;
+        }
+        self
+    }
+
+    pub fn busy(mut self, busy: bool) -> Self {
+        if busy {
+            self.state = IconBtnState::Busy;
+        }
         self
     }
 
@@ -325,7 +341,10 @@ impl IconBtn {
     }
 
     pub fn render_dir(self, palette: RisukoPalette, rtl: bool) -> AnyElement {
-        let ic = rtl_icon(self.icon, rtl).size(px(self.icon_px));
+        let state = self.state;
+        let ic = rtl_icon(self.icon, rtl)
+            .size(px(self.icon_px))
+            .when(state == IconBtnState::Busy, |ic| ic.opacity(0.3));
         let hover_fg = match self.tone {
             IconBtnTone::Danger => palette.danger,
             IconBtnTone::Normal => palette.text_1,
@@ -351,12 +370,14 @@ impl IconBtn {
                 el.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .tooltip_show_delay(Duration::from_millis(300))
             })
-            .when(self.disabled, |el| el.opacity(0.3))
-            .when(!self.disabled, |el| {
+            .when(state == IconBtnState::Disabled, |el| el.opacity(0.3))
+            .when(state != IconBtnState::Disabled, |el| {
                 el.focusable()
                     .tab_stop(true)
                     .focus_visible(move |s| s.border_2().border_color(palette.primary))
-                    .cursor_pointer()
+            })
+            .when(state == IconBtnState::Ready, |el| {
+                el.cursor_pointer()
                     .hover(move |s| s.bg(palette.surface_2).text_color(hover_fg))
                     .active(move |s| s.bg(palette.border).text_color(hover_fg))
                     .when_some(self.on_click, |el, cb| el.on_click(cb))
@@ -1029,5 +1050,48 @@ impl ChartFrame {
                 window.paint_path(path, color);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Context, Render, TestAppContext};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Buttons {
+        pressed: Vec<&'static str>,
+    }
+
+    impl Render for Buttons {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            h_flex().children(["first", "work", "last"].map(|name| {
+                IconBtn::new(name, IconName::FileCheck)
+                    .busy(name == "work" && self.pressed.contains(&name))
+                    .test_support()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pressed.push(name);
+                        cx.notify();
+                    }))
+                    .render(RisukoPalette::current(cx))
+            }))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_busy_button_ignores_presses_and_keeps_its_place_in_the_tab_order(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|_, _| Buttons::default());
+        cx.update(|window, cx| {
+            window.click("work", cx);
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            window.focus_next(cx);
+            window.press("enter", cx);
+        });
+        view.read_with(cx, |view, _| assert_eq!(view.pressed, ["work", "last"]));
     }
 }

@@ -2327,6 +2327,92 @@ fn a_replaced_detail_pane_ignores_clicks(cx: &mut TestAppContext) {
     replaced_pane_case(cx).expect("replace the inline pane");
 }
 
+const FINISHED_TORRENT: &[u8] = b"d4:infod6:lengthi16384e4:name8:mine.bin12:piece lengthi16384e\
+    6:pieces20:\x12\xff\x34\x7b\x4f\x27\xd6\x9e\x1f\x32\x8e\x6f\x4b\x55\x73\xe3\x66\x6e\x12\x2fee";
+
+const FINISHED_TORRENT_HASH: &str = "d339b5f91199f0af1f6faf56b9da0a4e19391604";
+
+fn add_finished_torrent(core: &Arc<RisukoCore>, dir: &Path) -> Step<String> {
+    let torrent = dir.join("mine.torrent");
+    fs::write(dir.join("mine.bin"), [b'a'; 16384]).map_err(|e| e.to_string())?;
+    fs::write(&torrent, FINISHED_TORRENT).map_err(|e| e.to_string())?;
+    let c = core.clone();
+    let options = Some(json!({ "dir": dir.to_string_lossy() }));
+    core.runtime_handle().block_on(async move {
+        c.start_engine().await?;
+        let paths = vec![torrent.to_string_lossy().into_owned()];
+        let added = c.add_torrent_files(paths, options).await?;
+        let gid = added.into_iter().find_map(|r| r.gid);
+        let gid = gid.ok_or("the torrent was not added")?;
+        for _ in 0..200 {
+            let task = c.task_detail(&gid).await?.task;
+            if task.get("status") == Some(&json!("complete")) {
+                c.stop_engine().await?;
+                c.start_engine().await?;
+                return Ok(gid);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err("the torrent never finished".to_string())
+    })
+}
+
+fn check_files_case(cx: &mut TestAppContext) -> Step<()> {
+    cx.executor().allow_parking();
+    let (tmp, core) = temp_core(true)?;
+    let gid = add_finished_torrent(&core, tmp._dir.path())?;
+    let details = core.paths.config_dir.join("torrents");
+    let details = details.join(format!("{FINISHED_TORRENT_HASH}.torrent"));
+    fs::remove_file(&details).map_err(|e| e.to_string())?;
+    let c = core.clone();
+    core.runtime_handle().block_on(async move {
+        let seen = json!({ "clipboard-watch-notice-seen": true });
+        c.save_preference(seen, true).await
+    })?;
+    let handle = open_workspace(cx, &core, ShellBus::new(), sized_window_opts(800.))?;
+    let shows = |cx: &mut TestAppContext, id: &str| {
+        wait_until_window(cx, handle, &|w| find_bounds(w, id).is_some())
+    };
+    let (open, check) = (format!("detail-{gid}"), "detail-act-check");
+    assert!(shows(cx, &open), "the row");
+    DetailRig { cx, handle }.click(&open)?;
+    assert!(shows(cx, check), "the button");
+
+    let t = core.i18n();
+    let name = [("taskName", "mine.bin")];
+    // The first new message says that the check has started
+    let told = cx.read(|cx| cx.try_global::<LastToast>().map_or(0, |t| t.seq));
+    DetailRig { cx, handle }.click(check)?;
+    let refused = wait_for_toast(cx, handle, told + 1);
+    let reason = format!("{}: ", t.t_args("task.check-files-fail", &name));
+    assert_eq!(refused.kind, ToastKind::Error);
+    assert!(refused.message.starts_with(&reason), "{}", refused.message);
+
+    fs::write(&details, FINISHED_TORRENT).map_err(|e| e.to_string())?;
+    DetailRig { cx, handle }.click(check)?;
+    let result = wait_for_toast(cx, handle, refused.seq + 1);
+    assert_eq!(result.kind, ToastKind::Success);
+    assert_eq!(result.message, t.t_args("task.check-files-complete", &name));
+
+    let mut detail = DetailRig { cx, handle };
+    detail.click("detail-tab-Files")?;
+    assert!(detail.find(check)?.is_some());
+    detail.click("file-name-1")?;
+    assert!(
+        detail.find(check)?.is_none(),
+        "Reset and Save need its room"
+    );
+
+    let c = core.clone();
+    core.runtime_handle()
+        .block_on(async move { c.stop_engine().await })
+}
+
+#[gpui_kit::test]
+fn the_files_of_a_torrent_are_checked_from_its_detail_pane(cx: &mut TestAppContext) {
+    check_files_case(cx).expect("check the files");
+}
+
 #[gpui_kit::test]
 fn task_row_flies_into_the_detail_sheet_and_back(cx: &mut TestAppContext) {
     let dock = Bounds::new(point(px(240.), px(0.)), size(px(720.), px(800.)));

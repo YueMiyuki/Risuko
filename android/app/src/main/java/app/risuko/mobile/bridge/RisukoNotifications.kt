@@ -128,6 +128,7 @@ object RisukoNotifications {
             scheduled = scheduled,
             missed = ev.optInt("num_missed", 0),
             retrying = ev.optInt("num_retrying", 0),
+            checking = ev.optInt("num_checking", 0),
         )
     }
 
@@ -138,6 +139,7 @@ object RisukoNotifications {
         uploadSpeed: Long,
     ): String = when {
         counts.active <= 0 -> texts.t("task.waiting", "Waiting")
+        counts.checking >= counts.active -> texts.t("task.checking-files", "Checking files")
         else -> "↓ ${RisukoViewModel.formatBytes(downloadSpeed)}/s  ↑ ${RisukoViewModel.formatBytes(uploadSpeed)}/s"
     }
 

@@ -36,6 +36,7 @@ data class TaskCountsModel(
     val completed: Int = 0,
     val stopped: Int = 0,
     val retrying: Int = 0,
+    val checking: Int = 0,
 ) {
     val pendingWaiting: Int
         get() = (waiting - paused).coerceAtLeast(0)
@@ -61,16 +62,27 @@ data class TaskItemModel(
     val primaryPath: String?,
     val errorMessage: String?,
     val isSeeding: Boolean = false,
+    val verifiedLength: Long? = null,
     val startAt: Long? = null,
     val raw: JSONObject,
 ) {
     val progress: Float
         get() = when {
-            totalLength > 0L -> (completedLength.toDouble() / totalLength.toDouble()).toFloat().coerceIn(0f, 1f)
+            totalLength > 0L ->
+                ((verifiedLength ?: completedLength).toDouble() / totalLength.toDouble()).toFloat().coerceIn(0f, 1f)
             status == "complete" -> 1f
             else -> 0f
         }
 }
+
+val JSONObject.verifiedLength: Long?
+    get() = optCleanString("verifiedLength").toLongOrNull()
+
+// A magnet has a name before its files are known
+fun JSONObject.hasFilesToCheck(): Boolean =
+    optCleanString("kind") == "torrent" &&
+        optCleanString("status") in setOf("active", "paused", "error", "complete") &&
+        (optCleanString("numPieces").toLongOrNull() ?: 0L) > 0L
 
 data class LocaleOptionModel(
     val tag: String,
@@ -91,6 +103,7 @@ data class RisukoUiState(
     val filter: String = "all",
     val searchQuery: String = "",
     val tasks: List<TaskItemModel> = emptyList(),
+    val listReads: Long = 0L,
     val counts: TaskCountsModel = TaskCountsModel(),
     val selectedGids: Set<String> = emptySet(),
     val downloadSpeed: Long = 0L,
@@ -121,6 +134,7 @@ data class RisukoUiState(
 ) {
     fun withoutLiveTaskData(): RisukoUiState = copy(
         tasks = emptyList(),
+        listReads = 0L,
         counts = TaskCountsModel(),
         selectedGids = emptySet(),
         downloadSpeed = 0L,
@@ -293,6 +307,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             }
             "share-updated" -> refreshShares()
             "auth-changed" -> refreshAuth()
+            "files-checked" -> showToast(checkedFilesText(_state.value, ev))
             "missed-schedules" -> {
                 val arr = ev.optJSONArray("gids")
                 val list = buildList {
@@ -424,6 +439,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         _state.update {
             it.copy(
                 tasks = parsedTasks,
+                listReads = it.listReads + 1,
                 counts = counts,
                 downloadSpeed = dl,
                 uploadSpeed = ul,
@@ -535,6 +551,26 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             val res = RisukoBridge.call("restart_task", JSONObject().put("gid", gid))
             if (res.isFailure) {
                 showToast(res.exceptionOrNull()?.message ?: "Restart failed")
+            } else {
+                notifyForegroundActivityStarted()
+            }
+            refreshTasks()
+        }
+    }
+
+    fun checkTaskFiles(gid: String, name: String) {
+        viewModelScope.launch {
+            val s = _state.value
+            // Told first, since a small torrent is checked before the call returns
+            showToast(s.tArgs("task.check-files-message", "Checking the files of {{taskName}}", "taskName" to name))
+            val res = RisukoBridge.call("check_task_files", JSONObject().put("gid", gid))
+            if (res.isFailure) {
+                val failed = s.tArgs(
+                    "task.check-files-fail",
+                    "Couldn't check the files of \"{{taskName}}\"",
+                    "taskName" to name,
+                )
+                showToast(listOfNotNull(failed, res.exceptionOrNull()?.message).joinToString(": "))
             } else {
                 notifyForegroundActivityStarted()
             }
@@ -868,6 +904,18 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
         internal fun stagedCopies(paths: List<String>, stagingDir: File): List<File> =
             paths.map(::File).filter { it.parentFile == stagingDir }
 
+        internal fun checkedFilesText(texts: RisukoUiState, ev: JSONObject): String {
+            val missing = ev.optLong("missing", 0L)
+            val (key, fallback) = when {
+                missing <= 0L -> "task.check-files-complete" to "The files of {{taskName}} are complete"
+                ev.optBoolean("paused", false) ->
+                    "task.check-files-missing" to "{{taskName}}: {{size}} missing or damaged"
+                else ->
+                    "task.check-files-damaged" to "{{taskName}}: {{size}} missing or damaged, downloading it again"
+            }
+            return texts.tArgs(key, fallback, "taskName" to ev.optCleanString("name"), "size" to formatBytes(missing))
+        }
+
         fun parseCounts(obj: JSONObject?): TaskCountsModel {
             if (obj == null) return TaskCountsModel()
             return TaskCountsModel(
@@ -880,6 +928,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 completed = obj.optInt("completed"),
                 stopped = obj.optInt("stopped"),
                 retrying = obj.optInt("retrying"),
+                checking = obj.optInt("checking"),
             )
         }
 
@@ -935,8 +984,8 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 val totalLength = obj.optCleanString("totalLength", "0").toLongOrNull() ?: obj.optLong("totalLength", 0L)
                 val completedLength = obj.optCleanString("completedLength", "0").toLongOrNull() ?: obj.optLong("completedLength", 0L)
                 val hasBt = kind == "torrent" || (obj.has("bittorrent") && !obj.isNull("bittorrent"))
-                val isSeeding = obj.optBoolean("seeding", false) ||
-                    (status == "active" && hasBt && totalLength > 0L && completedLength >= totalLength)
+                val isDone = status == "active" && hasBt && totalLength > 0L && completedLength >= totalLength
+                val isSeeding = obj.verifiedLength == null && (obj.optBoolean("seeding", false) || isDone)
                 out.add(
                     TaskItemModel(
                         gid = gid,
@@ -951,6 +1000,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                         primaryPath = firstPath ?: dir.takeIf { it.isNotBlank() },
                         errorMessage = obj.optNullableString("errorMessage"),
                         isSeeding = isSeeding,
+                        verifiedLength = obj.verifiedLength,
                         startAt = obj.optCleanString("startAt").toLongOrNull()?.takeIf { status == "scheduled" },
                         raw = obj,
                     ),

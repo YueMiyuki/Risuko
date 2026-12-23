@@ -1135,6 +1135,7 @@ mod tests {
                     download_speed_sum: 1000,
                     upload_speed_sum: 0,
                     samples: 1,
+                    starts_over: false,
                 }],
             })
             .await

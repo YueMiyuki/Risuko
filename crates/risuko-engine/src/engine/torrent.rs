@@ -577,6 +577,16 @@ impl TorrentEngine {
         let root = bt::torrent_root(&meta.info, dir, in_subfolder(options));
         paths.check(self, meta, &root, only_files.as_deref()).await
     }
+
+    pub(crate) async fn saved_magnet_metadata(
+        &self,
+        magnet_uri: &str,
+        options: &Map<String, Value>,
+    ) -> Option<bt::TorrentMeta> {
+        let bytes = load_saved_torrent_metadata(magnet_uri, options, &self.output_dir).await?;
+        bt::parse_torrent(&bytes).ok()
+    }
+
     async fn add_torrent_with_peer_sources(
         &self,
         meta: bt::TorrentMeta,
@@ -1025,6 +1035,7 @@ impl TorrentEngine {
             is_finished: stats.finished,
             name,
             file_progress: stats.file_progress,
+            file_scan: stats.file_scan,
             file_details,
             resolved_root: Some(handle.root_dir.to_string_lossy().into_owned()),
             single_file_mode,
@@ -1464,6 +1475,7 @@ pub struct TorrentFileInfo {
     pub length: u64,
 }
 
+#[derive(Default)]
 pub struct TorrentStats {
     pub total_bytes: u64,
     pub downloaded_bytes: u64,
@@ -1477,6 +1489,7 @@ pub struct TorrentStats {
     pub is_finished: bool,
     pub name: Option<String>,
     pub file_progress: Arc<Vec<u64>>,
+    pub file_scan: bt::FileScan,
     pub file_details: Option<Arc<Vec<TorrentFileInfo>>>,
     pub resolved_root: Option<String>,
     pub single_file_mode: bool,

@@ -840,9 +840,10 @@ async fn handle_ws_connection(state: RpcState, mut socket: WsStream) {
             event = event_rx.recv() => {
                 match event {
                     Ok(event) if ws_authenticated => {
-                        let notification = event.to_notification(aria2_namespace);
-                        if !ws_send_json(&mut socket, &notification).await {
-                            break;
+                        if let Some(notification) = event.to_notification(aria2_namespace) {
+                            if !ws_send_json(&mut socket, &notification).await {
+                                break;
+                            }
                         }
                     }
                     Ok(_) => {}

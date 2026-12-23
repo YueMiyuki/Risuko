@@ -378,10 +378,12 @@ pub async fn on_event(callback: EventCallback) -> Result<()> {
         loop {
             match rx.recv().await {
                 Ok(event) => {
-                    let name = event.method_name().to_string();
+                    let Some(name) = event.method_name() else {
+                        continue;
+                    };
                     let gid = event.gid().to_string();
                     callback.call(
-                        (name, gid).into(),
+                        (name.to_string(), gid).into(),
                         napi::threadsafe_function::ThreadsafeFunctionCallMode::NonBlocking,
                     );
                 }

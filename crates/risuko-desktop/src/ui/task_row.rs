@@ -24,7 +24,8 @@ use risuko_core::utils::format::{
 
 use super::action::{Dispatch, TaskMove, WorkspaceAction};
 use super::model::{
-    format_epoch_local, MirrorItem, RowDoubleClick, TaskItem, TaskStatus, TaskToggleOp, TaskWarning,
+    format_epoch_local, MirrorItem, RowDoubleClick, TaskFile, TaskItem, TaskStatus, TaskToggleOp,
+    TaskWarning,
 };
 use super::motion::{directional_icon, inline_presence, pulsing_dot, smooth_f32};
 use super::shared_element::RowGeometry;
@@ -424,12 +425,15 @@ fn render_meta_line(
     cx: &App,
 ) -> Div {
     let is_active = matches!(task.status, TaskStatus::Active { .. });
+    let checking = matches!(task.status, TaskStatus::Checking { .. });
     let loc = t.locale();
     let pct_text = ltr_value(
         loc,
-        &format_progress_percent(task.total_length, task.completed_length),
+        &format_progress_percent(task.total_length, task.shown_length()),
     );
-    let size_text = if task.total_length > 0 {
+    let size_text = if checking {
+        t.t("task.checking-files")
+    } else if task.total_length > 0 {
         ltr_value(
             loc,
             &format!(
@@ -456,7 +460,13 @@ fn render_meta_line(
                 .child(pct_text),
         );
     if !size_text.is_empty() {
-        left = left.child(div().min_w_0().truncate().child(size_text));
+        left = left.child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(checking, |el| el.text_color(palette.text_2))
+                .child(size_text),
+        );
     }
     if let Some(when) = format_epoch_local(task.status.scheduled_start()) {
         left = left.child(div().text_color(palette.status_scheduled).child(when));
@@ -487,9 +497,19 @@ fn render_meta_line(
         })
 }
 
+fn file_amounts(f: &TaskFile, status: &TaskStatus) -> (Option<String>, String) {
+    let total = bytes_to_size(f.length);
+    if status.still_to_check(f) {
+        return (None, total);
+    }
+    let percent = format_progress_percent(f.length, f.completed_length);
+    let done = bytes_to_size(f.completed_length);
+    (Some(percent), format!("{done} / {total}"))
+}
+
 fn render_bt_file_row(
     gid: &str,
-    f: &super::model::TaskFile,
+    f: &TaskFile,
     status: &TaskStatus,
     loc: &str,
     palette: RisukoPalette,
@@ -506,6 +526,7 @@ fn render_bt_file_row(
     } else {
         status.bar_color(&palette)
     };
+    let (percent, amount) = file_amounts(f, status);
     let path_tip = SharedString::from(if f.path.is_empty() {
         f.name.clone()
     } else {
@@ -533,30 +554,22 @@ fn render_bt_file_row(
                         .tooltip_show_delay(Duration::from_millis(300))
                         .child(f.name.replace(['\r', '\n'], " ")),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(palette.text_3)
-                        .when(done, |el| el.opacity(0.7))
-                        .child(ltr_value(
-                            loc,
-                            &format_progress_percent(f.length, f.completed_length),
-                        )),
-                ),
+                .when_some(percent, |el, percent| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(palette.text_3)
+                            .when(done, |el| el.opacity(0.7))
+                            .child(ltr_value(loc, &percent)),
+                    )
+                }),
         )
         .child(progress_bar(frac, bar_col, 3., palette))
         .child(
             div()
                 .text_size(sp(10.5))
                 .text_color(palette.text_3)
-                .child(ltr_value(
-                    loc,
-                    &format!(
-                        "{} / {}",
-                        bytes_to_size(f.completed_length),
-                        bytes_to_size(f.length)
-                    ),
-                )),
+                .child(ltr_value(loc, &amount)),
         )
 }
 
@@ -1392,7 +1405,7 @@ mod tests {
     use risuko_core::i18n::I18n;
     use serde_json::json;
 
-    use super::{render_bt_files, ReorderPage, VIRTUAL_ROWS_ABOVE};
+    use super::{file_amounts, render_bt_files, ReorderPage, VIRTUAL_ROWS_ABOVE};
     use crate::ui::action::Dispatch;
     use crate::ui::model::TaskItem;
     use crate::ui::theme::RisukoPalette;
@@ -1467,6 +1480,33 @@ mod tests {
         assert_eq!(
             file_row_tops(cx, VIRTUAL_ROWS_ABOVE),
             file_row_tops(cx, VIRTUAL_ROWS_ABOVE + 1)
+        );
+    }
+
+    #[test]
+    fn a_file_shows_only_its_size_until_the_check_gets_to_it() {
+        let amounts = |more: serde_json::Value| {
+            let mut task = json!({
+                "gid": "g",
+                "status": "active",
+                "bittorrent": {},
+                "files": [
+                    { "path": "/dl/a.bin", "length": "200", "completedLength": "50" },
+                    { "path": "/dl/b.bin", "length": "200", "completedLength": "0" }
+                ]
+            });
+            for (key, value) in more.as_object().into_iter().flatten() {
+                task[key] = value.clone();
+            }
+            let task = TaskItem::from_value(&task);
+            [0, 1].map(|i| file_amounts(&task.files[i], &task.status))
+        };
+        let begun = (Some("25%".to_string()), "50 B / 200 B".to_string());
+        let untouched = (Some("0%".to_string()), "0 B / 200 B".to_string());
+        assert_eq!(amounts(json!({})), [begun.clone(), untouched]);
+        assert_eq!(
+            amounts(json!({ "verifiedLength": "60" })),
+            [begun, (None, "200 B".to_string())]
         );
     }
 

@@ -118,6 +118,7 @@ impl RpcKeyMask {
     const CHUNK_PROGRESS: u64 = 1 << 36;
     const MIRRORS: u64 = 1 << 37;
     const MISSING_PARTS: u64 = 1 << 38;
+    const VERIFIED_LENGTH: u64 = 1 << 39;
 
     pub fn from_keys(keys: &[String]) -> Self {
         if keys.is_empty() {
@@ -165,6 +166,7 @@ impl RpcKeyMask {
                 "chunkProgress" => Self::CHUNK_PROGRESS,
                 "mirrors" => Self::MIRRORS,
                 "missingParts" => Self::MISSING_PARTS,
+                "verifiedLength" => Self::VERIFIED_LENGTH,
                 _ => 0,
             };
         }
@@ -419,6 +421,19 @@ pub struct M3u8StagingMigration {
     pub blocked_dirs: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeforeCheck {
+    pub status: TaskStatus,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub seeding: bool,
+}
+
+impl BeforeCheck {
+    pub(crate) fn was_finished(self) -> bool {
+        self.seeding || self.status == TaskStatus::Complete
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DownloadTask {
     pub gid: String,
@@ -489,6 +504,10 @@ pub struct DownloadTask {
     pub bt_paths_unchecked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bt_recheck: Option<BeforeCheck>,
+    #[serde(skip)]
+    pub verified_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m3u8_staging_migration: Option<M3u8StagingMigration>,
     pub created_at: u64,
@@ -606,6 +625,19 @@ impl DownloadTask {
 
     pub(crate) fn needs_path_check(&self) -> bool {
         self.bt_paths_unchecked || !self.has_initialized_bt_files()
+    }
+
+    pub(crate) fn rechecks_finished_files(&self) -> bool {
+        self.bt_recheck.is_some_and(BeforeCheck::was_finished)
+    }
+
+    // A check that is resumed by hand no longer ends in a pause
+    pub(crate) fn resume_check(&mut self) {
+        if let Some(before) = self.bt_recheck.as_mut() {
+            if before.status != TaskStatus::Complete {
+                before.status = TaskStatus::Active;
+            }
+        }
     }
 
     pub fn new_http(
@@ -1061,6 +1093,11 @@ impl DownloadTask {
                 );
             }
             if self.status == TaskStatus::Active {
+                if mask.has(RpcKeyMask::VERIFIED_LENGTH) {
+                    if let Some(n) = self.verified_length.or(self.bt_recheck.map(|_| 0)) {
+                        m.insert("verifiedLength".into(), Value::String(n.to_string()));
+                    }
+                }
                 if mask.has(RpcKeyMask::SWARM_SEEDERS) {
                     if let Some(n) = self.swarm_seeders {
                         m.insert("swarmSeeders".into(), Value::String(n.to_string()));
@@ -1927,6 +1964,33 @@ mod tests {
         let status = task.to_rpc_status(&[]);
         assert!(status.get("swarmSeeders").is_none());
         assert!(status.get("swarmLeechers").is_none());
+    }
+
+    #[test]
+    fn rpc_status_reports_verified_length_only_while_a_torrent_is_checked() {
+        let mut task = DownloadTask::new_torrent("tgid".into(), "/dl".into(), None, Map::new());
+        task.status = TaskStatus::Active;
+        let verified = |task: &DownloadTask| {
+            let keys = ["verifiedLength".to_string()];
+            let asked = task.to_rpc_status(&keys).get("verifiedLength").cloned();
+            assert_eq!(
+                task.to_rpc_status(&[]).get("verifiedLength"),
+                asked.as_ref()
+            );
+            asked
+        };
+        assert_eq!(verified(&task), None);
+        task.verified_length = Some(42);
+        assert_eq!(verified(&task), Some(json!("42")));
+
+        let mut saved = serde_json::to_value(&task).unwrap();
+        assert!(saved.get("verified_length").is_none());
+        saved["bt_recheck"] = json!({ "status": "paused", "seeding": true });
+        let mut task: DownloadTask = serde_json::from_value(saved).unwrap();
+        assert!(task.rechecks_finished_files());
+        assert_eq!(verified(&task), Some(json!("0")));
+        task.status = TaskStatus::Paused;
+        assert_eq!(verified(&task), None);
     }
 
     #[test]

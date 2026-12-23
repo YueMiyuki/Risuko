@@ -10,13 +10,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, relative, uniform_list, AnyElement, Context, Div, InteractiveElement as _,
     IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _,
+    Styled as _, TestSupportExt as _,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::utils::format::{bytes_to_size, calc_progress};
 
 use super::TaskDetailPanel;
-use crate::ui::model::TaskItem;
+use crate::ui::model::{TaskFile, TaskItem, TaskStatus};
 use crate::ui::spacing::{gap, inset};
 use crate::ui::theme::{sp, tabular_nums, RisukoPalette};
 use crate::ui::widgets::IconBtn;
@@ -51,13 +51,19 @@ pub(super) fn replace_selection_by_exts(
 }
 
 fn render_file_row(
-    f: &crate::ui::model::TaskFile,
+    f: &TaskFile,
+    status: &TaskStatus,
     checked: bool,
     palette: RisukoPalette,
     cx: &mut Context<TaskDetailPanel>,
 ) -> Div {
     let idx = f.index;
     let pct = calc_progress(f.length, f.completed_length);
+    let (percent, done) = if status.still_to_check(f) {
+        ("—".to_string(), "—".to_string())
+    } else {
+        (format!("{pct:.1}"), bytes_to_size(f.completed_length))
+    };
     let bar_col = if f.failed {
         palette.danger
     } else {
@@ -97,6 +103,7 @@ fn render_file_row(
                 .child(
                     div()
                         .id(SharedString::from(format!("file-name-{idx}")))
+                        .test_support()
                         .flex_1()
                         .min_w_0()
                         .truncate()
@@ -126,7 +133,7 @@ fn render_file_row(
                         .flex_shrink_0()
                         .text_end(cx)
                         .text_color(palette.text_2)
-                        .child(format!("{pct:.1}")),
+                        .child(percent),
                 )
                 .child(
                     div()
@@ -134,7 +141,7 @@ fn render_file_row(
                         .flex_shrink_0()
                         .text_end(cx)
                         .text_color(palette.text_2)
-                        .child(bytes_to_size(f.completed_length)),
+                        .child(done),
                 )
                 .child(
                     div()
@@ -305,6 +312,7 @@ pub(super) fn render_files(
                         let Some(m) = this.model.as_ref() else {
                             return Vec::new();
                         };
+                        let status = m.task.status.clone();
                         let files: Vec<_> = range
                             .filter_map(|ix| m.task.files.get(ix).cloned())
                             .collect();
@@ -315,7 +323,7 @@ pub(super) fn render_files(
                                 div()
                                     .w_full()
                                     .pb(gap::BOUND)
-                                    .child(render_file_row(f, checked, pal, cx))
+                                    .child(render_file_row(f, &status, checked, pal, cx))
                             })
                             .collect()
                     }),
@@ -328,6 +336,7 @@ pub(super) fn render_files(
         for f in task.files.iter() {
             list = list.child(render_file_row(
                 f,
+                &task.status,
                 selected_files.contains(&f.index),
                 palette,
                 cx,

@@ -185,6 +185,10 @@ pub async fn dispatch_call(
         "stop_seeding" => Ok(json!({ "gid": core.stop_seeding(req_str(&params, "gid")?).await? })),
         "unpause_task" => Ok(json!({ "gid": core.unpause_task(req_str(&params, "gid")?).await? })),
         "restart_task" => Ok(json!({ "gid": core.restart_task(req_str(&params, "gid")?).await? })),
+        "check_task_files" => {
+            core.check_task_files(req_str(&params, "gid")?).await?;
+            Ok(json!({ "ok": true }))
+        }
         "batch_pause" => {
             let gids = opt_string_vec(&params, "gids");
             core.batch_pause(&gids).await?;
@@ -446,6 +450,26 @@ mod tests {
             let entry = &log["entries"][0];
             assert_eq!(entry["message"], "a plain line");
             assert!(entry.get("raw").is_none());
+        });
+    }
+
+    #[test]
+    fn a_check_of_the_files_reaches_the_engine() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let core =
+            RisukoCore::boot_with_paths(AppPaths::with_root(tmp.path().to_path_buf()), false)
+                .expect("boot core");
+        let free = std::net::TcpListener::bind("127.0.0.1:0").expect("free port");
+        let port = free.local_addr().expect("address").port();
+        drop(free);
+        core.runtime_handle().block_on(async {
+            core.save_preference(json!({ "rpc-listen-port": port }), true)
+                .await
+                .expect("save the port");
+            core.start_engine().await.expect("start");
+            let refused = dispatch_call(&core, "check_task_files", json!({ "gid": "none" })).await;
+            assert_eq!(refused, Err("Torrent task none not found".to_string()));
+            core.stop_engine().await.expect("stop");
         });
     }
 

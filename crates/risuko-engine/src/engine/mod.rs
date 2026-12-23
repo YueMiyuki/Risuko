@@ -428,6 +428,9 @@ pub async fn start_engine(
                         EngineEvent::BtDownloadComplete { gid, .. } => {
                             ("engine:bt-download-complete", gid.as_str())
                         }
+                        EngineEvent::BtFilesChecked { gid, .. } => {
+                            ("engine:bt-files-checked", gid.as_str())
+                        }
                     };
                     sink.emit(name, event.params());
 
@@ -656,6 +659,11 @@ mod tests {
             EngineEvent::DownloadStop { gid: gid() },
             EngineEvent::DownloadError { gid: gid() },
             EngineEvent::DownloadStart { gid: gid() },
+            EngineEvent::BtFilesChecked {
+                gid: gid(),
+                missing: 0,
+                paused: false,
+            },
         ] {
             assert_eq!(upload_trigger(&event), None, "{event:?}");
         }

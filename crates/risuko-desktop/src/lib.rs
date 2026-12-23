@@ -39,6 +39,7 @@ gpui_kit::assets::icon_assets!(
         Dices,
         Download,
         Eraser,
+        FileCheck,
         FileKey,
         FilePlus,
         Files,

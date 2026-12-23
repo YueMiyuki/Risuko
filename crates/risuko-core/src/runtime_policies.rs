@@ -40,6 +40,14 @@ pub struct MissedScheduleItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckedFiles {
+    pub gid: String,
+    pub name: String,
+    pub missing: u64,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum CoreEvent {
     TaskListChanged,
@@ -60,6 +68,8 @@ pub enum CoreEvent {
         num_stopped_error: u64,
         #[serde(default)]
         num_retrying: u64,
+        #[serde(default)]
+        num_checking: u64,
         progress: f64,
     },
     DownloadStarted {
@@ -85,6 +95,7 @@ pub enum CoreEvent {
         #[serde(default = "default_pause_count")]
         count: u64,
     },
+    FilesChecked(CheckedFiles),
     DownloadError {
         gid: String,
         name: String,
@@ -144,6 +155,7 @@ struct MinuteTaskAccum {
     dl_speed_sum: u64,
     ul_speed_sum: u64,
     samples: u64,
+    starts_over: bool,
 }
 
 #[derive(Default)]
@@ -151,6 +163,7 @@ struct StatsAccumState {
     current_minute: i64,
     current_month: String,
     tasks: HashMap<String, MinuteTaskAccum>,
+    checked: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -512,6 +525,7 @@ impl RuntimePolicies {
                     download_speed_sum: acc.dl_speed_sum,
                     upload_speed_sum: acc.ul_speed_sum,
                     samples: acc.samples.max(1),
+                    starts_over: acc.starts_over,
                 })
                 .collect();
             DownloadStatsMinuteInput {
@@ -572,6 +586,7 @@ impl RuntimePolicies {
                             "uploadSpeed".into(),
                             "seeder".into(),
                             "usenetStage".into(),
+                            "verifiedLength".into(),
                         ])
                         .await,
                     )
@@ -592,7 +607,9 @@ impl RuntimePolicies {
                     (completed_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
                 };
 
-                if num_active > 0 {
+                let num_checking =
+                    active_tasks.iter().filter(|t| is_checking_files(t)).count() as u64;
+                if active_tasks.len() as u64 > num_checking {
                     this.saw_active_task.store(true, Ordering::Relaxed);
                 }
                 let transferring = is_transferring(&active_tasks, &mut last_upload, Instant::now())
@@ -619,6 +636,7 @@ impl RuntimePolicies {
                     num_completed,
                     num_stopped_error,
                     num_retrying: this.pending_retries(),
+                    num_checking,
                     progress,
                 });
 
@@ -652,9 +670,31 @@ impl RuntimePolicies {
         });
     }
 
+    // What a check finds on the disk was not downloaded now
+    pub(crate) async fn count_anew_after_check(&self, gids: Vec<String>) {
+        let was_sampled = self
+            .stats_accum
+            .lock()
+            .is_ok_and(|st| gids.iter().any(|gid| st.tasks.contains_key(gid)));
+        if was_sampled {
+            self.flush_stats().await;
+        }
+        if let Ok(mut st) = self.stats_accum.lock() {
+            st.checked.extend(gids);
+        }
+    }
+
     pub(crate) async fn record_active_samples(&self, tasks: &[Value]) {
         if tasks.is_empty() {
             return;
+        }
+        let checked: Vec<String> = tasks
+            .iter()
+            .filter(|task| is_checking_files(task))
+            .filter_map(|task| Some(task.get("gid")?.as_str()?.to_string()))
+            .collect();
+        if !checked.is_empty() {
+            self.count_anew_after_check(checked).await;
         }
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -726,6 +766,11 @@ impl RuntimePolicies {
             hist.download.push_back(dl);
             hist.upload.push_back(ul);
 
+            let is_unread = kind == "torrent" && parse_u64(task.get("totalLength")) == 0;
+            if is_unread || is_checking_files(task) {
+                continue;
+            }
+            let starts_over = accum.checked.remove(gid);
             let entry = accum
                 .tasks
                 .entry(gid.to_string())
@@ -736,6 +781,7 @@ impl RuntimePolicies {
                     dl_speed_sum: 0,
                     ul_speed_sum: 0,
                     samples: 0,
+                    starts_over,
                 });
             if !kind.is_empty() {
                 entry.kind = kind;
@@ -1130,6 +1176,38 @@ impl RuntimePolicies {
                     if !is_bt_event {
                         this.maybe_trigger_shutdown_countdown(&rt_handle).await;
                     }
+                });
+            }
+            "engine:bt-files-checked" => {
+                let missing = parse_u64(payload.get("missing"));
+                let paused = payload["paused"] == true;
+                if missing > 0 {
+                    self.clear_seeding_notified(&gid);
+                    if !paused {
+                        self.cancel_shutdown_countdown();
+                        self.saw_active_task.store(true, Ordering::Relaxed);
+                    }
+                }
+                self.schedule_session_save(rt);
+                self.ensure_active_sampler(rt);
+                let this = self.clone();
+                let rt_handle = rt.clone();
+                rt.spawn(async move {
+                    let Some(task) = fetch_checked_task(&gid).await else {
+                        return;
+                    };
+                    let name = task_display_name(&task, &gid);
+                    if paused {
+                        this.record_active_samples(&[task]).await;
+                        this.flush_stats().await;
+                    }
+                    this.emit(CoreEvent::FilesChecked(CheckedFiles {
+                        gid,
+                        name,
+                        missing,
+                        paused,
+                    }));
+                    this.notify_task_list_changed(&rt_handle);
                 });
             }
             "engine:download-error" => {
@@ -1684,6 +1762,19 @@ fn parse_positive_timeout_ms(v: &Value) -> Option<u64> {
     })
 }
 
+async fn fetch_checked_task(gid: &str) -> Option<Value> {
+    let keys = [
+        "gid",
+        "kind",
+        "totalLength",
+        "completedLength",
+        "bittorrent",
+        "files",
+    ];
+    let mgr = engine::get_manager().await?;
+    mgr.tell_status(gid, &keys.map(String::from)).await.ok()
+}
+
 async fn fetch_task_name(gid: &str) -> Option<String> {
     let task = engine::get_manager()
         .await?
@@ -1897,6 +1988,10 @@ fn is_seeding(task: &Value) -> bool {
     task.get("seeder").and_then(json_bool) == Some(true)
 }
 
+pub(crate) fn is_checking_files(task: &Value) -> bool {
+    task.get("verifiedLength").is_some()
+}
+
 fn is_transferring(tasks: &[Value], last_upload: &mut Option<Instant>, now: Instant) -> bool {
     if tasks
         .iter()
@@ -1981,6 +2076,7 @@ fn resolve_completion_script_options(
 mod tests {
     use super::*;
     use serde_json::{json, Map};
+    use std::collections::BTreeMap;
 
     fn make_policies(user_overrides: Value) -> (tempfile::TempDir, Arc<RuntimePolicies>) {
         let tmp = tempfile::tempdir().unwrap();
@@ -2138,6 +2234,69 @@ mod tests {
         drop(feed);
         policies.emit(paused(0));
         assert!(policies.lossless.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_check_that_starts_a_download_holds_off_the_shutdown() {
+        let _turn = crate::ENGINE_TESTS.lock().await;
+        let (_tmp, policies) = make_policies(json!({}));
+        let rt = tokio::runtime::Handle::current();
+        for (missing, paused, downloads) in [(0, false, false), (7, true, false), (7, false, true)]
+        {
+            let announced = &policies.seeding_notified_gids;
+            announced.lock().unwrap().insert("g".into());
+            let cancelled = Arc::new(AtomicBool::new(false));
+            *policies.shutdown_cancel.lock().unwrap() = Some(cancelled.clone());
+
+            let result = json!({ "gid": "g", "missing": missing, "paused": paused });
+            policies.handle_engine_event(&rt, "engine:bt-files-checked", result);
+
+            assert_eq!(announced.lock().unwrap().contains("g"), missing == 0);
+            let saw_download = policies.saw_active_task.load(Ordering::Relaxed);
+            assert_eq!(saw_download, downloads);
+            assert_eq!(cancelled.load(Ordering::Relaxed), downloads);
+        }
+    }
+
+    #[tokio::test]
+    async fn files_found_by_a_check_do_not_count_as_downloaded() {
+        let (_tmp, policies) = make_policies(json!({}));
+        let task = |completed: u64| {
+            let completed = completed.to_string();
+            json!({ "gid": "g", "kind": "torrent", "totalLength": "1000", "completedLength": completed })
+        };
+        let received = async || {
+            policies.flush_stats().await;
+            let months = policies.stats.with_store(|store| store.monthly.clone());
+            let months = months.await.into_values();
+            months.flat_map(BTreeMap::into_values).sum::<u64>()
+        };
+
+        let mut magnet = task(0);
+        magnet["totalLength"] = json!("0");
+        policies.record_active_samples(&[magnet]).await;
+        for completed in [100, 150] {
+            policies.record_active_samples(&[task(completed)]).await;
+        }
+        assert_eq!(received().await, 50);
+
+        policies.record_active_samples(&[task(170)]).await;
+        for read in [0, 800] {
+            let mut checked = task(read);
+            checked["verifiedLength"] = json!(read.to_string());
+            policies.record_active_samples(&[checked]).await;
+        }
+        for completed in [800, 830] {
+            policies.record_active_samples(&[task(completed)]).await;
+        }
+        assert_eq!(received().await, 50 + 20 + 30);
+
+        // Over before the next sample
+        policies.count_anew_after_check(vec!["g".into()]).await;
+        for completed in [900, 910] {
+            policies.record_active_samples(&[task(completed)]).await;
+        }
+        assert_eq!(received().await, 100 + 10);
     }
 
     #[tokio::test]

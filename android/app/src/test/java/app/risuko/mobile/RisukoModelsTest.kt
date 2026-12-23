@@ -5,6 +5,7 @@ import app.risuko.mobile.bridge.RisukoNotifications
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskCountsModel
+import app.risuko.mobile.bridge.hasFilesToCheck
 import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.bridge.optNullableString
 import app.risuko.mobile.ui.screens.selectAxisLabels
@@ -12,6 +13,7 @@ import app.risuko.mobile.ui.screens.startSkeleton
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -282,11 +284,74 @@ class RisukoModelsTest {
     }
 
     @Test
+    fun parseTaskListShowsHowMuchOfTheFilesWasChecked() {
+        fun torrent(status: String) = JSONObject()
+            .put("gid", "g")
+            .put("status", status)
+            .put("kind", "torrent")
+            .put("numPieces", "4")
+            .put("totalLength", "200")
+            .put("completedLength", "200")
+        fun parsed(task: JSONObject) = RisukoViewModel.parseTaskList(JSONArray().put(task)).single()
+
+        val checked = parsed(torrent("active").put("verifiedLength", "50"))
+        assertEquals(50L, checked.verifiedLength)
+        assertEquals(0.25f, checked.progress)
+        assertFalse(checked.isSeeding)
+        val seeding = parsed(torrent("active"))
+        assertNull(seeding.verifiedLength)
+        assertEquals(1f, seeding.progress)
+
+        for (status in listOf("active", "paused", "error", "complete")) {
+            assertTrue(status, torrent(status).hasFilesToCheck())
+            assertFalse(status, torrent(status).put("numPieces", "0").hasFilesToCheck())
+            assertFalse(status, torrent(status).put("kind", "http").hasFilesToCheck())
+        }
+        for (status in listOf("waiting", "scheduled", "removed")) {
+            assertFalse(status, torrent(status).hasFilesToCheck())
+        }
+    }
+
+    @Test
+    fun theResultOfACheckIsTold() {
+        val texts = RisukoUiState(
+            strings = mapOf(
+                "task.check-files-complete" to "{{taskName}} ok",
+                "task.check-files-missing" to "{{taskName}} lacks {{size}}",
+                "task.check-files-damaged" to "{{taskName}} loads {{size}}",
+            ),
+        )
+        fun told(missing: Long, paused: Boolean) = RisukoViewModel.checkedFilesText(
+            texts,
+            JSONObject().put("name", "a.bin").put("missing", missing).put("paused", paused),
+        )
+        assertEquals("a.bin ok", told(0L, paused = false))
+        assertEquals("a.bin ok", told(0L, paused = true))
+        assertEquals("a.bin lacks 2.0 KB", told(2048L, paused = true))
+        assertEquals("a.bin loads 2.0 KB", told(2048L, paused = false))
+    }
+
+    @Test
     fun aStartOnAnotherDayShowsItsDate() {
         val now = GregorianCalendar(2026, 11, 31, 23, 50)
         assertEquals("hm", startSkeleton(GregorianCalendar(2026, 11, 31, 23, 55), now, hours24 = false))
         assertEquals("MMMdHm", startSkeleton(GregorianCalendar(2026, 11, 30, 8, 0), now, hours24 = true))
         assertEquals("yMMMdHm", startSkeleton(GregorianCalendar(2027, 0, 1, 8, 0), now, hours24 = true))
+    }
+
+    @Test
+    fun notificationSaysWhenOnlyFilesAreChecked() {
+        val texts = RisukoUiState(strings = mapOf("task.checking-files" to "正在检查文件"))
+        fun detail(active: Int, checking: Int) = RisukoNotifications.detailText(
+            texts,
+            RisukoNotifications.countsOf(JSONObject().put("num_active", active).put("num_checking", checking)),
+            1024L,
+            0L,
+        )
+        assertEquals("正在检查文件", detail(active = 2, checking = 2))
+        assertEquals("↓ 1.0 KB/s  ↑ 0 B/s", detail(active = 2, checking = 1))
+        assertEquals("Waiting", detail(active = 0, checking = 0))
+        assertEquals(1, RisukoViewModel.parseCounts(JSONObject().put("checking", 1)).checking)
     }
 
     @Test
@@ -368,7 +433,13 @@ class RisukoModelsTest {
     @Test
     fun speedTicksDoNotChangeStateWithoutLiveTaskData() {
         val idle = RisukoUiState()
-        val busy = idle.copy(downloadSpeed = 5L, uploadSpeed = 1L, overallProgress = 0.5, counts = TaskCountsModel(active = 1))
+        val busy = idle.copy(
+            listReads = 3L,
+            downloadSpeed = 5L,
+            uploadSpeed = 1L,
+            overallProgress = 0.5,
+            counts = TaskCountsModel(active = 1),
+        )
         assertEquals(idle.withoutLiveTaskData(), busy.withoutLiveTaskData())
         assertNotEquals(idle.withoutLiveTaskData(), busy.copy(locale = "zh-CN").withoutLiveTaskData())
     }

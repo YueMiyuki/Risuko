@@ -106,6 +106,8 @@ pub struct DownloadStatsTaskInput {
     pub download_speed_sum: u64,
     pub upload_speed_sum: u64,
     pub samples: u64,
+    #[serde(default)]
+    pub starts_over: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -352,6 +354,9 @@ impl DownloadStatsManager {
                             kind: kind.clone(),
                             seen_minute: minute,
                         });
+                if task.starts_over {
+                    baseline.completed_length = first_completed_length;
+                }
 
                 let received = task
                     .completed_length
@@ -1325,6 +1330,7 @@ mod tests {
             download_speed_sum: dl,
             upload_speed_sum: 0,
             samples: 1,
+            starts_over: false,
         }
     }
 

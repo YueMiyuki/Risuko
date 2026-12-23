@@ -22,7 +22,8 @@ use gpui_kit::{
     Subscription, TestSupportExt as _, WeakEntity, Window, WindowControlArea,
 };
 use risuko_core::cloud_auth::LinkLoginOutcome;
-use risuko_core::runtime_policies::{CoreEvent, MissedScheduleItem};
+use risuko_core::runtime_policies::{CheckedFiles, CoreEvent, MissedScheduleItem};
+use risuko_core::utils::format::bytes_to_size;
 use risuko_core::utils::speed_limit::EngineMode;
 use risuko_core::{RisukoCore, TaskCounts, TaskSortBy, TaskViewFilter};
 use serde_json::{json, Value};
@@ -976,6 +977,7 @@ impl WorkspaceView {
             CoreEvent::DownloadStopped { name, .. } => {
                 self.toast_task_name("task.download-stop-message", &name, window, cx);
             }
+            CoreEvent::FilesChecked(found) => self.toast_files_checked(&found, window, cx),
             CoreEvent::DownloadPaused {
                 gid,
                 user_initiated: false,
@@ -1058,6 +1060,22 @@ impl WorkspaceView {
     fn toast_task_name(&self, key: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let msg = self.core.i18n().t_args(key, &[("taskName", name)]);
         toast::info(msg, window, cx);
+    }
+
+    fn toast_files_checked(
+        &self,
+        found: &CheckedFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (kind, key) = match found.missing {
+            0 => (ToastKind::Success, "task.check-files-complete"),
+            _ if found.paused => (ToastKind::Info, "task.check-files-missing"),
+            _ => (ToastKind::Warning, "task.check-files-damaged"),
+        };
+        let size = bytes_to_size(found.missing);
+        let args = [("taskName", found.name.as_str()), ("size", size.as_str())];
+        toast::push(kind, self.core.i18n().t_args(key, &args), window, cx);
     }
 
     fn handle_auth_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1552,12 +1570,10 @@ impl WorkspaceView {
             }
             WorkspaceAction::EditTask(gid) => self.open_edit_task(gid, window, cx),
             WorkspaceAction::ScheduleTask(gid) => self.open_schedule_dialog(gid, window, cx),
-            WorkspaceAction::ToggleFiles(gid) => {
-                if !self.collapsed_files_gids.insert(gid.clone()) {
-                    self.collapsed_files_gids.remove(&gid);
-                }
-                cx.notify();
+            WorkspaceAction::CheckFiles { gid, name } => {
+                self.run_check_files(gid, name, window, cx);
             }
+            WorkspaceAction::ToggleFiles(gid) => self.toggle_files(gid, cx),
             WorkspaceAction::MoveTask(mv) => self.run_move_task(mv, window, cx),
             WorkspaceAction::SelectTag(tag) => {
                 self.selected_tag = tag;
@@ -1612,6 +1628,13 @@ impl WorkspaceView {
             }
             WorkspaceAction::Modal(act) => self.dispatch_modal_action(act, window, cx),
         }
+    }
+
+    fn toggle_files(&mut self, gid: String, cx: &mut Context<Self>) {
+        if !self.collapsed_files_gids.insert(gid.clone()) {
+            self.collapsed_files_gids.remove(&gid);
+        }
+        cx.notify();
     }
 
     fn select_filter(&mut self, flt: TaskViewFilter, window: &mut Window, cx: &mut Context<Self>) {
@@ -1931,6 +1954,37 @@ impl WorkspaceView {
                         };
                         toast::error(t.t_args(key, &[("taskName", &name)]), w, cx);
                     }
+                }
+                ws.refresh_tasks(w, cx);
+                ws.refresh_open_detail(w, cx);
+            },
+        );
+    }
+
+    fn run_check_files(
+        &mut self,
+        gid: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = self.core.i18n();
+        // Told first, since a small torrent is checked before the call returns
+        toast::info(
+            t.t_args("task.check-files-message", &[("taskName", &name)]),
+            window,
+            cx,
+        );
+        spawn_core_result(
+            &self.core,
+            move |c| async move { c.check_task_files(&gid).await },
+            window,
+            cx,
+            move |ws, res, w, cx| {
+                if let Err(e) = res {
+                    let t = ws.core.i18n();
+                    let failed = t.t_args("task.check-files-fail", &[("taskName", &name)]);
+                    toast::error(format!("{failed}: {e}"), w, cx);
                 }
                 ws.refresh_tasks(w, cx);
                 ws.refresh_open_detail(w, cx);
@@ -3677,12 +3731,13 @@ pub(crate) mod tests {
         VisualTestContext, WindowBounds, WindowOptions, WindowVisibility,
     };
     use risuko_core::paths::AppPaths;
-    use risuko_core::runtime_policies::CoreEvent;
+    use risuko_core::runtime_policies::{CheckedFiles, CoreEvent};
     use risuko_core::RisukoCore;
     use serde_json::json;
 
     use crate::shell::{app_menu, ShellBus};
     use crate::ui::model::BackgroundRefreshMode;
+    use crate::ui::toast::{LastToast, ToastKind};
 
     use super::WorkspaceView;
 
@@ -3753,6 +3808,7 @@ pub(crate) mod tests {
                         num_completed: 0,
                         num_stopped_error: 0,
                         num_retrying: 0,
+                        num_checking: 0,
                         progress: 0.25,
                     },
                     window,
@@ -3816,6 +3872,34 @@ pub(crate) mod tests {
 
         settle_tasks(cx, &view);
         assert!(seen.borrow().contains(&Some(second)), "no trailing query");
+    }
+
+    #[gpui_kit::test]
+    fn the_result_of_a_check_is_told(cx: &mut TestAppContext) {
+        let _engine = lock_engine();
+        let (_dir, core, handle, view) = open_test_workspace(cx);
+        for (missing, paused, kind, key) in [
+            (0, false, ToastKind::Success, "task.check-files-complete"),
+            (0, true, ToastKind::Success, "task.check-files-complete"),
+            (2048, true, ToastKind::Info, "task.check-files-missing"),
+            (2048, false, ToastKind::Warning, "task.check-files-damaged"),
+        ] {
+            let found = CoreEvent::FilesChecked(CheckedFiles {
+                gid: "a".into(),
+                name: "a.bin".into(),
+                missing,
+                paused,
+            });
+            let toast = cx
+                .update_window(handle, |_, window, cx| {
+                    view.update(cx, |ws, cx| ws.handle_ui_core_event(found, window, cx));
+                    cx.global::<LastToast>().clone()
+                })
+                .expect("tell the result");
+            let args = [("taskName", "a.bin"), ("size", "2.00 KB")];
+            assert_eq!(toast.kind, kind);
+            assert_eq!(toast.message, core.i18n().t_args(key, &args));
+        }
     }
 
     #[gpui_kit::test]

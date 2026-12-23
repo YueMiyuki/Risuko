@@ -633,6 +633,27 @@ impl TaskDetailPanel {
                     .render(palette),
             );
         }
+        if task.has_files_to_check() && self.selected_files == self.initial_files {
+            let (d, gid, name) = (self.dispatch.clone(), task.gid.clone(), task.name.clone());
+            let checking = matches!(task.status, TaskStatus::Checking { .. });
+            let key = if checking {
+                "task.checking-files"
+            } else {
+                "task.check-files"
+            };
+            row = row.child(
+                IconBtn::new("detail-act-check", IconName::FileCheck)
+                    .size_px(28., 14.)
+                    .busy(checking)
+                    .tooltip(t.t(key))
+                    .test_support()
+                    .on_click(move |_, w, cx| {
+                        let (gid, name) = (gid.clone(), name.clone());
+                        d(WorkspaceAction::CheckFiles { gid, name }, w, cx);
+                    })
+                    .render(palette),
+            );
+        }
         row
     }
 
@@ -778,6 +799,7 @@ impl Render for TaskDetailPanel {
                     }),
                 )
                 .icon(icon)
+                .test_support()
             })
             .collect();
 

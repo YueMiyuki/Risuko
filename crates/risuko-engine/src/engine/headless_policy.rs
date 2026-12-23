@@ -517,7 +517,9 @@ impl Policy {
                     self.script_ran.insert(gid.to_string());
                 }
             }
-            EngineEvent::DownloadPause { .. } | EngineEvent::DownloadError { .. } => {}
+            EngineEvent::DownloadPause { .. }
+            | EngineEvent::DownloadError { .. }
+            | EngineEvent::BtFilesChecked { .. } => {}
         }
         if script_status.is_none() && !(is_error && self.retry.enabled) {
             return;
