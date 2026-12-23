@@ -688,13 +688,14 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             onDone?.invoke()
             val stagingDir = File(getApplication<Application>().cacheDir, "share-staging")
             val staged = stagedCopies(paths, stagingDir)
-            val id = (res.getOrNull() as? JSONObject)?.optNullableString("id")
-            if (res.isFailure) {
+            val sent = res.getOrNull() as? JSONObject
+            val id = sent?.optNullableString("id")
+            if (id == null || sent.optCleanString("status") == "cancelled") {
                 staged.forEach { it.delete() }
-                showToast(res.exceptionOrNull()?.message ?: _state.value.t("share.status-error", "Failed"))
-            } else if (id != null) {
+            } else {
                 stagedByShare[id] = staged
             }
+            res.onFailure { showToast(it.message ?: _state.value.t("share.status-error", "Failed")) }
             refreshShares()
         }
     }

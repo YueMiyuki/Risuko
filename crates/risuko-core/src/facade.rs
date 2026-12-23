@@ -3079,9 +3079,10 @@ impl RisukoCore {
     }
 
     pub async fn share_start_send(&self, paths: Vec<PathBuf>) -> Result<ShareTransfer, String> {
-        let t = self.share.start_send(&self.auth, paths).await?;
+        let announce = || self.policies.emit(CoreEvent::ShareUpdated);
+        let res = self.share.start_send(&self.auth, paths, announce).await;
         self.policies.emit(CoreEvent::ShareUpdated);
-        Ok(t)
+        res
     }
 
     pub async fn share_lookup_code(&self, input: &str) -> Result<ResolvedShareSession, String> {
@@ -3097,12 +3098,12 @@ impl RisukoCore {
         session: ResolvedShareSession,
         dest_dir: PathBuf,
     ) -> Result<ShareTransfer, String> {
-        let t = self
+        let res = self
             .share
             .start_receive(&self.auth, session, dest_dir)
-            .await?;
+            .await;
         self.policies.emit(CoreEvent::ShareUpdated);
-        Ok(t)
+        res
     }
 
     pub async fn share_cancel(&self, id: &str) -> Result<(), String> {
@@ -4021,6 +4022,24 @@ mod tests {
             core.save_preference(patch, true).await.unwrap();
             assert_eq!(saved_goal(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_send_shows_up_at_once_and_again_when_it_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_root(tmp.path().to_path_buf());
+        let core = RisukoCore::boot_with_paths(paths, false).unwrap();
+        core.auth.set_token(Some("tok".into()));
+        let mut events = core.subscribe();
+
+        core.share_start_send(Vec::new()).await.unwrap_err();
+
+        let updates = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| matches!(event, CoreEvent::ShareUpdated))
+            .count();
+        assert_eq!(updates, 2);
+        let status = core.share_list()[0].status;
+        assert_eq!(status, crate::share_service::ShareStatus::Error);
     }
 
     #[test]

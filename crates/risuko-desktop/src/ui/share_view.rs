@@ -221,8 +221,10 @@ impl ShareView {
             |view, res, window, cx| {
                 view.busy = ShareBusy::Idle;
                 match res {
-                    Ok(_) => {
-                        view.staged.clear();
+                    Ok(sent) => {
+                        if sent.status != ShareStatus::Cancelled {
+                            view.staged.clear();
+                        }
                         view.transfers = view.core.share_list();
                     }
                     Err(e) => toast::error(e, window, cx),

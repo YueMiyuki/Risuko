@@ -263,6 +263,7 @@ impl ShareService {
         &self,
         auth: &CloudAuthClient,
         paths: Vec<PathBuf>,
+        on_listed: impl FnOnce(),
     ) -> Result<ShareTransfer, String> {
         let headers = auth.auth_headers();
         if headers.is_empty() {
@@ -286,11 +287,30 @@ impl ShareService {
             dest_dir: None,
             created_at: now_ms(),
         };
+        let cancelled = ShareTransfer {
+            status: ShareStatus::Cancelled,
+            ..initial.clone()
+        };
         self.transfers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(0, initial);
+        on_listed();
 
+        let sent = self.send_listed(auth, headers, id.clone(), paths).await;
+        if sent.is_err() && self.is_cancelled_or_missing(&id) {
+            return Ok(cancelled);
+        }
+        sent
+    }
+
+    async fn send_listed(
+        &self,
+        auth: &CloudAuthClient,
+        headers: Vec<(&'static str, String)>,
+        id: String,
+        paths: Vec<PathBuf>,
+    ) -> Result<ShareTransfer, String> {
         let info = match self.manager.start_send(id.clone(), paths).await {
             Ok(info) => info,
             Err(e) => {
@@ -761,6 +781,32 @@ mod tests {
         assert_eq!(listed[0]["fileCount"], 3);
         assert_eq!(listed[0]["firstFile"], "a.jpg");
         assert!(listed[0].get("files").is_none(), "{listed}");
+    }
+
+    #[tokio::test]
+    async fn a_send_is_listed_before_its_files_are_prepared() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rx) = ShareService::new(dir.path().to_path_buf());
+        let auth = CloudAuthClient::new("http://127.0.0.1:1".into(), Some("tok".into()));
+        let mut listed = Vec::new();
+        svc.start_send(&auth, Vec::new(), || listed = svc.list_transfers())
+            .await
+            .unwrap_err();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, ShareStatus::Preparing);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_send_while_it_is_prepared_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rx) = ShareService::new(dir.path().to_path_buf());
+        let auth = CloudAuthClient::new("http://127.0.0.1:1".into(), Some("tok".into()));
+        let cancel = || svc.transfers.lock().unwrap()[0].status = ShareStatus::Cancelled;
+        let remove = || svc.transfers.lock().unwrap().clear();
+        for stop in [&cancel as &dyn Fn(), &remove] {
+            let sent = svc.start_send(&auth, Vec::new(), stop).await.unwrap();
+            assert_eq!(sent.status, ShareStatus::Cancelled);
+        }
     }
 
     #[tokio::test]
