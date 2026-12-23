@@ -2256,12 +2256,14 @@ impl WorkspaceView {
     }
 
     fn perform_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx = run_on_core(&self.core, |c| async move {
+        let saving = self.core.i18n().t("app.quit-saving");
+        let stopped = run_on_core(&self.core, |c| async move {
             let _ = c.stop_engine().await;
         });
         cx.spawn_in(window, async move |_, cx| {
-            let _ = rx.await;
-            let _ = cx.update(|_, cx| cx.quit());
+            let _ = toast::tell_if_slow(stopped, saving, cx).await;
+            // The window may be closed by now
+            (**cx).update(|cx| cx.quit());
         })
         .detach();
     }
@@ -3580,7 +3582,7 @@ async fn install_downloaded_update(
     match install_rx.await.map_err(|e| e.to_string())? {
         Ok(()) => {
             let relaunch = t.t("app.update-relaunching");
-            let _ = this.update_in(cx, |_, _, cx| cx.quit());
+            (**cx).update(|cx| cx.quit());
             Ok((
                 AboutUpdateState::Downloaded(relaunch.clone()),
                 ToastKind::Success,
@@ -3588,9 +3590,7 @@ async fn install_downloaded_update(
             ))
         }
         Err(err) => {
-            let _ = this.update_in(cx, |_, _, cx| {
-                windows::restore_single_instance_guard(cx);
-            });
+            (**cx).update(|cx| windows::restore_single_instance_guard(cx));
             let msg = t.t_args("app.update-error", &[("error", &err)]);
             Ok((AboutUpdateState::Failed(msg.clone()), ToastKind::Error, msg))
         }

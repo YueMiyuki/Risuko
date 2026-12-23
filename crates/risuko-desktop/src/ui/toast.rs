@@ -11,9 +11,9 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, ClipboardItem, Context, Global, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    div, px, AnyElement, App, AsyncWindowContext, ClipboardItem, Context, Global,
+    InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::RisukoCore;
@@ -281,6 +281,22 @@ pub fn error_with_action_for(
     );
     push_notification(note, window, cx);
     spawn_hover_paused_dismiss(key, duration, hovered, window, cx);
+}
+
+pub async fn tell_if_slow<T>(
+    work: impl Future<Output = T>,
+    message: String,
+    cx: &mut AsyncWindowContext,
+) -> T {
+    let slow = cx.background_executor().timer(Duration::from_millis(400));
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        done = &mut work => return done,
+        () = slow => {}
+    }
+    let _ = cx.update(|window, cx| update_progress(message, None, window, cx));
+    work.await
 }
 
 pub fn update_progress(
@@ -553,11 +569,74 @@ pub fn spawn_core_result<V, T, F, Fut, H>(
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
     use risuko_core::i18n::I18n;
 
-    use super::{open_off_thread, open_url, reveal_folder, LastToast};
+    use super::{open_off_thread, open_url, reveal_folder, tell_if_slow, LastToast};
+
+    #[gpui_kit::test]
+    fn only_slow_work_says_what_it_is_doing(cx: &mut TestAppContext) {
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| gpui_kit::Empty)
+            })
+            .expect("open window")
+        });
+        for (takes, said) in [(100, false), (1000, true)] {
+            let (finish, work) = tokio::sync::oneshot::channel();
+            let (done, mut result) = tokio::sync::oneshot::channel();
+            cx.update_window(window, |_, window, cx| {
+                window
+                    .spawn(cx, async move |cx| {
+                        let _ = done.send(tell_if_slow(work, "saving".to_string(), cx).await);
+                    })
+                    .detach();
+            })
+            .expect("start");
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(takes));
+            cx.run_until_parked();
+            let toast = cx.read(|cx| cx.try_global::<LastToast>().map(|t| t.message.clone()));
+            assert_eq!(toast.as_deref() == Some("saving"), said, "{takes} ms");
+            assert!(result.try_recv().is_err());
+            finish.send(7).expect("still waiting");
+            cx.run_until_parked();
+            assert_eq!(result.try_recv(), Ok(Ok(7)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn slow_work_is_waited_for_also_when_its_window_was_closed(cx: &mut TestAppContext) {
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| gpui_kit::Empty)
+            })
+            .expect("open window")
+        });
+        let (finish, work) = tokio::sync::oneshot::channel();
+        let (done, mut result) = tokio::sync::oneshot::channel();
+        cx.update_window(window, |_, window, cx| {
+            window
+                .spawn(cx, async move |cx| {
+                    let _ = done.send(tell_if_slow(work, "saving".to_string(), cx).await);
+                })
+                .detach();
+        })
+        .expect("start");
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, _| window.remove_window())
+            .expect("close");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(result.try_recv().is_err());
+        finish.send(7).expect("still waiting");
+        cx.run_until_parked();
+        assert_eq!(result.try_recv(), Ok(Ok(7)));
+    }
 
     #[gpui_kit::test]
     fn opening_runs_off_the_ui_thread_and_still_toasts_failures(cx: &mut TestAppContext) {

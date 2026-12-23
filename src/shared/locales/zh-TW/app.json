@@ -39,6 +39,7 @@
 	"quit-confirm": "確定要結束 Risuko 嗎？",
 	"quit-confirm-active": "還有 {{count}} 個下載任務正在進行中，確定要結束嗎？",
 	"quit-confirm-shortcut": "再次按下 {{shortcut}} 即可結束。",
+	"quit-saving": "正在儲存下載內容，完成後結束…",
 	"yes": "是",
 	"no": "否",
 	"save": "儲存",

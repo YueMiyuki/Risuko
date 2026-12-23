@@ -39,6 +39,7 @@
 	"quit-confirm": "Are you sure you want to quit Risuko?",
 	"quit-confirm-active": "There are {{count}} active download task(s). Are you sure you want to quit?",
 	"quit-confirm-shortcut": "Press {{shortcut}} again to quit.",
+	"quit-saving": "Saving your downloads before quitting…",
 	"yes": "Yes",
 	"no": "No",
 	"save": "Save",
