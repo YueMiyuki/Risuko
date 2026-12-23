@@ -45,6 +45,7 @@ const P2P_RELOAD_CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 const SEED_IN_PLACE_KEY: &str = "risuko-seed-in-place";
 const WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WORKER_WAIT: Duration = Duration::from_secs(3);
+const SCHEDULE_GRACE_SECS: u64 = 300;
 
 static WORKER_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -6002,7 +6003,6 @@ impl TaskManager {
     }
 
     async fn check_scheduled_tasks(&self) {
-        const GRACE_SECS: u64 = 300;
         let now = crate::engine::util::now_secs();
         {
             let tasks = self.tasks.read().await;
@@ -6015,6 +6015,7 @@ impl TaskManager {
                 return;
             }
         }
+        let mut has_missed = false;
         let mut tasks = self.tasks.write().await;
         for task in tasks.iter_mut() {
             if task.status != TaskStatus::Scheduled || task.schedule_missed {
@@ -6024,7 +6025,7 @@ impl TaskManager {
             if now < ts {
                 continue;
             }
-            if now - ts <= GRACE_SECS {
+            if now - ts <= SCHEDULE_GRACE_SECS {
                 tracing::info!(
                     "[task:{}] Scheduled task now due, promoting to Waiting (now={}, start_at={}, elapsed={}s)",
                     task.gid,
@@ -6043,7 +6044,12 @@ impl TaskManager {
                     now - ts
                 );
                 task.schedule_missed = true;
+                has_missed = true;
             }
+        }
+        drop(tasks);
+        if has_missed {
+            self.signal_task_list_change();
         }
     }
 
@@ -6421,12 +6427,14 @@ impl TaskManager {
     }
 
     pub async fn get_global_stat(&self) -> Value {
+        let now = crate::engine::util::now_secs();
         let tasks = self.tasks.read().await;
         let mut num_active = 0u64;
         let mut num_waiting = 0u64;
         let mut num_stopped = 0u64;
         let mut num_completed = 0u64;
         let mut num_scheduled = 0u64;
+        let mut num_missed = 0u64;
         let mut num_paused = 0u64;
         let mut dl_speed = 0u64;
         let mut ul_speed = 0u64;
@@ -6446,6 +6454,10 @@ impl TaskManager {
                 TaskStatus::Scheduled => {
                     num_waiting += 1;
                     num_scheduled += 1;
+                    let overdue = task
+                        .start_at
+                        .is_some_and(|ts| now.saturating_sub(ts) > SCHEDULE_GRACE_SECS);
+                    num_missed += u64::from(task.schedule_missed || overdue);
                 }
                 TaskStatus::Complete => {
                     num_stopped += 1;
@@ -6463,6 +6475,7 @@ impl TaskManager {
             "numCompleted": num_completed.to_string(),
             "numStoppedError": (num_stopped - num_completed).to_string(),
             "numScheduled": num_scheduled.to_string(),
+            "numScheduleMissed": num_missed.to_string(),
             "numPaused": num_paused.to_string(),
             "downloadSpeed": dl_speed.to_string(),
             "uploadSpeed": ul_speed.to_string(),
@@ -12109,6 +12122,9 @@ mod tests {
 
         let mgr = make_test_manager(vec![due, missed, future]);
         mgr.check_scheduled_tasks().await;
+        let announced =
+            tokio::time::timeout(Duration::from_millis(100), mgr.wait_for_task_list_change());
+        assert!(announced.await.is_ok());
 
         let tasks = mgr.tasks.read().await;
         let get = |gid: &str| tasks.iter().find(|t| t.gid == gid).unwrap();
@@ -13352,8 +13368,14 @@ mod tests {
 
     #[tokio::test]
     async fn get_global_stat_split_counts() {
+        let mut missed = make_task("s2", TaskStatus::Scheduled);
+        missed.schedule_missed = true;
+        let mut overdue = make_task("s3", TaskStatus::Scheduled);
+        overdue.start_at = Some(crate::engine::util::now_secs() - SCHEDULE_GRACE_SECS - 60);
         let mgr = make_test_manager(vec![
             make_task("s1", TaskStatus::Scheduled),
+            missed,
+            overdue,
             make_task("w1", TaskStatus::Waiting),
             make_task("c1", TaskStatus::Complete),
             make_task("e1", TaskStatus::Error),
@@ -13361,8 +13383,9 @@ mod tests {
         ]);
 
         let stat = mgr.get_global_stat().await;
-        assert_eq!(stat.get("numWaiting").unwrap(), "2");
-        assert_eq!(stat.get("numScheduled").unwrap(), "1");
+        assert_eq!(stat.get("numWaiting").unwrap(), "4");
+        assert_eq!(stat.get("numScheduled").unwrap(), "3");
+        assert_eq!(stat.get("numScheduleMissed").unwrap(), "2");
         assert_eq!(stat.get("numStopped").unwrap(), "3");
         assert_eq!(stat.get("numCompleted").unwrap(), "1");
         assert_eq!(stat.get("numStoppedError").unwrap(), "2");

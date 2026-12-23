@@ -929,6 +929,7 @@ impl WorkspaceView {
             completed,
             stopped,
             scheduled,
+            ..TaskCounts::default()
         };
         self.ensure_active_poll(window, cx);
         self.sync_background_refresh_guard(window, cx);
@@ -3748,6 +3749,7 @@ pub(crate) mod tests {
                         num_paused: 0,
                         num_stopped: 0,
                         num_scheduled: 0,
+                        num_missed: 0,
                         num_completed: 0,
                         num_stopped_error: 0,
                         num_retrying: 0,

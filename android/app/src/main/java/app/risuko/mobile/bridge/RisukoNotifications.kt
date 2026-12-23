@@ -73,6 +73,7 @@ object RisukoNotifications {
             waiting = ev.optInt("num_waiting", 0) - scheduled,
             paused = ev.optInt("num_paused", 0),
             scheduled = scheduled,
+            missed = ev.optInt("num_missed", 0),
             retrying = ev.optInt("num_retrying", 0),
         )
     }

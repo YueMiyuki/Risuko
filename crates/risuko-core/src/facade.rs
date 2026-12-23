@@ -111,6 +111,8 @@ pub struct TaskCounts {
     #[serde(default)]
     pub paused: usize,
     pub scheduled: usize,
+    #[serde(default)]
+    pub missed: usize,
     pub completed: usize,
     pub stopped: usize,
 }
@@ -3366,12 +3368,17 @@ fn arrange_task_view(
     let has_status =
         |task: &Value, status: &str| task.get("status").and_then(Value::as_str) == Some(status);
     let completed = stopped.iter().filter(|t| has_status(t, "complete")).count();
+    let now_secs = risuko_util::now_secs();
     let counts = TaskCounts {
         all: active.len() + waiting.len() + scheduled.len() + stopped.len(),
         active: active.len(),
         waiting: waiting.len(),
         paused: waiting.iter().filter(|t| has_status(t, "paused")).count(),
         scheduled: scheduled.len(),
+        missed: scheduled
+            .iter()
+            .filter(|t| is_missed_schedule_task(t, now_secs))
+            .count(),
         completed,
         stopped: stopped.len() - completed,
     };
@@ -3807,7 +3814,7 @@ mod tests {
             (
                 vec![task("a", "active")],
                 vec![task("w", "waiting"), task("p", "paused")],
-                vec![task("s", "scheduled")],
+                vec![json!({ "gid": "s", "status": "scheduled", "startAt": "1" })],
                 vec![task("c", "complete"), task("e", "error")],
             )
         };
@@ -3837,10 +3844,11 @@ mod tests {
                     counts.waiting,
                     counts.paused,
                     counts.scheduled,
+                    counts.missed,
                     counts.completed,
                     counts.stopped
                 ],
-                [6, 1, 2, 1, 1, 1, 1]
+                [6, 1, 2, 1, 1, 1, 1, 1]
             );
         }
     }
@@ -4737,6 +4745,28 @@ mod tests {
         });
         core.save_preference(opened, true).await.unwrap();
         (core, free_port)
+    }
+
+    #[tokio::test]
+    async fn a_changed_task_list_reports_its_counts_while_nothing_runs() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        // The round at the start of the engine is over by then
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut events = core.subscribe();
+
+        core.policies.handle_engine_event(
+            &tokio::runtime::Handle::current(),
+            "engine:task-list-changed",
+            json!({}),
+        );
+        let counted = async {
+            while !matches!(events.recv().await, Ok(CoreEvent::GlobalStatUpdated { .. })) {}
+        };
+        let counted = tokio::time::timeout(Duration::from_secs(5), counted).await;
+        let _ = core.stop_engine().await;
+        assert!(counted.is_ok());
     }
 
     #[tokio::test]

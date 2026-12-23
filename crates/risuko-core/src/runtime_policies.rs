@@ -53,6 +53,8 @@ pub enum CoreEvent {
         num_stopped: u64,
         num_scheduled: u64,
         #[serde(default)]
+        num_missed: u64,
+        #[serde(default)]
         num_completed: u64,
         #[serde(default)]
         num_stopped_error: u64,
@@ -598,6 +600,7 @@ impl RuntimePolicies {
                     num_paused,
                     num_stopped,
                     num_scheduled,
+                    num_missed: parse_u64(stat.get("numScheduleMissed")),
                     num_completed,
                     num_stopped_error,
                     num_retrying: this.pending_retries(),
@@ -1180,6 +1183,8 @@ impl RuntimePolicies {
                 });
             }
             _ => {
+                // Android decides by the counts whether its service stays
+                self.ensure_active_sampler(rt);
                 self.notify_task_list_changed(rt);
             }
         }
@@ -2074,6 +2079,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_burst_of_engine_events_changes_the_list_once_and_later_ones_still_arrive() {
+        let _turn = crate::ENGINE_TESTS.lock().await;
         let (_tmp, policies) = make_policies(json!({}));
         let rt = tokio::runtime::Handle::current();
         let mut events = policies.subscribe();

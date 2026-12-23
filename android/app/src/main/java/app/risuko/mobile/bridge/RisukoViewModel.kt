@@ -33,6 +33,7 @@ data class TaskCountsModel(
     val waiting: Int = 0,
     val paused: Int = 0,
     val scheduled: Int = 0,
+    val missed: Int = 0,
     val completed: Int = 0,
     val stopped: Int = 0,
     val retrying: Int = 0,
@@ -43,9 +44,9 @@ data class TaskCountsModel(
     val soonWaiting: Int
         get() = pendingWaiting + retrying
 
-    // Nothing starts a scheduled task once the process is gone
+    // Nothing starts a scheduled task once the process is gone, and a missed one waits for the user
     val heldWaiting: Int
-        get() = if (active + soonWaiting == 0) scheduled else soonWaiting
+        get() = if (active + soonWaiting == 0) (scheduled - missed).coerceAtLeast(0) else soonWaiting
 }
 
 data class TaskItemModel(
@@ -900,6 +901,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                 waiting = obj.optInt("waiting"),
                 paused = obj.optInt("paused"),
                 scheduled = obj.optInt("scheduled"),
+                missed = obj.optInt("missed"),
                 completed = obj.optInt("completed"),
                 stopped = obj.optInt("stopped"),
                 retrying = obj.optInt("retrying"),
