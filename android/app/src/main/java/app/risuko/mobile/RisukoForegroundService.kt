@@ -229,6 +229,12 @@ class RisukoForegroundService : Service() {
       appCtx.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
     }
 
+    fun showScheduled(context: Context) {
+      timedOut = false
+      if (isRunningInForeground) return
+      show(context, -1, 1, "", RisukoNotifications.scheduledTitle(1))
+    }
+
     fun refreshIfActive(context: Context) {
       val count = lastActiveCount
       if (count <= 0) return

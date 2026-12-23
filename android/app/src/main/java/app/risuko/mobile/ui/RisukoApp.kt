@@ -36,10 +36,14 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import app.risuko.mobile.ScheduleAlarm
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.bridge.TaskItemModel
 import app.risuko.mobile.ui.dialogs.AboutSheet
 import app.risuko.mobile.ui.dialogs.CloudflareChallengeSheet
+import app.risuko.mobile.ui.dialogs.ExactAlarmDialog
 import app.risuko.mobile.ui.dialogs.LegalGateDialog
 import app.risuko.mobile.ui.dialogs.LoginDialog
 import app.risuko.mobile.ui.dialogs.MissedSchedulesSheet
@@ -73,6 +77,9 @@ fun RisukoApp(
     var showAddSheet by remember { mutableStateOf(false) }
     var detailGid by remember { mutableStateOf<String?>(null) }
     var editTask by remember { mutableStateOf<TaskItemModel?>(null) }
+    var askExactAlarm by rememberSaveable { mutableStateOf(false) }
+    var inAlarmSettings by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
     var showHealth by remember { mutableStateOf(false) }
     var showLogin by remember { mutableStateOf(false) }
     var showAbout by remember { mutableStateOf(false) }
@@ -282,11 +289,42 @@ fun RisukoApp(
             task = task,
             state = state,
             onDismiss = { editTask = null },
-            onSaved = {
+            onSaved = { scheduled ->
                 editTask = null
                 viewModel.refreshTasks()
+                if (scheduled && ScheduleAlarm.takeAsk(context)) askExactAlarm = true
             },
         )
+    }
+
+    fun warnOfLateStarts() = viewModel.showToast(
+        state.t(
+            "app.mobile.exact-alarm-off",
+            "Scheduled downloads may start late or be missed. You can change this in Settings.",
+        ),
+    )
+    if (askExactAlarm) {
+        ExactAlarmDialog(
+            state = state,
+            onOpenSettings = {
+                askExactAlarm = false
+                inAlarmSettings = ScheduleAlarm.openSettings(context)
+                if (!inAlarmSettings) {
+                    viewModel.showToast(state.t("app.mobile.exact-alarm-open-failed", "Couldn't open the settings"))
+                }
+            },
+            onDismiss = {
+                askExactAlarm = false
+                warnOfLateStarts()
+            },
+        )
+    }
+    LifecycleResumeEffect(Unit) {
+        if (inAlarmSettings) {
+            inAlarmSettings = false
+            if (!ScheduleAlarm.canSchedule(context)) warnOfLateStarts()
+        }
+        onPauseOrDispose {}
     }
 
     if (showQrScanner) {

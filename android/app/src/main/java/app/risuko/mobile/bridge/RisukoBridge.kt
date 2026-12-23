@@ -1,10 +1,14 @@
 package app.risuko.mobile.bridge
 
 import android.content.Context
+import android.os.Environment
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -33,6 +37,7 @@ object RisukoBridge {
         filesDir: String,
         cacheDir: String,
         defaultDownloadDir: String,
+        opened: Boolean,
     ): String?
 
     @JvmStatic
@@ -46,18 +51,25 @@ object RisukoBridge {
         }
     }
 
-    suspend fun init(
-        context: Context,
-        filesDir: String,
-        cacheDir: String,
-        defaultDownloadDir: String,
-    ): Result<JSONObject> =
+    // An alarm and an opening window can both get here, and two at once would start two cores
+    private val startLock = Mutex()
+
+    suspend fun start(context: Context, opened: Boolean): Result<JSONObject> =
         withContext(Dispatchers.IO) {
-            try {
-                ensureLoaded()
-                parseEnvelope(nativeInit(context.applicationContext, filesDir, cacheDir, defaultDownloadDir))
-            } catch (t: Throwable) {
-                Result.failure(t)
+            val app = context.applicationContext
+            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                ?.let { File(it, "Risuko") }
+                ?.absolutePath
+                ?: File(app.getExternalFilesDir(null) ?: app.filesDir, "Downloads").absolutePath
+            startLock.withLock {
+                try {
+                    ensureLoaded()
+                    parseEnvelope(
+                        nativeInit(app, app.filesDir.absolutePath, app.cacheDir.absolutePath, downloadsDir, opened),
+                    )
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
             }
         }
 

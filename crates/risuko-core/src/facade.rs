@@ -183,6 +183,8 @@ pub struct RisukoCore {
     scrubbed_revs: Mutex<HashMap<String, u64>>,
     purged_retired: Mutex<HashSet<String>>,
     engine_changes: tokio::sync::Mutex<()>,
+    // An alarm can start the app with nobody there, and resuming waits for someone to open it
+    resume_held: AtomicBool,
 }
 
 impl Drop for RisukoCore {
@@ -344,6 +346,7 @@ impl RisukoCore {
             scrubbed_revs: Mutex::new(HashMap::new()),
             purged_retired: Mutex::new(HashSet::new()),
             engine_changes: tokio::sync::Mutex::new(()),
+            resume_held: AtomicBool::new(false),
         });
 
         if let Some(legacy_list) = legacy_saved_creds {
@@ -498,20 +501,15 @@ impl RisukoCore {
             .await
             .map_err(|e| e.to_string())?;
 
-        let (resume_all, mode, system_cfg) = {
+        let (mode, system_cfg) = {
             let cfg = self.config.lock().map_err(|e| e.to_string())?;
-            let resume = cfg
-                .get_user_config()
-                .get("resume-all-when-app-launched")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let mode = EngineMode::from_config(cfg.get_user_config());
-            (resume, mode, cfg.get_system_config().clone())
+            (mode, cfg.get_system_config().clone())
         };
         if let Some(mgr) = engine::get_manager().await {
             let speed_opts = effective_global_speed_options(mode, &system_cfg);
             mgr.change_global_option(speed_opts).await;
-            if resume_all {
+            if !self.resume_held.load(Ordering::SeqCst) && self.resumes_at_launch() {
                 let _ = mgr.unpause_all().await;
             }
             let stat = mgr.get_global_stat().await;
@@ -571,6 +569,31 @@ impl RisukoCore {
             });
         }
         self.policies.emit(CoreEvent::TaskListChanged);
+        Ok(())
+    }
+
+    fn resumes_at_launch(&self) -> bool {
+        self.config.lock().is_ok_and(|cfg| {
+            cfg.get_user_config()
+                .get("resume-all-when-app-launched")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+    }
+
+    pub fn hold_resume(&self) {
+        self.resume_held.store(true, Ordering::SeqCst);
+    }
+
+    pub async fn release_resume(self: &Arc<Self>) -> Result<(), String> {
+        let _turn = self.engine_changes.lock().await;
+        let was_held = self.resume_held.swap(false, Ordering::SeqCst);
+        if engine::get_manager().await.is_none() {
+            return self.start_engine_locked().await;
+        }
+        if was_held && self.resumes_at_launch() {
+            self.unpause_all().await?;
+        }
         Ok(())
     }
 
@@ -2015,23 +2038,26 @@ impl RisukoCore {
         Ok(())
     }
 
-    pub async fn get_missed_schedules(&self) -> Result<Vec<Value>, String> {
+    async fn scheduled_tasks(&self, keys: &[String]) -> Result<Vec<Value>, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        let keys: Vec<String> = Vec::new();
-        let scheduled = collect_paginated_tasks(|offset, num| {
+        Ok(collect_paginated_tasks(|offset, num| {
             let mgr = &mgr;
-            let keys = &keys;
             async move { mgr.tell_scheduled(offset as i64, num, keys).await }
         })
-        .await;
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        Ok(scheduled
-            .into_iter()
-            .filter(|t| is_missed_schedule_task(t, now_secs))
-            .collect())
+        .await)
+    }
+
+    pub async fn get_missed_schedules(&self) -> Result<Vec<Value>, String> {
+        let now_secs = risuko_util::now_secs();
+        let mut scheduled = self.scheduled_tasks(&[]).await?;
+        scheduled.retain(|t| is_missed_schedule_task(t, now_secs));
+        Ok(scheduled)
+    }
+
+    pub async fn scheduled_starts(&self) -> Result<Vec<u64>, String> {
+        let keys = ["startAt", "scheduleMissed"].map(String::from);
+        let scheduled = self.scheduled_tasks(&keys).await?;
+        Ok(pending_starts(&scheduled, risuko_util::now_secs()))
     }
 
     pub async fn update_task(&self, gid: &str, patch: Value) -> Result<Value, String> {
@@ -3720,6 +3746,17 @@ fn is_missed_schedule_task(task: &Value, now_secs: u64) -> bool {
     start > 0 && now_secs.saturating_sub(start) > 300
 }
 
+fn pending_starts(tasks: &[Value], now_secs: u64) -> Vec<u64> {
+    let mut starts: Vec<u64> = tasks
+        .iter()
+        .filter(|t| !is_missed_schedule_task(t, now_secs))
+        .map(|t| parse_u64(t.get("startAt")))
+        .filter(|&start| start > 0)
+        .collect();
+    starts.sort_unstable();
+    starts
+}
+
 fn infer_magnet_name(
     magnet_uri: &str,
     files: &[engine::torrent::TorrentFileInfo],
@@ -4457,6 +4494,22 @@ mod tests {
     }
 
     #[test]
+    fn pending_starts_leave_out_only_missed_schedules() {
+        let now = 1_700_000_500u64;
+        let tasks = [
+            json!({ "startAt": (now + 7200).to_string() }),
+            json!({ "startAt": (now - 120).to_string() }),
+            json!({ "startAt": (now - 60).to_string(), "scheduleMissed": true }),
+            json!({ "startAt": (now + 3600).to_string() }),
+            json!({}),
+        ];
+        assert_eq!(
+            pending_starts(&tasks, now),
+            [now - 120, now + 3600, now + 7200]
+        );
+    }
+
+    #[test]
     fn infer_magnet_name_uses_metadata_or_display_name() {
         let single = vec![engine::torrent::TorrentFileInfo {
             index: 0,
@@ -4981,6 +5034,47 @@ mod tests {
         let counted = tokio::time::timeout(Duration::from_secs(5), counted).await;
         let _ = core.stop_engine().await;
         assert!(counted.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_alarm_starts_only_what_is_due() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        let options = json!({ "pause": "true", "dir": tmp.path().to_string_lossy() });
+        let uri = "http://127.0.0.1:1/a.bin".to_string();
+        let later = "http://127.0.0.1:1/b.bin".to_string();
+        core.add_uri(vec![uri], None, Some(options.clone()))
+            .await
+            .unwrap();
+        let scheduled = core
+            .add_uri(vec![later], None, Some(options))
+            .await
+            .unwrap();
+        let start = risuko_util::now_secs() + 3600;
+        core.set_task_schedule(&scheduled[0], start).await.unwrap();
+        core.save_preference(json!({ "resume-all-when-app-launched": true }), false)
+            .await
+            .unwrap();
+        let paused = || async {
+            let mgr = engine::get_manager().await.unwrap();
+            parse_u64(mgr.get_global_stat().await.get("numPaused"))
+        };
+
+        core.stop_engine().await.unwrap();
+        core.hold_resume();
+        core.start_engine().await.unwrap();
+        assert_eq!(core.scheduled_starts().await.unwrap(), [start]);
+        assert_eq!(paused().await, 1);
+
+        core.release_resume().await.unwrap();
+        assert_eq!(paused().await, 0);
+
+        core.stop_engine().await.unwrap();
+        core.hold_resume();
+        core.release_resume().await.unwrap();
+        assert_eq!(paused().await, 0);
+        let _ = core.stop_engine().await;
     }
 
     #[tokio::test]

@@ -3,27 +3,80 @@ package app.risuko.mobile.bridge
 import android.content.Context
 import app.risuko.mobile.MainActivity
 import app.risuko.mobile.RisukoForegroundService
+import app.risuko.mobile.ScheduleAlarm
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 object RisukoNotifications {
     private var job: Job? = null
     var texts = RisukoUiState()
+    private val listChanges = Channel<Int>(Channel.CONFLATED)
+    private var lastChange = 0
+    private var startsReadFor = 0
+    private var idleCounts: TaskCountsModel? = null
 
     fun start(context: Context) {
         if (job != null) return
         val app = context.applicationContext
         // Immediate, so it is subscribed before the engine emits: events are not replayed
         job = CoroutineScope(Dispatchers.Main.immediate).launch {
+            launch {
+                for (change in listChanges) {
+                    ScheduleAlarm.refresh(app)
+                    startsReadFor = change
+                    resync(app)
+                }
+            }
             RisukoBridge.events.collect { ev -> handle(app, ev) }
         }
     }
 
+    suspend fun loadTexts() {
+        if (texts.strings.isNotEmpty()) return
+        val cfg = RisukoBridge.call("get_config").getOrNull() as? JSONObject ?: return
+        val bundle = readBundle() ?: return
+        texts = RisukoUiState(config = cfg, strings = stringsOf(bundle))
+    }
+
+    suspend fun readBundle(): JSONObject? = RisukoBridge.call(
+        "get_i18n_bundle",
+        JSONObject().put("systemLocale", Locale.getDefault().toLanguageTag()),
+    ).getOrNull() as? JSONObject
+
+    fun stringsOf(bundle: JSONObject): Map<String, String> = buildMap {
+        val strings = bundle.optJSONObject("strings") ?: return@buildMap
+        for (key in strings.keys()) put(key, strings.optString(key))
+    }
+
+    suspend fun syncFromList(app: Context): Boolean {
+        val list = RisukoBridge.call("list_tasks", JSONObject().put("view", "active")).getOrNull() as? JSONObject
+            ?: return false
+        sync(
+            app,
+            RisukoViewModel.parseCounts(list.optJSONObject("counts")),
+            list.optDouble("overallProgress", -1.0),
+            list.optLong("downloadSpeed", 0L),
+            list.optLong("uploadSpeed", 0L),
+        )
+        return true
+    }
+
+    fun resync(app: Context) {
+        val counts = idleCounts ?: return
+        sync(app, counts, -1.0, 0L, 0L)
+    }
+
     private fun handle(app: Context, ev: JSONObject) {
         when (ev.optCleanString("kind")) {
+            "task-list-changed" -> {
+                lastChange += 1
+                listChanges.trySend(lastChange)
+            }
             "global-stat-updated" -> sync(
                 app,
                 countsOf(ev),
@@ -78,6 +131,16 @@ object RisukoNotifications {
         )
     }
 
+    internal fun detailText(
+        texts: RisukoUiState,
+        counts: TaskCountsModel,
+        downloadSpeed: Long,
+        uploadSpeed: Long,
+    ): String = when {
+        counts.active <= 0 -> texts.t("task.waiting", "Waiting")
+        else -> "↓ ${RisukoViewModel.formatBytes(downloadSpeed)}/s  ↑ ${RisukoViewModel.formatBytes(uploadSpeed)}/s"
+    }
+
     fun sync(
         app: Context,
         counts: TaskCountsModel,
@@ -87,26 +150,28 @@ object RisukoNotifications {
     ) {
         val active = counts.active
         val total = active + counts.heldWaiting
-        if (total > 0) {
-            val prog = if (rawProgress < 0.0 || active <= 0) {
-                -1
-            } else {
-                (rawProgress * 100.0).toInt().coerceIn(0, 100)
-            }
-            val idleTitle = if (active + counts.soonWaiting == 0) {
-                "${texts.t("task.scheduled", "Scheduled")} ($total)"
-            } else {
-                ""
-            }
-            val detail = if (active > 0) {
-                "↓ ${RisukoViewModel.formatBytes(downloadSpeed)}/s  ↑ ${RisukoViewModel.formatBytes(uploadSpeed)}/s"
-            } else {
-                texts.t("task.waiting", "Waiting")
-            }
-            MainActivity.requestNotificationPermissionIfActive()
-            RisukoForegroundService.show(app, prog, total, detail, idleTitle)
-        } else {
+        val idle = total > 0 && active + counts.soonWaiting == 0
+        idleCounts = counts.takeIf { idle }
+        // The starts are being read again, and resync follows
+        if (idle && startsReadFor != lastChange) return
+        if (!needsService(counts, idle && ScheduleAlarm.covers(app))) {
             RisukoForegroundService.hide(app)
+            return
         }
+        val prog = if (rawProgress < 0.0 || active <= 0) {
+            -1
+        } else {
+            (rawProgress * 100.0).toInt().coerceIn(0, 100)
+        }
+        val idleTitle = if (idle) scheduledTitle(total) else ""
+        val detail = detailText(texts, counts, downloadSpeed, uploadSpeed)
+        MainActivity.requestNotificationPermissionIfActive()
+        RisukoForegroundService.show(app, prog, total, detail, idleTitle)
     }
+
+    fun scheduledTitle(count: Int): String = "${texts.t("task.scheduled", "Scheduled")} ($count)"
+
+    // Waiting in a service uses up the six hours a day Android 15 allows, and none are left for the download
+    internal fun needsService(counts: TaskCountsModel, alarmCovers: Boolean): Boolean =
+        counts.active + counts.soonWaiting > 0 || (counts.heldWaiting > 0 && !alarmCovers)
 }

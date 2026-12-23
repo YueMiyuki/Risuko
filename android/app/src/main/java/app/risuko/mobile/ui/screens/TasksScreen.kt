@@ -1,5 +1,7 @@
 package app.risuko.mobile.ui.screens
 
+import android.content.Context
+import android.text.format.DateFormat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -46,6 +48,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.risuko.mobile.MainActivity
@@ -59,6 +62,9 @@ import app.risuko.mobile.ui.taskTitle
 import app.risuko.mobile.ui.theme.FabClearance
 import app.risuko.mobile.ui.theme.Gap
 import app.risuko.mobile.ui.theme.Inset
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -276,6 +282,18 @@ fun TasksScreen(
                                 modifier = Modifier.fillMaxWidth().height(6.dp),
                             )
                             Spacer(Modifier.height(Gap.Peer))
+                            val percent = "%.1f%%".format(Locale.US, task.progress * 100f)
+                            val total = if (task.totalLength > 0) RisukoViewModel.formatBytes(task.totalLength) else "—"
+                            if (task.startAt != null) {
+                                val time = startTime(LocalContext.current, state.locale, task.startAt)
+                                Text(
+                                    "${state.t("task.scheduled", "Scheduled")}  •  $time",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -283,7 +301,7 @@ fun TasksScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        "${RisukoViewModel.formatBytes(task.completedLength)} / ${if (task.totalLength > 0) RisukoViewModel.formatBytes(task.totalLength) else "—"}  •  ${"%.1f".format(java.util.Locale.US, task.progress * 100f)}%",
+                                        "${RisukoViewModel.formatBytes(task.completedLength)} / $total  •  $percent",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -449,4 +467,20 @@ fun TasksScreen(
             },
         )
     }
+}
+
+internal fun startSkeleton(at: Calendar, now: Calendar, hours24: Boolean): String {
+    val day = when {
+        at[Calendar.YEAR] != now[Calendar.YEAR] -> "yMMMd"
+        at[Calendar.DAY_OF_YEAR] != now[Calendar.DAY_OF_YEAR] -> "MMMd"
+        else -> ""
+    }
+    return day + if (hours24) "Hm" else "hm"
+}
+
+private fun startTime(context: Context, language: String, secs: Long): String {
+    val locale = Locale.forLanguageTag(language)
+    val at = Calendar.getInstance().apply { timeInMillis = secs * 1000L }
+    val skeleton = startSkeleton(at, Calendar.getInstance(), DateFormat.is24HourFormat(context))
+    return SimpleDateFormat(DateFormat.getBestDateTimePattern(locale, skeleton), locale).format(at.time)
 }

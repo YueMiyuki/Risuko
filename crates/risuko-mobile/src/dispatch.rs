@@ -220,6 +220,7 @@ pub async fn dispatch_call(
             Ok(json!({ "ok": true }))
         }
         "get_missed_schedules" => to_val(core.get_missed_schedules().await?),
+        "get_scheduled_starts" => to_val(core.scheduled_starts().await?),
         "update_task" => {
             let gid = req_str(&params, "gid")?;
             let patch = params.get("patch").cloned().unwrap_or_else(|| json!({}));

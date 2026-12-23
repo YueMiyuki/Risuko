@@ -2,7 +2,6 @@ package app.risuko.mobile.bridge
 
 import android.app.Application
 import android.content.Context
-import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.risuko.mobile.MainActivity
@@ -62,6 +61,7 @@ data class TaskItemModel(
     val primaryPath: String?,
     val errorMessage: String?,
     val isSeeding: Boolean = false,
+    val startAt: Long? = null,
     val raw: JSONObject,
 ) {
     val progress: Float
@@ -168,18 +168,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
             RisukoBridge.events.collect { ev -> handleCoreEvent(ev) }
         }
         viewModelScope.launch {
-            val app = getApplication<Application>()
-            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                ?.let { File(it, "Risuko") }
-                ?.absolutePath
-                ?: File(app.getExternalFilesDir(null) ?: app.filesDir, "Downloads").absolutePath
-
-            val initRes = RisukoBridge.init(
-                context = app.applicationContext,
-                filesDir = app.filesDir.absolutePath,
-                cacheDir = app.cacheDir.absolutePath,
-                defaultDownloadDir = downloadsDir,
-            )
+            val initRes = RisukoBridge.start(getApplication(), opened = true)
             if (initRes.isFailure) {
                 showToast(initRes.exceptionOrNull()?.message ?: "Engine init failed")
                 return@launch
@@ -341,23 +330,8 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun loadConfigAndI18nInternal() {
         val cfgRes = RisukoBridge.call("get_config")
         val cfg = cfgRes.getOrNull() as? JSONObject ?: JSONObject()
-        val systemLocale = Locale.getDefault().toLanguageTag()
-        val bundleRes = RisukoBridge.call(
-            "get_i18n_bundle",
-            JSONObject().put("systemLocale", systemLocale),
-        )
-        val bundle = bundleRes.getOrNull() as? JSONObject ?: JSONObject()
-
-        val strObj = bundle.optJSONObject("strings")
-        val map = buildMap {
-            if (strObj != null) {
-                val keys = strObj.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    put(k, strObj.optString(k))
-                }
-            }
-        }
+        val bundle = RisukoNotifications.readBundle() ?: JSONObject()
+        val map = RisukoNotifications.stringsOf(bundle)
         val locArr = bundle.optJSONArray("locales")
         val locs = buildList {
             if (locArr != null) {
@@ -977,6 +951,7 @@ class RisukoViewModel(application: Application) : AndroidViewModel(application) 
                         primaryPath = firstPath ?: dir.takeIf { it.isNotBlank() },
                         errorMessage = obj.optNullableString("errorMessage"),
                         isSeeding = isSeeding,
+                        startAt = obj.optCleanString("startAt").toLongOrNull()?.takeIf { status == "scheduled" },
                         raw = obj,
                     ),
                 )

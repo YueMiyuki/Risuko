@@ -34,6 +34,7 @@ import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
+import app.risuko.mobile.bridge.RisukoNotifications
 import app.risuko.mobile.bridge.RisukoViewModel
 import app.risuko.mobile.ui.RisukoApp
 import app.risuko.mobile.ui.theme.RisukoTheme
@@ -164,6 +165,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         RisukoForegroundService.resetTimeout()
+        ScheduleAlarm.apply(this)
+        RisukoNotifications.resync(applicationContext)
     }
 
     override fun onNewIntent(intent: Intent) {

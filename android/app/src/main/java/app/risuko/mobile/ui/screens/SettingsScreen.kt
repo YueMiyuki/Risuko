@@ -16,11 +16,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import app.risuko.mobile.ui.RisukoIcons
 import androidx.compose.material3.AlertDialog
@@ -54,10 +56,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import app.risuko.mobile.ScheduleAlarm
 import app.risuko.mobile.bridge.RisukoBridge
 import app.risuko.mobile.bridge.RisukoUiState
 import app.risuko.mobile.bridge.RisukoViewModel
@@ -95,6 +101,12 @@ fun SettingsScreen(
     var searchQuery by remember { mutableStateOf("") }
     var searchHits by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var localeMenuExpanded by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var startsOnTime by remember { mutableStateOf(ScheduleAlarm.canSchedule(context)) }
+    LifecycleResumeEffect(Unit) {
+        startsOnTime = ScheduleAlarm.canSchedule(context)
+        onPauseOrDispose {}
+    }
 
     val httpProxy = cfg.optJSONObject("proxy")?.optJSONObject("http")
     val archiveLimitsObj = cfg.optJSONObject("usenet-archive-limits")
@@ -441,6 +453,23 @@ fun SettingsScreen(
                                 checked = cfg.optBoolean("auto-retry", true),
                                 onCheckedChange = { viewModel.savePreference(JSONObject().put("auto-retry", it)) },
                             )
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                ToggleRow(
+                                    label = state.t("app.mobile.exact-alarm-setting", "Start scheduled downloads on time"),
+                                    checked = startsOnTime,
+                                    hint = state.t(
+                                        "app.mobile.exact-alarm-hint",
+                                        "Opens \"Alarms & reminders\" in the system settings. When off, scheduled downloads may start late or be missed.",
+                                    ),
+                                    onCheckedChange = {
+                                        if (!ScheduleAlarm.openSettings(context)) {
+                                            viewModel.showToast(
+                                                state.t("app.mobile.exact-alarm-open-failed", "Couldn't open the settings"),
+                                            )
+                                        }
+                                    },
+                                )
+                            }
                             ToggleRow(
                                 label = state.t("preferences.task-completed-notify", "Notify after download is complete"),
                                 checked = cfg.optBoolean("task-notification", true),
@@ -1037,14 +1066,31 @@ private fun SectionCard(title: String, content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+private fun ToggleRow(
+    label: String,
+    checked: Boolean,
+    hint: String? = null,
+    onCheckedChange: (Boolean) -> Unit,
+) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Gap.Bound)) {
+            Text(label, style = MaterialTheme.typography.bodyMedium)
+            if (hint != null) {
+                Text(
+                    hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         Spacer(Modifier.width(Gap.Peer))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }

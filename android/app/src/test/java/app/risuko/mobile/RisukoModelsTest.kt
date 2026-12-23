@@ -8,6 +8,7 @@ import app.risuko.mobile.bridge.TaskCountsModel
 import app.risuko.mobile.bridge.optCleanString
 import app.risuko.mobile.bridge.optNullableString
 import app.risuko.mobile.ui.screens.selectAxisLabels
+import app.risuko.mobile.ui.screens.startSkeleton
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -17,6 +18,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.GregorianCalendar
 import java.util.Locale
 
 class RisukoModelsTest {
@@ -267,6 +269,24 @@ class RisukoModelsTest {
         val parsed = RisukoViewModel.parseTaskList(raw)
         assertEquals(1, parsed.size)
         assertTrue(parsed[0].isSeeding)
+    }
+
+    @Test
+    fun parseTaskListKeepsTheStartOfAScheduledDownload() {
+        fun start(status: String) = RisukoViewModel.parseTaskList(
+            JSONArray().put(JSONObject().put("gid", "g").put("status", status).put("startAt", "1700000000")),
+        ).single().startAt
+
+        assertEquals(1_700_000_000L, start("scheduled"))
+        assertNull(start("waiting"))
+    }
+
+    @Test
+    fun aStartOnAnotherDayShowsItsDate() {
+        val now = GregorianCalendar(2026, 11, 31, 23, 50)
+        assertEquals("hm", startSkeleton(GregorianCalendar(2026, 11, 31, 23, 55), now, hours24 = false))
+        assertEquals("MMMdHm", startSkeleton(GregorianCalendar(2026, 11, 30, 8, 0), now, hours24 = true))
+        assertEquals("yMMMdHm", startSkeleton(GregorianCalendar(2027, 0, 1, 8, 0), now, hours24 = true))
     }
 
     @Test
