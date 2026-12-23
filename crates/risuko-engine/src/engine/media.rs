@@ -364,6 +364,12 @@ impl YtDlpWorkDir {
     fn path(&self) -> &Path {
         &self.0
     }
+
+    // A page title can put any line into yt-dlp's output, so our own lines carry this random name
+    fn mark(&self) -> String {
+        let name = self.0.file_name().unwrap_or_default();
+        format!("__{}__", name.to_string_lossy())
+    }
 }
 
 impl Drop for YtDlpWorkDir {
@@ -396,15 +402,16 @@ fn media_download_command(
     ffmpeg: Option<&Path>,
 ) -> Result<(Command, YtDlpWorkDir), String> {
     let (mut cmd, home) = yt_dlp_command()?;
+    let mark = home.mark();
     cmd.arg("--newline")
         .arg("--no-color")
         .arg("--print")
-        .arg("before_dl:__YTDEST__%(filename)s")
+        .arg(format!("before_dl:{mark}DEST%(filename)s"))
         .arg("--print")
-        .arg("after_move:__YTPATH__%(filepath)s")
+        .arg(format!("after_move:{mark}PATH%(filepath)s"))
         .arg("--progress")
         .arg("--progress-template")
-        .arg("download:__YTPROG__%(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s %(progress.speed)s");
+        .arg(format!("download:{mark}PROG%(progress.downloaded_bytes)s %(progress.total_bytes,progress.total_bytes_estimate)s %(progress.speed)s"));
 
     if is_youtube_uri(url) {
         cmd.arg("--extractor-args")
@@ -505,8 +512,9 @@ pub async fn run_media_download(
     let version = ensure_yt_dlp().await?;
 
     let ffmpeg = find_ffmpeg().await;
-    let (mut cmd, _home) =
+    let (mut cmd, home) =
         media_download_command(url, dir, out, options, global_rate_limit, ffmpeg.as_deref())?;
+    let mark = home.mark();
     cmd.args(no_quiet_args(version));
     cmd.args(retry_sleep_args(version));
     cmd.arg("--").arg(url);
@@ -562,19 +570,24 @@ pub async fn run_media_download(
                     Ok(Some(line)) => {
                         let line = String::from_utf8_lossy(&line);
                         let trimmed = line.trim();
+                        let ours = |kind: &str| {
+                            trimmed
+                                .strip_prefix(mark.as_str())
+                                .and_then(|rest| rest.strip_prefix(kind))
+                        };
 
-                        if let Some(rest) = trimmed.strip_prefix("__YTDEST__") {
+                        if let Some(rest) = ours("DEST") {
                             let path_str = rest.trim().to_string();
                             if !path_str.is_empty() {
                                 last_path = Some(PathBuf::from(&path_str));
                                 state.send_modify(|state| state.destination = path_str);
                             }
-                        } else if let Some(rest) = trimmed.strip_prefix("__YTPATH__") {
+                        } else if let Some(rest) = ours("PATH") {
                             let path_str = rest.trim();
                             if !path_str.is_empty() {
                                 last_path = Some(PathBuf::from(path_str));
                             }
-                        } else if let Some(rest) = trimmed.strip_prefix("__YTPROG__") {
+                        } else if let Some(rest) = ours("PROG") {
                             let parts: Vec<&str> = rest.split_ascii_whitespace().collect();
                             if parts.len() >= 2 {
                                 let dl_bytes = parse_na_u64(parts[0]);
