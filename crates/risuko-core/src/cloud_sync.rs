@@ -20,6 +20,8 @@ const MAX_PUSH_ATTEMPTS: usize = 3;
 const MAX_SETTINGS_BODY_BYTES: usize = 1_900_000;
 const STATS_BODY_FRAME_BYTES: usize = 100;
 const STATS_PUSH_BYTES_PER_SEC: u64 = 2048;
+const STATS_MIN_UPLINK_BYTES_PER_SEC: u64 = 16 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PUSH_DELAY_MS: u64 = 500;
 const PUSH_RETRY_BASE_MS: u64 = 30_000;
 const PUSH_RETRY_MAX_MS: u64 = 10 * 60_000;
@@ -618,7 +620,7 @@ impl Default for CloudSyncHttp {
 impl CloudSyncHttp {
     pub fn new() -> Self {
         let http = risuko_http::Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .expect("http client");
         Self {
@@ -795,8 +797,17 @@ impl CloudSyncHttp {
                 }
                 return Ok(None);
             };
-            let pause = Duration::from_secs(payload.len() as u64 / STATS_PUSH_BYTES_PER_SEC);
-            let mut req = self.http.put(format!("{}/settings", auth.server_url()));
+            let size = payload.len() as u64;
+            // Set before the request, so a failing server does not get the whole history every minute
+            if let Ok(mut next) = self.next_stats_push.lock() {
+                *next = Some(Instant::now() + Duration::from_secs(size / STATS_PUSH_BYTES_PER_SEC));
+            }
+            let mut req = self
+                .http
+                .put(format!("{}/settings", auth.server_url()))
+                .timeout(
+                    REQUEST_TIMEOUT + Duration::from_secs(size / STATS_MIN_UPLINK_BYTES_PER_SEC),
+                );
             for (k, v) in &headers {
                 req = req.header(*k, v);
             }
@@ -831,9 +842,6 @@ impl CloudSyncHttp {
                     .and_then(Value::as_str)
                     .unwrap_or("Sync upload failed")
                     .to_string());
-            }
-            if let Ok(mut next) = self.next_stats_push.lock() {
-                *next = Some(Instant::now() + pause);
             }
             let ts = body
                 .get("updatedAt")

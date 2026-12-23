@@ -2402,17 +2402,20 @@ impl RisukoCore {
     }
 
     fn queue_auto_sync_category(self: &Arc<Self>, category_id: String) {
-        let mut delay_ms = PUSH_DELAY_MS;
         if let Ok(mut pending) = self.auto_sync_pending.lock() {
             pending.insert(category_id);
-            if pending.iter().all(|id| id == STATS_CATEGORY) {
-                delay_ms = delay_ms.max(self.sync_http.stats_push_wait().as_millis() as u64);
-            }
         }
-        self.schedule_auto_sync_push(delay_ms);
+        self.schedule_auto_sync_push(PUSH_DELAY_MS);
     }
 
-    fn schedule_auto_sync_push(self: &Arc<Self>, delay_ms: u64) {
+    fn schedule_auto_sync_push(self: &Arc<Self>, mut delay_ms: u64) {
+        let only_stats = self
+            .auto_sync_pending
+            .lock()
+            .is_ok_and(|pending| pending.iter().all(|id| id == STATS_CATEGORY));
+        if only_stats {
+            delay_ms = delay_ms.max(self.sync_http.stats_push_wait().as_millis() as u64 + 1);
+        }
         let this = Arc::clone(self);
         let handle = self.runtime().spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -2427,12 +2430,20 @@ impl RisukoCore {
                 return;
             }
             let generation = this.sync_generation.load(Ordering::SeqCst);
+            let hold_stats = !this.sync_http.stats_push_wait().is_zero();
             let categories: Vec<String> = this
                 .auto_sync_pending
                 .lock()
-                .map(|mut p| std::mem::take(&mut *p).into_iter().collect())
+                .map(|mut pending| {
+                    let mut due = std::mem::take(&mut *pending);
+                    if hold_stats {
+                        pending.extend(due.take(STATS_CATEGORY));
+                    }
+                    due.into_iter().collect()
+                })
                 .unwrap_or_default();
             if categories.is_empty() {
+                this.push_what_is_still_pending();
                 return;
             }
             let mut failed_retry = Vec::new();
@@ -2467,6 +2478,7 @@ impl RisukoCore {
                 return;
             }
             this.auto_sync_attempt.store(0, Ordering::Relaxed);
+            this.push_what_is_still_pending();
             if !sent {
                 return;
             }
@@ -2484,6 +2496,16 @@ impl RisukoCore {
             if let Some(prev) = guard.replace(handle) {
                 prev.abort();
             }
+        }
+    }
+
+    fn push_what_is_still_pending(self: &Arc<Self>) {
+        let is_done = self
+            .auto_sync_pending
+            .lock()
+            .is_ok_and(|pending| pending.is_empty());
+        if !is_done {
+            self.schedule_auto_sync_push(PUSH_DELAY_MS);
         }
     }
 
@@ -4619,6 +4641,36 @@ mod tests {
         core.mark_stats_changed_for_sync();
         tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
         assert_eq!(seen.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_stats_upload_waits_as_long_as_a_finished_one() {
+        let (addr, seen) = sync_server(500).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let core = core_syncing(&tmp, addr, json!(["stats", "appearance"])).await;
+        let baselines: Map<String, Value> = (0..2_000u64)
+            .map(|i| {
+                let baseline = json!({ "completedLength": i, "kind": "http", "seenMinute": 1 });
+                (format!("{i:016x}"), baseline)
+            })
+            .collect();
+        core.stats
+            .merge(json!({ "version": 2, "baselines": baselines, "monthly": {}, "speed": {} }))
+            .await
+            .unwrap();
+
+        core.mark_stats_changed_for_sync();
+        while seen.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(core.sync_http.stats_push_wait() > Duration::from_secs(30));
+        core.mark_stats_changed_for_sync();
+        core.queue_auto_sync_category("appearance".to_string());
+        tokio::time::sleep(Duration::from_millis(PUSH_DELAY_MS * 3)).await;
+        assert_eq!(*seen.lock().unwrap(), ["PUT stats", "PUT appearance"]);
+        let pending = core.auto_sync_pending.lock().unwrap().clone();
+        assert_eq!(pending, BTreeSet::from([STATS_CATEGORY.to_string()]));
+        assert!(core.auto_sync_handle.lock().unwrap().is_some());
     }
 
     #[tokio::test]
