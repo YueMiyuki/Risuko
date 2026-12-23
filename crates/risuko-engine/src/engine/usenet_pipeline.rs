@@ -896,10 +896,20 @@ pub(crate) async fn assemble_file_with_report_with_limits_at_offset<S: ArticleSo
                 }
                 Ok(_) => return Err("assembled part is not a regular file".into()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(
-                        "finalized Usenet output does not match its resume receipts and has no resumable part"
-                            .into(),
-                    );
+                    // Cutting off what was added would lose it
+                    let grown = sidecar
+                        .expected_size
+                        .is_none_or(|size| metadata.len() > size);
+                    if grown || sidecar.completed_segments.is_empty() {
+                        return Err(
+                            "finalized Usenet output does not match its resume receipts and has no resumable part"
+                                .into(),
+                        );
+                    }
+                    // Still this task's file, but a repair or another program changed a part of it
+                    tokio::fs::rename(output, &part_path)
+                        .await
+                        .map_err(|error| format!("reopen changed Usenet output: {error}"))?;
                 }
                 Err(error) => return Err(format!("read assembled part metadata: {error}")),
             }
@@ -2016,6 +2026,43 @@ mod tests {
         .unwrap();
 
         assert!(resumed.complete);
+    }
+
+    #[tokio::test]
+    async fn a_finished_file_that_changed_is_fetched_again_where_it_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("sample.bin");
+        let segments = [("one", 1), ("two", 2)].map(|(id, number)| NzbSegment {
+            number,
+            bytes: 2,
+            message_id: id.into(),
+        });
+        let mut source = FakeSource::default();
+        source
+            .responses
+            .insert("one".into(), Ok(encode_yenc_part(b"AB", 1, 4)));
+        source
+            .responses
+            .insert("two".into(), Ok(encode_yenc_part(b"CD", 3, 4)));
+        let cancel = CancellationToken::new();
+        assemble_file_with_report(&output, &segments, &source, &cancel, None)
+            .await
+            .unwrap();
+
+        tokio::fs::write(&output, b"ABxx").await.unwrap();
+        source.responses.remove("one");
+        let resumed = assemble_file_with_report(&output, &segments, &source, &cancel, None)
+            .await
+            .unwrap();
+        assert!(resumed.complete);
+        assert_eq!(tokio::fs::read(&output).await.unwrap(), b"ABCD");
+
+        for foreign in [b"ABCD+", b"other"] {
+            tokio::fs::write(&output, foreign).await.unwrap();
+            let refused = assemble_file_with_report(&output, &segments, &source, &cancel, None);
+            assert!(refused.await.is_err());
+            assert_eq!(tokio::fs::read(&output).await.unwrap(), foreign);
+        }
     }
 
     #[tokio::test]

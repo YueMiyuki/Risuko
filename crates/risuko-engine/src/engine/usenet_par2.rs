@@ -1,5 +1,6 @@
 use crate::engine::archive_pipeline::{Par2Outcome, Par2Report};
 use crate::engine::archive_safety::{validate_member_path, ArchiveLimits};
+use crate::engine::http::sync_directory;
 use md5::{Digest, Md5};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -2555,12 +2556,22 @@ fn promote_outputs(
         .iter()
         .map(|promotion| promotion.destination.clone())
         .collect();
-    for promotion in promotions {
-        if let Some(backup) = promotion.backup {
-            let _ = fs::remove_file(backup);
+    remove_backups(&promotions, sync_directory);
+    Ok(outputs)
+}
+
+fn remove_backups(promotions: &[OutputPromotion], sync: impl Fn(&Path) -> Result<(), String>) {
+    let replaced = || promotions.iter().filter(|p| p.backup.is_some());
+    let folders: BTreeSet<&Path> = replaced().filter_map(|p| p.destination.parent()).collect();
+    // The backup is the only other copy, so a power cut must not undo the renames once it is gone
+    for folder in folders {
+        if let Err(error) = sync(folder) {
+            tracing::debug!("[usenet] {error}");
         }
     }
-    Ok(outputs)
+    for backup in replaced().filter_map(|p| p.backup.as_ref()) {
+        let _ = fs::remove_file(backup);
+    }
 }
 
 struct OutputPromotion {
@@ -3499,6 +3510,29 @@ pub(crate) mod tests {
         assert!(promote_outputs(&stage, &names, &inputs, None).is_err());
         assert!(!dir.path().join("a.bin").exists());
         assert_eq!(fs::read(stage.join("a.bin")).unwrap(), b"a");
+    }
+
+    #[test]
+    fn a_replaced_file_is_flushed_before_its_backup_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("a.bin"), b"new").unwrap();
+        fs::write(dir.path().join("a.bin"), b"old").unwrap();
+        let promotion = promote_one(&stage.join("a.bin"), &dir.path().join("a.bin")).unwrap();
+        let backup = promotion.backup.clone().unwrap();
+        let synced = std::cell::Cell::new(false);
+
+        remove_backups(&[promotion], |folder| {
+            assert_eq!(folder, dir.path());
+            assert!(backup.exists());
+            synced.set(true);
+            Ok(())
+        });
+
+        assert!(synced.get());
+        assert!(!backup.exists());
+        assert_eq!(fs::read(dir.path().join("a.bin")).unwrap(), b"new");
     }
 
     #[test]

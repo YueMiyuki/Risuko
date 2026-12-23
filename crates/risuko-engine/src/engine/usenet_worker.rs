@@ -766,38 +766,46 @@ impl NntpArticleSource {
             }
         }
         let credentials = self.cached_credentials(session, &profile.id).await?;
-        let capacity_lease = match admission {
-            ConnectionAdmission::Immediate => {
-                let lease = self.acquire_connection_capacity(profile, admission).await?;
-                if self.in_flight.load(Ordering::Relaxed) <= 1 {
+        // The new login can have the slot of a stream this task keeps idle, waiting for another could block on it
+        let own_slot = fresh_only
+            .then(|| session.take_idle())
+            .flatten()
+            .map(|idle| idle._capacity_lease);
+        let capacity_lease = match own_slot {
+            Some(lease) => lease,
+            None => match admission {
+                ConnectionAdmission::Immediate => {
+                    let lease = self.acquire_connection_capacity(profile, admission).await?;
+                    if self.in_flight.load(Ordering::Relaxed) <= 1 {
+                        self.profile_sessions
+                            .discard_connections_except(&profile.id);
+                    }
+                    lease
+                }
+                ConnectionAdmission::Wait => {
                     self.profile_sessions
                         .discard_connections_except(&profile.id);
-                }
-                lease
-            }
-            ConnectionAdmission::Wait => {
-                self.profile_sessions
-                    .discard_connections_except(&profile.id);
-                let remaining = self.remaining_active_time()?;
-                let acquire =
-                    tokio::time::timeout(remaining, self.connection_capacity.acquire(profile));
-                tokio::pin!(acquire);
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = self.cancel.cancelled() => return Err(NntpError::Cancelled),
-                        _ = session.returned.notified(), if !fresh_only => {
-                            if let Some(connection) = session.take_idle() {
-                                return Ok(Some((connection, true)));
+                    let remaining = self.remaining_active_time()?;
+                    let acquire =
+                        tokio::time::timeout(remaining, self.connection_capacity.acquire(profile));
+                    tokio::pin!(acquire);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel.cancelled() => return Err(NntpError::Cancelled),
+                            _ = session.returned.notified(), if !fresh_only => {
+                                if let Some(connection) = session.take_idle() {
+                                    return Ok(Some((connection, true)));
+                                }
                             }
+                            lease = &mut acquire => break match lease {
+                                Ok(result) => result?,
+                                Err(_) => return Err(active_time_limit_error()),
+                            },
                         }
-                        lease = &mut acquire => break match lease {
-                            Ok(result) => result?,
-                            Err(_) => return Err(active_time_limit_error()),
-                        },
                     }
                 }
-            }
+            },
         };
         let hold = {
             let mut state = session.pipeline();
@@ -1084,19 +1092,34 @@ struct OutputReservation {
     output: PathBuf,
     _lock_path: PathBuf,
     lock_file: Option<fs::File>,
+    was_finished: bool,
 }
 
 impl Drop for OutputReservation {
     fn drop(&mut self) {
+        // Reopened for articles that could not be fetched
+        if self.was_finished && !self.output.exists() {
+            let _ = fs::rename(partial_path(&self.output), &self.output);
+        }
         drop(self.lock_file.take());
     }
 }
 
-type StageCallback = Arc<dyn Fn(&str) + Send + Sync>;
+#[derive(Debug, PartialEq)]
+pub(crate) enum UsenetEvent {
+    Stage(&'static str),
+    Output {
+        index: usize,
+        path: PathBuf,
+        is_finished: bool,
+    },
+}
 
-fn report_stage(stage: &Option<StageCallback>, value: &str) {
-    if let Some(callback) = stage {
-        callback(value);
+type EventSender = tokio::sync::mpsc::UnboundedSender<UsenetEvent>;
+
+fn notify(events: &Option<EventSender>, event: UsenetEvent) {
+    if let Some(events) = events {
+        let _ = events.send(event);
     }
 }
 
@@ -1121,7 +1144,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     resolver: Arc<dyn UsenetCredentialResolver>,
     connection_capacity: Arc<ProviderConnectionCapacityRegistry>,
     throttle: Throttle,
-    stage: Option<StageCallback>,
+    events: Option<EventSender>,
 ) -> Result<UsenetDownloadOutput, UsenetDownloadError> {
     let metadata: &UsenetTaskData = task
         .usenet
@@ -1198,7 +1221,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     let mut assembled: Vec<AssembledTaskFile> = Vec::new();
     let mut promoted_outputs = Vec::new();
     let mut par2_warning = None;
-    report_stage(&stage, "fetching");
+    notify(&events, UsenetEvent::Stage("fetching"));
     let source = make_source();
     for index in fetch_now {
         assembled.push(
@@ -1211,7 +1234,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
                 completed.as_ref(),
                 assembly_limits,
                 &mut assembly_budget,
-                &stage,
+                &events,
             )
             .await?,
         );
@@ -1261,7 +1284,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
                         &total,
                         assembly_limits,
                         &mut assembly_budget,
-                        &stage,
+                        &events,
                     )
                     .await?;
                     continue;
@@ -1277,13 +1300,13 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
         if data_files.is_empty() {
             break;
         }
-        report_stage(
-            &stage,
-            if needs_repair {
+        notify(
+            &events,
+            UsenetEvent::Stage(if needs_repair {
                 "repairing"
             } else {
                 "verifying"
-            },
+            }),
         );
         let request = Par2RepairRequest {
             destination: destination.clone(),
@@ -1352,7 +1375,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
                     &total,
                     assembly_limits,
                     &mut assembly_budget,
-                    &stage,
+                    &events,
                 )
                 .await?;
                 continue;
@@ -1366,6 +1389,18 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
         };
         persist_par2_repair_state(&assembled, &repair.promoted_outputs).await?;
         promoted_outputs = repair.promoted_outputs.clone();
+        for file in &assembled {
+            if promoted_outputs.contains(&file.report.output) {
+                notify(
+                    &events,
+                    UsenetEvent::Output {
+                        index: file.index,
+                        path: file.report.output.clone(),
+                        is_finished: true,
+                    },
+                );
+            }
+        }
         let unrepaired = assembled
             .iter()
             .filter(|file| {
@@ -1394,7 +1429,7 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
     };
     let cleanup_warning = run_cleanup(cleanup_mode_for_task(metadata, options), &par2_inputs);
     let warning = par2_warning.or(cleanup_warning);
-    report_stage(&stage, "complete");
+    notify(&events, UsenetEvent::Stage("complete"));
     Ok(UsenetDownloadOutput {
         path: assembled
             .first()
@@ -1488,7 +1523,7 @@ async fn fetch_recovery_volumes(
     total: &AtomicU64,
     limits: YencAssemblyLimits,
     budget: &mut YencAssemblyBudget,
-    stage: &Option<StageCallback>,
+    events: &Option<EventSender>,
 ) -> Result<(), UsenetDownloadError> {
     let source = make_source();
     for &index in picks {
@@ -1509,7 +1544,7 @@ async fn fetch_recovery_volumes(
                 completed,
                 limits,
                 budget,
-                stage,
+                events,
             )
             .await?,
         );
@@ -1527,7 +1562,7 @@ async fn fetch_task_file(
     completed: &AtomicU64,
     limits: YencAssemblyLimits,
     budget: &mut YencAssemblyBudget,
-    stage: &Option<StageCallback>,
+    events: &Option<EventSender>,
 ) -> Result<AssembledTaskFile, UsenetDownloadError> {
     if cancel.is_cancelled() {
         return Err("Download cancelled".to_string().into());
@@ -1542,10 +1577,19 @@ async fn fetch_task_file(
             message_id: segment.message_id.clone(),
         })
         .collect();
-    let reservation = reserve_output_path(destination, &name, &segments).await?;
+    let mut reservation = reserve_output_path(destination, &name, &segments).await?;
     let output = reservation.output.clone();
+    let part = partial_path(&output);
+    reservation.was_finished = tokio::fs::metadata(&output).await.is_ok()
+        && !tokio::fs::try_exists(&part).await.unwrap_or(true);
+    let output_event = |is_finished| UsenetEvent::Output {
+        index,
+        path: output.clone(),
+        is_finished,
+    };
+    notify(events, output_event(reservation.was_finished));
     let local_before = completed.load(Ordering::Relaxed);
-    report_stage(stage, "assembling");
+    notify(events, UsenetEvent::Stage("assembling"));
     let report = assemble_file_with_report_with_limits_at_offset(
         &output,
         &segments,
@@ -1557,6 +1601,9 @@ async fn fetch_task_file(
         budget,
     )
     .await?;
+    if report.complete && !reservation.was_finished {
+        notify(events, output_event(true));
+    }
     Ok(AssembledTaskFile {
         index,
         is_parity: is_par2_name(&name),
@@ -1707,6 +1754,7 @@ async fn try_reserve_output(output: &Path) -> Result<Option<OutputReservation>, 
                 output,
                 _lock_path: lock_path,
                 lock_file: Some(lock_file),
+                was_finished: false,
             })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(format!(
@@ -3003,6 +3051,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retry_that_needs_a_new_login_takes_over_the_slot_of_an_idle_stream() {
+        for admission in [ConnectionAdmission::Wait, ConnectionAdmission::Immediate] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                loop {
+                    held.push(accept_greeted(&listener, b"200 ready\r\n").await);
+                }
+            });
+            let source = source_with_connections(port, 1);
+            let primary = profile("primary", port, 0);
+            let session = ProfileSession::default();
+            session.put_idle(leased_connection(&source, &primary).await);
+
+            let checkout = source.checkout_connection(&session, &primary, admission, true);
+            let fresh = timeout(Duration::from_secs(3), checkout)
+                .await
+                .expect("the retry waited for a slot that its own task holds")
+                .unwrap();
+
+            assert!(matches!(fresh, Some((_, false))));
+            assert!(session.take_idle().is_none());
+            assert!(source
+                .connection_capacity
+                .try_acquire(&primary)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn articles_spread_over_free_connections_before_pipelining() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3845,6 +3925,7 @@ mod tests {
                     output: par2_output,
                     _lock_path: dir.path().join("lock"),
                     lock_file: Some(lock),
+                    was_finished: false,
                 },
             },
             AssembledTaskFile {
@@ -3865,6 +3946,7 @@ mod tests {
                     output: rar_output,
                     _lock_path: dir.path().join("lock-2"),
                     lock_file: Some(fs::File::create(dir.path().join("lock-2")).unwrap()),
+                    was_finished: false,
                 },
             },
         ];
@@ -3899,6 +3981,7 @@ mod tests {
                 output,
                 _lock_path: dir.path().join("lock"),
                 lock_file: Some(lock),
+                was_finished: false,
             },
         }];
 
@@ -3928,6 +4011,7 @@ mod tests {
                 output,
                 _lock_path: dir.path().join("lock"),
                 lock_file: Some(lock),
+                was_finished: false,
             },
         }];
 
@@ -3957,6 +4041,7 @@ mod tests {
                 output: output.clone(),
                 _lock_path: dir.path().join("lock"),
                 lock_file: Some(lock),
+                was_finished: false,
             },
         }];
 
@@ -3971,6 +4056,7 @@ mod tests {
             output: dir.path().join("output"),
             _lock_path: lock_path.clone(),
             lock_file: Some(fs::File::create(&lock_path).unwrap()),
+            was_finished: false,
         };
         assert!(lock_path.exists());
         drop(reservation);
@@ -4136,6 +4222,7 @@ mod tests {
         articles: HashMap<String, Vec<u8>>,
         index_bytes: u64,
         volume_bytes: u64,
+        told: Vec<(PathBuf, bool)>,
     }
 
     fn par2_scenario(dir: &Path, lose_second_half: bool, port_hint: u16) -> Par2Scenario {
@@ -4204,6 +4291,7 @@ mod tests {
             articles,
             index_bytes: index.len() as u64,
             volume_bytes: volume.len() as u64,
+            told: Vec::new(),
         }
     }
 
@@ -4260,6 +4348,7 @@ mod tests {
             articles,
             index_bytes: index.len() as u64,
             volume_bytes: 0,
+            told: Vec::new(),
         }
     }
 
@@ -4312,6 +4401,7 @@ mod tests {
         );
         let completed = Arc::new(AtomicU64::new(0));
         let total = Arc::new(AtomicU64::new(0));
+        let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let result = timeout(
             Duration::from_secs(20),
             run_usenet_download_with_resolver_and_capacity(
@@ -4324,11 +4414,12 @@ mod tests {
                 Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
                 Throttle::unlimited(),
-                None,
+                Some(event_tx),
             ),
         )
         .await
         .expect("usenet run timed out");
+        scenario.told = told_outputs(events);
         let requested = requested.lock().unwrap().clone();
         (
             result,
@@ -4339,10 +4430,24 @@ mod tests {
         )
     }
 
+    fn told_outputs(
+        mut events: tokio::sync::mpsc::UnboundedReceiver<UsenetEvent>,
+    ) -> Vec<(PathBuf, bool)> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                UsenetEvent::Output {
+                    path, is_finished, ..
+                } => Some((path, is_finished)),
+                UsenetEvent::Stage(_) => None,
+            })
+            .collect()
+    }
+
     struct TransferCounts {
         completed: u64,
         received: u64,
         requested: Vec<String>,
+        outputs: Vec<(PathBuf, bool)>,
     }
 
     async fn run_for_transfer_counts(
@@ -4384,6 +4489,7 @@ mod tests {
         );
         let completed = Arc::new(AtomicU64::new(0));
         let received = Arc::new(AtomicU64::new(0));
+        let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let result = timeout(
             Duration::from_secs(20),
             run_usenet_download_with_resolver_and_capacity(
@@ -4396,7 +4502,7 @@ mod tests {
                 Arc::new(EmptyUsenetCredentialResolver),
                 Arc::new(ProviderConnectionCapacityRegistry::default()),
                 Throttle::unlimited(),
-                None,
+                Some(event_tx),
             ),
         )
         .await
@@ -4408,8 +4514,34 @@ mod tests {
                 completed: completed.load(Ordering::Relaxed),
                 received: received.load(Ordering::Relaxed),
                 requested,
+                outputs: told_outputs(events),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn a_download_tells_which_file_it_writes_and_when_it_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("data.bin"), b"a file of the user").unwrap();
+        let ours = dir.path().join("data (1).bin");
+        let half =
+            |name: &str, data, part| (name.to_string(), yenc_article("data.bin", data, part));
+        let first = half("half-1@t", b"ABCD", Some((1, 4, 8)));
+        let second = half("half-2@t", b"EFGH", Some((5, 8, 8)));
+
+        let (result, counts) = run_for_transfer_counts(dir.path(), HashMap::from([first])).await;
+        assert!(result.is_err(), "the second half is missing");
+        assert_eq!(counts.outputs, [(ours.clone(), false)]);
+
+        let (result, counts) = run_for_transfer_counts(dir.path(), HashMap::from([second])).await;
+        result.unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            counts.outputs,
+            [(ours.clone(), false), (ours.clone(), true)]
+        );
+
+        let (_, counts) = run_for_transfer_counts(dir.path(), HashMap::new()).await;
+        assert_eq!(counts.outputs, [(ours, true)]);
     }
 
     #[tokio::test]
@@ -4444,6 +4576,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_changed_file_keeps_its_name_when_its_articles_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.bin");
+        let articles = HashMap::from([
+            (
+                "half-1@t".to_string(),
+                yenc_article("data.bin", b"ABCD", Some((1, 4, 8))),
+            ),
+            (
+                "half-2@t".to_string(),
+                yenc_article("data.bin", b"EFGH", Some((5, 8, 8))),
+            ),
+        ]);
+        let path = dir.path();
+        let run = |articles| async move { run_for_transfer_counts(path, articles).await.0 };
+        assert!(run(articles.clone()).await.is_ok());
+
+        for changed in [&b"ABCDxxxx"[..], b"ABCDEFGH and a note"] {
+            fs::write(&file, changed).unwrap();
+            assert!(run(HashMap::new()).await.is_err());
+            assert_eq!(fs::read(&file).unwrap(), changed);
+            assert!(!partial_path(&file).exists());
+        }
+        fs::write(&file, b"ABCDxxxx").unwrap();
+        assert!(run(articles).await.is_ok());
+        assert_eq!(fs::read(&file).unwrap(), b"ABCDEFGH");
+    }
+
+    #[tokio::test]
     async fn undamaged_downloads_never_request_recovery_volumes() {
         let (result, requested, total, dir, scenario) = run_scenario(false).await;
         let UsenetDownloadOutput {
@@ -4471,6 +4632,9 @@ mod tests {
             "{requested:?}"
         );
         assert_eq!(total, 8 + scenario.index_bytes + scenario.volume_bytes);
+        let repaired = dir.path().join("data.bin");
+        assert_eq!(scenario.told[0], (repaired.clone(), false));
+        assert_eq!(scenario.told.last(), Some(&(repaired, true)));
         assert_eq!(fs::read(dir.path().join("data.bin")).unwrap(), b"ABCDEFGH");
     }
 

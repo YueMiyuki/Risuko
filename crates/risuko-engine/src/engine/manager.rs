@@ -36,6 +36,7 @@ use super::torrent::{self, TorrentEngine};
 use super::upload::UploadFileSnapshot;
 use super::usenet::UsenetProviderProfile;
 use super::usenet_transport::{ProviderConnectionCapacityRegistry, ProviderConnectionLease};
+use super::usenet_worker::UsenetEvent;
 use std::collections::HashSet;
 
 const MAGNET_METADATA_ATTEMPT_TIMEOUT_SECS: u64 = 60;
@@ -1147,6 +1148,33 @@ fn finish_usenet_failure(
     task.usenet_repair_failure = repair_failure;
     task.usenet_warning = None;
     classify_error(error, "usenet")
+}
+
+fn apply_usenet_event(task: &mut DownloadTask, event: UsenetEvent) {
+    match event {
+        UsenetEvent::Stage(stage) => {
+            if task.status == TaskStatus::Active
+                && should_update_usenet_stage(task.usenet_stage.as_deref(), stage)
+            {
+                task.usenet_stage = Some(stage.to_string());
+            }
+        }
+        UsenetEvent::Output {
+            index,
+            path,
+            is_finished,
+        } => {
+            let number = (index + 1).to_string();
+            if let Some(file) = task.files.iter_mut().find(|file| file.index == number) {
+                file.path = path.to_string_lossy().into_owned();
+                file.completed_length = if is_finished {
+                    file.length.clone()
+                } else {
+                    "0".to_string()
+                };
+            }
+        }
+    }
 }
 
 fn usenet_stage_rank(stage: &str) -> u8 {
@@ -3801,6 +3829,19 @@ impl TaskManager {
                 counters.speed.clone(),
                 counters.cancel_token.clone(),
             );
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let event_writer = tokio::spawn({
+                let tasks = tasks.clone();
+                let gid = gid.clone();
+                async move {
+                    while let Some(event) = event_rx.recv().await {
+                        let mut tasks = tasks.write().await;
+                        if let Some(task) = tasks.iter_mut().find(|task| task.gid == gid) {
+                            apply_usenet_event(task, event);
+                        }
+                    }
+                }
+            });
             let result = super::usenet_worker::run_usenet_download_with_resolver_and_capacity(
                 &task_snapshot,
                 &merged_options,
@@ -3811,30 +3852,10 @@ impl TaskManager {
                 super::usenet_credential_resolver().await,
                 connection_capacity,
                 throttle,
-                Some(Arc::new({
-                    let tasks = tasks.clone();
-                    let gid = gid.clone();
-                    move |stage: &str| {
-                        let tasks = tasks.clone();
-                        let gid = gid.clone();
-                        let stage = stage.to_string();
-                        tokio::spawn(async move {
-                            let mut tasks = tasks.write().await;
-                            if let Some(task) = tasks.iter_mut().find(|task| task.gid == gid) {
-                                if task.status == TaskStatus::Active
-                                    && should_update_usenet_stage(
-                                        task.usenet_stage.as_deref(),
-                                        &stage,
-                                    )
-                                {
-                                    task.usenet_stage = Some(stage);
-                                }
-                            }
-                        });
-                    }
-                })),
+                Some(event_tx),
             )
             .await;
+            let _ = event_writer.await;
             speed_task.abort();
             counters.speed.store(0, Ordering::Relaxed);
             let repair_failure = result
@@ -16436,6 +16457,31 @@ mod tests {
             t.options.get("cookie").and_then(Value::as_str),
             Some("kept=1")
         );
+    }
+
+    #[test]
+    fn a_usenet_file_takes_the_name_and_the_state_it_has_on_disk() {
+        let mut task = make_task("u", TaskStatus::Active);
+        task.kind = TaskKind::Usenet;
+        task.files = vec![mk_metalink_file("1", 10, 0), mk_metalink_file("2", 20, 0)];
+        let mut told = |is_finished| {
+            let output = UsenetEvent::Output {
+                index: 1,
+                path: "/dl/2 (1).bin".into(),
+                is_finished,
+            };
+            apply_usenet_event(&mut task, output);
+            (task.files.iter())
+                .map(|file| (file.path.clone(), file.completed_length.clone()))
+                .collect::<Vec<_>>()
+        };
+        let files = |second: &str| {
+            [("/dl/1.bin", "0"), ("/dl/2 (1).bin", second)]
+                .map(|(path, bytes)| (path.to_string(), bytes.to_string()))
+        };
+        assert_eq!(told(false), files("0"));
+        assert_eq!(told(true), files("20"));
+        assert_eq!(told(false), files("0"));
     }
 
     #[tokio::test]
