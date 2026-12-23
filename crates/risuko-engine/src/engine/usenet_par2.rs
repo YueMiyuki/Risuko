@@ -104,7 +104,19 @@ impl From<io::Error> for Par2Error {
 type VerifyKey = (PathBuf, [u8; 16], u64);
 type VerifyRecord = (u64, SystemTime, Option<Vec<u32>>);
 
-pub type VerifyMemo = Mutex<HashMap<VerifyKey, VerifyRecord>>;
+#[derive(Default)]
+pub struct VerifyMemo {
+    records: Mutex<HashMap<VerifyKey, VerifyRecord>>,
+    promoted: Mutex<Vec<PathBuf>>,
+}
+
+impl VerifyMemo {
+    // Has the files of the sets that went well even when a later set failed
+    pub fn take_promoted(&self) -> Vec<PathBuf> {
+        let mut promoted = (self.promoted.lock()).unwrap_or_else(|error| error.into_inner());
+        std::mem::take(&mut *promoted)
+    }
+}
 
 #[derive(Default)]
 struct VerifyInputs<'a> {
@@ -366,7 +378,7 @@ fn verify_or_repair_one_set(
     mode: SetMode,
 ) -> Result<Par2RepairResult, Par2Error> {
     let links_work = hard_links_work(&request.destination);
-    verify_or_repair_one_set_with(
+    let result = verify_or_repair_one_set_with(
         request,
         data_by_name,
         parity,
@@ -375,7 +387,10 @@ fn verify_or_repair_one_set(
         mode,
         links_work,
         &|path| risuko_util::available_space(path),
-    )
+    )?;
+    let mut promoted = (memo.promoted.lock()).unwrap_or_else(|error| error.into_inner());
+    promoted.extend_from_slice(&result.promoted_outputs);
+    Ok(result)
 }
 
 fn verify_or_repair_one_set_with(
@@ -766,7 +781,7 @@ fn verify_one_file(
         .zip(metadata.modified().ok())
         .map(|(memo, modified)| (memo, modified, (path.to_path_buf(), file.hash, slice_size)));
     if let Some((memo, modified, key)) = &memo {
-        let records = memo.lock().unwrap_or_else(|error| error.into_inner());
+        let records = (memo.records.lock()).unwrap_or_else(|error| error.into_inner());
         if let Some((len, seen, bad)) = records.get(key) {
             if *len == metadata.len() && seen == modified {
                 return Ok(outcome(bad.clone()));
@@ -810,7 +825,8 @@ fn verify_one_file(
     }
     if let Some((memo, modified, key)) = memo {
         if !read_failed && !hash_failed {
-            memo.lock()
+            memo.records
+                .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .insert(key, (metadata.len(), modified, bad.clone()));
         }
@@ -2701,7 +2717,7 @@ pub(crate) mod tests {
         index
     }
 
-    fn write_set_fixture(
+    pub(crate) fn write_set_fixture(
         parity_dir: &Path,
         set_id: [u8; 16],
         file_id: [u8; 16],

@@ -1906,17 +1906,22 @@ impl RisukoCore {
         delete_files: bool,
     ) -> Result<Option<FileCleanup>, String> {
         let mgr = engine::get_manager().await.ok_or("Engine not running")?;
-        let task = mgr.tell_status_detail(gid).await.ok();
+        let mut task = mgr.tell_status_detail(gid).await.ok();
         let status = task
             .as_ref()
             .and_then(|t| t.get("status").and_then(Value::as_str))
             .unwrap_or("");
-        if matches!(status, "complete" | "error" | "removed") {
-            let _ = mgr.remove_download_result(gid).await;
-        } else {
+        if !matches!(status, "complete" | "error" | "removed") {
             let _ = mgr.remove(gid).await;
-            let _ = mgr.remove_download_result(gid).await;
+            // Until the download has stopped, its files can still get their final names
+            let stopped = mgr.tell_status_detail(gid).await.ok();
+            if let (Some(task), Some(mut stopped)) = (&mut task, stopped) {
+                for key in ["files", "completedLength"] {
+                    task[key] = stopped[key].take();
+                }
+            }
         }
+        let _ = mgr.remove_download_result(gid).await;
         self.policies.evict_speed_history(gid);
         self.policies.clear_cloudflare_retried(gid);
         self.policies.clear_seeding_notified(gid);
@@ -3252,7 +3257,25 @@ async fn save_after_add(mgr: &engine::manager::TaskManager) {
 
 struct CleanupTarget {
     path: String,
-    owns_final_name: bool,
+    final_name: FinalName,
+}
+
+enum FinalName {
+    Own,
+    OwnIfAsLong(u64),
+    NotOwn,
+}
+
+impl CleanupTarget {
+    fn owns_final_name(&self) -> bool {
+        match self.final_name {
+            FinalName::Own => true,
+            FinalName::OwnIfAsLong(length) => {
+                std::fs::metadata(&self.path).is_ok_and(|file| file.len() == length)
+            }
+            FinalName::NotOwn => false,
+        }
+    }
 }
 
 struct FileCleanup {
@@ -3279,12 +3302,14 @@ fn plan_file_cleanup(t: Value) -> FileCleanup {
     let finished = status == "complete" || is_seeder;
     let has_begun = parse_u64(t.get("completedLength")) > 0;
     // Most kinds take the final name only when they finish, so until then that file is not theirs
-    let owns_final_name = |file: &Value| match kind {
-        _ if finished || is_torrent => true,
-        "torrent" => true,
-        "media" => has_begun,
-        "metalink" | "usenet" => has_all_bytes(file),
-        _ => false,
+    let final_name = |file: &Value| match kind {
+        _ if finished || is_torrent => FinalName::Own,
+        "torrent" => FinalName::Own,
+        "media" if has_begun => FinalName::Own,
+        "usenet" if has_all_bytes(file) => FinalName::Own,
+        // A list of v2.1.0 can name a file of the user that was there before
+        "metalink" if has_all_bytes(file) => FinalName::OwnIfAsLong(parse_u64(file.get("length"))),
+        _ => FinalName::NotOwn,
     };
     let dir = t
         .get("dir")
@@ -3321,14 +3346,15 @@ fn plan_file_cleanup(t: Value) -> FileCleanup {
     } else {
         Vec::new()
     };
-    let own_names: HashSet<&str> = t
+    let mut final_names: HashMap<&str, FinalName> = t
         .get("files")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|file| owns_final_name(file))
-        .filter_map(|file| file.get("path").and_then(Value::as_str))
-        .map(str::trim)
+        .filter_map(|file| {
+            let path = file.get("path").and_then(Value::as_str)?;
+            Some((path.trim(), final_name(file)))
+        })
         .collect();
     let usenet_files: Vec<PathBuf> = if kind == "usenet" {
         paths.iter().map(PathBuf::from).collect()
@@ -3339,13 +3365,13 @@ fn plan_file_cleanup(t: Value) -> FileCleanup {
         path: engine::usenet_partial_path(path)
             .to_string_lossy()
             .into_owned(),
-        owns_final_name: false,
+        final_name: FinalName::NotOwn,
     });
     let targets = paths
         .iter()
         .map(|path| CleanupTarget {
             path: path.clone(),
-            owns_final_name: own_names.contains(path.as_str()),
+            final_name: (final_names.remove(path.as_str())).unwrap_or(FinalName::NotOwn),
         })
         .chain(usenet_parts)
         .collect();
@@ -3455,7 +3481,7 @@ fn trash_deleted_files(
     };
     let targets: Vec<_> = by_file()
         .flat_map(|c| &c.targets)
-        .map(|target| (target.path.as_str(), target.owns_final_name))
+        .map(|target| (target.path.as_str(), target.owns_final_name()))
         .collect();
     let first_err = torrent_ops::trash_task_files(&targets, in_use, &mut remove)
         .into_iter()
@@ -4033,7 +4059,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let [file, part] = ["film.mkv", "film.mkv.part"].map(|name| dir.path().join(name));
         for path in [&file, &part] {
-            std::fs::write(path, b"data").unwrap();
+            std::fs::write(path, b"0123456789").unwrap();
         }
         let deleted = |kind: &str, status: &str, bytes: u64| {
             let plan = plan_file_cleanup(json!({
@@ -4073,6 +4099,105 @@ mod tests {
             }
             assert_eq!(deleted(kind, "complete", 10), both, "{kind}");
         }
+
+        std::fs::write(&file, b"another file").unwrap();
+        assert_eq!(deleted("metalink", "error", 10), only_part);
+        assert_eq!(deleted("metalink", "complete", 10), both);
+    }
+
+    fn own_final_names(plan: &FileCleanup) -> Vec<PathBuf> {
+        let own = plan
+            .targets
+            .iter()
+            .filter(|target| target.owns_final_name());
+        own.map(|target| PathBuf::from(&target.path)).collect()
+    }
+
+    #[tokio::test]
+    async fn deleting_includes_a_file_that_finished_just_before_the_stop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        core.start_engine().await.unwrap();
+        let mgr = engine::get_manager().await.unwrap();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2048];
+                    let read = stream.read(&mut head).await.unwrap_or(0);
+                    let is_done = head[..read].starts_with(b"GET /done.bin");
+                    let length = if is_done { 4 } else { 1000 };
+                    let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\ndata");
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let file =
+            |name: &str| format!("<file name=\"{name}\"><url>http://{address}/{name}</url></file>");
+        let metalink = format!(
+            "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\">{}{}</metalink>",
+            file("done.bin"),
+            file("slow.bin"),
+        );
+        let folder = json!(tmp.path().to_string_lossy());
+        let options = [("dir", folder), ("split", json!("1"))];
+        let options = options.map(|(key, value)| (key.to_string(), value));
+        let gid = mgr
+            .add_metalink_task(metalink.into_bytes(), Map::from_iter(options))
+            .await
+            .unwrap();
+        let done = tmp.path().join("done.bin");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !done.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "never finished");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        let plan = core.remove_task_internal(&gid, true).await.unwrap();
+
+        assert_eq!(own_final_names(&plan.unwrap()), [done]);
+        assert!(mgr.tell_status_detail(&gid).await.is_err());
+        let _ = core.stop_engine().await;
+    }
+
+    #[tokio::test]
+    async fn deleting_an_nzb_that_was_added_again_keeps_the_files_of_the_first_one() {
+        let _turn = ENGINE_TESTS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, _) = core_open_to_websites(&tmp).await;
+        core.start_engine().await.unwrap();
+        let mgr = engine::get_manager().await.unwrap();
+        let nzb = r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1" subject="&quot;done.bin&quot; yEnc (1/1)"><groups><group>a.b</group></groups><segments><segment bytes="9" number="1">done@t</segment></segments></file></nzb>"#;
+        let options = [
+            ("pause", "true".into()),
+            ("dir", tmp.path().to_string_lossy()),
+        ];
+        let options = options.map(|(key, value)| (key.to_string(), json!(value)));
+        let gid = mgr
+            .add_nzb_task(nzb.into(), Map::from_iter(options))
+            .await
+            .unwrap();
+        let done = tmp.path().join("done.bin");
+        std::fs::write(&done, b"data").unwrap();
+        let listed = [&1u32.to_be_bytes()[..], &9u64.to_be_bytes(), b"done@t\0"].concat();
+        let hash = Sha256::digest(listed);
+        let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        let record = json!({
+            "version": 2,
+            "manifestSha256": hash,
+            "completedBytes": 4,
+            "expectedSize": 4,
+        });
+        std::fs::write(engine::usenet_resume_path(&done), record.to_string()).unwrap();
+
+        let plan = core.remove_task_internal(&gid, true).await.unwrap();
+
+        assert_eq!(own_final_names(&plan.unwrap()), [] as [PathBuf; 0]);
+        let _ = core.stop_engine().await;
     }
 
     #[test]

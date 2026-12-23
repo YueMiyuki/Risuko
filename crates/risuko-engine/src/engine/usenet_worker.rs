@@ -1336,23 +1336,37 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
             _ = cancel.cancelled() => {
                 repair_cancel.cancel();
                 let _ = (&mut repair_task).await;
-                return Err(String::from("Download cancelled").into());
+                Err(String::from("Download cancelled"))
             }
             result = tokio::time::timeout(remaining, &mut repair_task) => {
                 match result {
-                    Ok(joined) => joined.map_err(|error| format!("PAR2 repair worker failed: {error}"))?,
+                    Ok(joined) => {
+                        joined.map_err(|error| format!("PAR2 repair worker failed: {error}"))
+                    }
                     Err(_) => {
                         repair_cancel.cancel();
                         let _ = (&mut repair_task).await;
-                        return Err(String::from(
+                        Err(String::from(
                             "archive limit: Usenet task exceeded the active-time limit",
-                        )
-                        .into());
+                        ))
                     }
                 }
             }
         };
-        let repair = match outcome {
+        let promoted = verify_memo.take_promoted();
+        for file in &assembled {
+            if promoted.contains(&file.report.output) {
+                notify(
+                    &events,
+                    UsenetEvent::Output {
+                        index: file.index,
+                        path: file.report.output.clone(),
+                        is_finished: true,
+                    },
+                );
+            }
+        }
+        let repair = match outcome? {
             Ok(repair) => repair,
             Err(Par2Error::InsufficientRecovery { needed, available }) if !deferred.is_empty() => {
                 let picks =
@@ -1389,18 +1403,6 @@ pub(crate) async fn run_usenet_download_with_resolver_and_capacity(
         };
         persist_par2_repair_state(&assembled, &repair.promoted_outputs).await?;
         promoted_outputs = repair.promoted_outputs.clone();
-        for file in &assembled {
-            if promoted_outputs.contains(&file.report.output) {
-                notify(
-                    &events,
-                    UsenetEvent::Output {
-                        index: file.index,
-                        path: file.report.output.clone(),
-                        is_finished: true,
-                    },
-                );
-            }
-        }
         let unrepaired = assembled
             .iter()
             .filter(|file| {
@@ -4154,6 +4156,14 @@ mod tests {
     async fn spawn_article_server(
         articles: HashMap<String, Vec<u8>>,
     ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        spawn_watched_article_server(articles, |_| {}).await
+    }
+
+    async fn spawn_watched_article_server(
+        articles: HashMap<String, Vec<u8>>,
+        on_request: impl Fn(&str) + Send + Sync + 'static,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let on_request = Arc::new(on_request);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let requested = Arc::new(Mutex::new(Vec::new()));
@@ -4166,6 +4176,7 @@ mod tests {
                 };
                 let articles = articles.clone();
                 let seen = seen.clone();
+                let on_request = on_request.clone();
                 tokio::spawn(async move {
                     let mut reader = BufReader::new(stream);
                     reader
@@ -4183,6 +4194,7 @@ mod tests {
                             .strip_prefix("ARTICLE <")
                             .and_then(|rest| rest.strip_suffix('>'))
                         {
+                            on_request(id);
                             seen.lock().unwrap().push(id.to_string());
                             match articles.get(id) {
                                 Some(body) => {
@@ -4222,6 +4234,8 @@ mod tests {
         articles: HashMap<String, Vec<u8>>,
         index_bytes: u64,
         volume_bytes: u64,
+        // A file of another program that appears when an article is asked for
+        intruder: Option<(&'static str, PathBuf)>,
         told: Vec<(PathBuf, bool)>,
     }
 
@@ -4291,6 +4305,7 @@ mod tests {
             articles,
             index_bytes: index.len() as u64,
             volume_bytes: volume.len() as u64,
+            intruder: None,
             told: Vec::new(),
         }
     }
@@ -4348,6 +4363,7 @@ mod tests {
             articles,
             index_bytes: index.len() as u64,
             volume_bytes: 0,
+            intruder: None,
             told: Vec::new(),
         }
     }
@@ -4394,7 +4410,14 @@ mod tests {
         tempfile::TempDir,
         Par2Scenario,
     ) {
-        let (port, requested) = spawn_article_server(scenario.articles.clone()).await;
+        let intruder = scenario.intruder.clone();
+        let on_request = move |id: &str| {
+            if let Some((_, path)) = intruder.as_ref().filter(|(article, _)| *article == id) {
+                fs::write(path, b"a file of the user").unwrap();
+            }
+        };
+        let (port, requested) =
+            spawn_watched_article_server(scenario.articles.clone(), on_request).await;
         scenario.options.insert(
             "usenet-profiles".into(),
             serde_json::to_value(vec![profile("primary", port, 0)]).unwrap(),
@@ -4636,6 +4659,57 @@ mod tests {
         assert_eq!(scenario.told[0], (repaired.clone(), false));
         assert_eq!(scenario.told.last(), Some(&(repaired, true)));
         assert_eq!(fs::read(dir.path().join("data.bin")).unwrap(), b"ABCDEFGH");
+    }
+
+    #[tokio::test]
+    async fn a_repaired_file_is_told_even_when_the_next_set_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scenario = par2_scenario(dir.path(), true, 0);
+        let parity = tempfile::tempdir().unwrap();
+        let data = b"ABCDEFGH";
+        let set = crate::engine::usenet_par2::tests::write_set_fixture(
+            parity.path(),
+            [2; 16],
+            [3; 16],
+            "next.bin",
+            "next",
+            data,
+            true,
+        );
+        let [index, volume] = [&set[0], &set[1]].map(|path| fs::read(path).unwrap());
+        let segment = |number, bytes: usize, id: &str| UsenetTaskSegment {
+            number,
+            bytes: bytes as u64,
+            message_id: id.into(),
+        };
+        for (name, id, bytes, part) in [
+            ("next.bin", "next-1@t", &data[..4], Some((1, 4, 8))),
+            ("next.par2", "next-index@t", &index, None),
+            ("next.vol00+1.par2", "next-volume@t", &volume, None),
+        ] {
+            let mut segments = vec![segment(1, bytes.len(), id)];
+            segments.extend(part.map(|_| segment(2, 4, "next-lost@t")));
+            let files = &mut scenario.task.usenet.as_mut().unwrap().files;
+            files.push(UsenetTaskFile {
+                name: name.into(),
+                subject: name.into(),
+                groups: Vec::new(),
+                segments,
+            });
+            let article = yenc_article(name, bytes, part);
+            scenario.articles.insert(id.into(), article);
+        }
+        let [repaired, taken] = ["data.bin", "next.bin"].map(|name| dir.path().join(name));
+        scenario.intruder = Some(("next-volume@t", taken.clone()));
+
+        let (result, _, _, _dir, scenario) = run_built_scenario(dir, scenario).await;
+
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains("appeared while"), "{error}");
+        assert_eq!(fs::read(&repaired).unwrap(), data);
+        assert!(scenario.told.contains(&(repaired, true)));
+        assert!(!scenario.told.contains(&(taken.clone(), true)));
+        assert_eq!(fs::read(&taken).unwrap(), b"a file of the user");
     }
 
     #[tokio::test]
