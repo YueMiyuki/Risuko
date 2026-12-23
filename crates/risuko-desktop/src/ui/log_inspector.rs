@@ -716,6 +716,7 @@ fn render_log_row(
             div()
                 .flex_1()
                 .min_w(px(320.))
+                .text_left()
                 .text_color(palette.text_1)
                 .child(row_message(entry).to_string()),
         )
