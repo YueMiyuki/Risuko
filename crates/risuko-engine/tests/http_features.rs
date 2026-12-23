@@ -1800,6 +1800,80 @@ async fn one_connection_is_used_when_the_piece_record_cannot_be_saved() {
 }
 
 #[tokio::test]
+async fn the_next_mirror_goes_on_with_the_file_an_earlier_one_began() {
+    let payload = Arc::new(make_payload());
+    for (begun, second_works) in [(0, true), (5000, true), (5000, false)] {
+        let source = payload.clone();
+        let first = raw_server(move |_, _, mut stream| {
+            let payload = source.clone();
+            async move {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\
+                    Content-Disposition: attachment; filename=\"other.bin\"\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&payload[..begun]).await;
+            }
+        })
+        .await;
+        let source = payload.clone();
+        let asked = Arc::new(risuko_util::sync::Mutex::new(String::new()));
+        let heads = asked.clone();
+        let second = raw_server(move |_, head, mut stream| {
+            let payload = source.clone();
+            heads.lock().push_str(&head);
+            async move {
+                if second_works {
+                    send_range(&mut stream, &payload, &head, true, usize::MAX).await;
+                } else {
+                    let gone = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(gone).await;
+                }
+            }
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let options = options_with(vec![
+            ("split", json!("1")),
+            ("uri-selector", json!("inorder")),
+            ("max-worker-retries", json!("1")),
+        ]);
+        let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+        let name = Arc::new(risuko_util::sync::Mutex::new(None));
+        let result = run_http_download_multi(
+            &[first, second].map(|addr| format!("http://{addr}/file.bin")),
+            &tmp.path().to_string_lossy(),
+            "",
+            &options,
+            total,
+            completed,
+            speed,
+            conns,
+            ct,
+            gl,
+            tl,
+            cc,
+            name.clone(),
+        )
+        .await;
+
+        let used = if begun > 0 { "other.bin" } else { "file.bin" };
+        assert_eq!(name.lock().as_deref(), Some(used), "{begun} {second_works}");
+        assert_eq!(asked.lock().contains("range: bytes=5000-"), begun > 0);
+        if second_works {
+            let saved = result.unwrap();
+            assert_eq!(saved, tmp.path().join(used));
+            assert!(std::fs::read(saved).unwrap() == *payload);
+        } else {
+            result.unwrap_err();
+            let part = std::fs::read(tmp.path().join("other.bin.part")).unwrap();
+            assert!(part == payload[..begun]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_failed_download_still_says_how_far_it_got() {
     let payload = Arc::new(make_payload());
     for (split, sum_is_wrong) in [("1", false), ("4", false), ("1", true), ("4", true)] {

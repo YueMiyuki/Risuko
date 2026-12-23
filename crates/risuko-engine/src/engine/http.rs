@@ -1397,12 +1397,18 @@ pub async fn run_http_download_tracked(
             );
         }
 
+        // The next mirror goes on with the partial file of an earlier one
+        let begun = adopted_filename.lock().clone().filter(|name| {
+            let part = Path::new(dir).join(format!("{name}{PART_SUFFIX}"));
+            fs::metadata(part).is_ok_and(|part| part.len() > 0)
+        });
+
         let attempt_token = cancel_token.child_token();
         let result = run_single_uri_download(
             uri,
             uris,
             dir,
-            out,
+            begun.as_deref().unwrap_or(out),
             options,
             total.clone(),
             completed.clone(),
@@ -1679,6 +1685,10 @@ async fn run_single_uri_download(
         filename = renamed.filename;
         part_path = renamed.part_path;
         existing_size = 0;
+    }
+    // An earlier mirror that saved nothing may have used another name
+    if let Some(adopted) = adopted_filename.lock().as_mut() {
+        adopted.clone_from(&filename);
     }
 
     if let Some(e) = probe_error {
