@@ -1610,6 +1610,34 @@ fn staging_record_files(data_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+// The owner file goes last: without it a later start cannot tell that the folder is ours
+fn remove_staging_dir(dir: &Path) -> io::Result<()> {
+    // NotFound must not escape while the folder exists, the callers would drop its record
+    let gone = |res: io::Result<()>| match res {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        res => res,
+    };
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == STAGING_OWNER_FILE {
+            continue;
+        }
+        gone(match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
+            Ok(_) => std::fs::remove_file(entry.path()),
+            Err(err) => Err(err),
+        })?;
+    }
+    // Windows keeps a deleted file on a FAT drive listed until its last handle closes
+    for entry in std::fs::read_dir(dir)? {
+        if entry?.file_name() != STAGING_OWNER_FILE {
+            return Err(io::ErrorKind::DirectoryNotEmpty.into());
+        }
+    }
+    gone(std::fs::remove_file(dir.join(STAGING_OWNER_FILE)))?;
+    std::fs::remove_dir(dir)
+}
+
 fn reclaim_abandoned_staging_record(record_path: &Path) {
     if ACTIVE_STAGING_RECORDS.lock().unwrap().contains(record_path) {
         return;
@@ -1677,6 +1705,7 @@ fn reclaim_abandoned_staging_record(record_path: &Path) {
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let _ = std::fs::remove_dir(&staged_path);
             discard_if_online(file);
             return;
         }
@@ -1686,7 +1715,7 @@ fn reclaim_abandoned_staging_record(record_path: &Path) {
         }
         Err(_) => return,
     }
-    let removed = match std::fs::remove_dir_all(&staged_path) {
+    let removed = match remove_staging_dir(&staged_path) {
         Ok(()) => true,
         Err(err) if err.kind() == io::ErrorKind::NotFound => true,
         Err(_) => false,
@@ -2342,7 +2371,7 @@ fn cleanup_staging_sync(parts: StagingCleanupParts) {
                         Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
                             match std::fs::read_to_string(&owner_path) {
                                 Ok(owner) if owner == parts.token => {
-                                    match std::fs::remove_dir_all(target) {
+                                    match remove_staging_dir(target) {
                                         Ok(()) => true,
                                         Err(err) if err.kind() == io::ErrorKind::NotFound => {
                                             can_discard_missing_record()
@@ -3044,15 +3073,18 @@ async fn publish_staged_files(
         .iter()
         .map(|(path, _)| path.clone())
         .collect();
-    let flushed = run_bounded_groups(
-        staged_paths,
-        FLUSH_JOBS,
-        Some(Arc::clone(&cancel)),
-        |path| async move {
-            tokio::task::spawn_blocking(move || risuko_util::sync_path(&path)).await??;
+    // Windows cannot remove a file from a FAT drive while a flush still holds it open
+    let abort = (!cfg!(windows)).then(|| Arc::clone(&cancel));
+    let stop = Arc::clone(&cancel);
+    let flushed = run_bounded_groups(staged_paths, FLUSH_JOBS, abort, move |path| {
+        let stop = Arc::clone(&stop);
+        async move {
+            if !stop.is_cancelled() {
+                tokio::task::spawn_blocking(move || risuko_util::sync_path(&path)).await??;
+            }
             Ok(())
-        },
-    )
+        }
+    })
     .await;
     if cancel.is_cancelled() {
         return Ok(false);
@@ -4351,6 +4383,40 @@ mod tests {
         assert_eq!(std::fs::read(&first_target).unwrap(), b"safe-payload");
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_cleanup_blocked_by_an_open_file_is_finished_by_the_next_start() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let staging = StagingDir::create_for_targets(&dest, "held", &[], Some(&data))
+            .await
+            .unwrap();
+        let stage = staging.path().to_path_buf();
+        let payload = staging.file_path(0);
+        std::fs::write(&payload, b"payload").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(&payload)
+            .unwrap();
+
+        staging.cleanup().await;
+        assert!(stage.join(STAGING_OWNER_FILE).is_file());
+        let records = staging_record_files(&data);
+        assert_eq!(records.len(), 1);
+
+        drop(held);
+        reclaim_abandoned_staging_record(&records[0]);
+        assert!(!stage.exists());
+        assert!(staging_record_files(&data).is_empty());
+    }
+
     #[tokio::test]
     async fn startup_recovery_reclaims_only_abandoned_tracked_staging_dirs() {
         let dir = tempfile::tempdir().unwrap();
@@ -4407,6 +4473,22 @@ mod tests {
         )
         .unwrap();
 
+        let ownerless_dir = dest.join(format!("{STAGING_PREFIX}empty-3"));
+        std::fs::create_dir_all(&ownerless_dir).unwrap();
+        let ownerless_record = data.join(format!(
+            "{STAGING_RECORD_PREFIX}empty-3{STAGING_RECORD_SUFFIX}"
+        ));
+        std::fs::write(
+            &ownerless_record,
+            encode_staging_record(
+                "tok-empty",
+                &ownerless_dir,
+                recovery_volume_id(&dest).as_ref(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
         let active = StagingDir::create_for_targets(&dest, "active", &[], Some(&data))
             .await
             .unwrap();
@@ -4418,6 +4500,8 @@ mod tests {
 
         wait_until_gone(&abandoned_dir).await;
         wait_until_gone(&abandoned_record).await;
+        wait_until_gone(&ownerless_dir).await;
+        wait_until_gone(&ownerless_record).await;
         wait_until_gone(&bad_record).await;
         wait_until_gone(&mismatch_record).await;
 
