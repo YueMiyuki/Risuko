@@ -129,7 +129,7 @@ jobs:
           java-version: 17
 
       - name: Cache Gradle dependencies
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
@@ -164,7 +164,7 @@ jobs:
           targets: ${{ matrix.rust_target }}
 
       - name: Cache cargo registry
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
         with:
           workspaces: "crates -> target"
           key: android-${{ matrix.abi }}
@@ -339,7 +339,7 @@ jobs:
           arch: ${{ matrix.target == 'i686-pc-windows-msvc' && 'x86' || 'amd64' }}
 
       - name: Cache cargo registry
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926
         with:
           workspaces: "crates -> target"
           key: ${{ matrix.target }}
@@ -917,7 +917,7 @@ jobs:
           ls -la flat-assets
 
       - name: Upload assets to GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           files: flat-assets/*
