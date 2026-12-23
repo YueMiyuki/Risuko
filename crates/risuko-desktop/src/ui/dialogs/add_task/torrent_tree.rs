@@ -7,12 +7,13 @@ use gpui_kit::base::{LogicalStyledExt as _, ScrollBounce};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, StyledExt as _};
+use gpui_kit::component::{
+    h_flex, v_flex, Disableable as _, Icon, InteractiveElementExt as _, StyledExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, uniform_list, Context, Div, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
-    UniformListScrollHandle,
+    div, px, uniform_list, Context, Div, InteractiveElement as _, ParentElement as _, Pixels,
+    SharedString, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle,
 };
 use risuko_core::i18n::I18n;
 use risuko_core::torrent_ops::{ResolvedTorrentItem, ResolvedTorrentPayload};
@@ -28,6 +29,7 @@ use super::AddTaskView;
 
 pub const PREVIEW_PAGE_SIZE: usize = 300;
 const FILE_LIST_HEIGHT: Pixels = px(160.);
+pub(super) const SHORT_LIST_ROWS: usize = 16;
 
 const VIDEO_AND_SUB_EXTS: &[&str] = &[
     ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".m3u8", ".ts", ".vob",
@@ -116,6 +118,7 @@ pub struct FilePreview {
     pub loading_folders: BTreeSet<String>,
     pub excluded_ranges: Vec<(usize, usize)>,
     pub scroll: UniformListScrollHandle,
+    pub full_rows: usize,
 }
 
 impl Default for FilePreview {
@@ -134,6 +137,7 @@ impl Default for FilePreview {
             loading_folders: BTreeSet::new(),
             excluded_ranges: Vec::new(),
             scroll: UniformListScrollHandle::new(),
+            full_rows: VIRTUAL_ROWS_ABOVE,
         }
     }
 }
@@ -735,6 +739,40 @@ fn render_virtual_file_rows(
         .vertical_scrollbar(&preview.scroll)
 }
 
+fn render_all_file_rows(
+    item_id: u64,
+    prefix: &'static str,
+    preview: &FilePreview,
+    palette: RisukoPalette,
+    cx: &mut Context<AddTaskView>,
+) -> Div {
+    let mut list = v_flex()
+        .id(SharedString::from(format!("{prefix}-list-{item_id}")))
+        .flex_none();
+    for f in &preview.files {
+        let checked = preview.selected.contains(&f.index);
+        list = list.child(render_flat_file_row(
+            item_id, prefix, f, checked, palette, cx,
+        ));
+    }
+    let scroll = preview.scroll.0.borrow().base_handle.clone();
+    let area = v_flex()
+        .id(SharedString::from(format!("{prefix}-scroll-{item_id}")))
+        .max_h(FILE_LIST_HEIGHT)
+        .track_scroll(&scroll)
+        .overflow_y_scroll()
+        .lock_scroll_axis()
+        .child(list);
+    div()
+        .relative()
+        .child(ScrollBounce::new(
+            SharedString::from(format!("{prefix}-bounce-{item_id}")),
+            &scroll,
+            area,
+        ))
+        .vertical_scrollbar(&scroll)
+}
+
 pub fn render_flat_file_selector(
     item_id: u64,
     prefix: &'static str,
@@ -787,19 +825,10 @@ pub fn render_flat_file_selector(
                 .child(t.t("task.file-size")),
         );
 
-    let list = if preview.files.len() > VIRTUAL_ROWS_ABOVE {
-        render_virtual_file_rows(item_id, prefix, preview, palette, cx).into_any_element()
+    let list = if preview.files.len() > preview.full_rows {
+        render_virtual_file_rows(item_id, prefix, preview, palette, cx)
     } else {
-        let mut list = v_flex()
-            .id(SharedString::from(format!("{prefix}-list-{item_id}")))
-            .max_h(FILE_LIST_HEIGHT);
-        for f in &preview.files {
-            let checked = preview.selected.contains(&f.index);
-            list = list.child(render_flat_file_row(
-                item_id, prefix, f, checked, palette, cx,
-            ));
-        }
-        list.overflow_y_scrollbar().into_any_element()
+        render_all_file_rows(item_id, prefix, preview, palette, cx)
     };
 
     v_flex()
@@ -985,7 +1014,10 @@ fn render_paged_explorer(
                 .border_color(palette.border)
                 .bg(palette.bg)
                 .child(header)
-                .child(body.overflow_y_scrollbar()),
+                .child(
+                    body.overflow_y_scrollbar()
+                        .id(SharedString::from(format!("paged-scroll-{item_id}"))),
+                ),
         )
 }
 

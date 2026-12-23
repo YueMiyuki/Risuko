@@ -38,13 +38,16 @@ use crate::ui::toast::{self, spawn_core, spawn_core_result};
 use crate::ui::widgets::{
     loading_overlay, segmented_tabs, status_banner, BtnSize, IconBtn, ModalFrame, SegTabItem, UiBtn,
 };
-use crate::ui::{control_textarea, prompt_files, BoxUiActionArg};
+use crate::ui::{control_textarea, prompt_files, BoxUiActionArg, VIRTUAL_ROWS_ABOVE};
 
 use self::item_card::{
     render_queued_item, ItemStatus, MediaInfoState, MediaPicker, QueuedItem, QueuedKind,
 };
 use self::options::{render_saved_login_bar, render_shared_options, SharedInputs};
-use self::torrent_tree::{FilePreview, FlatFileRow, PREVIEW_PAGE_SIZE};
+use self::torrent_tree::{FilePreview, FlatFileRow, PREVIEW_PAGE_SIZE, SHORT_LIST_ROWS};
+
+// Building every file row of more torrents than this takes longer than a frame
+const ROOMY_QUEUE: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddTaskTab {
@@ -1451,7 +1454,12 @@ impl AddTaskView {
             )
     }
 
-    fn render_links_tab(&self, t: &I18n, palette: RisukoPalette, cx: &mut Context<Self>) -> Div {
+    fn render_links_tab(
+        &mut self,
+        t: &I18n,
+        palette: RisukoPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let weak_paste = cx.weak_entity();
         let has_torrent = self.items.iter().any(|it| {
             matches!(
@@ -1490,7 +1498,17 @@ impl AddTaskView {
                 .w_full()
                 .max_h(px(230.))
                 .gap(gap::PEER);
-            for (i, item) in self.items.iter().enumerate() {
+            let full_rows = if self.items.len() > ROOMY_QUEUE {
+                SHORT_LIST_ROWS
+            } else {
+                VIRTUAL_ROWS_ABOVE
+            };
+            for (i, item) in self.items.iter_mut().enumerate() {
+                if let QueuedKind::Magnet { preview, .. } | QueuedKind::File { preview, .. } =
+                    &mut item.kind
+                {
+                    preview.full_rows = full_rows;
+                }
                 list = list.child(render_queued_item(i, item, self.busy, t, palette, cx));
             }
             list.test_support()
@@ -2073,7 +2091,6 @@ mod tests {
     use risuko_core::paths::AppPaths;
 
     use super::*;
-    use crate::ui::VIRTUAL_ROWS_ABOVE;
 
     fn preview_of(files: usize) -> FilePreview {
         let mut preview = FilePreview::default();
@@ -2087,42 +2104,33 @@ mod tests {
         preview
     }
 
-    fn queue_torrent(view: &Entity<AddTaskView>, files: usize, cx: &mut VisualTestContext) {
-        view.update(cx, |v, cx| {
-            v.items.clear();
-            v.items.push(QueuedItem {
-                id: 7,
-                label: "files.torrent".to_string(),
-                expanded: true,
-                status: ItemStatus::Pending,
-                error: None,
-                kind: QueuedKind::File {
-                    path: "files.torrent".to_string(),
-                    file_kind: FileBatchKind::Torrent,
-                    preview: preview_of(files),
-                },
-            });
-            cx.notify();
-        });
+    fn torrent_item(id: u64, files: usize) -> QueuedItem {
+        QueuedItem {
+            id,
+            label: format!("{id}.torrent"),
+            expanded: true,
+            status: ItemStatus::Pending,
+            error: None,
+            kind: QueuedKind::File {
+                path: format!("{id}.torrent"),
+                file_kind: FileBatchKind::Torrent,
+                preview: preview_of(files),
+            },
+        }
     }
 
-    fn show_files(
-        view: &Entity<AddTaskView>,
-        files: usize,
-        cx: &mut VisualTestContext,
-    ) -> [Pixels; 2] {
-        queue_torrent(view, files, cx);
+    fn show_queue(view: &Entity<AddTaskView>, items: Vec<QueuedItem>, cx: &mut VisualTestContext) {
+        view.update(cx, |v, cx| {
+            v.items = items;
+            cx.notify();
+        });
         cx.update(|window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            let row = |index| window.try_find(SharedString::from(format!("add-tfile-7-{index}")));
-            assert_eq!(row(files).is_some(), files <= VIRTUAL_ROWS_ABOVE);
-            [1, 2].map(|index| row(index).expect("visible row").bounds().top())
-        })
+        });
     }
 
-    #[gpui_kit::test]
-    fn flat_file_selector_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
+    fn open_view(cx: &mut TestAppContext) -> (Entity<AddTaskView>, &mut VisualTestContext) {
         cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -2132,18 +2140,86 @@ mod tests {
         let core =
             RisukoCore::boot_with_paths(AppPaths::with_root(dir.path().to_path_buf()), false)
                 .expect("boot core");
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        cx.add_window_view(|window, cx| {
             AddTaskView::new(core, AddTaskTab::Links, None, window, cx, |_, _, _| {})
-        });
+        })
+    }
 
-        let short = show_files(&view, VIRTUAL_ROWS_ABOVE, cx);
+    fn show_files(
+        view: &Entity<AddTaskView>,
+        files: usize,
+        others: usize,
+        cx: &mut VisualTestContext,
+    ) -> [Pixels; 2] {
+        let mut items = vec![torrent_item(7, files)];
+        items.extend((0..others).map(|id| torrent_item(100 + id as u64, 1)));
+        show_queue(view, items, cx);
+        let full_rows = if others < ROOMY_QUEUE {
+            VIRTUAL_ROWS_ABOVE
+        } else {
+            SHORT_LIST_ROWS
+        };
+        cx.update(|window, _| {
+            let row = |index| window.try_find(SharedString::from(format!("add-tfile-7-{index}")));
+            assert_eq!(row(files).is_some(), files <= full_rows, "{files} files");
+            [1, 2].map(|index| row(index).expect("visible row").bounds().top())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn flat_file_selector_builds_only_the_rows_in_view(cx: &mut TestAppContext) {
+        let (view, cx) = open_view(cx);
+
+        let roomy = ROOMY_QUEUE - 1;
+        let short = show_files(&view, VIRTUAL_ROWS_ABOVE, roomy, cx);
         assert!(short[0] < short[1]);
-        assert_eq!(short, show_files(&view, VIRTUAL_ROWS_ABOVE + 1, cx));
+        assert_eq!(short, show_files(&view, VIRTUAL_ROWS_ABOVE + 1, roomy, cx));
+        assert_eq!(short, show_files(&view, SHORT_LIST_ROWS, ROOMY_QUEUE, cx));
+        assert_eq!(
+            short,
+            show_files(&view, SHORT_LIST_ROWS + 1, ROOMY_QUEUE, cx)
+        );
 
-        show_files(&view, 5000, cx);
+        show_files(&view, 5000, 0, cx);
         cx.update(|window, cx| window.click("add-tfile-7-1", cx));
         view.update(cx, |v, _| {
             v.with_preview_mut(7, |p| assert_eq!(p.selected.len(), 4999));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_file_list_does_not_take_over_the_scroll_position_of_a_removed_one(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = open_view(cx);
+        let row_offset = |window: &Window, item: u64| {
+            let top = |id: String| window.find(SharedString::from(id)).bounds().top();
+            top(format!("add-tfile-{item}-1")) - top(format!("add-queued-item-{item}"))
+        };
+        show_queue(&view, [1, 2].map(|id| torrent_item(id, 12)).into(), cx);
+        let scrolled = cx.update(|window, cx| {
+            let unscrolled = row_offset(window, 2);
+            for (id, by) in [
+                ("add-tfile-1-3", px(-60.)),
+                ("add-toggle-item-0", px(-240.)),
+                ("add-tfile-2-3", px(-30.)),
+            ] {
+                let up = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), by));
+                window.scroll(id, up, cx);
+                window.render_frame(cx);
+            }
+            assert!(row_offset(window, 1) < row_offset(window, 2));
+            assert!(row_offset(window, 2) < unscrolled);
+            row_offset(window, 2)
+        });
+        view.update(cx, |v, cx| {
+            v.items.remove(0);
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(row_offset(window, 2), scrolled);
         });
     }
 }

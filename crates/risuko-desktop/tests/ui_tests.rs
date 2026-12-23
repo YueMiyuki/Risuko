@@ -579,7 +579,7 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         window.render_frame(cx);
         assert!(window.try_find("add-task-dialog").is_some());
         assert!(window.try_find("add-queue-empty").is_some());
-        assert!(window.try_find("add-queued-item-0").is_none());
+        assert!(window.try_find("add-queued-item-1").is_none());
 
         window.input("https://example.com/discard.zip", cx);
         window.render_frame(cx);
@@ -588,7 +588,7 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(window.try_find("add-queued-item-0").is_none());
+        assert!(window.try_find("add-queued-item-1").is_none());
         assert!(window.try_find("add-queue-empty").is_some());
 
         cx.write_to_clipboard(ClipboardItem::new_string(
@@ -600,7 +600,7 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
     cx.executor().run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("add-queued-item-0").is_some());
+        assert!(window.try_find("add-queued-item-1").is_some());
         assert!(window.try_find("add-queue-empty").is_none());
         assert!(window.try_find("add-task-dialog").is_some());
 
@@ -608,18 +608,19 @@ fn cmd_q_confirms_quit_and_add_task_enter_stages_items(cx: &mut TestAppContext) 
         window.render_frame(cx);
         window.press("enter", cx);
         window.render_frame(cx);
-        assert!(window.try_find("add-queued-item-1").is_some());
+        assert!(window.try_find("add-queued-item-2").is_some());
         assert!(window.try_find("add-task-dialog").is_some());
 
         window.click("add-rm-item-0", cx);
         window.render_frame(cx);
         assert!(window.try_find("add-queued-item-1").is_none());
+        assert!(window.try_find("add-queued-item-2").is_some());
 
         window.input("https://example.com/third.iso", cx);
         window.render_frame(cx);
         press_mod(window, "enter", cx);
         window.render_frame(cx);
-        assert!(window.try_find("add-queued-item-1").is_some());
+        assert!(window.try_find("add-queued-item-3").is_some());
 
         window.press("escape", cx);
         window.render_frame(cx);
@@ -710,7 +711,7 @@ fn add_task_body_scrolls_instead_of_spilling_under_footer(cx: &mut TestAppContex
     cx.executor().run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("add-queued-item-0").is_some());
+        assert!(window.try_find("add-queued-item-1").is_some());
         let footer_top = window.find("add-submit-btn").bounds().top();
         let dir = window.find("add-task-dir-hist-btn");
         assert!(

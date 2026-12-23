@@ -787,7 +787,7 @@ pub fn render_queued_item(
 
     mo_enter(
         v_flex()
-            .id(SharedString::from(format!("add-queued-item-{idx}")))
+            .id(SharedString::from(format!("add-queued-item-{}", item.id)))
             .p(inset::WELL)
             .rounded(px(6.))
             .bg(palette.surface_1)
