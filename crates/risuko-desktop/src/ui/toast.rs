@@ -78,6 +78,7 @@ fn render_toast_row(
                 .id(SharedString::from(format!("toast-text-{suffix}")))
                 .flex_1()
                 .min_w_0()
+                .text_start(cx)
                 .child(text)
                 .test_support(),
         )
@@ -244,7 +245,14 @@ pub fn error_with_action_for(
                                     .flex_shrink_0()
                                     .text_color(fg),
                             )
-                            .child(div().flex_1().min_w_0().text_color(fg).child(text.clone())),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_start(cx)
+                                    .text_color(fg)
+                                    .child(text.clone()),
+                            ),
                     )
                     .child(
                         h_flex().flex_row_dir(cx).ps(px(16.) + gap::PEER, cx).child(
@@ -318,7 +326,7 @@ pub fn update_progress(
                             "update-download-spin",
                             cx,
                         ))
-                        .child(div().flex_1().min_w_0().child(label.clone()))
+                        .child(div().flex_1().min_w_0().text_start(cx).child(label.clone()))
                         .into_any_element()
                 }),
             ToastKind::Info,

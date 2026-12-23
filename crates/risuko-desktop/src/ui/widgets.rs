@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, hsla, point, px, relative, Animation, AnimationExt as _, AnyElement, App, Bounds,
     ClickEvent, Div, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathBuilder, Pixels, Rems, SharedString, StatefulInteractiveElement as _, Styled as _,
+    PathBuilder, Pixels, Rems, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window,
 };
 
@@ -182,6 +182,8 @@ impl UiBtn {
         let spin_id = ElementId::NamedChild(Arc::new(self.id.clone()), "spin".into());
         let el = h_flex()
             .id(self.id)
+            .role(Role::Button)
+            .aria_label(self.label.clone())
             .flex_row_dir(cx)
             .h(h)
             .px(px_pad)
@@ -331,6 +333,7 @@ impl IconBtn {
         let aria_tip = self.tooltip.clone();
         let el = h_flex()
             .id(self.id)
+            .role(Role::Button)
             .w(px(self.box_px))
             .h(px(self.box_px))
             .rounded(px(6.))
