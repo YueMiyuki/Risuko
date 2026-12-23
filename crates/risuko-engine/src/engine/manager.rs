@@ -412,7 +412,12 @@ fn refresh_persisted_file_paths(task: &mut DownloadTask) {
     let file_count = task.files.len();
     let task_dir = task.dir.clone();
     let task_out = task.out.clone();
+    let has_finished_files = matches!(task.kind, TaskKind::Metalink | TaskKind::Usenet);
     for file in &mut task.files {
+        // Nobody moves it, and another file may already have its name in the new folder
+        if has_finished_files && file.has_all_bytes() {
+            continue;
+        }
         let current_name = Path::new(&file.path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -15267,6 +15272,33 @@ mod tests {
         let t = tasks.iter().find(|t| t.gid == "multi1").unwrap();
         assert_eq!(t.files[0].path, "/new/a.bin");
         assert_eq!(t.files[1].path, "/new/b.bin");
+    }
+
+    #[tokio::test]
+    async fn a_new_folder_does_not_apply_to_files_that_are_finished() {
+        let file = |index: &str, path: &str, completed: &str| DownloadFile {
+            index: index.into(),
+            path: path.into(),
+            length: "4".into(),
+            completed_length: completed.into(),
+            selected: "true".into(),
+            uris: Vec::new(),
+        };
+        let files = vec![file("1", "/old/a.zip", "4"), file("2", "/old/b.zip", "1")];
+        let mut task =
+            DownloadTask::new_metalink("m".into(), "/old".into(), None, Map::new(), files);
+        task.status = TaskStatus::Paused;
+        let mgr = make_test_manager(vec![task]);
+
+        let edit = TaskPatch {
+            dir: Some("/new".into()),
+            ..Default::default()
+        };
+        mgr.update_task("m", edit).await.unwrap();
+
+        let files = task_of(&mgr, "m").await.files;
+        let paths = [&files[0], &files[1]].map(|file| file.path.as_str());
+        assert_eq!(paths, ["/old/a.zip", "/new/b.zip"]);
     }
 
     #[tokio::test]
