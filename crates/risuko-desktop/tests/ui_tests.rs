@@ -1743,13 +1743,13 @@ fn sync_category_buttons_stay_inside_the_card(cx: &mut TestAppContext) {
 fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_tmp, core) = temp_core(true).expect("temp core");
-    assert_eq!(
+    let stored = |core: &RisukoCore| {
         core.get_config()
-            .expect("initial cfg")
+            .expect("cfg")
             .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
+            .and_then(serde_json::Value::as_bool)
+    };
+    assert_eq!(stored(&core), Some(false));
     let handle =
         open_workspace(cx, &core, ShellBus::new(), tall_window_opts()).expect("open window");
 
@@ -1758,35 +1758,27 @@ fn appearance_refresh_in_background_toggles_and_persists(cx: &mut TestAppContext
         window.render_frame(cx);
         window.click("pref-tab-appearance", cx);
         window.render_frame(cx);
-        assert!(window.try_find("sw-refresh-in-background").is_some());
-        window.click("sw-refresh-in-background", cx);
-        window.render_frame(cx);
     })
-    .expect("enable refresh-in-background");
-    cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(
-        core.get_config()
-            .expect("enabled cfg")
-            .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(true)
-    );
+    .expect("open appearance tab");
+    assert!(wait_until_window(cx, handle, &|w| refresh_box_is(w, false)));
 
-    cx.update_window(handle, |_, window, cx| {
-        window.click("sw-refresh-in-background", cx);
-        window.render_frame(cx);
-    })
-    .expect("disable refresh-in-background");
-    cx.run_until_parked();
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(
-        core.get_config()
-            .expect("disabled cfg")
-            .get("refresh-in-background")
-            .and_then(serde_json::Value::as_bool),
-        Some(false)
-    );
+    for on in [true, false] {
+        cx.update_window(handle, |_, window, cx| {
+            window.click("sw-refresh-in-background", cx);
+        })
+        .expect("toggle refresh-in-background");
+        assert!(
+            wait_until_window(cx, handle, &|w| refresh_box_is(w, on)),
+            "the checkbox never showed {on}"
+        );
+        assert_eq!(stored(&core), Some(on));
+    }
+}
+
+fn refresh_box_is(window: &gpui_kit::Window, on: bool) -> bool {
+    window
+        .try_find("sw-refresh-in-background")
+        .is_some_and(|e| e.checked() == Some(on))
 }
 
 const LIGHT_SCHEME_TILES: [&str; 7] = [

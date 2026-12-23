@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use http_body_util::Full;
@@ -1911,7 +1911,7 @@ async fn a_fresh_single_connection_download_records_the_validator() {
 
 struct ThrottledState {
     payload: Arc<Vec<u8>>,
-    bytes_per_sec: usize,
+    bytes_per_sec: AtomicUsize,
     range_hits: AtomicU64,
     in_flight: AtomicU64,
     hit_times: risuko_util::sync::Mutex<Vec<std::time::Instant>>,
@@ -1921,7 +1921,7 @@ impl ThrottledState {
     fn new(payload: Arc<Vec<u8>>, bytes_per_sec: usize) -> Arc<Self> {
         Arc::new(Self {
             payload,
-            bytes_per_sec,
+            bytes_per_sec: AtomicUsize::new(bytes_per_sec),
             range_hits: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             hit_times: risuko_util::sync::Mutex::new(Vec::new()),
@@ -1981,9 +1981,14 @@ async fn spawn_throttled_server(st: Arc<ThrottledState>) -> SocketAddr {
                 if stream.write_all(head.as_bytes()).await.is_err() {
                     return;
                 }
-                let step = (st.bytes_per_sec / 20).max(1);
                 st.in_flight.fetch_add(1, Ordering::SeqCst);
-                for part in body.chunks(step) {
+                let mut rest = body;
+                while !rest.is_empty() {
+                    let step = (st.bytes_per_sec.load(Ordering::SeqCst) / 20)
+                        .max(1)
+                        .min(rest.len());
+                    let (part, left) = rest.split_at(step);
+                    rest = left;
                     if stream.write_all(part).await.is_err() {
                         break;
                     }
@@ -2170,8 +2175,8 @@ async fn reclaimed_pieces_do_not_go_back_to_the_slow_mirror() {
 async fn a_slow_mirror_gives_its_connections_to_a_fast_one() {
     let payload = Arc::new(small_payload(PIECE_SIZE as usize * 32));
     let expected = payload_sha256_hex(&payload);
-    let slow = ThrottledState::new(payload.clone(), 32 * 1024);
-    let fast = ThrottledState::new(payload.clone(), 1024 * 1024);
+    let slow = ThrottledState::new(payload.clone(), 16 * 1024);
+    let fast = ThrottledState::new(payload.clone(), 256 * 1024);
     let addr_slow = spawn_throttled_server(slow.clone()).await;
     let addr_fast = spawn_throttled_server(fast.clone()).await;
 
@@ -2185,28 +2190,49 @@ async fn a_slow_mirror_gives_its_connections_to_a_fast_one() {
         ("split", json!("8")),
         ("checksum", json!(format!("sha-256={expected}"))),
     ]);
+    let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
 
-    let sampler = {
-        let slow = slow.clone();
+    let watcher = {
+        let (slow, fast, completed) = (slow.clone(), fast.clone(), completed.clone());
+        let half = payload.len() as u64 / 2;
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
-            slow.in_flight.load(Ordering::SeqCst)
+            let mut moved = false;
+            while !moved && completed.load(Ordering::Relaxed) < half {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                moved = slow.in_flight.load(Ordering::SeqCst) <= 1
+                    && fast.in_flight.load(Ordering::SeqCst) >= 6;
+            }
+            fast.bytes_per_sec.store(4 * 1024 * 1024, Ordering::SeqCst);
+            moved
         })
     };
     let path = tokio::time::timeout(
-        std::time::Duration::from_secs(40),
-        run_mirrors(&uris, &dir, &options),
+        std::time::Duration::from_secs(60),
+        run_http_download_multi(
+            &uris,
+            &dir,
+            "file.bin",
+            &options,
+            total,
+            completed,
+            speed,
+            conns,
+            ct,
+            gl,
+            tl,
+            cc,
+            std::sync::Arc::new(risuko_util::sync::Mutex::new(None)),
+        ),
     )
     .await
     .expect("download should finish")
     .expect("download should succeed");
-    let slow_mid_download = sampler.await.unwrap();
 
-    assert_eq!(std::fs::read(&path).unwrap(), *payload);
     assert!(
-        slow_mid_download <= 1,
-        "the slow mirror still held {slow_mid_download} connections mid-download"
+        watcher.await.unwrap(),
+        "the slow mirror kept its connections for half of the download"
     );
+    assert_eq!(std::fs::read(&path).unwrap(), *payload);
 }
 
 #[tokio::test]
