@@ -1,20 +1,21 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::motion::{PresenceSample, TransitionId};
+use gpui_kit::base::motion::PresenceSample;
 use gpui_kit::base::{LayoutDirection, LogicalStyledExt as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, hsla, point, px, AnyElement, App, Bounds, ClickEvent, Div, ElementId, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, Rems,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
+    div, hsla, point, px, relative, Animation, AnimationExt as _, AnyElement, App, Bounds,
+    ClickEvent, Div, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathBuilder, Pixels, Rems, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window,
 };
 
-use super::motion::{rtl_icon, segmented_pill_overlay, smooth_f32, spinning_icon};
+use super::motion::{risuko_ease_out, rtl_icon, segmented_pill_overlay, spinning_icon};
 use super::spacing::{gap, inset, page_inset};
 use super::theme::{sp, RisukoPalette};
 
@@ -531,25 +532,40 @@ pub fn pill_badge(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
         .child(text.into())
 }
 
-pub fn progress_bar(frac: f32, color: Hsla, height: f32, palette: RisukoPalette) -> Div {
-    let pct = frac.clamp(0.0, 1.0);
+fn bar_track(height: f32, palette: RisukoPalette) -> Div {
     div()
         .w_full()
         .h(px(height))
         .rounded(px(height / 2.0))
         .bg(palette.surface_2)
         .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(gpui_kit::relative(pct))
-                .rounded(px(height / 2.0))
-                .bg(color),
-        )
+}
+
+fn bar_fill(frac: f32, color: Hsla, height: f32) -> Div {
+    div()
+        .h_full()
+        .w(relative(frac.clamp(0.0, 1.0)))
+        .rounded(px(height / 2.0))
+        .bg(color)
+}
+
+pub fn progress_bar(frac: f32, color: Hsla, height: f32, palette: RisukoPalette) -> Div {
+    bar_track(height, palette).child(bar_fill(frac, color, height))
+}
+
+const BAR_MOVE: Duration = Duration::from_millis(200);
+// 30 frames a second, a plain transition would draw the whole window on every display frame
+const BAR_STEPS: usize = 6;
+
+#[derive(Clone, Copy)]
+struct BarMove {
+    from: f32,
+    to: f32,
+    started: Instant,
 }
 
 pub fn smooth_progress_bar(
-    id: impl Into<TransitionId>,
+    id: SharedString,
     frac: f32,
     color: Hsla,
     height: f32,
@@ -557,8 +573,37 @@ pub fn smooth_progress_bar(
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
-    let animated = smooth_f32(id, frac.clamp(0.0, 1.0), 200, window, cx);
-    progress_bar(animated, color, height, palette)
+    // The bar is never wider than the window, so a smaller change than this cannot be seen
+    let pixels = (f32::from(window.viewport_size().width) * window.scale_factor()).max(1.0);
+    let to = ((frac.clamp(0.0, 1.0) * pixels).round() / pixels).min(1.0);
+    let now = cx.background_executor().now();
+    let state = window.use_keyed_state(id.clone(), cx, |_, _| BarMove {
+        from: to,
+        to,
+        started: now,
+    });
+    if state.read(cx).to != to {
+        state.update(cx, |bar, _| {
+            *bar = BarMove {
+                from: bar.to,
+                to,
+                started: now,
+            };
+        });
+    }
+    let BarMove { from, started, .. } = *state.read(cx);
+    let moving = from != to && now.saturating_duration_since(started) < BAR_MOVE;
+    if !moving || cx.reduce_motion() {
+        return progress_bar(to, color, height, palette);
+    }
+    let fill = bar_fill(from, color, height).with_animation(
+        SharedString::from(format!("{id}-{}", to.to_bits())),
+        Animation::new(BAR_MOVE)
+            .with_steps(BAR_STEPS)
+            .with_easing(risuko_ease_out()),
+        move |fill, delta| fill.w(relative(from + (to - from) * delta)),
+    );
+    bar_track(height, palette).child(fill)
 }
 
 pub fn field_label(label: impl Into<SharedString>, palette: RisukoPalette) -> Div {
