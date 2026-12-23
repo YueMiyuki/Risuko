@@ -1874,6 +1874,45 @@ async fn the_next_mirror_goes_on_with_the_file_an_earlier_one_began() {
 }
 
 #[tokio::test]
+async fn a_size_from_an_earlier_attempt_goes_when_the_server_tells_none() {
+    let payload = Arc::new(make_payload());
+    let served = payload.clone();
+    let addr = raw_server(move |_, _, mut stream| {
+        let payload = served.clone();
+        async move {
+            let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(head).await;
+            let _ = stream.write_all(&payload).await;
+        }
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
+    total.store(5, Ordering::Relaxed);
+    let saved = run_http_download_multi(
+        &[format!("http://{addr}/stream")],
+        &tmp.path().to_string_lossy(),
+        "out.bin",
+        &options_with(vec![("split", json!("1"))]),
+        total.clone(),
+        completed.clone(),
+        speed,
+        conns,
+        ct,
+        gl,
+        tl,
+        cc,
+        Arc::new(risuko_util::sync::Mutex::new(None)),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(std::fs::read(&saved).unwrap(), *payload);
+    assert_eq!(completed.load(Ordering::Relaxed), payload.len() as u64);
+    assert_eq!(total.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn a_failed_download_still_says_how_far_it_got() {
     let payload = Arc::new(make_payload());
     for (split, sum_is_wrong) in [("1", false), ("4", false), ("1", true), ("4", true)] {
@@ -1899,12 +1938,13 @@ async fn a_failed_download_still_says_how_far_it_got() {
             let sum = "0".repeat(64);
             options.push(("checksum", json!(format!("sha-256={sum}"))));
         }
+        let mut uris = vec![format!("http://{addr}/stream")];
+        if !sum_is_wrong {
+            uris.push("http://127.0.0.1:1/stream".to_string());
+        }
         let (total, completed, speed, conns, ct, gl, tl, cc) = dummy_state();
         run_http_download_multi(
-            &[
-                format!("http://{addr}/stream"),
-                "http://127.0.0.1:1/stream".to_string(),
-            ],
+            &uris,
             &tmp.path().to_string_lossy(),
             "out.bin",
             &options_with(options),

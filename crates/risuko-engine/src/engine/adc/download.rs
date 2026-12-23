@@ -1827,21 +1827,29 @@ mod tests {
         let data = sample(40);
         let source = peer(data.clone(), PeerBehaviour::default()).await;
         let slow_login = Duration::from_millis(500);
-        let behaviour = HubBehaviour {
-            refused: 0..1,
-            refusal: "ISTA 232 banned TL1\n",
-            stay: slow_login,
-            greeting: "IQUI ZZZZ MSbye\n",
-            ..HubBehaviour::default()
-        };
-        let hub = hub(vec![user("AAAC", &source)], tth_of(&data), 40, behaviour).await;
-        let dir = tempfile::tempdir().unwrap();
-        let started = Instant::now();
-        run(&hub, &data, &dir.path().join("f.bin"), fast())
-            .await
-            .unwrap();
-        assert!(started.elapsed() >= slow_login + Duration::from_secs(1));
-        assert_eq!(hub.logins.load(Ordering::Relaxed), 2);
+        for drops in [0, 1] {
+            let behaviour = HubBehaviour {
+                drops,
+                refused: drops..drops + 1,
+                refusal: "ISTA 232 banned TL1\n",
+                stay: slow_login,
+                greeting: "IQUI ZZZZ MSbye\n",
+                ..HubBehaviour::default()
+            };
+            let hub = hub(vec![user("AAAC", &source)], tth_of(&data), 40, behaviour).await;
+            let dir = tempfile::tempdir().unwrap();
+            let tuning = Tuning {
+                result_wait: Duration::from_secs(5),
+                ..fast()
+            };
+            let started = Instant::now();
+            run(&hub, &data, &dir.path().join("f.bin"), tuning)
+                .await
+                .unwrap();
+            let waits = slow_login * (drops as u32 + 1) + Duration::from_secs(1);
+            assert!(started.elapsed() >= waits, "{drops}");
+            assert_eq!(hub.logins.load(Ordering::Relaxed), drops + 2);
+        }
     }
 
     #[tokio::test]
