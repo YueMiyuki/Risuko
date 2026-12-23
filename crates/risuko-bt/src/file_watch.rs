@@ -276,7 +276,7 @@ impl FileWatch {
         if cfg!(windows) {
             let now = SystemTime::now() + ROUNDING;
             watched.late = watched.late.map(|(from, to)| (from, to.max(now)));
-        } else if watched.writing == 0 && watched.writes == before.writes {
+        } else if before.writing + watched.writing == 0 && watched.writes == before.writes {
             // All of it is written out, so the date moves no more
             watched.began = None;
             watched.settled = false;
@@ -556,6 +556,16 @@ mod tests {
             set_date(&path, SystemTime::now() + Duration::from_secs(5));
             assert_eq!(trusts(&watch, 0, &path), expected && cfg!(windows));
         }
+    }
+
+    #[test]
+    fn a_write_that_ends_during_a_flush_may_still_be_dated_later() {
+        let (_tmp, path, watch) = an_old_file();
+        let file = write_undated(&watch, &path, true);
+        watch.write_starts(&file);
+        watch.redated_by(&file, || watch.write_ended(&file));
+        set_date(&path, SystemTime::now() + Duration::from_secs(5));
+        assert!(trusts(&watch, 0, &path));
     }
 
     #[cfg(not(windows))]
