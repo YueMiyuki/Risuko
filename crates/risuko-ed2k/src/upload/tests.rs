@@ -746,6 +746,59 @@ async fn dial_back_grants_the_slot_only_to_the_queued_user() {
     up.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_slot_request_for_a_withdrawn_file_gets_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = uploader(4).await;
+    let (handle, hash) = share_complete(&up, dir.path(), &fixture(5000));
+    let mut stream = raw_client(&up, [3; 16]).await;
+    let mut buf = bytes::BytesMut::new();
+    expect_op(&mut stream, &mut buf, OP_HELLO_ANSWER).await;
+    drop(handle);
+    stream
+        .write_all(&build_slot_request(&hash).encode())
+        .await
+        .unwrap();
+    let reply = expect_op(&mut stream, &mut buf, OP_FILE_REQ_ANS_NOFILE).await;
+    assert_eq!(reply.payload, hash);
+    up.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_queued_client_is_told_when_its_file_was_withdrawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let up = uploader(1).await;
+    let (_held, held_hash) = share_complete(&up, dir.path(), &fixture(5000));
+    let (wanted, wanted_hash) = share_complete(&up, other.path(), &fixture(6000));
+    let mut holder = raw_client(&up, [3; 16]).await;
+    let mut holder_buf = bytes::BytesMut::new();
+    expect_op(&mut holder, &mut holder_buf, OP_HELLO_ANSWER).await;
+    holder
+        .write_all(&build_slot_request(&held_hash).encode())
+        .await
+        .unwrap();
+    expect_op(&mut holder, &mut holder_buf, OP_SLOT_GIVEN).await;
+    let mut waiting = raw_client(&up, [4; 16]).await;
+    let mut waiting_buf = bytes::BytesMut::new();
+    expect_op(&mut waiting, &mut waiting_buf, OP_HELLO_ANSWER).await;
+    waiting
+        .write_all(&build_slot_request(&wanted_hash).encode())
+        .await
+        .unwrap();
+    expect_op(&mut waiting, &mut waiting_buf, OP_EMULE_QUEUE_RANKING).await;
+
+    drop(wanted);
+    holder
+        .write_all(&Ed2kPacket::new(PROTO_EDONKEY, OP_CANCEL_TRANSFER, Vec::new()).encode())
+        .await
+        .unwrap();
+    let reply = expect_op(&mut waiting, &mut waiting_buf, OP_FILE_REQ_ANS_NOFILE).await;
+    assert_eq!(reply.payload, wanted_hash);
+    wait_for_free_slots(&up, "slot released after the grant was refused").await;
+    up.shutdown().await;
+}
+
 async fn announcing_uploader(server: &tokio::net::TcpListener) -> Arc<Ed2kUploader> {
     let mut config = UploadConfig::new(new_user_hash(), 0);
     config.bind_addr = Ipv4Addr::LOCALHOST;
@@ -880,7 +933,6 @@ async fn a_file_deleted_while_seeding_is_withdrawn_when_next_asked_for() {
     wait_for_free_slots(&up, "slot released after the client left").await;
 
     std::fs::remove_file(dir.path().join("shared.bin")).unwrap();
-    // a revoked slot asked for again after the withdrawal gets no answer
     let timeouts = PeerTimeouts {
         queue: Duration::from_secs(5),
         transfer: Duration::from_millis(500),

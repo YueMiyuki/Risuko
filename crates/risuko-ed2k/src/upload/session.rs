@@ -378,7 +378,7 @@ impl Session {
 
     async fn on_slot_request(&mut self, hash: [u8; 16]) -> bool {
         let Some(file) = self.shareable(&hash) else {
-            return true;
+            return self.send(build_no_file(&hash)).await;
         };
         let Some(peer) = &self.peer else {
             return false;
@@ -500,7 +500,7 @@ impl Session {
     async fn start_slot(&mut self, hash: [u8; 16]) -> bool {
         let Some(file) = self.shareable(&hash) else {
             self.end_slot();
-            return true;
+            return self.send(build_no_file(&hash)).await;
         };
         let Some(peer) = &self.peer else {
             return false;
