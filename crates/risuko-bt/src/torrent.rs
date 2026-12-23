@@ -30,7 +30,9 @@ use super::peer::{
 use super::peer_priority::PeerRanker;
 use super::piece::{ChunkTracker, PieceTracker};
 use super::resume::{KnownFiles, ResumeRecord};
-use super::storage::{FileInfo, FileSet, FilesystemStorage, PlainDirs, StorageError};
+use super::storage::{
+    FileInfo, FileSet, FilesystemStorage, PlainDirs, StorageError, KEPT_FILES_CHANGED,
+};
 use super::tracker::{AnnounceEvent, AnnounceRequest, AnnounceResponse, RetryIn, TrackerError};
 use super::utp::UtpSocket;
 use super::wire::extended::{
@@ -151,6 +153,7 @@ pub struct TorrentInit {
     pub only_files: Option<Vec<usize>>,
     pub known_files: KnownFiles,
     pub allow_existing_files: bool,
+    pub keep_files: bool,
     pub max_outstanding_per_peer: Option<usize>,
     pub max_peers: Option<usize>,
     pub hash_fail_ban_strikes: Option<u8>,
@@ -1871,6 +1874,7 @@ async fn torrent_loop(
     let storage = Arc::new(
         FilesystemStorage::new(info, &init.root_dir)
             .with_allow_existing_files(init.allow_existing_files)
+            .with_keep_files(init.keep_files)
             .with_parts_dir(super::storage::parts_dir_for(
                 &init.root_dir,
                 &info_hash.to_hex(),
@@ -3520,21 +3524,16 @@ async fn select_files(
         only_files.as_deref(),
     ));
     drop_unwanted_partial_pieces(piece_tracker, chunk_tracker, piece_assemblies, lengths);
-    if !scanning {
-        let file_progress = Arc::clone(&stats.lock().file_progress);
-        storage
-            .settle_promoted_files(&promoted, &file_progress)
-            .await;
-    }
     stats.lock().left_bytes = piece_tracker.bytes_left();
-    let flush_error = finish_if_complete(
-        storage,
-        stats,
-        !scanning && piece_tracker.is_complete(),
-        halted,
-    )
-    .await;
-    (only_files, applied, flush_error)
+    if scanning {
+        return (only_files, applied, None);
+    }
+    let file_progress = Arc::clone(&stats.lock().file_progress);
+    storage
+        .settle_promoted_files(&promoted, &file_progress)
+        .await;
+    let error = finish_if_complete(storage, stats, piece_tracker.is_complete(), halted).await;
+    (only_files, applied, error)
 }
 
 fn dht_announce_due(last_announce: Option<Instant>, now: Instant) -> bool {
@@ -5465,26 +5464,27 @@ async fn finish_if_complete(
     complete: bool,
     halted: bool,
 ) -> Option<String> {
-    if complete && !halted {
+    let error = if halted {
+        None
+    } else if complete {
         let flushed = storage.sync_written().await;
         note_failed_flush(storage, stats);
-        if let Err(e) = flushed {
-            let error = format!("Could not flush downloaded data to disk: {e}");
-            let mut s = stats.lock();
-            s.set_error(error.clone(), true);
-            s.finished = false;
-            return Some(error);
-        }
-    }
+        (flushed.err()).map(|e| format!("Could not flush downloaded data to disk: {e}"))
+    } else {
+        (storage.keeps_files()).then(|| KEPT_FILES_CHANGED.to_string())
+    };
     let mut s = stats.lock();
-    let finished = complete && !halted;
+    if let Some(error) = &error {
+        s.set_error(error.clone(), true);
+    }
+    let finished = complete && !halted && error.is_none();
     if finished && !s.finished {
         if let Some(signal) = &s.finished_signal {
             signal.notify_one();
         }
     }
     s.finished = finished;
-    None
+    error
 }
 
 fn note_failed_flush(storage: &FilesystemStorage, stats: &Mutex<TorrentStats>) {
@@ -19239,6 +19239,90 @@ mod tracker_list_tests {
         );
         let the_rest = scanned(&SCAN_BUDGET, &storage, &meta, &[0, 2]).await;
         assert_eq!(the_rest, vec![1, 3]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changed_files_that_must_be_kept_are_reported_and_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (first, second) = (tmp.path().join("f0"), tmp.path().join("f1"));
+        let data = [7u8; 4096];
+        std::fs::write(&first, &data[..3000]).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            keep_files: true,
+            ..Default::default()
+        };
+        let meta = files_torrent(&[&data, &[1u8; 10]], 1024);
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        let has_error = || handle.stats().error.is_some();
+        eventually("the change to be noticed", has_error).await;
+        let stats = handle.stats();
+        assert_eq!(stats.error.as_deref(), Some(KEPT_FILES_CHANGED));
+        assert!(stats.storage_error && !stats.finished);
+        assert_eq!(std::fs::read(&first).unwrap(), data[..3000]);
+        assert!(!second.exists());
+
+        std::fs::write(&first, data).unwrap();
+        std::fs::write(&second, [1u8; 10]).unwrap();
+        session.pause_if_halted(&handle).await.unwrap();
+        session.unpause(&handle).await.unwrap();
+        eventually("the files to verify", || handle.stats().finished).await;
+        assert_eq!(handle.stats().error, None);
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selecting_more_files_that_must_be_kept_writes_none_of_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [first, changed, lost] = ["f0", "f1", "f2"].map(|name| tmp.path().join(name));
+        std::fs::write(&first, [7u8; 1024]).unwrap();
+        std::fs::write(&changed, [0u8; 500]).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            keep_files: true,
+            ..Default::default()
+        };
+        let meta = files_torrent(&[&[7u8; 1024], &[8u8; 1024], &[9u8; 1024]], 1024);
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        eventually("the selected file to verify", || handle.stats().finished).await;
+
+        assert!(handle.set_only_files(Some(vec![0, 2])).await.is_err());
+        assert!(handle.stats().finished);
+        assert!(!lost.exists());
+
+        handle.set_only_files(Some(vec![0, 1])).await.unwrap();
+        let stats = handle.stats();
+        assert_eq!(stats.error.as_deref(), Some(KEPT_FILES_CHANGED));
+        assert!(!stats.finished);
+        assert_eq!(std::fs::read(&changed).unwrap(), [0u8; 500]);
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_kept_file_that_came_back_can_be_selected_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [first, lost] = ["f0", "f1"].map(|name| tmp.path().join(name));
+        std::fs::write(&first, [7u8; 1024]).unwrap();
+        let session = quiet_session(tmp.path()).await;
+        let opts = crate::session::AddTorrentOptions {
+            only_files: Some(vec![0]),
+            keep_files: true,
+            ..Default::default()
+        };
+        let meta = files_torrent(&[&[7u8; 1024], &[9u8; 1024]], 1024);
+        let (_, handle) = add_flat(&session, meta, opts).await;
+        eventually("the selected file to verify", || handle.stats().finished).await;
+        assert!(handle.set_only_files(None).await.is_err());
+
+        std::fs::write(&lost, [9u8; 1024]).unwrap();
+        handle.set_only_files(None).await.unwrap();
+        session.pause_if_halted(&handle).await.unwrap();
+        session.unpause(&handle).await.unwrap();
+        eventually("both files to verify", || handle.stats().finished).await;
+        assert_eq!(handle.stats().error, None);
+        assert_eq!(std::fs::read(&lost).unwrap(), [9u8; 1024]);
+        session.shutdown().await;
     }
 
     #[tokio::test]

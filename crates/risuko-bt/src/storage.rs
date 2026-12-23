@@ -47,6 +47,8 @@ fn set_executable(path: &Path) -> io::Result<()> {
     ))
 }
 
+pub const KEPT_FILES_CHANGED: &str = "The shared files were changed or moved since the torrent was made. Put them back and resume, or remove the task";
+
 const MAX_OPEN_HANDLES: usize = 64;
 const HANDLE_BUDGET_FLOOR: usize = 8;
 const EVICTION_MARGIN: usize = 16;
@@ -321,11 +323,13 @@ pub struct FilesystemStorage {
     layout: FileSet,
     piece_length: u64,
     allow_existing_files: bool,
+    keep_files: bool,
     owned_files: Arc<Mutex<Vec<bool>>>,
     watch: Arc<FileWatch>,
     handles: Arc<HandleCache>,
     parts_dir: Option<PathBuf>,
     shadowed: Arc<Mutex<Vec<bool>>>,
+    has_selection: std::sync::atomic::AtomicBool,
     shadow_handles: Arc<HandleCache>,
     unsynced: Arc<UnsyncedPaths>,
     quota: HandleQuota,
@@ -361,11 +365,13 @@ impl FilesystemStorage {
             layout,
             piece_length: info.piece_length as u64,
             allow_existing_files: true,
+            keep_files: false,
             owned_files: Arc::new(Mutex::new(vec![false; files])),
             watch: Arc::new(FileWatch::new(files)),
             handles,
             parts_dir: None,
             shadowed: Arc::new(Mutex::new(vec![false; files])),
+            has_selection: std::sync::atomic::AtomicBool::new(false),
             shadow_handles,
             unsynced,
             quota,
@@ -431,6 +437,15 @@ impl FilesystemStorage {
         self.allow_existing_files
     }
 
+    pub fn with_keep_files(mut self, keep: bool) -> Self {
+        self.keep_files = keep;
+        self
+    }
+
+    pub fn keeps_files(&self) -> bool {
+        self.keep_files
+    }
+
     fn shadow_path(&self, idx: usize) -> Option<PathBuf> {
         self.parts_dir.as_ref().map(|dir| dir.join(idx.to_string()))
     }
@@ -446,6 +461,7 @@ impl FilesystemStorage {
         // Exclusive so no in-flight write lands in a real file being rerouted
         let _exclusive = self.io_gate.write().await;
         self.read_cache.invalidate_all();
+        let starting = !self.has_selection.swap(true, Ordering::Relaxed);
         let candidates: Vec<(usize, PathBuf, bool)> = self
             .layout
             .files()
@@ -461,7 +477,13 @@ impl FilesystemStorage {
             candidates
                 .into_iter()
                 .filter(|(idx, path, unselected)| {
-                    !path.exists() && (*unselected || parts_dir.join(idx.to_string()).exists())
+                    let has_part = || parts_dir.join(idx.to_string()).exists();
+                    if path.exists() {
+                        // Our data is in the part file, so this one belongs to someone else
+                        starting && *unselected && has_part()
+                    } else {
+                        *unselected || has_part()
+                    }
                 })
                 .map(|(idx, _, _)| idx)
                 .collect::<Vec<_>>()
@@ -491,6 +513,9 @@ impl FilesystemStorage {
         let Some(shadow_path) = self.shadow_path(idx) else {
             return Ok(());
         };
+        if self.keep_files {
+            return self.return_to_kept_file(idx, shadow_path).await;
+        }
         let file = &self.layout.files()[idx];
         let ranges = boundary_ranges(file.offset, file.length, self.piece_length);
         // Closed before the move, on Windows that can still change the date of the part file
@@ -535,6 +560,28 @@ impl FilesystemStorage {
         self.shadowed.lock()[idx] = false;
         self.queue_evicted_targets(&target);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.remove_part_file(shadow_path).await;
+        Ok(())
+    }
+
+    async fn return_to_kept_file(
+        &self,
+        idx: usize,
+        shadow_path: PathBuf,
+    ) -> Result<(), StorageError> {
+        let path = self.layout.files()[idx].path.clone();
+        let is_back = task::spawn_blocking(move || path.exists()).await;
+        if !is_back.unwrap_or(false) {
+            return Err(StorageError::Io(io::Error::other(KEPT_FILES_CHANGED)));
+        }
+        self.shadow_handles.lock().remove(&idx);
+        self.watch.distrust(idx);
+        self.shadowed.lock()[idx] = false;
+        self.remove_part_file(shadow_path).await;
+        Ok(())
+    }
+
+    async fn remove_part_file(&self, shadow_path: PathBuf) {
         let parts_dir = self.parts_dir.clone();
         let _ = task::spawn_blocking(move || {
             let _ = std::fs::remove_file(&shadow_path);
@@ -547,7 +594,6 @@ impl FilesystemStorage {
             }
         })
         .await;
-        Ok(())
     }
 
     pub fn layout(&self) -> &FileSet {
@@ -555,6 +601,9 @@ impl FilesystemStorage {
     }
 
     pub(crate) async fn files_completed(&self, files: &[usize]) {
+        if self.keep_files {
+            return;
+        }
         let paths: Vec<PathBuf> = files
             .iter()
             .filter_map(|&idx| {
@@ -698,11 +747,11 @@ impl FilesystemStorage {
                 };
                 state.update(disk_stamp(file.as_ref())?);
                 state.update(disk_stamp(part.as_ref())?);
-                // The next start reads the real file as soon as there is one
-                let in_use = if shadowed && file.is_none() {
-                    part
-                } else {
-                    file.filter(|_| !shadowed)
+                // With both there, the next start may read the other one
+                let in_use = match (file, part) {
+                    (Some(file), None) if !shadowed => Some(file),
+                    (None, Some(part)) if shadowed => Some(part),
+                    _ => None,
                 };
                 if picks(idx, in_use.as_ref()) {
                     picked.push(idx);
@@ -836,6 +885,9 @@ impl FilesystemStorage {
     }
 
     async fn handle(&self, idx: usize, write: bool) -> Result<Arc<WatchedFile>, StorageError> {
+        if write && self.keep_files {
+            return Err(StorageError::Io(io::Error::other(KEPT_FILES_CHANGED)));
+        }
         open_cached(
             &self.handles,
             &self.unsynced,
@@ -941,6 +993,9 @@ impl FilesystemStorage {
         only_empty: bool,
         paused: impl Fn() -> bool + Send + 'static,
     ) -> Result<bool, StorageError> {
+        if self.keep_files {
+            return Ok(true);
+        }
         let items: Vec<_> = self
             .layout
             .files()
@@ -1634,6 +1689,40 @@ mod tests {
         storage.promote_file(0).await.unwrap();
         storage.close_handles().await.unwrap();
         assert!(doubtful().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appears_beside_a_part_file_is_left_alone() {
+        let meta = parse_torrent(&build_multi_file_torrent()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let parts = parts_dir_for(&root, "abcd");
+        let open = || FilesystemStorage::new(&meta.info, &root).with_parts_dir(parts.clone());
+        let only_second: HashSet<usize> = [1].into_iter().collect();
+        let first_file = |storage: FilesystemStorage| async move {
+            let mut data = [0u8; 10];
+            storage.read_at(0, &mut data).await.unwrap();
+            storage.write_at(0, &[8; 30]).await.unwrap();
+            data
+        };
+
+        let storage = open();
+        storage.set_selection(Some(&only_second)).await;
+        storage.write_at(0, &[7; 30]).await.unwrap();
+        storage.close_handles().await.unwrap();
+        std::fs::write(root.join("a.txt"), b"not our own").unwrap();
+
+        let storage = open();
+        storage.set_selection(Some(&only_second)).await;
+        assert_eq!(first_file(storage).await, [7; 10]);
+        let theirs = std::fs::read(root.join("a.txt")).unwrap();
+        assert_eq!(theirs, b"not our own");
+
+        // Selected at the start, so its own file is in use whatever is left of the part file
+        let storage = open();
+        assert!(storage.set_selection(None).await.is_empty());
+        storage.set_selection(Some(&only_second)).await;
+        assert_eq!(&first_file(storage).await, b"not our ow");
     }
 
     #[tokio::test]
@@ -3088,6 +3177,30 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "flush refused");
         assert_eq!(ran.load(Ordering::Relaxed), 200);
         assert!(threads.lock().len() <= SYNC_JOBS);
+    }
+
+    #[tokio::test]
+    async fn files_that_must_be_kept_are_neither_resized_nor_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage =
+            FilesystemStorage::new(&flat_torrent(&[10, 10], 10), tmp.path()).with_keep_files(true);
+        let present = storage.layout().files()[0].path.clone();
+        std::fs::write(&present, b"longer than ten").unwrap();
+        storage.preallocate().await.unwrap();
+        assert!(storage.write_at(0, b"new").await.is_err());
+        assert!(storage.write_at(10, b"new").await.is_err());
+        assert_eq!(std::fs::read(&present).unwrap(), b"longer than ten");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_that_must_be_kept_keep_their_mode() {
+        let (_tmp, storage, root) = executable_fixture();
+        storage.preallocate().await.unwrap();
+        storage.write_at(0, &[7u8; 14]).await.unwrap();
+        storage.with_keep_files(true).files_completed(&[1]).await;
+        assert_eq!(mode_of(&root.join("run.sh")) & 0o111, 0);
     }
 
     #[tokio::test]

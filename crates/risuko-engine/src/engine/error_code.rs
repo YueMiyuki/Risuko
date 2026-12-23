@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+use risuko_bt::storage::KEPT_FILES_CHANGED;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorCode(pub u16);
 
@@ -33,6 +35,7 @@ impl ErrorCode {
     pub const TORRENT_NO_SEEDS: Self = Self(501);
     pub const TORRENT_INVALID_FILE: Self = Self(502);
     pub const TORRENT_PIECE_LAYERS_UNAVAILABLE: Self = Self(503);
+    pub const TORRENT_FILES_CHANGED: Self = Self(505);
     pub const ED2K_SERVER_UNREACHABLE: Self = Self(510);
     pub const ED2K_FILE_NOT_FOUND: Self = Self(511);
     pub const M3U8_PARSE_FAILED: Self = Self(520);
@@ -118,6 +121,10 @@ fn has_word(haystack: &str, word: &str) -> bool {
 }
 
 pub fn classify_error(msg: &str, protocol: &str) -> ErrorCode {
+    if msg.contains(KEPT_FILES_CHANGED) {
+        return ErrorCode::TORRENT_FILES_CHANGED;
+    }
+
     let lower = keyword_text(msg);
 
     // The hub's own words come first in the message and may hold any of those below

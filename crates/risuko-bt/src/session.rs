@@ -242,6 +242,7 @@ pub struct AddTorrentOptions {
     pub upload_limit: u64,
     pub known_files: super::resume::KnownFiles,
     pub allow_existing_files: bool,
+    pub keep_files: bool,
 }
 
 impl Default for AddTorrentOptions {
@@ -259,6 +260,7 @@ impl Default for AddTorrentOptions {
             upload_limit: 0,
             known_files: super::resume::KnownFiles::Unchecked,
             allow_existing_files: true,
+            keep_files: false,
         }
     }
 }
@@ -909,6 +911,7 @@ impl Session {
             only_files: opts.only_files,
             known_files: opts.known_files,
             allow_existing_files: opts.allow_existing_files,
+            keep_files: opts.keep_files,
             max_outstanding_per_peer: self.opts.max_outstanding_requests_per_peer,
             max_peers: self.opts.max_peers_per_torrent,
             hash_fail_ban_strikes: self.opts.hash_fail_ban_strikes,

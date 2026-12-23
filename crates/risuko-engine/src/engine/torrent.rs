@@ -542,18 +542,10 @@ impl TorrentEngine {
             .and_then(super::options::json_bool)
             .unwrap_or(true);
 
-        let allow_existing_files = !options
-            .get("risuko-rpc-untrusted")
-            .and_then(super::options::json_bool)
-            .unwrap_or(false)
-            || options
-                .get("risuko-seed-in-place")
-                .and_then(super::options::json_bool)
-                .unwrap_or(false)
-            || options
-                .get("risuko-resumed")
-                .and_then(super::options::json_bool)
-                .unwrap_or(false);
+        let is_on = |key: &str| options.get(key).and_then(super::options::json_bool) == Some(true);
+        let keep_files = is_on("risuko-seed-in-place");
+        let allow_existing_files =
+            !is_on("risuko-rpc-untrusted") || keep_files || is_on("risuko-resumed");
 
         let add_opts = bt::AddTorrentOptions {
             output_folder: Some(dir.to_string()),
@@ -572,6 +564,7 @@ impl TorrentEngine {
             upload_limit: task_limit(options, "max-upload-limit"),
             known_files,
             allow_existing_files,
+            keep_files,
         };
 
         tracing::info!("Adding torrent bytes ({} bytes) to dir={}", data.len(), dir);
