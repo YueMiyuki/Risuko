@@ -1052,6 +1052,7 @@ struct Peer {
     remote_allowed_fast: HashSet<u32>,
     choke_rejected: HashSet<(u32, u32)>,
     reject_backoff: HashMap<u32, Instant>,
+    failed_rest: HashMap<u32, Instant>,
     sent_allowed_fast: HashSet<u32>,
     fast_served: HashMap<u32, u64>,
     leaf_slots: Arc<Semaphore>,
@@ -1164,6 +1165,7 @@ impl Peer {
             remote_allowed_fast: HashSet::new(),
             choke_rejected: HashSet::new(),
             reject_backoff: HashMap::new(),
+            failed_rest: HashMap::new(),
             sent_allowed_fast: HashSet::new(),
             fast_served: HashMap::new(),
             leaf_slots: Arc::new(Semaphore::new(MAX_PEER_QUEUED_LEAF_JOBS)),
@@ -1185,20 +1187,18 @@ impl Peer {
     }
 
     fn back_off_piece(&mut self, index: u32) {
-        let now = Instant::now();
-        if self.reject_backoff.len() >= MAX_CHOKE_REJECTED {
-            self.reject_backoff.retain(|_, until| *until > now);
-        }
-        if self.reject_backoff.len() < MAX_CHOKE_REJECTED {
-            self.reject_backoff
-                .insert(index, now + REJECT_RETRY_BACKOFF);
-        }
+        rest_piece(&mut self.reject_backoff, index, REJECT_RETRY_BACKOFF);
     }
 
-    fn rests_from(&self, index: u32) -> bool {
-        self.reject_backoff
-            .get(&index)
-            .is_some_and(|&until| Instant::now() < until)
+    // Apart from the rejects, which an unchoke forgets
+    fn rest_failed_piece(&mut self, index: u32, rest: Duration) {
+        rest_piece(&mut self.failed_rest, index, rest);
+    }
+
+    fn rests_from(&self, index: u32, now: Instant) -> bool {
+        [&self.reject_backoff, &self.failed_rest]
+            .iter()
+            .any(|rests| rests.get(&index).is_some_and(|&until| now < until))
     }
 
     fn delivers(&self, now: Instant, timeout: Duration) -> bool {
@@ -1224,6 +1224,18 @@ impl Peer {
             }
         }
         self.peer_choking = false;
+        self.choke_rejected.clear();
+        self.reject_backoff.clear();
+    }
+}
+
+fn rest_piece(rests: &mut HashMap<u32, Instant>, index: u32, rest: Duration) {
+    let now = Instant::now();
+    if rests.len() >= MAX_CHOKE_REJECTED {
+        rests.retain(|_, until| *until > now);
+    }
+    if rests.len() < MAX_CHOKE_REJECTED {
+        rests.insert(index, now + rest);
     }
 }
 
@@ -1254,6 +1266,7 @@ struct PendingUploads {
     live_bytes: u64,
     owed: VecDeque<(u32, u32, u32)>,
     turn: Arc<tokio::sync::Mutex<()>>,
+    paid: usize,
 }
 
 impl PendingUploads {
@@ -1411,6 +1424,7 @@ fn differing_sources(failed: &[ChunkDigest], good: &[ChunkDigest]) -> Vec<IpAddr
 }
 
 const QUICK_REFETCHES: usize = 3;
+const MAX_FAILED_REST: Duration = Duration::from_secs(600);
 
 struct CorruptionTracker {
     ban_after: Option<u8>,
@@ -1441,6 +1455,13 @@ impl CorruptionTracker {
         (0..half)
             .map(|i| peers[(*failures * half + i) % peers.len()])
             .collect()
+    }
+
+    // A fixed rest can end before slow peers finish the piece, so a bad one spoils it for ever
+    fn rest_for(&self, piece: u32) -> Duration {
+        let failures = self.failures.get(&piece).copied().unwrap_or(0);
+        let doublings = failures.saturating_sub(QUICK_REFETCHES).min(5) as u32;
+        (REJECT_RETRY_BACKOFF * 2u32.pow(doublings)).min(MAX_FAILED_REST)
     }
 
     fn copies_handle(&self) -> Option<SharedFailedCopies> {
@@ -4179,7 +4200,19 @@ async fn serve_upload(job: UploadJob) {
         // One block per peer books the limiter at a time, so canceled ones use no upload budget
         let _turn = turn.lock().await;
         if !lane.is_closed() && pending.lock().contains(&request_key) {
-            limiter.acquire(piece_frame_cost(length as usize)).await;
+            let cost = piece_frame_cost(length as usize);
+            let prepaid = {
+                let mut pending = pending.lock();
+                let prepaid = pending.paid.min(cost);
+                pending.paid -= prepaid;
+                prepaid
+            };
+            limiter.acquire(cost - prepaid).await;
+            // What was paid for a block canceled during the wait goes to the next one
+            let mut pending = pending.lock();
+            if !pending.contains(&request_key) {
+                pending.paid += cost;
+            }
         }
     }
     if lane.is_closed() {
@@ -4703,8 +4736,6 @@ async fn process_peer_event(
                 }
                 Message::Unchoke => {
                     peer.unchoked();
-                    peer.choke_rejected.clear();
-                    peer.reject_backoff.clear();
                     kick = true;
                 }
                 Message::Interested => {
@@ -4939,8 +4970,9 @@ async fn process_peer_event(
                         }
                         None => {}
                     }
-                    let unwanted =
-                        late && (!piece_tracker.is_useful(vpi) || peer.rests_from(index));
+                    let unwanted = late
+                        && (!piece_tracker.is_useful(vpi)
+                            || peer.rests_from(index, Instant::now()));
                     if piece_tracker.has_local(vpi) || unwanted {
                         kick = true;
                         return kick;
@@ -5397,9 +5429,10 @@ async fn process_verify_result(
         chunk_tracker.reset_piece(vpi);
         reinterest_holders(peers, vr.piece_index);
         let resting = corruption.peers_to_rest(&vr);
+        let rest = corruption.rest_for(vr.piece_index);
         for peer in peers.values_mut() {
             if resting.contains(&peer.addr.ip()) {
-                peer.back_off_piece(vr.piece_index);
+                peer.rest_failed_piece(vr.piece_index, rest);
             }
         }
         None
@@ -7258,10 +7291,7 @@ fn drive_peer_with(
                     };
                     if exhausted.contains(&index)
                         || !bitfield_has(&peer.bitfield, index)
-                        || peer
-                            .reject_backoff
-                            .get(&index)
-                            .is_some_and(|&until| now < until)
+                        || peer.rests_from(index, now)
                     {
                         continue;
                     }
@@ -12686,6 +12716,73 @@ mod tests {
 
         corruption.record_result(&piece_result(true, &[a], None, Vec::new()));
         assert!(corruption.peers_to_rest(&failed(&[a])).is_empty());
+    }
+
+    #[test]
+    fn a_piece_that_keeps_failing_rests_longer_each_time() {
+        let mut corruption = CorruptionTracker::new(None);
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let rest_after_a_failure = |corruption: &mut CorruptionTracker| {
+            corruption.peers_to_rest(&piece_result(false, &[a], None, Vec::new()));
+            corruption.rest_for(3).as_secs()
+        };
+        let rests: Vec<u64> = (0..10)
+            .map(|_| rest_after_a_failure(&mut corruption))
+            .collect();
+        assert_eq!(rests, [20, 20, 20, 40, 80, 160, 320, 600, 600, 600]);
+
+        corruption.record_result(&piece_result(true, &[a], None, Vec::new()));
+        assert_eq!(rest_after_a_failure(&mut corruption), 20);
+    }
+
+    #[tokio::test]
+    async fn a_peer_rests_from_a_failing_piece_longer_than_once_and_through_an_unchoke() {
+        let (mut peers, mut pieces, mut chunks, mut rx) = driven_peer(4);
+        let lengths = *pieces.lengths();
+        let size = lengths.total_length();
+        let info = ValidatedTorrentMetaV1Info {
+            name: "f".into(),
+            piece_length: lengths.piece_length(),
+            pieces: vec![0; 4 * 20],
+            private: false,
+            files: vec![TorrentMetaInfo {
+                path: vec!["f".into()],
+                length: size,
+                padding: false,
+                executable: false,
+            }],
+            single_file_mode: true,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FilesystemStorage::new(&info, tmp.path()));
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(size, size, vec![size])));
+        let mut corruption = CorruptionTracker::new(None);
+        let ip = peers[&1].addr.ip();
+        for _ in 0..4 {
+            process_verify_result(
+                piece_result(false, &[ip], None, Vec::new()),
+                &lengths,
+                &mut pieces,
+                &mut chunks,
+                &mut peers,
+                &storage,
+                &stats,
+                &mut HashMap::new(),
+                &mut corruption,
+                &RwLock::new(BlockList::default()),
+                false,
+            )
+            .await;
+        }
+
+        let peer = peers.get_mut(&1).unwrap();
+        peer.unchoked();
+        assert!(peer.rests_from(3, Instant::now() + REJECT_RETRY_BACKOFF));
+        sent_requests(&mut rx);
+        drive_peer(1, &mut peers, &mut pieces, &mut chunks, &HashSet::new());
+        let mut asked = sent_requests(&mut rx);
+        asked.sort_unstable();
+        assert_eq!(asked, [(0, 0), (1, 0), (2, 0)]);
     }
 
     #[test]
@@ -18257,6 +18354,36 @@ mod tracker_list_tests {
                 "{lane_slots} slots: {:?}",
                 started.elapsed()
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_block_canceled_during_the_limiter_wait_pays_for_the_next_one() {
+        let piece = 64 * 1024;
+        let payload = vec![7u8; piece];
+        let (_tmp, storage, pending, tx, mut rx) = upload_fixture(piece, &payload).await;
+        let stats = Arc::new(Mutex::new(TorrentStats::initial(piece as u64, 0, vec![])));
+        let cost = piece_frame_cost(16384);
+        let slow = Arc::new(RateLimiter::new(cost as u64 / 10));
+        slow.acquire(cost / 10).await;
+        let limiter = Throttle::new(slow, Arc::new(RateLimiter::unlimited()));
+        let mut first = upload_job(&storage, &pending, &tx, &stats, 0, piece as u64);
+        first.limiter = limiter.clone();
+        let started = tokio::time::Instant::now();
+        tokio::spawn(serve_upload(first));
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(pending.lock().remove(&(0, 0, 16384)));
+        for (block, by) in [(1, 12), (2, 22)] {
+            let begin = block * 16384;
+            let mut next = upload_job(&storage, &pending, &tx, &stats, begin, piece as u64);
+            next.limiter = limiter.clone();
+            tokio::spawn(serve_upload(next));
+            let Some(Message::Piece { begin: sent, .. }) = rx.recv().await else {
+                panic!("expected a piece");
+            };
+            let took = started.elapsed().as_secs();
+            assert_eq!(sent, begin);
+            assert!((by - 4..by).contains(&took), "block {block} took {took} s");
         }
     }
 
