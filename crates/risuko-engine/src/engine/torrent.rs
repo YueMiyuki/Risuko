@@ -13,6 +13,7 @@ use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use super::options::TASK_P2P_PROXY_OVERRIDE_KEY;
+use super::torrent_paths::NewTorrentPaths;
 
 pub const DHT_ROUTING_STATE_FILENAME: &str = "dht-routing.state";
 
@@ -166,6 +167,8 @@ struct MagnetMetaCache {
     state: Arc<Mutex<MagnetMetaCacheState>>,
 }
 
+// The dialog that shows the files of a magnet closes right before its download starts
+const UNWATCHED_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
 const MAGNET_META_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAGNET_META_CACHE_MAX: usize = 16;
 
@@ -222,6 +225,7 @@ impl MagnetMetaCache {
                         _ = cancellation.cancelled() => {
                             Err(Arc::<str>::from(MAGNET_ROUTE_CHANGED))
                         }
+                        () = cache.given_up(key, generation, &sender) => return,
                     };
 
                     let result = {
@@ -269,6 +273,28 @@ impl MagnetMetaCache {
         };
 
         Self::await_result(receiver).await
+    }
+
+    async fn given_up(
+        &self,
+        key: [u8; 20],
+        generation: u64,
+        lookup: &watch::Sender<Option<SharedMagnetResult>>,
+    ) {
+        loop {
+            lookup.closed().await;
+            tokio::time::sleep(UNWATCHED_LOOKUP_LIMIT).await;
+            // New callers join under this lock
+            let mut state = self.state.lock().await;
+            if lookup.receiver_count() > 0 {
+                continue;
+            }
+            let entry = state.in_flight.get(&key);
+            if entry.is_some_and(|entry| entry.generation == generation) {
+                state.in_flight.remove(&key);
+            }
+            return;
+        }
     }
 
     async fn route_snapshot(&self) -> (u64, CancellationToken) {
@@ -322,6 +348,20 @@ impl MagnetMetaCache {
 }
 
 type FileDetailsEntry = (Arc<bt::TorrentMeta>, Arc<Vec<TorrentFileInfo>>);
+
+#[derive(Default)]
+struct KnownPeers {
+    initial: Vec<SocketAddr>,
+    from_trackers: Vec<SocketAddr>,
+}
+
+pub(crate) struct FoundMagnet {
+    bytes: Vec<u8>,
+    peers: Vec<SocketAddr>,
+    tracker_peers: Vec<SocketAddr>,
+    was_saved: bool,
+    route: CancellationToken,
+}
 
 #[derive(Clone)]
 pub struct TorrentEngine {
@@ -479,42 +519,72 @@ impl TorrentEngine {
         data: &[u8],
         options: &Map<String, Value>,
     ) -> Result<TorrentHandle, String> {
-        self.add_torrent_bytes_with_peer_sources(
-            data,
-            options,
-            Vec::new(),
-            Vec::new(),
-            None,
-            bt::KnownFiles::Unchecked,
-        )
-        .await
+        self.add_verified_torrent_bytes(data, options, bt::KnownFiles::Unchecked, None)
+            .await
     }
 
-    pub async fn add_verified_torrent_bytes(
+    pub(crate) async fn add_verified_torrent_bytes(
         &self,
         data: &[u8],
         options: &Map<String, Value>,
         known_files: bt::KnownFiles,
+        paths: Option<&mut NewTorrentPaths>,
     ) -> Result<TorrentHandle, String> {
-        self.add_torrent_bytes_with_peer_sources(
-            data,
+        let meta = parse_torrent_file(data)?;
+        self.add_known_torrent(meta, options, known_files, paths)
+            .await
+    }
+
+    pub(crate) async fn add_known_torrent(
+        &self,
+        meta: bt::TorrentMeta,
+        options: &Map<String, Value>,
+        known_files: bt::KnownFiles,
+        paths: Option<&mut NewTorrentPaths>,
+    ) -> Result<TorrentHandle, String> {
+        self.add_torrent_with_peer_sources(
+            meta,
             options,
-            Vec::new(),
-            Vec::new(),
+            KnownPeers::default(),
             None,
             known_files,
+            paths,
         )
         .await
     }
 
-    async fn add_torrent_bytes_with_peer_sources(
+    pub(crate) fn loaded_metadata(&self, info_hash: &str) -> Option<Arc<bt::TorrentMeta>> {
+        let hash = info_hash.parse().ok()?;
+        let handle = self
+            .session
+            .as_ref()?
+            .get(bt::TorrentIdOrHash::Hash(hash))?;
+        handle.metadata.load_full()
+    }
+
+    pub(crate) async fn check_paths(
         &self,
-        data: &[u8],
+        meta: &bt::TorrentMeta,
         options: &Map<String, Value>,
-        initial_peers: Vec<std::net::SocketAddr>,
-        initial_tracker_peers: Vec<std::net::SocketAddr>,
+        paths: &mut NewTorrentPaths,
+    ) -> Result<(), String> {
+        let selectable = meta.info.selectable_file_indices();
+        let (only_files, _) = initial_file_selection(options, None, Some(&selectable));
+        let dir = options
+            .get("dir")
+            .and_then(Value::as_str)
+            .map_or(self.output_dir.as_path(), Path::new);
+        let root = bt::torrent_root(&meta.info, dir, in_subfolder(options));
+        paths.check(self, meta, &root, only_files.as_deref()).await
+    }
+    async fn add_torrent_with_peer_sources(
+        &self,
+        meta: bt::TorrentMeta,
+        options: &Map<String, Value>,
+        peers: KnownPeers,
         magnet_select: Option<&[usize]>,
         known_files: bt::KnownFiles,
+        paths: Option<&mut NewTorrentPaths>,
     ) -> Result<TorrentHandle, String> {
         let session = self.get_session()?;
 
@@ -523,24 +593,16 @@ impl TorrentEngine {
             .and_then(|v| v.as_str())
             .unwrap_or(self.output_dir.to_str().unwrap_or("."));
 
-        let parsed = bt::parse_torrent(data);
-        let trackers =
-            Self::extra_trackers(options, parsed.as_ref().is_ok_and(|meta| meta.info.private));
+        let trackers = Self::extra_trackers(options, meta.info.private);
         let task_p2p_proxy = p2p_proxy_from_options(options)?;
         let task_p2p_proxy_is_override = options
             .get(TASK_P2P_PROXY_OVERRIDE_KEY)
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let selectable = parsed
-            .as_ref()
-            .ok()
-            .map(|meta| meta.info.selectable_file_indices());
+        let selectable = meta.info.selectable_file_indices();
         let (only_files, adopted_select_file) =
-            initial_file_selection(options, magnet_select, selectable.as_deref());
-        let create_subfolder = options
-            .get("bt-create-subfolder")
-            .and_then(super::options::json_bool)
-            .unwrap_or(true);
+            initial_file_selection(options, magnet_select, Some(&selectable));
+        let create_subfolder = in_subfolder(options);
 
         let is_on = |key: &str| options.get(key).and_then(super::options::json_bool) == Some(true);
         let keep_files = is_on("risuko-seed-in-place");
@@ -556,8 +618,8 @@ impl TorrentEngine {
             },
             only_files,
             create_subfolder,
-            initial_peers,
-            initial_tracker_peers,
+            initial_peers: peers.initial,
+            initial_tracker_peers: peers.from_trackers,
             p2p_proxy: task_p2p_proxy,
             p2p_proxy_is_task_override: task_p2p_proxy_is_override,
             download_limit: task_limit(options, "max-download-limit"),
@@ -567,9 +629,14 @@ impl TorrentEngine {
             keep_files,
         };
 
-        tracing::info!("Adding torrent bytes ({} bytes) to dir={}", data.len(), dir);
+        tracing::info!("Adding torrent {} to dir={dir}", meta.info_hash.to_hex());
 
-        let meta = parsed.map_err(|e| format!("Failed to add torrent: parse torrent: {e}"))?;
+        if let Some(paths) = paths {
+            let root = bt::torrent_root(&meta.info, Path::new(dir), create_subfolder);
+            paths
+                .check(self, &meta, &root, add_opts.only_files.as_deref())
+                .await?;
+        }
         let response = session
             .add_from_meta(meta, add_opts)
             .await
@@ -588,42 +655,23 @@ impl TorrentEngine {
         Ok(handle)
     }
 
-    pub async fn resolve_and_add_magnet_at_generation(
+    pub async fn magnet_route_generation(&self) -> u64 {
+        self.magnet_cache.route_snapshot().await.0
+    }
+
+    pub(crate) async fn find_magnet(
         &self,
         magnet_uri: &str,
         options: &Map<String, Value>,
         timeout_secs: u64,
         expected_generation: u64,
-        known_files: bt::KnownFiles,
-    ) -> Result<TorrentHandle, String> {
-        let cancellation = self
+    ) -> Result<FoundMagnet, String> {
+        let route = self
             .magnet_cache
             .route_snapshot_for(expected_generation)
             .await?;
-        self.resolve_and_add_magnet_with_cancellation(
-            magnet_uri,
-            options,
-            timeout_secs,
-            cancellation,
-            known_files,
-        )
-        .await
-    }
-
-    pub async fn magnet_route_generation(&self) -> u64 {
-        self.magnet_cache.route_snapshot().await.0
-    }
-
-    async fn resolve_and_add_magnet_with_cancellation(
-        &self,
-        magnet_uri: &str,
-        options: &Map<String, Value>,
-        timeout_secs: u64,
-        cancellation: CancellationToken,
-        known_files: bt::KnownFiles,
-    ) -> Result<TorrentHandle, String> {
         let saved = load_saved_torrent_metadata(magnet_uri, options, &self.output_dir).await;
-        let loaded = saved.is_some();
+        let was_saved = saved.is_some();
         let (bytes, peers, tracker_peers) = match saved {
             Some(bytes) => (bytes, Vec::new(), Vec::new()),
             None => {
@@ -631,22 +679,46 @@ impl TorrentEngine {
                     magnet_uri,
                     options,
                     timeout_secs,
-                    cancellation.clone(),
+                    route.clone(),
                 )
                 .await?
             }
         };
+        Ok(FoundMagnet {
+            bytes,
+            peers,
+            tracker_peers,
+            was_saved,
+            route,
+        })
+    }
 
-        if cancellation.is_cancelled() {
+    pub(crate) async fn add_found_magnet(
+        &self,
+        magnet_uri: &str,
+        options: &Map<String, Value>,
+        found: FoundMagnet,
+        known_files: bt::KnownFiles,
+        paths: Option<&mut NewTorrentPaths>,
+    ) -> Result<TorrentHandle, String> {
+        let FoundMagnet {
+            bytes,
+            peers,
+            tracker_peers,
+            was_saved,
+            route,
+        } = found;
+        if route.is_cancelled() {
             return Err(MAGNET_ROUTE_CHANGED.to_string());
         }
 
-        if !loaded {
-            save_torrent_metadata_if_enabled(&bytes, options, &self.output_dir).await;
-        }
-
-        if cancellation.is_cancelled() {
-            return Err(MAGNET_ROUTE_CHANGED.to_string());
+        if !was_saved {
+            // Not waited for, since other torrents cannot be added until this one is
+            drop(save_torrent_metadata_if_enabled(
+                &bytes,
+                options,
+                &self.output_dir,
+            ));
         }
 
         tracing::info!(
@@ -654,23 +726,26 @@ impl TorrentEngine {
             peers.len()
         );
         let _route_guard = self.p2p_route_lock.lock().await;
-        if cancellation.is_cancelled() {
+        if route.is_cancelled() {
             return Err(MAGNET_ROUTE_CHANGED.to_string());
         }
         let meta = bt::parse_torrent(&bytes)
             .map_err(|e| format!("Failed to parse resolved metadata: {e}"))?;
-        let (initial_peers, tracker_peers) =
+        let (initial, from_trackers) =
             bt::split_initial_peer_sources(meta.info.private, peers, tracker_peers);
         let magnet_select = bt::Magnet::parse(magnet_uri)
             .ok()
             .and_then(|magnet| magnet.select_only);
-        self.add_torrent_bytes_with_peer_sources(
-            &bytes,
+        self.add_torrent_with_peer_sources(
+            meta,
             options,
-            initial_peers,
-            tracker_peers,
+            KnownPeers {
+                initial,
+                from_trackers,
+            },
             magnet_select.as_deref(),
             known_files,
+            paths,
         )
         .await
     }
@@ -1076,6 +1151,10 @@ impl TorrentEngine {
     }
 }
 
+pub(crate) fn parse_torrent_file(data: &[u8]) -> Result<bt::TorrentMeta, String> {
+    bt::parse_torrent(data).map_err(|e| format!("Failed to add torrent: parse torrent: {e}"))
+}
+
 fn extract_handle(response: bt::AddTorrentResponse) -> Result<TorrentHandle, String> {
     let already_managed = matches!(response, bt::AddTorrentResponse::AlreadyManaged(..));
     match response {
@@ -1100,15 +1179,7 @@ pub fn adopt_stripped_v2_layout(meta: &bt::TorrentMeta, options: &Map<String, Va
     let Some(dir) = options.get("dir").and_then(Value::as_str) else {
         return 0;
     };
-    let root = if options
-        .get("bt-create-subfolder")
-        .and_then(super::options::json_bool)
-        .unwrap_or(true)
-    {
-        Path::new(dir).join(disk_component(&info.name))
-    } else {
-        PathBuf::from(dir)
-    };
+    let root = bt::torrent_root(info, Path::new(dir), in_subfolder(options));
     let mut stripped = info.clone();
     for file in &mut stripped.files {
         if file.path.len() > 1 && file.path[0] == info.name {
@@ -1160,11 +1231,7 @@ pub fn adopt_legacy_disk_names(meta: &bt::TorrentMeta, options: &Map<String, Val
     let Some(dir) = options.get("dir").and_then(Value::as_str).map(Path::new) else {
         return 0;
     };
-    let in_subfolder = !info.single_file_mode
-        && options
-            .get("bt-create-subfolder")
-            .and_then(super::options::json_bool)
-            .unwrap_or(true);
+    let in_subfolder = !info.single_file_mode && in_subfolder(options);
     let (root, legacy_root) = if in_subfolder {
         (
             dir.join(&*fs_component(&info.name)),
@@ -1246,6 +1313,13 @@ fn extract_file_details(info: &bt::ValidatedTorrentMetaV1Info) -> Vec<TorrentFil
             length: d.len,
         })
         .collect()
+}
+
+fn in_subfolder(options: &Map<String, Value>) -> bool {
+    options
+        .get("bt-create-subfolder")
+        .and_then(super::options::json_bool)
+        .unwrap_or(true)
 }
 
 fn initial_file_selection(
@@ -1609,24 +1683,26 @@ async fn load_saved_torrent_metadata(
     None
 }
 
-async fn save_torrent_metadata_if_enabled(
+fn save_torrent_metadata_if_enabled(
     bytes: &[u8],
     options: &Map<String, Value>,
     output_dir: &Path,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     let save_metadata = options
         .get("bt-save-metadata")
         .and_then(super::options::json_bool)
         .unwrap_or(false);
     if !save_metadata {
-        return;
+        return None;
     }
     let dir = options
         .get("dir")
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| output_dir.to_str().unwrap_or("."));
-    if let Ok(meta) = bt::parse_torrent(bytes) {
-        let path = Path::new(dir).join(format!("{}.torrent", meta.info_hash.to_hex()));
+    let meta = bt::parse_torrent(bytes).ok()?;
+    let path = Path::new(dir).join(format!("{}.torrent", meta.info_hash.to_hex()));
+    let bytes = bytes.to_vec();
+    Some(tokio::spawn(async move {
         if let Some(parent) = path.parent() {
             if let Err(e) = tokio::fs::create_dir_all(parent).await {
                 tracing::warn!("Failed to create metadata dir {}: {}", parent.display(), e);
@@ -1640,7 +1716,7 @@ async fn save_torrent_metadata_if_enabled(
                 e
             ),
         }
-    }
+    }))
 }
 
 fn encryption_policy_from_str(s: Option<&str>) -> bt::EncryptionPolicy {
@@ -1929,7 +2005,10 @@ mod tests {
         assert!(meta.info_hash_v2.is_some());
         let dir = tempfile::tempdir().unwrap();
         let options = saved_metadata_options(dir.path());
-        save_torrent_metadata_if_enabled(&bytes, &options, dir.path()).await;
+        save_torrent_metadata_if_enabled(&bytes, &options, dir.path())
+            .unwrap()
+            .await
+            .unwrap();
 
         let magnet = format!(
             "magnet:?xt=urn:btmh:1220{}",
@@ -1937,6 +2016,43 @@ mod tests {
         );
         let loaded = load_saved_torrent_metadata(&magnet, &options, dir.path()).await;
         assert_eq!(loaded.as_deref(), Some(bytes.as_slice()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_found_magnet_does_not_wait_until_its_details_are_saved() {
+        let bytes = v1_torrent("pack", &[(&["a.bin"], &[7u8; 100])]);
+        let hash = bt::parse_torrent(&bytes).unwrap().info_hash.to_hex();
+        let dir = tempfile::tempdir().unwrap();
+        let options = saved_metadata_options(dir.path());
+        let tuning = BtTuning {
+            enable_upnp: Some(false),
+            enable_lsd: Some(false),
+            ..Default::default()
+        };
+        let mut engine = TorrentEngine::new_with_tuning(dir.path(), tuning)
+            .await
+            .unwrap();
+        // Writing to it hangs until somebody reads it
+        let slow = dir.path().join(format!("{hash}.torrent"));
+        let made = std::process::Command::new("mkfifo").arg(&slow).status();
+        assert!(made.unwrap().success());
+
+        let found = FoundMagnet {
+            bytes: bytes.clone(),
+            peers: Vec::new(),
+            tracker_peers: Vec::new(),
+            was_saved: false,
+            route: CancellationToken::new(),
+        };
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        let unchecked = bt::KnownFiles::Unchecked;
+        let added = engine.add_found_magnet(&magnet, &options, found, unchecked, None);
+        let added = tokio::time::timeout(Duration::from_secs(10), added).await;
+
+        assert_eq!(tokio::fs::read(&slow).await.unwrap(), bytes);
+        added.expect("waited for the drive").unwrap();
+        engine.shutdown(|_| false).await;
     }
 
     #[tokio::test]
@@ -2180,6 +2296,33 @@ mod tests {
             .unwrap();
         assert_eq!(cached.bytes.as_ref(), &[42]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_magnet_lookup_ends_once_nobody_waits_for_it() {
+        let cache = MagnetMetaCache::default();
+        let key = [5; 20];
+        for joined in [false, true] {
+            let ended = CancellationToken::new();
+            let running = ended.clone().drop_guard();
+            let lookup = cache.get_or_resolve(key, move || async move {
+                let _running = running;
+                tokio::time::sleep(Duration::from_secs(50)).await;
+                Ok(resolved_meta(1))
+            });
+            let given_up = tokio::time::timeout(Duration::from_secs(1), lookup).await;
+            assert!(given_up.is_err());
+            if joined {
+                tokio::time::sleep(UNWATCHED_LOOKUP_LIMIT / 2).await;
+                let again = cache.get_or_resolve(key, || async { Ok(resolved_meta(2)) });
+                assert_eq!(again.await.unwrap().bytes.as_ref(), &[1]);
+            } else {
+                assert!(!ended.is_cancelled());
+                tokio::time::sleep(UNWATCHED_LOOKUP_LIMIT * 2).await;
+                assert!(ended.is_cancelled());
+                assert!(cache.state.lock().await.in_flight.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

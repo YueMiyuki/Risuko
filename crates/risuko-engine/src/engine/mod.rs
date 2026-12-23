@@ -28,6 +28,7 @@ pub(crate) mod ssh_known_hosts;
 pub mod stats;
 pub mod task;
 pub mod torrent;
+pub(crate) mod torrent_paths;
 pub mod upload;
 pub(crate) mod uri_selector;
 pub mod usenet;

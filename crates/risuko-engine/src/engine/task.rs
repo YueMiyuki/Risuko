@@ -485,6 +485,8 @@ pub struct DownloadTask {
     pub bt_resume: Option<TaskResumeRecord>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub bt_files_initialized: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bt_paths_unchecked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bt_flush_failed_boot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,10 +595,6 @@ impl DownloadTask {
             .map_or_else(Default::default, risuko_bt::KnownFiles::Resumed)
     }
 
-    pub(crate) fn has_known_files(&self) -> bool {
-        !self.bt_file_stamps.is_empty() || self.bt_resume.is_some()
-    }
-
     pub(crate) fn forget_known_files(&mut self) {
         self.bt_file_stamps.clear();
         self.bt_resume = None;
@@ -604,6 +602,10 @@ impl DownloadTask {
 
     pub(crate) fn has_initialized_bt_files(&self) -> bool {
         self.bt_files_initialized || self.completed_length > 0 || !self.bt_file_stamps.is_empty()
+    }
+
+    pub(crate) fn needs_path_check(&self) -> bool {
+        self.bt_paths_unchecked || !self.has_initialized_bt_files()
     }
 
     pub fn new_http(
@@ -1739,7 +1741,6 @@ mod tests {
                 pieces: pieces.into(),
                 disk_state,
             });
-            assert!(restored.has_known_files());
             assert_eq!(restored.known_files(), KnownFiles::Unchecked);
         }
     }

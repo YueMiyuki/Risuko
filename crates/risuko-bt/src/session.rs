@@ -265,6 +265,18 @@ impl Default for AddTorrentOptions {
     }
 }
 
+pub fn torrent_root(
+    info: &super::core::metainfo::ValidatedTorrentMetaV1Info,
+    dir: &std::path::Path,
+    create_subfolder: bool,
+) -> PathBuf {
+    if info.single_file_mode || !create_subfolder {
+        dir.to_path_buf()
+    } else {
+        dir.join(&*super::core::metainfo::fs_component(&info.name))
+    }
+}
+
 pub fn split_initial_peer_sources(
     private_torrent: bool,
     peers: Vec<SocketAddr>,
@@ -860,11 +872,7 @@ impl Session {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.output_dir.clone());
         let create_subfolder = opts.create_subfolder;
-        let root_dir = if info.single_file_mode || !create_subfolder {
-            root_dir
-        } else {
-            root_dir.join(&*super::core::metainfo::fs_component(&info.name))
-        };
+        let root_dir = torrent_root(&info, &root_dir, create_subfolder);
 
         let lengths = Lengths::new(info.total_length(), info.piece_length)
             .map_err(|e| format!("bad lengths: {e}"))?;

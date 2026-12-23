@@ -38,7 +38,7 @@ pub use core::{Id20, Magnet};
 pub use peer::EncryptionPolicy;
 pub use resume::{KnownFiles, ResumeRecord};
 pub use session::{
-    split_initial_peer_sources, AddTorrent, AddTorrentOptions, AddTorrentResponse, ListenerOptions,
-    Session, SessionOptions,
+    split_initial_peer_sources, torrent_root, AddTorrent, AddTorrentOptions, AddTorrentResponse,
+    ListenerOptions, Session, SessionOptions,
 };
 pub use torrent::{ManagedTorrent, PeerSnapshot, TorrentStats};
