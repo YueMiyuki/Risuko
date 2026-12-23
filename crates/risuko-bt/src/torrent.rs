@@ -1921,13 +1921,13 @@ async fn torrent_loop(
                         &storage,
                         &lengths,
                         &known,
-                        hold,
+                        hold.clone(),
                         scan_tx,
                     )
                     .await;
                 }
             }
-            let prepared = prepare_files(&storage, &selection, complete).await;
+            let prepared = prepare_files(&storage, &selection, complete, hold).await;
             drop(open);
             prepared
         })
@@ -2721,8 +2721,10 @@ async fn torrent_loop(
                                 scan_rx = Some(rx);
                                 let storage = Arc::clone(&storage);
                                 let selection = Arc::clone(&selection);
+                                let hold = scan_hold.subscribe();
                                 scan_task = Some(tokio::spawn(async move {
-                                    let prepared = prepare_files(&storage, &selection, false).await;
+                                    let prepared =
+                                        prepare_files(&storage, &selection, false, hold).await;
                                     drop(tx);
                                     prepared
                                 }));
@@ -3460,8 +3462,18 @@ async fn restart_verification(
     let selection = Arc::clone(selection);
     *scan_task = Some(tokio::spawn(async move {
         let open = tx.clone();
-        scan_existing_pieces(&SCAN_BUDGET, &verifier, &storage, &lengths, &[], hold, tx).await;
-        let prepared = prepare_files(&storage, &selection, false).await;
+        let scan_hold = hold.clone();
+        scan_existing_pieces(
+            &SCAN_BUDGET,
+            &verifier,
+            &storage,
+            &lengths,
+            &[],
+            scan_hold,
+            tx,
+        )
+        .await;
+        let prepared = prepare_files(&storage, &selection, false, hold).await;
         drop(open);
         prepared
     }));
@@ -3473,12 +3485,20 @@ async fn prepare_files(
     storage: &FilesystemStorage,
     selection: &Mutex<Option<HashSet<usize>>>,
     only_empty: bool,
+    mut hold: watch::Receiver<bool>,
 ) -> Prepared {
-    let selected = selection.lock().clone();
-    let result = storage
-        .preallocate_selected(selected.as_ref(), only_empty)
-        .await;
-    (selected, result)
+    loop {
+        let selected = selection.lock().clone();
+        let watched = hold.clone();
+        let paused = move || *watched.borrow();
+        let result = storage
+            .preallocate_selected(selected.as_ref(), only_empty, paused)
+            .await;
+        match result {
+            Ok(false) if hold.wait_for(|held| !*held).await.is_ok() => {}
+            result => return (selected, result.map(drop)),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -18848,6 +18868,30 @@ mod tracker_list_tests {
 
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!tmp.path().join("f0").exists());
+        session.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pausing_stops_the_preparation_until_resumed() {
+        use crate::storage::HOLD_PREPARE_UNDER;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = quiet_session(tmp.path()).await;
+        HOLD_PREPARE_UNDER.lock().push(tmp.path().to_path_buf());
+        let meta = files_torrent(&[&[1u8; 100]], 1024);
+        let (_, handle) = add_flat(&session, meta, Default::default()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        session.pause(&handle).await.unwrap();
+        HOLD_PREPARE_UNDER.lock().retain(|dir| dir != tmp.path());
+
+        let file = tmp.path().join("f0");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!file.exists());
+
+        session.unpause(&handle).await.unwrap();
+        eventually("the file to be prepared", || {
+            std::fs::metadata(&file).is_ok_and(|m| m.len() == 100)
+        })
+        .await;
         session.shutdown().await;
     }
 

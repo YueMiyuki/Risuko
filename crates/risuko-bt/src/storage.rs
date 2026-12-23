@@ -924,7 +924,9 @@ impl FilesystemStorage {
 
     #[cfg(test)]
     pub async fn preallocate(&self) -> Result<(), StorageError> {
-        self.preallocate_selected(None, false).await
+        self.preallocate_selected(None, false, || false)
+            .await
+            .map(drop)
     }
 
     // Aborting the task that prepares does not stop its blocking job, this does
@@ -937,7 +939,8 @@ impl FilesystemStorage {
         &self,
         selected: Option<&std::collections::HashSet<usize>>,
         only_empty: bool,
-    ) -> Result<(), StorageError> {
+        paused: impl Fn() -> bool + Send + 'static,
+    ) -> Result<bool, StorageError> {
         let items: Vec<_> = self
             .layout
             .files()
@@ -957,7 +960,7 @@ impl FilesystemStorage {
             })
             .collect();
         if items.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let root = self.layout.root().to_path_buf();
         let allow_existing = self.allow_existing_files;
@@ -967,8 +970,14 @@ impl FilesystemStorage {
         let epoch = Arc::clone(&self.prepare_epoch);
         let watch = Arc::clone(&self.watch);
         let started = epoch.load(Ordering::SeqCst);
-        task::spawn_blocking(move || -> io::Result<()> {
-            let stopped = || epoch.load(Ordering::SeqCst) != started;
+        let finished = task::spawn_blocking(move || -> io::Result<bool> {
+            // Remembered, a resume right after a stop must not make the rest look prepared
+            let interrupted = std::cell::Cell::new(false);
+            let stopped = || {
+                let stop = paused() || epoch.load(Ordering::SeqCst) != started;
+                interrupted.set(interrupted.get() || stop);
+                stop
+            };
             let mut created_dirs: std::collections::HashSet<std::path::PathBuf> =
                 std::collections::HashSet::new();
             // Bounded so a failing test cannot leave this blocking thread spinning
@@ -1031,11 +1040,11 @@ impl FilesystemStorage {
                     }
                 }
             }
-            Ok(())
+            Ok(!interrupted.get())
         })
         .await
         .map_err(|e| io::Error::other(e.to_string()))??;
-        Ok(())
+        Ok(finished)
     }
 
     #[cfg(test)]
@@ -3085,9 +3094,29 @@ mod tests {
     async fn preparing_only_empty_files_leaves_the_others_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let storage = FilesystemStorage::new(&flat_torrent(&[10, 0], 16), tmp.path());
-        storage.preallocate_selected(None, true).await.unwrap();
+        storage
+            .preallocate_selected(None, true, || false)
+            .await
+            .unwrap();
         assert!(tmp.path().join("f1").exists());
         assert!(!tmp.path().join("f0").exists());
+    }
+
+    #[tokio::test]
+    async fn a_pause_between_two_steps_leaves_the_preparation_unfinished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let torrent = flat_torrent(&[2 * GROW_STEP, 10], 1 << 24);
+        let storage = FilesystemStorage::new(&torrent, tmp.path());
+        let len = |name: &str| std::fs::metadata(tmp.path().join(name)).unwrap().len();
+        let asked = AtomicUsize::new(0);
+        let paused_once = move || asked.fetch_add(1, Ordering::Relaxed) == 3;
+        let finished = storage.preallocate_selected(None, false, paused_once).await;
+        assert!(!finished.unwrap());
+        assert_eq!((len("f0"), len("f1")), (GROW_STEP, 10));
+
+        let finished = storage.preallocate_selected(None, false, || false).await;
+        assert!(finished.unwrap());
+        assert_eq!((len("f0"), len("f1")), (2 * GROW_STEP, 10));
     }
 
     #[tokio::test]
