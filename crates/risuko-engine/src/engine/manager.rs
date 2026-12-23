@@ -20,7 +20,7 @@ use super::events::{EngineEvent, EventBroadcaster};
 use super::http;
 use super::media;
 use super::options::{json_bool, parse_seed_ratio, parse_seed_time, EngineOptions, SeedGoal};
-use super::part_claim::{claim_part, PartClaim, RESERVED_PARTS_OPTION};
+use super::part_claim::{claim_part, DeletedTasks, PartClaim, UsedPaths, RESERVED_PARTS_OPTION};
 use super::routing::{resolve_routing, strip_part_suffix, TaskRoutingRule};
 use super::session::SessionManager;
 use super::speed_limiter::{parse_speed_limit, SpeedLimiter};
@@ -3102,30 +3102,22 @@ impl TaskManager {
         self.enqueue(task).await
     }
 
-    pub async fn paths_of_other_unfinished_tasks(&self, exclude_gids: &[String]) -> Vec<String> {
-        let exclude: HashSet<&str> = exclude_gids.iter().map(String::as_str).collect();
-        let tasks = self.tasks.read().await;
-        tasks
-            .iter()
-            .filter(|t| {
-                !exclude.contains(t.gid.as_str())
-                    && !matches!(
-                        t.status,
-                        TaskStatus::Complete | TaskStatus::Error | TaskStatus::Removed
-                    )
-            })
-            .flat_map(|t| t.files.iter())
-            .map(|f| f.path.trim())
-            .filter(|path| !path.is_empty())
-            .map(str::to_string)
-            .collect()
+    pub async fn paths_still_used(&self, deleted: &DeletedTasks) -> UsedPaths {
+        deleted.paths_still_used(&self.tasks.read().await)
     }
 
     #[cfg(test)]
     async fn is_path_claimed_by_other_task(&self, exclude_gid: &str, path: &Path) -> bool {
-        let others = self
-            .paths_of_other_unfinished_tasks(&[exclude_gid.to_string()])
-            .await;
+        let deleted = DeletedTasks {
+            gids: vec![exclude_gid.to_string()],
+            downloads: vec![super::part_claim::DeletedDownload {
+                replaces_files: true,
+                created_at: 0,
+                info_hash: None,
+                paths: vec![path.to_string_lossy().into_owned()],
+            }],
+        };
+        let others = self.paths_still_used(&deleted).await;
         super::part_claim::PathClaims::new(others).claims(path)
     }
 
@@ -9089,6 +9081,7 @@ mod tests {
         assert_eq!(metalink_file_concurrency(&o), 1);
     }
 
+    use super::super::part_claim::DeletedDownload;
     use super::*;
     use base64::Engine as _;
 
@@ -17401,6 +17394,7 @@ mod tests {
         let sub = dir.path().join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         let mut task = make_task("owner", TaskStatus::Active);
+        task.kind = TaskKind::Torrent;
         task.files = vec![DownloadFile {
             index: "1".into(),
             path: format!("{}/./Report.bin.part", sub.display()),
@@ -17431,6 +17425,95 @@ mod tests {
                 .await,
             cfg!(any(target_os = "macos", windows))
         );
+    }
+
+    #[tokio::test]
+    async fn stopped_tasks_keep_their_files_when_another_one_is_deleted() {
+        let listed = |gid: &str, created_at, status, hash: Option<&str>, files: &[(&str, &str)]| {
+            let mut task = make_task(gid, status);
+            task.created_at = created_at;
+            if hash.is_some() {
+                task.kind = TaskKind::Torrent;
+            }
+            task.info_hash = hash.map(str::to_string);
+            task.completed_length = 1;
+            let file = task.files[0].clone();
+            task.files = files
+                .iter()
+                .map(|&(path, selected)| DownloadFile {
+                    path: path.into(),
+                    selected: selected.into(),
+                    ..file.clone()
+                })
+                .collect();
+            task
+        };
+        let one = |created_at, status, hash: Option<&str>, path: &str| {
+            listed(path, created_at, status, hash, &[(path, "true")])
+        };
+        use TaskStatus::{Complete, Error, Paused, Removed};
+        let several = [
+            ("/dl/Pack/done", "true"),
+            ("/dl/Pack/skipped", "false"),
+            ("/dl/Elsewhere/done", "true"),
+        ];
+        let mut never_started = one(5, Error, Some("e1"), "/dl/Pack/never-started");
+        never_started.completed_length = 0;
+        let mut failed_link = one(5, Error, None, "/dl/newer.bin");
+        failed_link.completed_length = 0;
+        let mgr = make_test_manager(vec![
+            one(5, Complete, Some("a1"), "/dl/Pack/deleted"),
+            listed("complete", 5, Complete, Some("b1"), &several),
+            one(5, Error, Some("c1"), "/dl/Pack/failed"),
+            one(5, Paused, Some("a1"), "/dl/Pack/cross-seeded"),
+            one(5, Complete, Some("d1"), "/dl/Pack/shared"),
+            never_started,
+            one(15, Removed, None, "/dl/Pack/removed"),
+            one(5, Complete, None, "/dl/report.pdf"),
+            one(5, Error, None, "/dl/half.pdf"),
+            failed_link,
+            one(15, Complete, None, "/dl/newer.bin"),
+            one(5, Complete, None, "/dl/again.bin"),
+        ]);
+
+        let gone = |replaces_files, hash: Option<&str>, paths: &[&str]| DeletedDownload {
+            replaces_files,
+            created_at: 10,
+            info_hash: hash.map(str::to_string),
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+        };
+        let pack = ["/dl/Pack/deleted", "/dl/Pack/shared", "/dl/Pack"];
+        let mut used = mgr
+            .paths_still_used(&DeletedTasks {
+                gids: vec!["deleted".into()],
+                downloads: vec![
+                    gone(true, Some("A1"), &pack),
+                    gone(
+                        true,
+                        None,
+                        &["/dl/report.pdf", "/dl/newer.bin", "/dl/half.pdf"],
+                    ),
+                    gone(false, None, &["/dl/again.bin"]),
+                ],
+            })
+            .await;
+
+        used.finished.sort();
+        used.unfinished.sort();
+        assert_eq!(
+            used.finished,
+            [
+                "/dl/Pack/done",
+                "/dl/Pack/shared",
+                "/dl/again.bin",
+                "/dl/newer.bin",
+            ]
+        );
+        assert_eq!(
+            used.unfinished,
+            ["/dl/Pack/cross-seeded", "/dl/Pack/failed"]
+        );
+        assert_eq!(used.parts, ["/dl/half.pdf"]);
     }
 
     #[tokio::test]

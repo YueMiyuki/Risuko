@@ -49,8 +49,11 @@ pub(crate) mod gnutella;
 mod p2p_tests;
 
 pub use headless_policy::{is_permanent_error, task_path_from_status};
-pub use part_claim::{is_part_claimed, PathClaims};
+pub use part_claim::{is_part_claimed, DeletedDownload, DeletedTasks, PathClaims, UsedPaths};
 pub use session::SESSION_FILENAME;
+pub use usenet_pipeline::{
+    partial_path as usenet_partial_path, resume_sidecar_path as usenet_resume_path,
+};
 
 pub const USER_AGENT: &str = concat!("Risuko/", env!("CARGO_PKG_VERSION"));
 

@@ -3202,12 +3202,25 @@ async fn save_after_add(mgr: &engine::manager::TaskManager) {
     }
 }
 
+struct CleanupTarget {
+    path: String,
+    owns_final_name: bool,
+}
+
 struct FileCleanup {
+    replaces_files: bool,
+    created_at: u64,
+    info_hash: Option<String>,
     sidecars: Vec<PathBuf>,
-    targets: Vec<String>,
-    allow_clean: bool,
+    targets: Vec<CleanupTarget>,
+    usenet_files: Vec<PathBuf>,
     root_folder: Option<String>,
     empty_subdirs: Vec<PathBuf>,
+}
+
+fn has_all_bytes(file: &Value) -> bool {
+    let length = parse_u64(file.get("length"));
+    length > 0 && parse_u64(file.get("completedLength")) >= length
 }
 
 fn plan_file_cleanup(t: Value) -> FileCleanup {
@@ -3215,11 +3228,16 @@ fn plan_file_cleanup(t: Value) -> FileCleanup {
     let is_seeder = t.get("seeder").and_then(json_bool) == Some(true);
     let status = t.get("status").and_then(Value::as_str).unwrap_or("");
     let kind = t.get("kind").and_then(Value::as_str).unwrap_or("");
-    let no_part_protocol = matches!(
-        kind,
-        "torrent" | "media" | "m3u8" | "usenet" | "ed2k" | "adc" | "gnutella" | "g2"
-    );
-    let allow_clean = is_torrent || status == "complete" || is_seeder || no_part_protocol;
+    let finished = status == "complete" || is_seeder;
+    let has_begun = parse_u64(t.get("completedLength")) > 0;
+    // Most kinds take the final name only when they finish, so until then that file is not theirs
+    let owns_final_name = |file: &Value| match kind {
+        _ if finished || is_torrent => true,
+        "torrent" => true,
+        "media" => has_begun,
+        "metalink" | "usenet" => has_all_bytes(file),
+        _ => false,
+    };
     let dir = t
         .get("dir")
         .and_then(Value::as_str)
@@ -3249,16 +3267,51 @@ fn plan_file_cleanup(t: Value) -> FileCleanup {
     } else {
         None
     };
-    let targets = trash_targets_for_task(&t);
-    let empty_subdirs = if is_torrent || targets.len() > 1 {
+    let paths = trash_targets_for_task(&t);
+    let empty_subdirs = if is_torrent || paths.len() > 1 {
         empty_subdirs_for_task(&t)
     } else {
         Vec::new()
     };
+    let own_names: HashSet<&str> = t
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|file| owns_final_name(file))
+        .filter_map(|file| file.get("path").and_then(Value::as_str))
+        .map(str::trim)
+        .collect();
+    let usenet_files: Vec<PathBuf> = if kind == "usenet" {
+        paths.iter().map(PathBuf::from).collect()
+    } else {
+        Vec::new()
+    };
+    let usenet_parts = usenet_files.iter().map(|path| CleanupTarget {
+        path: engine::usenet_partial_path(path)
+            .to_string_lossy()
+            .into_owned(),
+        owns_final_name: false,
+    });
+    let targets = paths
+        .iter()
+        .map(|path| CleanupTarget {
+            path: path.clone(),
+            owns_final_name: own_names.contains(path.as_str()),
+        })
+        .chain(usenet_parts)
+        .collect();
     FileCleanup {
+        // yt-dlp and Usenet use a file again that is already there
+        replaces_files: finished && !matches!(kind, "media" | "usenet"),
+        created_at: parse_u64(t.get("createdAt")),
+        info_hash: t
+            .get("infoHash")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         sidecars: torrent_ops::torrent_sidecar_candidates(&t),
         targets,
-        allow_clean,
+        usenet_files,
         root_folder,
         empty_subdirs,
     }
@@ -3272,10 +3325,24 @@ async fn delete_task_files(
     if cleanups.is_empty() {
         return None;
     }
-    let gids = gids.to_vec();
+    let deleted = engine::DeletedTasks {
+        gids: gids.to_vec(),
+        downloads: cleanups
+            .iter()
+            .map(|c| engine::DeletedDownload {
+                replaces_files: c.replaces_files,
+                created_at: c.created_at,
+                info_hash: c.info_hash.clone(),
+                paths: (c.targets.iter().map(|target| &target.path))
+                    .chain(&c.root_folder)
+                    .cloned()
+                    .collect(),
+            })
+            .collect(),
+    };
     let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let others = || rt.block_on(mgr.paths_of_other_unfinished_tasks(&gids));
+        let others = || rt.block_on(mgr.paths_still_used(&deleted));
         trash_deleted_files(others, &cleanups, torrent_ops::remove_paths)
     })
     .await
@@ -3283,7 +3350,7 @@ async fn delete_task_files(
 }
 
 fn trash_deleted_files(
-    others: impl Fn() -> Vec<String>,
+    others: impl Fn() -> engine::UsedPaths,
     cleanups: &[FileCleanup],
     mut remove: impl FnMut(&[PathBuf]) -> Result<(), String>,
 ) -> Option<String> {
@@ -3303,9 +3370,9 @@ fn trash_deleted_files(
     };
     let in_use =
         |path: &Path| engine::is_part_claimed(path) || claims(engine::PathClaims::claims, path);
-    let shared = |target: &String| {
-        let clean =
-            torrent_ops::strip_temp_download_suffix(target).unwrap_or_else(|| target.clone());
+    let shared = |target: &CleanupTarget| {
+        let clean = torrent_ops::strip_temp_download_suffix(&target.path)
+            .unwrap_or_else(|| target.path.clone());
         in_use(Path::new(&format!("{clean}{TEMP_DOWNLOAD_SUFFIX}"))) || in_use(Path::new(&clean))
     };
     let folders: Vec<(usize, &str)> = cleanups
@@ -3339,11 +3406,17 @@ fn trash_deleted_files(
             .map(|(cleanup, _)| cleanup)
     };
     let targets: Vec<_> = by_file()
-        .flat_map(|c| c.targets.iter().map(|t| (t.as_str(), c.allow_clean)))
+        .flat_map(|c| &c.targets)
+        .map(|target| (target.path.as_str(), target.owns_final_name))
         .collect();
     let first_err = torrent_ops::trash_task_files(&targets, in_use, &mut remove)
         .into_iter()
         .find_map(Result::err);
+    for file in cleanups.iter().flat_map(|c| &c.usenet_files) {
+        if !file.exists() && !engine::usenet_partial_path(file).exists() {
+            let _ = std::fs::remove_file(engine::usenet_resume_path(file));
+        }
+    }
     for cleanup in by_file() {
         torrent_ops::prune_empty_dirs(&cleanup.empty_subdirs);
     }
@@ -3874,7 +3947,10 @@ mod tests {
         });
 
         let mut handed_over = Vec::new();
-        let others = || vec![theirs.clone()];
+        let others = || engine::UsedPaths {
+            unfinished: vec![theirs.clone()],
+            ..Default::default()
+        };
         let error = trash_deleted_files(others, &[plan_file_cleanup(task)], |paths| {
             handed_over.push(paths.to_vec());
             for path in paths {
@@ -3889,6 +3965,118 @@ mod tests {
             vec![vec![PathBuf::from(&mine), PathBuf::from(&more)]]
         );
         assert!(Path::new(&theirs).exists());
+    }
+
+    #[test]
+    fn an_unfinished_download_does_not_delete_the_file_whose_name_it_wants() {
+        let dir = tempfile::tempdir().unwrap();
+        let [file, part] = ["film.mkv", "film.mkv.part"].map(|name| dir.path().join(name));
+        for path in [&file, &part] {
+            std::fs::write(path, b"data").unwrap();
+        }
+        let deleted = |kind: &str, status: &str, bytes: u64| {
+            let plan = plan_file_cleanup(json!({
+                "dir": dir.path().to_string_lossy(),
+                "kind": kind,
+                "status": status,
+                "completedLength": bytes.to_string(),
+                "files": [{
+                    "path": file.to_string_lossy(),
+                    "length": "10",
+                    "completedLength": bytes.to_string(),
+                }],
+            }));
+            let mut handed_over = Vec::new();
+            trash_deleted_files(engine::UsedPaths::default, &[plan], |paths| {
+                handed_over.extend_from_slice(paths);
+                Ok(())
+            });
+            handed_over
+        };
+        let only_part = vec![part.clone()];
+        let both = vec![file.clone(), part.clone()];
+        let single = ["http", "ftp", "ed2k", "m3u8", "adc", "gnutella", "g2"];
+        for kind in single.into_iter().chain(["metalink", "usenet", "media"]) {
+            let has_own_file = |bytes| match kind {
+                "media" => bytes > 0,
+                "metalink" | "usenet" => bytes == 10,
+                _ => false,
+            };
+            for bytes in [0, 5, 10] {
+                let expected = if has_own_file(bytes) {
+                    &both
+                } else {
+                    &only_part
+                };
+                assert_eq!(&deleted(kind, "error", bytes), expected, "{kind} {bytes}");
+            }
+            assert_eq!(deleted(kind, "complete", 10), both, "{kind}");
+        }
+    }
+
+    #[test]
+    fn deleting_a_usenet_download_leaves_no_partial_files_or_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        for name in [
+            "README.download.part",
+            "README.part.resume.json",
+            "film.mkv",
+            "film.mkv.resume.json",
+        ] {
+            std::fs::write(path(name), b"data").unwrap();
+        }
+        let delete = |used: &[String]| {
+            let plan = plan_file_cleanup(json!({
+                "dir": dir.path().to_string_lossy(),
+                "kind": "usenet",
+                "status": "error",
+                "files": [
+                    { "path": path("README"), "length": "10", "completedLength": "0" },
+                    { "path": path("film.mkv"), "length": "10", "completedLength": "10" },
+                ],
+            }));
+            let others = || engine::UsedPaths {
+                finished: used.to_vec(),
+                ..Default::default()
+            };
+            let error = trash_deleted_files(others, &[plan], |paths| {
+                for path in paths {
+                    std::fs::remove_file(path).unwrap();
+                }
+                Ok(())
+            });
+            assert_eq!(error, None);
+            let left = std::fs::read_dir(dir.path()).unwrap();
+            let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+            left.sort();
+            left
+        };
+        assert_eq!(
+            delete(&[path("film.mkv")]),
+            ["film.mkv", "film.mkv.resume.json"]
+        );
+        assert!(delete(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_cleanup_plan_knows_how_old_its_task_is() {
+        let plan = plan_file_cleanup(json!({
+            "kind": "torrent", "status": "active", "seeder": "true",
+            "infoHash": "ab", "createdAt": "1700000000000",
+        }));
+        assert!(plan.replaces_files);
+        assert_eq!(plan.created_at, 1_700_000_000_000);
+        assert_eq!(plan.info_hash.as_deref(), Some("ab"));
+        for (kind, status, replaces_files) in [
+            ("http", "complete", true),
+            ("http", "error", false),
+            ("media", "complete", false),
+            ("usenet", "complete", false),
+        ] {
+            let plan = plan_file_cleanup(json!({ "kind": kind, "status": status }));
+            assert_eq!(plan.replaces_files, replaces_files, "{kind} {status}");
+        }
     }
 
     #[test]
@@ -3922,7 +4110,10 @@ mod tests {
         let (_, last_pack) = packs.last().unwrap();
         let added = RefCell::new(Vec::new());
         let error = trash_deleted_files(
-            || added.borrow().clone(),
+            || engine::UsedPaths {
+                unfinished: added.borrow().clone(),
+                ..Default::default()
+            },
             &cleanups,
             |paths| {
                 added.replace(vec![last_pack[0].clone(), single.clone()]);
