@@ -1010,9 +1010,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let download = tokio::spawn(fetch_one(segment_at(&base, true), dir.path().to_path_buf()));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // On Windows the folder listing tells the size of an open file too late
             while !leftovers(dir.path())
                 .iter()
-                .any(|e| e.metadata().is_ok_and(|m| m.len() >= 256 * 1024))
+                .any(|e| std::fs::metadata(e.path()).is_ok_and(|m| m.len() >= 256 * 1024))
             {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }

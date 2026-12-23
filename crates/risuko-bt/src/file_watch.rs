@@ -641,6 +641,8 @@ mod tests {
         let (tmp, path, first) = an_old_file();
         write_to(&first, 0, &path);
         std::fs::remove_file(&path).unwrap();
+        // Linux takes the date from a clock that can stand still for 10 ms
+        std::thread::sleep(Duration::from_millis(30));
         let (path, second) = (tmp.path().join("new"), Arc::new(FileWatch::new(1)));
         write_to(&second, 0, &path);
         assert!(trusts(&second, 0, &path));

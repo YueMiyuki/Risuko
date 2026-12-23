@@ -1028,6 +1028,9 @@ mod tests {
                     if login < behaviour.drops {
                         tokio::time::sleep(behaviour.stay).await;
                         let _ = sock.write_all(behaviour.farewell.as_bytes()).await;
+                        // Windows drops the farewell when the socket closes with something unread
+                        let _ = sock.shutdown().await;
+                        while read_line(&mut sock).await.is_some() {}
                         return;
                     }
                     while let Some(line) = read_line(&mut sock).await {

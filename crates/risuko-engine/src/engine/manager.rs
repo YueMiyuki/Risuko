@@ -13712,7 +13712,7 @@ mod tests {
         *worker.adopted.lock() = Some("1.1.bin".into());
         worker.write_progress(&mut files);
         assert!(!files[0].has_all_bytes());
-        assert_eq!(files[0].path, "/dl/1.1.bin");
+        assert_eq!(Path::new(&files[0].path), Path::new("/dl/1.1.bin"));
 
         worker.finished.set("/dl/1.2.bin".into()).unwrap();
         worker.write_progress(&mut files);
