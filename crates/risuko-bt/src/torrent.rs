@@ -64,6 +64,7 @@ const UNPRODUCTIVE_PEER_LIFETIME: Duration = Duration::from_secs(30);
 const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const USEFUL_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const ANSWER_ORDER_SLACK: Duration = Duration::from_secs(1);
 const TRACKER_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(30);
 const TRACKER_SHUTDOWN_GRACE: Duration =
     super::tracker::STOPPED_ANNOUNCE_TIMEOUT.saturating_add(Duration::from_secs(1));
@@ -868,6 +869,7 @@ fn holepunch_supported(private: bool, utp: Option<&Arc<UtpSocket>>, listen_port:
 struct OutstandingRequests {
     entries: HashMap<(u32, u32), (u32, Instant)>,
     by_piece: HashMap<u32, u32>,
+    newest_answered: Option<Instant>,
 }
 
 impl OutstandingRequests {
@@ -899,10 +901,37 @@ impl OutstandingRequests {
         true
     }
 
-    fn take_overdue(&mut self, now: Instant, patience: Duration) -> Vec<(u32, u32, u32)> {
+    fn answer(&mut self, piece: u32, begin: u32, length: u32) -> bool {
+        let asked = self.entries.get(&(piece, begin)).map(|asked| asked.1);
+        let is_asked = self.remove_exact(piece, begin, length);
+        if is_asked {
+            self.newest_answered = self.newest_answered.max(asked);
+        }
+        is_asked
+    }
+
+    // Peers answer in order, so a request well before an answered one was skipped
+    fn skipped(&self, now: Instant, timeout: Duration) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let newest = self.newest_answered;
+        self.entries
+            .iter()
+            .filter(move |(_, (_, asked))| {
+                now.saturating_duration_since(*asked) >= timeout
+                    && newest.is_some_and(|newest| *asked + ANSWER_ORDER_SLACK < newest)
+            })
+            .map(|(block, _)| *block)
+    }
+
+    fn take_overdue(
+        &mut self,
+        now: Instant,
+        patience: impl Fn((u32, u32)) -> Duration,
+    ) -> Vec<(u32, u32, u32)> {
         let overdue: Vec<_> = self
             .entries
-            .extract_if(|_, asked| now.saturating_duration_since(asked.1) >= patience)
+            .extract_if(|block, (_, asked)| {
+                now.saturating_duration_since(*asked) >= patience(*block)
+            })
             .map(|((piece, begin), (length, _))| (piece, begin, length))
             .collect();
         for &(piece, _, _) in &overdue {
@@ -4840,7 +4869,7 @@ async fn process_peer_event(
                         abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
                         return false;
                     };
-                    let late = !peer.outstanding.remove_exact(index, begin, data_len_u32);
+                    let late = !peer.outstanding.answer(index, begin, data_len_u32);
                     if late && !peer.canceled_requests.remove(&(index, begin, data_len_u32)) {
                         abort_peer_io(peer.io_abort.as_ref(), &peer.cmd_tx);
                         return false;
@@ -7023,12 +7052,32 @@ fn reclaim_overdue_requests(
             piece_tracker.clear_in_flight(piece);
         }
     }
+    // A skipped block goes to another source, and back to the same peer only without one
+    let mut asked_again: HashSet<(u32, (u32, u32))> = HashSet::new();
+    for (&pid, peer) in peers.iter() {
+        for block in peer.outstanding.skipped(now, timeout) {
+            let has_other_source = peers.iter().any(|(&other, source)| {
+                other != pid
+                    && !source.peer_choking
+                    && !source.snubbing
+                    && bitfield_has(&source.bitfield, block.0)
+            });
+            if !has_other_source {
+                asked_again.insert((pid, block));
+            }
+        }
+    }
     let mut canceled = 0;
-    for peer in peers.values_mut() {
+    for (&pid, peer) in peers.iter_mut() {
         let delivers = peer.delivers(now, timeout);
         // Canceling what a slow peer is about to send wastes its bandwidth
-        let patience = if delivers { timeout * 4 } else { timeout };
-        let overdue = peer.outstanding.take_overdue(now, patience);
+        let overdue = peer.outstanding.take_overdue(now, |block| {
+            if delivers && !asked_again.contains(&(pid, block)) {
+                timeout * 4
+            } else {
+                timeout
+            }
+        });
         if overdue.is_empty() {
             continue;
         }
@@ -14028,6 +14077,46 @@ mod tests {
             assert_eq!(reclaim_at(4, &mut peers), if delivers { 3 } else { 0 });
             assert_eq!(pt.requestable_remaining(), 3);
         }
+    }
+
+    #[test]
+    fn a_skipped_request_is_repeated_to_the_same_peer_only_without_another_source() {
+        let timeout = Duration::from_secs(8);
+        let (mut peers, mut pt, mut ct, mut rx) = driven_peer(3);
+        drive_peer(1, &mut peers, &mut pt, &mut ct, &HashSet::new());
+        let asked = sent_requests(&mut rx);
+        let (tx, _rx) = mpsc::channel(64);
+        let mut second = Peer::connected(test_peer(52_101), tx, 1, 4, 8, true, true, None);
+        second.bitfield = vec![0xff];
+        second.peer_choking = false;
+        peers.insert(2, second);
+
+        let now = Instant::now() + timeout;
+        let peer = peers.get_mut(&1).unwrap();
+        assert!(peer.outstanding.answer(asked[1].0, asked[1].1, 16384));
+        peer.last_block = Some(now);
+        let mut canceled = |peers: &mut HashMap<u32, Peer>| {
+            reclaim_overdue_requests(peers, &mut pt, &mut ct, now, timeout, (6, 256))
+        };
+        peers.get_mut(&2).unwrap().peer_choking = true;
+        assert_eq!(
+            canceled(&mut peers),
+            0,
+            "sent together, so it may still come"
+        );
+
+        let peer = peers.get_mut(&1).unwrap();
+        peer.outstanding.newest_answered = Some(now);
+        peer.outstanding.entries.get_mut(&asked[2]).unwrap().1 = now;
+        peers.get_mut(&2).unwrap().peer_choking = false;
+        assert_eq!(canceled(&mut peers), 0, "the second peer sends it");
+
+        peers.get_mut(&2).unwrap().peer_choking = true;
+        assert_eq!(canceled(&mut peers), 1);
+        let left = &peers[&1].outstanding;
+        assert!(!left.contains_chunk(asked[0].0, asked[0].1));
+        assert!(left.contains_chunk(asked[2].0, asked[2].1));
+        assert!(!peers[&1].snubbing);
     }
 
     #[test]
