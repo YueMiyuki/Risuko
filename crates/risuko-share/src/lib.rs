@@ -1207,8 +1207,10 @@ fn decode_path_bytes(bytes: &[u8]) -> Option<PathBuf> {
             return None;
         }
         let wide: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| u16::from_le_bytes(chunk))
             .collect();
         Some(PathBuf::from(OsString::from_wide(&wide)))
     }
@@ -2463,12 +2465,14 @@ impl StagingDir {
             .map(OsString::as_os_str)
             .filter(|child| needs_fs_identity_probe(child))
             .collect();
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         let max_attempts = planned_children.len().saturating_add(1024);
         for _ in 0..max_attempts {
             let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2721,6 +2725,7 @@ fn is_existing_entry_error(err: &io::Error, path: &Path) -> bool {
 enum RenameNoReplace {
     Renamed,
     Exists,
+    #[cfg(not(windows))]
     Unsupported,
 }
 
@@ -2871,6 +2876,7 @@ fn probe_atomic_noreplace_in_dir(stage_dir: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(_) => match try_rename_noreplace(&probe_src, &probe_dst) {
             Ok(RenameNoReplace::Renamed | RenameNoReplace::Exists) => Ok(()),
+            #[cfg(not(windows))]
             Ok(RenameNoReplace::Unsupported) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
@@ -2928,6 +2934,7 @@ fn try_publish_file_fallback_inner(
         Ok(RenameNoReplace::Renamed) => Ok(true),
         Ok(RenameNoReplace::Exists) => Ok(false),
         Err(err) => Err(err),
+        #[cfg(not(windows))]
         Ok(RenameNoReplace::Unsupported) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(

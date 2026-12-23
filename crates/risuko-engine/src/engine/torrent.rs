@@ -1786,6 +1786,7 @@ mod tests {
         bt::parse_torrent(data).unwrap()
     }
 
+    #[cfg(unix)]
     fn v1_torrent(name: &str, files: &[(&[&str], &[u8])]) -> Vec<u8> {
         use bt::bencode::{encode_to_vec, Value as B};
         let entries = files

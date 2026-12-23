@@ -577,6 +577,8 @@ impl FilesystemStorage {
             }
         })
         .await;
+        #[cfg(not(unix))]
+        drop(paths);
     }
 
     pub(crate) async fn settle_promoted_files(&self, promoted: &[usize], file_progress: &[u64]) {

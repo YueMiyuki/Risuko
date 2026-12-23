@@ -2833,17 +2833,17 @@ mod tests {
         std::fs::write(&outside_marker, b"keep-outside").unwrap();
         std::fs::write(&valid_marker, b"clear-me").unwrap();
 
-        let mut names = vec![
+        let names = vec![
             "../outside".to_string(),
             outside_dir.to_string_lossy().into_owned(),
             valid_name.to_string(),
         ];
         #[cfg(unix)]
-        {
+        let names = {
             let link_name = ".m3u8_a.ts_1111111111111111_2222222222222222";
             std::os::unix::fs::symlink(&outside_dir, download_dir.join(link_name)).unwrap();
-            names.push(link_name.to_string());
-        }
+            [names, vec![link_name.to_string()]].concat()
+        };
 
         clear_migration_markers(download_dir.to_str().unwrap(), &names);
         assert!(outside_marker.exists());

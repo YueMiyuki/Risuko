@@ -1227,9 +1227,11 @@ mod tests {
         assert_eq!(fields.get("size").map(String::as_str), Some("10"));
         assert_eq!(fields.get("part").map(String::as_str), Some("1"));
     }
+    #[cfg(unix)]
     use crate::traits::process_may_be_running;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+    #[cfg(unix)]
     use std::time::SystemTime;
 
     #[derive(Default)]

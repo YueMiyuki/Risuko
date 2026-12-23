@@ -211,7 +211,7 @@ mod platform {
         }
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let key = CURRENT_USER.create(&base).map_err(|e| e.to_string())?;
-        key.set_string("", &format!("URL:{scheme} Protocol"))
+        key.set_string("", format!("URL:{scheme} Protocol"))
             .map_err(|e| e.to_string())?;
         key.set_string("URL Protocol", "")
             .map_err(|e| e.to_string())?;
@@ -219,13 +219,13 @@ mod platform {
             .create(format!("{base}\\DefaultIcon"))
             .map_err(|e| e.to_string())?;
         icon_key
-            .set_string("", &format!("\"{}\",0", exe.display()))
+            .set_string("", format!("\"{}\",0", exe.display()))
             .map_err(|e| e.to_string())?;
         let cmd_key = CURRENT_USER
             .create(format!("{base}\\shell\\open\\command"))
             .map_err(|e| e.to_string())?;
         cmd_key
-            .set_string("", &format!("\"{}\" \"%1\"", exe.display()))
+            .set_string("", format!("\"{}\" \"%1\"", exe.display()))
             .map_err(|e| e.to_string())
     }
 }

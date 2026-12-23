@@ -2360,7 +2360,7 @@ fn stage_intact_files(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn link_or_copy(
     source: &Path,
     destination: &Path,
@@ -3953,6 +3953,7 @@ pub(crate) mod tests {
         assert!(matches!(error, Par2Error::Cancelled));
     }
 
+    #[cfg(unix)]
     fn bench_env_u64(name: &str, default: u64) -> u64 {
         std::env::var(name)
             .ok()
@@ -3960,6 +3961,7 @@ pub(crate) mod tests {
             .unwrap_or(default)
     }
 
+    #[cfg(unix)]
     fn write_bench_data(path: &Path, seed: u64, bytes: u64) {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut chunk = vec![0u8; 1024 * 1024];
@@ -3982,6 +3984,7 @@ pub(crate) mod tests {
         file.sync_all().unwrap();
     }
 
+    #[cfg(unix)]
     fn bench_index(
         set_id: [u8; 16],
         slice_bytes: usize,
