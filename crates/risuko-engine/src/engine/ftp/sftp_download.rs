@@ -434,22 +434,9 @@ async fn sftp_attempt(job: &SftpJob<'_>) -> Result<(), String> {
         },
         None => None,
     };
-    let authenticated =
-        crate::engine::ssh_auth::authenticate(&mut session, user, key, password).await?;
-
-    if !authenticated {
-        return Err("SSH authentication failed: no valid credentials".to_string());
-    }
-
-    let channel = session
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("SSH channel open failed: {e}"))?;
-
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| format!("SFTP subsystem request failed: {e}"))?;
+    let channel =
+        crate::engine::ssh_auth::open_sftp_channel(&mut session, user, key, password, read_timeout)
+            .await?;
 
     let sftp = RawSftpSession::new(channel.into_stream());
     match read_timeout {

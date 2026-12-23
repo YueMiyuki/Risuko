@@ -6,6 +6,7 @@ use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PrivateKeyWithHash
 use russh::{cipher, client, Preferred};
 
 const RSA_HASH_TIMEOUT: Duration = Duration::from_secs(5);
+const MIN_LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 const AES_FIRST: &[cipher::Name] = &[
     cipher::AES_256_GCM,
@@ -109,6 +110,36 @@ pub(crate) async fn authenticate<H: client::Handler>(
     Ok(false)
 }
 
+pub(crate) async fn open_sftp_channel<H: client::Handler>(
+    session: &mut client::Handle<H>,
+    user: &str,
+    key: Option<PrivateKey>,
+    password: Option<&str>,
+    limit: Option<Duration>,
+) -> Result<russh::Channel<client::Msg>, String> {
+    let login = async {
+        if !authenticate(session, user, key, password).await? {
+            return Err("SSH authentication failed: no valid credentials".to_string());
+        }
+        let channel = session
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("SSH channel open failed: {e}"))?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| format!("SFTP subsystem request failed: {e}"))?;
+        Ok(channel)
+    };
+    match limit {
+        // A login can take far longer than a transfer step, so a short limit must not cut it off
+        Some(limit) => tokio::time::timeout(limit.max(MIN_LOGIN_TIMEOUT), login)
+            .await
+            .map_err(|_| "SSH connect failed: login timed out".to_string())?,
+        None => login.await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use russh::keys::{decode_secret_key, PublicKey, PublicKeyOrCertificate};
@@ -205,6 +236,78 @@ MGjD/OemBugGqGikbZeJr1QbyLeNXU5QcmKwtoZMvA==";
             authenticate(&mut session, "me", Some(user), None).await,
             Ok(true)
         );
+    }
+
+    struct SlowServer {
+        login: Duration,
+        opens_channels: bool,
+    }
+
+    impl server::Handler for SlowServer {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, russh::Error> {
+            tokio::time::sleep(self.login).await;
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: russh::Channel<server::Msg>,
+            reply: server::ChannelOpenHandle,
+            _: &mut server::Session,
+        ) -> Result<(), russh::Error> {
+            if !self.opens_channels {
+                std::future::pending::<()>().await;
+            }
+            reply.accept().await;
+            Ok(())
+        }
+    }
+
+    async fn log_in(server: SlowServer, limit: Duration) -> Result<(), String> {
+        let host = test_key("OPENSSH PRIVATE KEY", RSA_OPENSSH);
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let config = Arc::new(server::Config {
+            keys: vec![host],
+            ..Default::default()
+        });
+        tokio::spawn(async move { server::run_stream(config, far, server).await?.await });
+        let config = Arc::new(client::Config {
+            preferred: preferred_algorithms(),
+            ..Default::default()
+        });
+        let mut session = client::connect_stream(config, near, RsaHost).await.unwrap();
+        let login = open_sftp_channel(&mut session, "me", None, Some("secret"), Some(limit));
+        tokio::time::timeout(Duration::from_secs(300), login)
+            .await
+            .expect("the login never gave up")
+            .map(drop)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_goes_silent_during_the_login_times_out() {
+        for (login, opens_channels) in
+            [(Duration::from_secs(86_400), true), (Duration::ZERO, false)]
+        {
+            let server = SlowServer {
+                login,
+                opens_channels,
+            };
+            assert_eq!(
+                log_in(server, Duration::from_secs(60)).await,
+                Err("SSH connect failed: login timed out".to_string())
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_login_outlasts_a_short_timeout() {
+        let server = SlowServer {
+            login: Duration::from_secs(30),
+            opens_channels: true,
+        };
+        assert_eq!(log_in(server, Duration::from_secs(5)).await, Ok(()));
     }
 
     #[tokio::test]
