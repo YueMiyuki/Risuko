@@ -33,7 +33,9 @@ use super::task::{
     UsenetRepairFailure, UsenetTaskData, UsenetTaskFile, UsenetTaskOptions, UsenetTaskSegment,
 };
 use super::torrent::{self, TorrentEngine};
-use super::torrent_paths::{known_metadata, NewTorrentPaths, PATH_CONFLICT};
+use super::torrent_paths::{
+    is_being_checked, known_metadata, NewTorrentPaths, ALREADY_REGISTERED, PATH_CONFLICT,
+};
 use super::upload::UploadFileSnapshot;
 use super::usenet::UsenetProviderProfile;
 use super::usenet_transport::{ProviderConnectionCapacityRegistry, ProviderConnectionLease};
@@ -2899,7 +2901,7 @@ impl TaskManager {
                         owner_of_torrent(&self.torrent_ids, &self.tasks, &gid, handle.id).await;
                     if let Some(owner) = owner {
                         return Err(format!(
-                            "InfoHash {} is already registered by task {owner}",
+                            "InfoHash {} {ALREADY_REGISTERED} {owner}",
                             handle.info_hash.as_deref().unwrap_or_default()
                         ));
                     }
@@ -2927,7 +2929,9 @@ impl TaskManager {
                     task.status = TaskStatus::Paused;
                 }
             }
-            Some(Err(e)) if e.contains(PATH_CONFLICT) => return Err(e),
+            Some(Err(e)) if e.contains(PATH_CONFLICT) || e.contains(ALREADY_REGISTERED) => {
+                return Err(e)
+            }
             Some(Err(e)) => {
                 tracing::error!("Torrent task {} failed to add: {}", gid, e);
                 task.status = TaskStatus::Error;
@@ -3351,13 +3355,14 @@ impl TaskManager {
                         let Some(start) = current_start().await else {
                             break;
                         };
+                        paths.checks_files = start.checks_paths;
                         engine
                             .add_found_magnet(
                                 &magnet_uri,
                                 &start.options,
                                 found,
                                 start.known_files,
-                                start.checks_paths.then_some(&mut paths),
+                                Some(&mut paths),
                             )
                             .await
                             .map(|handle| (handle, start.options))
@@ -5506,6 +5511,7 @@ impl TaskManager {
     fn new_torrent_paths(&self, gid: &str) -> NewTorrentPaths {
         NewTorrentPaths::new(
             self.tasks.clone(),
+            self.updating_tasks.clone(),
             self.config_dir.clone(),
             gid.to_string(),
             self.torrent_adds.clone(),
@@ -5588,6 +5594,9 @@ impl TaskManager {
         let Some((status, info_hash)) = self.checkable_torrent(gid).await? else {
             return Ok(None);
         };
+        if self.updating_tasks.lock().contains(gid) {
+            return Err(format!("Task {gid} is being updated; try again"));
+        }
         let engine = self.torrent_engine.read().await.clone();
         let engine = engine.ok_or("The torrent engine is not running")?;
         let (options, magnet) = {
@@ -5675,10 +5684,13 @@ impl TaskManager {
         let Some(info_hash) = info_hash.filter(|_| !resolving) else {
             return Err("The details of this torrent are not loaded yet".to_string());
         };
+        let updating = self.updating_tasks.lock();
         let runs_elsewhere = tasks.iter().any(|t| {
             t.gid != gid
                 && t.kind == TaskKind::Torrent
-                && (t.status == TaskStatus::Active || torrent_ids.contains_key(&t.gid))
+                && (t.status == TaskStatus::Active
+                    || torrent_ids.contains_key(&t.gid)
+                    || is_being_checked(t, &updating))
                 && (t.info_hash.as_deref()).is_some_and(|h| h.eq_ignore_ascii_case(&info_hash))
         });
         if runs_elsewhere {
@@ -5828,9 +5840,10 @@ impl TaskManager {
             let info_hash = meta.info_hash.to_hex();
             let torrent_ids = self.torrent_ids.read().await;
             let tasks = self.tasks.read().await;
+            let updating = self.updating_tasks.lock();
             tasks.iter().any(|t| {
                 t.gid != gid
-                    && torrent_ids.contains_key(&t.gid)
+                    && (torrent_ids.contains_key(&t.gid) || is_being_checked(t, &updating))
                     && (t.info_hash.as_deref()).is_some_and(|h| h.eq_ignore_ascii_case(&info_hash))
             })
         };
@@ -16128,6 +16141,123 @@ mod tests {
                 tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
             }
         }
+    }
+
+    // With the returned lock the check cannot go on, like on a drive that is slow to answer
+    async fn waiting_check<'a>(
+        mgr: &'a TaskManager,
+        gid: &'a str,
+    ) -> (
+        futures_util::future::LocalBoxFuture<'a, Result<(), String>>,
+        tokio::sync::MutexGuard<'a, ()>,
+    ) {
+        let mut check: futures_util::future::LocalBoxFuture<'a, _> =
+            Box::pin(mgr.check_files_again(gid));
+        let mut turn = std::pin::pin!(async {
+            tokio::task::yield_now().await;
+            mgr.p2p_reload_lock.lock().await
+        });
+        let turn = tokio::select! {
+            biased;
+            _ = &mut check => panic!("nothing else had a turn before the check was started"),
+            turn = &mut turn => turn,
+        };
+        (check, turn)
+    }
+
+    #[tokio::test]
+    async fn a_removed_task_does_not_hold_its_torrent_while_its_check_waits() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, pack) = finished_pack(&mgr, dir.path()).await;
+        let hash = task_of(&mgr, &gid).await.info_hash.unwrap();
+        let torrent = std::fs::read(mgr.saved_torrent_path(&hash).unwrap()).unwrap();
+
+        let (check, turn) = waiting_check(&mgr, &gid).await;
+        mgr.remove(&gid).await.unwrap();
+        let mut add = std::pin::pin!(add_pack(&mgr, torrent, &pack, &[]));
+        assert!(futures_util::poll!(&mut add).is_pending());
+        drop(turn);
+        let (_, added) = tokio::join!(check, add);
+
+        assert!(mgr.updating_tasks.lock().is_empty());
+        assert!(mgr.torrent_ids.read().await.contains_key(&added));
+        assert_eq!(task_of(&mgr, &gid).await.status, TaskStatus::Removed);
+        tick_until(&mgr, &added, (TaskStatus::Complete, false)).await;
+    }
+
+    #[tokio::test]
+    async fn a_magnet_copy_cannot_take_a_torrent_that_is_being_checked() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, _) = finished_pack(&mgr, dir.path()).await;
+        let mut copy = task_of(&mgr, &gid).await;
+        let hash = copy.info_hash.clone().unwrap();
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        copy.gid = "copy".into();
+        copy.status = TaskStatus::Active;
+        copy.uris = vec![magnet.clone()];
+        let load_saved = ("bt-load-saved-metadata".into(), Value::Bool(true));
+        copy.options.extend([load_saved]);
+        assert!(!copy.needs_path_check());
+
+        let (check, turn) = waiting_check(&mgr, &gid).await;
+        // Only the search for the details finds them now
+        let saved = mgr.saved_torrent_path(&hash).unwrap();
+        std::fs::rename(saved, Path::new(&copy.dir).join(format!("{hash}.torrent"))).unwrap();
+        mgr.tasks.write().await.push(copy);
+        mgr.spawn_magnet_metadata_resolver("copy".into(), magnet)
+            .await;
+        wait_for("the copy to be refused", async || {
+            task_of(&mgr, "copy").await.status == TaskStatus::Error
+        })
+        .await;
+        let refusal = task_of(&mgr, "copy").await.error_message.unwrap();
+        assert!(refusal.contains(ALREADY_REGISTERED), "{refusal}");
+        drop(turn);
+        check.await.unwrap();
+        tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
+    }
+
+    #[tokio::test]
+    async fn a_torrent_belongs_to_its_task_while_its_check_waits_for_the_drive() {
+        let (mgr, dir) = make_test_manager_with_engine().await;
+        let (gid, _) = finished_pack(&mgr, dir.path()).await;
+        let mut copy = task_of(&mgr, &gid).await;
+        let hash = copy.info_hash.clone().unwrap();
+        let saved = mgr.saved_torrent_path(&hash).unwrap();
+        let torrent = std::fs::read(&saved).unwrap();
+        copy.gid = "copy".into();
+        copy.status = TaskStatus::Active;
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.iter_mut().find(|t| t.gid == gid).unwrap();
+            task.uris = vec![format!("magnet:?xt=urn:btih:{hash}")];
+        }
+
+        let (check, turn) = waiting_check(&mgr, &gid).await;
+        mgr.tasks.write().await.push(copy);
+        mgr.ensure_active_magnet_resolvers_unlocked().await;
+        let copy = task_of(&mgr, "copy").await;
+        assert!(copy.error_message.unwrap().contains("already registered"));
+
+        std::fs::remove_file(saved).unwrap();
+        mgr.pause(&gid).await.unwrap();
+        let mut again = std::pin::pin!(mgr.check_files_again(&gid));
+        assert!(futures_util::poll!(&mut again).is_pending());
+        let mut of_copy = std::pin::pin!(mgr.check_files_again("copy"));
+        assert!(futures_util::poll!(&mut of_copy).is_pending());
+        let mut add = std::pin::pin!(mgr.add_torrent_task(torrent, Map::new()));
+        assert!(futures_util::poll!(&mut add).is_pending());
+        drop(turn);
+        let (check, again, of_copy, added) = tokio::join!(check, again, of_copy, add);
+
+        check.unwrap();
+        assert!(again.unwrap_err().contains("is being updated"));
+        assert!(of_copy.unwrap_err().contains("running the same torrent"));
+        let expected = format!("InfoHash {hash} {ALREADY_REGISTERED} {gid}");
+        assert!(added.unwrap_err().contains(&expected));
+        assert_eq!(mgr.tasks.read().await.len(), 2);
+        mgr.unpause(&gid).await.unwrap();
+        tick_until(&mgr, &gid, (TaskStatus::Complete, false)).await;
     }
 
     #[tokio::test]

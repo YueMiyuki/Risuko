@@ -18,6 +18,7 @@ use super::torrent::TorrentEngine;
 
 pub(crate) const PATH_CONFLICT: &str =
     "Another torrent in the list already uses this path for a different file";
+pub(crate) const ALREADY_REGISTERED: &str = "is already registered by task";
 const DISK_ANSWER_LIMIT: Duration = Duration::from_secs(5);
 // For all adds together, since a lookup on a drive that is gone keeps its thread until the drive answers
 static FOLDER_LOOKUPS: Semaphore = Semaphore::const_new(32);
@@ -273,10 +274,17 @@ async fn folder_keys(
     join_all(keys).await.into_iter().collect()
 }
 
+// The engine does not know a torrent whose check still waits for the drive
+pub(crate) fn is_being_checked(task: &DownloadTask, updating: &HashSet<String>) -> bool {
+    task.status != TaskStatus::Removed && updating.contains(&task.gid)
+}
+
 pub(crate) struct NewTorrentPaths {
     tasks: Arc<RevLock>,
+    updating_tasks: Arc<risuko_util::sync::Mutex<HashSet<String>>>,
     config_dir: PathBuf,
     gid: String,
+    pub(super) checks_files: bool,
     adds: Arc<Mutex<()>>,
     held: Option<OwnedMutexGuard<()>>,
 }
@@ -284,14 +292,17 @@ pub(crate) struct NewTorrentPaths {
 impl NewTorrentPaths {
     pub(super) fn new(
         tasks: Arc<RevLock>,
+        updating_tasks: Arc<risuko_util::sync::Mutex<HashSet<String>>>,
         config_dir: PathBuf,
         gid: String,
         adds: Arc<Mutex<()>>,
     ) -> Self {
         Self {
             tasks,
+            updating_tasks,
             config_dir,
             gid,
+            checks_files: true,
             adds,
             held: None,
         }
@@ -312,13 +323,18 @@ impl NewTorrentPaths {
         only_files: Option<&[usize]>,
     ) -> Result<(), String> {
         self.hold().await;
+        let info_hash = meta.info_hash.to_hex();
         let files = FileSet::from_meta(&meta.info, root);
-        let listed = torrents_with_a_name_of(
-            &files,
-            &meta.info_hash.to_hex(),
-            &self.tasks.read().await,
-            &self.gid,
-        );
+        let listed = {
+            let tasks = self.tasks.read().await;
+            if let Some(owner) = self.other_checked_task(&tasks, &info_hash) {
+                return Err(format!("InfoHash {info_hash} {ALREADY_REGISTERED} {owner}"));
+            }
+            if !self.checks_files {
+                return Ok(());
+            }
+            torrents_with_a_name_of(&files, &info_hash, &tasks, &self.gid)
+        };
         if listed.is_empty() {
             return Ok(());
         }
@@ -365,6 +381,16 @@ impl NewTorrentPaths {
                 path.display()
             )),
         }
+    }
+
+    fn other_checked_task(&self, tasks: &[DownloadTask], info_hash: &str) -> Option<String> {
+        let updating = self.updating_tasks.lock();
+        let owner = tasks.iter().find(|task| {
+            task.gid != self.gid
+                && is_being_checked(task, &updating)
+                && (task.info_hash.as_deref()).is_some_and(|h| h.eq_ignore_ascii_case(info_hash))
+        });
+        owner.map(|task| task.gid.clone())
     }
 
     pub(crate) fn release(&mut self) {
